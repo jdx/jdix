@@ -7,7 +7,8 @@
 #
 # Written by `mise generate github-action --upgrade-pr --name dependency-updates
 # --token-secret RELEASE_PLZ_TOKEN --daily-group cargo-jdx`, then changed to run
-# only from main, take a group, and require a mise that supports the groups.
+# only from main, take a group, require a mise that supports the groups, and
+# install gh-actions-lock with a read-only token.
 name: dependency-updates
 
 on:
@@ -64,7 +65,14 @@ jobs:
         with:
           min_version: 2026.12.15
           cache: false
-      - run: mise install gh-actions-lock
+      # `mise upgrade --pr` withholds the publishing token below from the tools it
+      # runs. gh-actions-lock needs some token, so it finds this read-only one.
+      - run: gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"
+        env:
+          READ_TOKEN: ${{ github.token }}
+      # Lazy in mise.toml, so mise-action skips it. An unlocked install would
+      # rewrite mise.lock, and `mise upgrade --pr` refuses uncommitted changes.
+      - run: mise install --locked gh-actions-lock
       - run: |
           if [ -n "$REBASE" ]; then
             set -- --pr-rebase "$REBASE"

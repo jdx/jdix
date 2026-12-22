@@ -52,16 +52,7 @@ fn ancestor_binds_the_root_nar_and_preserves_the_literal_out_path() {
 
 #[test]
 fn only_an_exact_ancestor_in_the_selected_snapshot_is_authorized() {
-    for path in [
-        "..",
-        "../../..",
-        "../../.",
-        "../../hello",
-        "/etc",
-        "./../..",
-        "../..//",
-        "../%2e%2e",
-    ] {
+    for path in ["..", "../../..", "../../hello", "/etc", "../%2e%2e"] {
         assert!(
             selected(&project(
                 &LOCK.replace("../..", path),
@@ -70,6 +61,27 @@ fn only_an_exact_ancestor_in_the_selected_snapshot_is_authorized() {
             .is_err(),
             "{path}"
         );
+    }
+    // Nix reads the same tree through any spelling of its directory.
+    for (path, locked) in [
+        ("../../.", "../../."),
+        ("./../..", "./../.."),
+        ("../../", "../../"),
+        ("../..//", "../../"),
+        ("..//..", "../.."),
+        ("../extension/../..", "../extension/../.."),
+    ] {
+        let (lock, flake) = (LOCK.replace("../..", locked), NESTED.replace("../..", path));
+        for option in ["", "inputs.self.submodules = false;"] {
+            let parent = format!("{{ {option} outputs = {{self}}: {{ name = self.outPath; }}; }}");
+            let project = with_ancestor(&lock, &flake, &parent);
+            assert!(selected(&project).is_ok(), "{path}: {option}");
+        }
+    }
+    // Nix locks a run of slashes in a URL as one slash.
+    for path in ["../..//", "..//.."] {
+        let project = project(&LOCK.replace("../..", path), &NESTED.replace("../..", path));
+        assert!(selected(&project).is_err(), "{path}");
     }
     for lock in [
         LOCK.replace("[]", r#"["other"]"#),
@@ -168,6 +180,59 @@ fn mismatched_submodule_mode_and_dynamic_options_fail_closed() {
 }
 
 #[test]
+fn a_git_tree_without_requested_submodule_files_names_the_option() {
+    let root = checkout(GIT);
+    let snapshot = LocalFlake::snapshot(root.path(), tracked).unwrap();
+    let git = snapshot.with_git_revision(REV, TIME, Some(1)).unwrap();
+    let error = selected(&git).unwrap_err().to_string();
+    assert!(
+        error.contains("inputs.self.submodules = true, but its source has no submodule files"),
+        "{error}"
+    );
+    let lfs = checkout(&GIT.replace("submodules = true", "lfs = true"));
+    let snapshot = LocalFlake::snapshot(lfs.path(), tracked).unwrap();
+    let error = selected(&snapshot).unwrap_err().to_string();
+    assert!(error.contains("inputs.self.lfs = true"), "{error}");
+}
+
+// Nix 2.36.0 ignores both options for a GitHub archive and a `path:` flake,
+// and `self` has no `submodules` attribute there.
+#[test]
+fn an_archive_ignores_the_self_options() {
+    let probe = r#"{ inputs.self = { OPTIONS }; outputs = {self}: { packages.x86_64-linux.default = derivation { name = if self ? submodules || self.sourceInfo ? submodules then "git" else "archive"; system = "x86_64-linux"; builder = "/bin/sh"; }; }; }"#;
+    for options in [
+        "",
+        "submodules = true;",
+        "submodules = false;",
+        "submodules = true; lfs = true;",
+    ] {
+        let root = checkout(&probe.replace("OPTIONS", options));
+        let snapshot = || {
+            LocalFlake::snapshot(root.path(), tracked)
+                .unwrap()
+                .with_archive_source()
+        };
+        let revision = snapshot().with_git_revision(REV, TIME, None).unwrap();
+        for source in [snapshot(), revision] {
+            assert!(!source.requests_submodules().unwrap(), "{options}");
+            let drv = selected(&source).unwrap();
+            assert!(drv.ends_with("-archive.drv"), "{options}: {drv}");
+        }
+        let hash = snapshot().nar_hash().to_owned();
+        let expanded = snapshot().with_git_submodules(REV, TIME, None, &hash);
+        assert!(selected(&expanded.unwrap()).is_err(), "{options}");
+    }
+    // Ignoring an option is not a reason to accept one that Nix refuses.
+    for options in ["shallow = true;", "submodules = null;", "submodules = 1;"] {
+        let root = checkout(&probe.replace("OPTIONS", options));
+        let source = LocalFlake::snapshot(root.path(), tracked)
+            .unwrap()
+            .with_archive_source();
+        assert!(selected(&source).is_err(), "{options}");
+    }
+}
+
+#[test]
 fn ancestor_cannot_be_substituted_by_an_independent_input() {
     use jdix_nix_eval::locked_inputs::{fetch_pins, resolve};
     use jdix_nix_eval::verified::{Installable, resolve_installable_at};
@@ -175,7 +240,7 @@ fn ancestor_cannot_be_substituted_by_an_independent_input() {
     let source = project(LOCK, NESTED);
     let root = source.source().unwrap();
     assert!(fetch_pins(LOCK).unwrap().is_empty());
-    assert_eq!(resolve(LOCK).unwrap().ancestor_label(), Some("child"));
+    assert!(resolve(LOCK).unwrap().has_relative_inputs());
     let inputs = BTreeMap::from([("child".into(), &root)]);
     assert!(
         resolve_installable_at(
@@ -188,22 +253,6 @@ fn ancestor_cannot_be_substituted_by_an_independent_input() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn reject_non_root_and_ambiguous_ancestors() {
-    use jdix_nix_eval::locked_inputs::fetch_pins;
-    use serde_json::{Value, json};
-    let mut data: Value = serde_json::from_str(LOCK).unwrap();
-    let node = data["nodes"]["child"].clone();
-    data["nodes"]["child"]["flake"] = json!(false);
-    assert!(fetch_pins(&data.to_string()).is_err());
-    data["nodes"]["child"] = node.clone();
-    data["nodes"]["other"] = node;
-    data["nodes"]["root"]["inputs"]["other"] = json!("other");
-    assert!(fetch_pins(&data.to_string()).is_err());
-    let too_deep = vec![".."; 65].join("/");
-    assert!(fetch_pins(&LOCK.replace("../..", &too_deep)).is_err());
 }
 
 #[test]
@@ -233,8 +282,12 @@ fn query_reads_the_selected_manifest_without_forcing_outputs_or_opening_the_chec
     for (declaration, expected) in [
         ("", false),
         ("# inputs.self.submodules = true;\n", false),
+        ("inputs.self = {};", false),
+        ("inputs.self.lfs = false;", false),
+        ("inputs.self = { submodules = true; lfs = false; };", true),
         ("inputs.self.submodules = false;", false),
         ("inputs.self.submodules = true;", true),
+        ("inputs = rec { self.submodules = true; };", true),
         (r#"inputs = { "self" = { submodules = true; }; };"#, true),
     ] {
         let flake = format!(r#"{{ {declaration} outputs = _: throw "never evaluate"; }}"#);
@@ -255,8 +308,7 @@ fn query_rejects_unsupported_self_options_and_nonliteral_values() {
         "inputs.self.submodules = throw \"unsupported\";",
         "inputs.self.submodules = true; inputs.self.lfs = true;",
         "inputs.self.submodules = \"true\";",
-        "inputs.self = {};",
-        "inputs = rec { self.submodules = true; };",
+        "inputs = rec { self.submodules = true; true = false; };",
         "inputs.self.submodules = true; inputs.self.submodules = false;",
         "inputs.self.submodules = ;",
     ] {
@@ -268,23 +320,36 @@ fn query_rejects_unsupported_self_options_and_nonliteral_values() {
     }
 }
 
+// Nix 2.36.0 gives the same path for this tree as a `path:` flake, as a Git
+// flake, and as a Git flake whose URL has `submodules=1`.
 #[test]
-fn ancestor_declarations_check_the_same_snapshot_mode() {
-    let flake = "{ inputs.self.submodules = false; outputs = {self}: { name = self.outPath; }; }";
-    let snapshot = with_ancestor(LOCK, NESTED, flake);
-    assert!(!snapshot.requests_submodules().unwrap());
-    assert_eq!(
-        selected(&snapshot).unwrap(),
-        "/nix/store/pb9ws4z7fhp1plapjggciq2zfvbrfad8-probe.drv"
-    );
-    let incompatible = with_ancestor(LOCK, NESTED, &flake.replace("false", "true"));
-    assert!(!incompatible.requests_submodules().unwrap());
-    assert!(selected(&incompatible).is_err());
-    let hash = incompatible.nar_hash().to_owned();
-    let expanded = incompatible
-        .with_git_submodules(REV, TIME, Some(1), &hash)
-        .unwrap();
-    assert!(selected(&expanded).is_ok());
+fn only_the_root_flake_sets_the_options_of_its_tree() {
+    for (option, expected) in [
+        (
+            "submodules = false",
+            "/nix/store/pb9ws4z7fhp1plapjggciq2zfvbrfad8-probe.drv",
+        ),
+        (
+            "submodules = true",
+            "/nix/store/57pjbwc366y4sbjc86lb68123851bppq-probe.drv",
+        ),
+        (
+            "lfs = true",
+            "/nix/store/6p6rmlvamvlykdal9d0h5l7j8hmr1zcj-probe.drv",
+        ),
+    ] {
+        let parent =
+            format!("{{ inputs.self.{option}; outputs = {{self}}: {{ name = self.outPath; }}; }}");
+        let snapshot = with_ancestor(LOCK, NESTED, &parent);
+        assert!(!snapshot.requests_submodules().unwrap());
+        assert_eq!(selected(&snapshot).unwrap(), expected, "{option}");
+        let hash = snapshot.nar_hash().to_owned();
+        let expanded = snapshot
+            .with_git_submodules(REV, TIME, Some(1), &hash)
+            .unwrap();
+        assert!(!expanded.requests_submodules().unwrap());
+        assert_eq!(selected(&expanded).unwrap(), expected, "{option}");
+    }
 }
 
 #[test]

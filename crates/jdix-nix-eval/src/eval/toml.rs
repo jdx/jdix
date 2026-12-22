@@ -8,7 +8,9 @@ use toml_parser::{Source, lexer::TokenKind};
 // DeTable buffers tokens and parse events before building its tree. A large
 // Cargo.lock has long strings, while an array like [0,0,...] can produce
 // one token per byte. Cap the buffered input separately, including trivia.
-// zed's 514,107-byte Cargo.lock has 107,484 tokens.
+// zed's 514,107-byte Cargo.lock has 107,484 tokens. A profile that reads
+// documents over 1 MiB allows one token per four of its bytes. nixpkgs'
+// Typst catalog has 6.4 bytes per token.
 const MAX_TOML_TOKENS: usize = 256 * 1024;
 
 const INVALID: Error = Error::Type("valid TOML document");
@@ -35,11 +37,12 @@ impl<'a> Eval<'a> {
         let mut stack = Vec::new();
         let mut dots = 0;
         let mut last = None;
+        let max_tokens = MAX_TOML_TOKENS.max(self.toml_bytes / 4);
         let source = Source::new(text);
         for (index, token) in source.lex().enumerate() {
             self.charge(128)?;
             let kind = token.kind();
-            if index >= MAX_TOML_TOKENS && kind != Eof {
+            if index >= max_tokens && kind != Eof {
                 return Err(Error::Limit);
             }
             match kind {

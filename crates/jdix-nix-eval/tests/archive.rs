@@ -21,12 +21,16 @@ mod interpolation;
 mod lexical;
 #[path = "archive/lexical_reads.rs"]
 mod lexical_reads;
+#[path = "archive/ordering.rs"]
+mod ordering;
 #[path = "archive/path.rs"]
 mod path;
 #[path = "archive/path_interpolation.rs"]
 mod path_interpolation;
 #[path = "archive/positions.rs"]
 mod positions;
+#[path = "archive/scoped_import.rs"]
+mod scoped_import;
 #[path = "archive/toml.rs"]
 mod toml;
 
@@ -333,9 +337,11 @@ fn appended_names_over_255_bytes_stay_lexical_as_in_nix_2_36() {
         ),
         Ok(Value::Bool(true))
     );
-    // A parent component still never leaves the tree.
-    let refused = r#"./. + "/${l}/../..""#;
-    assert_eq!(eval(refused), Err(Error::InvalidSourcePath), "{refused}");
+    // A parent component that leaves the tree gives the store directory.
+    assert_eq!(
+        eval(r#"./. + "/${l}/../.." == dirOf ./."#),
+        Ok(Value::Bool(true))
+    );
     // A short suffix can extend the base's own name past 255 bytes.
     assert_eq!(
         eval(
@@ -515,6 +521,54 @@ fn archive_ancestors_are_lexical_paths_up_to_the_filesystem_root() {
         Nix2_36.evaluate_archive(expr, &source),
         Ok(Value::Bool(true))
     );
+}
+
+#[test]
+fn parent_joins_above_the_archive_root_match_dir_of() {
+    // Nix 2.36.0 on a flake source with a .gitignore in its root and lib.
+    const PIN: &str = "sha256-+FCMtDHKxkzDmERBkTaMwNujPQ4TJ4InZ16/oYdUG4U=";
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, ".gitignore", b"result\n");
+    entry(&mut nar, "lib", b"directory");
+    file(&mut nar, ".gitignore", b"target\n");
+    file(&mut nar, "n", b"42");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    let expr = r#"
+      let
+        up = n: p: if n == 0 then p else up (n - 1) (p + "/..");
+        # As poetry2nix's findGitIgnores collects them.
+        walk = path:
+          (if builtins.pathExists path && toString path != "/"
+              && !(builtins.pathExists (path + "/.git"))
+            then walk (path + "/..") else [ ])
+          ++ (if builtins.pathExists (path + "/.gitignore")
+            then [ (path + "/.gitignore") ] else [ ]);
+      in map (n: toString (up n ./lib)) [ 2 3 4 5 ] == [ "/nix/store" "/nix" "/" "/" ]
+        && map (n: builtins.pathExists (up n ./lib)) [ 0 1 2 3 4 5 ]
+          == [ true true true false true true ]
+        && builtins.isPath (up 2 ./lib)
+        && !(builtins.hasContext (toString (up 2 ./lib)))
+        && ./. + "/.." == dirOf ./.
+        && ./. + "/../.." == dirOf (dirOf ./.)
+        && toString (./lib + "/../../x") == "/nix/store/x"
+        && !(builtins.pathExists (./lib + "/../../../../etc/passwd"))
+        && walk ./lib == [ ./.gitignore ./lib/.gitignore ]
+    "#;
+    assert_eq!(eval(expr), Ok(Value::Bool(true)));
+    // The result cannot open a file, copy one or test another store path.
+    for expr in [
+        r#"import (./. + "/../../../etc/passwd")"#,
+        r#"builtins.readFile (./lib + "/../../../../etc/passwd")"#,
+        r#"builtins.readDir (./. + "/..")"#,
+        r#""${./. + "/.."}""#,
+        r#"builtins.path { path = ./. + "/.."; }"#,
+        r#"builtins.pathExists (./. + "/../00000000000000000000000000000000-other")"#,
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
 }
 
 #[test]

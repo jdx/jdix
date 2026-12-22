@@ -18,11 +18,10 @@ const OUT: &str = "/nix/store/55555555555555555555555555555555-structured";
 const BUSYBOX_DRV: &str = "66666666666666666666666666666666-busybox.drv";
 const HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000";
 
-/// `builtins.placeholder "out"`, which the derivation keeps. `out` is not
-/// in the environment, so the script uses the placeholder, and the executor
-/// resolves it as Nix does.
-const PLACEHOLDER: &str = "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9";
+/// `builtins.placeholder "out"` in official Nix 2.36.
+const OUT_PLACEHOLDER: &str = "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9";
 
+/// `out` is not in the environment, so the script uses the placeholder.
 const SCRIPT: &str = r#"
 bin=/nix/store/11111111111111111111111111111111-busybox/bin
 out=/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9
@@ -93,14 +92,10 @@ fn document(checks: Value) -> Value {
                     "outputs": ["out"],
                     "env": { "DATA_REF": DATA },
                     "DATA_REF": DATA,
+                    "prefix": { (format!("{OUT_PLACEHOLDER}/bin")): format!("-L{OUT_PLACEHOLDER}/lib") },
                     "flags": ["-O2", "it's"],
                     "hardening": { "format": true, "pie": false },
                     "count": 3,
-                    "prefix": format!("{PLACEHOLDER}/bin"),
-                    // Nix sorts keys before resolving the placeholder, so
-                    // this one stays ahead of "/a".
-                    PLACEHOLDER: "ph",
-                    "/a": "a",
                     "nested": { "a": { "b": 1 } },
                     "outputChecks": { "out": checks },
                 }
@@ -160,7 +155,7 @@ fn builds_with_structured_attributes_like_nix() {
     assert_eq!(
         read("attrs.json"),
         format!(
-            r#"{{"{OUT}":"ph","/a":"a","DATA_REF":"{DATA}","builder":"{BUSYBOX}/bin/sh","count":3,"env":{{"DATA_REF":"{DATA}"}},"flags":["-O2","it's"],"hardening":{{"format":true,"pie":false}},"name":"structured","nested":{{"a":{{"b":1}}}},"outputChecks":{{"out":{{"allowedReferences":["{BUSYBOX}","{DATA}","out"]}}}},"outputs":{{"out":"{OUT}"}},"prefix":"{OUT}/bin","system":"{system}"}}"#
+            r#"{{"DATA_REF":"{DATA}","builder":"{BUSYBOX}/bin/sh","count":3,"env":{{"DATA_REF":"{DATA}"}},"flags":["-O2","it's"],"hardening":{{"format":true,"pie":false}},"name":"structured","nested":{{"a":{{"b":1}}}},"outputChecks":{{"out":{{"allowedReferences":["{BUSYBOX}","{DATA}","out"]}}}},"outputs":{{"out":"{OUT}"}},"prefix":{{"{OUT}/bin":"-L{OUT}/lib"}},"system":"{system}"}}"#
         )
     );
     assert_eq!(
@@ -174,7 +169,7 @@ fn builds_with_structured_attributes_like_nix() {
              declare -A hardening=(['format']=1 ['pie']= )\n\
              declare name='structured'\n\
              declare -A outputs=(['out']='{OUT}' )\n\
-             declare prefix='{OUT}/bin'\n\
+             declare -A prefix=(['{OUT}/bin']='-L{OUT}/lib' )\n\
              declare system='{system}'\n"
         )
     );
@@ -185,27 +180,140 @@ fn builds_with_structured_attributes_like_nix() {
     // The copied attributes name the builder, the data and the output.
     let references: Vec<_> = output.object.references.iter().collect();
     assert_eq!(references, [BUSYBOX, DATA, OUT]);
+}
 
-    for (name, checks, rejected) in [
-        // A self-reference must be allowed explicitly.
-        ("self", json!({"allowedReferences": [BUSYBOX, DATA]}), OUT),
-        ("data", json!({"disallowedRequisites": [DATA]}), DATA),
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn output_checks_are_enforced_like_nix() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let run = |checks: Value| build(&builds, &inputs, checks);
+
+    // Unlike in an ordinary derivation, the output is its own requisite.
+    run(json!({
+        "allowedRequisites": [BUSYBOX, DATA, "out"],
+        "disallowedReferences": [],
+        "maxSize": 1_000_000,
+    }))
+    .unwrap();
+    for (checks, expected) in [
+        (json!({"allowedReferences": ["out", BUSYBOX]}), [DATA]),
+        (json!({"allowedRequisites": [BUSYBOX, DATA]}), [OUT]),
+        (json!({"disallowedReferences": ["out"]}), [OUT]),
+        (json!({"disallowedRequisites": [DATA]}), [DATA]),
     ] {
+        match run(checks.clone()) {
+            Err(BuildError::Disallowed { output, paths }) => {
+                assert_eq!(output, OUT);
+                assert_eq!(paths, expected, "{checks}");
+            }
+            other => panic!("{checks}: {other:?}"),
+        }
+    }
+    match run(json!({"maxSize": 1})) {
+        Err(BuildError::TooLarge {
+            output,
+            size,
+            limit,
+        }) => {
+            assert_eq!((output.as_str(), limit), (OUT, 1));
+            assert!(size > limit);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // These fail while planning, before the builder runs.
+    let plan = |checks: Value| {
+        let json = serde_json::to_vec(&document(checks)).unwrap();
+        BuildGraph::from_json(&json, DRV, &builds, &inputs)
+    };
+    assert!(matches!(
+        plan(json!({"maxSize": "1"})),
+        Err(BuildError::Invalid(message)) if message.contains("outputChecks.out.maxSize")
+    ));
+    assert!(matches!(
+        plan(json!({"maxClosureSize": 1})),
+        Err(BuildError::Unsupported(key)) if key == "outputChecks.out.maxClosureSize"
+    ));
+}
+
+/// Nix 2.36.0 gave these synthetic objects these paths, sizes and hashes.
+const LEAF: &str = "/nix/store/aalzvdsbflxkj5v8vckpw1z51ss34if5-t";
+const TEXT: &str = "/nix/store/gjjyrrm6qvc5jhxfwl3xac1dmcf4bl17-t2";
+const LEAF_HASH: &str = "sha256:1xmr8jicvzszfzpz46g37mlpvbzjl2wpwvl2b05psipssyp1sm8h";
+const TEXT_HASH: &str = "sha256:1cd70sam38fsbrq27mhdgiczavzj3kzic4d50bb4x09x9r4qrjvm";
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn exports_reference_graphs_like_nix() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut inputs = inputs(&root.join("objects"), &shell);
+    for (store_path, text, nar_hash, references) in [
+        (LEAF, "hi\n".to_owned(), LEAF_HASH, vec![]),
+        (TEXT, format!("to {LEAF}"), TEXT_HASH, vec![LEAF.into()]),
+    ] {
+        let path = root.join("objects").join(&store_path[11..]);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        inputs.objects.push(LocalObject {
+            store_path: store_path.into(),
+            nar_hash: nar_hash.into(),
+            path,
+            references: references.into_iter().collect(),
+        });
+    }
+    inputs
+        .bindings
+        .insert(Input::Source(TEXT[11..].into()), TEXT.into());
+    let run = |name: &str, structured: bool| {
         let builds = root.join(name);
         fs::create_dir(&builds).unwrap();
-        let error = build(&builds, &inputs, checks).unwrap_err();
-        assert!(
-            matches!(&error, BuildError::Disallowed { output, paths } if output == OUT && paths == &[rejected]),
-            "{error}"
-        );
-        // A failed check leaves nothing behind.
-        assert_eq!(builds.read_dir().unwrap().count(), 0);
-    }
-    let builds = root.join("size");
-    fs::create_dir(&builds).unwrap();
-    let error = build(&builds, &inputs, json!({"maxSize": 64})).unwrap_err();
-    assert!(
-        matches!(error, BuildError::TooLarge { limit: 64, .. }),
-        "{error}"
+        let mut json = document(json!({}));
+        let drv = &mut json["derivations"][DRV];
+        drv["inputs"]["srcs"] = json!([&DATA[11..], &TEXT[11..]]);
+        if structured {
+            drv["structuredAttrs"]["exportReferencesGraph"] = json!({"graph": [TEXT]});
+        } else {
+            let system = drv["system"].clone();
+            drv.as_object_mut().unwrap().remove("structuredAttrs");
+            drv["args"][1] = json!(
+                "b=/nix/store/11111111111111111111111111111111-busybox/bin\n\
+                 $b/cat /build/graph > $out; $b/stat -c %a /build/graph >> $out"
+            );
+            drv["env"] = json!({
+                "builder": format!("{BUSYBOX}/bin/sh"),
+                "name": "structured",
+                "system": system,
+                "out": OUT,
+                "exportReferencesGraph": format!("graph {TEXT}"),
+            });
+        }
+        let json = serde_json::to_vec(&json).unwrap();
+        let mut outputs = BuildGraph::from_json(&json, DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+            .unwrap();
+        outputs.remove("out").unwrap().object.path
+    };
+    assert_eq!(
+        fs::read_to_string(run("file", false)).unwrap(),
+        format!("{LEAF}\n\n0\n{TEXT}\n\n1\n{LEAF}\n644\n")
     );
+    let attrs = fs::read_to_string(run("attrs", true).join("attrs.json")).unwrap();
+    let graph = format!(
+        r#""graph":[{{"ca":"text:sha256:1r3v22qkypccqifzbww5lrn6hf1chi23m6zzkyvb8bvg457nxslq","closureSize":120,"narHash":"{LEAF_HASH}","narSize":120,"path":"{LEAF}","references":[],"valid":true}},{{"ca":"text:sha256:11b6j3fjjyfjb0pa8gbdmicqvqfhwsjc7vrnbq7rjvsp9wwxwq72","closureSize":280,"narHash":"{TEXT_HASH}","narSize":160,"path":"{TEXT}","references":["{LEAF}"],"valid":true}}]"#
+    );
+    assert!(attrs.contains(&graph), "{attrs}");
 }

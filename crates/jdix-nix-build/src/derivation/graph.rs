@@ -220,8 +220,9 @@ impl BuildGraph {
         // Fixed outputs with the same name and hash have the same store path,
         // whatever their URLs. Realize each path once and let the other
         // derivations alias that node. Prefer a supported fetcher whose
-        // mirrors list, if any, is bound, other than a fallback, then any
-        // supported fetcher.
+        // mirrors list or src, if any, is available. As in a closure plan, take
+        // a direct fetcher over one that reads a lockfile from a src, and a
+        // fallback last.
         let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, recipe) in &drvs {
             if let Recipe::Fixed(fixed) = recipe {
@@ -245,14 +246,16 @@ impl BuildGraph {
             // pick one whose inputs are all bound.
             let bound = |name: &String| {
                 matches!(&drvs[name], Recipe::Fixed(f)
-                    if f.required_input().is_none_or(|(input, _)| inputs.bindings.contains_key(input)))
+                    if f.required_inputs().iter().all(|(input, _)| inputs.bindings.contains_key(input)))
             };
-            let fallback = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fallback());
+            let rank = |name: &&String| match &drvs[*name] {
+                Recipe::Fixed(fixed) => (fixed.fallback(), fixed.reads_src()),
+                Recipe::Build(_) => unreachable!("grouped as a fixed output"),
+            };
             let canonical = names
                 .iter()
                 .find(|n| preferred.contains(*n))
-                .or_else(|| names.iter().find(|n| ready(n) && !fallback(n)))
-                .or_else(|| names.iter().find(|n| ready(n)))
+                .or_else(|| names.iter().filter(|n| ready(n)).min_by_key(rank))
                 .or_else(|| names.iter().find(|n| bound(n)))
                 .unwrap_or(&names[0])
                 .clone();
@@ -377,6 +380,8 @@ impl BuildGraph {
         let mut visiting = BTreeSet::new();
         let mut complete = BTreeSet::new();
         let mut order = Vec::new();
+        // The sources of fixed outputs that are neither bound nor in the graph.
+        let mut unstaged = BTreeSet::new();
         // The kept outputs each node can hand its consumers: those in its
         // input closure, its own, and any a local dependency can hand it.
         // Only kept paths matter, which keeps these sets small.
@@ -424,8 +429,8 @@ impl BuildGraph {
                 Recipe::Build(drv) => drv,
                 Recipe::Fixed(fixed) => {
                     // A fixed output never runs its builder, so none of its
-                    // inputs are mounted or built, except a single input read
-                    // natively (a mirrors list or cargo-vendor-staging src).
+                    // inputs are mounted or built, except the ones read natively
+                    // (a mirrors list or a dependency fetcher's sources).
                     // Bound inputs count as used.
                     used.extend(
                         fixed
@@ -434,8 +439,8 @@ impl BuildGraph {
                             .filter(|input| leaf_names.contains_key(input))
                             .cloned(),
                     );
-                    pending.push((name, true));
-                    if let Some((input, expected)) = fixed.required_input() {
+                    pending.push((name.clone(), true));
+                    for (input, expected) in fixed.required_inputs() {
                         if leaf_names.get(input).copied() == Some(expected) {
                             // Bound leaf input.
                         } else if let Input::Output { drv, output } = input
@@ -448,8 +453,16 @@ impl BuildGraph {
                                 reached_aliases.insert(alias);
                             }
                             pending.push((resolve(drv), false));
-                        } else {
+                        } else if leaf_names.contains_key(input)
+                            || matches!(input, Input::Output { drv, .. } if drvs.contains_key(&resolve(drv)))
+                        {
+                            return Err(Invalid(format!("unexpected graph input {input:?}")));
+                        } else if !fixed.reads_src() {
                             return Err(Invalid(format!("missing graph input {input:?}")));
+                        } else {
+                            // Only the native download reads a src, and fails
+                            // without it. The binary cache may have the output.
+                            unstaged.insert((name.clone(), input.clone()));
                         }
                     }
                     continue;
@@ -537,14 +550,19 @@ impl BuildGraph {
             ));
         }
         let mut nodes = Vec::new();
+        let mut pool = pool;
         for name in order {
             let recipe = drvs.remove(&name).unwrap();
+            if let Recipe::Build(drv) = &recipe {
+                pool.add_input_addressed(drv.outputs.values().map(|o| o.path.clone()));
+            }
             let edges = match &recipe {
                 Recipe::Build(drv) => drv.inputs.required()?,
                 Recipe::Fixed(fixed) => fixed
-                    .required_input()
-                    .map(|(input, _)| input.clone())
+                    .required_inputs()
                     .into_iter()
+                    .map(|(input, _)| input.clone())
+                    .filter(|input| !unstaged.contains(&(name.clone(), input.clone())))
                     .collect(),
             };
             let kept = kept.remove(&name).unwrap_or_default();
@@ -581,6 +599,15 @@ impl BuildGraph {
         self.pool.check_pinned(&pinned_outputs)?;
         self.pinned_outputs = pinned_outputs;
         Ok(self)
+    }
+
+    /// Record outputs of input-addressed derivations outside the graph, by
+    /// base name. An exported reference graph with structured attributes
+    /// tells them apart from content-addressed objects.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_input_addressed(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.pool.add_input_addressed(names);
+        self
     }
 
     /// Each local .drv key appears once, with the requested root last.
@@ -790,12 +817,15 @@ impl BuildGraph {
                     let path = self.leaves.get(key).unwrap_or_else(|| &built[key]);
                     (key.clone(), path.clone())
                 })
-                .collect();
+                .collect::<BTreeMap<_, _>>();
             let (outputs, source) = match &node.recipe {
                 Recipe::Fixed(fixed) => {
+                    // The pool may hold an object staged for another node, which
+                    // is not this one's input.
+                    let inputs = pool.only(bindings.values())?;
                     let (output, source) = fixed.realize(
                         &self.builds,
-                        &pool,
+                        &inputs,
                         fetcher.as_deref_mut(),
                         &mut cache.fixed,
                     )?;

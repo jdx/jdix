@@ -8,7 +8,10 @@
 //! checksum from `Cargo.lock`. The caller then checks the entire staging
 //! directory's NAR hash against the derivation's pinned `outputHash`.
 
-use super::{Hash, Json, Kind, Method, Recipe, STORE, check_name, file_digest, set_mode};
+use super::{
+    Hash, Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, file_digest,
+    set_mode, source_input,
+};
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
@@ -47,10 +50,10 @@ const MAX_CRATES: usize = 10_000;
 /// A bound `src` input and optional `cargoRoot` for `fetchCargoVendor` staging.
 #[derive(Clone, Debug)]
 pub(super) struct CargoVendorStaging {
-    /// Declared input (`Input::Source` or `Input::Output`) providing `src`.
-    pub(super) src_input: Input,
-    /// Store base name of `src` (`<hash>-<name>`).
-    pub(super) src_name: String,
+    /// Declared input providing `src`.
+    pub(super) src: SourceInput,
+    /// The clean relative directory below that input, if `src` names one.
+    pub(super) src_dir: Option<String>,
     /// Optional clean relative subdirectory inside `src`.
     pub(super) cargo_root: Option<String>,
 }
@@ -159,33 +162,7 @@ pub(super) fn recipe(
     if flag("doCheck")? || flag("doInstallCheck")? {
         return Err("cargo-vendor-staging doCheck/doInstallCheck is unsupported".into());
     }
-    for key in [
-        "srcs",
-        "sourceRoot",
-        "patches",
-        "preUnpack",
-        "unpackPhase",
-        "postUnpack",
-        "unpackCmd",
-        "prePatch",
-        "patchPhase",
-        "postPatch",
-        "preBuild",
-        "postBuild",
-        "preConfigure",
-        "configurePhase",
-        "postConfigure",
-        "preInstall",
-        "installPhase",
-        "postInstall",
-        "preFixup",
-        "fixupPhase",
-        "postFixup",
-        "prePhases",
-        "postPhases",
-        "phases",
-        "passAsFile",
-    ] {
+    for key in STDENV_HOOKS {
         must_be_empty(key)?;
     }
     match attrs.get("env") {
@@ -197,36 +174,27 @@ pub(super) fn recipe(
         return Err("custom cargo-vendor-staging env is unsupported".into());
     }
 
-    let src = string("src")?;
-    let src_name = src
+    // `src` may be a directory inside a store object, as with
+    // `src = "${finalAttrs.src}/native/nif"`.
+    let src_path = string("src")?;
+    let (object, src_dir) = match src_path
         .strip_prefix(STORE)
-        .filter(|name| check_name(name).is_ok())
-        .ok_or("cargo-vendor-staging requires src among the inputs")?;
-    let source = Input::Source(src_name.to_owned());
-    let src_input = if inputs.contains(&source) {
-        source
-    } else {
-        inputs
-            .iter()
-            .find(|input| {
-                matches!(input, Input::Output { .. })
-                    && input_outputs.get(*input).map(String::as_str) == Some(src_name)
-            })
-            .cloned()
-            .ok_or("cargo-vendor-staging requires src among the inputs")?
+        .and_then(|rest| rest.split_once('/'))
+    {
+        None => (src_path, None),
+        Some((name, dir)) if is_clean_relative(dir) => {
+            (&src_path[..STORE.len() + name.len()], Some(dir.to_owned()))
+        }
+        Some(_) => return Err(format!("unsupported cargo-vendor-staging src {src_path}")),
     };
+    let src = source_input(object, inputs, input_outputs)
+        .ok_or("cargo-vendor-staging requires src among the inputs")?;
 
     let cargo_root = match string("cargoRoot")? {
         "" | "." => None,
         root => {
             let trimmed = root.trim_end_matches('/');
-            if trimmed.is_empty()
-                || trimmed.starts_with('/')
-                || trimmed.contains(['\\', '\0'])
-                || trimmed
-                    .split('/')
-                    .any(|part| matches!(part, "" | "." | ".."))
-            {
+            if !is_clean_relative(trimmed) {
                 return Err(format!("unsupported cargoRoot {root}"));
             }
             Some(trimmed.to_owned())
@@ -237,12 +205,17 @@ pub(super) fn recipe(
         urls: Vec::new(),
         mirrors: None,
         kind: Kind::CargoVendorStaging(CargoVendorStaging {
-            src_input,
-            src_name: src_name.to_owned(),
+            src,
+            src_dir,
             cargo_root,
         }),
         fallback: false,
     })
+}
+
+/// Whether `path` is relative and names every directory on the way plainly.
+fn is_clean_relative(path: &str) -> bool {
+    !path.contains(['\\', '\0']) && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 /// Realize a `fetchCargoVendor` staging directory under `out_path`.
@@ -257,10 +230,10 @@ pub(super) fn realize(
         drv: drv.to_owned(),
         reason,
     };
-    let object = pool.get(&staging.src_name).ok_or_else(|| {
+    let object = pool.get(&staging.src.name).ok_or_else(|| {
         Invalid(format!(
             "missing cargo-vendor src {STORE}{}",
-            staging.src_name
+            staging.src.name
         ))
     })?;
     let src_meta = fs::symlink_metadata(&object.path)?;
@@ -270,7 +243,12 @@ pub(super) fn realize(
         )));
     }
 
-    let lock_path = resolve_lock_path(&object.path, staging.cargo_root.as_deref(), drv)?;
+    let lock_path = resolve_lock_path(
+        &object.path,
+        staging.src_dir.as_deref(),
+        staging.cargo_root.as_deref(),
+        drv,
+    )?;
     let mut lock_bytes = Vec::new();
     fs::File::open(&lock_path)?
         .take(MAX_CARGO_LOCK + 1)
@@ -348,24 +326,27 @@ pub(super) fn realize(
     Ok(())
 }
 
-/// Resolve `<src>[/<cargo_root>]/Cargo.lock` without following symlinks.
+/// Resolve `<object>[/<src_dir>][/<cargo_root>]/Cargo.lock` without following
+/// symlinks below the object.
 fn resolve_lock_path(
-    src: &Path,
+    object: &Path,
+    src_dir: Option<&str>,
     cargo_root: Option<&str>,
     drv: &str,
 ) -> Result<PathBuf, BuildError> {
-    let mut dir = src.to_path_buf();
-    if let Some(root) = cargo_root {
-        for part in root.split('/') {
+    let mut dir = object.to_path_buf();
+    for (what, path) in [("src directory", src_dir), ("cargoRoot", cargo_root)] {
+        let Some(path) = path else { continue };
+        for part in path.split('/') {
             dir.push(part);
             let meta = fs::symlink_metadata(&dir).map_err(|err| BuildError::Fixed {
                 drv: drv.to_owned(),
-                reason: format!("missing cargoRoot {root}: {err}"),
+                reason: format!("missing {what} {path}: {err}"),
             })?;
             if !meta.is_dir() {
                 return Err(BuildError::Fixed {
                     drv: drv.to_owned(),
-                    reason: format!("cargoRoot {root} is not a directory"),
+                    reason: format!("{what} {path} is not a directory"),
                 });
             }
         }

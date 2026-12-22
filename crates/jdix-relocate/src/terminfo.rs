@@ -10,12 +10,16 @@ const RESET_FILE: usize = 125;
 const ALIAS_PAD: &[u8] = b"////////";
 
 pub fn candidate(input: &Path, bytes: &[u8]) -> bool {
-    bytes.starts_with(&0x011au16.to_le_bytes())
+    is_record(input, bytes) && memmem::find(bytes, STORE).is_some()
+}
+
+/// Whether `input` is where terminfo records are and starts like one.
+pub fn is_record(input: &Path, head: &[u8]) -> bool {
+    head.starts_with(&0x011au16.to_le_bytes())
         && input
             .ancestors()
             .nth(2)
             .is_some_and(|p| p.ends_with("share/terminfo"))
-        && memmem::find(bytes, STORE).is_some()
 }
 
 /// `source` is the object's declared store path. The tree's own directory

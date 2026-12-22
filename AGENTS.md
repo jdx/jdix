@@ -15,6 +15,8 @@ Keep changes focused and testable. No external PRs.
 - Each provider handles its own version semantics and solves an entire explicit group.
   Honor explicit selections and compatible locks. An unsupported package can be
   skipped. A failed verification, network request or locked install must fail closed.
+  A failed download of a locked flake input stops evaluation only if that input is
+  needed. A hash mismatch always stops it.
 - Keep upstream identities separate from local transformed outputs. Use full hashes
   and immutable source identities. No credentials or machine-local paths in locks.
   Never collect system packages or modify a user's profiles during private installs.
@@ -36,6 +38,11 @@ Keep changes focused and testable. No external PRs.
   internals, stop, do not use it, and tell the maintainer which file it was and which
   jdix code you were working on. Do not quote it anywhere. Include this rule in
   subagent prompts.
+  A hook refuses common ways to fetch such source, but it can't catch them all. Don't
+  look for a way around it. Before a merge, run mise run policy:scan on the machine
+  that holds the session transcripts. It picks transcripts that name the branch, so
+  check that its list has the sessions behind the change, or pass their files. It adds
+  their subagents either way. If it reports content, hold the merge and tell the maintainer.
 
 ## Development
 

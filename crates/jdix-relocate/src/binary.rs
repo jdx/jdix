@@ -1,18 +1,27 @@
 #[cfg(any(target_os = "macos", feature = "fuzzing", test))]
 pub(crate) mod adhoc;
 mod archive;
+mod beam;
 mod jimage;
+mod ocaml;
+pub(crate) mod phar;
 pub(crate) mod python;
+mod split;
+mod zipapp;
 pub(crate) mod zsh;
 
 use crate::{
     Report, invalid,
     paths::{self, Paths},
+    source::{Ranges, Source},
     unsupported,
 };
-use object::read::elf::{Dyn, FileHeader, ProgramHeader};
+use memchr::memmem;
+use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
-use object::{LittleEndian, elf, macho};
+use object::{LittleEndian, elf, macho, pod};
+use std::borrow::Cow;
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -20,7 +29,7 @@ use std::path::Path;
 /// be signed before publication.
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
-    rewrite_file(bytes, paths, report, || Ok(None))
+    Ok(rewrite_file(bytes, paths, report, || Ok(None))?.sign)
 }
 
 /// Rewrite one file read whole, then record the relocated hash of a checked
@@ -29,15 +38,27 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
 /// file that is also one is refused if anything changed, whatever its
 /// leading bytes made of it. The kind comes from the original bytes, which
-/// a rewrite could make look like an archive.
+/// a rewrite could make look like an archive. Only a script before a ZIP is
+/// outside its checksums ([zipapp::script]).
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
     report: &mut Report,
     python_source: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
-) -> io::Result<bool> {
+) -> io::Result<Rewritten> {
     let archive = archive_in(bytes)?;
-    let Rewritten { mut changed, sign } = if paths.renames_store() {
+    if archive == Some("ZIP")
+        && (paths.renames_store() || paths::next_reference(bytes, 0).is_some())
+        && let Some(end) = zipapp::script(bytes)
+    {
+        let (changed, words) = rename_text(&mut bytes[..end], paths)?;
+        report.text_files_changed += usize::from(changed);
+        return Ok(Rewritten {
+            words,
+            ..Rewritten::changed(changed)
+        });
+    }
+    let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
     } else {
         relocate(bytes, paths, report)?
@@ -47,39 +68,43 @@ pub(crate) fn rewrite_file(
         && python_source_hash(bytes, &source, paths)?
     {
         report.python_source_hashes_changed += 1;
-        changed = true;
+        rewritten.changed = true;
     }
-    if let (true, Some(kind)) = (changed, archive) {
+    if let (true, Some(kind)) = (rewritten.changed, archive) {
         return Err(stale_archive(kind));
     }
-    Ok(sign)
+    Ok(rewritten)
 }
 
 /// What a rewrite did to a file.
 #[derive(Clone, Copy, Default)]
-struct Rewritten {
+pub(crate) struct Rewritten {
     changed: bool,
     /// The file is a changed Mach-O image, to be signed before publication.
-    sign: bool,
+    pub(crate) sign: bool,
+    /// The file is a shell script with renamed words, to be written with the
+    /// modification time [RENAMED_MTIME].
+    pub(crate) words: bool,
 }
 
 impl Rewritten {
     const UNCHANGED: Self = Self {
         changed: false,
         sign: false,
+        words: false,
     };
 
     fn changed(changed: bool) -> Self {
         Self {
             changed,
-            sign: false,
+            ..Self::UNCHANGED
         }
     }
 }
 
 /// Rewrite references to the closure into the prefix's aliases.
 fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
-    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+    if is_archive(bytes) {
         let changed = archive::rewrite(bytes, paths)?;
         report.archives_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
@@ -163,18 +188,41 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
     }
-    let text = !bytes.starts_with(b"\x7fELF") && !is_macho(bytes) && is_relocatable_text(bytes);
-    if !paths.rewrite(bytes)? {
+    if archive::is_object(bytes) {
+        let changed = archive::rewrite_object(bytes, paths)?;
+        report.elf_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    if let Some(format) = ocaml::format(bytes) {
+        let changed = ocaml::rewrite(bytes, format, |string| paths.rewrite(string))?;
+        report.ocaml_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    if beam::is_module(bytes) {
+        let changed = beam::rewrite(bytes, |string| paths.rewrite(string))?;
+        report.beam_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    if let Some(changed) = phar::rewrite(bytes, paths)? {
+        report.phar_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    let text = !bytes.starts_with(b"\x7fELF")
+        && !is_macho(bytes)
+        && (is_relocatable_text(bytes) || is_nul_list(bytes));
+    let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
+    if !paths.rewrite(bytes)? && !split {
         return Ok(Rewritten::UNCHANGED);
     }
     if bytes.starts_with(b"\x7fELF") {
-        check_elf(bytes)?;
+        check_elf(&*bytes)?;
         report.elf_files_changed += 1;
     } else if is_macho(bytes) {
         check_macho(bytes)?;
         return Ok(Rewritten {
             changed: true,
             sign: true,
+            words: false,
         });
     } else if text {
         report.text_files_changed += 1;
@@ -184,6 +232,25 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         ));
     }
     Ok(Rewritten::changed(true))
+}
+
+/// Whether `bytes` is a list of strings with a NUL after each, as
+/// `printf '%s\0'` and `find -print0` write, for example for bubblewrap's
+/// `--args`. Every string is non-empty UTF-8 without control characters, and a
+/// store reference is a whole string. No format with a signature, a small
+/// integer or padding fits: those have control characters or two NULs in a row.
+fn is_nul_list(bytes: &[u8]) -> bool {
+    let list = bytes
+        .strip_suffix(b"\0")
+        .and_then(|list| std::str::from_utf8(list).ok());
+    list.is_some_and(|list| {
+        list.split('\0').all(|string| {
+            !string.is_empty()
+                && !string.contains(char::is_control)
+                && paths::next_reference(string.as_bytes(), 0)
+                    .is_none_or(|found| found == (0..string.len()))
+        })
+    })
 }
 
 /// Whether `bytes` is NUL-free UTF-8 text, or NUL-free non-UTF-8 data (such as
@@ -312,7 +379,11 @@ fn tar_header(header: &[u8; 512]) -> bool {
 /// A store directory as long as `/nix/store` changes only those bytes, so
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Mach-O signatures and the checksums of
-/// ZIP and tar archives cover the bytes.
+/// ZIP, tar and PHP archives cover the bytes.
+///
+/// A shell script may also match store paths by the directory alone, so words
+/// that name just the directory are renamed too. In any other file they stay:
+/// nothing tells a path from data there.
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
@@ -342,7 +413,15 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     {
         return Ok(rewritten);
     }
-    if !paths.rewrite(bytes)? && !walked {
+    // A PHP archive's checksums cover the bytes a rename changes.
+    if paths::next_reference(bytes, 0).is_some()
+        && let Some(changed) = phar::rewrite(bytes, paths)?
+    {
+        report.phar_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    let (renamed, words) = rename_text(bytes, paths)?;
+    if !renamed && !walked {
         return Ok(Rewritten::UNCHANGED);
     }
     if is_macho(bytes) {
@@ -350,6 +429,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         return Ok(Rewritten {
             changed: true,
             sign: true,
+            words: false,
         });
     }
     count_renamed(
@@ -357,7 +437,31 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
         report,
     )?;
-    Ok(Rewritten::changed(true))
+    Ok(Rewritten {
+        changed: true,
+        sign: false,
+        words,
+    })
+}
+
+/// Rename the references in a file and, in a store rename, the words of a
+/// shell script that name the store directory. Returns whether anything
+/// changed, and whether words did.
+fn rename_text(bytes: &mut [u8], paths: &Paths) -> io::Result<(bool, bool)> {
+    let changed = paths.rewrite(bytes)?;
+    let words = rename_script(bytes, paths);
+    Ok((changed || words, words))
+}
+
+/// Rename the words of a shell script that name the store directory. Returns
+/// whether anything changed.
+pub(crate) fn rename_script(bytes: &mut [u8], paths: &Paths) -> bool {
+    is_script(bytes) && paths.rename_words(bytes)
+}
+
+/// Whether `bytes` is text that starts with an interpreter line.
+fn is_script(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"#!") && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
 }
 
 /// Rewrite a zsh wordcode dump, or `None` if the file is not one, to be
@@ -403,7 +507,7 @@ pub(crate) fn count_renamed(
             "store reference in a 32-bit or big-endian Mach-O image",
         ));
     }
-    if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
+    if is_archive(head) {
         report.archives_changed += 1;
     } else if python_bytecode(head) {
         report.python_bytecode_changed += 1;
@@ -423,6 +527,14 @@ pub(crate) fn count_renamed(
         report.ghc_pkg_db_files_changed += 1;
     } else if jimage::is_jimage(head) {
         report.jimage_files_changed += 1;
+    } else if ocaml::is_object(head) {
+        if text() {
+            report.text_files_changed += 1;
+        } else {
+            report.ocaml_files_changed += 1;
+        }
+    } else if beam::is_module(head) {
+        report.beam_files_changed += 1;
     } else if text() {
         report.text_files_changed += 1;
     }
@@ -455,6 +567,58 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
     python_bytecode(bytes) && word(bytes, 4) == 3
 }
 
+/// The modification time of a shell script with renamed words, in seconds.
+/// The rename keeps the length, so CPython would take the timestamp cache of
+/// such a source as valid if the times were equal too, and load the old
+/// constants. Every file in a Nix store has the time 1, and so have the
+/// sources that its caches record. A cache that records this time instead is
+/// refused, see [trusted_python_bytecode].
+pub(crate) const RENAMED_MTIME: u32 = 2;
+
+/// Whether CPython would load `bytes`, a cache, next to a source written with
+/// [RENAMED_MTIME]: it is hash-based and unchecked, or records that time.
+/// Unlike [python_bytecode], this knows the header of every version that
+/// reads `__pycache__`. Before 3.7 (PEP 552) it had no flags.
+pub(crate) fn trusted_python_bytecode(bytes: &[u8]) -> bool {
+    if bytes.len() <= 16 || bytes[2..4] != *b"\r\n" {
+        return false;
+    }
+    match u16::from_le_bytes([bytes[0], bytes[1]]) {
+        3000..3392 => word(bytes, 4) == RENAMED_MTIME,
+        _ => match word(bytes, 4) {
+            0 => word(bytes, 8) == RENAMED_MTIME,
+            // No flags, but the time in an old version of PyPy.
+            flags => flags == 1 || flags == RENAMED_MTIME,
+        },
+    }
+}
+
+/// Whether the cache `bytes` can belong to a source of `size` bytes, if that
+/// is known. CPython also takes a cache that records another size as stale.
+/// Since 3.3 the size follows the time.
+pub(crate) fn matches_source_size(bytes: &[u8], size: Option<u64>) -> bool {
+    let recorded = match u16::from_le_bytes([bytes[0], bytes[1]]) {
+        3200..3392 => word(bytes, 8),
+        3392.. if word(bytes, 4) == 0 => word(bytes, 12),
+        _ => return true,
+    };
+    // It records the low 32 bits.
+    size.is_none_or(|size| size as u32 == recorded)
+}
+
+/// Whether the relocated cache `bytes` still names the store directory and
+/// CPython would load it next to a source with renamed words.
+pub(crate) fn keeps_directory(bytes: &[u8]) -> bool {
+    trusted_python_bytecode(bytes) && memmem::find(bytes, crate::shell::DIRECTORY).is_some()
+}
+
+/// [keeps_directory] for the unrelocated cache `bytes`. The copy reports why
+/// it cannot relocate one.
+pub(crate) fn will_keep_directory(bytes: &mut [u8], paths: &Paths) -> bool {
+    trusted_python_bytecode(bytes)
+        && (rename_store(bytes, paths, &mut Report::default()).is_err() || keeps_directory(bytes))
+}
+
 /// A checked hash-based file records its source's hash, and CPython
 /// recompiles and writes a new file into the tree when they differ. Record
 /// the hash of the relocated `source`. Returns whether the hash changed.
@@ -464,13 +628,17 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
 /// as their shebangs, so cached objects hold such caches. CPython ignores
 /// them, and as in Nix's store it cannot write over them in the sealed
 /// objects.
+///
+/// A cache also becomes stale if its source is a shell script as well, with
+/// words that name the store directory: they are renamed in the source, but
+/// the cache's constants do not tell such words from other strings.
 fn python_source_hash(bytes: &mut [u8], source: &[u8], paths: &Paths) -> io::Result<bool> {
     let magic = word(bytes, 0);
     if python::source_hash(magic, source) != bytes[8..16] {
         return Ok(false);
     }
     let mut relocated = source.to_vec();
-    if !paths.rewrite(&mut relocated)? {
+    if !paths.rewrite(&mut relocated)? || rename_script(&mut relocated, paths) {
         return Ok(false);
     }
     bytes[8..16].copy_from_slice(&python::source_hash(magic, &relocated));
@@ -698,25 +866,93 @@ fn check_ghc_pkg_db(bytes: &[u8]) -> io::Result<usize> {
 // Validate the program headers used by the loader even in stripped ELFs
 // without a section table. The equal-width rewrite also covers paths outside
 // these tables, including the loader's own compiled-in library directories.
-fn check_elf(bytes: &[u8]) -> io::Result<()> {
-    let malformed = |e: object::Error| invalid(e.to_string());
-    if !bytes.starts_with(b"\x7fELF\x02\x01") {
-        return Err(unsupported("expected a little-endian 64-bit ELF"));
+// Read only the tables, never a whole segment.
+fn check_elf(file: &(impl Source + ?Sized)) -> io::Result<()> {
+    match file.get(0..file.size().min(6)).as_deref() {
+        Some(b"\x7fELF\x02\x01") => check_segments::<elf::FileHeader64<LittleEndian>>(file),
+        Some(b"\x7fELF\x01\x01") => check_segments::<elf::FileHeader32<LittleEndian>>(file),
+        _ => Err(unsupported("expected a little-endian ELF")),
     }
-    let header = elf::FileHeader64::<LittleEndian>::parse(bytes).map_err(malformed)?;
+}
+
+fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
+    file: &(impl Source + ?Sized),
+) -> io::Result<()> {
+    let malformed = |e: object::Error| invalid(e.to_string());
+    let range = |offset: u64, size: u64| {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(size).ok()?)?;
+        (end <= file.size()).then_some(start..end)
+    };
+    let read = |offset, size| match size {
+        0 => Some(Cow::Borrowed(&[][..])),
+        _ => file.get(range(offset, size)?),
+    };
     let endian = LittleEndian;
-    let segments = header.program_headers(endian, bytes).map_err(malformed)?;
+    let header =
+        read(0, size_of::<Elf>() as u64).ok_or_else(|| invalid("invalid ELF header size"))?;
+    let header = Elf::parse(&*header).map_err(malformed)?;
+    // 32-bit x86 programs and libraries, as in nixpkgs' pkgsi686Linux.
+    if !header.is_class_64() && header.e_machine(endian) != elf::EM_386 {
+        return Err(unsupported("32-bit ELF for a machine other than x86"));
+    }
+    // Only [archive::rewrite_object] checks these, and it needs all the bytes.
+    if header.e_type(endian) == elf::ET_REL {
+        return Err(unsupported("unsupported ELF relocatable object"));
+    }
+    let count = match header.e_phnum(endian) {
+        // Section header zero holds a count this field cannot.
+        elf::PN_XNUM => {
+            let size = size_of::<Elf::SectionHeader>();
+            let section = (header.e_shoff(endian).into() != 0
+                && usize::from(header.e_shentsize(endian)) == size)
+                .then(|| read(header.e_shoff(endian).into(), size as u64))
+                .flatten()
+                .ok_or_else(|| invalid("invalid ELF section header"))?;
+            let (section, _) = pod::from_bytes::<Elf::SectionHeader>(&section)
+                .map_err(|()| invalid("invalid ELF section header"))?;
+            section.sh_info(endian)
+        }
+        count => count.into(),
+    };
+    let count = if header.e_phoff(endian).into() == 0 {
+        0
+    } else {
+        count
+    };
+    let size = size_of::<Elf::ProgramHeader>();
+    if count != 0 && usize::from(header.e_phentsize(endian)) != size {
+        return Err(invalid("invalid ELF program header entry size"));
+    }
+    let table = read(
+        header.e_phoff(endian).into(),
+        u64::from(count) * size as u64,
+    )
+    .ok_or_else(|| invalid("invalid ELF program header range"))?;
+    let segments = pod::slice_from_all_bytes::<Elf::ProgramHeader>(&table)
+        .map_err(|()| invalid("invalid ELF program header range"))?;
     if !segments.iter().any(|p| p.p_type(endian) == elf::PT_LOAD) {
         return Err(unsupported("ELF has no loadable segments"));
     }
     for segment in segments {
-        segment
-            .data(endian, bytes)
-            .map_err(|_| invalid("invalid ELF segment range"))?;
-        segment.interpreter(endian, bytes).map_err(malformed)?;
-        let Some(dynamic) = segment.dynamic(endian, bytes).map_err(malformed)? else {
-            continue;
+        let (offset, size) = segment.file_range(endian);
+        if size != 0 && range(offset, size).is_none() {
+            return Err(invalid("invalid ELF segment range"));
+        }
+        let data = match segment.p_type(endian) {
+            elf::PT_INTERP | elf::PT_DYNAMIC => {
+                read(offset, size).ok_or_else(|| invalid("invalid ELF segment range"))?
+            }
+            _ => continue,
         };
+        if segment.p_type(endian) == elf::PT_INTERP {
+            if !data.contains(&0) {
+                return Err(invalid("invalid ELF interpreter"));
+            }
+            continue;
+        }
+        let dynamic = pod::slice_from_all_bytes::<Elf::Dyn>(&data)
+            .map_err(|()| invalid("invalid ELF dynamic table"))?;
         let end = dynamic
             .iter()
             .position(|d| d.tag(endian) == elf::DT_NULL)
@@ -734,18 +970,93 @@ fn check_elf(bytes: &[u8]) -> io::Result<()> {
         };
         let addr = get(elf::DT_STRTAB)?;
         let size = get(elf::DT_STRSZ)?;
+        // `patchelf` can grow the table across the end of a segment into the
+        // next one. That is still one range if the next segment goes on right
+        // there, in the file and in memory. `joined` is such a range so far:
+        // its file offset, address and length, and whether it can go on.
+        let mut joined = (0_u64, 0_u64, 0_u64, false);
         let table = segments
             .iter()
             .filter(|p| p.p_type(endian) == elf::PT_LOAD)
-            .find_map(|p| p.data_range(endian, bytes, addr, size).ok().flatten())
+            .find_map(|p| {
+                let (next, file) = p.file_range(endian);
+                let next_addr: u64 = p.p_vaddr(endian).into();
+                let memory: u64 = p.p_memsz(endian).into();
+                let (mut offset, mut vaddr, mut len, whole) = joined;
+                let follows = whole
+                    && offset.checked_add(len) == Some(next)
+                    && vaddr.checked_add(len) == Some(next_addr);
+                if !follows {
+                    (offset, vaddr, len) = (next, next_addr, 0);
+                }
+                len = len.saturating_add(file.min(memory));
+                joined = (offset, vaddr, len, file == memory);
+                let skip = addr.checked_sub(vaddr)?;
+                (skip.checked_add(size)? <= len).then_some(())?;
+                Some((offset.checked_add(skip)?, size))
+            })
+            .and_then(|(offset, size)| read(offset, size))
             .ok_or_else(|| invalid("invalid ELF string table range"))?;
         let last_nul =
-            memchr::memrchr(0, table).ok_or_else(|| invalid("unterminated ELF string table"))?;
+            memchr::memrchr(0, &table).ok_or_else(|| invalid("unterminated ELF string table"))?;
         for entry in dynamic.iter().filter(|d| d.is_string(endian)) {
             if entry.val(endian) > last_nul as u64 {
                 return Err(invalid("invalid ELF dynamic string"));
             }
         }
+    }
+    Ok(())
+}
+
+/// Before relocating a static archive too large to read whole: refuse one
+/// that [archive::rewrite] would, reading its members one at a time. `first`
+/// finds its first store reference.
+pub(crate) fn check_large_archive(
+    file: &File,
+    size: u64,
+    first: impl FnOnce() -> io::Result<Option<u64>>,
+) -> io::Result<()> {
+    let Some(first) = first()? else {
+        return Ok(());
+    };
+    let limit = crate::tree::input_limit();
+    // Members are read and freed in turn, so there is no limit on them together.
+    let ranges = Ranges::new(file, size, limit, u64::MAX)?;
+    let checked = archive::validate(&ranges, first as usize);
+    ranges.result(checked)
+}
+
+/// Whether `head` starts a static archive.
+pub(crate) fn is_archive(head: &[u8]) -> bool {
+    head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n")
+}
+
+/// After relocating a file too large to read whole into `file`, which
+/// changed it: accept an ELF whose tables are valid, text, and an archive
+/// that [check_large_archive] accepted. Every other format needs a walk of
+/// the whole file.
+pub(crate) fn check_large(file: &File, size: u64, head: &[u8], text: bool) -> io::Result<()> {
+    if is_archive(head) {
+        return Ok(());
+    }
+    let limit = crate::tree::input_limit();
+    if head.starts_with(b"\x7fELF") {
+        // [check_elf] holds the program headers, a dynamic table and its
+        // strings at once, so the limit is on all of them together.
+        let ranges = Ranges::new(file, size, limit, limit)?;
+        let checked = check_elf(&ranges);
+        return ranges.result(checked);
+    }
+    let structured = is_macho(head)
+        || head.starts_with(TYPELIB_MAGIC)
+        || is_ghc_iface(head)
+        || head.starts_with(GHC_PKG_DB_MAGIC)
+        || jimage::is_jimage(head);
+    if structured || !text {
+        return Err(unsupported(format!(
+            "store reference in a file over the {} MiB limit that is not ELF, a static archive or UTF-8 text",
+            limit >> 20
+        )));
     }
     Ok(())
 }

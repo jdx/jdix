@@ -12,7 +12,8 @@ impl<'a> Bundle<'a> {
     /// Resolve an issued copy only within its originating input. Identical
     /// root and dependency subtrees must retain separate module caches.
     /// A filtered view and an ordinary copy with the same store path stay
-    /// apart, because only the ordinary copy can copy its subdirectories.
+    /// apart, because only the ordinary copy keeps its subdirectories'
+    /// archive bytes.
     pub(crate) fn copy_tree(&self, origin: TreeId, root: &str, filtered: bool) -> Option<TreeId> {
         let archives = self.archive.as_ref()?;
         let source = archives.tree(origin).ok()?.source;
@@ -111,8 +112,9 @@ impl<'a> Bundle<'a> {
     }
 
     /// Mount a read-only view of a filtered directory copy at its store
-    /// path. Lookups see only entries the filter kept, and copies of its
-    /// subdirectories fail. See [jdix_store::source::LargeSource::filtered_directory_metered].
+    /// path. Lookups see only entries the filter kept. The view keeps no
+    /// archive bytes for its subdirectories, so evaluation copies them by
+    /// serializing their entries. See [jdix_store::source::LargeSource::filtered_directory_metered].
     pub(crate) fn register_filtered_copy(
         &self,
         copy: &Rc<crate::eval::FilteredCopy>,
@@ -178,20 +180,25 @@ impl<'a> Archives<'a> {
         root: &str,
         filtered: Option<Rc<crate::eval::FilteredCopy>>,
     ) -> Result<()> {
+        self.fill(Archive {
+            source,
+            storage,
+            root: root.into(),
+            copied: Cell::new(false),
+            filtered,
+            closure: None,
+            references: None,
+            paths: RefCell::default(),
+        })
+    }
+
+    // Put a tree in the next free slot of the arena.
+    pub(super) fn fill(&self, archive: Archive<'a>) -> Result<()> {
         let index = self.trees.partition_point(|slot| slot.get().is_some());
         self.trees
             .get(index)
             .ok_or(Error::Capacity)?
-            .set(Archive {
-                source,
-                storage,
-                root: root.into(),
-                copied: Cell::new(false),
-                filtered,
-                references: None,
-                reference_hashes: OnceCell::new(),
-                paths: RefCell::default(),
-            })
+            .set(archive)
             .map_err(|_| Error::Capacity)
     }
 }
@@ -291,7 +298,7 @@ fn filtered_views_and_ordinary_copies_keep_separate_mounts() {
     let ordinary = bundle.copy_tree(TreeId(0), &path, false).unwrap();
     assert!(view != ordinary);
     assert!(bundle.filtered_copy(ordinary).is_none());
-    // Only the ordinary copy can copy its subdirectories.
+    // Only the ordinary copy keeps its subdirectories' archive bytes.
     let mut remaining = usize::MAX;
     let (dir, _) = bundle.archive(ordinary).unwrap();
     assert!(
@@ -351,4 +358,55 @@ fn filtered_views_keep_their_tag_and_cannot_be_named_by_text() {
     assert!(bundle.filtered_copy(copied).is_some());
     assert!(bundle.copy_tree(view, alias, false).is_none());
     assert!(bundle.archive_tree(alias).is_none());
+}
+
+#[test]
+fn only_inputs_and_fetched_trees_are_held_sources() {
+    use crate::archive::Limits;
+    use crate::verified::ImportedOutput;
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let nar = |text: &str| nar_from_files([("sub/file", text.as_bytes(), false)]).unwrap();
+    let nars = ["input", "extra", "output", "fetched"].map(nar);
+    let [input, extra, output, fetched] = nars
+        .each_ref()
+        .map(|n| LargeSource::verify(n, &nar_hash(n)).unwrap());
+    let path = |source: &LargeSource<'_>| source.source_path().unwrap();
+    let output_path = path(&output);
+    let imported = ImportedOutput {
+        drv: "/nix/store/00000000000000000000000000000000-x.drv",
+        name: "out",
+        path: &output_path,
+        archive: &output,
+        references: Default::default(),
+        closure: None,
+    };
+    let (bundle, _) = Bundle::from_archives_with_extras(
+        "1",
+        &[&input],
+        [&extra].into_iter(),
+        &[imported],
+        &Limits::verified_closure(),
+        (true, 0),
+    )
+    .unwrap();
+    let fetched_path = path(&fetched);
+    assert!(bundle.held_source(&fetched_path).is_none());
+    let tree = bundle.mount_fetched(Rc::new(fetched), "source").unwrap();
+    assert!(bundle.held_source(&fetched_path) == Some(tree));
+    assert!(bundle.held_source(&path(&input)) == Some(TreeId(0)));
+    assert!(bundle.held_source(&path(&extra)).is_none());
+    assert!(bundle.held_source(&output_path).is_none());
+
+    // Neither a directory's copy nor the whole tree's under another name.
+    let copy = input.copied_path("sub").unwrap();
+    bundle
+        .register_directory_copy(TreeId(0), "sub", "sub", &copy, |_| Ok(()))
+        .unwrap();
+    let alias = input.named_source_path("other").unwrap();
+    bundle.register_root_copy(TreeId(0), &alias).unwrap();
+    for copy in [copy, alias] {
+        assert!(bundle.copy_tree(TreeId(0), &copy, false).is_some());
+        assert!(bundle.held_source(&copy).is_none());
+    }
 }

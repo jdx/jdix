@@ -343,10 +343,17 @@ fn download<R: Read>(
     request: &LockedFetch,
     limits: TarballLimits,
 ) -> Result<Fetched, BuildError> {
-    if let LockedFetch::Git { url, rev, nar_hash } = request {
+    if let LockedFetch::Git {
+        url,
+        rev,
+        nar_hash,
+        submodules,
+    } = request
+    {
         let label = request.to_string();
+        let nar_hash = nar_hash.as_deref();
         let (archive, nar_hash, last_modified) =
-            super::git::snapshot(send, url, rev, nar_hash.as_deref(), limits, &label)?;
+            super::git::snapshot(send, url, rev, *submodules, nar_hash, limits, &label)?;
         return Ok(Fetched {
             request: request.clone(),
             archive,
@@ -363,6 +370,7 @@ fn download<R: Read>(
         url: &url,
         headers: &[],
         body: None,
+        final_url: None,
     })
     .and_then(|reader| reader.take(max as u64 + 1).read_to_end(&mut bytes))
     .map_err(|source| BuildError::Fetch {
@@ -442,10 +450,11 @@ mod tests {
     fn records_name_the_kind_of_fetch() {
         let url = "https://example.com/a";
         let hash = "sha256-aaV2Kpry8ORXeD1WiQK3Qt6utxo+Nfc/s04ELY+PBa0=".to_owned();
-        let git = LockedFetch::Git {
+        let git = |submodules| LockedFetch::Git {
             url: url.into(),
             rev: "86d69d58eb7b2ebb43f9bf98e972d91ca5b6d0a3".into(),
             nar_hash: Some(hash.clone()),
+            submodules,
         };
         let tarball = LockedFetch::Tarball {
             url: url.into(),
@@ -457,9 +466,10 @@ mod tests {
         };
         let url_fetch = LockedFetch::Url {
             url: url.into(),
-            sha256: hash,
+            sha256: hash.clone(),
         };
-        assert_ne!(key(&git), key(&tarball));
+        assert_ne!(key(&git(false)), key(&tarball));
+        assert_ne!(key(&git(false)), key(&git(true)));
         assert_ne!(key(&file), key(&tarball));
         assert_ne!(key(&url_fetch), key(&file));
         assert_ne!(key(&url_fetch), key(&tarball));
