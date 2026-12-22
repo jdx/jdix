@@ -15,7 +15,7 @@
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_file, read_lock, write_file};
 use super::pnpm_deps::is_package_name;
-use super::tar::{TarKind, decompress, invalid, walk_tar};
+use super::tar::{MAX_NAMES, TarKind, decompress, invalid, walk_tar};
 use super::yaml::Yaml;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, set_mode,
@@ -43,6 +43,10 @@ const MAX_TARBALL: u64 = 256 << 20;
 /// All downloaded and all unpacked tarballs, which are streamed through the disk.
 const MAX_DOWNLOADS: u64 = 4 << 30;
 const MAX_UNPACKED: u64 = 16 << 30;
+/// Entries of one ZIP archive without extensions.
+const MAX_ENTRIES: usize = u16::MAX as usize - 1;
+/// Nested directories, which is also the limit for an output.
+const MAX_DEPTH: usize = 256;
 
 const BUILD_PHASE: &str = "runHook preBuild
 
@@ -413,32 +417,38 @@ fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -
     let some = |name: &str| Some(name.to_owned());
     let mut buffer = [0; 1 << 16];
     let mut contents = tar.try_clone()?;
-    walk_tar(&mut tar, size, some, |member| {
-        let name = match member.extended_name {
-            Some(name) => name,
-            None if member.prefix.is_empty() => member.name,
-            None => format!("{}/{}", member.prefix, member.name),
+    let refused = ["path", "linkpath", "size"];
+    walk_tar(&mut tar, size, &refused, some, |member| {
+        let name = match &member.extended_name {
+            Some(name) => package_path(root, name),
+            None => match member.header_name()? {
+                ("", name) => package_path(root, name),
+                (prefix, name) => package_path(root, &format!("{prefix}/{name}")),
+            },
         };
-        let Some(name) = package_path(root, &name) else {
+        let Some(name) = name else {
             return Ok(());
         };
+        entries.charge(&name)?;
         let (parent, _) = name.rsplit_once('/').unwrap_or_default();
         match member.kind {
             TarKind::HardLink => {}
-            TarKind::Directory => entries.directory(&name),
+            TarKind::Directory => entries.directory(&name)?,
             TarKind::Symlink => {
-                entries.directory(parent);
+                entries.directory(parent)?;
+                let link = member.link()?;
+                entries.charge(link)?;
                 let mut crc = flate2::Crc::new();
-                crc.update(member.link.as_bytes());
+                crc.update(link.as_bytes());
                 entries.insert(Entry {
                     name,
                     mode: 0o120_777,
                     crc: crc.sum(),
-                    data: Data::Inline(member.link),
-                });
+                    data: Data::Inline(link.to_owned()),
+                })?;
             }
             TarKind::File => {
-                entries.directory(parent);
+                entries.directory(parent)?;
                 let mut crc = flate2::Crc::new();
                 contents.seek(SeekFrom::Start(member.offset))?;
                 let mut left = (&mut contents).take(member.size);
@@ -449,7 +459,11 @@ fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -
                     }
                     crc.update(&buffer[..read]);
                 }
-                let executable = if member.mode & 0o111 == 0 { 0 } else { 0o111 };
+                let executable = if member.mode()? & 0o111 == 0 {
+                    0
+                } else {
+                    0o111
+                };
                 entries.insert(Entry {
                     name,
                     mode: 0o100_644 | executable,
@@ -458,7 +472,7 @@ fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -
                         offset: member.offset,
                         size: member.size,
                     },
-                });
+                })?;
             }
         }
         Ok(())
@@ -516,42 +530,73 @@ enum Data {
 struct Entries {
     list: Vec<Entry>,
     by_name: BTreeMap<String, usize>,
+    /// The length of the names and link targets so far.
+    text: usize,
+}
+
+fn too_large() -> io::Error {
+    invalid("too large for a ZIP archive without extensions")
 }
 
 impl Entries {
-    fn insert(&mut self, entry: Entry) {
+    /// Count a name or a link target of the package, or fail if it is too long or
+    /// all of them are.
+    fn charge(&mut self, text: &str) -> io::Result<()> {
+        if text.len() > usize::from(u16::MAX) {
+            return Err(too_large());
+        }
+        self.text += text.len();
+        if self.text > MAX_NAMES {
+            return Err(invalid("names in the archive exceed 32 MiB"));
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, entry: Entry) -> io::Result<()> {
         if let Some(&index) = self.by_name.get(&entry.name) {
             self.list[index] = entry;
-            return;
+            return Ok(());
+        }
+        if self.list.len() == MAX_ENTRIES {
+            return Err(too_large());
         }
         self.by_name.insert(entry.name.clone(), self.list.len());
         self.list.push(entry);
+        Ok(())
     }
 
     /// Add a directory after the ones it is in, unless they are there.
-    fn directory(&mut self, path: &str) {
-        let ends = path.match_indices('/').map(|(at, _)| at);
-        for end in ends.chain([path.len()]) {
-            let name = format!("{}/", &path[..end]);
-            if !self.by_name.contains_key(&name) {
-                self.insert(Entry {
-                    name,
-                    mode: 0o040_755,
-                    crc: 0,
-                    data: Data::Inline(String::new()),
-                });
-            }
+    fn directory(&mut self, path: &str) -> io::Result<()> {
+        if path.split('/').count() > MAX_DEPTH {
+            return Err(invalid(format!("more than {MAX_DEPTH} nested directories")));
         }
+        // One that is there has all the ones it is in, so begin with the last.
+        let mut missing = Vec::new();
+        let mut parent = Some(path);
+        while let Some(path) = parent {
+            let name = format!("{path}/");
+            if self.by_name.contains_key(&name) {
+                break;
+            }
+            self.charge(&name)?;
+            missing.push(name);
+            parent = path.rsplit_once('/').map(|(parent, _)| parent);
+        }
+        for name in missing.into_iter().rev() {
+            self.insert(Entry {
+                name,
+                mode: 0o040_755,
+                crc: 0,
+                data: Data::Inline(String::new()),
+            })?;
+        }
+        Ok(())
     }
 
     /// Write the archive as libzip does for Yarn, which sets every time to
     /// 1984-06-22 21:50.
     fn write(&self, tar: &mut fs::File, out: &mut impl Write) -> io::Result<()> {
-        let too_large = || invalid("too large for a ZIP archive without extensions");
-        let count = u16::try_from(self.list.len())
-            .ok()
-            .filter(|count| *count < u16::MAX)
-            .ok_or_else(too_large)?;
+        let count = u16::try_from(self.list.len()).map_err(|_| too_large())?;
         let mut directory = Vec::new();
         let mut offset = 0u64;
         for entry in &self.list {
@@ -613,5 +658,78 @@ impl Entries {
         out.write_all(&len.to_le_bytes())?;
         out.write_all(&start.to_le_bytes())?;
         out.write_all(&[0; 2])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tar::tests::{Raw, archive, pax};
+    use super::*;
+
+    /// The size of the ZIP archive Yarn makes of a tar archive.
+    fn convert_members(members: &[Raw<'_>]) -> io::Result<u64> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("tarball"), archive(members)).unwrap();
+        convert(
+            &path("tarball"),
+            &path("tar"),
+            "node_modules/x",
+            &path("zip"),
+            MAX_UNPACKED,
+        )?;
+        Ok(fs::metadata(path("zip")).unwrap().len())
+    }
+
+    #[test]
+    fn bounds_the_directories_of_a_package() {
+        let convert_names = |names: &[String]| {
+            let names: Vec<_> = names.iter().map(|name| pax("path", name)).collect();
+            let mut members: Vec<Raw<'_>> = Vec::new();
+            for name in &names {
+                members.push((b"pax", b"0", b"", b'x', name));
+                members.push((b"file", b"0", b"", b'0', b""));
+            }
+            convert_members(&members)
+        };
+        // `node_modules/x` counts too.
+        let nested = |depth| format!("package/{}file", "d/".repeat(depth - 2));
+        convert_names(&[nested(MAX_DEPTH)]).unwrap();
+        let error = convert_names(&[nested(MAX_DEPTH + 1)]).unwrap_err();
+        assert_eq!(error.to_string(), "more than 256 nested directories");
+
+        // The parents of each file have names of 8 MiB together.
+        let parents = format!("/{}", "d".repeat(250)).repeat(250);
+        let long = |first: char| format!("package/{first}{parents}/file");
+        convert_names(&['a', 'b', 'c'].map(long)).unwrap();
+        let error = convert_names(&['a', 'b', 'c', 'd', 'e'].map(long)).unwrap_err();
+        assert_eq!(error.to_string(), "names in the archive exceed 32 MiB");
+    }
+
+    #[test]
+    fn reads_only_the_header_fields_it_uses() {
+        convert_members(&[
+            (b"package/dir", b"rwx", b"\xff", b'5', b""),
+            (b"package/hard", b"rwx", b"\xff", b'1', b""),
+            (b"package/file", b"644", b"\xff", b'0', b"a"),
+            (b"package/link", b"rwx", b"file", b'2', b""),
+        ])
+        .unwrap();
+        for (member, reason) in [
+            (
+                (&b"package/file"[..], &b"rwx"[..], &b""[..], b'0', &b"a"[..]),
+                "invalid number in a tar header",
+            ),
+            (
+                (b"package/link", b"777", b"\xff", b'2', b""),
+                "tar entry name is not UTF-8",
+            ),
+            (
+                (b"pax", b"644", b"", b'g', &pax("linkpath", "file")),
+                "unexpected global pax record",
+            ),
+        ] {
+            assert_eq!(convert_members(&[member]).unwrap_err().to_string(), reason);
+        }
     }
 }
