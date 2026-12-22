@@ -23,7 +23,8 @@ use std::rc::Rc;
 /// The size of a module's ZIP archive, and that of the files in it, both Go's
 /// own limit.
 const MAX_MODULE: u64 = 500 << 20;
-/// The archives of all modules, which are on the disk during the build.
+/// What is downloaded for all modules. The archives are on the disk during the
+/// build.
 const MAX_DOWNLOADS: u64 = 4 << 30;
 /// The files in all archives, whose names are kept in memory.
 const MAX_FILES: usize = 1_000_000;
@@ -36,6 +37,8 @@ struct Downloads<'a, 'b> {
     /// All archives, one after the other.
     archives: Rc<fs::File>,
     len: u64,
+    /// How much more may be downloaded, `go.mod` files included.
+    left: u64,
     files: usize,
 }
 
@@ -56,17 +59,20 @@ impl Downloads<'_, '_> {
         let Some(pin) = self.pins.get(module).and_then(|pins| pins.module) else {
             return Ok(None);
         };
+        let limit = self.left.min(MAX_MOD_BYTES as u64);
         let (url, body) = self.get(module, "mod")?;
         let mut text = Vec::new();
-        body.take(MAX_MOD_BYTES as u64 + 1)
+        body.take(limit + 1)
             .read_to_end(&mut text)
             .map_err(|source| BuildError::Fetch {
                 url: url.clone(),
                 source,
             })?;
-        if text.len() > MAX_MOD_BYTES {
-            return Err(format!("{url} is too large").into());
+        let size = text.len() as u64;
+        if size > limit {
+            return Err(format!("{url} exceeds the limits for downloads").into());
         }
+        self.left -= size;
         if GoModule::file_hash(&text) != pin {
             return Err(format!("{url} does not match its hash in go.sum").into());
         }
@@ -77,7 +83,7 @@ impl Downloads<'_, '_> {
         let pin = self.pins.get(module).and_then(|pins| pins.zip);
         let pin = pin.ok_or_else(|| Stop::from(format!("go.sum has no hash for {module}")))?;
         let start = self.len;
-        let limit = MAX_MODULE.min(MAX_DOWNLOADS - start);
+        let limit = MAX_MODULE.min(self.left);
         let archives = self.archives.clone();
         let (url, body) = self.get(module, "zip")?;
         let size = io::copy(&mut body.take(limit + 1), &mut &*archives);
@@ -89,6 +95,7 @@ impl Downloads<'_, '_> {
             return Err(format!("{url} exceeds the limits for downloads").into());
         }
         self.len += size;
+        self.left -= size;
         let section = Section::new(self.archives.clone(), start, size);
         let failed = |error: io::Error| Stop::from(format!("{url}: {error}"));
         let open = unzip::open(BufReader::new(section), MAX_FILES - self.files, false);
@@ -190,6 +197,7 @@ impl<'a, 'b> Loader<'a, 'b> {
                 upstream,
                 archives: Rc::new(scratch),
                 len: 0,
+                left: MAX_DOWNLOADS,
                 files: 0,
             },
             files: BTreeMap::new(),
@@ -524,4 +532,41 @@ fn scan(tree: &Tree, dir: &str) -> Result<Option<Imports>, Stop> {
         }));
     }
     Ok(imports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn module_files_count_as_downloads() {
+        let policy = PublicGoProxy::new([("example.org/a", "v1.0.0")]).unwrap();
+        let module = GoModule::new("example.org/a", "v1.0.0").unwrap();
+        let text = b"module example.org/a\n";
+        let pins = Pins {
+            module: Some(GoModule::file_hash(text)),
+            zip: Some(GoModule::file_hash(text)),
+        };
+        let mut upstream = Upstream::Get(Box::new(|_: &str| {
+            Ok(Box::new(Cursor::new(text)) as Box<dyn Read>)
+        }));
+        let mut downloads = Downloads {
+            policy: &policy,
+            pins: BTreeMap::from([(module.clone(), pins)]),
+            upstream: &mut upstream,
+            archives: Rc::new(tempfile::tempfile().unwrap()),
+            len: 0,
+            files: 0,
+            left: 2 * text.len() as u64 - 1,
+        };
+        let limited = |result: Result<(), Stop>| match result {
+            Err(Stop::Reason(reason)) => reason.ends_with(" exceeds the limits for downloads"),
+            _ => false,
+        };
+        assert!(downloads.module_file(&module).is_ok());
+        assert_eq!((downloads.left, downloads.len), (text.len() as u64 - 1, 0));
+        assert!(limited(downloads.module_file(&module).map(drop)));
+        assert!(limited(downloads.archive(&module).map(drop)));
+    }
 }

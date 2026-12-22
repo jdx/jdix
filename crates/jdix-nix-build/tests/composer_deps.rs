@@ -615,6 +615,52 @@ fn refuses_packages_that_composer_takes_from_their_repositories() {
     }
 }
 
+/// What Composer 2.7.9 to 2.11.4 install from the source with `auto`.
+#[test]
+fn knows_the_versions_that_composer_calls_development_versions() {
+    let realize = |version: &str, preferred: &Value| {
+        let project = json!({ "config": { "preferred-install": preferred } }).to_string();
+        let lock = lock().replacen("dev-feature/x", version, 1);
+        let dirs = Dirs::new();
+        let inputs = dirs.source(
+            &[("composer.json", &project), ("composer.lock", &lock)],
+            None,
+        );
+        // The version is in the output, so no output has the expected hash.
+        dirs.realize(&deps(repository(false)), &inputs, get)
+            .unwrap_err()
+            .to_string()
+    };
+    let auto = [json!("auto"), json!({ "acme/*": "auto" })];
+    for version in [
+        "1.0dev",
+        "1.0.dev",
+        "1.0-dev",
+        "1.0.0-DEV",
+        "1.0.0-dev+build",
+        "1.0.0-RC1dev",
+        "1.x-dev",
+        "dev-main",
+        "dev-main+x",
+    ] {
+        for preferred in &auto {
+            let error = realize(version, preferred);
+            assert!(
+                error.contains("has acme/two, whose source composer.json prefers"),
+                "{version}: {error}"
+            );
+        }
+        let error = realize(version, &json!("dist"));
+        assert!(error.contains("hash mismatch"), "{version}: {error}");
+    }
+    for version in ["1.0+dev", "1.0+x-dev", "1.0-beta1", "2.0"] {
+        for preferred in &auto {
+            let error = realize(version, preferred);
+            assert!(error.contains("hash mismatch"), "{version}: {error}");
+        }
+    }
+}
+
 /// The directories that lead to a package count too.
 #[test]
 fn bounds_the_directories_of_packages() {
