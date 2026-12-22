@@ -878,6 +878,7 @@ impl Fixed {
         if !recipe.kind.sources().is_empty() {
             let path = directory.join(&self.out);
             let upstream = &mut fetcher.upstream;
+            let mut ignored = None;
             match &recipe.kind {
                 Kind::CargoVendorStaging(staging) => {
                     cargo_vendor::realize(&self.drv, staging, pool, &path, upstream)?;
@@ -886,7 +887,7 @@ impl Fixed {
                     npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
                 Kind::PnpmDeps(deps) => {
-                    pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                    ignored = pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
                 Kind::YarnDeps(deps) => {
                     yarn_deps::realize(&self.drv, deps, pool, &path, upstream)?;
@@ -897,7 +898,13 @@ impl Fixed {
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
-            self.verify(&path)?;
+            self.verify(&path).map_err(|error| match (error, ignored) {
+                (BuildError::Fixed { drv, reason }, Some(ignored)) => BuildError::Fixed {
+                    drv,
+                    reason: format!("{reason}; {ignored}"),
+                },
+                (error, _) => error,
+            })?;
             return Ok((
                 LocalObject {
                     store_path: self.store_path(),
