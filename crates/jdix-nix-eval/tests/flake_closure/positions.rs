@@ -81,30 +81,43 @@ fn position_strings_read_the_source_they_name() {
 
 #[test]
 fn position_strings_grant_nothing_outside_their_source() {
-    for expr in [
-        // Nix refuses these too.
-        r#"builtins.readFile dep.pkg.position"#,
-        r#"builtins.readFile "${dir}/none""#,
-        r#"builtins.readFile "${dir}/../../../../etc/passwd""#,
-        r#"builtins.readFile "/etc/passwd""#,
+    let outside = || Error::InvalidSourcePath;
+    // Text that carries no source at all, whatever it spells.
+    let plain = || Error::Unsupported("readFile requires a source path");
+    for (expr, expected) in [
+        // Nix refuses these too. Only the first names a path in the source.
+        (
+            r#"builtins.readFile "${dir}/none""#,
+            Error::MissingSource("tool/none".into()),
+        ),
+        (r#"builtins.readFile dep.pkg.position"#, outside()),
+        (
+            r#"builtins.readFile "${dir}/../../../../etc/passwd""#,
+            outside(),
+        ),
+        (r#"builtins.readFile "/etc/passwd""#, plain()),
         // Nix reads any text that spells a locked source, and lists the
         // store. Here only the issued string has access, to its own tree.
-        r#"builtins.readDir "${dir}/../..""#,
-        r#"builtins.readFile (builtins.substring 0 (-1) "${dir}/number.nix")"#,
-        r#"builtins.readFile (builtins.fromJSON (builtins.toJSON dep.pkg.file))"#,
-        r#"builtins.readFile "${dir}/../../${baseNameOf own}/flake.nix""#,
+        (r#"builtins.readDir "${dir}/../..""#, outside()),
+        (
+            r#"builtins.readFile "${dir}/../../${baseNameOf own}/flake.nix""#,
+            outside(),
+        ),
+        (
+            r#"builtins.readFile (builtins.substring 0 (-1) "${dir}/number.nix")"#,
+            plain(),
+        ),
+        (
+            r#"builtins.readFile (builtins.fromJSON (builtins.toJSON dep.pkg.file))"#,
+            plain(),
+        ),
+        // Text right after the string names a sibling. The source has this
+        // file, toolx/number.nix, but the string was issued below tool.
+        (r#"builtins.readFile "${dir}x/number.nix""#, outside()),
+        // After the root it names another store path, outside the source.
+        (r#"builtins.readFile "${dirOf dir}x/top""#, outside()),
     ] {
-        assert!(value(expr).is_err(), "{expr}");
-    }
-    // Text right after the string names another path, which here exists.
-    for expr in [
-        r#"builtins.readFile "${dir}x/number.nix""#,
-        r#"builtins.readFile "${dirOf dir}x/top""#,
-    ] {
-        let err = value(expr).unwrap_err();
-        assert!(
-            matches!(err, Error::At { error, .. } if *error == Error::InvalidSourcePath),
-            "{expr}"
-        );
+        let error = value(expr).unwrap_err();
+        assert_eq!(error.root(), &expected, "{expr}");
     }
 }
