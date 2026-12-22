@@ -70,19 +70,31 @@ impl<'a> Eval<'a> {
     ) -> Result<Option<Id>> {
         if let Some(slot) = cache.get() {
             self.charge(1 + slot.parents as usize)?;
-            let id = frames(env)
+            let scope = frames(env)
                 .nth(slot.parents as usize)
-                .and_then(|scope| scope.binding(slot.index as usize))
                 .ok_or_else(|| Error::Undefined(name.to_owned()))?;
-            return Ok(Some(id));
+            // An ordinary import of the same file cached a global here. This
+            // scopedImport can shadow it, so search again.
+            if !matches!(scope.frame, Frame::Import(_)) {
+                let id = scope
+                    .binding(slot.index as usize)
+                    .ok_or_else(|| Error::Undefined(name.to_owned()))?;
+                return Ok(Some(id));
+            }
         }
         let result = self.lexical(name, env)?;
         // Keep the standalone evaluator's comparison budget unchanged.
         // Only cache a lexical hit. A dynamic with scope can expose different
-        // keys on the next call.
+        // keys on the next call. All imports of a file share its syntax, so
+        // never cache an address in or beyond the scope of a scopedImport.
         #[cfg(feature = "verified-sources")]
-        if self.archive_mode() {
-            cache.set(result.map(|(slot, ..)| slot));
+        if self.archive_mode()
+            && let Some((slot, ..)) = result
+            && !frames(env)
+                .take(slot.parents as usize + 1)
+                .any(|scope| matches!(scope.frame, Frame::Import(_)))
+        {
+            cache.set(Some(slot));
         }
         Ok(result.map(|(_, id, _)| id))
     }
@@ -118,7 +130,7 @@ impl<'a> Eval<'a> {
                     };
                     (index, bindings[index].1)
                 }
-                Frame::Shared(fields) => {
+                Frame::Shared(fields) | Frame::Import(fields) => {
                     let (index, true) = fields.index_from(self, 0, name)? else {
                         continue;
                     };

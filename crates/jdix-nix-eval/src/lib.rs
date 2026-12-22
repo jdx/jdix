@@ -506,6 +506,11 @@ impl CompatibilityTarget {
     /// no store hash. The string can have a context of plain paths, such as
     /// `"${dirOf (builtins.toFile "a" "")}/url"`, but not of derivation
     /// outputs. Strings for other store paths fail.
+    /// `builtins.scopedImport` takes the same archive paths as `import`, but not
+    /// `<nix/fetchurl.nix>`. Its set adds names over the globals for that file
+    /// alone, and each call evaluates the file again. A set that defines `__sub`,
+    /// `__mul`, `__div`, `__lessThan`, `__findFile` or `__nixPath` is refused,
+    /// because Nix would use them for operators and `<name>` in the file.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.
