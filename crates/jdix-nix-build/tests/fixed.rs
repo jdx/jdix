@@ -7,7 +7,7 @@
 
 use base64::prelude::*;
 use jdix_nix_build::{
-    BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs,
+    BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
 };
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
@@ -313,60 +313,7 @@ fn recursive_hashes_cover_single_files_and_unpacked_archives() {
 
     // fetchFromGitHub: a tarball whose lone top-level directory is stripped.
     let archive = tarball();
-    let tree = nar(&[
-        b"(",
-        b"type",
-        b"directory",
-        b"entry",
-        b"(",
-        b"name",
-        b"README",
-        b"node",
-        b"(",
-        b"type",
-        b"regular",
-        b"contents",
-        b"hi\n",
-        b")",
-        b")",
-        b"entry",
-        b"(",
-        b"name",
-        b"bin",
-        b"node",
-        b"(",
-        b"type",
-        b"directory",
-        b"entry",
-        b"(",
-        b"name",
-        b"run",
-        b"node",
-        b"(",
-        b"type",
-        b"regular",
-        b"executable",
-        b"",
-        b"contents",
-        b"#!/bin/sh\n",
-        b")",
-        b")",
-        b")",
-        b")",
-        b"entry",
-        b"(",
-        b"name",
-        b"link",
-        b"node",
-        b"(",
-        b"type",
-        b"symlink",
-        b"target",
-        b"README",
-        b")",
-        b")",
-        b")",
-    ]);
+    let tree = jq_tree();
     let tree_hash = sha256(&tree);
     let mut doc: Value = serde_json::from_str(GITHUB).unwrap();
     let path = pin(&mut doc, GITHUB_DRV, FixedHash::Nar(tree_hash));
@@ -475,6 +422,64 @@ fn unpacked_names_keep_their_raw_bytes() {
     let file = output.object.path.join(std::ffi::OsStr::from_bytes(name));
     assert_eq!(fs::read(file).unwrap(), b"x");
     assert_eq!(output.object.nar_hash, nix32(&sha256(&tree)));
+}
+
+/// The tree in [tarball] and [zipped].
+fn jq_tree() -> Vec<u8> {
+    nar(&[
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"README",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"hi\n",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"bin",
+        b"node",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"run",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"executable",
+        b"",
+        b"contents",
+        b"#!/bin/sh\n",
+        b")",
+        b")",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"link",
+        b"node",
+        b"(",
+        b"type",
+        b"symlink",
+        b"target",
+        b"README",
+        b")",
+        b")",
+        b")",
+    ])
 }
 
 /// `jq-1.7.1/{README, bin/run, link -> README}` as GitHub would serve it.
@@ -669,6 +674,83 @@ fn a_hash_mismatch_fails_closed_before_any_consumer() {
         matches!(&error, BuildError::Unsupported(m) if m.contains("no HTTPS or mirror:// URL") && m.contains(HELLO_DRV)),
         "{error}"
     );
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+}
+
+/// The same tree as [tarball], as a ZIP archive.
+fn zipped() -> Vec<u8> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let mode = |mode| SimpleFileOptions::default().unix_permissions(mode);
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    zip.add_directory("jq-1.7.1/", mode(0o755)).unwrap();
+    zip.start_file("jq-1.7.1/README", mode(0o644)).unwrap();
+    zip.write_all(b"hi\n").unwrap();
+    zip.start_file("jq-1.7.1/bin/run", mode(0o755)).unwrap();
+    zip.write_all(b"#!/bin/sh\n").unwrap();
+    zip.add_symlink("jq-1.7.1/link", "README", mode(0o777))
+        .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+/// A fetchzip whose temporary file is called `name`, served `archive`.
+fn fetchzip(
+    s: &Scratch,
+    name: &str,
+    hash: FixedHash,
+    archive: &[u8],
+) -> Result<StoreOutput, BuildError> {
+    let mut doc: Value = serde_json::from_str(GITHUB).unwrap();
+    pin(&mut doc, GITHUB_DRV, hash);
+    let url = format!("https://github.com/jqlang/jq/archive/{name}");
+    let attrs = &mut doc["derivations"][GITHUB_DRV]["structuredAttrs"];
+    attrs["urls"] = json!([url]);
+    let script = attrs["postFetch"].as_str().unwrap();
+    attrs["postFetch"] = json!(script.replace("download.tar.gz", name));
+    let server = Server::new(&[(&url, archive)]);
+    plan(&doc, GITHUB_DRV, s, &StoreInputs::default())?
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .map(|mut outputs| outputs.remove("out").unwrap())
+}
+
+#[test]
+fn fetchzip_unpacks_zip_archives() {
+    let s = scratch();
+    let hash = sha256(&jq_tree());
+    let output = fetchzip(&s, "download.zip", FixedHash::Nar(hash), &zipped()).unwrap();
+    let root = &output.object.path;
+    assert_eq!(output.object.nar_hash, nix32(&hash));
+    assert_eq!(fs::read(root.join("README")).unwrap(), b"hi\n");
+    assert_eq!(mode(&root.join("README")), 0o444);
+    assert_eq!(mode(&root.join("bin/run")), 0o555);
+    assert_eq!(
+        fs::read_link(root.join("link")).unwrap(),
+        Path::new("README")
+    );
+}
+
+#[test]
+fn fetchzip_selects_the_format_by_name() {
+    // unpackFile runs `tar` or `unzip` by the file's suffix alone, so the
+    // other format fails even though its tree would match the pinned hash.
+    let hash = FixedHash::Nar(sha256(&jq_tree()));
+    for (name, archive) in [
+        ("download.zip", tarball()),
+        ("download.tar.gz", zipped()),
+        ("download.ZIP", zipped()),
+    ] {
+        let s = scratch();
+        fetchzip(&s, name, hash, &archive).unwrap_err();
+        assert_eq!(s.builds.read_dir().unwrap().count(), 0, "{name}");
+    }
+    // The pinned hash still decides.
+    let s = scratch();
+    let wrong = FixedHash::Nar(sha256(b"other"));
+    let error = fetchzip(&s, "download.zip", wrong, &zipped()).unwrap_err();
+    assert!(matches!(error, BuildError::Fixed { .. }), "{error}");
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 }
 

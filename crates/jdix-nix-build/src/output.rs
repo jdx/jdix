@@ -270,8 +270,9 @@ pub(super) struct Audit {
     pub nar_sha256: [u8; 32],
     pub nar_size: u64,
     pub references: BTreeSet<String>,
-    /// Store paths in the output that name no input or output. Like Nix,
-    /// these are text, never references, so they never enter a closure.
+    /// Store paths in the output that name no input or output, so they never
+    /// enter a closure. One with a candidate's hash part still puts that
+    /// candidate in [Self::references], as in Nix.
     pub dangling: BTreeSet<String>,
 }
 
@@ -715,8 +716,8 @@ impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
 /// Serialize an unrelocated output as a NAR. Returns its SHA-256 and the
 /// candidate store paths whose hash parts occur in it. The root must be a
 /// regular file, directory or symlink and every file mode canonical. Special files,
-/// links leaving the output or the candidates and complete store references
-/// that do not name a candidate exactly are rejected.
+/// links leaving the output or the candidates and too many dangling store
+/// paths are rejected.
 pub(super) fn audit_store(
     root: &Path,
     candidates: &BTreeMap<[u8; 32], String>,

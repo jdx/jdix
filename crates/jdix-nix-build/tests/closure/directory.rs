@@ -17,6 +17,14 @@ fn directory_snapshot_keeps_logical_paths_and_rechecks_verbatim_bytes() {
         snapshot.index().unwrap().file("bin/hello").unwrap(),
         expected.as_bytes()
     );
+    // Evaluation can also read the other objects of the runtime closure.
+    let closure = snapshot.closure().unwrap();
+    let object = closure.object(OUT).unwrap();
+    assert_eq!(object.nar_hash, snapshot.index().unwrap().nix_nar_hash());
+    assert_eq!(Some(&object.references), snapshot.references());
+    let busybox = closure.object(BUSYBOX).unwrap();
+    assert_eq!(busybox.path, dirs.store.join(base(BUSYBOX)));
+    assert!(closure.object("/nix/store/unrelated").is_none());
     let file = dirs.store.join(base(OUT)).join("bin/hello");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&file, b"changed").unwrap();

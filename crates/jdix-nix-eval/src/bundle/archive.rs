@@ -4,12 +4,16 @@ use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::archive::MAX_MANIFEST;
 use crate::verified::References;
 use crate::{Error, Result, parse};
-use jdix_store::source::{Contents, Entry, LargeSource};
+use jdix_store::source::{ClosureFiles, ClosureObject, ClosureSize, Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io::ErrorKind;
 use std::rc::Rc;
 use std::sync::Arc;
+
+// Bounds the indexes of consulted closure objects, at about 150 bytes per
+// entry. One object can have at most 400,000 entries.
+const MAX_CLOSURE_ENTRIES: usize = 1_000_000;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate
 // slots on demand. A regular entry always borrows the verified NAR bytes,
@@ -30,6 +34,10 @@ pub(super) struct Archives<'a> {
     // The outputs read through their own context. Two outputs can share a
     // logical path, so this is kept apart from `read_outputs`.
     read_imports: RefCell<BTreeSet<TreeId>>,
+    // The closure objects consulted, by address, and the entries that the
+    // indexes of further ones can still hold in memory.
+    closure_objects: RefCell<BTreeSet<*const ClosureObject>>,
+    closure_entries: Cell<usize>,
     copy_index: Cell<usize>,
     slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
@@ -108,6 +116,8 @@ struct Archive<'a> {
     // A read-only view of a filtered copy. Ordinary copies never share
     // its slot, since the view keeps no archive bytes for its directories.
     filtered: Option<Rc<crate::eval::FilteredCopy>>,
+    // The verified runtime closure of an imported derivation output.
+    closure: Option<&'a ClosureFiles>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
 }
@@ -227,23 +237,89 @@ impl<'a> Bundle<'a> {
             .ok_or(Error::InvalidPackage(
                 "incorrect import from derivation path",
             ))?;
-        let mut read = archives.read_outputs.borrow_mut();
-        let nar_hash = archive.storage.source().nix_nar_hash();
-        if let Some(existing) = read.get(root) {
-            if existing != &nar_hash {
-                return Err(Error::InvalidPackage(
-                    "conflicting import from derivation output digest",
-                ));
-            }
-        } else {
-            read.insert(root.clone(), nar_hash);
-        }
+        self.record_output(root, &archive.storage.source().nix_nar_hash())?;
         archives.read_imports.borrow_mut().insert(tree);
         Ok(Some((tree, rest)))
     }
 
-    /// Each imported output path read during evaluation, mapped to the
-    /// verified `sha256:<base32>` NAR digest of the archive evaluation read.
+    /// Record that the evaluation depends on the contents of an output.
+    pub(crate) fn record_output(&self, path: &str, nar_hash: &str) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let mut read = archives.read_outputs.borrow_mut();
+        match read.get(path) {
+            Some(existing) if existing != nar_hash => Err(Error::InvalidPackage(
+                "conflicting import from derivation output digest",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                read.insert(path.into(), nar_hash.into());
+                Ok(())
+            }
+        }
+    }
+
+    /// The most entries that the index of a closure object can have, or
+    /// `None` for an object that this evaluation already paid for.
+    pub(crate) fn closure_allowance(&self, object: &ClosureObject) -> Option<usize> {
+        self.archive.as_ref().map_or(Some(0), |archives| {
+            let consulted = archives.closure_objects.borrow();
+            match consulted.contains(&(object as *const _)) {
+                true => None,
+                false => Some(archives.closure_entries.get()),
+            }
+        })
+    }
+
+    /// Record a consulted object of an imported closure. Return the work of
+    /// reading it, which only the first lookup in an evaluation pays. The
+    /// index can be older, but that must not change what an evaluation costs.
+    pub(crate) fn record_closure_object(
+        &self,
+        path: &str,
+        object: &ClosureObject,
+        size: ClosureSize,
+    ) -> Result<usize> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let mut consulted = archives.closure_objects.borrow_mut();
+        let mut work = 0;
+        if !consulted.contains(&(object as *const _)) {
+            work = size.bytes.try_into().map_err(|_| Error::Limit)?;
+            let left = archives.closure_entries.get().checked_sub(size.entries);
+            archives.closure_entries.set(left.ok_or(Error::Limit)?);
+            consulted.insert(object);
+        }
+        drop(consulted);
+        self.record_output(path, &object.nar_hash)?;
+        Ok(work)
+    }
+
+    /// The closure of an imported output, with the output's store path.
+    pub(crate) fn imported_closure(&self, tree: TreeId) -> Option<(&'a ClosureFiles, &str)> {
+        let archive = self.archive.as_ref()?.trees.get(tree.0)?.get()?;
+        Some((archive.closure?, archive.root.as_str()))
+    }
+
+    /// The closure that holds this store path, of an imported output that
+    /// this evaluation already read.
+    pub(crate) fn read_closure(&self, store_path: &str) -> Option<&'a ClosureFiles> {
+        let archives = self.archive.as_ref()?;
+        archives.read_imports.borrow().iter().find_map(|tree| {
+            let files = archives.trees.get(tree.0)?.get()?.closure?;
+            files.object(store_path).map(|_| files)
+        })
+    }
+
+    /// Spend the source text budget on a file outside the archives.
+    pub(crate) fn charge_file(&self, len: usize) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let left = archives.bytes.get().checked_sub(len).ok_or(Error::Limit)?;
+        archives.bytes.set(left);
+        Ok(())
+    }
+
+    /// Each imported output path read during evaluation, and each object of
+    /// its closure that was consulted, mapped to the verified
+    /// `sha256:<base32>` NAR digest.
     pub(crate) fn take_read_outputs(&self) -> Result<BTreeMap<String, String>> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         Ok(archives.read_outputs.take())
@@ -312,6 +388,7 @@ impl<'a> Bundle<'a> {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 filtered: None,
+                closure: None,
                 source: trees.len(),
                 storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
@@ -334,6 +411,7 @@ impl<'a> Bundle<'a> {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 filtered: None,
+                closure: output.closure,
                 source: index,
                 storage: Storage::Input(output.archive),
                 root: output.path.to_owned(),
@@ -360,7 +438,6 @@ impl<'a> Bundle<'a> {
                 remaining_files: 0,
                 remaining_bytes: 0,
                 state,
-                ancestor_alias: None,
                 local: None,
                 archive: Some(Archives {
                     // Bound all on-demand subdirectory indices independently
@@ -377,6 +454,8 @@ impl<'a> Bundle<'a> {
                     read_imports: RefCell::default(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
+                    closure_objects: RefCell::default(),
+                    closure_entries: Cell::new(MAX_CLOSURE_ENTRIES),
                     bytes: Cell::new(bytes),
                     large: limits.large_set.then(|| LargeImports {
                         module_bytes: limits.module_bytes,
@@ -808,4 +887,30 @@ fn check_path_capacity(
         Err(Error::Limit)
     ));
     assert!(files.get(TreeId(0), &names[dirs], true).is_ok());
+}
+
+#[test]
+fn a_closure_object_is_paid_for_once() {
+    use jdix_store::source::{nar_from_files, nar_hash};
+
+    let nar = nar_from_files([("a", b"1".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let limits = crate::archive::ClosureProfile::Standard.limits();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &limits).unwrap();
+    let [first, second] = ["first", "second"].map(|name| ClosureObject {
+        path: name.into(),
+        nar_hash: nar_hash(&nar),
+        references: BTreeSet::new(),
+    });
+    let size = |entries| ClosureSize { entries, bytes: 70 };
+    let left = MAX_CLOSURE_ENTRIES - 4;
+    assert_eq!(bundle.closure_allowance(&second), Some(MAX_CLOSURE_ENTRIES));
+    let record = |path, object, entries| bundle.record_closure_object(path, object, size(entries));
+    assert_eq!(record("1", &first, left), Ok(70));
+    // Only the first lookup of an object counts.
+    assert_eq!(bundle.closure_allowance(&first), None);
+    assert_eq!(record("1", &first, left), Ok(0));
+    assert_eq!(bundle.closure_allowance(&second), Some(4));
+    assert_eq!(record("2", &second, 5), Err(Error::Limit));
+    assert_eq!(record("2", &second, 4), Ok(70));
 }

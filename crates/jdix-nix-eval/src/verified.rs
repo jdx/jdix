@@ -15,6 +15,7 @@ mod fetcher;
 mod import;
 mod plan;
 mod references;
+mod relative;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
@@ -288,8 +289,9 @@ pub struct FlakeClosure {
     /// their recursive input `.drv` files, keyed by full `.drv` store path.
     /// Empty when no derivation references a `.drv` recipe among its sources.
     pub source_derivations: BTreeMap<String, String>,
-    /// Logical output store paths read during evaluation, mapped to the
-    /// `sha256:<base32>` NAR digest of the verified archive the evaluator read.
+    /// Logical output store paths read during evaluation, and the objects of
+    /// their closures that it consulted, mapped to the `sha256:<base32>` NAR
+    /// digest of the verified contents.
     /// Any build, substitution or runtime closure that requires one of these
     /// paths must match its evaluated digest. This is evaluation evidence,
     /// never part of a derivation hash.
@@ -483,8 +485,13 @@ pub fn resolve_installable_at_with_git(
 /// existing pin for the same fetcher, or be selected by a plain store path. The root,
 /// locked nodes, additional trees and imported outputs together may number
 /// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
-/// evaluator to read that output for an exact derivation reference.
-/// Every output actually read is recorded in [FlakeClosure::imported_outputs]
+/// evaluator to read that output for an exact derivation reference. With
+/// [ImportedOutput::with_closure], an evaluation that has read the output can
+/// also use `readFile`, `readDir`, `readFileType`, `pathExists` and `hashFile`
+/// on the other objects of its runtime closure, through links or by their
+/// store path. It can't import code by such a path.
+/// An object costs work for each byte of its NAR when an evaluation first uses it.
+/// Every output and closure object actually read is recorded in [FlakeClosure::imported_outputs]
 /// with its verified NAR digest so realization can bind any reused output to
 /// the exact bytes evaluation read.
 ///
@@ -606,8 +613,8 @@ fn run_locked(
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
-    let (graph, alias) = locked_inputs::in_snapshot(lock, root_dir).map_err(invalid)?;
-    if inputs.len() != graph.nodes.len() - 1 - usize::from(alias.is_some()) {
+    let graph = locked_inputs::resolve(lock).map_err(invalid)?;
+    if inputs.len() != graph.pinned_inputs() {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
@@ -628,12 +635,7 @@ fn run_locked(
         (TreeId::archive(0), format!("{prefix}flake.nix")),
     )]);
     for (label, node) in &graph.nodes {
-        let Some(pin) = &node.source else {
-            if label != &graph.root {
-                trees.insert(label.clone(), (TreeId::archive(0), "flake.nix".into()));
-            }
-            continue;
-        };
+        let Some(pin) = &node.source else { continue };
         let archive = inputs
             .get(label)
             .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
@@ -659,10 +661,11 @@ fn run_locked(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
+    let relative = relative::bind(&graph, root_dir, &sources, &mut trees).map_err(invalid)?;
     let limits = options.profile.limits();
     let task = jdix_core::progress::Task::start(job.label());
     let result = on_worker(&limits, || {
-        let (mut bundle, expr) = Bundle::from_archives_with_extras(
+        let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
@@ -670,7 +673,6 @@ fn run_locked(
             &limits,
             options.fetcher.is_some(),
         )?;
-        bundle.ancestor_alias = alias;
         let ignored = locked_inputs::check_archives(
             lock,
             &bundle,
@@ -682,7 +684,10 @@ fn run_locked(
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
-            let (dir, info) = match &node.source {
+            // Nix gives a relative input the sourceInfo of its whole tree.
+            let place = relative.get(label);
+            let source = &graph.nodes[place.map_or(label, |place| &place.source)].source;
+            let (dir, info) = match source {
                 Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
@@ -691,18 +696,15 @@ fn run_locked(
                     } else if let Some(time) = options.last_modified {
                         info.extend(modified_fields(time));
                     }
-                    (if label == &graph.root { root_dir } else { "" }, info)
+                    (root_dir, info)
                 }
             };
+            let (dir, display) = place.map_or((dir, dir), |place| (&place.dir, &place.display));
             nodes.insert(
                 label.clone(),
                 LockedNode {
                     tree,
-                    display: if label != &graph.root && node.source.is_none() {
-                        bundle.ancestor_alias.as_deref()
-                    } else {
-                        None
-                    },
+                    display,
                     pin: node.source.as_ref(),
                     flake: node.flake,
                     dir,
@@ -713,6 +715,7 @@ fn run_locked(
         }
         let closure_inputs = closure::Inputs {
             nodes: &nodes,
+            archives: sources.len(),
             root: &graph.root,
             extras: options.fetch_trees,
             fetcher: options.fetcher,
@@ -833,7 +836,7 @@ fn with_graph<T>(
 ) -> Result<T> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
-    if archives.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+    if archives.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     let mut budget = Budget {

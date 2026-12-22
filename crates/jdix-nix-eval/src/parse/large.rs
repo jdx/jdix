@@ -138,6 +138,7 @@ pub(crate) fn parse(
         cursor: Some(Cursor::new(file, source, Some(&origin))),
         origin: Some(origin),
         tokens: &tokens,
+        operators: false,
     };
     let expr = parser.expression(0)?;
     let sets = parser.compact.take().ok_or(Error::Limit)?;
@@ -153,6 +154,7 @@ pub(crate) fn parse(
         };
         module.set(read).map_err(|_| Error::Limit)?;
     }
+    order.note_operators(&parser);
     Ok(expr)
 }
 
@@ -467,6 +469,8 @@ impl Part {
             cursor: Some(Cursor::resume(&body.source, position(&self.file, body.at))),
             origin: Some(self.origin.clone()),
             tokens: &tokens,
+            // The first pass over the whole file already noted its names.
+            operators: false,
         };
         let mut expr = parser.expression(0)?;
         parser.expect("", "end of expression")?;

@@ -85,6 +85,25 @@ fn closures_capture_the_right_scope_and_share_no_argument_values() {
 }
 
 #[test]
+fn a_field_can_replace_an_operator_for_itself_only() {
+    let module = r#"{
+        replaced = rec { "__sub" = a: b: "replaced"; x = 3 - 2; }.x;
+        plain = toString (3 - 2);
+    }"#;
+    for (expression, expected) in [
+        ("(import ./large.nix).replaced", "replaced"),
+        ("(import ./large.nix).plain", "1"),
+        // The importing file's bindings do not reach the module.
+        (
+            r#"let __sub = a: b: "outer"; in (import ./large.nix).plain + (3 - 2)"#,
+            "1outer",
+        ),
+    ] {
+        assert_eq!(run(module, expression).as_deref(), Ok(expected));
+    }
+}
+
+#[test]
 fn unused_fields_still_report_errors() {
     let select = "(import ./large.nix).ok";
     assert!(matches!(

@@ -464,8 +464,8 @@ impl<'a> Eval<'a> {
             "context-free algorithm for hashFile",
             "hashFile algorithm",
         )?;
-        let (_, bytes) = self.source_bytes(value, depth, "hashFile requires a source path")?;
-        Ok(Head::String(digest(bytes).into()))
+        let bytes = self.source_bytes(value, depth, "hashFile requires a source path")?;
+        Ok(Head::String(digest(&bytes).into()))
     }
 
     #[cfg(feature = "verified-sources")]
