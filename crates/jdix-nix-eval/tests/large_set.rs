@@ -534,6 +534,31 @@ fn only_sets_with_flat_names_are_taken_out_of_the_wrapper() {
          ${{\"w\"}} = 1; }}; in {{ ok = builtins.length n.x + n.w; }}"
     );
     assert_eq!(run(&source, select), Ok("5001".into()));
+    // Every spelling of a string without interpolation is a static name.
+    for name in [
+        r#""k""#,
+        r#"("k")"#,
+        r#"(("k"))"#,
+        "''k''",
+        "(''k'')",
+        "x:k",
+        "(x:k)",
+    ] {
+        let source = format!("{{ ${{{name}}} = 7; ok = 1; }}");
+        let select = format!("toString (import ./large.nix).${{{name}}}");
+        assert_eq!(run(&source, &select), Ok("7".into()), "{name}");
+    }
+    // These are dynamic, dotted or malformed.
+    for entry in [
+        r#"${("k" + "")} = 7;"#,
+        r#"${"${"k"}"} = 7;"#,
+        r#"${("k")}.x = 7;"#,
+        r#"${(("k")} = 7;"#,
+        r#"${("k"))} = 7;"#,
+    ] {
+        let source = format!("{{ {entry} ok = 1; }}");
+        assert!(run(&source, select).is_err(), "{entry}");
+    }
 }
 
 #[test]
@@ -618,4 +643,32 @@ fn merged_fields_spend_the_forced_token_budget() {
     let ok = "(import ./large.nix).ok";
     assert_eq!(run(&source(16), ok), Ok("ok".into()));
     assert_eq!(run(&source(17), ok).unwrap_err().root(), &Error::Limit);
+    // Two sets can't merge once the budget is spent, but a name bound twice is
+    // still reported when either value can't be a set.
+    for (fields, more, expected) in [
+        ("a = { x = 1; };", "s.a.y = 1;", Error::Limit),
+        ("a = 1; a = 2;", "", Error::Duplicate("a".into())),
+        ("a = 1;", "s.a.y = 1;", Error::Duplicate("a".into())),
+        ("a = { x = 1; };", "s.a = 1;", Error::Duplicate("a".into())),
+        (
+            "a = { x = 1; } // { };",
+            "s.a.y = 1;",
+            Error::Duplicate("a".into()),
+        ),
+    ] {
+        // 16 merged fields leave 6,208 tokens, and k16 takes all but 2.
+        let last = format!("k16 = {{ x = [{}]; }};", "0 ".repeat(6199));
+        let fill = (0..16).map(|i| format!("k{i} = {field};"));
+        let merge = (0..17).map(|i| format!("s.k{i}.y = 1;"));
+        let source = format!(
+            "let {} s = {{ {} {last} {fields} }}; {more} in {{ ok = \"ok\"; }}",
+            merge.collect::<String>(),
+            fill.collect::<String>(),
+        );
+        assert_eq!(
+            run(&source, ok).unwrap_err().root(),
+            &expected,
+            "{fields} {more}"
+        );
+    }
 }

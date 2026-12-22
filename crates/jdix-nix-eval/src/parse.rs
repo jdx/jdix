@@ -946,9 +946,13 @@ impl Bindings {
         };
         #[cfg(feature = "verified-sources")]
         let mut binding = binding;
-        // A field of a large set only shows whether it is a set once expanded.
+        // Only two sets can merge, so nothing else spends the budget of a large
+        // set's forced fields.
         #[cfg(feature = "verified-sources")]
-        if let (Binding::Value(first), Binding::Value(second)) = (&mut *existing, &mut binding) {
+        if let (Binding::Value(first), Binding::Value(second)) = (&mut *existing, &mut binding)
+            && large::is_set(first)
+            && large::is_set(second)
+        {
             large::expand(first)?;
             large::expand(second)?;
         }

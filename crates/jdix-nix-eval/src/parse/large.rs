@@ -4,8 +4,8 @@
 //! Validate each field now, keeping its source, position and free variables.
 //! Only fields that evaluation actually forces get a persistent syntax tree.
 use super::{
-    Bindings, Expr, IdentifierOrder, Name, ParseState, Parser, Position, Token, position::Cursor,
-    tokenize, validate,
+    Bindings, Expr, IdentifierOrder, Name, ParseState, Parser, Position, Token, lexer,
+    position::Cursor, tokenize, validate,
 };
 use crate::{Error, Result, bundle::Origin};
 use std::cell::{Cell, OnceCell};
@@ -41,6 +41,7 @@ impl Sets<'_> {
 pub(crate) struct Part {
     pub(super) free: Vec<String>,
     source: Box<str>,
+    is_set: bool,
     tokens: usize,
     origin: Rc<Origin>,
     pos: Position,
@@ -167,11 +168,13 @@ fn is_flat(tokens: &[Token<'_>]) -> bool {
     let mut named = false;
     for (i, token) in tokens.iter().enumerate() {
         if !named {
-            // A static name can also be written as ${"name"}.
             let next = match token.text {
                 "}" => return true,
                 "inherit" => return false,
-                "${" if text(i + 1).starts_with('"') && text(i + 2) == "}" => i + 3,
+                "${" => match static_name(&tokens[i + 1..]) {
+                    Some(count) => i + 1 + count,
+                    None => return false,
+                },
                 name if name.ends_with('{') => return false,
                 _ => i + 1,
             };
@@ -199,6 +202,22 @@ fn is_flat(tokens: &[Token<'_>]) -> bool {
         }
     }
     true
+}
+
+// The token count of a static name after its opening ${, with the closing
+// brace. The grammar also accepts a string without interpolation there, in any
+// number of parentheses, which it requires to match.
+fn static_name(tokens: &[Token<'_>]) -> Option<usize> {
+    let run = |from: usize, paren: &str| {
+        let rest = tokens.iter().skip(from);
+        from + rest.take_while(|token| token.text == paren).count()
+    };
+    let literal = run(0, "(");
+    let text = tokens.get(literal)?.text;
+    let quoted = text.starts_with('"') || text.starts_with("''");
+    let end = run(literal + 1, ")");
+    let whole = (quoted || lexer::uri_token(text)) && tokens.get(end)?.text == "}";
+    whole.then_some(end + 1)
 }
 
 /// Parse the set whose opening brace the parser just consumed.
@@ -232,6 +251,7 @@ pub(super) fn set(parser: &mut Parser<'_>, depth: usize) -> Result<Expr> {
         let part = Part {
             free,
             source: sets.source[start..end].into(),
+            is_set: matches!(value, Expr::Set { .. }),
             tokens: count - parser.tokens.len(),
             origin: origin.clone(),
             pos: part_pos,
@@ -254,6 +274,14 @@ pub(super) fn set(parser: &mut Parser<'_>, depth: usize) -> Result<Expr> {
         recursive: false,
         fields,
     })
+}
+
+/// Whether a value is a set, which another binding of its name can extend.
+pub(super) fn is_set(expr: &Expr) -> bool {
+    match expr {
+        Expr::Compact(part) => part.is_set,
+        expr => matches!(expr, Expr::Set { .. }),
+    }
 }
 
 /// Replace a field that a dotted binding or another set may extend with its
