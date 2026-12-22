@@ -42,6 +42,12 @@ pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 const STORE: &str = "/nix/store/";
 
+/// Attributes that start with `__` but that only nixpkgs' own builder scripts
+/// read, here TeX Live's `build-tex-env.sh`. Nix gives them no meaning and
+/// passes them on like any other. Nix's special attributes start the same
+/// way, so every other such name stays refused.
+const NIXPKGS_ATTRS: [&str; 2] = ["__combine", "__formatsOf"];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -117,6 +123,15 @@ pub(crate) fn host_system() -> String {
     format!("{}-{os}", std::env::consts::ARCH)
 }
 
+/// The 32-bit system an x86_64-linux machine also builds for, as Nix does by
+/// default (see `extra-platforms` in its manual).
+pub(crate) const LINUX32: &str = "i686-linux";
+
+/// Whether a machine of system `host` runs builders for `system` itself.
+fn builds_on(host: &str, system: &str) -> bool {
+    system == host || (host == "x86_64-linux" && system == LINUX32)
+}
+
 impl Derivation {
     /// Parse one derivation, naming content-addressed and other outputs
     /// without a store path instead of failing on their extra fields.
@@ -138,13 +153,15 @@ impl Derivation {
     }
 
     fn validate_store_build(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, Purpose::StoreBuild)
+        self.validate_build(name, Purpose::StoreBuild)?;
+        store::check_names(self, true)
     }
 
     /// A development shell's root, whose environment a command runs in but
     /// whose outputs are never built.
     fn validate_dev_root(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, Purpose::DevRoot)
+        self.validate_build(name, Purpose::DevRoot)?;
+        store::check_names(self, false)
     }
 
     /// The checks each output must pass, by output name. `outputs` maps every
@@ -174,7 +191,21 @@ impl Derivation {
         if !valid_builder {
             return Err(Unsupported(format!("builder {}", self.builder)));
         }
-        if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
+        // A relocated build and a shell run with the host's own personality,
+        // so they are only for the host's system.
+        let host = host_system();
+        let buildable = match purpose {
+            Purpose::Build => self.system == host,
+            Purpose::StoreBuild => builds_on(&host, &self.system),
+            Purpose::DevRoot if self.system != host => {
+                return Err(Unsupported(format!(
+                    "development shell for system {} on {host}",
+                    self.system
+                )));
+            }
+            Purpose::DevRoot => true,
+        };
+        if !buildable || !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(format!("system {}", self.system)));
         }
         let outputs = self.output_paths()?;
@@ -228,9 +259,12 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                // Development shells ignore a derivation's HOME and always run
-                // stdenv/setup with HOME=/homeless-shelter.
-                "HOME" if purpose == Purpose::DevRoot => {}
+                // As in Nix, a derivation's HOME replaces /homeless-shelter for
+                // its builder. The sandbox grants nothing for it. Development
+                // shells ignore it and always run stdenv/setup with
+                // HOME=/homeless-shelter, and a build with relocated inputs
+                // sets its own.
+                "HOME" if purpose != Purpose::Build => {}
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -274,6 +308,7 @@ impl Derivation {
                 | "TMP"
                 | "TEMP"
                 | "TEMPDIR" => return Err(Unsupported(key.clone())),
+                key if NIXPKGS_ATTRS.contains(&key) => (),
                 _ if key.starts_with("__") => return Err(Unsupported(key.clone())),
                 _ => (),
             }
@@ -288,6 +323,19 @@ impl Derivation {
             self.output_checks(&outputs)?;
         }
         Ok(())
+    }
+
+    /// The names in `passAsFile`, as written. With structured attributes it is
+    /// an attribute like any other and lists nothing.
+    fn pass_as_file(&self) -> BTreeSet<&str> {
+        let list = match &self.structured_attrs {
+            Some(_) => "",
+            None => self.env.get("passAsFile").map_or("", String::as_str),
+        };
+        // Any other blank, such as a form feed, belongs to a name.
+        list.split([' ', '\t', '\n', '\r'])
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 
     /// Output names and store base names of an input-addressed derivation.
@@ -468,14 +516,34 @@ fn rewrite(mut value: &str, paths: &BTreeMap<&str, &str>) -> Result<String, Buil
     Ok(result)
 }
 
-/// Nix replaces `builtins.placeholder "out"` with the output's store path when
-/// the build starts. The relocation then maps that path like any other
-/// reference, so the builder sees the private output it writes to.
+/// An argument or variable as a relocated builder sees it: the placeholder of
+/// `out` resolved, and every store path mapped.
 fn relocate(value: &str, out: &str, paths: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
-    rewrite(
-        &value.replace(&store::placeholder("out"), &format!("{STORE}{out}")),
-        paths,
-    )
+    let logical = value.replace(&store::placeholder("out"), &format!("{STORE}{out}"));
+    rewrite(&logical, paths)
+}
+
+/// The environment of a relocated builder. Nix resolves placeholders in names
+/// too, which can make two names equal. It then passes both, which a map
+/// cannot hold.
+fn relocate_env(
+    env: &BTreeMap<String, String>,
+    out: &str,
+    paths: &BTreeMap<&str, &str>,
+) -> Result<BTreeMap<String, String>, BuildError> {
+    let mut relocated = BTreeMap::new();
+    for (name, value) in env {
+        let key = relocate(name, out, paths)?;
+        if relocated
+            .insert(key, relocate(value, out, paths)?)
+            .is_some()
+        {
+            return Err(Unsupported(format!(
+                "variable {name:?} has the same name as another one"
+            )));
+        }
+    }
+    Ok(relocated)
 }
 
 struct Bindings<'a> {
@@ -599,11 +667,11 @@ impl BuildPlan {
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
             if !isolated {
-                "mise-pkg-nix-build-v3"
+                "mise-pkg-nix-build-v4"
             } else if cfg!(target_os = "macos") {
-                "mise-pkg-nix-build-seatbelt-v2"
+                "mise-pkg-nix-build-seatbelt-v3"
             } else {
-                "mise-pkg-nix-build-bwrap-v3"
+                "mise-pkg-nix-build-bwrap-v4"
             },
             prefix,
             staged,
@@ -622,11 +690,7 @@ impl BuildPlan {
             .iter()
             .map(|arg| relocate(arg, out, &paths))
             .collect::<Result<_, _>>()?;
-        let env = drv
-            .env
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), relocate(v, out, &paths)?)))
-            .collect::<Result<_, BuildError>>()?;
+        let env = relocate_env(&drv.env, out, &paths)?;
         Ok(Self {
             id,
             isolated,
