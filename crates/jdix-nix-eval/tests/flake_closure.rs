@@ -1281,6 +1281,37 @@ fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
     ));
 }
 
+// Nix 2.36.0 produced this derivation from the same lock, whose halves
+// spell one GitHub repository differently.
+#[test]
+fn github_name_case_in_a_lock_matches_nix_2_36() {
+    let data = archive(&[
+        ("flake.nix", "{ outputs = { self }: { v = \"flake\"; }; }\n"),
+        ("file", "hello\n"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["original"] = json!({ "type": "github", "owner": "Example", "repo": "Data" });
+    let flake = r#"{
+      inputs.d.url = "github:Example/Data";
+      outputs = { self, d }: {
+        packages.x86_64-linux.default = derivation {
+          name = "flag";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          attrs = builtins.attrNames d;
+          value = d.v or "none";
+          src = d.outPath;
+        };
+      };
+    }"#;
+    let lock = lock(json!({ "d": node }), json!({ "d": "d" }));
+    let result = closure(flake, &lock, &[("d", &data)], "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/cgr3q694a6xdhnys9jm43qmszc5y2gvw-flag.drv"
+    );
+}
+
 #[test]
 fn rejects_mismatched_archives_locks_and_declarations() {
     let pkgs = nixpkgs();

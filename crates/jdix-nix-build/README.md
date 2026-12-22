@@ -411,6 +411,8 @@ Legacy Haskell flakes can use a quoted input such as `"ghc-8.6.5-iohk"` with a l
 
 Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
+As in Nix, the owner and repository of a `github` node's original and locked fields can differ in ASCII case, because GitHub ignores it. `flake.nix` must still spell them exactly like the original.
+
 #### Git inputs
 
 A `git` node needs more than a GET, so `FetchedSources::fetch_with` takes a transport that receives a `Request`: a URL, extra headers, and a body for a POST. Archive downloads go through the same transport as plain GETs.

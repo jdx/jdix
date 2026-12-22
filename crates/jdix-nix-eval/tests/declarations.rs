@@ -913,3 +913,52 @@ fn matches_sourcehut_url_ref_rev_and_dir_declarations() {
         .is_ok()
     );
 }
+
+// Nix 2.36.0 keeps a lock whose halves differ in case, and compares
+// flake.nix with the original half only.
+#[test]
+fn github_names_ignore_case_only_between_the_halves_of_a_lock_node() {
+    let mut data = lock();
+    data["nodes"]["helpers_2"]["original"]["owner"] = json!("Tools");
+    data["nodes"]["helpers_2"]["original"]["repo"] = json!("Helpers");
+    let text = data.to_string();
+    let urls = [
+        r#"lib.url = "github:Tools/Helpers";"#,
+        r#"lib = { type = "github"; owner = "Tools"; repo = "Helpers"; };"#,
+    ];
+    for declared in urls {
+        let source = flake(declared);
+        assert_eq!(reconcile(&source, &text).unwrap(), resolve(&text).unwrap());
+        for (from, to) in [("Tools", "tools"), ("Helpers", "helpers")] {
+            assert_eq!(
+                reconcile(&source.replace(from, to), &text),
+                Err(Error::DeclarationMismatch("lib".into()))
+            );
+        }
+    }
+    // Only ASCII case may differ, and only where the forge ignores it.
+    for (key, name) in [
+        ("owner", "Other"),
+        ("owner", "Tools-"),
+        ("repo", "Helper"),
+        ("repo", "Helpers.git"),
+    ] {
+        let mut wrong = data.clone();
+        wrong["nodes"]["helpers_2"]["original"][key] = json!(name);
+        assert_eq!(
+            reconcile(&flake(urls[0]), &wrong.to_string()),
+            Err(Error::InvalidSource("helpers_2".into())),
+            "{name}"
+        );
+    }
+    for half in ["original", "locked"] {
+        data["nodes"]["helpers_2"][half]["type"] = json!("gitlab");
+    }
+    assert_eq!(
+        reconcile(
+            &flake(r#"lib.url = "gitlab:Tools/Helpers";"#),
+            &data.to_string()
+        ),
+        Err(Error::InvalidSource("helpers_2".into()))
+    );
+}
