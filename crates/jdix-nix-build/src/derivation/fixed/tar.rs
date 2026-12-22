@@ -7,6 +7,8 @@ use std::path::Path;
 
 /// Entries of one archive.
 const MAX_FILES: usize = 100_000;
+/// The names of one archive's entries, which are held in memory.
+pub(super) const MAX_NAMES: usize = 32 << 20;
 /// A text file or a tar header's extension, which are held in memory.
 pub(super) const MAX_TEXT: u64 = 16 << 20;
 
