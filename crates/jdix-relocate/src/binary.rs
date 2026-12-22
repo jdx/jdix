@@ -905,12 +905,28 @@ fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
         };
         let addr = get(elf::DT_STRTAB)?;
         let size = get(elf::DT_STRSZ)?;
-        let table = segments
-            .iter()
-            .filter(|p| p.p_type(endian) == elf::PT_LOAD)
-            .find_map(|p| {
-                let (offset, len) = p.file_range(endian);
-                let skip = addr.checked_sub(p.p_vaddr(endian).into())?;
+        let loads = || segments.iter().filter(|p| p.p_type(endian) == elf::PT_LOAD);
+        let table = loads()
+            .enumerate()
+            .find_map(|(i, first)| {
+                let (offset, mut len) = first.file_range(endian);
+                let vaddr: u64 = first.p_vaddr(endian).into();
+                let skip = addr.checked_sub(vaddr)?;
+                // `patchelf` can grow the table across the end of a segment
+                // into the next one. That is still one range if the next
+                // segment goes on right there, in the file and in memory.
+                let mut last = first;
+                for next in loads().skip(i + 1) {
+                    let follows = skip < len
+                        && last.p_memsz(endian).into() == last.p_filesz(endian).into()
+                        && vaddr.checked_add(len) == Some(next.p_vaddr(endian).into())
+                        && offset.checked_add(len) == Some(next.p_offset(endian).into());
+                    if !follows {
+                        break;
+                    }
+                    len = len.checked_add(next.p_filesz(endian).into())?;
+                    last = next;
+                }
                 (skip.checked_add(size)? <= len).then_some(())?;
                 Some((offset.checked_add(skip)?, size))
             })

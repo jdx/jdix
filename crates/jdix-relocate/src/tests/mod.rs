@@ -5,6 +5,7 @@ mod dangling;
 mod deep;
 mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod elf_segments;
 mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fingerprint;
