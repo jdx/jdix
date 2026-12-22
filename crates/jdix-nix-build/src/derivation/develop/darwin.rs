@@ -19,6 +19,17 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// Before a command, end `PATH` with the directory of the shell's own Bash
+/// when it holds an `sh`, as in every nixpkgs Bash. `nix develop` puts its
+/// Bash there too, so `sh` is found in a shell without a stdenv. The
+/// directory is an input the sandbox already allows. The host's `/bin/sh`
+/// stays out of reach.
+const OWN_SH: &str = r#"
+if [[ -x ${BASH%/*}/sh ]]; then
+    export PATH="${PATH:+$PATH:}${BASH%/*}" || exit 125
+fi
+"#;
+
 impl DevShellPlan {
     /// Relocate the verified inputs into a fresh short directory under
     /// `scratch` and run an explicit command under macOS Seatbelt. Pass a
@@ -244,7 +255,8 @@ impl DevShellPlan {
         }
         match argv {
             Some(argv) => {
-                self.launch_relocated(("", super::EXEC), false, scratch, argv, snapshot, source)
+                let tail = format!("{OWN_SH}{}", super::EXEC);
+                self.launch_relocated(("", &tail), false, scratch, argv, snapshot, source)
             }
             None => self.launch_relocated(
                 (environment::KEEP_STDOUT, environment::CAPTURE),

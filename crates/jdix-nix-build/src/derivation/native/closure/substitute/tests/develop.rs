@@ -55,6 +55,7 @@ fn stage(setup: &str) -> (Fixture, LocalFlake) {
         nar_from_files([
             ("bash", bash.as_slice(), true),
             ("chmod", chmod.as_slice(), true),
+            ("sh", bash.as_slice(), true),
         ])
         .unwrap(),
     );
@@ -201,6 +202,46 @@ fn rejects_bad_command_and_setup_cannot_exit_early_with_success() {
 }
 
 // Every entry below a directory: its path, inode, mode and file bytes.
+#[test]
+fn sh_is_the_shells_own_bash_after_the_setup_path() {
+    let run = |setup: &str, argv: &[&str]| {
+        let (fixture, _) = stage(setup);
+        let objects = dev_shell_inputs(
+            &fixture.closure,
+            &fixture.client,
+            &fixture.store,
+            &BTreeMap::new(),
+            |key| fixture.fetch(key),
+        )
+        .unwrap();
+        DevShellPlan::new(&fixture.closure, &objects)
+            .unwrap()
+            .run_relocated_trusted(&fixture.prefix, argv)
+            .unwrap()
+    };
+    // A shell without a stdenv can leave PATH empty or unusable.
+    for path in ["", "/path-not-set"] {
+        let output = run(
+            &format!("export PATH='{path}'\n"),
+            &["sh", "-c", "[[ ! -r /bin/sh ]] && echo \"$PATH\""],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let own = stdout.strip_prefix(path).unwrap().trim_end();
+        let own = own.strip_prefix(':').unwrap_or(own);
+        assert!(own.starts_with('/') && !own.contains(':'), "{stdout}");
+        assert!(!own.starts_with("/bin"), "{stdout}");
+    }
+    // A program of the shell with that name comes first.
+    let output = run(
+        "printf '#!%s\\necho setup\\n' \"$BASH\" > \"$PWD/sh\"\n\
+         @bash@/chmod 0755 \"$PWD/sh\"\nexport PATH=\"$PWD\"\n",
+        &["sh"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"setup\n");
+}
+
 fn tree_state(dir: &Path) -> Vec<(PathBuf, u64, u32, Vec<u8>)> {
     use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
