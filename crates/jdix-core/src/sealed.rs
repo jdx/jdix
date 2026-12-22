@@ -68,9 +68,11 @@ fn unsealed(
     if mode.contains(Mode::WUSR) {
         return None;
     }
-    // A waiter holds its shared lock only for a moment. If something else
-    // keeps the lock, go ahead: it keeps waiters out just as well.
-    lock_within_a_second(&opened, FlockOperation::NonBlockingLockExclusive);
+    // Without the lock a verifier could read the mode while it is opened up,
+    // so give up instead. A waiter holds its shared lock only for a moment.
+    if !lock_within_a_second(&opened, FlockOperation::NonBlockingLockExclusive) {
+        return None;
+    }
     fchmod(&opened, mode | Mode::WUSR).ok()?;
     let renamed = rename();
     // An error from here would read as a rename that never happened. A
@@ -93,13 +95,14 @@ pub fn wait_until_sealed(path: &Path) {
 }
 
 /// Take the lock `operation` asks for, giving up after a second.
-fn lock_within_a_second(file: impl AsFd, operation: FlockOperation) {
+fn lock_within_a_second(file: impl AsFd, operation: FlockOperation) -> bool {
     for _ in 0..100 {
         match flock(&file, operation) {
             Err(rustix::io::Errno::WOULDBLOCK) => std::thread::sleep(Duration::from_millis(10)),
-            _ => return,
+            taken => return taken.is_ok(),
         }
     }
+    false
 }
 
 /// Seal `name` in `dir` again if it is a directory that a [rename_noreplace]
@@ -169,6 +172,18 @@ mod tests {
         fs::write(dir.path().join("file"), "").unwrap();
         reseal(&held, Path::new("file")).unwrap();
         reseal(&held, Path::new("absent")).unwrap();
+    }
+
+    #[test]
+    fn a_directory_someone_else_keeps_locked_is_not_opened_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sealed");
+        sealed(&path);
+        let holder = std::fs::File::open(&path).unwrap();
+        flock(&holder, FlockOperation::LockShared).unwrap();
+        let renamed = unsealed(CWD, &path, || unreachable!("renamed without the lock"));
+        assert!(renamed.is_none());
+        assert_eq!(mode(&path), 0o555);
     }
 
     #[test]

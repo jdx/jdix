@@ -691,6 +691,31 @@ fn a_detach_that_stopped_before_its_rename_is_resealed() -> io::Result<()> {
 }
 
 #[test]
+fn recovery_leaves_the_same_inode_with_other_contents_as_it_is() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    INTERRUPT.set(|now| match now {
+        "prepared" => Err(io::Error::other("interrupted")),
+        _ => Ok(()),
+    });
+    let interrupted = registry.reclaim(&cache.client, 1, 0, 10, || Ok(vec![]));
+    INTERRUPT.set(|_| Ok(()));
+    assert!(interrupted.is_err());
+    // Stands in for a later directory that was given the freed inode.
+    let path = store.join(name_of(&object.store_path));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    fs::write(path.join("new"), "being built")?;
+    // What the live snapshot makes of it is not under test.
+    let _ = registry.reclaim(&cache.client, 1, 0, 0, || Ok(vec![]));
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o755);
+    Ok(())
+}
+
+#[test]
 fn recovery_leaves_a_later_directory_at_the_name_as_it_is() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir()?;
