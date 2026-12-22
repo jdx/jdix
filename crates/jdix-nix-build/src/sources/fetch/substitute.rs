@@ -25,6 +25,10 @@ impl FetchedSources {
     /// that hash. A path the binary cache lacks is an error. The limits of
     /// [Self::fetch] apply.
     ///
+    /// A missing path is refused if a `git` node of the same lock has its
+    /// `narHash` and a `lastModified` or `revCount`. The stored tree would
+    /// be a cache hit for that node and skip the checks of those claims.
+    ///
     /// [Self::fetch_cached] and [Self::fetch_with] never substitute. Call
     /// this first; they check the stored entry again.
     pub fn substitute_paths<R: Read>(
@@ -50,6 +54,14 @@ impl FetchedSources {
                 continue;
             }
             let label = labels[0];
+            if let Some((git, _)) = pins
+                .iter()
+                .find(|(_, pin)| pin.nar_hash == nar_hash && super::claims_metadata(&pin.location))
+            {
+                return Err(BuildError::Unsupported(format!(
+                    "source node {label:?}: substituting it would skip the lastModified and revCount checks of git node {git:?}"
+                )));
+            }
             let invalid = |err: &dyn std::fmt::Display| {
                 BuildError::Invalid(format!("substituted source node {label:?}: {err}"))
             };

@@ -262,12 +262,8 @@ impl FetchedSources {
         // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
-            let claims = matches!(
-                &pin.location,
-                Location::Git { last_modified, rev_count, .. }
-                    if last_modified.is_some() || rev_count.is_some()
-            );
-            let absent = claims && cache::open(cache, key.1, key.2, false)?.is_none();
+            let absent = claims_metadata(&pin.location)
+                && cache::open(cache, key.1, key.2, false)?.is_none();
             groups.push((key, pin, shared, absent));
         }
         let task = Task::counted("fetching flake inputs", groups.len() as u64);
@@ -553,6 +549,15 @@ fn make_room(
         }
     }
     Ok(())
+}
+
+// Whether a download checks metadata that a cache hit takes from the lock.
+fn claims_metadata(location: &Location) -> bool {
+    matches!(
+        location,
+        Location::Git { last_modified, rev_count, .. }
+            if last_modified.is_some() || rev_count.is_some()
+    )
 }
 
 // Run a cache operation. While it fails for lack of descriptors, read a

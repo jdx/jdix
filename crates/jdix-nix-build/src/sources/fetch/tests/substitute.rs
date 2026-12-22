@@ -216,3 +216,46 @@ fn a_damaged_cache_entry_is_not_replaced() {
     assert!(remote.requests.borrow().is_empty());
     assert!(offline(&lock, &cache).is_err());
 }
+
+#[test]
+fn a_substituted_tree_never_skips_the_checks_of_a_git_input() {
+    let nar = tree();
+    let with_git = |claims: Value| {
+        let mut lock = lock(&nar);
+        let mut locked = json!({
+            "type":"git","url":"https://example.com/r.git",
+            "rev":"0123456789abcdef0123456789abcdef01234567","narHash":nar_hash(&nar)
+        });
+        locked
+            .as_object_mut()
+            .unwrap()
+            .extend(claims.as_object().unwrap().clone());
+        lock["nodes"]["root"]["inputs"]["lib"] = json!("lib");
+        lock["nodes"]["lib"] = json!({"locked":locked});
+        lock.to_string()
+    };
+    for claims in [
+        json!({"lastModified":1}),
+        json!({"revCount":2}),
+        json!({"lastModified":1,"revCount":2}),
+    ] {
+        let lock = with_git(claims);
+        let remote = Remote::new(&nar, &nar, KEY);
+        let cache = MemoryCache::default();
+        // A retry is refused too, since nothing was stored.
+        for _ in 0..2 {
+            let err = remote.substitute(&lock, &cache).unwrap_err().to_string();
+            assert!(err.contains("checks of git node \"lib\""), "{err}");
+        }
+        assert!(remote.requests.borrow().is_empty());
+        assert!(cache.0.borrow().is_empty());
+
+        // A tree the cache already held is a hit for both, as before.
+        cache.0.borrow_mut().insert(nar_hash(&nar), nar.clone());
+        assert_eq!(remote.substitute(&lock, &cache).unwrap(), 0);
+    }
+    // Without such metadata there is nothing to skip.
+    let remote = Remote::new(&nar, &nar, KEY);
+    let cache = MemoryCache::default();
+    assert_eq!(remote.substitute(&with_git(json!({})), &cache).unwrap(), 1);
+}
