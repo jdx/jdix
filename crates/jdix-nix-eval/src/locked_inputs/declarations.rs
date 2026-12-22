@@ -749,7 +749,9 @@ fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
     if name.len() <= 255 && (github_ref(short) || slashed_ref(short)) {
         return true;
     }
-    if name.len() >= 12 && abbreviated_commit(name) {
+    // GitHub shows a commit as its first seven digits. Nix asks GitHub for such
+    // a ref as for any branch, so it must begin the locked revision.
+    if name.len() >= 7 && abbreviated_commit(name) {
         return rev.is_none_or(|full| full.starts_with(name));
     }
     // `refs/pull/1/head` and `pull/1/head` are two names of one ref to GitHub.

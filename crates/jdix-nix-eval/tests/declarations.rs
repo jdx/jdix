@@ -964,6 +964,7 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
         "pull/41/merge",
         "refs/pull/41/head",
         "refs/pull/41/merge",
+        &REV[..7],
         &REV[..12],
         &REV[..39],
     ] {
@@ -1013,7 +1014,11 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
         "pull/2/junk",
         "pull/1/%2f",
         "pull/18446744073709551616/head",
-        &REV[..11],
+        &REV[..6],
+        &REV[1..9],
+        &REV[..7].to_uppercase(),
+        "deadbee",
+        "1234567",
         "abcdef012345",
     ] {
         let mut graph = lock();
