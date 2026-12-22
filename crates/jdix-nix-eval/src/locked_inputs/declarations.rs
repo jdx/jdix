@@ -55,6 +55,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 255 bytes are unsupported. This only compares declarations. The caller
 /// must authenticate the lock, including the full revision and archive hash.
 /// No branch or tag is resolved or checked for current membership.
+/// The owner and repository of a GitHub original can differ from the locked
+/// ones in ASCII case only. The declaration must use the original's spelling.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
 /// If the child has no such lock edge, a literal `DEP.follows = "DEP"`
@@ -876,9 +878,18 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         return Err(Error::UnsupportedSource(id.into()));
     }
     let text = |key| original.get(key).and_then(|v| v.as_str());
+    let (Some(owner), Some(repo)) = (text("owner"), text("repo")) else {
+        return Err(Error::InvalidSource(id.into()));
+    };
+    // GitHub ignores ASCII case in account and repository names. Nix keeps
+    // a lock whose two halves spell one repository differently.
+    let same_name = |declared: &str, locked: &str| match source.forge {
+        Forge::Github => declared.eq_ignore_ascii_case(locked),
+        _ => declared == locked,
+    };
     if text("type") != Some(forge)
-        || text("owner") != Some(&source.owner)
-        || text("repo") != Some(&source.repo)
+        || !same_name(owner, &source.owner)
+        || !same_name(repo, &source.repo)
         || original.contains_key("dir") != source.dir.is_some()
         || text("dir") != source.dir.as_deref()
         || (original.contains_key("rev") && text("rev") != Some(&source.rev))
@@ -887,7 +898,8 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     {
         return Err(Error::InvalidSource(id.into()));
     }
-    let mut url = format!("{forge}:{}/{}", source.owner, source.repo);
+    // flake.nix must repeat the original's spelling exactly.
+    let mut url = format!("{forge}:{owner}/{repo}");
     if original.contains_key("ref") {
         if original.contains_key("rev") {
             return Err(Error::UnsupportedSource(id.into()));

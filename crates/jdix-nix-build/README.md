@@ -430,6 +430,8 @@ A GitLab input on another host needs the same host in `flake.nix`, in the origin
 
 Other fetched tarballs, other Git hosts and GitHub or SourceHut nodes on a custom host are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
+As in Nix, the owner and repository of a `github` node's original and locked fields can differ in ASCII case, because GitHub ignores it. `flake.nix` must still spell them exactly like the original.
+
 A `gitlab:` input can name a branch or tag as `gitlab:OWNER/REPO/REF` or `gitlab:OWNER/REPO?ref=REF`. It must match the lock's `original.ref` exactly. The locked full revision and `narHash` select the source. An input whose URL a parent flake overrides can use the same forms, including `?rev=FULL_REV`. A URL with a ref or revision in both its path and its query is refused.
 
 A `github:`, `gitlab:` or `sourcehut:` URL can also name the forge's own host, as in `sourcehut://git.sr.ht/~OWNER/REPO`. Nix ignores a host in that position, whatever it is, and locks the same source as without it. jdix and `jdix lock` accept only `github.com`, `gitlab.com` and `git.sr.ht`, so a URL that seems to name another server is refused.
