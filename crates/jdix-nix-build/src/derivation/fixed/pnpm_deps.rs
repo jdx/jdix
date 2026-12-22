@@ -731,8 +731,13 @@ fn check_settings(src: &Path) -> Result<bool, Failure> {
     let mut check = |file: &str, key: &str, value: &str| {
         // The files spell a setting `node-linker` and `nodeLinker`.
         let name = key.replace('-', "").to_ascii_lowercase();
+        // `name[]=value` in .npmrc adds to a list, which none of these may be.
+        let (name, list) = match name.strip_suffix("[]") {
+            Some(name) => (name, true),
+            None => (name.as_str(), false),
+        };
         let value = value.trim_matches(['"', '\'', ' ']);
-        let supported = match name.as_str() {
+        let supported = match name {
             "configdependencies" | "registries" | "include" | "omit" | "only" => false,
             "dev" | "prod" | "production" => value == "false",
             "optional" => value == "true",
@@ -740,9 +745,13 @@ fn check_settings(src: &Path) -> Result<bool, Failure> {
                 whole |= value == "hoisted";
                 matches!(value, "hoisted" | "isolated")
             }
-            _ => !name.ends_with("registry") || is_registry(value),
+            _ if name.ends_with("registry") => is_registry(value),
+            // The environment decides which setting it is, except for the
+            // credentials of a registry.
+            _ if name.contains("${") && !name.starts_with("//") => false,
+            _ => return Ok(()),
         };
-        if supported {
+        if supported && !list {
             return Ok(());
         }
         Err(Failure::Lock(UnsupportedLock(format!(
@@ -764,10 +773,9 @@ fn check_settings(src: &Path) -> Result<bool, Failure> {
         }
     }
     for line in read_text(&src.join(".npmrc"))?.unwrap_or_default().lines() {
-        if let Some((key, value)) = line.split_once('=')
-            && !line.trim_start().starts_with(['#', ';'])
-        {
-            check(".npmrc", key.trim(), value)?;
+        if !line.trim_start().starts_with(['#', ';', '[']) {
+            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+            check(".npmrc", key.trim_matches(['"', '\'', ' ', '\t']), value)?;
         }
     }
     Ok(whole)

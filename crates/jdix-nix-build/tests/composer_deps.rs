@@ -455,15 +455,13 @@ fn bounds_the_directories_of_archives() {
     let inputs = dirs.inputs(&lock(), None);
     let drv = deps(repository(false));
     for (files, depth, reason) in [
-        (1, 257, "more than 256 nested directories"),
-        (
-            10_000,
-            100,
-            "too many files and directories in the ZIP archives",
-        ),
+        // With the package's three directories and the file, but not `top`.
+        (1, 252, "hash mismatch"),
+        (1, 253, "more than 256 deep in the output"),
+        (10_000, 100, "too many files and directories"),
     ] {
         let names: Vec<_> = (0..files)
-            .map(|file| format!("top/{file}/{}file", "d/".repeat(depth - 3)))
+            .map(|file| format!("top/{file}/{}file", "d/".repeat(depth - 1)))
             .collect();
         let entries: Vec<_> = names
             .iter()
@@ -471,7 +469,10 @@ fn bounds_the_directories_of_archives() {
             .collect();
         let archive = zip(&entries);
         let error = dirs
-            .realize(&drv, &inputs, |_| Ok(Cursor::new(archive.clone())))
+            .realize(&drv, &inputs, |url| match url {
+                ONE_URL => Ok(Cursor::new(archive.clone())),
+                _ => get(url),
+            })
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
     }
@@ -525,5 +526,35 @@ fn fails_closed_on_unsupported_lockfiles() {
             .realize(&deps(repository(false)), &inputs, no_download)
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}
+
+/// The directories that lead to a package count too.
+#[test]
+fn bounds_the_directories_of_packages() {
+    let packages = |count: usize, depth: usize| {
+        let packages: Vec<_> = (0..count)
+            .map(|n| {
+                json!({
+                    "name": format!("acme/p{n}"),
+                    "version": format!("dev-{}x", "x/".repeat(depth - 1)),
+                    "dist": { "type": "zip", "url": ONE_URL, "reference": "1", "shasum": "" },
+                    "type": "library",
+                })
+            })
+            .collect();
+        json!({ "packages": packages, "packages-dev": [], "plugin-api-version": "2.6.0" })
+            .to_string()
+    };
+    for (count, depth, reason) in [
+        (4_000, 100, "too many files and directories"),
+        (1, 255, "more than 256 deep in the output"),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.inputs(&packages(count, depth), None);
+        let error = dirs
+            .realize(&deps(repository(false)), &inputs, no_download)
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
     }
 }

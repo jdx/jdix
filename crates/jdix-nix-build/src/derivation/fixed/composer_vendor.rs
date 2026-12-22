@@ -130,6 +130,9 @@ pub(super) fn realize(
     let installed = Installed::parse(&bound.lock, &bound.packages, vendor)
         .map_err(|error| context.lock_error(error))?;
 
+    let archives = bound.packages.iter().filter(|p| p.archive.is_some());
+    let dirs = archives.map(|package| format!("vendor/{}", package.name));
+    let mut archives = Archives::new(&context, out_path, dirs)?;
     fs::create_dir(out_path)?;
     let copy = |name: &str, bytes: &[u8], from: Option<&Path>| {
         let path = out_path.join(name);
@@ -164,7 +167,6 @@ pub(super) fn realize(
         &installed_versions,
     )?;
 
-    let mut archives = Archives::new(out_path);
     for package in &bound.packages {
         if let Some(archive) = &package.archive {
             archives.install(&context, archive, &vendor_dir.join(&package.name), upstream)?;

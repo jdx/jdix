@@ -367,9 +367,13 @@ pub(super) fn realize(
 ) -> Result<(), BuildError> {
     let context = Context { drv, hook: HOOK };
     let bound = bind(&context, deps, pool)?;
+    let dirs = bound.packages.iter().map(|package| match package.archive {
+        Some(_) => format!("{}/{}", package.name, package.version),
+        None => package.name.clone(),
+    });
+    let mut archives = Archives::new(&context, out_path, dirs)?;
     fs::create_dir(out_path)?;
     write_file(&out_path.join(COMPOSER_LOCK), &bound.lock)?;
-    let mut archives = Archives::new(out_path);
     for package in &bound.packages {
         let path = out_path.join(&package.name);
         match &package.archive {
@@ -392,12 +396,21 @@ pub(super) struct Archives {
 }
 
 impl Archives {
-    pub(super) fn new(out_path: &Path) -> Self {
-        Self {
+    /// For the output at `out_path`, where the caller is about to create `dirs`.
+    pub(super) fn new(
+        context: &Context<'_>,
+        out_path: &Path,
+        dirs: impl IntoIterator<Item = String>,
+    ) -> Result<Self, BuildError> {
+        let mut unpacker = Unpacker::new(out_path, MAX_UNPACKED, MAX_ENTRIES);
+        unpacker
+            .reserve(dirs)
+            .map_err(|err| context.failed(err.to_string()))?;
+        Ok(Self {
             scratch: out_path.with_file_name(".composer-deps"),
             downloads: MAX_DOWNLOADS,
-            unpacker: Unpacker::new(MAX_UNPACKED, MAX_ENTRIES),
-        }
+            unpacker,
+        })
     }
 
     /// Unpack `archive` as the new directory `path`, without its links.
@@ -475,10 +488,13 @@ use super::unzip::Unpacker;
 struct Unpacker;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Unpacker {
-    fn new(_: u64, _: usize) -> Self {
+    fn new(_: &Path, _: u64, _: usize) -> Self {
         Self
     }
     fn unpack(&mut self, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn reserve(&mut self, _: impl IntoIterator<Item = String>) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
     fn finish(self) -> io::Result<()> {

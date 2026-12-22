@@ -16,7 +16,8 @@ use zip::{
 const MAX_LINK: u64 = 4096;
 /// The paths and targets of all links of an output, which are kept in memory.
 const MAX_LINKS: usize = 32 << 20;
-/// Nested directories, which is also the limit for an output.
+/// Names in the path of a file or directory in an output, the same limit as for
+/// every output.
 const MAX_DEPTH: usize = 256;
 /// The end record without a comment.
 const END: usize = 22;
@@ -97,12 +98,19 @@ fn directory(
     Ok((entries, start))
 }
 
-/// The number of files and directories that `names` make, or an error if one has
-/// too many parents.
-fn count_entries(names: &[String]) -> io::Result<usize> {
-    let mut paths: Vec<_> = names.iter().map(|name| name.split('/')).collect();
-    if paths.iter().any(|path| path.clone().count() > MAX_DEPTH) {
-        return Err(invalid(format!("more than {MAX_DEPTH} nested directories")));
+/// The number of files and directories that `paths` make in a directory at
+/// `depth` in the output, or an error if one is too deep. An empty path is that
+/// directory.
+fn count_entries(paths: &[String], depth: usize) -> io::Result<usize> {
+    let paths = paths.iter().filter(|path| !path.is_empty());
+    let mut paths: Vec<_> = paths.map(|path| path.split('/')).collect();
+    if paths
+        .iter()
+        .any(|path| depth + path.clone().count() > MAX_DEPTH)
+    {
+        return Err(invalid(format!(
+            "files or directories more than {MAX_DEPTH} deep in the output"
+        )));
     }
     // Next to each other in this order are the paths with the most parents in
     // common, so only the rest of a path is new.
@@ -124,6 +132,7 @@ fn count_entries(names: &[String]) -> io::Result<usize> {
 /// for the same one because it ignores case.
 #[must_use]
 pub(super) struct Unpacker {
+    root: PathBuf,
     /// What the files may still add up to.
     bytes: u64,
     /// How many files and directories may still be created. Directories that
@@ -135,13 +144,29 @@ pub(super) struct Unpacker {
 }
 
 impl Unpacker {
-    pub(super) fn new(bytes: u64, entries: usize) -> Self {
+    /// For the output at `root`.
+    pub(super) fn new(root: &Path, bytes: u64, entries: usize) -> Self {
         Self {
+            root: root.to_owned(),
             bytes,
             entries,
             link_bytes: MAX_LINKS,
             links: Vec::new(),
         }
+    }
+
+    /// Count `dirs` in the output and the directories they are in, before the
+    /// caller creates them. [Self::unpack] counts only what is in its `dest`.
+    pub(super) fn reserve(&mut self, dirs: impl IntoIterator<Item = String>) -> io::Result<()> {
+        self.charge(&dirs.into_iter().collect::<Vec<_>>(), 0)
+    }
+
+    fn charge(&mut self, paths: &[String], depth: usize) -> io::Result<()> {
+        self.entries = self
+            .entries
+            .checked_sub(count_entries(paths, depth)?)
+            .ok_or_else(|| invalid("too many files and directories in the output"))?;
+        Ok(())
     }
 
     /// Create the links of all archives.
@@ -165,12 +190,12 @@ impl Unpacker {
     pub(super) fn unpack(&mut self, archive: &Path, dest: &Path) -> io::Result<()> {
         let reader = BufReader::new(fs::File::open(archive)?);
         let mut archive = open(reader, usize::from(u16::MAX), true)?;
-        let mut names = Vec::with_capacity(archive.len());
+        let mut paths = Vec::with_capacity(archive.len());
         let mut tops = BTreeSet::new();
         let mut files_on_top = false;
         for index in 0..archive.len() {
             let entry = archive.by_index_raw(index)?;
-            let name = std::str::from_utf8(entry.name_raw())
+            let path = std::str::from_utf8(entry.name_raw())
                 .ok()
                 .and_then(|name| name.strip_suffix('/').or(Some(name)))
                 .filter(|name| {
@@ -180,28 +205,26 @@ impl Unpacker {
                 })
                 .ok_or_else(|| invalid("invalid path in a ZIP archive"))?
                 .to_owned();
-            files_on_top |= !name.contains('/') && !entry.is_dir();
-            tops.insert(name.split('/').next().unwrap_or_default().to_owned());
-            names.push(name);
+            files_on_top |= !path.contains('/') && !entry.is_dir();
+            tops.insert(path.split('/').next().unwrap_or_default().to_owned());
+            paths.push(path);
         }
-        let strip = tops.len() == 1 && !files_on_top;
+        if tops.len() == 1 && !files_on_top {
+            for path in &mut paths {
+                let inner = path.split_once('/').map(|(_, inner)| inner);
+                *path = inner.unwrap_or_default().to_owned();
+            }
+        }
         // Before anything is created.
-        self.entries = self
-            .entries
-            .checked_sub(count_entries(&names)?)
-            .ok_or_else(|| invalid("too many files and directories in the ZIP archives"))?;
+        let parents = dest.strip_prefix(&self.root).map_err(io::Error::other)?;
+        self.charge(&paths, parents.components().count())?;
 
         fs::create_dir(dest)?;
-        for (index, name) in names.iter().enumerate() {
-            let name = if strip {
-                match name.split_once('/') {
-                    Some((_, name)) => name,
-                    None => continue,
-                }
-            } else {
-                name
-            };
-            let path = dest.join(name);
+        for (index, path) in paths.iter().enumerate() {
+            if path.is_empty() {
+                continue;
+            }
+            let path = dest.join(path);
             let mut entry = archive.by_index(index)?;
             if entry.is_dir() {
                 fs::create_dir_all(&path).map_err(conflict)?;
@@ -282,16 +305,19 @@ mod tests {
             .unwrap();
         zip.finish().unwrap();
 
-        // Four files, and the directories `top`, `a` and `b`.
-        let mut unpacker = Unpacker::new(39, 20);
+        // Four files, and the directories `a` and `b`.
+        let mut unpacker = Unpacker::new(&path(""), 39, 20);
+        unpacker
+            .reserve(["1", "2", "3"].map(str::to_owned))
+            .unwrap();
         unpacker.unpack(&path("zip"), &path("1")).unwrap();
-        assert_eq!((unpacker.bytes, unpacker.entries), (23, 13));
+        assert_eq!((unpacker.bytes, unpacker.entries), (23, 11));
         unpacker.unpack(&path("zip"), &path("2")).unwrap();
-        assert_eq!((unpacker.bytes, unpacker.entries), (7, 6));
+        assert_eq!((unpacker.bytes, unpacker.entries), (7, 5));
         let error = unpacker.unpack(&path("zip"), &path("3")).unwrap_err();
         assert!(error.to_string().contains("too many files"), "{error}");
         assert!(!path("3").exists());
-        unpacker.entries = 7;
+        unpacker.entries = 6;
         let error = unpacker.unpack(&path("zip"), &path("3")).unwrap_err();
         assert!(error.to_string().contains("size limit"), "{error}");
     }
@@ -313,7 +339,7 @@ mod tests {
         zip.start_file("evil", options).unwrap();
         zip.finish().unwrap();
 
-        let mut unpacker = Unpacker::new(100, 100);
+        let mut unpacker = Unpacker::new(&path(""), 100, 100);
         unpacker.unpack(&path("links"), &path("out")).unwrap();
         fs::create_dir_all(path("out/link")).unwrap();
         unpacker
@@ -323,13 +349,13 @@ mod tests {
         assert!(error.to_string().contains("conflicting paths"), "{error}");
         assert_eq!(fs::read_dir(path("outside")).unwrap().count(), 0);
 
-        let mut unpacker = Unpacker::new(100, 100);
+        let mut unpacker = Unpacker::new(&path(""), 100, 100);
         unpacker.unpack(&path("links"), &path("alone")).unwrap();
         assert!(!path("alone/link").exists());
         unpacker.finish().unwrap();
         assert_eq!(fs::read_link(path("alone/link")).unwrap(), path("outside"));
 
-        let mut unpacker = Unpacker::new(100, 100);
+        let mut unpacker = Unpacker::new(&path(""), 100, 100);
         unpacker.link_bytes = 10;
         let error = unpacker.unpack(&path("links"), &path("many")).unwrap_err();
         assert!(error.to_string().contains("too many links"), "{error}");
