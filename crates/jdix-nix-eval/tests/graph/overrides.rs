@@ -93,6 +93,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs";"#,
         r#"inputs.dep.inputs = { nixpkgs.follows = ""; lib.follows = "a/b-c.d_e"; };"#,
         r#"inputs.dep = { inputs.nixpkgs.follows = "nixpkgs"; flake = false; };"#,
+        r#"inputs.dep.inputs = { nixpkgs.follows = "self"; lib.follows = "a/self/b"; };"#,
+        r#"inputs.dep.inputs.self.follows = "nixpkgs";"#,
     ];
     for overrides in nested {
         let child = consumer.replace("outputs =", &format!("{overrides} outputs ="));

@@ -302,9 +302,9 @@ fn check_input_overrides(
             // direct sibling pin (itself or nested under `inputs`), never
             // invent an edge or grant an override when checking the child.
             // That check fails if the child does declare the input.
-            None if input_name(dep) && stale_follows(ctx, fields)? => {}
+            None if override_name(dep) && stale_follows(ctx, fields)? => {}
             None if fields.len() == 1
-                && input_name(dep)
+                && override_name(dep)
                 && let Some(nested_binding) = fields.get("inputs")
                 && stale_nested_overrides(
                     ctx,
@@ -330,12 +330,12 @@ fn stale_nested_overrides(
         if fields.len() == 1
             && let Some(nested_binding) = fields.get("inputs")
         {
-            if !input_name(dep)
+            if !override_name(dep)
                 || !stale_nested_overrides(ctx, nested_fields(value(nested_binding)?)?, depth + 1)?
             {
                 return Ok(false);
             }
-        } else if !input_name(dep) || !stale_follows(ctx, fields)? {
+        } else if !override_name(dep) || !stale_follows(ctx, fields)? {
             return Ok(false);
         }
     }
@@ -516,12 +516,16 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
     Ok(true)
 }
 
+/// `self` names the flake itself. Nix refuses it as an input at any depth, but
+/// never looks at the overrides of a replaced input.
+fn override_name(name: &str) -> bool {
+    name != "self" && input_name(name)
+}
+
 /// The documented input names: dots only singly and inside the name.
-/// `self` names the flake itself; Nix refuses it as an input at any depth.
 fn input_name(name: &str) -> bool {
     let mut bytes = name.bytes();
-    name != "self"
-        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         && !name.ends_with('.')
         && !name.contains("..")
