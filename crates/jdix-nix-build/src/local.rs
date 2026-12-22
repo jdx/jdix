@@ -139,8 +139,9 @@ impl LocalFlake {
     }
 
     /// Choose resource limits for every evaluation of this snapshot, including
-    /// retries with additional Git trees or generated outputs. Each attempt has
-    /// its own budget. Bound concurrency and total time independently.
+    /// retries with additional Git trees. Each attempt has its own budget, which
+    /// covers the outputs it realizes on the way. Bound concurrency and total time
+    /// independently.
     ///
     /// The default is [ClosureProfile::Standard]. Select [ClosureProfile::Nixpkgs]
     /// only for authenticated inputs and when memory for a larger evaluation is

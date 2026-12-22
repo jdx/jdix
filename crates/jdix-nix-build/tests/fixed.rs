@@ -7,8 +7,10 @@
 
 use base64::prelude::*;
 use jdix_nix_build::{
-    BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
+    BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Input,
+    LocalObject, StoreInputs, StoreOutput,
 };
+use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
@@ -18,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const HELLO: &str = include_str!("fixtures/fixed/hello-src.json");
@@ -2784,6 +2786,160 @@ fi
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
         .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+        "{error}"
+    );
+}
+
+/// The `postFetch` that nixpkgs 01e352ac449d's `fetchpatch`, which passes its
+/// settings in the environment, gives `includes = [ "src/z.txt" ]`.
+const FETCHPATCH_2020: &str = r#"tmpfile="$TMPDIR/@HASH@"
+if [ ! -s "$out" ]; then
+  echo "error: Fetched patch file '$out' is empty!" 1>&2
+  exit 1
+fi
+"/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/lsdiff" "$out" \
+  | sort -u | sed -e 's/[*?]/\\&/g' \
+  | xargs -I{} \
+    "/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/filterdiff" \
+    --include={} \
+    --strip=0 \
+     \
+    --clean "$out" > "$tmpfile"
+if [ ! -s "$tmpfile" ]; then
+  echo "error: Normalized patch '$tmpfile' is empty (while the fetched file was not)!" 1>&2
+  echo "Did you maybe fetch a HTML representation of a patch instead of a raw patch?" 1>&2
+  echo "Fetched file was:" 1>&2
+  cat "$out" 1>&2
+  exit 1
+fi
+/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/filterdiff \
+  -p1 \
+   \
+  -i 'src/z.txt' \
+  "$tmpfile" > "$out"
+
+if [ ! -s "$out" ]; then
+  echo "error: Filtered patch '$out$' is empty (while the original patch file was not)!" 1>&2
+  echo "Check your includes and excludes." 1>&2
+  echo "Normalizd patch file was:" 1>&2
+  cat "$tmpfile" 1>&2
+  exit 1
+fi
+"#;
+
+#[test]
+fn realizes_older_fetchpatch_in_graphs_and_closures() {
+    const URL: &str = "https://up.invalid/fix.patch";
+    let raw = b"\
+diff --git a/src/z.txt b/src/z.txt
+index 1111111..2222222 100644
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@ fn zeta()
+ keep
+-old_z
++new_z
+diff --git a/src/a.txt b/src/a.txt
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -1 +1 @@
+-old_a
++new_a
+";
+    let expected = b"\
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@
+ keep
+-old_z
++new_z
+";
+    let hash = FixedHash::Flat(sha256(expected));
+    let declared = nix32(&sha256(expected)).replace("sha256:", "");
+    let script = FETCHPATCH_2020.replace("@HASH@", &declared);
+    let env = |script: &str| {
+        let (mut doc, path) = unstructured(
+            &[
+                ("urls", URL),
+                ("outputHash", &declared),
+                ("postFetch", script),
+            ],
+            hash,
+        );
+        // Neither `curl` nor patchutils is run, so neither has to be there.
+        doc["derivations"][HELLO_DRV]["inputs"]["drvs"] = json!({});
+        (doc, path)
+    };
+
+    let (doc, path) = env(&script);
+    let s = scratch();
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| Server::new(&[(URL, raw)]).get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), expected);
+
+    let closure = |doc: &Value, path: &str| {
+        let drv = format!("/nix/store/{HELLO_DRV}");
+        FlakeClosure {
+            attribute: "packages.x86_64-linux.default".into(),
+            drv_path: drv.clone(),
+            output_name: Some("out".into()),
+            sources: doc["derivations"][HELLO_DRV]["inputs"]["srcs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|src| format!("/nix/store/{}", src.as_str().unwrap()))
+                .collect(),
+            generated_sources: BTreeMap::new(),
+            generated_texts: BTreeMap::new(),
+            generated_text_references: BTreeMap::new(),
+            source_derivations: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+            derivations: BTreeMap::from([(
+                drv,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), path.to_owned())]),
+                    json: doc["derivations"][HELLO_DRV].clone(),
+                },
+            )]),
+        }
+    };
+    let run = |doc: &Value, path: &str| {
+        let s = scratch();
+        let (store, prefix) = (s.root.join("store"), s.root.join("p"));
+        for dir in [&store, &prefix] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let report = ClosurePlan::new(
+            &closure(doc, path),
+            None,
+            &Client::default(),
+            BuildDirs::new(&store, &s.builds),
+            ClosureOptions::new(),
+            |_| -> io::Result<Cursor<Vec<u8>>> { Err(io::ErrorKind::NotFound.into()) },
+        )?
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| Server::new(&[(URL, raw)]).get(url),
+            &prefix,
+            &prefix,
+        )?;
+        Ok::<_, BuildError>(report.fetched[0].store_path.clone())
+    };
+    assert_eq!(run(&doc, &path).unwrap(), path);
+
+    // `revert = true` and a caller's own `postFetch` append commands.
+    let (doc, path) = env(&format!("{script}sed -i 's/a/b/' \"$out\"\n"));
+    let error = run(&doc, &path).unwrap_err();
     assert!(
         matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
         "{error}"

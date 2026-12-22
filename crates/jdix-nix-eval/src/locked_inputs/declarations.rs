@@ -38,7 +38,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// URL must match the locked channel and compression. An indirect
 /// `nixpkgs/CHANNEL` must match the original ID and channel.
 /// A literal GitHub `/archive/FULL_REV.tar.gz` URL must match the lock
-/// byte for byte. The bare `nixpkgs` shorthand can also use a pinned
+/// byte for byte. Any other plain HTTPS archive URL must equal the original,
+/// and the lock records it again or the server's immutable link for it.
+/// The bare `nixpkgs` shorthand can also use a pinned
 /// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
 /// whose logical store path matches its SHA-256 NAR identity.
 /// A FlakeHub release URL must match the original organization, project and
@@ -1003,7 +1005,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
             return super::file::declaration(id, source, original);
         }
         Forge::CachedPath => return Ok("nixpkgs".into()),
-        Forge::GithubTarball | Forge::FlakeHub => {
+        Forge::GithubTarball | Forge::FlakeHub | Forge::Tarball => {
             return super::archives::declaration(id, source, original);
         }
     };

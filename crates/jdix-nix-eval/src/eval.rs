@@ -213,6 +213,9 @@ struct Eval<'a> {
     git_trees: Vec<fetch_tree::GitTree>,
     #[cfg(feature = "verified-sources")]
     fetched: fetch_tree::Fetched<'a>,
+    // Realizes the outputs that evaluation reads, if the caller allows it.
+    #[cfg(feature = "verified-sources")]
+    realize: Option<crate::verified::Realize<'a>>,
     #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
     // `builtins` is the whole pure set without recording derivations.
@@ -380,6 +383,8 @@ impl<'a> Eval<'a> {
             git_trees: Vec::new(),
             #[cfg(feature = "verified-sources")]
             fetched: Default::default(),
+            #[cfg(feature = "verified-sources")]
+            realize: None,
             #[cfg(feature = "verified-sources")]
             builtin_fields: None,
             #[cfg(feature = "verified-sources")]
