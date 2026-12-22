@@ -11,6 +11,9 @@ use std::collections::btree_map::Entry as Slot;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 
+mod zip;
+pub use zip::nar_from_zip;
+
 /// Per-archive budgets. Both are capped at the store's own limits:
 /// [super::LargeSource::MAX_NAR] (1 GiB on 64-bit, 512 MiB on 32-bit) of NAR
 /// bytes and 400,000 entries.
@@ -97,10 +100,8 @@ pub fn nar_from_unpinned_tarball(
 }
 
 fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, u64)> {
-    let limits = TarballLimits {
-        nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
-        entries: limits.entries.min(nar::MAX_NODES),
-    };
+    let mut tree = Tree::new(limits);
+    let limits = tree.limits;
     let decoded = Bounded {
         inner: decompress(archive)?,
         // Content is charged against the NAR budget. Headers, extension
@@ -109,16 +110,6 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
             .nar_bytes
             .saturating_add(limits.entries.saturating_mul(4 << 10))
             .saturating_add(64 << 10),
-    };
-    let mut tree = Tree {
-        // Counted separately if it becomes the result's root.
-        root: BTreeMap::new(),
-        entries: 0,
-        content: 0,
-        data: FileData::new(),
-        top: None,
-        limits,
-        last_modified: 0,
     };
     let mut tar = tar::Archive::new(decoded);
     // Raw iteration keeps the tar crate from buffering GNU long names and
@@ -134,29 +125,7 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
         return Err(invalid("source archive ends after an extension record"));
     }
     drop(tar);
-    let mut top = std::mem::take(&mut tree.root);
-    let top_level = top.len();
-    let root = match top.pop_first() {
-        Some((_, Node::Directory(root))) if top.is_empty() => root,
-        first => {
-            if let Some((name, node)) = first {
-                top.insert(name, node);
-            }
-            // The archive root is an additional node.
-            if tree.entries >= limits.entries {
-                return Err(invalid("source archive exceeds entry limit"));
-            }
-            top
-        }
-    };
-    let mut out = Limited {
-        bytes: Vec::new(),
-        max: limits.nar_bytes,
-    };
-    write_string(&mut out, MAGIC)?;
-    encode(&mut out, &Node::Directory(root), &tree.data)?;
-    drop(tree.data);
-    Ok((out.bytes, top_level, tree.last_modified))
+    tree.finish()
 }
 
 /// Serialize regular files as the canonical NAR of a source directory, as
@@ -545,6 +514,50 @@ struct Tree {
 }
 
 impl Tree {
+    fn new(limits: TarballLimits) -> Self {
+        Self {
+            // Counted separately if it becomes the result's root.
+            root: BTreeMap::new(),
+            entries: 0,
+            content: 0,
+            data: FileData::new(),
+            top: None,
+            limits: TarballLimits {
+                nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
+                entries: limits.entries.min(nar::MAX_NODES),
+            },
+            last_modified: 0,
+        }
+    }
+
+    // Strip a lone top-level directory. Return the NAR, the number of
+    // top-level entries and the newest modification time.
+    fn finish(self) -> io::Result<(Vec<u8>, usize, u64)> {
+        let mut top = self.root;
+        let top_level = top.len();
+        let root = match top.pop_first() {
+            Some((_, Node::Directory(root))) if top.is_empty() => root,
+            first => {
+                if let Some((name, node)) = first {
+                    top.insert(name, node);
+                }
+                // The archive root is an additional node.
+                if self.entries >= self.limits.entries {
+                    return Err(invalid("source archive exceeds entry limit"));
+                }
+                top
+            }
+        };
+        let mut out = Limited {
+            bytes: Vec::new(),
+            max: self.limits.nar_bytes,
+        };
+        write_string(&mut out, MAGIC)?;
+        encode(&mut out, &Node::Directory(root), &self.data)?;
+        drop(self.data);
+        Ok((out.bytes, top_level, self.last_modified))
+    }
+
     fn add<R: Read>(&mut self, mut entry: tar::Entry<'_, R>, ext: Extensions) -> io::Result<()> {
         let kind = entry.header().entry_type();
         // Raw iteration reads data by the header size. Reject a PAX size
