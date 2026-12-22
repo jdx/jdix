@@ -159,7 +159,7 @@ fn patterns_that_no_program_runs_stay() {
             "echo find . -exec sed -i 's|^/nix/store/||' {} +",
             "printf '%s\\n' -execdir perl 's|^/nix/store/||'",
             // However it is run, and whatever its other words are.
-            "env -i x=1 sed 's|^@/||'; xargs -0 sed -i 's|^@/||'",
+            "env x=1 sed 's|^@/||'; xargs sed -i 's|^@/||'",
             "sed -n -f echo -e 's|^@/||'",
             "echo $(sed 's|^@/||')",
             "if ! LC_ALL=C 'sed' \\\n 's|^@/||'; then :; fi",
@@ -168,8 +168,8 @@ fn patterns_that_no_program_runs_stay() {
     );
 }
 
-/// Only the command's own program, or the one that a known wrapper runs, reads
-/// patterns. After any other program, its name is data.
+/// Only the command's own program, or the one right after a known wrapper,
+/// reads patterns. After any other word, its name is data.
 #[test]
 fn a_program_among_the_operands_of_another_is_text() {
     check(
@@ -187,16 +187,46 @@ fn a_program_among_the_operands_of_another_is_text() {
             "a-longer-name sed 's|^/nix/store/||'",
             // The programs that they are piped to or run are not theirs.
             "grep sed x | xargs sed 's|^@/||'",
-            "grep -l x * | xargs -n 1 env LC_ALL=C sed -i 's|^@/||'",
-            "nice -n 5 timeout 9 sed 's|^@/||'; exec perl -pe 's|^@/||'",
-            "command sed 's|^@/||'; sudo -u x sed 's|^@/||'",
+            "grep -l x * | xargs env LC_ALL=C sed -i 's|^@/||'",
+            "nice sed 's|^@/||'; exec perl -pe 's|^@/||'",
+            "command sed 's|^@/||'; sudo sed 's|^@/||'",
+            // Which word after an option is the program is not known.
+            "xargs -I sed used 's|^/nix/store/||'",
+            "exec -a perl used 's|^/nix/store/||'",
+            "env -u sed used 's|^/nix/store/||'",
+            "env used sed 's|^/nix/store/||'",
+            "timeout 9 sed 's|^/nix/store/||'",
             // Words of the shell come before a program.
             "if sed 's|^@/||'; then sed 's|^@/||'; else sed 's|^@/||'; fi",
             "while ! sed 's|^@/||'; do sed 's|^@/||'; done",
             "f() { sed 's|^@/||'; }; { time sed 's|^@/||'; }",
             "case $1 in x) sed 's|^@/||' ;; esac",
-            // An expansion can be empty or a wrapper.
-            "$run sed 's|^@/||'; ${run} \\\n sed 's|^@/||'",
+            // An expansion can be any program.
+            "$run sed 's|^/nix/store/||'; ${run} \\\n sed 's|^/nix/store/||'",
+            // Assignments and redirections come before one.
+            "x=$y z=\"a b\" sed 's|^@/||'",
+        ],
+    );
+}
+
+/// The elements of an array are text, whatever their first word is.
+#[test]
+fn array_elements_are_text() {
+    check(
+        HEAD,
+        &[
+            "x=(sed 's|^/nix/store/||')",
+            "x+=(perl -pe 's|^/nix/store/||' @)",
+            "x=(a # sed\nsed 's|^/nix/store/||'\n)",
+            "x=(case @); y=() z=(sed 's|^/nix/store/||')",
+            "x=($(sed) 's|^/nix/store/||')",
+            // The command around it goes on.
+            "declare -a x=(a b) sed 's|^/nix/store/||'",
+            "x=(a)/nix/store",
+            "x=(sed); sed 's|^@/||'",
+            "x=(sed)\nsed 's|^@/||'",
+            "x=($(sed 's|^@/||') 's|^/nix/store/||')",
+            "f() { x=(sed 's|^/nix/store/||'); sed 's|^@/||'; }",
         ],
     );
 }
@@ -216,6 +246,10 @@ fn redirections_keep_the_program() {
             "sed >&$fd 's|^@/||'",
             "2>&1 sed 's|^@/||'",
             "2 >&1 sed 's|^/nix/store/||'",
+            // In quotes, the digits are a word of the command.
+            "\"2\">x sed 's|^/nix/store/||'; '2'>&1 sed 's|^/nix/store/||'",
+            "2\"\">x sed 's|^/nix/store/||'; \\2>x sed 's|^/nix/store/||'",
+            "sed \"2\">x 's|^@/||'",
             ">x sed 's|^@/||'",
             "sed > >(cat) 's|^@/||' < <(ls) 's|^@/||'",
             "echo $(sed 2>&1 's|^@/||')",
@@ -295,6 +329,9 @@ fn scripts_the_scan_cannot_follow_stay() {
             &both("echo 'x"),
             &both("echo \"x"),
             &both("echo $(id"),
+            &both("x=(id"),
+            &both("x=(a; b)"),
+            &both("x=(a (b))"),
             &format!("{pattern}\necho $(id"),
             &both("echo ${x"),
             &both("echo ${x:-\"y\"}"),

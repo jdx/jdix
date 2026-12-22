@@ -128,6 +128,8 @@ struct Word {
     name_len: usize,
     /// Whether an expansion or an escape is part of that name.
     unnamed: bool,
+    /// Whether a part of the word is in quotes.
+    quoted: bool,
 }
 
 impl Word {
@@ -143,18 +145,23 @@ impl Word {
         name: [0; 9],
         name_len: 0,
         unnamed: false,
+        quoted: false,
     };
 
-    /// The last part of the word, if it can name a program or option.
+    /// The last part of the word if it is one of the command's own, empty if
+    /// an expansion is in it. Assignments and redirections are not.
     fn program(&self) -> Option<&[u8]> {
-        if !self.started || self.target || self.equals || self.unnamed {
+        if !self.started || self.target || self.equals {
             return None;
         }
-        Some(&self.name[..self.name_len.min(self.name.len())])
+        let len = if self.unnamed { 0 } else { self.name_len };
+        Some(&self.name[..len.min(self.name.len())])
     }
 
-    fn is_number(&self) -> bool {
+    /// Whether the word is the descriptor of the redirection right after it.
+    fn is_descriptor(&self) -> bool {
         self.len == self.name_len
+            && !self.quoted
             && self
                 .program()
                 .is_some_and(|name| !name.is_empty() && name.iter().all(u8::is_ascii_digit))
@@ -238,14 +245,19 @@ impl Command {
         operands: Operands::Program,
         find: false,
     };
+    /// The words of an array.
+    const ARRAY: Self = Self {
+        operands: Operands::Text,
+        find: false,
+    };
 
     fn read(&mut self, name: &[u8]) {
         self.operands = match (self.operands, name) {
             (_, b"-exec" | b"-execdir") if self.find => Operands::Program,
             // Later words are what an earlier one works on.
             (Operands::Patterns | Operands::Text, _) => return,
-            (_, b"sed" | b"gsed" | b"perl") => Operands::Patterns,
-            (_, b"find" | b"gfind") => {
+            (Operands::Program, b"sed" | b"gsed" | b"perl") => Operands::Patterns,
+            (Operands::Program, b"find" | b"gfind") => {
                 self.find = true;
                 Operands::Text
             }
@@ -254,22 +266,14 @@ impl Command {
                 Operands::Program,
                 b"!" | b"{" | b"if" | b"then" | b"elif" | b"else" | b"while" | b"until" | b"do",
             ) => Operands::Program,
-            // Programs that run the one that their operands name.
+            // Programs that run the one that the next word names. Which word
+            // does after an option depends on the option, so none does then.
             (
                 Operands::Program,
                 b"env" | b"xargs" | b"gxargs" | b"parallel" | b"command" | b"exec" | b"time"
-                | b"nice" | b"nohup" | b"setsid" | b"timeout" | b"gtimeout" | b"stdbuf"
-                | b"gstdbuf" | b"sudo" | b"doas" | b"busybox" | b"toybox",
-            ) => Operands::Wrapped,
+                | b"nice" | b"nohup" | b"setsid" | b"sudo" | b"doas" | b"busybox" | b"toybox",
+            ) => Operands::Program,
             (Operands::Program, _) => Operands::Text,
-            // After a wrapper, an unknown word can be the value of an option.
-            // These programs take text that can be the name of another.
-            (
-                Operands::Wrapped,
-                b"echo" | b"print" | b"printf" | b"grep" | b"egrep" | b"fgrep" | b"zgrep"
-                | b"ggrep" | b"rg" | b"awk" | b"gawk" | b"test",
-            ) => Operands::Text,
-            (Operands::Wrapped, _) => return,
         }
     }
 }
@@ -279,8 +283,6 @@ impl Command {
 enum Operands {
     /// The next word names the program.
     Program,
-    /// One of the next words does.
-    Wrapped,
     /// One of them can be a pattern that the command runs.
     Patterns,
     /// They are data, also the name of another program.
@@ -293,6 +295,8 @@ enum Context {
     /// The script, or a substitution up to its `)`, with the parentheses
     /// opened in it.
     Commands(usize),
+    /// The elements of `x=(…)`.
+    Array,
     Single,
     Double,
     /// `$((…))`, with the parentheses still open.
@@ -377,7 +381,7 @@ impl Scanner {
             return Ok(None);
         }
         let context = self.context();
-        let commands = matches!(context, Context::Commands(_));
+        let commands = matches!(context, Context::Commands(_) | Context::Array);
         let pending = std::mem::replace(&mut self.pending, Pending::None);
         match pending {
             // The shell drops an escaped newline, but the file has it, so a
@@ -458,6 +462,18 @@ impl Scanner {
         }
         match self.context() {
             Context::Commands(open) => return self.command(byte, at, open),
+            Context::Array => match byte {
+                b'\n' => return self.end_word(),
+                b')' => {
+                    let found = self.end_word()?;
+                    self.leave();
+                    (self.word, self.command) = self.outer.pop().ok_or(Unsure)?;
+                    self.word.other();
+                    return Ok(found);
+                }
+                b'(' | b';' | b'&' | b'|' => return Err(Unsure),
+                _ => return self.command(byte, at, 0),
+            },
             Context::Single if byte == b'\'' => self.close_quote(),
             Context::Single => self.word.literal(byte, at, true),
             Context::Double => match byte {
@@ -521,7 +537,7 @@ impl Scanner {
             }
             b'<' | b'>' => {
                 // The descriptor right before it is no word.
-                if self.word.is_number() {
+                if self.word.is_descriptor() {
                     self.word = Word::NEW;
                 }
                 let found = self.end_word();
@@ -535,6 +551,12 @@ impl Scanner {
             }
             b'(' if self.word.started && !self.word.assigns => {
                 self.pending = Pending::Function;
+            }
+            b'(' if self.word.started => {
+                self.outer.push((self.word, self.command));
+                self.word = Word::NEW;
+                self.command = Command::ARRAY;
+                self.enter(Context::Array)?;
             }
             b'(' => {
                 self.word = Word::NEW;
@@ -600,7 +622,8 @@ impl Scanner {
         let word = std::mem::replace(&mut self.word, Word::NEW);
         // Patterns of `case` close parentheses that nothing opened, and those
         // of a regular expression are part of its word.
-        if word.is(b"=~") || word.is(b"case") && self.stack.len() > 1 {
+        let nested = self.stack.len() > 1 && self.context() != Context::Array;
+        if word.is(b"=~") || word.is(b"case") && nested {
             return Err(Unsure);
         }
         // Elsewhere the same string is data, such as an operand of a test.
@@ -625,6 +648,7 @@ impl Scanner {
         };
         self.word.started = true;
         self.word.assigns = false;
+        self.word.quoted = true;
         self.enter(quote)
     }
 
