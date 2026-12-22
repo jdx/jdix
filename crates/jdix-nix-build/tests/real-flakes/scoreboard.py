@@ -395,6 +395,14 @@ def sanitize_log_text(text):
     return lines
 
 
+def opens_numbered(data, partial):
+    """Whether the first whole line of `data` could be part of a quoted source."""
+    if partial:
+        data = data.partition(b"\n")[2]
+    line = data.partition(b"\n")[0].decode("utf-8", errors="replace")
+    return h.NUMBERED.match(sanitize_log_text(line)[0]) is not None
+
+
 def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
     """Return the sanitized last `max_lines` lines / `max_bytes` UTF-8 bytes of
     `path`, without the source lines that Nix quotes."""
@@ -403,13 +411,21 @@ def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            read_from = max(0, size - max(LOG_TAIL_READ_BYTES, max_bytes * 2))
-            if read_from > 0:
-                fh.seek(read_from - 1)
-                prev_byte = fh.read(1)
-            else:
-                fh.seek(0)
-            data = fh.read()
+            window = max(LOG_TAIL_READ_BYTES, max_bytes * 2)
+            while True:
+                read_from = max(0, size - window)
+                if read_from > 0:
+                    fh.seek(read_from - 1)
+                    prev_byte = fh.read(1)
+                else:
+                    prev_byte = b"\n"
+                    fh.seek(0)
+                data = fh.read(size - read_from)
+                # A window that opens inside numbered lines hides whether
+                # Nix quoted them, so read what comes before them too.
+                if read_from == 0 or not opens_numbered(data, prev_byte != b"\n"):
+                    break
+                window *= 2
     except OSError:
         return ""
     drop_first = read_from > 0 and prev_byte != b"\n" and b"\n" in data

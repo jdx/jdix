@@ -83,8 +83,8 @@ FLAKE = "git+file:///project?shallow=1"
 # lines, and a caret below one of them.
 NUMBERED = re.compile(r"(?:^[ \t]*(?:\d+\|.*|\|[ \t]*\^[ \t]*)(?:\n|\Z))+", re.M)
 CARET = re.compile(r"^[ \t]*\|", re.M)
-# The line above them.
-POSITION = re.compile(r"[ \t]at .*:\d+:\n\Z")
+# The line above them, with a line and a column.
+POSITION = re.compile(r"[ \t]at .*:\d+:\d+:\n\Z")
 
 
 def drop_excerpt(match):

@@ -185,6 +185,23 @@ class ErrorTailTest(unittest.TestCase):
             self.assertEqual(scoreboard.h.error_tail(log, 2000),
                              "123|build step failed\n  4| retry\n  at «string»:1:2:\n")
             self.assertEqual(scoreboard.h.error_tail(log.with_name("none"), 4), "")
+            # A command's own position line names no column.
+            log.write_text("  at job.log:9:\n123|build step failed\n  4| retry\n")
+            self.assertEqual(scoreboard.h.error_tail(log, 2000), log.read_text())
+
+    def test_quoted_source_is_dropped_across_the_read_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            quoted = ("  at /nix/store/x/a.nix:2:3:\n   1| secret\n   2| secret\n"
+                      "    |   ^\n   3| secret\n   4| secret\nend\n")
+            log.write_text("start\n" * 40 + quoted)
+            for window in range(8, len(quoted) + 8):
+                with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", window):
+                    self.assertNotIn("secret", scoreboard.log_tail(log, max_bytes=4))
+                    self.assertNotIn("secret", scoreboard.log_tail(log, max_bytes=window // 2))
+            log.write_text("start\n" * 40 + "1|step\n2|step\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 8):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=6), "2|step")
 
 
 class ScoreboardFixesTest(unittest.TestCase):
