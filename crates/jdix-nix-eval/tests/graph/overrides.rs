@@ -59,6 +59,11 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         // easy-template declares FlakeHub ranges that the root replaces.
         "https://flakehub.com/f/NixOS/nixpkgs/0.1",
         "https://flakehub.com/f/ipetkov/crane/*",
+        // proj names a registry entry that its parent replaces.
+        "nixpkgs",
+        "nixpkgs/nixos-23.11",
+        "nixpkgs/0123456789abcdef0123456789abcdef01234567",
+        "flake-utils",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
     ] {
         let child = consumer.replace("github:sample/original", url);
@@ -161,6 +166,16 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "git+https://github.com/sample/original?lfs=1",
         ),
         consumer.replace("github:sample/original", "path:/outside"),
+        consumer.replace("github:sample/original", "/outside"),
+        consumer.replace("github:sample/original", "./outside"),
+        consumer.replace("github:sample/original", ""),
+        consumer.replace("github:sample/original", "1nixpkgs"),
+        consumer.replace("github:sample/original", "nix.pkgs"),
+        consumer.replace("github:sample/original", "nixpkgs/"),
+        consumer.replace("github:sample/original", "nixpkgs/../outside"),
+        consumer.replace("github:sample/original", "nixpkgs/deadbeef"),
+        consumer.replace("github:sample/original", "nixpkgs?dir=lib"),
+        consumer.replace("github:sample/original", "nixpkgs/nixos-23.11/extra"),
         consumer.replace(
             "github:sample/original",
             "https://flakehub.com/f/NixOS/nixpkgs/0.1?dir=x",

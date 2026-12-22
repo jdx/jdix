@@ -420,6 +420,18 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(url.len() <= 4096
             && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
+    if !url.contains(':') {
+        // A registry name such as `nixpkgs/nixos-23.11`. It is never looked up.
+        let (id, reference) = url
+            .split_once('/')
+            .map_or((url, None), |(id, reference)| (id, Some(reference)));
+        return Ok(id.starts_with(|c: char| c.is_ascii_alphabetic())
+            && id.len() <= 255
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && reference.is_none_or(|name| revision(name) || github_ref(name)));
+    }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
