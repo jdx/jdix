@@ -258,7 +258,8 @@ impl Report {
 /// whose syntax allows only ASCII at that point, such as Python bytes
 /// literals. Relocation cannot tell source languages apart and still
 /// succeeds, but such a file no longer parses. Use an ASCII prefix for
-/// closures that may contain one.
+/// closures that may contain one. A compiled Erlang module with a reference
+/// in a list of characters is refused with any other prefix.
 ///
 /// Only verbatim references are rewritten. A value a compiler derived from a
 /// path keeps its original form, such as a C character or a CPython constant

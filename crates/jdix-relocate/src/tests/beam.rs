@@ -324,6 +324,50 @@ fn refuses_binary_data_inside_an_erlang_string() {
     assert_eq!(refused(&beside(chunk)), ErrorKind::Unsupported);
 }
 
+/// A list holds characters, and the bytes of an alias are UTF-8.
+#[test]
+fn refuses_an_alias_beyond_ascii_in_an_erlang_character_list() {
+    let (store, _) = fixture();
+    let paths = Paths::new(Path::new("/tmp/é"), std::slice::from_ref(&store)).unwrap();
+    let path = store.store_path.as_str();
+    let mut alias = path.as_bytes().to_vec();
+    paths.rewrite(&mut alias).unwrap();
+    let alias = std::str::from_utf8(&alias).unwrap();
+    let binaries = |path: &str| {
+        let terms = binary(path.as_bytes());
+        module(&[
+            (b"Attr", versioned(&terms)),
+            (b"LitT", literals(&[versioned(&terms)])),
+            // File names are UTF-8 too.
+            (b"Line", lines(3, ITEMS, &[path])),
+        ])
+    };
+    let mut bytes = binaries(path);
+    binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+    assert!(bytes == binaries(alias));
+
+    // Characters that were there before do not matter.
+    let (_, ascii) = fixture();
+    let mut bytes = module(&[(b"Attr", versioned(&string(&format!("é:{path}"))))]);
+    binary::rewrite(&mut bytes, &ascii, &mut Report::default()).unwrap();
+    assert!(memchr::memmem::find(&bytes, path.as_bytes()).is_none());
+
+    let list = versioned(&string(path));
+    for (name, chunk) in [
+        ("literal", (b"LitT", literals(std::slice::from_ref(&list)))),
+        ("attribute", (b"Attr", list)),
+    ] {
+        // The binary before it is restored.
+        let original = module(&[(b"Meta", versioned(&binary(path.as_bytes()))), chunk]);
+        let mut bytes = original.clone();
+        let mut report = Report::default();
+        let error = binary::rewrite(&mut bytes, &paths, &mut report).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}");
+        assert!(bytes == original, "{name}");
+        assert_eq!(report, Report::default());
+    }
+}
+
 #[test]
 fn refuses_erlang_modules_whose_chunks_do_not_add_up() {
     let (store, _) = fixture();

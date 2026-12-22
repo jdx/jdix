@@ -13,7 +13,9 @@
 //
 // Every string carries its length and nothing records a checksum of a chunk
 // that is not compressed, so an equal-width rewrite keeps a module valid. The
-// loader computes a module's MD5 from the code it loads. A store path can end
+// loader computes a module's MD5 from the code it loads. Binaries and file
+// names hold UTF-8, but each byte of a STRING term is a character of a list,
+// so one beyond ASCII cannot come from a UTF-8 path. A store path can end
 // a string right before a byte that a scan of the whole file would read as
 // part of its name, so find the complete strings first. Other references are
 // refused: atoms name things that other modules look up, the pool of binaries
@@ -25,6 +27,13 @@ use std::ops::Range;
 
 const HEADER_LEN: usize = 12;
 const TERM: u8 = 131;
+
+/// Where a string is, and what its bytes stand for.
+struct Text {
+    range: Range<usize>,
+    /// Each byte is one character of a list, not part of UTF-8 text.
+    characters: bool,
+}
 
 fn malformed() -> io::Error {
     unsupported("unsupported compiled Erlang module")
@@ -44,10 +53,10 @@ pub(super) fn rewrite(
     let strings = strings(bytes)?;
     let mut offset = 0;
     while let Some(reference) = paths::next_reference(bytes, offset) {
-        let next = strings.partition_point(|string| string.end <= reference.start);
+        let next = strings.partition_point(|string| string.range.end <= reference.start);
         if !strings
             .get(next)
-            .is_some_and(|string| string.start <= reference.start)
+            .is_some_and(|string| string.range.start <= reference.start)
         {
             return Err(invalid("store reference outside a compiled Erlang string"));
         }
@@ -57,18 +66,31 @@ pub(super) fn rewrite(
     let mut originals = Vec::new();
     let change = || {
         let mut changed = false;
-        for string in strings {
-            if paths::next_reference(&bytes[string.clone()], 0).is_none() {
+        for Text { range, characters } in strings {
+            if paths::next_reference(&bytes[range.clone()], 0).is_none() {
                 continue;
             }
             // A binary can embed another format, with checksums of its own.
-            if !super::is_relocatable_text(&bytes[string.clone()]) {
+            if !super::is_relocatable_text(&bytes[range.clone()]) {
                 return Err(unsupported(
                     "store reference in binary data of a compiled Erlang module",
                 ));
             }
-            originals.push((string.start, bytes[string.clone()].to_vec()));
-            changed |= rewrite(&mut bytes[string])?;
+            let original = bytes[range.clone()].to_vec();
+            let result = rewrite(&mut bytes[range.clone()]);
+            // The alias is UTF-8. Erlang would read each byte beyond ASCII as
+            // a character of its own, which names another file.
+            let beyond_ascii = original
+                .iter()
+                .zip(&bytes[range.clone()])
+                .any(|(old, new)| old != new && !new.is_ascii());
+            originals.push((range.start, original));
+            changed |= result?;
+            if characters && beyond_ascii {
+                return Err(unsupported(
+                    "store reference in a character list of a compiled Erlang module needs an ASCII prefix",
+                ));
+            }
         }
         Ok(changed)
     };
@@ -82,7 +104,7 @@ pub(super) fn rewrite(
 }
 
 /// The strings, in order, of each chunk that has a store reference.
-fn strings(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
+fn strings(bytes: &[u8]) -> io::Result<Vec<Text>> {
     let mut file = Reader {
         bytes,
         at: 4,
@@ -145,6 +167,11 @@ impl Reader<'_> {
         Ok(start..self.at)
     }
 
+    fn text(&mut self, len: usize, characters: bool) -> io::Result<Text> {
+        let range = self.take(len)?;
+        Ok(Text { range, characters })
+    }
+
     /// A big-endian number of `len` bytes, at most four.
     fn number(&mut self, len: usize) -> io::Result<usize> {
         let range = self.take(len)?;
@@ -157,7 +184,7 @@ impl Reader<'_> {
         self.number(4)
     }
 
-    fn lines(&mut self, strings: &mut Vec<Range<usize>>) -> io::Result<()> {
+    fn lines(&mut self, strings: &mut Vec<Text>) -> io::Result<()> {
         let (version, flags) = (self.word()?, self.word()?);
         let _instructions = self.word()?;
         let (mut items, names) = (self.word()?, self.word()?);
@@ -183,12 +210,13 @@ impl Reader<'_> {
         }
         for _ in 0..names {
             let len = self.number(2)?;
-            strings.push(self.take(len)?);
+            // Compilers write these names in UTF-8.
+            strings.push(self.text(len, false)?);
         }
         Ok(())
     }
 
-    fn literals(&mut self, strings: &mut Vec<Range<usize>>) -> io::Result<()> {
+    fn literals(&mut self, strings: &mut Vec<Text>) -> io::Result<()> {
         if self.word()? != 0 {
             return Err(malformed());
         }
@@ -209,7 +237,7 @@ impl Reader<'_> {
     }
 
     /// One term in the External Term Format, after its version.
-    fn term(&mut self, strings: &mut Vec<Range<usize>>) -> io::Result<()> {
+    fn term(&mut self, strings: &mut Vec<Text>) -> io::Result<()> {
         if self.number(1)? != usize::from(TERM) {
             return Err(malformed());
         }
@@ -245,11 +273,11 @@ impl Reader<'_> {
                 // STRING and BINARY.
                 107 => {
                     let len = self.number(2)?;
-                    strings.push(self.take(len)?);
+                    strings.push(self.text(len, true)?);
                 }
                 109 => {
                     let len = self.word()?;
-                    strings.push(self.take(len)?);
+                    strings.push(self.text(len, false)?);
                 }
                 // BIT_BINARY, SMALL_BIG and LARGE_BIG, each after one byte
                 // for the bits of the last byte or for the sign.
