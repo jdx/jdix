@@ -455,12 +455,25 @@ impl<'a> Eval<'a> {
             ));
         }
         bundle.mount_import(found)?;
+        // From here on, copies are charged as they are recorded.
+        let copies = std::mem::take(&mut self.identities.uncharged_copies);
+        self.charge(copies)?;
         Ok(true)
+    }
+
+    // The references of a text object, moved or copied like in [take].
+    fn text_references(&mut self, path: &str, keep: bool) -> Result<Option<Vec<Rc<str>>>> {
+        if keep && let Some(refs) = self.identities.text_references.get(path) {
+            self.charge(32 * refs.len())?;
+        }
+        Ok(take(&mut self.identities.text_references, path, keep))
     }
 
     // Every input of a lowered derivation was itself lowered first, since
     // its hash enters the dependent's identity. With `keep`, evaluation
-    // continues afterwards, so copy what the graph needs. Otherwise move it.
+    // continues afterwards, so copy what the graph needs, and charge each
+    // copy before making it: one evaluation can read many outputs. Otherwise
+    // move it, at no charge.
     fn closure(
         &mut self,
         attribute: String,
@@ -486,19 +499,22 @@ impl<'a> Eval<'a> {
             if derivations.contains_key(&path) {
                 continue;
             }
+            if keep {
+                let size = records.get(&path).map_or(0, |record| record.size());
+                self.charge(size)?;
+            }
             let record = take(&mut records, path.as_str(), keep)
                 .ok_or(Error::Unsupported("unknown input derivation"))?;
             // Recursive listings visit recipes referenced as sources, even
             // indirectly via toFile. Follow each recorded text object once.
             // This changes neither the direct edges nor access to the store.
-            let text = &mut self.identities.text_references;
             let mut indirect = Vec::new();
             for source in &record.sources {
                 if source.ends_with(".drv") && records.contains_key(source) {
                     pending.push(source.clone());
                 } else if visited_text.contains_key(source.as_str()) {
                     continue;
-                } else if let Some(refs) = take(text, source.as_str(), keep) {
+                } else if let Some(refs) = self.text_references(source, keep)? {
                     indirect.extend(refs.iter().cloned());
                     visited_text.insert(Rc::from(source.as_str()), refs);
                 }
@@ -512,7 +528,7 @@ impl<'a> Eval<'a> {
                 } else if source.ends_with(".drv") && derivations.contains_key(source.as_ref()) {
                     indirect_drvs.push(source.to_string());
                 } else if let btree_map::Entry::Vacant(slot) = visited_text.entry(source)
-                    && let Some(refs) = take(text, slot.key(), keep)
+                    && let Some(refs) = self.text_references(slot.key(), keep)?
                 {
                     indirect.extend(refs.iter().cloned());
                     slot.insert(refs);
@@ -602,6 +618,10 @@ impl<'a> Eval<'a> {
             if generated_texts.contains_key(&path) {
                 continue;
             }
+            if keep && let Some(text) = all_texts.get(&path) {
+                let references: usize = text.references.iter().map(|r| r.len() + 32).sum();
+                self.charge(text.contents.len() + references)?;
+            }
             let Some(text) = take(&mut all_texts, &path, keep) else {
                 continue;
             };
@@ -620,6 +640,9 @@ impl<'a> Eval<'a> {
         }
         let mut generated_sources = BTreeMap::new();
         for path in &sources {
+            if keep && let Some(nar) = self.identities.generated_sources.get(path) {
+                self.charge(nar.len())?;
+            }
             if let Some(nar) = take(&mut self.identities.generated_sources, path, keep) {
                 generated_sources.insert(path.clone(), nar);
             }
@@ -627,9 +650,17 @@ impl<'a> Eval<'a> {
         // Names of one filtered copy share its archive bytes. Rebuild it
         // once, since each rebuild visits every entry the filter rejected.
         let mut rebuilt = std::collections::HashMap::new();
-        for (path, (copy, name)) in &self.identities.filtered_copies {
-            if !sources.contains(path) || generated_sources.contains_key(path) {
-                continue;
+        let filtered = self
+            .identities
+            .filtered_copies
+            .iter()
+            .filter(|(path, _)| sources.contains(*path) && !generated_sources.contains_key(*path))
+            .map(|(path, copy)| (path.clone(), copy.clone()))
+            .collect::<Vec<_>>();
+        for (path, (copy, name)) in &filtered {
+            // Recording the copy paid for one rebuild, the final closure's.
+            if keep {
+                self.charge(copy.nar_size)?;
             }
             if let Some(first) = rebuilt.get(&Rc::as_ptr(copy)) {
                 // The first rebuild matched its path, so its bytes have
@@ -648,9 +679,16 @@ impl<'a> Eval<'a> {
             let archive = self.archive_source(copy.tree)?;
             let (copied, nar) = archive
                 .filtered_path(&copy.path, name, |child, _, _| {
+                    if keep {
+                        self.charge(child.len() + 32)
+                            .map_err(|_| std::io::ErrorKind::QuotaExceeded)?;
+                    }
                     Ok(copy.kept.contains(child))
                 })
-                .map_err(|_| Error::InvalidSourcePath)?;
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::QuotaExceeded => Error::Limit,
+                    _ => Error::InvalidSourcePath,
+                })?;
             if &copied != path || nar.len() != copy.nar_size {
                 return Err(Error::InvalidSourcePath);
             }
@@ -755,5 +793,137 @@ fn only_closure_planning_gets_the_larger_work_budget() {
         eval.charge(super::WORK_BUDGET.saturating_mul(multiplier))
             .unwrap();
         assert!(matches!(eval.charge(1), Err(Error::Limit)));
+    }
+}
+
+#[cfg(test)]
+mod charges {
+    use super::{Error, Evaluated, Result};
+    use crate::archive::ClosureProfile;
+    use crate::bundle::Bundle;
+    use crate::eval::{Eval, Thunk};
+    use crate::verified::{FlakeClosure, ImportedOutput};
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+    use std::cell::{Cell, OnceCell};
+    use std::collections::BTreeMap;
+
+    // Every import of `item n` needs a graph with a large recipe, a text, a
+    // copied directory and a filtered copy.
+    const GRAPH: &str = r#"
+        make = name: src: derivation {
+          inherit name src;
+          system = "x86_64-linux";
+          builder = "/never-run";
+        };
+        contents = builtins.readFile ./lib/large;
+        large = make "large" [
+          contents
+          (builtins.toFile "text" contents)
+          ./lib
+          (builtins.path {
+            path = ./.;
+            name = "filtered";
+            filter = path: _: builtins.baseNameOf path != "ignored";
+          })
+        ];
+        item = n: make "item-${toString n}" large;
+        sum = builtins.foldl' (sum: n: sum + import (item n)) 0;"#;
+
+    struct Run {
+        units: usize,
+        result: Result<Evaluated>,
+        asked: usize,
+    }
+
+    // Evaluate a derivation that can ask for up to `slots` outputs.
+    fn run(expression: &str, size: usize, slots: usize, work: usize) -> Run {
+        let large = "x".repeat(size);
+        let archive = nar_from_files([
+            ("ignored", b"".as_slice(), false),
+            ("lib/large", large.as_bytes(), false),
+        ])
+        .unwrap();
+        let root = LargeSource::verify(&archive, &nar_hash(&archive)).unwrap();
+        let archive = nar_from_files([("default.nix", b"1".as_slice(), false)]).unwrap();
+        let output = LargeSource::verify(&archive, &nar_hash(&archive)).unwrap();
+        let producers = [const { OnceCell::new() }; 64];
+        let asked = Cell::new(0);
+        let realize = |graph: FlakeClosure| {
+            let slot = &producers[asked.replace(asked.get() + 1)];
+            let path = graph.outputs()["out"].clone();
+            let (graph, path) = slot.get_or_init(|| (graph, path));
+            Some(ImportedOutput::from_trusted_output(graph, path, &output).unwrap())
+        };
+        let limits = ClosureProfile::Standard.limits();
+        let sources = [&root];
+        let (bundle, expr) = Bundle::from_archives_with_extras(
+            &format!("let {GRAPH} in {expression}"),
+            &sources,
+            std::iter::empty(),
+            &[],
+            &limits,
+            (false, slots),
+        )
+        .unwrap();
+        let target = crate::CompatibilityTarget::Nix2_36;
+        let (mut eval, env) = Eval::new_archive(&expr, &bundle, target, &limits).unwrap();
+        eval.identities.records = Some(BTreeMap::new());
+        if slots > 0 {
+            eval.realize = Some(&realize);
+        }
+        eval.budget = work;
+        let id = eval.push(Thunk::Pending(&expr, env));
+        let result = eval
+            .force(id, 0)
+            .and_then(|value| eval.package_drv(&value))
+            .and_then(|drv| eval.closure("result".into(), drv, (None, None), false));
+        Run {
+            units: work - eval.budget,
+            result,
+            asked: asked.get(),
+        }
+    }
+
+    const AMPLE: usize = 1 << 32;
+
+    #[test]
+    fn each_producer_of_one_evaluation_pays_for_its_copies() {
+        let size = 1 << 16;
+        let sum = |count: usize| {
+            format!(r#"make "sum-${{toString (sum (builtins.genList (n: n) {count}))}}" null"#)
+        };
+        let (one, all) = (
+            run(&sum(1), size, 64, AMPLE),
+            run(&sum(64), size, 64, AMPLE),
+        );
+        assert_eq!((one.asked, all.asked), (1, 64));
+        all.result.unwrap();
+        // The recipe, the text, the copied directory and the filtered copy.
+        let each = (all.units - one.units) / 63;
+        assert!(each > 4 * size, "{each}");
+        assert!(each < 5 * size, "{each}");
+        // The budget is shared, and nothing is asked for once it is spent.
+        let few = run(&sum(64), size, 64, one.units + 10 * each);
+        assert_eq!(few.result.err().unwrap().root(), &Error::Limit);
+        assert!((10..=11).contains(&few.asked), "{}", few.asked);
+    }
+
+    #[test]
+    fn a_result_without_imports_costs_the_same_if_outputs_can_be_realized() {
+        // The units before outputs could be realized during evaluation.
+        for (expression, units) in [
+            ("large", 108_962),
+            ("item 1", 121_603),
+            (r#"make "unrelated" null"#, 11_009),
+        ] {
+            let fixed = run(expression, 4096, 0, AMPLE);
+            let able = run(expression, 4096, 64, AMPLE);
+            assert_eq!(able.asked, 0);
+            assert_eq!((fixed.units, able.units), (units, units), "{expression}");
+            // The budget covers exactly this much work.
+            assert!(run(expression, 4096, 64, able.units).result.is_ok());
+            let short = run(expression, 4096, 64, able.units - 1);
+            assert_eq!(short.result.err().unwrap().root(), &Error::Limit);
+        }
     }
 }

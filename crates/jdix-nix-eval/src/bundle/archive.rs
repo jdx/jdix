@@ -169,11 +169,16 @@ impl<'a> Bundle<'a> {
         })
     }
 
-    /// Whether evaluation holds an imported output, or can still get one.
+    /// Whether evaluation holds an imported output.
     pub(crate) fn has_imports(&self) -> bool {
         self.archive
             .as_ref()
-            .is_some_and(|a| a.realizes || !a.imports.borrow().is_empty())
+            .is_some_and(|a| !a.imports.borrow().is_empty())
+    }
+
+    /// Whether evaluation can get imported outputs as it goes.
+    pub(crate) fn realizes(&self) -> bool {
+        self.archive.as_ref().is_some_and(|a| a.realizes)
     }
 
     // A generated output is available only during evaluation. Its copies
