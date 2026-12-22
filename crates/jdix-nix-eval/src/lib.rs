@@ -180,6 +180,10 @@
 //! from `flake = false` inputs. Enable `verified-sources` for the `verified`
 //! module, which additionally checks full NAR bindings and exposes the
 //! verified `narHash` on non-root inputs. File maps alone cannot supply it.
+//! Its planner can also read derivation outputs that the caller realized.
+//! `builtins.readFile` on one returns text whose context has the output's
+//! references that the file mentions, from the list the caller supplies
+//! with `ImportedOutput::with_references`.
 //! The same feature enables `CompatibilityTarget::evaluate_archive` for
 //! plain expressions with a single verified tree. [evaluate] and
 //! [plan_locked_package] reject paths. No API consults host

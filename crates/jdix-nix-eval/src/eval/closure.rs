@@ -615,12 +615,8 @@ impl<'a> Eval<'a> {
                 }
                 nar => nar?,
             };
-            // A locked copy whose links leave its root cannot be staged
-            // locally either. The cache may serve it verbatim.
             if let Some(nar) = nar {
-                if !locked || jdix_store::source::check_local_links(&nar).is_ok() {
-                    generated_sources.insert(path, nar);
-                }
+                generated_sources.insert(path, nar);
             } else if !self.identities.persistent_copies.contains(&path)
                 && self
                     .imports
