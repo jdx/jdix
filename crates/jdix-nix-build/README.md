@@ -79,8 +79,8 @@ Non-empty `exportReferencesGraph`, `passAsFile`, `requiredSystemFeatures`, `impu
 `outputChecks` is enforced as in Nix 2.36. Each entry applies to the output it names and may hold `allowedReferences`, `allowedRequisites`, `disallowedReferences`, `disallowedRequisites` and `maxSize`:
 
 - A list must be a JSON array of strings, each a store path or the name of an output of the derivation. The references lists look at direct references, and the requisites lists at the whole closure. Both count the output itself: directly if it refers to itself, and always in its closure. So `allowedRequisites` must name the output.
-- `maxSize` limits the size of the output's NAR in bytes. A size equal to the limit passes. As in Nix, a fraction is dropped, a negative number is no limit, and a number of 2^64 or more counts as `0`.
-- `maxClosureSize` returns `BuildError::Unsupported` during planning, because the NAR sizes of cached objects are not known. Only a negative number, which is no limit, is accepted.
+- `maxSize` limits the size of the output's NAR in bytes. A size equal to the limit passes. As in Nix, a fraction is dropped first, so `-0.5` counts as `0`. After that, a negative number is no limit, and a number of 2^64 or more counts as `0`.
+- `maxClosureSize` returns `BuildError::Unsupported` during planning, because the NAR sizes of cached objects are not known. Only a number that is still negative without its fraction, which is no limit, is accepted.
 - `ignoreSelfRefs` has no effect in Nix 2.36 and is ignored, as are unknown keys. An entry for an output that does not exist must be well formed but is never applied.
 
 The same lists and limits outside `outputChecks` have no effect. Errors are as for [ordinary derivations](#reference-constraints), and an output over `maxSize` fails with `BuildError::TooLarge`.
