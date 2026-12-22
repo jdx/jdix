@@ -12,7 +12,7 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 1. **Fail closed everywhere:** Any signature failure, NAR hash mismatch, unexpected network failure, sandbox initialization error, or lock mismatch aborts immediately rather than falling back to unverified bytes or unsandboxed execution.
 2. **Never execute code during discovery or activation:** Entering a directory, running `mise activate`, or calling `jdix info` / `jdix ls` never executes package code, `shellHook`, or code-bearing environment variables.
 3. **Immutable upstream identities:** Lockfiles (`flake.lock` and `mise.lock`) record only immutable upstream identities and full cryptographic hashes — never credentials, tokens, or machine-local paths.
-4. **Zero `unsafe` & clean-room MIT:** `unsafe_code = "forbid"` is enforced across the entire Rust workspace; `cargo-deny` enforces bans, licenses, and sources on every CI run and checks RustSec advisories on a daily schedule (plus manual dispatch).
+4. **Zero `unsafe` & audited dependencies:** `unsafe_code = "forbid"` is enforced across the entire Rust workspace; `cargo-deny` enforces bans, licenses, and sources on every CI run and checks RustSec advisories on a daily schedule (plus manual dispatch).
 
 ## Unified persistent trust & grant model
 

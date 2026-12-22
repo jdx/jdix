@@ -1119,6 +1119,36 @@ fn unstructured_fetchurl_2arg_supports_https_mirrors_and_strip_root() {
         b"hello\n"
     );
 
+    // fetchFromGitLab passes an archive URL with a query to fetchzip, which
+    // names its temporary file after the end of that URL.
+    let url = "https://up.invalid/repository/archive.tar.gz?sha=refs%2Ftags%2Fv0.3.2";
+    let gitlab_post_fetch =
+        fetchzip_post_fetch.replace("download.tar.gz", url.rsplit_once('/').unwrap().1);
+    assert_ne!(gitlab_post_fetch, fetchzip_post_fetch);
+    let (doc, path) = make_2arg(
+        &[
+            ("urls", url),
+            ("downloadToTemp", "1"),
+            ("outputHashMode", "recursive"),
+            ("postFetch", &gitlab_post_fetch),
+            ("stripRoot", "1"),
+        ],
+        tree_hash,
+        false,
+    );
+    let s = scratch();
+    let server = Server::new(&[(url, &archive)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+
     let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
     for (strip_root, expected_msg) in [
         ("", "postFetch is unsupported"),

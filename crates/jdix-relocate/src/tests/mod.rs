@@ -13,6 +13,7 @@ mod ghc_iface;
 mod ghc_pkg_db;
 mod gnu_archive;
 mod jimage;
+mod large;
 #[cfg(target_os = "linux")]
 mod link;
 mod nixpkgs;
@@ -560,9 +561,10 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         assert_eq!(text.matches(&*local).count(), 4);
         assert!(!text.contains(path.as_str()));
     }
-    // Python 3.10 or 3.16, Python 2, unknown flags, something other than a code
-    // object, a truncated stream, a trailing byte, and a slice or frozendict
-    // before the version that added it.
+    // A 3.11 code object in a 3.10 file, Python 3.16, Python 2, unknown
+    // flags, something other than a code object, a truncated stream, a
+    // trailing byte, and a slice or frozendict before the version that added
+    // it.
     let mut truncated = pyc(3531, 3, 0xe3);
     truncated.pop();
     let mut trailing = pyc(3531, 3, 0xe3);
@@ -658,6 +660,65 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         ErrorKind::Unsupported
     );
     deep(1997, b")\0").unwrap();
+}
+
+// A 3.10 code object as `marshal` writes it: six ints, then code, consts,
+// names, varnames, freevars, cellvars, filename and name, firstlineno and
+// linetable. One constant is a nested code object.
+#[test]
+fn cpython_3_10_bytecode_rewrites_its_older_code_objects() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let path = &objects[0].store_path;
+    let local = paths.by_source[path].display().to_string();
+    let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
+    let code = |path: &str, consts: &[Vec<u8>]| {
+        let mut data = vec![0xe3];
+        data.extend([0; 24]);
+        data.extend(b"s\0\0\0\0)");
+        data.push(consts.len() as u8);
+        data.extend(consts.concat());
+        data.extend(b")\0)\0)\0)\0");
+        data.extend(short(&format!("{path}/lib/python3.10/x.py")));
+        data.extend(short("<module>"));
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"s\0\0\0\0");
+        data
+    };
+    // Constants that end at the store root right before the tag `N`.
+    let pyc = |magic: u16, flags: u8, path: &str| {
+        let mut data = magic.to_le_bytes().to_vec();
+        data.extend(b"\r\n");
+        data.extend([flags, 0, 0, 0]);
+        data.extend([7; 8]);
+        let none = b"N".to_vec();
+        let inner = code(path, &[short(path), none.clone()]);
+        data.extend(code(path, &[short(path), none, inner]));
+        data
+    };
+    for flags in [1, 3] {
+        let mut data = pyc(3439, flags, path);
+        let mut report = Report::default();
+        assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
+        assert_eq!(data, pyc(3439, flags, &local));
+        assert_eq!(report.python_bytecode_changed, 1);
+    }
+    // A timestamp-based file, the same code object in a 3.9 or 3.11 file, a
+    // truncated stream and a trailing byte.
+    let mut truncated = pyc(3439, 3, path);
+    truncated.pop();
+    let mut trailing = pyc(3439, 3, path);
+    trailing.push(b'N');
+    for mut data in [
+        pyc(3439, 0, path),
+        pyc(3425, 3, path),
+        pyc(3495, 3, path),
+        truncated,
+        trailing,
+    ] {
+        let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
 }
 
 #[test]
