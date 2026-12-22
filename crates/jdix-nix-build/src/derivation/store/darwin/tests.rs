@@ -291,6 +291,52 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
     assert!(attrs.references.contains(OUT));
 }
 
+/// The builder sees the private paths, and the graph it saves names the store
+/// objects again, with the hashes of their original contents.
+#[test]
+fn saved_reference_graphs_describe_the_store_objects() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let nar_hash = |path: &Path| nix32(&crate::output::nar_digest::<Sha256>(path).unwrap().into());
+    for object in &mut inputs.objects {
+        object.nar_hash = nar_hash(&object.path);
+    }
+    let tool = inputs.objects[0].path.clone();
+    let mut doc = document("plain");
+    let attrs = &mut doc["derivations"][ATTRS];
+    attrs["structuredAttrs"]["exportReferencesGraph"] = json!({ "graph": [OUT] });
+    attrs["args"][2] = json!(format!(
+        "{ATTRS_SCRIPT}\ncase \"$json\" in *\"\\\"path\\\":\\\"$NIX_STORE/{}\\\"\"*) ;; *) exit 4 ;; esac",
+        &OUT[11..]
+    ));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs)
+        .unwrap()
+        .with_input_addressed([TOOL[11..].to_owned()]);
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _), (_, attrs, _)] = &nodes[..] else {
+        panic!("expected two nodes")
+    };
+    let text = fs::read(&attrs["out"].object.path).unwrap();
+    let saved: Value = serde_json::from_slice(&text).unwrap();
+    let hashes: Vec<_> = saved["graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["path"].as_str().unwrap(), o["narHash"].as_str().unwrap()))
+        .collect();
+    let expected = [
+        (OUT, nar_hash(&multi["out"].object.path)),
+        (DEV, nar_hash(&multi["dev"].object.path)),
+        (TOOL, nar_hash(&tool)),
+    ];
+    assert_eq!(hashes, expected.each_ref().map(|(p, h)| (*p, h.as_str())));
+}
+
 /// Planning binds a reference by its longest prefix that names an input, as
 /// Nix scans references, so text made of name bytes can follow an input's
 /// path. The builder sees it after the private store directory, like the
