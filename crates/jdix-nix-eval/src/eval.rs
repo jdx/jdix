@@ -21,6 +21,7 @@ mod fetch_url;
 mod field_name;
 mod fields;
 mod flakes;
+mod globals;
 mod imports;
 mod inspect;
 pub(crate) mod json;
@@ -435,6 +436,10 @@ impl<'a> Eval<'a> {
             ),
             ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
             (
+                "__trace",
+                Thunk::Done(Head::Primitive(Primitive::Seq(None))),
+            ),
+            (
                 "__deepSeq",
                 Thunk::Done(Head::Primitive(Primitive::DeepSeq(None))),
             ),
@@ -466,14 +471,6 @@ impl<'a> Eval<'a> {
                 "import",
                 if bundle.is_some() {
                     Thunk::Done(Head::Primitive(Primitive::Import))
-                } else {
-                    Thunk::Unsupported("built-in")
-                },
-            ),
-            (
-                "scopedImport",
-                if bundle.is_some() {
-                    Thunk::Done(Head::Primitive(Primitive::ScopedImport(None)))
                 } else {
                     Thunk::Unsupported("built-in")
                 },
@@ -545,6 +542,14 @@ impl<'a> Eval<'a> {
             ] {
                 globals.insert(name, Thunk::Done(Head::Primitive(op)));
             }
+        }
+        // The other builtins are the same values as in `builtins`, looked up only
+        // when used, so that one we lack does not reject the whole expression.
+        let builtins = eval.push(Thunk::Done(Head::Builtins));
+        for &name in globals::GLOBAL_NAMES {
+            globals
+                .entry(name)
+                .or_insert(Thunk::Inherited(builtins, globals::builtin_name(name)));
         }
         validate(expr, &mut vec![globals.keys().copied().collect()])?;
         let fields = globals
