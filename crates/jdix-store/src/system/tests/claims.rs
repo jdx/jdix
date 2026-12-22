@@ -947,6 +947,9 @@ fn a_published_copy_is_never_moved_again() {
 /// Before the rename, swap the copy for a substitute, as a writer in the
 /// destination's directory could.
 fn substitute(parent: &File, name: &CStr) {
+    // macOS 15 renames a directory only while it is writable.
+    let open = rustix::fs::Mode::from_raw_mode(0o755);
+    rustix::fs::chmodat(parent, name, open, rustix::fs::AtFlags::empty()).unwrap();
     rustix::fs::renameat(parent, name, parent, "moved-away").unwrap();
     rustix::fs::mkdirat(parent, name, rustix::fs::Mode::RWXU).unwrap();
 }

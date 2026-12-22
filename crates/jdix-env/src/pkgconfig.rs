@@ -93,7 +93,7 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
     let written =
         write_overlay(&dirs, &allowed, &partial, &mut created).and_then(
             |complete| match complete {
-                true => fs::rename(&partial, dest).map(|()| true),
+                true => publish(&partial, dest).map(|()| true),
                 false => Ok(false),
             },
         );
@@ -104,8 +104,6 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
         }),
         Ok(false) | Err(_) => {
             if created && fs::symlink_metadata(&partial).is_ok() {
-                // Make it writable again so its files can be removed.
-                let _ = fs::set_permissions(&partial, fs::Permissions::from_mode(0o700));
                 let _ = fs::remove_dir_all(&partial);
             }
             written.map(|_| env.clone())
@@ -160,11 +158,16 @@ fn write_overlay(
             file.sync_all()?;
         }
     }
-    if !*created {
-        return Ok(false);
-    }
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o555))?;
-    Ok(true)
+    Ok(*created)
+}
+
+/// Move the complete overlay to `dest`, then make it read-only. macOS 15
+/// can't rename a directory that is read-only already.
+fn publish(partial: &Path, dest: &Path) -> io::Result<()> {
+    fs::rename(partial, dest)?;
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o555)).inspect_err(|_| {
+        let _ = fs::remove_dir_all(dest);
+    })
 }
 
 enum Contents {
