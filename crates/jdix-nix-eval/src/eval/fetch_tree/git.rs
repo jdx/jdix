@@ -4,8 +4,9 @@
 //! Nix 2.36 hands such a request to the same Git fetcher as
 //! `fetchTree { type = "git"; }`. Without `export-ignore` attributes or
 //! submodules, both produce the same tree and store path. `ref` and
-//! `allRefs` only help Nix find the commit. Requests whose tree we cannot
-//! reproduce fail closed instead of yielding a different tree.
+//! `allRefs` only help Nix find the commit. A fetcher checks out submodules
+//! on request. Requests whose tree we cannot reproduce fail closed instead
+//! of yielding a different tree.
 
 use super::super::closure::Meta;
 use super::super::{Eval, FieldName, Fields, Head, Id, Thunk};
@@ -19,7 +20,8 @@ use std::rc::Rc;
 const GIT: Error = Error::Unsupported("builtins.fetchGit expects an HTTPS URL and a full revision");
 const EXPORT_IGNORE: Error =
     Error::Unsupported("builtins.fetchGit of a tree with export-ignore attributes");
-const SUBMODULES: Error = Error::Unsupported("builtins.fetchGit of a tree with submodules");
+const SUBMODULES: Error =
+    Error::Unsupported("builtins.fetchGit of a tree with submodules without a fetcher");
 
 // A complete revision is only counted by a full clone. A shallow one
 // reports zero, as Nix does.
@@ -77,10 +79,13 @@ impl<'a> Eval<'a> {
         // Keep arbitrary locations out of typed requests and diagnostics.
         FetchPin::shallow_request(&url, &rev, request.nar_hash.as_deref()).ok_or(GIT)?;
         self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
+        // A grant holds the tree without its submodules, under another
+        // hash. Leave a request for them to the fetcher when there is one.
+        let expand = request.submodules && self.fetched.fetcher.is_some();
         let granted = self
             .git_trees
             .iter()
-            .find(|t| t.url == url && t.rev == rev)
+            .find(|t| !expand && t.url == url && t.rev == rev)
             .map(|t| (t.tree, t.modified, t.hash.clone()));
         // A grant already knows the tree's hash, so a conflicting request
         // fails here under any name, before a fetcher is asked.
@@ -99,6 +104,7 @@ impl<'a> Eval<'a> {
                     url,
                     rev: rev.clone(),
                     nar_hash: request.nar_hash.clone(),
+                    submodules: request.submodules,
                 };
                 self.locked_fetch(fetch, name)?
             }
@@ -116,7 +122,7 @@ impl<'a> Eval<'a> {
                 )));
             }
         };
-        self.check_git_tree(tree, export_ignore, request.submodules)?;
+        self.check_git_tree(tree, export_ignore, request.submodules && !expand)?;
         let source = self.archive_source(tree)?;
         let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
         info.push(("submodules", Meta::Bool(request.submodules)));
@@ -170,18 +176,19 @@ impl<'a> Eval<'a> {
         Ok(request)
     }
 
-    // Each `.gitattributes` could exclude files, and `.gitmodules` adds
-    // trees the fetcher never retrieved. Refuse rather than guess.
+    // Each `.gitattributes` could exclude files. With `unexpanded`, the
+    // request wants submodules but the tree came without them, and
+    // `.gitmodules` says there may be some. Refuse rather than guess.
     fn check_git_tree(
         &mut self,
         tree: TreeId,
         export_ignore: bool,
-        submodules: bool,
+        unexpanded: bool,
     ) -> Result<()> {
         let source = self.archive_source(tree)?;
         for (path, entry) in source.entries() {
             self.charge(64 + path.len())?;
-            if submodules && path == b".gitmodules" {
+            if unexpanded && path == b".gitmodules" {
                 return Err(SUBMODULES);
             }
             let name = path.rsplit(|b| *b == b'/').next().unwrap_or(path);

@@ -986,17 +986,18 @@ fn snapshots_an_unpinned_commit_for_a_locked_fetch() {
     let mut send = |request: &Request<'_>| server.respond(request);
     let limits = jdix_store::source::TarballLimits::default();
     let (archive, hash, modified) =
-        super::snapshot(&mut send, URL, &rev, None, limits, "fetchTree").unwrap();
+        super::snapshot(&mut send, URL, &rev, false, None, limits, "fetchTree").unwrap();
     assert_eq!(archive.nar().unwrap(), expected_nar());
     assert_eq!(hash, sri(&expected_nar()));
     assert_eq!(modified, time);
-    let (pinned, same, _) =
-        super::snapshot(&mut send, URL, &rev, Some(&hash), limits, "fetchTree").unwrap();
-    assert_eq!(pinned.nar().unwrap(), archive.nar().unwrap());
+    let mut pinned = |rev: &str, hash: Option<&str>| {
+        super::snapshot(&mut send, URL, rev, false, hash, limits, "fetchTree")
+    };
+    let (found, same, _) = pinned(&rev, Some(&hash)).unwrap();
+    assert_eq!(found.nar().unwrap(), archive.nar().unwrap());
     assert_eq!(same, hash);
-    let wrong = sri(b"other");
-    assert!(super::snapshot(&mut send, URL, &rev, Some(&wrong), limits, "fetchTree").is_err());
-    assert!(super::snapshot(&mut send, URL, "abc", None, limits, "fetchTree").is_err());
+    assert!(pinned(&rev, Some(&sri(b"other"))).is_err());
+    assert!(pinned("abc", None).is_err());
 }
 
 #[test]
@@ -1777,6 +1778,24 @@ fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
     );
     assert!(both.git_source_info("with_sub").unwrap().submodules);
     assert!(!both.git_source_info("without_sub").unwrap().submodules);
+
+    // `builtins.fetchGit` checks out the same trees, pinned or not.
+    let mut send = route;
+    let mut snapshot = |submodules, hash: Option<&str>| {
+        super::snapshot(&mut send, URL, &rev_hex, submodules, hash, limits, "git")
+    };
+    for (submodules, expected) in [
+        (true, &expected_with_submodules),
+        (false, &expected_without_submodules),
+    ] {
+        let hash = sri(expected);
+        for pin in [None, Some(hash.as_str())] {
+            let (archive, found, time) = snapshot(submodules, pin).unwrap();
+            assert_eq!(&archive.nar().unwrap()[..], &expected[..]);
+            assert_eq!((found, time), (hash.clone(), root_time));
+        }
+        assert!(snapshot(!submodules, Some(&hash)).is_err());
+    }
 
     // Mismatched narHash, lastModified, and revCount fail closed.
     let mut bad_hash = sub_locked.clone();

@@ -115,31 +115,10 @@ pub(super) fn download<R: Read>(
     drop(response);
     budget.charge(response_len, &objects);
     let (archive, entries, _) = if pin.submodules {
-        let commit = match objects.get(&rev) {
-            Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
-            Some(_) => return Err(fail(invalid("git rev is not a commit"))),
-            None => return Err(fail(invalid("git pack does not contain the locked rev"))),
-        };
-        if pin.last_modified.is_some_and(|time| time != commit.time) {
-            return Err(BuildError::Invalid(format!(
-                "source node {label:?}: lastModified mismatch: locked {}, commit has {}",
-                pin.last_modified.unwrap_or_default(),
-                commit.time
-            )));
-        }
-        let mut ctx = SubmoduleContext {
-            url: pin.url,
-            limits,
-            budget: &mut budget,
-            apply_gitattributes: false,
-            honor_update_none: false,
-        };
+        let commit = locked_commit(&objects, rev, pin.last_modified, label)?;
         let (nar, entries) =
-            serialize_tree_with_submodules(send, &objects, &commit.tree, &mut ctx, &fail)?;
-        let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
-            BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
-        })?;
-        let entries = archive.entries().max(entries);
+            expand_submodules(send, &objects, &commit, pin.url, limits, &mut budget, label)?;
+        let (archive, entries) = pin_nar(nar, entries, Some(nar_hash), limits, label)?;
         (archive, entries, commit.time)
     } else {
         verify_tree(
@@ -749,11 +728,14 @@ impl<'a> Remote<'a> {
 /// Fetch one shallow snapshot of `rev`, as Nix's git fetcher does for
 /// `fetchTree { type = "git"; shallow = true; }`. The commit ID authenticates
 /// the tree. Without `nar_hash`, return the hash computed from that tree.
-/// Also returns the commit's committer time.
+/// Also returns the commit's committer time. With `submodules`, the tree
+/// holds each submodule at the commit its parent tree names, recursively,
+/// as for `fetchGit { submodules = true; }`.
 pub(super) fn snapshot<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
+    submodules: bool,
     nar_hash: Option<&str>,
     limits: TarballLimits,
     label: &str,
@@ -766,16 +748,29 @@ pub(super) fn snapshot<R: Read>(
             "Git server does not support shallow fetch".into(),
         ));
     }
-    let fetch = Fetch::snapshot(
-        true,
-        limits,
-        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
-    );
+    let mut budget = FetchBudget::new(limits, submodules);
+    let fetch = Fetch {
+        deepen: true,
+        filter_trees: false,
+        max_transfer: budget.transfer,
+        limits: budget.pack,
+    };
     let response = remote.upload(send, rev, fetch)?;
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, fetch.limits))
         .map_err(|e| failure(label, e))?;
-    let (archive, _, time) = verify_tree(&objects, rev, None, nar_hash, limits, label)?;
+    budget.charge(response.len(), &objects);
+    drop(response);
+    let (archive, time) = if submodules {
+        let commit = locked_commit(&objects, rev, None, label)?;
+        let (nar, entries) =
+            expand_submodules(send, &objects, &commit, url, limits, &mut budget, label)?;
+        let (archive, _) = pin_nar(nar, entries, nar_hash, limits, label)?;
+        (archive, commit.time)
+    } else {
+        let (archive, _, time) = verify_tree(&objects, rev, None, nar_hash, limits, label)?;
+        (archive, time)
+    };
     let hash = match nar_hash {
         Some(hash) => hash.to_owned(),
         None => jdix_store::source::nar_hash(&archive.nar()?),
@@ -791,6 +786,27 @@ fn verify_tree(
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, usize, u64), BuildError> {
+    let commit = locked_commit(objects, rev, last_modified, label)?;
+    let (nar, entries) = tree::nar(
+        objects,
+        &commit.tree,
+        tree::Limits {
+            bytes: limits.nar_bytes,
+            entries: limits.entries,
+        },
+    )
+    .map_err(|e| failure(label, e))?;
+    let (archive, entries) = pin_nar(nar, entries, nar_hash, limits, label)?;
+    Ok((archive, entries, commit.time))
+}
+
+// The commit `rev` names. A locked `lastModified` must be its time.
+fn locked_commit(
+    objects: &Objects,
+    rev: Oid,
+    last_modified: Option<u64>,
+    label: &str,
+) -> Result<tree::Commit, BuildError> {
     let fail = |e| failure(label, e);
     let commit = match objects.get(&rev) {
         Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
@@ -804,15 +820,39 @@ fn verify_tree(
             commit.time
         )));
     }
-    let (nar, entries) = tree::nar(
-        objects,
-        &commit.tree,
-        tree::Limits {
-            bytes: limits.nar_bytes,
-            entries: limits.entries,
-        },
-    )
-    .map_err(fail)?;
+    Ok(commit)
+}
+
+// Serialize the commit's tree with its submodules checked out as Nix's own
+// git fetcher does: blobs as committed, and `update = none` ignored.
+fn expand_submodules<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    objects: &Objects,
+    commit: &tree::Commit,
+    url: &str,
+    limits: TarballLimits,
+    budget: &mut FetchBudget,
+    label: &str,
+) -> Result<(Vec<u8>, usize), BuildError> {
+    let mut ctx = SubmoduleContext {
+        url,
+        limits,
+        budget,
+        apply_gitattributes: false,
+        honor_update_none: false,
+    };
+    serialize_tree_with_submodules(send, objects, &commit.tree, &mut ctx, &|e| {
+        failure(label, e)
+    })
+}
+
+fn pin_nar(
+    nar: Vec<u8>,
+    entries: usize,
+    nar_hash: Option<&str>,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
     // Git object IDs already authenticate an unpinned tree.
     let computed;
     let nar_hash = match nar_hash {
@@ -826,7 +866,7 @@ fn verify_tree(
         BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
     })?;
     let entries = archive.entries().max(entries);
-    Ok((archive, entries, commit.time))
+    Ok((archive, entries))
 }
 
 // Read one response with a byte limit.

@@ -604,6 +604,7 @@ fn shallow_git_commits_fetch_like_an_explicit_grant() {
                 url: url.into(),
                 rev: REV.into(),
                 nar_hash: hash.map(Into::into),
+                submodules: false,
             }]
         );
     }
