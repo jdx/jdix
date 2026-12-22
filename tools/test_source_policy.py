@@ -35,6 +35,15 @@ class Refusal(unittest.TestCase):
             "gh api '/search/code?q=nix+derivation'",
             "gh search code nix --repo jdx/jdix --repo example/sample",
             "gh api '/search/code?q=nix+repo:jdx/jdix+repo:example/sample'",
+            "gh search code nix --repo jdx/jdix,example/sample",
+            "gh search code nix --repo='jdx/jdix, example/sample'",
+            "gh search code nix --owner jdx,example",
+            "gh search code nix -R jdx/jdix,\"example/sample\"",
+            "gh search code nix --repo jdx/jdix --repo $OTHER",
+            "gh release download 2.36.0 --repo NixOS/nix --archive=tar.gz",
+            "gh release download 2.36.0 -A zip -R NixOS/nix",
+            "gh release view 2.36.0 -R NixOS/nix; gh api repos/NixOS/nix/contents/src",
+            "gh release view 2.36.0 -R NixOS/nix $(gh api repos/NixOS/nix/contents/src)",
         ], [
             "curl -LO https://github.com/NixOS/nix/releases/download/2.36.0/nix.tar.xz",
             "curl https://nix.dev/manual/nix/2.36/language/builtins.html",
@@ -44,6 +53,9 @@ class Refusal(unittest.TestCase):
             "git commit -m 'docs: link NixOS/nix'",
             "gh search code nix --repo jdx/jdix",
             "gh search code nix --repo=jdx/jdix --owner jdx",
+            "gh search code nix --repo jdx/jdix,jdx/mise",
+            "gh api '/search/code?q=user:jdx+nix'",
+            "gh release download 2.36.0 --repo NixOS/nix --pattern '*.tar.xz' && ls",
             "gh search code 'fn main' --owner rust-lang",
             "cargo test -p jdix-nix-build",
         ])
@@ -109,6 +121,9 @@ class Scan(unittest.TestCase):
         patch = mock.patch.object(policy, "FINGERPRINTS", self.root / "prints.json")
         patch.start()
         self.addCleanup(patch.stop)
+        environment = mock.patch.dict("os.environ", {name: str(self.root / "home") for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME")})
+        environment.start()
+        self.addCleanup(environment.stop)
         with contextlib.redirect_stdout(io.StringIO()):
             policy.fingerprint([tree], [self.root / "manual"], policy.FINGERPRINTS)
 
@@ -221,10 +236,15 @@ class Scan(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             meta = {"id": ids[name], **({} if parent is None else {"parent_thread_id": ids[parent]})}
             path.write_text("\n".join(map(json.dumps, ({"type": "session_meta", "payload": meta}, {"text": text}))))
-        environment = {"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home)}
-        with mock.patch.dict("os.environ", environment), mock.patch.object(policy, "git", lambda *args: answers[args[-1]]):
-            self.assertEqual({path.stem[-36:] for path in policy.transcripts()},
+        with mock.patch.object(policy, "git", lambda *args: answers[args[-1]]):
+            self.assertEqual({path.stem[-36:] for path in policy.with_subagents(policy.transcripts())},
                              {"branch", "helper", "worktree", *ids[:3]})
+            # Files given by hand bring their subagents too.
+            given = [home / "projects/any/branch.jsonl", home / f"sessions/2026/rollout-2026-01-01T00-00-00-{ids[1]}.jsonl"]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                policy.scan(given)
+            self.assertIn("0 of 4 transcripts", output.getvalue())
             answers["--show-current"] = "main"
             self.assertEqual(list(policy.transcripts()), [])
             output = io.StringIO()

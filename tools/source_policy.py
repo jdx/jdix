@@ -38,7 +38,10 @@ TOPIC = re.compile(r"(?<![a-z])(?:nix|nixos|nixpkgs|lix|tvix|snix|devenv|direnv|
 CODE_SEARCH = re.compile(r"\bgh\s+search\s+code\b|\bsearch/code\b|\bgrep\.app\b|\bsourcegraph\.com\b"
                          r"|\bgithub\.com/search\?\S*\btype=code\b", re.I)
 CODE_SEARCH_TOOL = re.compile(r"search_?code|code_?search", re.I)
-SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R ?)["']?([\w.-]+)""", re.I)
+# The flags of gh take lists, such as --repo a/b,c/d.
+SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R[= ]?)["']?((?:,[\s"']*|[^\s"'`,;|&+)])+)""", re.I)
+# Release files are binaries, but --archive downloads the source.
+RELEASE = re.compile(r"\bgh\s+release\s+(?:download|view|list)\b(?![^;|&\n]*\s(?:--archive|-[a-z]*A))(?:(?!\$\()[^;|&\n`])*")
 # A command that only names a repository, such as a search in this tree, is fine.
 FETCH = re.compile(
     r"""(?:^|[\s;|&(`"'/])(?:
@@ -67,7 +70,8 @@ def strings(value):
 def searches_code(text):
     """Whether a code search could show source of a Nix implementation."""
     # Several scopes in one query add up.
-    owners = {owner.lower() for owner in SCOPES.findall(text)}
+    scopes = [scope for value in SCOPES.findall(text) for scope in value.split(",")]
+    owners = {scope.strip(" \"'").split("/")[0].lower() for scope in scopes}
     return bool(TOPIC.search(text)) and owners != {"jdx"}
 
 
@@ -91,6 +95,8 @@ def refusal(tool, tool_input):
         return None
     if CODE_SEARCH.search(text) and searches_code(text):
         return "Code searches about Nix can show source."
+    if shell:
+        text = RELEASE.sub("", text)
     found = UPSTREAM.search(text)
     if found and (not shell or FETCH.search(UPSTREAM.sub("", text))):
         return f"{found[0]} serves the source of a Nix implementation."
@@ -190,24 +196,37 @@ def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def codex_children(paths):
-    """Transcripts by the ID of the Codex thread that started them."""
+def rollouts():
+    """All transcripts of Codex."""
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    return [path for name in ("sessions", "archived_sessions") for path in (codex / name).glob("**/*.jsonl")]
+
+
+def with_subagents(paths):
+    """These transcripts and those of their subagents, at any depth."""
+    # Codex writes a subagent to a file of its own, whose name ends with its ID.
     children = defaultdict(list)
-    for path in paths:
+    for path in rollouts():
         with path.open(errors="replace") as lines:
             try:
                 parent = json.loads(next(lines, ""))["payload"]["parent_thread_id"]
             except (ValueError, KeyError, TypeError):
                 continue
             children[parent].append(path)
-    return children
+    found, waiting = set(), list(paths)
+    while waiting:
+        path = waiting.pop()
+        if path not in found:
+            found.add(path)
+            waiting += path.with_suffix("").glob("**/*.jsonl")
+            waiting += children.get(path.stem[-36:], [])
+    return found
 
 
 def transcripts():
     """Sessions of Claude Code and Codex that name this branch or worktree.
 
     A session can work here from another directory, so its own is not enough.
-    The subagents of a session count too, whatever they name.
     """
     root, branch = git("rev-parse", "--show-toplevel"), git("branch", "--show-current")
     main = str(Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent)
@@ -217,22 +236,10 @@ def transcripts():
         return
     named = re.compile(rf"(?<![\w-])(?:{'|'.join(names)})(?![\w-])".encode())
     claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    rollouts = [path for name in ("sessions", "archived_sessions") for path in (codex / name).glob("**/*.jsonl")]
-    children = codex_children(rollouts)
-    found = set()
-    for path in [*(claude / "projects").glob("**/*.jsonl"), *rollouts]:
+    for path in [*(claude / "projects").glob("**/*.jsonl"), *rollouts()]:
         with path.open("rb") as lines:
-            if not any(named.search(line) for line in lines):
-                continue
-        # Codex writes a subagent to a file of its own, whose name ends with its ID.
-        waiting = [path, *path.with_suffix("").glob("**/*.jsonl")]
-        while waiting:
-            path = waiting.pop()
-            if path not in found:
-                found.add(path)
+            if any(named.search(line) for line in lines):
                 yield path
-                waiting += children.get(path.stem[-36:], [])
 
 
 SHELLS = {"exec_command", "write_stdin", "shell", "shell_command", "local_shell"}
@@ -327,7 +334,8 @@ def scan(paths):
     else:
         print(f"source policy: no {FINGERPRINTS}, so only tool calls are checked", file=sys.stderr)
         prints = [], {}
-    paths = [Path(path) for path in paths] or sorted(set(transcripts()))
+    # The subagents of a session count too, whatever they name.
+    paths = sorted(with_subagents([Path(path) for path in paths] or transcripts()))
     if not paths:
         print("source policy: no local transcripts name this branch, so nothing was checked")
         return 1

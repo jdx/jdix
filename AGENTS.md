@@ -39,8 +39,8 @@ Keep changes focused and testable. No external PRs.
   A hook refuses common ways to fetch such source, but it can't catch them all. Don't
   look for a way around it. Before a merge, run mise run policy:scan on the machine
   that holds the session transcripts. It picks transcripts that name the branch, so
-  check that its list has the sessions behind the change, or pass their files. If it
-  reports content, hold the merge and tell the maintainer.
+  check that its list has the sessions behind the change, or pass their files. It adds
+  their subagents either way. If it reports content, hold the merge and tell the maintainer.
 
 ## Development
 
