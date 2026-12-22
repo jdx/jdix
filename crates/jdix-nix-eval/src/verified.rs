@@ -634,7 +634,7 @@ fn run_locked(
         let archive = inputs
             .get(label)
             .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
-        let file = pin.forge == locked_inputs::Forge::GithubFile;
+        let file = pin.forge.is_file();
         if archive.nar_hash() != pin.nar_hash
             || !matches!(
                 (file, archive.resolve("").map(|(_, entry)| entry)),
@@ -861,7 +861,7 @@ fn with_graph<T>(
             .collect(
                 archive,
                 pin.dir.as_deref().unwrap_or_default(),
-                pin.forge == locked_inputs::Forge::GithubFile,
+                pin.forge.is_file(),
             )
             .map_err(|reason| {
                 invalid(locked_inputs::at_node(

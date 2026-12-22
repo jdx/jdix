@@ -153,7 +153,7 @@ impl<'a> BoundSource<'a> {
         flake: bool,
         budget: &mut IndexBudget,
     ) -> io::Result<Self> {
-        let file = pin.forge == locked_inputs::Forge::GithubFile;
+        let file = pin.forge.is_file();
         let tree = if file {
             VerifiedSource::verify_file(nar, &pin.nar_hash)?
         } else {
