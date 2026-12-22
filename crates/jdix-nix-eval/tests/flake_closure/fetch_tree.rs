@@ -64,6 +64,9 @@ fn github_fetch_tree_reuses_the_verified_source_identity_and_context() {
     for request in [
         REQUEST.to_owned(),
         format!(r#"{REQUEST} narHash = "{HASH}";"#),
+        // GitHub names ignore ASCII case.
+        REQUEST.replace("example", "Example"),
+        REQUEST.replace("grammars", "Grammars"),
     ] {
         let found = resolve(&files, node(&files), &request).unwrap();
         assert_eq!(found.sources, [SOURCE.to_owned()].into());
@@ -82,7 +85,7 @@ fn github_fetch_tree_reuses_the_verified_source_identity_and_context() {
 fn fetch_tree_never_substitutes_a_different_pin_or_ignores_options() {
     let files = grammar();
     for request in [
-        REQUEST.replace("example", "Example"),
+        REQUEST.replace("example", "examples"),
         REQUEST.replace("grammars", "other"),
         REQUEST.replace(REV, &REV[..7]),
         REQUEST.replace(REV, super::REV),
@@ -131,7 +134,14 @@ fn inconsistent_candidates_are_never_selected_by_label_or_hash() {
     let other = archive(&[("tree-sitter.json", "{}")]);
     let mut stale = node(&files);
     stale["locked"]["lastModified"] = json!(123);
-    for result in [run(&other, node(&other)), run(&files, stale)] {
+    // Nor by the spelling of a name that GitHub reads the same.
+    let mut respelled = node(&other);
+    respelled["locked"]["owner"] = json!("Example");
+    for result in [
+        run(&other, node(&other)),
+        run(&files, stale),
+        run(&other, respelled),
+    ] {
         assert!(
             result
                 .unwrap_err()

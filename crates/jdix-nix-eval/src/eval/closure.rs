@@ -12,7 +12,7 @@ use crate::print::Printed;
 use crate::verified::{Attribute, Installable, TreePin};
 use crate::{Error, Result};
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::rc::Rc;
 
 pub(super) struct Call<'a> {
@@ -35,9 +35,10 @@ pub(crate) struct LockedNode<'s> {
     pub pin: Option<&'s crate::locked_inputs::Source>,
     pub flake: bool,
     /// The flake's subdirectory inside its archive, or empty.
-    pub dir: &'s str,
-    /// Lexical outPath suffix for an ancestor bound to the root tree.
-    pub display: Option<&'s str>,
+    pub dir: String,
+    /// The `outPath` below the store path. It keeps the spelling of the lock,
+    /// so this can differ from `dir`.
+    pub display: String,
     /// Input name to lock label, with follows resolved.
     pub inputs: &'s BTreeMap<String, String>,
     /// `sourceInfo` fields other than `outPath`, such as `narHash` and `rev`.
@@ -60,9 +61,12 @@ pub(crate) struct Evaluated {
 
 pub(crate) struct Inputs<'s, 'a> {
     pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
+    /// Archives of the root and the pinned inputs. Relative inputs share one.
+    pub archives: usize,
     pub root: &'s str,
     pub extras: &'s [crate::verified::FetchTree<'s>],
     pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
+    pub realize: Option<crate::verified::Realize<'a>>,
     pub environment: Option<&'a BTreeMap<String, String>>,
 }
 
@@ -84,11 +88,12 @@ pub(crate) fn evaluate<'a>(
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
     eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.realize = inputs.realize;
     eval.environment = inputs.environment;
     // Extras follow the graph archives in the bundle. Register only their
     // sourceInfo, without adding names, inputs or callable flakes.
     for (offset, extra) in inputs.extras.iter().enumerate() {
-        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        let tree = TreeId::archive(inputs.archives + offset);
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
@@ -98,17 +103,13 @@ pub(crate) fn evaluate<'a>(
             let Error::UnrealizedOutput { drv_path, output } = reason.root() else {
                 return Err(reason);
             };
-            if !plan_imports {
+            // A caller that realizes outputs has already refused this one.
+            if !plan_imports || eval.realize.is_some() {
                 return Err(reason);
             }
             // Keep only the demanded producer and its reachable inputs. A
             // dependency forced earlier need not belong to this closure.
-            let producer = eval.closure(
-                format!("{drv_path}^{output}"),
-                drv_path.clone(),
-                Some(output.clone()),
-                None,
-            )?;
+            let producer = eval.producer(drv_path, output, false)?;
             Ok(Selection::NeedsOutput { producer, reason })
         }
     }
@@ -135,9 +136,10 @@ pub(crate) fn print<'a>(
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
     eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.realize = inputs.realize;
     eval.environment = request.environment;
     for (offset, extra) in inputs.extras.iter().enumerate() {
-        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        let tree = TreeId::archive(inputs.archives + offset);
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     eval.print_locked(
@@ -149,6 +151,19 @@ pub(crate) fn print<'a>(
         request.output,
     )
     .map_err(|error| eval.located(error))
+}
+
+// Move a value out of the evaluator's state, or copy it if evaluation goes on.
+fn take<K, Q, V>(map: &mut BTreeMap<K, V>, key: &Q, keep: bool) -> Option<V>
+where
+    K: std::borrow::Borrow<Q> + Ord,
+    Q: Ord + ?Sized,
+    V: Clone,
+{
+    match keep {
+        true => map.get(key).cloned(),
+        false => map.remove(key),
+    }
 }
 
 impl<'a> Eval<'a> {
@@ -163,7 +178,7 @@ impl<'a> Eval<'a> {
         let (attribute, value) = self.installable(flake, system, installable)?;
         if matches!(installable, Installable::App(_)) {
             let (drv_path, program, output) = self.app(&attribute, value)?;
-            return self.closure(attribute, drv_path, Some(output), Some(program));
+            return self.closure(attribute, drv_path, (Some(output), Some(program)), false);
         }
         let drv_path = self.package_drv(&value)?;
         // `nix develop` uses the derivation itself, never its outputName.
@@ -171,7 +186,7 @@ impl<'a> Eval<'a> {
             Installable::DevShell(_) => None,
             _ => self.package_output(&value)?,
         };
-        self.closure(attribute, drv_path, output, None)
+        self.closure(attribute, drv_path, (output, None), false)
     }
 
     // The root flake, with every lock node bound to its archive.
@@ -348,7 +363,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Thunk<'a>> {
         let mut overlay = self.source_overlay(
             node.tree,
-            node.display.unwrap_or(node.dir),
+            &node.display,
             node.pin
                 .filter(|p| p.forge == crate::locked_inputs::Forge::Github)
                 .map(TreePin::GitHub),
@@ -418,19 +433,75 @@ impl<'a> Eval<'a> {
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }
 
+    fn producer(&mut self, drv: &str, output: &str, keep: bool) -> Result<Evaluated> {
+        self.closure(
+            format!("{drv}^{output}"),
+            drv.to_owned(),
+            (Some(output.to_owned()), None),
+            keep,
+        )
+    }
+
+    /// Ask the caller for a derivation output that evaluation reads, and
+    /// make it readable. Returns false if no output can be realized or the
+    /// caller refused this one. The producer's graph is charged to this
+    /// evaluation, whose state stays as it is.
+    pub(super) fn realize_output(&mut self, drv: &str, output: &str) -> Result<bool> {
+        let Some(realize) = self.realize else {
+            return Ok(false);
+        };
+        let bundle = self
+            .imports
+            .as_ref()
+            .ok_or(Error::InvalidSourcePath)?
+            .bundle;
+        let producer = self.producer(drv, output, true)?;
+        // Each request gets its own copy of the evidence so far.
+        self.charge(bundle.read_outputs_size()?)?;
+        let producer = crate::verified::producer(producer, bundle.read_outputs()?);
+        let Some(found) = realize(producer) else {
+            return Ok(false);
+        };
+        if (found.drv, found.name) != (drv, output) {
+            return Err(Error::InvalidPackage(
+                "incorrect import from derivation output",
+            ));
+        }
+        bundle.mount_import(found)?;
+        // From here on, copies are charged as they are recorded.
+        let copies = std::mem::take(&mut self.identities.uncharged_copies);
+        self.charge(copies)?;
+        Ok(true)
+    }
+
+    // The references of a text object, moved or copied like in [take].
+    fn text_references(&mut self, path: &str, keep: bool) -> Result<Option<Vec<Rc<str>>>> {
+        if keep && let Some(refs) = self.identities.text_references.get(path) {
+            self.charge(32 * refs.len())?;
+        }
+        Ok(take(&mut self.identities.text_references, path, keep))
+    }
+
     // Every input of a lowered derivation was itself lowered first, since
-    // its hash enters the dependent's identity.
+    // its hash enters the dependent's identity. With `keep`, evaluation
+    // continues afterwards, so copy what the graph needs, and charge each
+    // copy before making it: one evaluation can read many outputs. Otherwise
+    // move it, at no charge.
     fn closure(
         &mut self,
         attribute: String,
         drv_path: String,
-        output_name: Option<String>,
-        program: Option<String>,
+        (output_name, program): (Option<String>, Option<String>),
+        keep: bool,
     ) -> Result<Evaluated> {
-        // Selection has forced all required paths. Release the thunks before
-        // expanding each reachable input edge into its version 4 JSON object.
-        self.heap = Vec::new();
-        let mut records = self.identities.take_records();
+        let mut records = if keep {
+            self.identities.records.take().unwrap_or_default()
+        } else {
+            // Selection has forced all required paths. Release the thunks before
+            // expanding each reachable input edge into its version 4 JSON object.
+            self.heap = Vec::new();
+            self.identities.take_records()
+        };
         let mut derivations = BTreeMap::new();
         let mut aterms = BTreeMap::new();
         let mut sources = BTreeSet::new();
@@ -441,18 +512,22 @@ impl<'a> Eval<'a> {
             if derivations.contains_key(&path) {
                 continue;
             }
-            let record = records
-                .remove(&path)
+            if keep {
+                let size = records.get(&path).map_or(0, |record| record.size());
+                self.charge(size)?;
+            }
+            let record = take(&mut records, path.as_str(), keep)
                 .ok_or(Error::Unsupported("unknown input derivation"))?;
             // Recursive listings visit recipes referenced as sources, even
             // indirectly via toFile. Follow each recorded text object once.
             // This changes neither the direct edges nor access to the store.
-            let text = &mut self.identities.text_references;
             let mut indirect = Vec::new();
             for source in &record.sources {
                 if source.ends_with(".drv") && records.contains_key(source) {
                     pending.push(source.clone());
-                } else if let Some(refs) = text.remove(source.as_str()) {
+                } else if visited_text.contains_key(source.as_str()) {
+                    continue;
+                } else if let Some(refs) = self.text_references(source, keep)? {
                     indirect.extend(refs.iter().cloned());
                     visited_text.insert(Rc::from(source.as_str()), refs);
                 }
@@ -465,14 +540,19 @@ impl<'a> Eval<'a> {
                     pending.push(source.to_string());
                 } else if source.ends_with(".drv") && derivations.contains_key(source.as_ref()) {
                     indirect_drvs.push(source.to_string());
-                } else if let Some(refs) = text.remove(&source) {
+                } else if let btree_map::Entry::Vacant(slot) = visited_text.entry(source)
+                    && let Some(refs) = self.text_references(slot.key(), keep)?
+                {
                     indirect.extend(refs.iter().cloned());
-                    visited_text.insert(source, refs);
+                    slot.insert(refs);
                 }
             }
             let (entry, aterm) = record.finish(&mut pending, &mut sources);
             derivations.insert(path.clone(), entry);
             aterms.insert(path, aterm);
+        }
+        if keep {
+            self.identities.records = Some(records);
         }
         // Retain ATerms only for recipes referenced as plain `.drv` sources
         // (directly or via generated text sources) and their transitive `.drv`
@@ -548,7 +628,14 @@ impl<'a> Eval<'a> {
             .cloned()
             .collect();
         while let Some(path) = pending_texts.pop() {
-            let Some(text) = all_texts.remove(&path) else {
+            if generated_texts.contains_key(&path) {
+                continue;
+            }
+            if keep && let Some(text) = all_texts.get(&path) {
+                let references: usize = text.references.iter().map(|r| r.len() + 32).sum();
+                self.charge(text.contents.len() + references)?;
+            }
+            let Some(text) = take(&mut all_texts, &path, keep) else {
                 continue;
             };
             for reference in &text.references {
@@ -561,49 +648,79 @@ impl<'a> Eval<'a> {
             }
             generated_texts.insert(path, text);
         }
-        let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
-        generated_sources.retain(|path, _| sources.contains(path));
+        if keep {
+            self.identities.generated_texts = all_texts;
+        }
+        let mut generated_sources = BTreeMap::new();
+        for path in &sources {
+            if keep && let Some(nar) = self.identities.generated_sources.get(path) {
+                self.charge(nar.len())?;
+            }
+            if let Some(nar) = take(&mut self.identities.generated_sources, path, keep) {
+                generated_sources.insert(path.clone(), nar);
+            }
+        }
         // Names of one filtered copy share its archive bytes. Rebuild it
         // once, since each rebuild visits every entry the filter rejected.
         let mut rebuilt = std::collections::HashMap::new();
-        for (path, (copy, name)) in std::mem::take(&mut self.identities.filtered_copies) {
-            if !sources.contains(&path) || generated_sources.contains_key(&path) {
-                continue;
+        let filtered = self
+            .identities
+            .filtered_copies
+            .iter()
+            .filter(|(path, _)| sources.contains(*path) && !generated_sources.contains_key(*path))
+            .map(|(path, copy)| (path.clone(), copy.clone()))
+            .collect::<Vec<_>>();
+        for (path, (copy, name)) in &filtered {
+            // Recording the copy paid for one rebuild, the final closure's.
+            if keep {
+                self.charge(copy.nar_size)?;
             }
-            if let Some(first) = rebuilt.get(&Rc::as_ptr(&copy)) {
+            if let Some(first) = rebuilt.get(&Rc::as_ptr(copy)) {
                 // The first rebuild matched its path, so its bytes have
                 // this copy's digest. Only the name differs.
-                let named = jdix_store::identity::nar(&name, copy.digest, &[])
+                let named = jdix_store::identity::nar(name, copy.digest, &[])
                     .map_err(|_| Error::InvalidSourcePath)?;
-                if named != path {
+                if &named != path {
                     return Err(Error::InvalidSourcePath);
                 }
-                let nar = generated_sources[first].clone();
-                generated_sources.insert(path, nar);
+                let nar = generated_sources[*first].clone();
+                generated_sources.insert(path.clone(), nar);
                 continue;
             }
             // Repeat the filter's decisions. Only a directory's descendants
             // are ever offered, and a regular root needs none.
             let archive = self.archive_source(copy.tree)?;
             let (copied, nar) = archive
-                .filtered_path(&copy.path, &name, |child, _, _| {
+                .filtered_path(&copy.path, name, |child, _, _| {
+                    if keep {
+                        self.charge(child.len() + 32)
+                            .map_err(|_| std::io::ErrorKind::QuotaExceeded)?;
+                    }
                     Ok(copy.kept.contains(child))
                 })
-                .map_err(|_| Error::InvalidSourcePath)?;
-            if copied != path || nar.len() != copy.nar_size {
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::QuotaExceeded => Error::Limit,
+                    _ => Error::InvalidSourcePath,
+                })?;
+            if &copied != path || nar.len() != copy.nar_size {
                 return Err(Error::InvalidSourcePath);
             }
-            rebuilt.insert(Rc::as_ptr(&copy), path.clone());
-            generated_sources.insert(path, nar);
+            rebuilt.insert(Rc::as_ptr(copy), path);
+            generated_sources.insert(path.clone(), nar);
         }
         // A copy made only from locked inputs can also come from the signed
         // cache, as it did before such copies were exported. Export the
         // copies that need it first, so a locked copy that exhausts the
         // budget is left to the cache instead of failing the closure.
-        let mut copies = std::mem::take(&mut self.identities.copied_subpaths)
-            .into_iter()
-            .filter(|(path, _)| sources.contains(path) && !generated_sources.contains_key(path))
-            .map(|(path, copy)| (!self.identities.checked_copies.contains(&path), path, copy))
+        let mut copies = self
+            .identities
+            .copied_subpaths
+            .iter()
+            .filter(|(path, _)| sources.contains(*path) && !generated_sources.contains_key(*path))
+            .map(|(path, copy)| {
+                let locked = !self.identities.checked_copies.contains(path);
+                (locked, path.clone(), copy.clone())
+            })
             .collect::<Vec<_>>();
         copies.sort_by_key(|(locked, ..)| *locked);
         let mut exhausted = false;
@@ -689,5 +806,157 @@ fn only_closure_planning_gets_the_larger_work_budget() {
         eval.charge(super::WORK_BUDGET.saturating_mul(multiplier))
             .unwrap();
         assert!(matches!(eval.charge(1), Err(Error::Limit)));
+    }
+}
+
+#[cfg(test)]
+mod charges {
+    use super::{Error, Evaluated, Result};
+    use crate::archive::ClosureProfile;
+    use crate::bundle::Bundle;
+    use crate::eval::{Eval, Thunk};
+    use crate::verified::{FlakeClosure, ImportedOutput};
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+    use std::cell::{Cell, OnceCell};
+    use std::collections::BTreeMap;
+
+    // Every import of `item n` needs a graph with a large recipe, a text, a
+    // copied directory and a filtered copy.
+    const GRAPH: &str = r#"
+        make = name: src: derivation {
+          inherit name src;
+          system = "x86_64-linux";
+          builder = "/never-run";
+        };
+        contents = builtins.readFile ./lib/large;
+        large = make "large" [
+          contents
+          (builtins.toFile "text" contents)
+          ./lib
+          (builtins.path {
+            path = ./.;
+            name = "filtered";
+            filter = path: _: builtins.baseNameOf path != "ignored";
+          })
+        ];
+        item = n: make "item-${toString n}" large;
+        sum = builtins.foldl' (sum: n: sum + import (item n)) 0;"#;
+
+    struct Run {
+        units: usize,
+        result: Result<Evaluated>,
+        asked: usize,
+    }
+
+    // Evaluate a derivation that can ask for up to `slots` outputs.
+    fn run(expression: &str, size: usize, slots: usize, work: usize) -> Run {
+        let large = "x".repeat(size);
+        let archive = nar_from_files([
+            ("ignored", b"".as_slice(), false),
+            ("lib/large", large.as_bytes(), false),
+        ])
+        .unwrap();
+        let root = LargeSource::verify(&archive, &nar_hash(&archive)).unwrap();
+        let archive = nar_from_files([("default.nix", b"1".as_slice(), false)]).unwrap();
+        let output = LargeSource::verify(&archive, &nar_hash(&archive)).unwrap();
+        let producers = [const { OnceCell::new() }; 64];
+        let asked = Cell::new(0);
+        let realize = |graph: FlakeClosure| {
+            let slot = &producers[asked.replace(asked.get() + 1)];
+            let path = graph.outputs()["out"].clone();
+            let (graph, path) = slot.get_or_init(|| (graph, path));
+            Some(ImportedOutput::from_trusted_output(graph, path, &output).unwrap())
+        };
+        let limits = ClosureProfile::Standard.limits();
+        let sources = [&root];
+        let (bundle, expr) = Bundle::from_archives_with_extras(
+            &format!("let {GRAPH} in {expression}"),
+            &sources,
+            std::iter::empty(),
+            &[],
+            &limits,
+            (false, slots),
+        )
+        .unwrap();
+        let target = crate::CompatibilityTarget::Nix2_36;
+        let (mut eval, env) = Eval::new_archive(&expr, &bundle, target, &limits).unwrap();
+        eval.identities.records = Some(BTreeMap::new());
+        if slots > 0 {
+            eval.realize = Some(&realize);
+        }
+        eval.budget = work;
+        let id = eval.push(Thunk::Pending(&expr, env));
+        let result = eval
+            .force(id, 0)
+            .and_then(|value| eval.package_drv(&value))
+            .and_then(|drv| eval.closure("result".into(), drv, (None, None), false));
+        Run {
+            units: work - eval.budget,
+            result,
+            asked: asked.get(),
+        }
+    }
+
+    const AMPLE: usize = 1 << 32;
+
+    #[test]
+    fn each_producer_of_one_evaluation_pays_for_its_copies() {
+        let size = 1 << 16;
+        let sum = |count: usize| {
+            format!(r#"make "sum-${{toString (sum (builtins.genList (n: n) {count}))}}" null"#)
+        };
+        let (one, all) = (
+            run(&sum(1), size, 64, AMPLE),
+            run(&sum(64), size, 64, AMPLE),
+        );
+        assert_eq!((one.asked, all.asked), (1, 64));
+        all.result.unwrap();
+        // The recipe, the text, the copied directory and the filtered copy.
+        let each = (all.units - one.units) / 63;
+        assert!(each > 4 * size, "{each}");
+        assert!(each < 5 * size, "{each}");
+        // The budget is shared, and nothing is asked for once it is spent.
+        let few = run(&sum(64), size, 64, one.units + 10 * each);
+        assert_eq!(few.result.err().unwrap().root(), &Error::Limit);
+        assert!((10..=11).contains(&few.asked), "{}", few.asked);
+    }
+
+    #[test]
+    fn each_request_pays_for_its_copy_of_the_evidence() {
+        // Two-digit counts and items, so that every import costs the same
+        // except for the outputs read before it.
+        let units = |count: usize| {
+            let items = format!("builtins.genList (n: n + 10) {count}");
+            let sum = format!(r#"make "sum-${{toString (sum ({items}))}}" null"#);
+            let run = run(&sum, 64, 64, AMPLE);
+            run.result.unwrap();
+            assert_eq!(run.asked, count);
+            run.units
+        };
+        let entry = |name: &str| {
+            let path = format!("/nix/store/{}-{name}", "0".repeat(32));
+            64 + path.len() + "sha256:".len() + 52
+        };
+        let (a, b, c) = (units(20), units(21), units(22));
+        assert_eq!((c - b) - (b - a), entry("item-10"));
+    }
+
+    #[test]
+    fn a_result_without_imports_costs_the_same_if_outputs_can_be_realized() {
+        // The units before outputs could be realized during evaluation.
+        for (expression, units) in [
+            ("large", 108_962),
+            ("item 1", 121_603),
+            (r#"make "unrelated" null"#, 11_009),
+        ] {
+            let fixed = run(expression, 4096, 0, AMPLE);
+            let able = run(expression, 4096, 64, AMPLE);
+            assert_eq!(able.asked, 0);
+            assert_eq!((fixed.units, able.units), (units, units), "{expression}");
+            // The budget covers exactly this much work.
+            assert!(run(expression, 4096, 64, able.units).result.is_ok());
+            let short = run(expression, 4096, 64, able.units - 1);
+            assert_eq!(short.result.err().unwrap().root(), &Error::Limit);
+        }
     }
 }

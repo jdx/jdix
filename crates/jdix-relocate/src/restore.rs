@@ -48,6 +48,9 @@ pub struct Restored {
 /// `objects` names the store objects the output may refer to, the build's
 /// closure and its outputs, each as `<hash>-<name>`.
 ///
+/// A changed PHP archive has its checksums, and a signature that matched,
+/// recorded again as [crate::relocate_store] does, or is refused.
+///
 /// The result is what a builder that saw `/nix/store` would have written,
 /// unless it computed something from the path that the bytes no longer
 /// show, such as a checksum or compressed text, or it compares the extra
@@ -235,6 +238,9 @@ fn restore_node(
             let (changed, image) = {
                 let mut writer = File::create_new(output)?;
                 let result = rewriter.stream(&mut reader, &mut writer).map_err(context)?;
+                if result.0 {
+                    restore_phar(&mut reader, &mut writer, rewriter).map_err(context)?;
+                }
                 writer.set_permissions(Permissions::from_mode(if executable {
                     0o755
                 } else {
@@ -276,6 +282,39 @@ fn restore_node(
     }
 }
 
+/// Record the checksums of a PHP archive that [Rewriter::stream] changed
+/// again, as relocation does, so PHP still opens it.
+fn restore_phar(reader: &mut File, writer: &mut File, rewriter: &Rewriter<'_>) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let len = reader.metadata()?.len();
+    if !binary::phar::is_archive(len, |at, buffer| reader.read_exact_at(buffer, at))? {
+        return Ok(());
+    }
+    let limit = crate::tree::input_limit();
+    if len > limit {
+        return Err(unsupported(format!(
+            "PHP archive with store references exceeds the {} MiB file limit",
+            limit >> 20
+        )));
+    }
+    let mut bytes = vec![0; len as usize];
+    reader.read_exact_at(&mut bytes, 0)?;
+    let pattern = binary::phar::Pattern {
+        width: rewriter.window(),
+        found: &|bytes| rewriter.found(bytes),
+    };
+    binary::phar::restore(&mut bytes, &pattern, |text| {
+        let end = text.len();
+        rewriter.rewrite(text, end)
+    })?;
+    // Every length is the same.
+    if writer.metadata()?.len() != len {
+        return Err(invalid("file size changed during restore"));
+    }
+    writer.rewind()?;
+    writer.write_all(&bytes)
+}
+
 // On macOS sync_all requests F_FULLFSYNC, a flush of the whole device
 // cache. [restore_store] flushes it once after every file is synced.
 #[cfg(target_os = "macos")]
@@ -304,6 +343,12 @@ impl Rewriter<'_> {
             Some(canonical) => self.from.len().max(canonical.len() + HASH_LEN + 2),
             None => self.from.len(),
         }
+    }
+
+    fn found(&self, bytes: &[u8]) -> bool {
+        std::iter::once(self.from)
+            .chain(self.canonical)
+            .any(|spelling| memmem::find(bytes, spelling).is_some())
     }
 
     /// Rewrite the matches that start before `limit`, which must leave

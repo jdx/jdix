@@ -7,7 +7,7 @@ use super::closure::{LockedNode, Meta};
 use super::fetch_tree::{full_rev, https, sri, valid_name};
 use super::{Eval, Head, Id};
 use crate::bundle::TreeId;
-use crate::locked_inputs::{self, Forge, Location};
+use crate::locked_inputs::{self, Forge, Location, RootTree, Spelling};
 use crate::verified::LockedFetch;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -113,34 +113,22 @@ impl<'a> Eval<'a> {
         }
         let mut root = Some(info);
         let mut trees = BTreeMap::new();
-        let mut nodes = BTreeMap::new();
+        let mut bound = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, dir, info) = match &node.source {
-                None => (tree, dir, root.take().ok_or(INPUT)?),
+                None => (tree, dir.to_owned(), root.take().ok_or(INPUT)?),
                 Some(pin) => (
                     self.locked_source(requests.remove(label).ok_or(INPUT)?)?,
-                    pin.dir.as_deref().unwrap_or(""),
+                    pin.directory(),
                     crate::verified::source_info(pin),
                 ),
             };
-            let path = match dir {
+            let path = match dir.as_str() {
                 "" => "flake.nix".to_owned(),
                 dir => format!("{dir}/flake.nix"),
             };
             trees.insert(label.clone(), (tree, path));
-            nodes.insert(
-                label.clone(),
-                LockedNode {
-                    tree,
-                    // Only the root lock's own pins can serve fetchTree.
-                    pin: None,
-                    flake: node.flake,
-                    dir,
-                    display: None,
-                    inputs: &node.inputs,
-                    info,
-                },
-            );
+            bound.insert(label, (dir, info));
         }
         let bundle = self
             .imports
@@ -149,7 +137,8 @@ impl<'a> Eval<'a> {
             .bundle;
         // Like Nix, never apply the flake's nixConfig. The check still
         // rejects a setting that would be rejected in a locked input.
-        locked_inputs::check_archives(lock, bundle, &trees, false, &[]).map_err(|err| {
+        let checked = locked_inputs::check_archives(lock, bundle, &trees, RootTree::Archive, &[])
+            .map_err(|err| {
             // Declared, or only named by the arguments of `outputs`.
             let undeclared = matches!(&err, locked_inputs::Error::AtNode { error, .. }
                 if matches!(**error, locked_inputs::Error::DeclarationMismatch(_)
@@ -160,6 +149,30 @@ impl<'a> Eval<'a> {
                 invalid(err)
             }
         })?;
+        let mut nodes = BTreeMap::new();
+        for (label, (dir, info)) in bound {
+            let node = &graph.nodes[label];
+            // A lock without relative inputs or overrides leaves no spelling
+            // open.
+            let display = match (checked.spellings.get(label), &node.source) {
+                (Some(Spelling::Locked), Some(pin)) => pin.dir.clone().unwrap_or_default(),
+                (Some(Spelling::Normalized), _) => dir.clone(),
+                _ => return Err(INPUT),
+            };
+            nodes.insert(
+                label.clone(),
+                LockedNode {
+                    tree: trees[label].0,
+                    // Only the root lock's own pins can serve fetchTree.
+                    pin: None,
+                    flake: node.flake,
+                    dir,
+                    display,
+                    inputs: &node.inputs,
+                    info,
+                },
+            );
+        }
         self.locked_graph(&nodes, &graph.root)
     }
 
