@@ -28,6 +28,9 @@ pub(super) fn direct_matches(
         {
             return Ok(false);
         }
+        if declaration.contains_key("type") {
+            return typed_url_matches(declaration, original);
+        }
         if declaration
             .keys()
             .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
@@ -46,6 +49,26 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(declared, url));
     }
     forge_fields_match(declaration, original)
+}
+
+// Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL
+// alone, whose scheme and extension choose the type. So compare both with the
+// original as they are, without a `file+` or `tarball+` prefix.
+fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "type" | "url" | "flake" | "inputs"))
+        || !matches!(literal(declaration, "type")?, "file" | "tarball")
+    {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    for key in ["type", "url"] {
+        let recorded = original.get(key).and_then(|v| v.as_str());
+        if recorded != Some(literal(declaration, key)?) {
+            return Ok(false);
+        }
+    }
+    Ok(original.len() == 2)
 }
 
 // direct_urls already validated the original against the resolved source.

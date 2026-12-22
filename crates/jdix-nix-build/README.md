@@ -393,7 +393,7 @@ let sources = FlakeSources::verify(lock, lock_sha256, &borrowed)?;
 
 Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. The in-snapshot ancestor described below is handled separately. No other relative or host paths are supported.
 
-For a raw file, the transport supplies the response body without unpacking. The 7–40 lowercase hexadecimal digits locate the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix.
+For a raw file, the transport supplies the response body without unpacking. The 7–40 lowercase hexadecimal digits locate the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix. Instead, a file or tarball input can declare its type as an attribute, as in `{ type = "file"; url = "URL"; flake = false; }`. Then the type and the unprefixed URL must both equal the lock's original.
 
 Every other type, including `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
 
