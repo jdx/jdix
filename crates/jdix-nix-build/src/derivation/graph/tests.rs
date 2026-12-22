@@ -112,70 +112,6 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
 }
 
 #[test]
-fn pass_as_file_matches_nix_and_keeps_literal_paths() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
-    let mut doc = document();
-    let drv = &mut doc["derivations"][SEED];
-    let names = "missing\rbuildCommand\tfoo\nmissing foo x\x0cy ";
-    drv["env"]["passAsFile"] = json!(names);
-    drv["env"]["buildCommand"] = json!(format!("echo {}\n\n", placeholder("out")));
-    drv["env"]["foo"] = json!("value");
-    drv["env"]["fooPath"] = json!("explicit");
-    drv["env"]["x"] = json!("one");
-    drv["env"]["y"] = json!("two");
-    let mut drv: Derivation = serde_json::from_value(drv.take()).unwrap();
-    drv.validate(SEED).unwrap();
-    assert!(matches!(
-        drv.validate_without_build_files(SEED),
-        Err(Unsupported(_))
-    ));
-    let context = Context {
-        builds: &builds,
-        pool: &Pool::new(&inputs.objects).unwrap(),
-        sandbox_paths: &inputs.sandbox_paths,
-        sandboxed: true,
-        cores: None,
-    };
-    let prepare =
-        |drv: &Derivation| StorePlan::prepare(drv, b"fixture", &context, &inputs.bindings);
-    let plan = prepare(&drv).unwrap();
-
-    // Names and explicit fooPath precedence from a Nix 2.36 builder probe.
-    let command = ".attr-0l2nkwhif96f51f4amnlf414lhl4rv9vh8iffyp431v6s28gsr90";
-    let foo = ".attr-1bp7cri8hplaz6hbz0v4f0nl44rl84q1sg25kgwqzipzd1mv89ic";
-    assert_eq!(plan.env["passAsFile"], names);
-    assert_eq!(plan.env["buildCommandPath"], format!("/build/{command}"));
-    assert_eq!(plan.env["fooPath"], "explicit");
-    // Nix keeps both names in the environment when separated by form feed.
-    assert_eq!(plan.env["x"], "one");
-    assert_eq!(plan.env["y"], "two");
-    for key in ["buildCommand", "foo", "missingPath"] {
-        assert!(!plan.env.contains_key(key));
-    }
-    assert_eq!(
-        plan.build_files,
-        [
-            (
-                command.into(),
-                format!("echo {}\n\n", plan.store_paths()["out"])
-            ),
-            (foo.into(), "value".into()),
-        ]
-    );
-    // Like Nix, a path without string context is text: it is neither
-    // mounted nor refused, and reaches the builder unchanged.
-    let unknown = "/nix/store/99999999999999999999999999999999-unknown";
-    drv.env.insert("buildCommand".into(), unknown.into());
-    let plan = prepare(&drv).unwrap();
-    assert_eq!(plan.build_files[0], (command.into(), unknown.into()));
-    assert!(!plan.closure.contains_key(&unknown["/nix/store/".len()..]));
-    // The builder itself must still start inside a mounted object.
-    drv.builder = format!("{unknown}/bin/sh");
-    assert!(matches!(prepare(&drv), Err(Invalid(s)) if s.contains("builder outside")));
-}
-
-#[test]
 fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
@@ -572,4 +508,5 @@ fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
     assert!(matches!(err, Unsupported(s) if s.contains("sandbox /bin/sh")));
 }
 
+mod attributes;
 mod multi;

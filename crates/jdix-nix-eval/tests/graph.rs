@@ -118,6 +118,51 @@ fn validates_unused_children_and_rejects_overrides_before_any_evaluation() {
 }
 
 #[test]
+fn registry_names_need_a_replacement_or_a_matching_original() {
+    let mut lock = lock();
+    lock["nodes"]["node_2"]["inputs"]["dep"] = json!("node_3");
+    lock["nodes"]["node_3"] = node("original");
+    let check = |lock: &Value, parent: &str, url: &str| {
+        let lock = lock.to_string();
+        let graph = resolve(&lock).unwrap();
+        let mut inputs = trees(&graph);
+        inputs.get_mut("node_1").unwrap().files = root(parent);
+        inputs.get_mut("node_2").unwrap().files = root(&format!(
+            r#"{{ inputs.dep.url = "{url}"; outputs = {{ self, dep }}: {{ value = "ok"; }}; }}"#
+        ));
+        if graph.nodes.contains_key("node_3") {
+            inputs.insert(
+                "node_3".into(),
+                FlakeInput {
+                    source: graph.nodes["node_3"].source.as_ref().unwrap(),
+                    files: root(LEAF),
+                },
+            );
+        }
+        reconcile_all(&root(APP), &lock, &inputs)
+    };
+    let names = ["nixpkgs", "nixpkgs/some-branch", "flake:nixpkgs"];
+    assert!(check(&lock, HELPERS, "github:sample/original").is_ok());
+    for name in names {
+        assert!(
+            matches!(check(&lock, HELPERS, name), Err(Error::AtNode { node, .. }) if node == "node_2"),
+            "{name}"
+        );
+    }
+    // The same names pass once the parent replaces the input.
+    lock["nodes"].as_object_mut().unwrap().remove("node_3");
+    lock["nodes"]["node_2"]["inputs"]["dep"] = json!(["helpers"]);
+    let parent = HELPERS.replace(
+        "outputs =",
+        r#"inputs.shared.inputs.dep.follows = ""; outputs ="#,
+    );
+    for name in names {
+        assert!(check(&lock, &parent, name).is_ok(), "{name}");
+        assert!(check(&lock, HELPERS, name).is_err(), "{name}");
+    }
+}
+
+#[test]
 fn requires_exact_labels_and_the_full_source_descriptor() {
     let lock = lock().to_string();
     let graph = resolve(&lock).unwrap();
@@ -141,11 +186,12 @@ fn checks_the_source_only_flag_and_charges_all_flakes_to_one_parser() {
     lock["nodes"]["node_2"]["flake"] = json!(false);
     let graph = resolve(&lock.to_string()).unwrap();
     let mut inputs = trees(&graph);
-    assert!(matches!(
-        reconcile_all(&root(APP), &lock.to_string(), &inputs),
-        Err(Error::AtNode { node, error }) if node == "node_1"
-            && *error == Error::DeclarationMismatch("shared".into())
-    ));
+    // The lock's flag wins over the child's declaration, so this tree is
+    // data and its flake.nix is never parsed.
+    inputs.get_mut("node_2").unwrap().files = root("not a flake {");
+    let checked = reconcile_all(&root(APP), &lock.to_string(), &inputs).unwrap();
+    assert!(!checked.nodes["node_2"].flake);
+    inputs.get_mut("node_2").unwrap().files = root(LEAF);
     lock["nodes"]["node_2"]
         .as_object_mut()
         .unwrap()

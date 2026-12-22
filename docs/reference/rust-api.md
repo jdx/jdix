@@ -1,6 +1,6 @@
 ---
 title: Rust libraries
-description: Embed jdix's clean-room MIT Rust crates (jdix-lib, jdix-flake, jdix-nix-eval, jdix-store) directly in your own tools.
+description: Embed jdix's MIT-licensed Rust crates (jdix-lib, jdix-flake, jdix-nix-eval, jdix-store) directly in your own tools.
 ---
 
 # Rust libraries
@@ -64,7 +64,7 @@ Use `jdix_lib::group` to solve, lock, and install a coherent set of native libra
 - Resolve and lock with `jdix_lib::group::lock(&requests, &policy, existing_lock, &sources)` (compatible locks replay deterministically after verifying every pin).
 - Materialize with `jdix_lib::group::install(&lock, &sources, &mut artifacts, &root)` (returns `Result<Installed, Error>`, with `Installed.environment` holding the `PackageEnvironment`).
 
-## Clean-room & dependency policy
+## Safety & dependency policy
 
 - `unsafe_code = "forbid"` workspace-wide.
 - No dependencies on other Nix implementations and no GPL/LGPL crates.
