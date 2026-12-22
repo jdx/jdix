@@ -52,6 +52,13 @@ class Refusal(unittest.TestCase):
             "echo \\\\\ncurl https://github.com/NixOS/nix/blob/master/a",
             "gh release view 2.36.0 -R NixOS/nix \"$(curl https://github.com/NixOS/nix/blob/master/a)\"",
             "gh release view 2.36.0 -R NixOS/nix; gh api repos/NixOS/nix/contents/src",
+            "gh release download $(echo 2.36.0) -R NixOS/nix --archive zip",
+            "bash -c 'gh release list -R NixOS/nix; curl https://github.com/NixOS/nix/blob/master/a'",
+            "gh search code nix --owner jdx; gh search code nix",
+            "gh search code nix; gh search issues nix --owner jdx",
+            "echo \"$(gh search code nix)\" --owner jdx",
+            "bash -c 'gh search code nix --owner jdx; gh search code nix'",
+            "gh search code nix # it's all\ngh search issues nix --owner jdx",
             "gh release view 2.36.0 -R NixOS/nix $(gh api repos/NixOS/nix/contents/src)",
         ], [
             "curl -LO https://github.com/NixOS/nix/releases/download/2.36.0/nix.tar.xz",
@@ -70,6 +77,8 @@ class Refusal(unittest.TestCase):
             "gh release list &>> log -R NixOS/nix; curl https://example.com",
             "gh release list <&- >| log -R NixOS/nix; curl https://example.com",
             "gh search code 'fn main' --owner rust-lang",
+            "gh release list -R NixOS/nix && curl -A agent https://example.org",
+            "gh search code 'nix;a|b' --owner jdx | head; gh search code \"nix (c)\" --owner jdx",
             "cargo test -p jdix-nix-build",
         ])
 
@@ -186,6 +195,11 @@ class Scan(unittest.TestCase):
         self.assertIn("session.jsonl: 1 content, 25 call", output)
         self.assertIn(":26: content: 3 lines", output)
 
+    def test_known_lines_over_several_records(self):
+        code, output = self.scan(*map(self.result, self.LINES[:3]))
+        self.assertTrue(code)
+        self.assertIn("session.jsonl:all: content: 3 lines known from sample:a.c", output)
+
     def test_few_lines_or_published_ones_pass(self):
         code, _ = self.scan(self.result("\n".join([*self.LINES[:2], self.LINES[4]])))
         self.assertFalse(code)
@@ -204,6 +218,8 @@ class Scan(unittest.TestCase):
                          "arguments": json.dumps({"query": "nix store format"})}},
             *map(self.code, (
                 f'await tools.exec_command({{cmd:"curl {url}"}})',
+                'await tools.exec_command({cmd:"gh search code nix --owner jdx; gh search code nix"})',
+                'await tools.exec_command({cmd:"gh search code nix; gh search issues nix --owner jdx"})',
                 'await tools.web__run({search_query:[{q:"rust signals"},{q:"nix store format"}]})',
                 f'await tools.web__run({{open:[{{ref_id:"{url}/blob/master/a"}}]}})',
                 "await tools.mcp__github__get_file({owner:'NixOS',repo:'nix',path:'a'})",

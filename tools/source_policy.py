@@ -68,12 +68,45 @@ def strings(value):
             yield from strings(item)
 
 
-def searches_code(text):
-    """Whether a code search could show source of a Nix implementation."""
+def commands(text):
+    """The commands of a shell script. A substitution is a command of its own."""
+    done, stack = [], [["", "", ""]]  # The text, the open quote and the end of each open command.
+    for token in re.findall(r"\\.|[<>][&|]|&>|.", text, re.S):
+        frame = stack[-1]
+        written, quote, end = frame
+        if quote == "#" and token[-1] == "\n":
+            frame[1] = quote = ""
+            token = "\n"
+        if quote in ("'", "#"):
+            if token[-1] == quote == "'":
+                frame[1] = ""
+        elif token == "`" and end != "`" or token == "(" and (not quote or written.endswith("$")):
+            stack.append(["", "", {"`": "`", "(": ")"}[token]])
+            continue
+        elif token == end and not quote:
+            done.append(stack.pop()[0])
+            continue
+        elif token == '"':
+            frame[1] = "" if quote else token
+        elif not quote:
+            if token in ";|&\n":
+                done.append(written)
+                frame[0] = ""
+                continue
+            if token == "'" or token == "#" and (not written or written[-1].isspace()):
+                frame[1] = token
+        frame[0] += token
+    if any(quote in ("'", '"') for _, quote, _ in stack):
+        # Not a script that this can follow, so ignore the quotes.
+        return re.split(r"[;|&\n()`]", text)
+    return done + [written for written, _, _ in stack]
+
+
+def in_scope(search):
+    """Whether a code search only covers repositories of jdx."""
     # Several scopes in one query add up.
-    scopes = [scope for value in SCOPES.findall(text) for scope in value.split(",")]
-    owners = {scope.strip(" \"'").split("/")[0].lower() for scope in scopes}
-    return bool(TOPIC.search(text)) and owners != {"jdx"}
+    scopes = [scope for value in SCOPES.findall(search) for scope in value.split(",")]
+    return {scope.strip(" \"'").split("/")[0].lower() for scope in scopes} == {"jdx"}
 
 
 def refusal(tool, tool_input):
@@ -81,7 +114,7 @@ def refusal(tool, tool_input):
     fields = tool_input if isinstance(tool_input, dict) else {}
     # The prompt of a WebFetch may name a repository.
     texts = list(strings(fields.get("url") if tool == "WebFetch" else tool_input))
-    if CODE_SEARCH_TOOL.search(tool) and searches_code("\n".join(texts)):
+    if CODE_SEARCH_TOOL.search(tool) and TOPIC.search("\n".join(texts)) and not in_scope("\n".join(texts)):
         return "Code searches about Nix can show source."
     if tool.startswith("mcp__"):
         # Addresses only. A message or a prompt may name a repository.
@@ -97,10 +130,15 @@ def refusal(tool, tool_input):
         text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", text)
     if not shell and tool != "WebFetch" and not tool.startswith("mcp__"):
         return None
-    if CODE_SEARCH.search(text) and searches_code(text):
-        return "Code searches about Nix can show source."
+    parts = commands(text) if shell else [text]
+    if TOPIC.search(text):
+        for part in parts:
+            # A quoted script can hold several searches. Each needs a scope.
+            starts = [match.start() for match in CODE_SEARCH.finditer(part)]
+            if not all(in_scope(part[start:end]) for start, end in zip(starts, [*starts[1:], None])):
+                return "Code searches about Nix can show source."
     if shell:
-        text = RELEASE.sub("", text)
+        text = "\n".join(RELEASE.sub("", part) for part in parts)
     found = UPSTREAM.search(text)
     if found and (not shell or FETCH.search(UPSTREAM.sub("", text))):
         return f"{found[0]} serves the source of a Nix implementation."
@@ -254,6 +292,8 @@ def code_calls(code):
     # A patch only edits files.
     code = re.sub(r"\*\*\* Begin Patch.*?\*\*\* End Patch", "", code, flags=re.S)
     yield "Bash", code
+    for _, _, command in re.findall(r"""\b(cmd|command)["']?\s*:\s*(["'`])(.*?)(?<!\\)\2""", code, re.S):
+        yield "Bash", re.sub(r"\\(.)", lambda match: {"n": "\n", "t": "\t"}.get(match[1], match[1]), command, flags=re.S)
     parts = re.split(r"\btools(?:\.|\[[\"'])(?=mcp__|web__)(\w+)", code)
     for tool, rest in zip(parts[1::2], parts[2::2]):
         rest = re.split(r"\btools[.\[]", rest)[0]
@@ -312,7 +352,7 @@ def records(path):
 def check(path, prints, own):
     """Findings in one transcript, as (place, description)."""
     names, known = prints
-    seen = set()
+    seen, total = set(), defaultdict(set)
     for place, record in records(path):
         for tool, given in calls(record) if isinstance(record, dict) else ():
             if reason := refusal(tool, given):
@@ -323,12 +363,17 @@ def check(path, prints, own):
                 key = digest(candidate)
                 if key in known and key not in own:
                     found[names[known[key]]].add(key)
+                    total[names[known[key]]].add(key)
         keys = set().union(*found.values())
         # One or two lines can be a coincidence. Records repeat each other.
         if len(keys) >= 3 and not keys <= seen:
             seen |= keys
             most = sorted(found, key=lambda name: -len(found[name]))[:3]
             yield place, f"content: {len(keys)} lines known from {', '.join(most)}"
+    # Source can also arrive a line or two at a time.
+    for name, keys in total.items():
+        if len(keys) >= 3 and not keys <= seen:
+            yield "all", f"content: {len(keys)} lines known from {name}, over several records"
 
 
 def scan(paths):
