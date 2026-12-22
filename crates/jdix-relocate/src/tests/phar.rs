@@ -189,6 +189,9 @@ fn php_archives_that_cannot_be_checked_again_are_refused() {
     ] {
         refused(phar(2, "", "", files), "outside its stub and files");
     }
+    // Without a signature the last file ends the archive.
+    let split = &[("a", short, 0), ("b", rest, 0)];
+    refused(unsigned("", "", split, 0), "outside its stub and files");
 
     // A wrong CRC-32 below a valid signature.
     let mut data = unsigned("", "", &[("a", text.as_bytes(), 0)], 0x1_0000);
