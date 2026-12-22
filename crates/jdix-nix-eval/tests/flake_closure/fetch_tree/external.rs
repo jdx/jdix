@@ -195,6 +195,23 @@ fn extras_cannot_replace_or_shadow_a_lock_node_or_exceed_the_shared_limit() {
         evaluate(&[extra(), extra()], &request),
         Err(Error::InvalidPackage("duplicate GitHub fetchTree pin"))
     ));
+    // Requests ignore ASCII case in GitHub names, so another spelling of the
+    // locked repository or of an extra tree overlaps it as well.
+    let mut respelled = [pin.clone(), pin.clone()];
+    respelled[0].owner = "Example".into();
+    respelled[1].repo = "Grammars".into();
+    for pin in &respelled {
+        let other = || FetchTree::from_trusted_pin(pin, &archive_data).unwrap();
+        for result in [
+            resolve(&inputs, &[other()]).map(drop),
+            evaluate(&[extra(), other()], &request).map(drop),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidPackage("duplicate GitHub fetchTree pin"))
+            ));
+        }
+    }
     let many: Vec<_> = (0..512).map(|_| extra()).collect();
     assert!(matches!(evaluate(&many, &request), Err(Error::Limit)));
 }
