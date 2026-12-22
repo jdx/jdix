@@ -28,6 +28,7 @@ use std::time::Instant;
 
 mod develop;
 mod develop_local;
+mod go_approvals;
 #[cfg(target_os = "linux")]
 mod ifd;
 mod realize;
@@ -445,57 +446,29 @@ pub(crate) fn git_snapshot(args: &[String]) -> Result<LocalFlake, BuildError> {
     snapshot(Path::new(project), Path::new(tracked), rev, last_modified)
 }
 
-const REVIEWED_GO_SUMS: &str = include_str!("go-sums.tsv");
-
-fn decode_sha256_hex(text: &str) -> Option<[u8; 32]> {
-    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
-        return None;
-    };
-    if pairs.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
-        let hi = (hi as char).to_digit(16)? as u8;
-        let lo = (lo as char).to_digit(16)? as u8;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
 /// Construct the documented public Go proxy policy when `git`'s frozen commit
-/// has a reviewed root `go.sum` SHA-256 in `go-sums.tsv`.
+/// has a reviewed root `go.sum` SHA-256 in `go-sums.tsv`, adding the reviewed
+/// modules `go-modules.tsv` lists for that commit.
 pub(crate) fn reviewed_go_proxy(
     root: &LocalFlake,
     git: &[String],
 ) -> Result<Option<jdix_nix_build::PublicGoProxy>, BuildError> {
-    let Some(rev) = git.get(2).map(String::as_str) else {
+    let Some(rev) = git.get(2) else {
         return Ok(None);
     };
-    let Some(expected) = REVIEWED_GO_SUMS
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-        .find_map(|line| {
-            let mut fields = line.split('\t');
-            let (_id, _project, commit, digest) = (
-                fields.next()?,
-                fields.next()?,
-                fields.next()?,
-                fields.next()?,
-            );
-            (commit == rev)
-                .then(|| decode_sha256_hex(digest).expect("valid 64-hex SHA-256 in go-sums.tsv"))
-        })
+    let Some(approval) =
+        go_approvals::approval(go_approvals::GO_SUMS, go_approvals::GO_MODULES, rev)
+            .map_err(BuildError::Invalid)?
     else {
         return Ok(None);
     };
-    let modules = root.reviewed_go_modules(expected)?;
+    let modules = root.reviewed_go_modules(approval.go_sum)?;
     let pairs = modules.iter().map(|entry| {
         entry
             .split_once('@')
             .expect("reviewed_go_modules returns module@version")
     });
-    jdix_nix_build::PublicGoProxy::new(pairs).map(Some)
+    jdix_nix_build::PublicGoProxy::new(pairs.chain(approval.modules)).map(Some)
 }
 
 pub(crate) fn installable<'a>(kind: &str, name: &'a str) -> Installable<'a> {

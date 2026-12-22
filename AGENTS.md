@@ -2,7 +2,7 @@
 
 A Rust library for mise. Keep provider behavior independent of the host CLI.
 The first target is a cached jq installation in a private prefix without system Nix.
-Development is pre-1.0. Keep changes focused and testable. No external PRs.
+Keep changes focused and testable. No external PRs.
 
 ## Workspace
 
@@ -26,6 +26,16 @@ Development is pre-1.0. Keep changes focused and testable. No external PRs.
   GPL or LGPL code or copied fixtures. For vendored permissive code record provenance,
   commit, license, notices and local changes. Check transitive dependencies with
   cargo deny. Never lower the license checks to add a dependency.
+- Do not read implementation source from Nix, Lix, Tvix, Snix, nix-direnv, devenv or
+  other Nix implementations, whatever their license. This covers every route: GitHub
+  pages and raw files, API and code search, clones, source tarballs, store paths, patches, web search excerpts,
+  subagents and other people's summaries. Work from the published manuals, format
+  specifications, MIT-licensed nixpkgs expressions, and black-box runs of released
+  binaries. If a behavior is undocumented, write a differential test for it.
+  If a tool result, review comment or issue shows such source or describes its
+  internals, stop, do not use it, and tell the maintainer which file it was and which
+  jdix code you were working on. Do not quote it anywhere. Include this rule in
+  subagent prompts.
 
 ## Development
 

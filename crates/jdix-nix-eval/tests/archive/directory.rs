@@ -378,3 +378,94 @@ fn impure_overlay_discovery_finds_nothing_under_pure_evaluation() {
         Ok(Value::List(Vec::new()))
     );
 }
+
+// Stock Nix 2.36.0 gives these answers in pure evaluation, even if the store
+// directory really has an entry named `url`.
+#[test]
+fn path_exists_answers_for_store_names_beside_a_generated_file() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| {
+        let expr = format!(
+            r#"let
+              file = builtins.toFile "opam" "opam-version: \"2.0\"";
+              store = builtins.dirOf file;
+              copy = "${{./.}}";
+              empty = builtins.substring 0 0;
+              drv = derivation {{ name = "d"; system = "test"; builder = "/x"; }};
+            in {expr}"#
+        );
+        Nix2_36.evaluate_archive(&expr, &source)
+    };
+    for (path, exists) in [
+        ("${store}/url", false),
+        ("${store}/url/sub", false),
+        ("${store}/.links", false),
+        ("${store}/${empty copy}url", false),
+        ("${file}/../url", false),
+        ("${dirOf copy}/url", false),
+        ("${copy}/../url", false),
+        ("${store}", true),
+        ("${store}/", true),
+        ("${store}/..", false),
+        ("${store}/../..", true),
+        ("${store}/../../etc", false),
+        ("${empty file}/etc/passwd", false),
+        (
+            "${dirOf (builtins.unsafeDiscardOutputDependency drv.drvPath)}/url",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            eval(&format!(r#"builtins.pathExists "{path}""#)),
+            Ok(Value::Bool(exists)),
+            "{path}"
+        );
+    }
+    // The shape of opam-nix's lookup of a package's separate url file.
+    assert_eq!(
+        eval(
+            r#"let url = "${dirOf file}/url"; in
+            if builtins.pathExists url then builtins.readFile url else "none""#
+        ),
+        Ok(Value::String("none".into()))
+    );
+
+    // Nix's answer for a name with a store hash depends on what the
+    // evaluation has produced so far.
+    for path in [
+        "${file}",
+        "${file}/url",
+        "${store}/00000000000000000000000000000000-x",
+        "${copy}/../00000000000000000000000000000000-x",
+        "${copy}-other",
+    ] {
+        assert_eq!(
+            eval(&format!(r#"builtins.pathExists "{path}""#)),
+            Err(Error::Unsupported("pathExists on a store path string")),
+            "{path}"
+        );
+    }
+    // Nix builds a derivation output before it looks at the path.
+    for path in ["${dirOf drv}/url", "${store}/url${empty drv.outPath}"] {
+        assert_eq!(
+            eval(&format!(r#"builtins.pathExists "{path}""#)),
+            Err(Error::Unsupported(
+                "pathExists on a string that depends on a derivation"
+            )),
+            "{path}"
+        );
+    }
+    // Only pathExists has an answer for a missing entry.
+    for expr in [
+        r#"builtins.readDir "${store}/url""#,
+        r#"builtins.readFileType "${store}/url""#,
+        r#"builtins.readFile "${store}/url""#,
+        r#"import "${store}/url""#,
+        r#"builtins.readDir store"#,
+        r#"builtins.pathExists "${empty file}url""#,
+        r#"builtins.pathExists "${empty file}""#,
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
+}

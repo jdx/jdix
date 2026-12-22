@@ -1,15 +1,11 @@
 ---
 title: Installation
-description: Install jdix on Linux or macOS via mise, shell installer, Cargo, or Homebrew, plus optional nix symlink and /nix/store setup.
+description: Install jdix on Linux or macOS via mise, Cargo, or a release binary, plus optional nix symlink and /nix/store setup.
 ---
 
 # Installation
 
-`jdix` ships as a single static-friendly binary for Linux (`x86_64`, `aarch64`) and macOS (`arm64`).
-
-::: info Early development
-`jdix` is pre-1.0 and under active development. The workspace libraries (`jdix-lib` and `jdix-*`) are live on `main` and integrated with `mise`; the standalone `jdix` CLI crate is reserved on crates.io and rolling out in phases.
-:::
+`jdix` ships as a single binary for Linux (`x86_64`, `aarch64`; glibc and musl) and macOS (`arm64`).
 
 ## Install methods
 
@@ -18,19 +14,17 @@ description: Install jdix on Linux or macOS via mise, shell installer, Cargo, or
 ```sh
 mise use -g jdix
 ```
-== Shell script
-```sh
-curl -fsSL https://jdix.jdx.dev/install.sh | sh
-```
 == Cargo
 ```sh
 cargo install jdix
 ```
-== Homebrew
-```sh
-brew install jdx/tap/jdix
-```
+== Release binary
+Download the archive for your platform and `SHA256SUMS` from the
+[latest release](https://github.com/jdx/jdix/releases/latest), check it, and put
+`jdix` on your `PATH`.
 :::
+
+`mise use -g jdix` needs mise 2026.12.15 or later.
 
 Verify your installation and host capabilities at any time:
 
