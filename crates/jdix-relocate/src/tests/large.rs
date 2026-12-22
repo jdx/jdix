@@ -1,7 +1,7 @@
 //! Files over the limit for reading one whole are streamed into a prefix.
 //! Every case compares that with the same file read whole.
 use super::archive::{ROOT, archive, object, source};
-use super::gnu_archive::{elf as elf_object, gnu};
+use super::gnu_archive::{elf as elf_object, gnu, header};
 use super::{StoreObject, fs, private, relocate_trees, support};
 use crate::{Report, tree, verify_relocated_trees};
 use std::io::{self, ErrorKind};
@@ -217,6 +217,61 @@ fn an_archive_member_at_the_limit_is_accepted() {
         let (_, report) = same(limit, "lib/lib.a", &bytes).unwrap();
         assert_eq!(report.archives_changed, 1);
     }
+}
+
+/// Even by less than what frames it, and at the end of the archive, where
+/// less of that is read.
+#[test]
+fn an_archive_member_just_over_the_limit_is_refused() {
+    let small = || elf_object(ROOT, &[0x90; 8]);
+    let large = || elf_object(ROOT, &[0x90; 4096]);
+    let last = |bytes: &[u8]| {
+        let at = memchr::memmem::rfind(bytes, b"`\n").unwrap();
+        bytes.len() - at - 2
+    };
+    let gnu_size = large().len();
+    let bsd = archive(ROOT);
+    let bsd_size = last(&bsd);
+    for (bytes, size) in [
+        (gnu(&[("a.o", small()), ("b.o", large())]), gnu_size),
+        (gnu(&[("a.o", large()), ("b.o", small())]), gnu_size),
+        // Its extended name is part of the member.
+        (bsd, bsd_size),
+    ] {
+        let size = size as u64;
+        same(size, "lib/lib.a", &bytes).unwrap();
+        for limit in [size - 1, size - 2] {
+            let dir = private();
+            let trees = object_with(dir.path(), "lib/lib.a", &bytes);
+            let error = relocated(limit, &trees, private().path())
+                .map(drop)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert!(
+                error.to_string().contains("archive member exceeds"),
+                "{error}"
+            );
+        }
+    }
+}
+
+/// The GNU names are still held where a BSD name would be read, so the change
+/// of style comes first. This name is over the limit, to tell the two apart.
+#[test]
+fn an_archive_of_both_styles_is_refused_before_its_bsd_name_is_read() {
+    let names = format!("{ROOT}/\n");
+    let long = LIMIT as usize + 4096;
+    let mut bytes = b"!<arch>\n".to_vec();
+    header(&mut bytes, "//", names.len());
+    bytes.extend_from_slice(names.as_bytes());
+    bytes.resize(bytes.len().next_multiple_of(2), b'\n');
+    header(&mut bytes, &format!("#1/{long}"), long);
+    bytes.resize(bytes.len() + long, 0);
+    let error = same(LIMIT, "lib/lib.a", &bytes).unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported static archive"),
+        "{error}"
+    );
 }
 
 /// The tables of an ELF are held together, so they share one limit.

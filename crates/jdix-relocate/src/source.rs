@@ -16,7 +16,14 @@ pub(crate) trait Source {
     fn size(&self) -> usize;
 
     /// The bytes in `range`, or `None` when it is not inside the file.
-    fn get(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>>;
+    fn get(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+        let len = range.len();
+        self.get_framed(range, len)
+    }
+
+    /// As [Source::get], for an archive member of `len` bytes and the few
+    /// around it in `range`. Only `len` counts toward the limit on one read.
+    fn get_framed(&self, range: Range<usize>, len: usize) -> Option<Cow<'_, [u8]>>;
 }
 
 impl Source for [u8] {
@@ -26,7 +33,7 @@ impl Source for [u8] {
         self.len()
     }
 
-    fn get(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+    fn get_framed(&self, range: Range<usize>, _: usize) -> Option<Cow<'_, [u8]>> {
         self.get(range).map(Cow::Borrowed)
     }
 }
@@ -36,7 +43,7 @@ impl Source for [u8] {
 pub(crate) struct Ranges<'a> {
     file: &'a File,
     size: usize,
-    /// The longest range to read at once.
+    /// The longest range or archive member to read at once.
     longest: usize,
     /// How many more bytes to read in total. A check that holds several
     /// ranges at once is bounded by this rather than by `longest`.
@@ -74,14 +81,14 @@ impl Source for Ranges<'_> {
         self.size
     }
 
-    fn get(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+    fn get_framed(&self, range: Range<usize>, len: usize) -> Option<Cow<'_, [u8]>> {
         if range.start > range.end || range.end > self.size {
             return None;
         }
         let left = self.budget.get().checked_sub(range.len() as u64);
         let limit = self.longest >> 20;
         let read = match left {
-            _ if range.len() > self.longest => Err(unsupported(format!(
+            _ if len > self.longest => Err(unsupported(format!(
                 "a table or archive member exceeds the {limit} MiB limit"
             ))),
             None => Err(unsupported(format!(

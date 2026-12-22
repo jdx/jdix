@@ -15,10 +15,6 @@ use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
 
-/// What [check] reads along with a member's bytes: its header, a padding byte
-/// and enough of the next member to decide a reference.
-pub(super) const FRAME: usize = 60 + 1 + SHORTEST_REFERENCE - 1;
-
 pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     let Some(first) = next_reference(bytes, 0) else {
         return Ok(false);
@@ -28,7 +24,8 @@ pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
 }
 
 /// Check an archive whose first store reference starts at `first`. This
-/// holds at most one member's bytes at a time, and a record of each member.
+/// holds at most one member's bytes at a time, with a record of each of its
+/// sections, and a record of each member.
 pub(super) fn validate(archive: &(impl Source + ?Sized), first: usize) -> io::Result<()> {
     check(archive, first).ok_or_else(|| {
         unsupported("unsupported static archive or store reference outside object strings")
@@ -108,9 +105,18 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
         let start = at + 60;
         let end = start.checked_add(decimal(&header[48..58])?)?;
         (end <= archive.size()).then_some(())?;
+        // Before reading a name: a GNU `//` member is still held, so a BSD name
+        // after it would be a second one.
+        let bsd_name = header[..16].strip_prefix(b"#1/");
+        let this = if bsd_name.is_some() {
+            Style::Bsd
+        } else {
+            Style::Gnu
+        };
+        (*style.get_or_insert(this) == this).then_some(())?;
         let first = members.is_empty();
         let no_objects = members.iter().all(|m| m.kind != Kind::Object);
-        let (this, kind, data) = if let Some(len) = header[..16].strip_prefix(b"#1/") {
+        let (kind, data) = if let Some(len) = bsd_name {
             let name_end = start.checked_add(decimal(len)?)?;
             (name_end <= end).then_some(())?;
             let name = archive.get(start..name_end)?;
@@ -127,7 +133,7 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
                 object_name(name)?;
                 Kind::Object
             };
-            (Style::Bsd, kind, base..end)
+            (kind, base..end)
         } else {
             let field = header[..16].trim_ascii_end();
             let kind = match field {
@@ -151,9 +157,8 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
                     Kind::Object
                 }
             };
-            (Style::Gnu, kind, start..end)
+            (kind, start..end)
         };
-        (*style.get_or_insert(this) == this).then_some(())?;
         let mut next = end;
         if !next.is_multiple_of(2) {
             (*archive.get(next..next.checked_add(1)?)? == *b"\n").then_some(())?;
@@ -181,7 +186,9 @@ fn check(archive: &(impl Source + ?Sized), first: usize) -> Option<()> {
         // The member with enough of the next one to decide a reference that
         // starts in this one, as in the whole archive.
         let end = member.next.checked_add(SHORTEST_REFERENCE - 1)?;
-        let bytes = archive.get(member.header..end.min(archive.size()))?;
+        // With a BSD name, which is part of the member.
+        let len = member.data.end - member.header - 60;
+        let bytes = archive.get_framed(member.header..end.min(archive.size()), len)?;
         let base = member.data.start - member.header;
         let data = &bytes[base..member.data.end - member.header];
         match (member.kind, style) {

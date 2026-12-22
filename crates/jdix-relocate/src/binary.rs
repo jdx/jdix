@@ -822,9 +822,8 @@ pub(crate) fn check_large_archive(
         return Ok(());
     };
     let limit = crate::tree::input_limit();
-    // The limit is on a member, which is read with what frames it.
-    let longest = limit + archive::FRAME as u64;
-    let ranges = Ranges::new(file, size, longest, u64::MAX)?;
+    // Members are read and freed in turn, so there is no limit on them together.
+    let ranges = Ranges::new(file, size, limit, u64::MAX)?;
     let checked = archive::validate(&ranges, first as usize);
     ranges.result(checked)
 }

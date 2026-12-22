@@ -70,7 +70,7 @@ pub(super) fn elf(path: &str, text: &[u8]) -> Vec<u8> {
     data
 }
 
-fn header(bytes: &mut Vec<u8>, name: &str, size: usize) {
+pub(super) fn header(bytes: &mut Vec<u8>, name: &str, size: usize) {
     let fields = if name == "//" {
         format!("{name:<48}{size:<10}`\n")
     } else {
