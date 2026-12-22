@@ -166,19 +166,26 @@ impl Bound {
 
     /// The bound at a release or prerelease.
     fn at(version: &str) -> Option<Self> {
+        let bound = Self::parse(version)?;
+        // Composer's message has the numbers as the constraint spells them, so
+        // refuse a leading zero rather than leave it out.
+        let normalized = normalize(version)?;
+        let mut numbers = normalized.split(['.', '-']).take(bound.numbers.len());
+        numbers
+            .all(|part| part == "0" || !part.starts_with('0'))
+            .then_some(bound)
+    }
+
+    /// The bound at a version, however its numbers are spelled.
+    fn parse(version: &str) -> Option<Self> {
         let version = normalize(version)?;
         let (numbers, stability) = match version.split_once('-') {
             Some((numbers, stability)) => (numbers, Some(stability)),
             None => (version.as_str(), None),
         };
-        // Composer's message has the numbers as the constraint spells them, so
-        // refuse a leading zero rather than leave it out.
         let numbers: Vec<_> = numbers
             .split('.')
-            .map(|part| {
-                let number = part.parse::<u32>().ok().filter(|part| *part < 10_000);
-                number.filter(|_| part == "0" || !part.starts_with('0'))
-            })
+            .map(|part| part.parse::<u32>().ok().filter(|part| *part < 10_000))
             .collect::<Option<_>>()?;
         let stability = match stability {
             None => STABLE,
@@ -279,7 +286,8 @@ fn single(text: &str) -> Option<Bound> {
             exclusive: true,
             ..Bound::at(version)?
         }),
-        "<" | "<=" | "!=" | "<>" => Bound::at(version).map(|_| Bound::zero()),
+        // The message never has these versions, so their spelling doesn't matter.
+        "<" | "<=" | "!=" | "<>" => Bound::parse(version).map(|_| Bound::zero()),
         _ => None,
     }
 }
@@ -333,6 +341,10 @@ mod tests {
             ("~7.2.5 || ^8.0", [7, 2, 5, 0], false),
             ("^8.0|^7.1.3", [7, 1, 3, 0], false),
             (">= 5.6, <9", [5, 6, 0, 0], false),
+            (">=8.0, <08.1", [8, 0, 0, 0], false),
+            (">=8.0, <=08.1", [8, 0, 0, 0], false),
+            (">=8.0, !=08.1", [8, 0, 0, 0], false),
+            (">=8.0 <>08.1", [8, 0, 0, 0], false),
             (">7.0 <8.0", [7, 0, 0, 0], true),
             ("7.*", [7, 0, 0, 0], false),
             ("7.3 - 8.1", [7, 3, 0, 0], false),
@@ -341,11 +353,24 @@ mod tests {
             let bound = lower_bound(constraint).expect(constraint);
             assert_eq!((bound.numbers, bound.exclusive), (numbers, exclusive));
         }
-        for constraint in ["*", "<9", "0.*", "^7.0 || *", "!=7.0"] {
+        for constraint in ["*", "<9", "0.*", "^7.0 || *", "!=7.0", "<08.0", "!=08.0"] {
             assert_eq!(lower_bound(constraint), Some(Bound::zero()), "{constraint}");
         }
         for constraint in [
-            "", "dev-main", "^8.0@dev", "~>7.0", "8 as 7", ">=", ">=7.04", "08.1", "8.00",
+            "",
+            "dev-main",
+            "^8.0@dev",
+            "~>7.0",
+            "8 as 7",
+            ">=",
+            ">=7.04",
+            "08.1",
+            "8.00",
+            ">08.0",
+            "^8.01",
+            ">=08.0, <8.1",
+            "<08.x-dev",
+            "<010000",
         ] {
             assert_eq!(lower_bound(constraint), None, "{constraint}");
         }

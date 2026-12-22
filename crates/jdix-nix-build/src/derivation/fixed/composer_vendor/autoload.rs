@@ -955,6 +955,29 @@ impl Exclusion {
     }
 }
 
+/// Whether Composer's optimized class map has a class that is in the file `name`,
+/// without its extension, of a directory for `namespace`.
+///
+/// Composer doesn't compare the namespace: for PSR-4 it only leaves out as many
+/// bytes of the class, and for PSR-0 the path has the whole name. So `Bar\X` in
+/// `src/X.php` is in the map with `"Foo\\": "src/"`, and leaving it out would
+/// change the output.
+fn complies(class: &[u8], namespace: &str, name: &str, psr_4: bool) -> bool {
+    let separator = |b: &u8| if *b == b'\\' { b'/' } else { *b };
+    if psr_4 {
+        let class = class.get(namespace.len()..).unwrap_or_default();
+        return class.iter().map(separator).eq(name.bytes());
+    }
+    let start = class.iter().rposition(|b| *b == b'\\');
+    let (namespace, class) = class.split_at(start.map_or(0, |end| end + 1));
+    let class = class.iter().map(|b| if *b == b'_' { b'/' } else { *b });
+    namespace
+        .iter()
+        .map(separator)
+        .chain(class)
+        .eq(name.bytes())
+}
+
 /// The names of the classes in a file.
 type Names = Rc<[Vec<u8>]>;
 
@@ -1017,23 +1040,11 @@ impl Scan<'_, '_> {
             }
             let name = file[directory.len()..].trim_start_matches('/');
             let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
-            let expected = |class: &Vec<u8>| {
-                let separator = |b: &u8| if *b == b'\\' { b'/' } else { *b };
-                if psr_4 {
-                    let class = class.get(namespace.len()..).unwrap_or_default();
-                    class.iter().map(separator).eq(name.bytes())
-                } else {
-                    let start = class.iter().rposition(|b| *b == b'\\');
-                    let (namespace, class) = class.split_at(start.map_or(0, |end| end + 1));
-                    let class = class.iter().map(|b| if *b == b'_' { b'/' } else { *b });
-                    namespace
-                        .iter()
-                        .map(separator)
-                        .chain(class)
-                        .eq(name.bytes())
-                }
-            };
-            let classes: Vec<_> = classes.iter().filter(|c| expected(c)).cloned().collect();
+            let classes = classes.iter();
+            let classes: Vec<_> = classes
+                .filter(|class| complies(class, namespace, name, psr_4))
+                .cloned()
+                .collect();
             if !classes.is_empty() {
                 self.scanned.insert(real);
                 self.add(&file, &classes)?;
@@ -1108,6 +1119,43 @@ mod tests {
     fn matches(pattern: Vec<Token>, path: &str) -> bool {
         let directory = "src".into();
         Exclusion { directory, pattern }.matches(path, &mut 0)
+    }
+
+    /// As in the maps that Composer 2.7.7 and 2.8.11 write for such projects.
+    #[test]
+    fn maps_classes_outside_the_namespace_like_composer() {
+        for (class, name, foo, any) in [
+            (r"Foo\A", "A", true, false),
+            (r"Foo\Sub\H", "Sub/H", true, false),
+            // Other namespaces of the same length.
+            (r"Bar\B", "B", true, false),
+            (r"Bar\Sub\I", "Sub/I", true, false),
+            (r"foo\E", "E", true, false),
+            ("AbcdD", "D", true, false),
+            // Of another length.
+            (r"LongName\C", "Name/C", true, false),
+            (r"Quuxx\F", "F", false, false),
+            ("G", "G", false, true),
+        ] {
+            let psr_4 = |namespace| complies(class.as_bytes(), namespace, name, true);
+            assert_eq!((psr_4(r"Foo\"), psr_4("")), (foo, any), "{class}");
+        }
+        for (class, name, expected) in [
+            (r"Foo\A", "Foo/A", true),
+            (r"Bar\B", "Bar/B", true),
+            (r"foo\D", "foo/D", true),
+            (r"LongName\C", "LongName/C", true),
+            (r"FooBar\G", "FooBar/G", true),
+            ("Foo_E", "Foo/E", true),
+            ("Bar_F", "Bar/F", true),
+            ("G", "G", true),
+            (r"Foo\H", "H", false),
+        ] {
+            for namespace in [r"Foo\", "Foo", "Foo_", ""] {
+                let found = complies(class.as_bytes(), namespace, name, false);
+                assert_eq!(found, expected, "{class} for {namespace:?}");
+            }
+        }
     }
 
     #[test]
