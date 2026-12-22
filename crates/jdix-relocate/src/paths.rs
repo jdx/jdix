@@ -390,6 +390,28 @@ impl Paths {
         Some(Cow::Owned(store.join(&source[STORE.len()..])))
     }
 
+    /// The closure objects that share the hash part of `key`, a scanned
+    /// reference, with their local paths.
+    pub(super) fn with_hash_of<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        use std::ops::Bound;
+        let object = &key[..STORE.len() + 33];
+        self.by_source
+            .range::<str, _>((Bound::Included(object), Bound::Unbounded))
+            .take_while(move |(path, _)| path.starts_with(object))
+            .map(|(path, local)| (path.as_str(), local.as_os_str().as_bytes()))
+    }
+
+    /// The closure object `key`, a scanned reference, is or continues past,
+    /// with its local path.
+    pub(super) fn object<'a>(&'a self, key: &'a str) -> Option<(&'a str, &'a [u8])> {
+        self.with_hash_of(key)
+            .filter(|(path, _)| key.starts_with(path))
+            .max_by_key(|(path, _)| path.len())
+    }
+
     /// The local path of a scanned reference that continues past the path of
     /// a closure object with the same hash part, such as a wrapper's
     /// `/nix/store/<hash>-strip.sh-config` built from `<hash>-strip.sh`. The
@@ -401,22 +423,18 @@ impl Paths {
     /// query (`A` + `AAAA?x=1`). Refuse that, ignoring case as macOS volumes
     /// do, rather than point at the other object.
     fn suffixed(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        use std::ops::Bound;
-        let object = &key[..STORE.len() + 33];
         let Some((path, local)) = self
-            .by_source
-            .range::<str, _>((Bound::Included(object), Bound::Unbounded))
-            .take_while(|(path, _)| path.starts_with(object))
-            .filter(|(path, _)| key.len() > path.len() && key.starts_with(path.as_str()))
+            .with_hash_of(key)
+            .filter(|(path, _)| key.len() > path.len() && key.starts_with(path))
             .max_by_key(|(path, _)| path.len())
         else {
             return Ok(None);
         };
-        let mut target = local.as_os_str().as_bytes().to_vec();
+        let mut target = local.to_vec();
         target.extend_from_slice(&key.as_bytes()[path.len()..]);
         if self.by_source.iter().any(|(other, other_local)| {
             let other_local = other_local.as_os_str().as_bytes();
-            other != path
+            other.as_str() != path
                 && target.len() >= other_local.len()
                 && target[..other_local.len()].eq_ignore_ascii_case(other_local)
                 && target

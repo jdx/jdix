@@ -579,6 +579,7 @@ counts!(
     ghc_pkg_db_files_changed,
     jimage_files_changed,
     ocaml_files_changed,
+    beam_files_changed,
     links_changed,
 );
 
