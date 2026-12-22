@@ -1770,6 +1770,20 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
     // The child may have renamed or dropped the input the parent overrides.
     let renamed = root.replace("nixpkgs.follows", "pkgs.follows");
     assert_eq!(run(&renamed, child).unwrap().drv_path, result.drv_path);
+    // A Boolean flake flag beside follows has no effect, as on a live override.
+    for flag in ["false", "true"] {
+        let flagged = renamed.replace(
+            "outputs = { self, nixpkgs, crane }",
+            &format!(
+                "inputs.crane.inputs.pkgs.flake = {flag}; outputs = {{ self, nixpkgs, crane }}"
+            ),
+        );
+        assert_eq!(run(&flagged, child).unwrap().drv_path, result.drv_path);
+        for bad in ["0", "\"false\"", "null"] {
+            let bad = flagged.replace(&format!("flake = {flag}"), &format!("flake = {bad}"));
+            assert!(run(&bad, child).is_err(), "{bad}");
+        }
+    }
     let undeclared = child.replace("nixpkgs", "pkgs");
     assert_eq!(
         run(&renamed, &undeclared).unwrap().drv_path,
@@ -1847,6 +1861,19 @@ fn stale_nested_sibling_follows_adds_no_child_input() {
 
     let renamed = root.replace("systems.follows", "unknown.follows");
     assert_eq!(run(&renamed).unwrap().drv_path, result.drv_path);
+    for name in ["flake-utils", "flake-utils.inputs.systems"] {
+        let flagged = |flag: &str| {
+            root.replace(
+                "outputs = { self, systems",
+                &format!(
+                    "inputs.devshell.inputs.{name}.flake = {flag}; outputs = {{ self, systems"
+                ),
+            )
+        };
+        assert_eq!(run(&flagged("false")).unwrap().drv_path, result.drv_path);
+        assert_eq!(run(&flagged("true")).unwrap().drv_path, result.drv_path);
+        assert!(run(&flagged("0")).is_err(), "{name}");
+    }
     for bad in [
         root.replace(r#"follows = "systems""#, r#"follows = throw "ignored""#),
         root.replace(r#"follows = "systems""#, r#"follows = "missing""#),

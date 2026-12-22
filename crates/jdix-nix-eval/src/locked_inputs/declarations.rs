@@ -303,7 +303,7 @@ fn check_input_overrides(
             // invent an edge or grant an override when checking the child.
             // That check fails if the child does declare the input.
             None if override_name(dep) && stale_follows(ctx, fields)? => {}
-            None if fields.len() == 1
+            None if only(fields, "inputs")?
                 && override_name(dep)
                 && let Some(nested_binding) = fields.get("inputs")
                 && stale_nested_overrides(
@@ -327,7 +327,7 @@ fn stale_nested_overrides(
     }
     for (dep, binding) in overrides {
         let fields = nested_fields(value(binding)?)?;
-        if fields.len() == 1
+        if only(fields, "inputs")?
             && let Some(nested_binding) = fields.get("inputs")
         {
             if !override_name(dep)
@@ -345,7 +345,7 @@ fn stale_nested_overrides(
 // The stale override's own name selects nothing, so it can differ from the
 // sibling it follows, as when the child renamed or dropped that input.
 fn stale_follows(ctx: &OverrideContext<'_>, declaration: &Fields) -> Result<bool, Error> {
-    if declaration.len() != 1 || !declaration.contains_key("follows") {
+    if !only(declaration, "follows")? {
         return Ok(false);
     }
     let target = literal(declaration, "follows")?;
@@ -353,14 +353,19 @@ fn stale_follows(ctx: &OverrideContext<'_>, declaration: &Fields) -> Result<bool
 }
 
 // The followed input decides whether it is a flake. Nix still requires a
-// Boolean `flake` here, but its value has no effect.
-fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
+// Boolean `flake` beside `follows`, but its value has no effect. The same goes
+// for a stale override's nested `inputs`.
+fn only(declaration: &Fields, field: &str) -> Result<bool, Error> {
     let flag = match declaration.get("flake").map(value).transpose()? {
         None => false,
         Some(Expr::Var(flag, _)) if flag == "true" || flag == "false" => true,
         Some(_) => return Ok(false),
     };
-    if declaration.len() != 1 + usize::from(flag) || !declaration.contains_key("follows") {
+    Ok(declaration.len() == 1 + usize::from(flag) && declaration.contains_key(field))
+}
+
+fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
+    if !only(declaration, "follows")? {
         return Ok(false);
     }
     let path = path.iter().map(String::as_str);
