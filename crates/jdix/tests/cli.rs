@@ -2545,3 +2545,65 @@ fn native_mcp_stdio_round_trip() {
     assert_eq!(eval["result"]["isError"], false);
     assert_eq!(eval["result"]["content"][0]["text"], "3");
 }
+
+/// An indirect `nixpkgs` locked to a store path has no other origin than a
+/// binary cache. Only a signed tree with the locked hash is used.
+#[test]
+fn a_locked_nixpkgs_store_path_is_substituted() {
+    use jdix_store::source::{LargeSource, nar_hash};
+    let fx = Fixture::new();
+    let flake = br#"{ outputs = { self }: { greeting = "from the cache"; }; }"#;
+    let tree = support::Node::Dir(vec![(
+        "flake.nix",
+        support::Node::File(flake.to_vec(), false),
+    )]);
+    let nar = support::nar(&tree);
+    let hash = nar_hash(&nar);
+    let source = LargeSource::verify(&nar, &hash).unwrap();
+    let path = source.source_path().unwrap();
+    fs::write(
+        fx.flake.join("flake.nix"),
+        "{ outputs = { self, nixpkgs }: { inherit (nixpkgs) greeting; }; }",
+    )
+    .unwrap();
+    let lock = serde_json::json!({"root": "root", "version": 7, "nodes": {
+        "root": {"inputs": {"nixpkgs": "nixpkgs"}},
+        "nixpkgs": {
+            "original": {"type": "indirect", "id": "nixpkgs"},
+            "locked": {"type": "path", "path": path, "narHash": hash, "lastModified": 0}
+        }
+    }});
+    fs::write(fx.flake.join("flake.lock"), lock.to_string()).unwrap();
+    let eval = || {
+        let mut command = fx.jdix();
+        command.args(["eval", "--raw", ".#greeting", "--offline"]);
+        command.output().unwrap()
+    };
+
+    let missing = eval();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        stderr(&missing).contains("locked store path is not in the binary cache"),
+        "{}",
+        stderr(&missing)
+    );
+
+    let untrusted = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    support::publish_path(&fx.cache, &path, &tree, &untrusted, support::KEY_NAME);
+    let forged = eval();
+    assert_eq!(forged.status.code(), Some(1));
+    assert!(
+        stderr(&forged).contains("no valid trusted signature"),
+        "{}",
+        stderr(&forged)
+    );
+
+    support::publish_path(&fx.cache, &path, &tree, &fx.trusted, support::KEY_NAME);
+    let found = eval();
+    assert_success(&found);
+    assert_eq!(stdout(&found), "from the cache");
+
+    // The verified tree is kept, so the binary cache is not needed again.
+    fs::remove_dir_all(&fx.cache).unwrap();
+    assert_eq!(stdout(&eval()), "from the cache");
+}
