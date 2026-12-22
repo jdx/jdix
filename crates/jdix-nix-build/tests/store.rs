@@ -286,6 +286,43 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(builds.read_dir().unwrap().count(), before);
 }
 
+/// `cp -r` of a store path leaves an output its owner can't write to, and
+/// moving a directory needs write access to it. Nix accepts any mode.
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn outputs_may_be_unwritable_or_unreadable() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let build = |script: &str| {
+        let mut job = document(None);
+        let drv = &mut job["derivations"][DRV];
+        drv["builder"] = json!(format!("{BUSYBOX}/bin/sh"));
+        drv["env"]["builder"] = drv["builder"].clone();
+        drv["args"] = json!(["-euc", format!("PATH={BUSYBOX}/bin\n{script}")]);
+        BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+    };
+    let outputs = build(
+        "mkdir -p $out/closed; echo data > $out/closed/data\n\
+         chmod 000 $out/closed/data; chmod 000 $out/closed; chmod 555 $out",
+    )
+    .unwrap();
+    let data = outputs["out"].object.path.join("closed/data");
+    assert_eq!(fs::read_to_string(data).unwrap(), "data\n");
+
+    // A missing output is still reported as one.
+    let error = build("exit 0").unwrap_err();
+    assert!(matches!(error, BuildError::Output(_)), "{error:?}");
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn a_derivation_home_reaches_the_builder_without_access_to_it() {
