@@ -306,7 +306,7 @@ pub(crate) const MAX_TOKENS: usize = 131_072;
 
 /// Names that Nix looks up when it evaluates an operator or `<name>`, so that
 /// a lexical binding of one replaces the operator within its scope.
-const OPERATOR_NAMES: [&str; 6] = [
+pub(crate) const OPERATOR_NAMES: [&str; 6] = [
     "__div",
     "__findFile",
     "__lessThan",
@@ -349,9 +349,13 @@ impl IdentifierOrder {
         self.operators.get()
     }
 
+    pub(crate) fn redefine_operators(&self) {
+        self.operators.set(true);
+    }
+
     fn note_operators(&self, parser: &Parser<'_>) {
         if parser.operators {
-            self.operators.set(true);
+            self.redefine_operators();
         }
     }
 }

@@ -66,7 +66,7 @@ When a derivation output is absent from your configured binary caches, `jdix` bu
 ### Private store & binary relocator (`jdix-store`, `jdix-relocate`)
 
 - **Upstream vs. local separation:** Verified upstream NAR extracts remain untouched in the store. Local transformed copies are published atomically via exclusive rename into private prefixes, and upstream identities are never mixed with machine-local paths in lockfiles.
-- **Fixed-width rewriting:** Rewrites `/nix/store/<32>-<name>` references into same-length aliases under `$HOME` across ELF, Mach-O, `ar`, CPython `.pyc`, zsh wordcode, compiled OCaml files, terminfo, and UTF-8 scripts, then signs changed Mach-O binaries in-process and verifies them with Apple's `codesign --verify`.
+- **Fixed-width rewriting:** Rewrites `/nix/store/<32>-<name>` references into same-length aliases under `$HOME` across ELF, Mach-O, `ar`, CPython `.pyc`, zsh wordcode, compiled OCaml files, compiled Erlang modules, terminfo, and UTF-8 scripts, then signs changed Mach-O binaries in-process and verifies them with Apple's `codesign --verify`.
 - **Fast warm reuse:** Uses `lstat`/`ctime` fingerprints over sealed prefixes and store objects, falling back to full cryptographic NAR verification on any discrepancy.
 - **Opt-in `/nix/store`:** Bypasses relocation completely when a user-owned single-user `/nix/store` is configured, using the same verification, claims, leases, and GC registry.
 

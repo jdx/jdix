@@ -9,17 +9,23 @@ fn evaluate(expr: &str) -> Result<Value, Error> {
         ("builtins.nix", "builtins ? add"),
         ("closure.nix", "a: map (b: a + b + x) [ 1 2 ]"),
         ("dir/default.nix", "{ d = x; }"),
+        ("divide.nix", "6 / 2"),
         ("find.nix", "<foo>"),
         ("less.nix", "1 < 2"),
         ("lib.nix", "{ a = y; b = map; }"),
         ("map.nix", "map"),
+        ("minus.nix", "3 - 2"),
+        ("negate.nix", "-x"),
         ("nested.nix", "import ./x.nix"),
+        ("nested-minus.nix", "[ (import ./minus.nix) (3 - 2) ]"),
         ("one.nix", "1"),
+        ("order.nix", "[ (2 <= 1) (2 > 1) (2 >= 1) ]"),
         ("scoped.nix", "scopedImport { x = 7; } ./x.nix"),
         (
             "shadow.nix",
             "[ x (let x = 2; in x) ((x: x) 3) (({ x }: x) { x = 4; }) (with { x = 5; }; x) ]",
         ),
+        ("times.nix", "3 * 2"),
         ("undefined.nix", "if false then z else 1"),
         ("with.nix", "with s; [ x y ]"),
         ("x.nix", "x"),
@@ -174,21 +180,55 @@ fn the_scope_is_demanded_after_the_path_and_its_fields_stay_lazy() {
 
 // Nix takes these names from the scope for operators and `<name>`.
 #[test]
-fn scopes_that_change_the_meaning_of_syntax_are_refused() {
-    for (scope, file) in [
-        ("__lessThan = a: b: false;", "less.nix"),
-        ("__findFile = a: b: b;", "find.nix"),
-        ("__nixPath = [ ];", "find.nix"),
-        ("__sub = a: b: 99;", "one.nix"),
-        ("__mul = a: b: 99;", "one.nix"),
-        ("__div = a: b: 99;", "one.nix"),
-    ] {
-        let expr = format!("builtins.tryEval (builtins.scopedImport {{ {scope} }} ./{file})");
-        assert!(
-            matches!(evaluate(&expr), Err(Error::Unsupported(_))),
-            "{expr}"
-        );
-    }
+fn a_scope_can_replace_operators_and_lookup_paths() {
+    check(&[
+        (
+            "builtins.scopedImport { __lessThan = a: b: [ a b ]; } ./less.nix",
+            "[ 1 2 ]",
+        ),
+        (
+            "builtins.scopedImport { __findFile = a: b: [ a b ]; } ./find.nix",
+            r#"[ [ ] "foo" ]"#,
+        ),
+        (
+            "builtins.scopedImport { __findFile = a: b: [ a b ]; __nixPath = 3; } ./find.nix",
+            r#"[ 3 "foo" ]"#,
+        ),
+        (
+            "let n = \"__\" + \"sub\"; in [
+              (builtins.scopedImport { ${n} = a: b: [ a b ]; } ./minus.nix)
+              (import ./minus.nix)
+            ]",
+            "[ [ 3 2 ] 1 ]",
+        ),
+        (
+            "builtins.scopedImport { __mul = a: b: [ a b ]; } ./times.nix",
+            "[ 3 2 ]",
+        ),
+        (
+            "builtins.scopedImport { __div = a: b: [ a b ]; } ./divide.nix",
+            "[ 6 2 ]",
+        ),
+        (
+            "builtins.scopedImport { x = 5; __sub = a: b: [ a b ]; } ./negate.nix",
+            "[ 0 5 ]",
+        ),
+        (
+            "builtins.scopedImport { __lessThan = a: b: true; } ./order.nix",
+            "[ false true false ]",
+        ),
+        // A file imported from there sees the globals alone.
+        (
+            "builtins.scopedImport { __sub = a: b: [ a b ]; } ./nested-minus.nix",
+            "[ 1 [ 3 2 ] ]",
+        ),
+    ]);
+    // Nix would search the list, which this evaluator cannot do.
+    let expr = "builtins.tryEval (builtins.scopedImport { __nixPath = [ ]; } ./find.nix)";
+    assert_eq!(
+        evaluate(expr),
+        Err(Error::Unsupported("redefined __nixPath"))
+    );
 }
 
 #[test]

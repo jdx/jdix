@@ -1,4 +1,5 @@
 mod archive;
+mod beam;
 mod clone;
 mod compact;
 mod dangling;
