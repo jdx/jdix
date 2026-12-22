@@ -339,11 +339,10 @@ impl<'a> Entry<'a> {
     fn unpack(&self, bytes: &[u8], tree: &mut Tree) -> io::Result<()> {
         let kind = self.kind()?;
         let parts = self.name()?;
-        if let Kind::Directory = kind {
-            if self.size != 0 || self.compressed != 0 {
-                return Err(invalid("source archive directory has contents"));
-            }
-            return tree.insert(&parts, Node::Directory(BTreeMap::new()));
+        if let Kind::Directory = kind
+            && self.size != 0
+        {
+            return Err(invalid("source archive directory has contents"));
         }
         // `unzip` skips a longer link target without failing.
         if let Kind::Symlink = kind
@@ -362,20 +361,23 @@ impl<'a> Entry<'a> {
         });
         // Read one byte more than declared, to notice longer contents.
         let mut limited = data.by_ref().take(self.size as u64 + 1);
-        let node = if let Kind::File { executable } = kind {
-            Node::Regular {
+        let node = match kind {
+            // Some tools deflate the empty contents too.
+            Kind::Directory => Node::Directory(BTreeMap::new()),
+            Kind::File { executable } => Node::Regular {
                 executable,
                 contents: tree
                     .data
                     .read_entry(&mut limited, self.size, tree.limits.nar_bytes)?,
+            },
+            Kind::Symlink => {
+                let mut target = Vec::new();
+                limited.read_to_end(&mut target)?;
+                if target.len() != self.size || target.contains(&0) {
+                    return Err(invalid("invalid source archive link target"));
+                }
+                Node::Symlink(target)
             }
-        } else {
-            let mut target = Vec::new();
-            limited.read_to_end(&mut target)?;
-            if target.len() != self.size || target.contains(&0) {
-                return Err(invalid("invalid source archive link target"));
-            }
-            Node::Symlink(target)
         };
         // Reaching the end also checks that no compressed data is left over.
         if data.read(&mut [0])? != 0 {

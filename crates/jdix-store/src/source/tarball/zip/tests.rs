@@ -454,6 +454,38 @@ fn checks_contents() {
     assert_eq!(error(&zip(&[item])).0, invalid);
     // Directories have none.
     assert_eq!(error(&zip(&[stored("d/", 0o040_755, b"x")])).0, invalid);
+    assert_eq!(error(&zip(&[deflated("d/", 0o040_755, b"x")])).0, invalid);
+}
+
+// Python's zipfile writes these, and Info-ZIP's unzip 6.00 unpacks them.
+#[test]
+fn directories_may_be_deflated() {
+    let file = stored("top/f", 0o100_644, b"x");
+    let expected = try_unpack(&zip(&[dir("top/"), file.clone()])).unwrap();
+    let directory = deflated("top/", 0o040_755, b"");
+    assert!(!directory.data.is_empty());
+    let with = |directory: &Item| try_unpack(&zip(&[directory.clone(), file.clone()]));
+    assert_eq!(with(&directory).unwrap(), expected);
+    // The stream must be complete, empty and followed by nothing.
+    let changes: [fn(&mut Item); 5] = [
+        |item| item.crc ^= 1,
+        |item| item.data.clear(),
+        |item| item.data.push(0),
+        |item| item.data = deflate(b"x"),
+        |item| item.method = STORED,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut directory = directory.clone();
+        change(&mut directory);
+        let kind = with(&directory).unwrap_err().kind();
+        assert!(
+            matches!(
+                kind,
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ),
+            "{index}: {kind:?}"
+        );
+    }
 }
 
 #[test]
