@@ -253,7 +253,10 @@ fn a_missing_input_leaves_every_other_declaration_checked() {
     // The root's declaration of the missing input itself is still compared.
     let other = root("", used).replace("example/parent", "example/other");
     stale(&data, &other, "parent");
-    let source = root("inputs.parent.flake = false;", used);
+    let source = other.replace(
+        "inputs.parent.url",
+        "inputs.parent.flake = false; inputs.parent.url",
+    );
     stale(&data, &source, "parent");
     let undeclared = root("", used).replace("inputs.parent.url", "inputs.renamed.url");
     stale(&data, &undeclared, "parent");
@@ -262,6 +265,24 @@ fn a_missing_input_leaves_every_other_declaration_checked() {
     data.parent = archive(&[("flake.nix", &child)]);
     stale(&data, &root("", used), "lib");
     stale(&data, &root("", r#""unused""#), "child");
+}
+
+// The lock's own `flake` flag decides, whether or not the input is there.
+#[test]
+fn a_missing_input_keeps_its_locked_flake_flag() {
+    let data = Fixture::new();
+    let lock = data.lock(json!({ "lib": "lib", "parent": "parent" }));
+    let given = [("lib", &data.lib), ("child", &data.child)];
+    let run = |flake: &str| data.run(flake, &lock, &given, &["parent"]);
+    let flag = "inputs.parent.flake = false;";
+    let unused = "inputs.lib.name";
+    let plain = run(&root("", unused)).unwrap();
+    assert_eq!(run(&root(flag, unused)).unwrap().drv_path, plain.drv_path);
+    for used in ["inputs.parent.name", "toString inputs.parent"] {
+        let err = run(&root(flag, used)).unwrap_err().to_string();
+        let needed = r#"flake input "parent" is needed but unavailable: host is gone"#;
+        assert!(err.starts_with(needed), "{err}");
+    }
 }
 
 #[test]
