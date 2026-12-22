@@ -2,12 +2,14 @@ mod copies;
 
 use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::archive::MAX_MANIFEST;
+use crate::verified::References;
 use crate::{Error, Result, parse};
 use jdix_store::source::{Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io::ErrorKind;
 use std::rc::Rc;
+use std::sync::Arc;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate
 // slots on demand. A regular entry always borrows the verified NAR bytes,
@@ -22,6 +24,8 @@ pub(super) struct Archives<'a> {
     first_fetched: usize,
     next_fetched: Cell<usize>,
     imports: BTreeMap<(&'a str, &'a str), TreeId>,
+    // Those of each imported output, in tree order from `first_import`.
+    references: Vec<Arc<References>>,
     read_outputs: RefCell<BTreeMap<String, String>>,
     // The outputs read through their own context. Two outputs can share a
     // logical path, so this is kept apart from `read_outputs`.
@@ -81,12 +85,8 @@ struct Archive<'a> {
     root: String,
     copied: Cell<bool>,
     // A read-only view of a filtered copy. Ordinary copies never share
-    // its slot, since the view cannot copy its subdirectories.
+    // its slot, since the view keeps no archive bytes for its directories.
     filtered: Option<Rc<crate::eval::FilteredCopy>>,
-    // Authenticated store-path references of an imported derivation output,
-    // used by `builtins.readFile` to attach `Opaque` string context.
-    references: Option<&'a BTreeSet<String>>,
-    reference_hashes: OnceCell<HashMap<[u8; 32], &'a str>>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
 }
@@ -153,28 +153,19 @@ impl<'a> Bundle<'a> {
         })
     }
 
+    /// The references of the imported output that is `tree` itself. A copy of
+    /// an output is a store object of its own and has none here.
+    pub(crate) fn import_references(&self, tree: TreeId) -> Option<&References> {
+        let archives = self.archive.as_ref()?;
+        let index = tree.0.checked_sub(archives.first_import)?;
+        archives.references.get(index).map(Arc::as_ref)
+    }
+
     /// The verified source and logical store path of an archive tree.
     pub(crate) fn archive(&self, tree: TreeId) -> Option<(&LargeSource<'a>, &str)> {
         let archives = self.archive.as_ref()?;
         let archive = archives.trees.get(tree.0)?.get()?;
         Some((archive.storage.source(), archive.root.as_str()))
-    }
-
-    /// Authenticated store-path references of an imported output tree, indexed
-    /// by their 32-byte Nix base32 store hash. Returns `None` when the tree is
-    /// not an imported output or has no references.
-    pub(crate) fn archive_references(&self, tree: TreeId) -> Option<&HashMap<[u8; 32], &'a str>> {
-        let archives = self.archive.as_ref()?;
-        let archive = archives.trees.get(tree.0)?.get()?;
-        let references = archive.references.filter(|refs| !refs.is_empty())?;
-        Some(archive.reference_hashes.get_or_init(|| {
-            references
-                .iter()
-                .filter_map(|path| {
-                    crate::verified::import::store_path_hash(path).map(|hash| (hash, path.as_str()))
-                })
-                .collect()
-        }))
     }
 
     /// Whether this evaluation already read the imported output through
@@ -300,8 +291,6 @@ impl<'a> Bundle<'a> {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 filtered: None,
-                references: None,
-                reference_hashes: OnceCell::new(),
                 source: trees.len(),
                 storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
@@ -310,6 +299,7 @@ impl<'a> Bundle<'a> {
         }
         let first_import = trees.len();
         let mut imports = BTreeMap::new();
+        let mut references = Vec::with_capacity(outputs.len());
         for output in outputs {
             let index = trees.len();
             if imports
@@ -323,13 +313,12 @@ impl<'a> Bundle<'a> {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 filtered: None,
-                references: output.references,
-                reference_hashes: OnceCell::new(),
                 source: index,
                 storage: Storage::Input(output.archive),
                 root: output.path.to_owned(),
                 paths: RefCell::default(),
             }));
+            references.push(Arc::clone(&output.references));
         }
         // One bounded arena for additional lexical roots. Each alias
         // shares its source bytes and spends the same import budgets.
@@ -362,6 +351,7 @@ impl<'a> Bundle<'a> {
                     first_fetched,
                     next_fetched: Cell::new(first_fetched),
                     imports,
+                    references,
                     read_outputs: RefCell::default(),
                     read_imports: RefCell::default(),
                     canonical: RefCell::default(),
@@ -694,7 +684,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
         (ClosureProfile::Standard.limits(), 2048, 48, 3072),
-        (ClosureProfile::Nixpkgs.limits(), 6144, 160, 7168),
+        (ClosureProfile::Nixpkgs.limits(), 8192, 256, 9216),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
@@ -764,7 +754,7 @@ fn file_capacity_does_not_allow_unbounded_directory_lookups() {
     use crate::archive::ClosureProfile;
 
     check_path_capacity(ClosureProfile::Standard, 2047, 3072);
-    check_path_capacity(ClosureProfile::Nixpkgs, 6143, 7168);
+    check_path_capacity(ClosureProfile::Nixpkgs, 8191, 9216);
 }
 
 #[cfg(test)]

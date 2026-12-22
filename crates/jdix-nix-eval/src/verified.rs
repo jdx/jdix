@@ -12,14 +12,16 @@
 mod attribute;
 mod fetch_tree;
 mod fetcher;
-pub(crate) mod import;
+mod import;
 mod plan;
+mod references;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput};
 pub use plan::{EvaluationStep, plan_installable_at};
+pub(crate) use references::References;
 
 pub use crate::archive::ClosureProfile;
 use crate::archive::on_worker;
@@ -266,9 +268,9 @@ pub struct FlakeClosure {
     pub sources: BTreeSet<String>,
     /// Canonical NARs from filtered sources, root flake subpaths and copies
     /// of locked inputs or imported outputs, keyed by their referenced store
-    /// paths. A copy of a whole input has the input's archive. A copy of a
-    /// locked input whose links leave its root cannot be staged, so it is
-    /// left to the binary cache like any other source. An imported
+    /// paths. A copy of a whole input has the input's archive. A copy's
+    /// links can leave its root, so stage it with
+    /// [jdix_store::install_source_verbatim]. An imported
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
@@ -743,19 +745,7 @@ fn run_locked(
             &limits,
             plan_imports,
         )?;
-        let graph = match &result {
-            closure::Selection::Ready(found) => found,
-            closure::Selection::NeedsOutput { producer, .. } => producer,
-        };
         let imported_outputs = bundle.take_read_outputs()?;
-        if !imported_outputs.is_empty() {
-            // Also check filtered builtins.path copies. A link can be
-            // valid in the authenticated output but escape the new root.
-            for nar in graph.generated_sources.values() {
-                jdix_store::source::check_local_links(nar)
-                    .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
-            }
-        }
         Ok((
             Outcome::Closure(Box::new(result), imported_outputs),
             ignored,

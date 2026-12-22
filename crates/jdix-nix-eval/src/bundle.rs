@@ -416,8 +416,8 @@ impl SourcePath {
 
     /// Like [Self::append_archive_path] for a child suffix, but resolves
     /// `.`, `..` and empty components lexically, as Nix 2.36 does for a
-    /// path string, as in crane's `"${cargoToml}/../src"`. The result never
-    /// leaves the tree.
+    /// path string, as in crane's `"${cargoToml}/../src"`. A suffix that
+    /// leaves the tree is an error.
     #[cfg(feature = "verified-sources")]
     pub(crate) fn join_lexical(&self, suffix: &str) -> Result<Self> {
         let rest = suffix.strip_prefix('/').ok_or(Error::InvalidSourcePath)?;
