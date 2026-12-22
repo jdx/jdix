@@ -1,5 +1,6 @@
 //! Fixed-output substitution, fetch selection and shared output identities.
 use super::*;
+use jdix_nix_build::LocalFlake;
 
 #[test]
 fn uncached_fixed_outputs_are_fetched_instead_of_built() {
@@ -741,6 +742,47 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
 }
 
 #[test]
+fn a_nuget_package_is_fetched_without_its_signature() {
+    // Only the script with nixpkgs' own `zip` call is known.
+    let nupkg = |drv: &mut Value, zip: &str| {
+        let attrs = &mut drv["structuredAttrs"];
+        attrs["downloadToTemp"] = json!(true);
+        attrs["postFetch"] = json!(format!(
+            "mv $downloadedFile file.zip\n{zip}/bin/zip -d file.zip \".signature.p7s\"\nmv file.zip $out\n"
+        ));
+    };
+    let mut closure = with_second_source();
+    nupkg(
+        &mut closure.derivations.get_mut(SRC_DRV).unwrap().json,
+        "/usr",
+    );
+    nupkg(
+        &mut closure.derivations.get_mut(SRC2_DRV).unwrap().json,
+        "/nix/store/11111111111111111111111111111111-zip-3.0",
+    );
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    let upstream = Upstream::new(SRC2_URL, b"not a package\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("NuGet package")),
+        "{error}"
+    );
+    assert_eq!(upstream.requested(), [SRC2_URL]);
+}
+
+#[test]
 fn a_local_mirrors_list_is_staged_with_the_sources() {
     // The first sibling's mirrors list is not in the cache, but it is a local
     // source, as a copy from a flake input is. Planning reads it from its NAR
@@ -912,6 +954,50 @@ fn inline_shell_fixed_output_plans_and_realizes_without_network() {
     );
 }
 
+/// An empty `outputHash` evaluates, as in Nix, but no output can satisfy it.
+#[test]
+fn an_empty_output_hash_evaluates_but_never_realizes() {
+    let input = tempfile::tempdir().unwrap();
+    fs::write(
+        input.path().join("flake.nix"),
+        r#"{ outputs = { self }: {
+            packages.x86_64-linux.default = derivation {
+                name = "unfilled"; system = "x86_64-linux"; builder = "/bin/sh";
+                args = [ "-c" "echo contents > $out" ];
+                outputHash = ""; outputHashAlgo = "sha256"; outputHashMode = "flat";
+            };
+        }; }"#,
+    )
+    .unwrap();
+    let snapshot = LocalFlake::snapshot(input.path(), |_| true).unwrap();
+    let inputs = snapshot
+        .fetch::<io::Empty>(|_| panic!("unexpected input fetch"))
+        .unwrap();
+    let closure = snapshot
+        .closure(&inputs, "x86_64-linux", "default")
+        .unwrap();
+    let json = &closure.derivations[&closure.drv_path].json;
+    assert_eq!(json["env"]["outputHash"], "");
+    assert_eq!(
+        json["outputs"]["out"]["hash"],
+        "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    );
+
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &FakeCache::new()).unwrap();
+    assert_eq!(plan.fetches(), [closure.drv_path.as_str()]);
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url: &str| -> io::Result<&'static [u8]> { panic!("unexpected upstream fetch {url}") },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("mismatch"), "{error}");
+}
+
 #[test]
 fn mirror_urls_accept_legacy_mirrors_file_from_an_input_derivation() {
     let make_closure = |url: &str| {
@@ -1058,7 +1144,12 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
 
     let zig_file = "src.txt";
     let mirrors_text = "https://mirror1.invalid/zig\nhttps://mirror2.invalid\n";
-    let make_zig_closure = |structured: bool| {
+    // As older nixpkgs write it, and as NixOS 24.05 to 25.11 do, which put an
+    // empty destination into the command instead of an attribute.
+    let echo_cmd = WRITE_TEXT_CMD.replace("printf \"%s\"", "echo -n");
+    let inline_cmd = echo_cmd.replace("$out$destination", "$out''");
+    assert!(inline_cmd.starts_with("target=$out''\nmkdir") && inline_cmd.contains("echo -n"));
+    let make_zig_closure = |structured: bool, command: &str| {
         let mut closure = with_source(|drv| {
             drv.as_object_mut().unwrap().remove("structuredAttrs");
             drv["builder"] = json!(BASH);
@@ -1077,7 +1168,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "urlQuery": "?source=zig2nix",
             });
         });
-        let mirror_json = if structured {
+        let mut mirror_json = if structured {
             json!({
                 "version": 4,
                 "name": "community-mirrors.txt",
@@ -1088,7 +1179,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "inputs": { "drvs": {}, "srcs": [base(WRAPPER), base(DEFAULT_BUILDER)] },
                 "outputs": { "out": { "path": MIRRORS } },
                 "structuredAttrs": {
-                    "buildCommand": WRITE_TEXT_CMD,
+                    "buildCommand": command,
                     "checkPhase": "",
                     "destination": "",
                     "executable": false,
@@ -1103,7 +1194,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "builder": BASH,
                 "args": ["-e", DEFAULT_BUILDER],
                 "env": {
-                    "buildCommand": WRITE_TEXT_CMD,
+                    "buildCommand": command,
                     "checkPhase": "",
                     "destination": "",
                     "executable": "",
@@ -1115,6 +1206,11 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "outputs": { "out": { "path": MIRRORS } },
             })
         };
+        if command.contains("$out''") {
+            let attrs = if structured { "structuredAttrs" } else { "env" };
+            let attrs = mirror_json[attrs].as_object_mut().unwrap();
+            attrs.remove("destination").unwrap();
+        }
         closure.derivations.insert(
             MIRRORS_DRV.to_owned(),
             ClosureDerivation {
@@ -1128,8 +1224,12 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
 
     // Both structuredAttrs and unstructured writeText mirrors lists work without
     // being in the binary cache and without scheduling a local build for MIRRORS_DRV.
-    for structured in [true, false] {
-        let closure = make_zig_closure(structured);
+    let commands = [WRITE_TEXT_CMD, &echo_cmd, &inline_cmd];
+    for (structured, command) in [true, false]
+        .into_iter()
+        .flat_map(|structured| commands.map(|command| (structured, command)))
+    {
+        let closure = make_zig_closure(structured, command);
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&closure, &FakeCache::new()).unwrap();
         assert_eq!(plan.fetches(), [SRC_DRV]);
@@ -1165,7 +1265,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
         |drv| drv["structuredAttrs"]["destination"] = json!("/share/mirrors.txt"),
         |drv| drv["structuredAttrs"]["buildCommand"] = json!("echo hi > $out"),
     ] {
-        let mut closure = make_zig_closure(true);
+        let mut closure = make_zig_closure(true, WRITE_TEXT_CMD);
         edit(&mut closure.derivations.get_mut(MIRRORS_DRV).unwrap().json);
         let error = Dirs::new()
             .plan_closure(&closure, &FakeCache::new())
@@ -1173,6 +1273,44 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
             .unwrap();
         assert!(
             matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+            "{error}"
+        );
+    }
+
+    // So do other destinations and commands in the inline form.
+    for command in [
+        inline_cmd.replace("$out''", "$out/share/mirrors.txt"),
+        inline_cmd.replace("$out''", "$out'/share/a b.txt'"),
+        inline_cmd.replace("$out''", "$out"),
+        format!("{inline_cmd}echo more >> \"$target\"\n"),
+        format!("text=other\n{inline_cmd}"),
+    ] {
+        for structured in [true, false] {
+            let error = Dirs::new()
+                .plan_closure(&make_zig_closure(structured, &command), &FakeCache::new())
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+                "{command}: {error}"
+            );
+        }
+    }
+
+    // The list is read only from the derivation whose output is `mirrorFile`.
+    for command in commands {
+        let mut closure = make_zig_closure(false, command);
+        let other = MIRRORS.replace('d', "f");
+        let drv = closure.derivations.get_mut(MIRRORS_DRV).unwrap();
+        drv.json["env"]["out"] = json!(other);
+        drv.json["outputs"]["out"]["path"] = json!(other);
+        drv.outputs.insert("out".to_owned(), other);
+        let error = Dirs::new()
+            .plan_closure(&closure, &FakeCache::new())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("mirrorFile among the inputs")),
             "{error}"
         );
     }

@@ -5,18 +5,23 @@ use super::source::{revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
 
 /// Return the exact relative archive key of an official NixOS stable,
-/// NixOS unstable or nixpkgs unstable release URL. Moving channel URLs,
+/// NixOS unstable, nixpkgs unstable or Darwin release URL. Moving channel URLs,
 /// queries, fragments, encoded paths and other origins are rejected.
 ///
 /// This checks syntax only. Use a fixed HTTPS origin with no redirects,
 /// authenticate the lock independently and verify the unpacked NAR.
+///
+/// A lock can also record a release URL with a query that repeats its own
+/// `lastModified` and `rev`. Only the whole lock can show that they agree, so
+/// take that key from [resolve](super::resolve): it is the `repo` of a source
+/// whose `forge` is [Forge::NixosReleases].
 pub fn nixos_release_path(url: &str) -> Option<&str> {
     release(url).map(|release| release.path)
 }
 
 struct Release<'a> {
     path: &'a str,
-    channel: &'a str,
+    channel: String,
     short_rev: &'a str,
 }
 
@@ -28,23 +33,33 @@ fn release(url: &str) -> Option<Release<'_>> {
     let (name, file) = path.rsplit_once('/')?;
     let (stem, short_rev) = name.rsplit_once('.')?;
     // Unstable channels use YY.MMpreBUILD. Stable NixOS releases repeat
-    // the series in the directory and in the channel name before .BUILD
-    // or betaBUILD.
+    // the series in the directory and in the archive name before .BUILD
+    // or betaBUILD. Only the directory says that a channel is a small one.
     let (channel, (series, build)) = if let Some(v) = stem.strip_prefix("nixos/unstable/nixos-") {
-        ("nixos-unstable", v.split_once("pre")?)
+        ("nixos-unstable".to_owned(), v.split_once("pre")?)
     } else if let Some(v) = stem.strip_prefix("nixos/unstable-small/nixos-") {
-        ("nixos-unstable-small", v.split_once("pre")?)
+        ("nixos-unstable-small".to_owned(), v.split_once("pre")?)
     } else if let Some(v) = stem.strip_prefix("nixpkgs/nixpkgs-") {
-        ("nixpkgs-unstable", v.split_once("pre")?)
-    } else {
-        let (dir, release) = stem.strip_prefix("nixos/")?.split_once('/')?;
-        let (channel, build) = release
-            .rsplit_once("beta")
-            .or_else(|| release.rsplit_once('.'))?;
-        if channel.strip_prefix("nixos-")? != dir {
+        ("nixpkgs-unstable".to_owned(), v.split_once("pre")?)
+    } else if let Some(v) = stem.strip_prefix("nixpkgs/") {
+        // The Darwin channel of a stable series, which uses preBUILD too.
+        let (dir, release) = v.split_once('/')?;
+        let release = release.strip_prefix("nixpkgs-darwin-")?;
+        let (series, build) = release.split_once("pre")?;
+        if dir.strip_suffix("-darwin")? != series {
             return None;
         }
-        (channel, (dir, build))
+        (format!("nixpkgs-{dir}"), (series, build))
+    } else {
+        let (dir, release) = stem.strip_prefix("nixos/")?.split_once('/')?;
+        let series = dir.strip_suffix("-small").unwrap_or(dir);
+        let (name, build) = release
+            .rsplit_once("beta")
+            .or_else(|| release.rsplit_once('.'))?;
+        if name.strip_prefix("nixos-")? != series {
+            return None;
+        }
+        (format!("nixos-{dir}"), (series, build))
     };
     let (year, month) = series.split_once('.')?;
     (matches!(file, "nixexprs.tar.xz" | "nixexprs.tar.zst")
@@ -80,7 +95,13 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .and_then(|v| v.as_str())
             .ok_or_else(unsupported)
     };
-    let release = release(text("url")?).ok_or_else(unsupported)?;
+    // Some Nix versions keep the query of the channel's immutable link.
+    let url = text("url")?;
+    let (url, query) = match url.split_once('?') {
+        Some((url, query)) => (url, Some(query)),
+        None => (url, None),
+    };
+    let release = release(url).ok_or_else(unsupported)?;
     let nar_hash = text("narHash")?;
     if !sha256_sri(nar_hash) {
         return Err(Error::InvalidSource(id.into()));
@@ -103,9 +124,19 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         .and_then(|v| v.as_u64())
         .filter(|time| i64::try_from(*time).is_ok())
         .ok_or_else(unsupported)?;
+    // It can only repeat the lock's own attributes, and the whole URL has
+    // to be one that can be fetched.
+    if query.is_some_and(|q| {
+        rev.is_empty()
+            || q != format!("lastModified={modified}&rev={rev}")
+            || url.len() + 1 + q.len() > 4096
+    }) {
+        return Err(unsupported());
+    }
     Ok(Source {
         forge: Forge::NixosReleases,
-        owner: release.channel.into(),
+        host: None,
+        owner: release.channel,
         repo: release.path.into(),
         rev: rev.into(),
         nar_hash: nar_hash.into(),
@@ -150,6 +181,20 @@ pub(super) fn declaration(
                 && text("ref") == Some(channel) =>
         {
             Ok(format!("nixpkgs/{channel}"))
+        }
+        // A registry entry named after its channel. The public registry has
+        // none, so a user registry decided what the name meant. The locked URL
+        // shows that it was this channel. An ID has no dots, so it cannot be
+        // the name of a stable channel.
+        Some("indirect")
+            if original.len() == 2
+                && text("id") == Some(channel)
+                && matches!(
+                    channel,
+                    "nixpkgs-unstable" | "nixos-unstable" | "nixos-unstable-small"
+                ) =>
+        {
+            Ok(channel.into())
         }
         _ => Err(Error::UnsupportedSource(id.into())),
     }

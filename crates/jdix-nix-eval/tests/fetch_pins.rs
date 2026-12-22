@@ -213,6 +213,23 @@ fn lists_git_pins() {
             ..
         } if url == "file:///srv/r.git"
     ));
+    // The request leaves out a directory that the URL repeats.
+    let repeated = "https://git.example.com/r.git?dir=sub";
+    assert_eq!(edit(git(), "url", json!(repeated)), pin(git()));
+    for url in [
+        "https://git.example.com/r.git?dir=other",
+        "https://git.example.com/r.git?dir=sub&ref=main",
+        "https://git.example.com/r.git?ref=main&dir=sub",
+        "https://git.example.com/r.git?ref=main?dir=sub",
+        "https://git.example.com/r.git?dir=sub?dir=sub",
+        "https://user@git.example.com/r.git?dir=sub",
+        "http://git.example.com/r.git?dir=sub",
+    ] {
+        assert!(edit(git(), "url", json!(url)).is_err(), "{url}");
+    }
+    let mut unnamed = git();
+    unnamed["url"] = json!(repeated);
+    assert!(edit(unnamed, "dir", Value::Null).is_err());
     let sub = edit(git(), "submodules", json!(true)).unwrap();
     assert!(matches!(
         sub.location,

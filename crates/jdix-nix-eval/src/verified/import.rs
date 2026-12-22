@@ -1,8 +1,9 @@
 //! Read authority for a single, independently realised derivation output.
-use super::FlakeClosure;
+use super::{FlakeClosure, References};
+use crate::archive::{Limits, on_worker_with as on_worker};
 use crate::{Error, Result};
-use jdix_store::source::LargeSource;
-use std::collections::BTreeSet;
+use jdix_store::source::{ClosureFiles, LargeSource};
+use std::sync::{Arc, mpsc};
 
 /// A file or directory output a caller has independently authenticated for evaluation.
 /// A bare store path, or even an identical output from a different derivation,
@@ -12,7 +13,8 @@ pub struct ImportedOutput<'a> {
     pub(crate) name: &'a str,
     pub(crate) path: &'a str,
     pub(crate) archive: &'a LargeSource<'a>,
-    pub(crate) references: Option<&'a BTreeSet<String>>,
+    pub(crate) references: Arc<References>,
+    pub(crate) closure: Option<&'a ClosureFiles>,
 }
 
 impl<'a> ImportedOutput<'a> {
@@ -23,7 +25,8 @@ impl<'a> ImportedOutput<'a> {
     /// A digest of untrusted downloaded bytes alone is insufficient.
     ///
     /// Evaluation can read all files in the supplied output, including Nix
-    /// code. Pass the original, unrelocated bytes.
+    /// code. Pass the original, unrelocated bytes, and the output's
+    /// references with [Self::with_references].
     pub fn from_trusted_output(
         producer: &'a FlakeClosure,
         path: &'a str,
@@ -35,26 +38,101 @@ impl<'a> ImportedOutput<'a> {
             name,
             path,
             archive,
-            references: None,
+            references: Arc::default(),
+            closure: None,
         })
     }
 
-    /// Attach the authenticated store-path references of this realized output.
-    /// When `builtins.readFile` reads a file from this output, any store path
-    /// in `references` whose hash appears in the file contents is attached as
-    /// plain (`Opaque`) string context, matching Nix's `prim_readFile`.
-    /// Each entry must be a valid `/nix/store/<hash>-<name>` store path.
-    pub fn with_references(mut self, references: &'a BTreeSet<String>) -> Result<Self> {
-        for reference in references {
-            if store_path_hash(reference).is_none() {
-                return Err(Error::InvalidPackage(
-                    "invalid import from derivation reference",
-                ));
-            }
-        }
-        self.references = Some(references);
+    /// Supply every store path the output references, including itself if it
+    /// does. `builtins.readFile` adds those that a file mentions to the
+    /// context of its text, so a derivation that uses the text gets them as
+    /// input sources. Pass an empty list for an output without references.
+    ///
+    /// Take the references from the same authenticated record as the NAR
+    /// hash, never from the text of a file. Anything but a well-formed path
+    /// directly in `/nix/store` is [Error::InvalidPackage]. Without this
+    /// call, reading a file that contains a store path is
+    /// [Error::Unsupported], since its context would be incomplete. A bare
+    /// hash is not detected then.
+    pub fn with_references<R: AsRef<str>>(
+        mut self,
+        references: impl IntoIterator<Item = R>,
+    ) -> Result<Self> {
+        self.references = Arc::new(References::new(references)?);
         Ok(self)
     }
+
+    /// Attach the runtime closure of this output, including the
+    /// output itself. Once the evaluation has read the output, Nix code can
+    /// also read the other objects, through a link or by their store path.
+    /// Each object that is consulted must match its NAR hash, and is recorded
+    /// like the output.
+    pub fn with_closure(mut self, closure: &'a ClosureFiles) -> Result<Self> {
+        if closure.object(self.path).map(|object| &object.nar_hash)
+            != Some(&self.archive.nix_nar_hash())
+        {
+            return Err(Error::InvalidPackage(
+                "import from derivation closure lacks its output",
+            ));
+        }
+        self.closure = Some(closure);
+        Ok(self)
+    }
+}
+
+/// Supplies derivation outputs to an evaluation that is waiting for them.
+///
+/// Called on the thread that started the evaluation, once for each output
+/// it reads that [super::SourceOptions::imports] does not hold. `producer`
+/// is the graph that [super::EvaluationStep::NeedsOutput] would report at
+/// that point, including the outputs read so far. The producers' graphs
+/// spend the same budget as the rest of the evaluation.
+///
+/// Bind the output to `producer` under the conditions of
+/// [ImportedOutput::from_trusted_output]. Return `None` to refuse it: the
+/// evaluation then fails with [Error::UnrealizedOutput], which
+/// `builtins.tryEval` cannot catch. The realizer keeps its own reason.
+pub trait OutputRealizer<'a> {
+    fn realize(&self, producer: &FlakeClosure) -> Option<ImportedOutput<'a>>;
+}
+
+/// [OutputRealizer::realize] as the evaluator's own thread sees it.
+pub(crate) type Realize<'a> = &'a dyn Fn(FlakeClosure) -> Option<ImportedOutput<'a>>;
+
+/// Run one evaluation on a worker, as [on_worker] does, and answer its
+/// requests for outputs on this thread. Realizers can so use state that
+/// must not leave the caller's thread.
+pub(crate) fn on_worker_realizing<'i, T: Send>(
+    limits: &Limits,
+    realizer: Option<&dyn OutputRealizer<'i>>,
+    run: impl for<'r> FnOnce(
+        Option<&'r dyn Fn(FlakeClosure) -> Option<ImportedOutput<'i>>>,
+    ) -> Result<T>
+    + Send,
+) -> Result<T> {
+    let Some(realizer) = realizer else {
+        return on_worker(limits, || run(None), || ());
+    };
+    let (ask, asked) = mpsc::channel::<FlakeClosure>();
+    let (answer, answered) = mpsc::channel();
+    on_worker(
+        limits,
+        move || {
+            run(Some(&|producer| {
+                ask.send(producer).ok()?;
+                answered.recv().ok()?
+            }))
+        },
+        // Ends when the worker drops its sender. If the realizer panics,
+        // dropping `answer` makes the worker stop.
+        move || {
+            for producer in asked {
+                if answer.send(realizer.realize(&producer)).is_err() {
+                    break;
+                }
+            }
+        },
+    )
 }
 
 /// A checked output identity. Keeping the identity between evaluations
@@ -63,6 +141,7 @@ pub struct ImportRequest {
     drv: String,
     name: String,
     path: String,
+    references: Arc<References>,
 }
 
 impl ImportRequest {
@@ -74,7 +153,19 @@ impl ImportRequest {
             drv: drv.into(),
             name: name.into(),
             path: path.into(),
+            references: Arc::default(),
         })
+    }
+
+    /// Supply the output's references to every later [Self::bind_trusted],
+    /// under the conditions of [ImportedOutput::with_references]. They are
+    /// checked only once.
+    pub fn with_references<R: AsRef<str>>(
+        mut self,
+        references: impl IntoIterator<Item = R>,
+    ) -> Result<Self> {
+        self.references = Arc::new(References::new(references)?);
+        Ok(self)
     }
 
     /// Supply the authenticated original output for this request. The
@@ -85,30 +176,10 @@ impl ImportRequest {
             name: &self.name,
             path: &self.path,
             archive,
-            references: None,
+            references: Arc::clone(&self.references),
+            closure: None,
         }
     }
-}
-
-pub(crate) fn is_nix32_byte(byte: u8) -> bool {
-    matches!(byte, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
-}
-
-pub(crate) fn store_path_hash(path: &str) -> Option<[u8; 32]> {
-    let base = path.strip_prefix("/nix/store/")?;
-    let (hash, name) = base.split_once('-')?;
-    if hash.len() != 32
-        || !hash.bytes().all(is_nix32_byte)
-        || name.is_empty()
-        || name.len() > 211
-        || matches!(name, "." | "..")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
-    {
-        return None;
-    }
-    hash.as_bytes().try_into().ok()
 }
 
 fn check_output<'a>(producer: &'a FlakeClosure, path: &str) -> Result<(&'a str, &'a str)> {

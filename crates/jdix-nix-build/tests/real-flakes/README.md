@@ -141,30 +141,44 @@ python3 -I $tool/report.py "$data/results-ifd"   # the same for --ifd
 
 Files:
 
-- `tool.rs`, `realize.rs`, `develop.rs` and `develop_local.rs`: the native side, built by `build.sh` as the
-  `real-flakes` scratch binary. The entry point is not named `main.rs`, so
-  Cargo does not pick it up as an integration test of this crate.
+- `tool.rs`, `realize.rs`, `develop.rs`, `develop_local.rs` and
+  `go_approvals.rs`: the native side, built by `build.sh` as the `real-flakes`
+  scratch binary. The entry point is not named `main.rs`, so Cargo does not
+  pick it up as an integration test of this crate.
 - `run.py`: the driver for both evaluators and for `--realize`.
 - `report.py`: renders the tables.
 - `prepare.sh`: fetches the projects and inputs.
 - `cohort.tsv`: the frozen project list and commits: id, repository,
   commit, ecosystem, flake styles and why it was picked.
 - `go-sums.tsv`: reviewed root `go.sum` SHA-256 digests for the frozen Go
-  projects. `realize` and `develop-local` pass the matching digest to
-  `LocalFlake::reviewed_go_modules` to grant `PlanOptions::with_public_go_proxy`
-  (and on Linux use `GoVendorPackage` for qualifying direct `goModules`
-  packages), measuring what a consenting user gets.
+  projects and for discovery projects outside `cohort.tsv`. `realize` and
+  `develop-local` pass the matching digest to `LocalFlake::reviewed_go_modules`
+  to grant `PlanOptions::with_public_go_proxy` (and on Linux use
+  `GoVendorPackage` for qualifying direct `goModules` packages), measuring what
+  a consenting user gets.
+- `go-modules.tsv`: reviewed Go modules that a project in `go-sums.tsv`
+  builds without listing them in its root `go.sum`, such as the modules of a
+  flake input. Each row extends the approval of its own project and commit
+  only. A malformed or duplicate row in either table, or a module row without
+  a matching `go-sums.tsv` row, is an error for every project. Merging a row
+  is the approval. Write and review rows by hand, and never fill a table from a
+  checkout. A project in neither table runs without approval.
 - `scoreboard.py`, `selections.tsv`, [SCOREBOARD.md](SCOREBOARD.md) (Linux),
   [SCOREBOARD-darwin.md](SCOREBOARD-darwin.md) (a 20-project
   aarch64-darwin subset) and `regressions.tsv`: the per-selection
   scoreboard; see below.
 
 `prepare.sh` writes `git/<id>` (a shallow clone of exactly the recorded
-commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z`),
+commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z --recurse-submodules`),
 `git/<id>.meta` (commit and committer time) and `nars/` (every locked
 input, verified against its `narHash`). It installs no Git hooks, sends no
-credentials and makes HTTPS requests only. `run.py --only 05 20` limits a run
-to some projects. `report.py RESULTS BASELINE` marks the rows whose verdict
+credentials and makes HTTPS requests only. It checks out submodules only for
+a flake that sets `inputs.self.submodules = true`. Those come over HTTPS from any
+host that the project's `.gitmodules` files name, so run it only where such
+requests cannot reach a private service. In such a checkout it turns
+off the conversions that `.gitattributes` asks for (`eol`, `ident`, `filter` and
+`working-tree-encoding`), because Nix then reads every file as Git stores it.
+`run.py --only 05 20` limits a run to some projects. `report.py RESULTS BASELINE` marks the rows whose verdict
 changed.
 
 ## Scoreboard

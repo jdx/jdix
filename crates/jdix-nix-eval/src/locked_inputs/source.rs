@@ -17,13 +17,26 @@ pub enum Forge {
     GithubTarball,
     /// An immutable nixpkgs-weekly release from api.flakehub.com.
     FlakeHub,
+    /// An immutable link that a server gave for a movable archive, on any
+    /// other HTTPS host. The corresponding download location is
+    /// [super::Location::Tarball].
+    Tarball,
     /// An immutable cached source identified by its verified NAR alone.
     CachedPath,
     /// A raw, non-flake JSON file on GitHub.
     GithubFile,
+    /// A non-flake file at any other HTTPS URL. The NAR hash alone pins it.
+    File,
+    /// The null device as a non-flake file, always empty. Never open it.
+    EmptyFile,
 }
 
 impl Forge {
+    /// Whether the source is one regular file rather than a tree.
+    pub fn is_file(self) -> bool {
+        matches!(self, Self::GithubFile | Self::File | Self::EmptyFile)
+    }
+
     pub(super) fn valid_owner(self, owner: &str) -> bool {
         match self {
             Self::Github => component(owner),
@@ -37,8 +50,11 @@ impl Forge {
             | Self::NixosReleases
             | Self::GithubTarball
             | Self::FlakeHub
+            | Self::Tarball
             | Self::CachedPath
-            | Self::GithubFile => false, // Release paths have their own grammar.
+            | Self::GithubFile
+            | Self::File
+            | Self::EmptyFile => false, // Release paths have their own grammar.
         }
     }
 }
@@ -57,6 +73,10 @@ pub(super) fn github_owner(owner: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub forge: Forge,
+    /// The literal GitLab host from the lock, or `None` when the lock has none.
+    /// Always `None` for other sources. As in Nix, an explicit `gitlab.com`
+    /// is not the same declaration as an omitted host.
+    pub host: Option<String>,
     /// GitLab subgroup separators stay percent-encoded as supplied by the lock.
     /// For NixOS releases, the channel. For FlakeHub, the organization.
     /// For a cached store path, the indirect registry ID.
@@ -66,14 +86,20 @@ pub struct Source {
     /// organization, without the query Nix may add. For a cached
     /// store path, the logical store identity. Never open this path.
     /// For raw GitHub files, the exact URL path after the owner.
-    /// For [Forge::Git], the literal repository URL from the lock.
+    /// For [Forge::File], the literal URL from the lock.
+    /// For the null device, the literal `file:` URL from the lock.
+    /// For [Forge::Tarball], the literal URL from the lock.
+    /// For [Forge::Git], the repository URL from the lock, without a `?dir=`
+    /// that repeats `dir`.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
-    /// for raw files, cached paths and release tarballs without a revision.
+    /// for files, cached paths and tarballs without a revision.
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
     pub nar_hash: String,
+    /// The directory of the flake below the source, exactly as the lock spells
+    /// it. Nix keeps that spelling in `outPath`. See [Source::directory].
     pub dir: Option<String>,
     pub last_modified: Option<u64>,
     pub rev_count: Option<u64>,
@@ -84,6 +110,7 @@ impl Source {
     #[cfg(feature = "verified-sources")]
     pub(crate) fn is_github_tree(&self) -> bool {
         self.forge == Forge::Github
+            && self.host.is_none()
             && github_owner(&self.owner)
             && self.repo.len() <= 100
             && component(&self.repo)
@@ -92,6 +119,13 @@ impl Source {
             && self.last_modified.is_some_and(|t| i64::try_from(t).is_ok())
             && self.dir.is_none()
             && self.rev_count.is_none()
+    }
+
+    /// The normalized path of the flake below the source, empty for its root.
+    pub fn directory(&self) -> String {
+        // A source without a valid directory cannot be parsed from a lock.
+        let dir = self.dir.as_deref().unwrap_or_default();
+        flake_directory(dir).unwrap_or_else(|| dir.into())
     }
 
     pub(super) fn parse(id: &str, node: &wire::Node) -> Result<Self, Error> {
@@ -128,11 +162,14 @@ impl Source {
             _ => return Err(unsupported()),
         };
         // Do not discard fetcher options that can change the source tree.
-        if attrs.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "type" | "owner" | "repo" | "rev" | "narHash" | "dir" | "lastModified" | "revCount"
-            )
+        // Only GitLab pins carry their host. A GitHub or SourceHut pin is
+        // identified by its owner, repository and revision on the default host.
+        if attrs.keys().any(|key| match key.as_str() {
+            "type" | "owner" | "repo" | "rev" | "narHash" | "dir" | "lastModified" | "revCount" => {
+                false
+            }
+            "host" => forge != Forge::Gitlab,
+            _ => true,
         }) {
             return Err(unsupported());
         }
@@ -144,16 +181,19 @@ impl Source {
         let rev = text("rev")?;
         let nar_hash = text("narHash")?;
         let dir = attrs.get("dir").map(|_| text("dir")).transpose()?;
+        let host = attrs.get("host").map(|_| text("host")).transpose()?;
         if !forge.valid_owner(owner)
             || !component(repo)
             || !revision(rev)
             || !sha256_sri(nar_hash)
             || dir.is_some_and(|path| !subdirectory(path))
+            || host.is_some_and(|host| !super::fetch::hostname(host))
         {
             return Err(invalid());
         }
         Ok(Self {
             forge,
+            host: host.map(String::from),
             owner: owner.into(),
             repo: repo.into(),
             rev: rev.into(),
@@ -180,8 +220,28 @@ pub(super) fn revision(rev: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Normalize the directory in a flake reference, as in `?dir=/flakes/tool`.
+///
+/// Nix 2.36 reads it below the source even with a leading slash, and ignores
+/// empty and `.` components. This refuses every `..`, also one that would stay
+/// inside the source, and the empty string.
+pub fn flake_directory(dir: &str) -> Option<String> {
+    if dir.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in dir.split('/') {
+        match part {
+            "" | "." => {}
+            part if component(part) => parts.push(part),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
 pub(super) fn subdirectory(path: &str) -> bool {
-    path.split('/').all(component)
+    flake_directory(path).is_some()
 }
 
 pub(crate) fn sha256_sri(hash: &str) -> bool {

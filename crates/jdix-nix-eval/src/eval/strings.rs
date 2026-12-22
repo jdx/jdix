@@ -331,12 +331,30 @@ impl<'a> Eval<'a> {
                 // filtered copy at <hash>-<name>. Copying either root keeps
                 // that complete basename, unlike the first import of a
                 // standalone archive named "source".
-                let flake_root = path.is_empty()
-                    && (self.identities.records.is_some()
-                        || self
-                            .imports
-                            .as_ref()
-                            .is_some_and(|i| i.bundle.filtered_copy(tree).is_some()));
+                let flake_root = path.is_empty() && self.copy_keeps_root_name(tree);
+                let source_error = |err: std::io::Error| match err.kind() {
+                    ErrorKind::QuotaExceeded => Error::Limit,
+                    ErrorKind::NotFound => Error::MissingSource(path.clone()),
+                    _ => Error::InvalidSourcePath,
+                };
+                let basename = path.rsplit('/').next().unwrap_or_default();
+                // A directory inside a filtered view, exported on its own.
+                if let Some((copied, copy)) = self
+                    .copy_view_directory(tree, &path, false, basename)
+                    .map_err(source_error)?
+                {
+                    output.push_str(&copied);
+                    let deps = output.context.dependencies(copied.into());
+                    deps.path = true;
+                    // As below, never replace an ordinary grant.
+                    if self.identities.records.is_some()
+                        && (deps.archive_copy.is_none()
+                            || self.restricted_grant(&deps.archive_copy))
+                    {
+                        deps.archive_copy = Some(super::context::ArchiveCopy::Filtered(copy));
+                    }
+                    return Ok(());
+                }
                 let charge = |bytes| {
                     self.charge(bytes + 32)
                         .map_err(|_| ErrorKind::QuotaExceeded.into())
@@ -347,11 +365,7 @@ impl<'a> Eval<'a> {
                 } else {
                     source.copied_path_metered(&path, charge)
                 }
-                .map_err(|err| match err.kind() {
-                    ErrorKind::QuotaExceeded => Error::Limit,
-                    ErrorKind::NotFound => Error::MissingSource(path.clone()),
-                    _ => Error::InvalidSourcePath,
-                })?;
+                .map_err(source_error)?;
                 let bundle = self
                     .imports
                     .as_ref()
@@ -373,8 +387,13 @@ impl<'a> Eval<'a> {
                     // An identical copy may come from the project or a locked
                     // input as well as from a temporary generated archive.
                     // Track both independently of which was forced first.
-                    if !imported && bundle.has_imports() {
-                        self.charge(128 + copied.len())?;
+                    if !imported && (bundle.has_imports() || bundle.realizes()) {
+                        let units = 128 + copied.len();
+                        if bundle.has_imports() {
+                            self.charge(units)?;
+                        } else {
+                            self.identities.uncharged_copies += units;
+                        }
                         self.identities.persistent_copies.insert(copied.clone());
                     }
                     // A filtered view of a locked input is neither, but the
@@ -451,7 +470,7 @@ impl<'a> Eval<'a> {
             "hashFile algorithm",
         )?;
         let bytes = self.source_bytes(value, depth, "hashFile requires a source path")?;
-        Ok(Head::String(digest(bytes).into()))
+        Ok(Head::String(digest(&bytes).into()))
     }
 
     #[cfg(feature = "verified-sources")]

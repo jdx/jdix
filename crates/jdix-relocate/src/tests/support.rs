@@ -77,6 +77,59 @@ pub fn elf(interp: &str, runpath: &str) -> Vec<u8> {
     bytes
 }
 
+/// Like [elf], but ELF32 for EM_386, whose headers and dynamic entries have
+/// 4-byte words and whose program headers keep their flags after the sizes.
+pub fn elf32(interp: &str, runpath: &str) -> Vec<u8> {
+    const BASE: u32 = 0x0804_8000;
+    const INTERP: u32 = 0x200;
+    const STRTAB: u32 = 0x300;
+    const DYNAMIC: u32 = 0x380;
+    const FILE_SIZE: u32 = 0x400;
+
+    let interp_len = interp.len() as u32 + 1;
+    let strings = [b"\0", runpath.as_bytes(), b"\0"].concat();
+
+    let mut bytes = vec![0; FILE_SIZE as usize];
+    bytes[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    put_u16(&mut bytes, 16, 3); // ET_DYN
+    put_u16(&mut bytes, 18, 3); // EM_386
+    put_u32(&mut bytes, 20, 1); // EV_CURRENT
+    put_u32(&mut bytes, 24, BASE + INTERP); // e_entry
+    put_u32(&mut bytes, 28, 52); // e_phoff
+    put_u16(&mut bytes, 40, 52); // e_ehsize
+    put_u16(&mut bytes, 42, 32); // e_phentsize
+    put_u16(&mut bytes, 44, 3); // e_phnum
+
+    // Type, offset, size and flags of PT_LOAD, PT_INTERP and PT_DYNAMIC.
+    let segments = [
+        (1, 0, FILE_SIZE, 5),
+        (3, INTERP, interp_len, 4),
+        (2, DYNAMIC, 32, 4),
+    ];
+    for (i, (kind, offset, size, flags)) in segments.into_iter().enumerate() {
+        let (vaddr, align) = (BASE + offset, 4);
+        let words = [kind, offset, vaddr, vaddr, size, size, flags, align];
+        for (j, word) in words.into_iter().enumerate() {
+            put_u32(&mut bytes, 52 + i * 32 + j * 4, word);
+        }
+    }
+
+    let (at, table) = (INTERP as usize, STRTAB as usize);
+    bytes[at..at + interp.len()].copy_from_slice(interp.as_bytes());
+    bytes[table..table + strings.len()].copy_from_slice(&strings);
+    let entries = [
+        (5, BASE + STRTAB),         // DT_STRTAB
+        (10, strings.len() as u32), // DT_STRSZ
+        (29, 1),                    // DT_RUNPATH
+        (0, 0),                     // DT_NULL
+    ];
+    for (i, (tag, value)) in entries.into_iter().enumerate() {
+        put_u32(&mut bytes, DYNAMIC as usize + i * 8, tag);
+        put_u32(&mut bytes, DYNAMIC as usize + i * 8 + 4, value);
+    }
+    bytes
+}
+
 /// Builds synthetic thin little-endian arm64 Mach-O data for rewrite tests.
 pub fn macho(dylib: &str, rpath: &str) -> Vec<u8> {
     const HEADER_SIZE: usize = 32;

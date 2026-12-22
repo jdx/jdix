@@ -13,11 +13,12 @@ const URL: &str = "https://github.com/example/grammars";
 // The derivation of `shallow_git_commits_fetch_like_an_explicit_grant`.
 const DRV: &str = "/nix/store/w15gjkyg93cwgqys1q187fxgg9akl6v8-grammar-4.2.0+86d69d5.drv";
 
-fn git(nar_hash: Option<&str>) -> LockedFetch {
+fn git(submodules: bool, nar_hash: Option<&str>) -> LockedFetch {
     LockedFetch::Git {
         url: URL.into(),
         rev: REV.into(),
         nar_hash: nar_hash.map(Into::into),
+        submodules,
     }
 }
 
@@ -56,12 +57,15 @@ fn full_revisions_fetch_the_tree_of_a_pinned_git_fetch_tree() {
             false,
             Some(HASH),
         ),
+        // Nix gives the URL of a repository page the same source.
+        (format!(r#"url = "{URL}/"; rev = "{REV}";"#), false, None),
+        (format!(r#"url = "{URL}//"; rev = "{REV}";"#), false, None),
     ] {
         let fetcher = Fetcher::new();
         let found = evaluate(Some(&fetcher), &expect(&args, submodules)).unwrap();
         assert_eq!(found.drv_path, DRV, "{args}");
         assert_eq!(found.sources, [SOURCE.to_owned()].into());
-        assert_eq!(fetcher.calls(), [git(hash)]);
+        assert_eq!(fetcher.calls(), [git(submodules, hash)]);
     }
 }
 
@@ -129,6 +133,9 @@ fn requests_nix_would_answer_differently_fail_closed_without_fetching() {
         format!("{base} revCount = 1;"),
         format!(r#"{base} narHash = "wrong";"#),
         base.replace("github.com", "example.com"),
+        base.replace(URL, "https://example.com/example/grammars/"),
+        base.replace(URL, "https://github.com/example/"),
+        base.replace(URL, &format!("{URL}/tree/")),
         base.replace("https://", "http://"),
         base.replace("https://", "https://user@"),
         base.replace(REV, &REV[..7]),
@@ -145,9 +152,72 @@ fn requests_nix_would_answer_differently_fail_closed_without_fetching() {
 }
 
 #[test]
-fn export_ignore_attributes_and_submodules_fail_closed() {
-    // Nix 2.36.0 drops export-ignore paths unless submodules are fetched,
-    // never applies export-subst, and includes each submodule's tree.
+fn an_unsupported_host_is_named_as_the_reason() {
+    let fetcher = Fetcher::new();
+    let reason_with = |call: &str, url: &str, rev: &str, extra: &str| {
+        let args = format!(r#"url = "{url}"; rev = "{rev}"; {extra}"#);
+        let expr = match call {
+            "fetchGit" => format!("builtins.fetchGit {{ {args} }}"),
+            _ => format!(
+                r#"builtins.fetchTree {{ type = "git"; ref = "HEAD"; shallow = true; {args} }}"#
+            ),
+        };
+        evaluate(Some(&fetcher), &expr)
+            .unwrap_err()
+            .root()
+            .to_string()
+    };
+    let reason = |call: &str, url: &str, rev: &str| reason_with(call, url, rev, "");
+    for (call, other) in [
+        (
+            "fetchGit",
+            "builtins.fetchGit expects an HTTPS URL and a full revision",
+        ),
+        (
+            "fetchTree",
+            "builtins.fetchTree expects a pinned GitHub or shallow Git request",
+        ),
+    ] {
+        let url = "https://example.com/example/grammars";
+        let err = reason_with(call, url, REV, r#"narHash = "wrong";"#);
+        assert!(err.contains(other), "{err}");
+        for url in [
+            "https://example.com/example/grammars",
+            "https://example.com/grammars.git",
+            "https://github.com.example.com/example/grammars",
+            "https://example.com:8443/example/grammars",
+            "https://example.com?example/grammars",
+        ] {
+            let err = reason(call, url, REV);
+            assert!(err.contains("from a host other than github.com"), "{err}");
+            // The URL can hold private locations, so it is not repeated.
+            assert!(!err.contains("example"), "{err}");
+        }
+        // These are refused for another reason than their host.
+        for (url, rev) in [
+            (URL, &REV[..7]),
+            ("https://github.com/example", REV),
+            ("https://example.com/example/grammars", &REV[..7]),
+            ("https://example.com/example/grammars", &"0".repeat(40)),
+            ("https://user@github.com/example/grammars", REV),
+            ("https://user:a/b@github.com/example/grammars", REV),
+            ("https://github.com:8443/example/grammars", REV),
+            ("https://github.com?example/grammars", REV),
+            ("https://github.com#example/grammars", REV),
+            ("https://GitHub.com/example/grammars", REV),
+            ("http://example.com/example/grammars", REV),
+        ] {
+            let err = reason(call, url, rev);
+            assert!(err.contains(other), "{url}: {err}");
+        }
+    }
+    assert!(fetcher.calls().is_empty());
+}
+
+#[test]
+fn export_ignore_attributes_fail_closed() {
+    // Nix 2.36.0 drops export-ignore paths unless submodules are fetched
+    // and never applies export-subst.
     let json = r#"{"metadata":{"version":"4.2.0"}}"#;
     let served = |files: &[(&str, &str)]| {
         let tree = archive(files);
@@ -222,10 +292,85 @@ fn export_ignore_attributes_and_submodules_fail_closed() {
         let fetcher = served(&[("tree-sitter.json", json), (".gitattributes", attributes)]);
         fetch(&fetcher, &base).unwrap();
     }
-    let fetcher = served(&[("tree-sitter.json", json), (".gitmodules", "")]);
-    fetch(&fetcher, &base).unwrap();
-    let err = fetch(&fetcher, &format!("{base} submodules = true;")).unwrap_err();
+}
+
+#[test]
+fn submodules_come_from_a_fetcher_and_never_from_a_grant() {
+    let files = archive(&[
+        ("tree-sitter.json", r#"{"metadata":{"version":"4.2.0"}}"#),
+        (".gitmodules", "[submodule \"sub\"]\n"),
+        ("sub/file", "expanded"),
+    ]);
+    let hash = files.hash.clone();
+    let fetcher = Fetcher {
+        nar: files.nar.clone(),
+        hash: files.hash,
+        ..Fetcher::new()
+    };
+    let expr = |submodules: bool, extra: &str| {
+        format!(
+            r#"let src = builtins.fetchGit {{
+                url = "{URL}"; rev = "{REV}"; submodules = {submodules}; {extra}
+            }}; in
+            assert src.submodules == {submodules};
+            assert builtins.readFile "${{src}}/sub/file" == "expanded";
+            src"#
+        )
+    };
+    // The two trees of one commit are separate requests, even when nothing
+    // but `submodules` tells them apart.
+    for (extra, nar_hash) in [
+        (String::new(), None),
+        (format!(r#"narHash = "{hash}";"#), Some(&*hash)),
+    ] {
+        let fetcher = Fetcher {
+            nar: files.nar.clone(),
+            hash: hash.clone(),
+            ..Fetcher::new()
+        };
+        let both = format!(
+            "builtins.seq ({}) ({})",
+            expr(false, ""),
+            expr(true, &extra)
+        );
+        evaluate(Some(&fetcher), &both).unwrap();
+        assert_eq!(fetcher.calls(), [git(false, None), git(true, nar_hash)]);
+    }
+
+    // A grant covers the tree without its submodules only.
+    let archive = LargeSource::verify(&files.nar, &hash).unwrap();
+    let mut pin = pin(URL);
+    pin.nar_hash = hash;
+    let tree = || FetchTree::from_trusted_shallow_git(&pin, &archive).unwrap();
+    external::evaluate(&[tree()], &expr(false, "")).unwrap();
+    let err = external::evaluate(&[tree()], &expr(true, "")).unwrap_err();
     assert!(err.to_string().contains("submodules"), "{err}");
+    let fetcher = Fetcher {
+        calls: Default::default(),
+        ..fetcher
+    };
+    external::evaluate_with(&[tree()], Some(&fetcher), &expr(true, "")).unwrap();
+    assert_eq!(fetcher.calls(), [git(true, None)]);
+}
+
+#[test]
+fn a_grant_without_submodules_serves_a_request_for_them_despite_a_fetcher() {
+    let files = grammar();
+    let archive = LargeSource::verify(&files.nar, HASH).unwrap();
+    let pin = pin(URL);
+    let tree = || FetchTree::from_trusted_shallow_git(&pin, &archive).unwrap();
+    let args = format!(r#"url = "{URL}"; rev = "{REV}"; allRefs = true; submodules = true;"#);
+    let offline = Fetcher {
+        fail: true,
+        ..Fetcher::new()
+    };
+    let expr = expect(&args, true);
+    let found = external::evaluate_with(&[tree()], Some(&offline), &expr).unwrap();
+    assert_eq!(found.drv_path, DRV);
+    assert_eq!(offline.calls(), []);
+    // Without the grant, the same request needs the fetcher.
+    external::evaluate_with(&[], Some(&offline), &expr).unwrap_err();
+    assert_eq!(offline.calls(), [git(true, None)]);
 }
 
 #[test]
@@ -244,7 +389,7 @@ fn names_follow_nix_store_paths() {
     let invalid = format!(r#"builtins.fetchGit {{ url = "{URL}"; rev = "{REV}"; name = "a b"; }}"#);
     let err = evaluate(Some(&fetcher), &invalid).unwrap_err();
     assert!(matches!(err.root(), Error::Fetch(_)), "{err}");
-    assert_eq!(fetcher.calls(), [git(None)]);
+    assert_eq!(fetcher.calls(), [git(false, None)]);
 }
 
 #[test]

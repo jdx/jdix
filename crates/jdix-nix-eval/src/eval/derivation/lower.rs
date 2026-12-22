@@ -10,6 +10,9 @@ use std::rc::Rc;
 
 mod deep;
 
+/// An all-zero SHA-512 digest in hexadecimal. Shorter digests are prefixes.
+const ZERO_HEX: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
 // Cache only the identities needed by dependents, never the full ATerm.
 struct Computed {
     drv_path: String,
@@ -30,6 +33,10 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) generated_texts: BTreeMap<String, crate::verified::GeneratedText>,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) persistent_copies: BTreeSet<String>,
+    /// Units for the persistent copies recorded before the first imported
+    /// output. Only an evaluation that reads one pays them.
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) uncharged_copies: usize,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) copied_subpaths: BTreeMap<String, (crate::bundle::TreeId, String)>,
     /// Copied paths that some tree other than a locked input recorded. Only
@@ -72,6 +79,7 @@ impl Identities {
 
 /// Defer constructing JSON objects for the environment, outputs and input
 /// edges until closure traversal, after the evaluator heap has been released.
+#[derive(Clone)]
 pub(in crate::eval) struct Recorded {
     name: String,
     system: String,
@@ -91,6 +99,11 @@ fn bare(path: &str) -> &str {
 }
 
 impl Recorded {
+    /// The size of its ATerm, which holds every other field.
+    pub(in crate::eval) fn size(&self) -> usize {
+        self.aterm.len()
+    }
+
     pub(in crate::eval) fn finish(
         self,
         pending: &mut Vec<String>,
@@ -300,6 +313,8 @@ impl<'a> Eval<'a> {
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::String(_),
                 ) => {}
+                // Null becomes the empty string here, as for any variable.
+                ("outputHash", Head::Null) if !structured => {}
                 (
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::ByteString(_, None),
@@ -394,42 +409,19 @@ impl<'a> Eval<'a> {
         let mode = env.get("outputHashMode").map(String::as_str);
         let structured = structured.then_some(json);
         if let Some(hash) = env.get("outputHash") {
-            // Nix skips only '\n' on unpadded SRI hashes (for example devbox's
-            // trailing '\n'), and on padded SRI hashes accepts trailing ASCII
-            // whitespace as well as one extra '=' in SHA-256 SRI (for example
-            // nixpkgs' Python 3.13.16) or single '=' padding on 2-pad SHA-512/MD5
-            // SRI (for example nixpkgs' ghostscript-10.02.1). Keep the original
-            // spelling in the recipe. Only the output digest uses the canonical
-            // form.
-            let digest = if hash.starts_with("sha256-")
-                || hash.starts_with("sha512-")
-                || hash.starts_with("sha1-")
-                || hash.starts_with("md5-")
-            {
-                let trimmed = hash.trim_end_matches(|c: char| c.is_ascii_whitespace());
-                if trimmed.ends_with('=') {
-                    trimmed
-                } else {
-                    hash.trim_end_matches('\n')
-                }
-            } else {
-                hash.as_str()
+            // Nix reads an empty hash with an explicit algorithm as that
+            // algorithm's all-zero digest, for example an unfilled `mvnHash`.
+            // The recipe keeps the empty string, and since no real output has
+            // that digest, realizing the derivation still fails.
+            let digest = match (hash.as_str(), algo) {
+                ("", Some("sha256")) => &ZERO_HEX[..64],
+                ("", Some("sha1")) => &ZERO_HEX[..40],
+                ("", Some("sha512")) => ZERO_HEX,
+                ("", Some("md5")) => &ZERO_HEX[..32],
+                (hash, _) => hash,
             };
-            let digest = digest
-                .strip_suffix('=')
-                .filter(|s| {
-                    (s.starts_with("sha256-")
-                        && s.len() == "sha256-".len() + 44
-                        && s.ends_with('='))
-                        || (s.starts_with("sha512-")
-                            && s.len() == "sha512-".len() + 86
-                            && !s.ends_with('='))
-                        || (s.starts_with("md5-")
-                            && s.len() == "md5-".len() + 22
-                            && !s.ends_with('='))
-                })
-                .unwrap_or(digest);
-            let hash = FixedHash::parse(digest, algo, mode)
+            // The recipe keeps the original spelling here too.
+            let hash = FixedHash::parse_output_hash(digest, algo, mode)
                 .map_err(|_| Error::Unsupported("invalid or unsupported output hash"))?;
             let fixed = recipe
                 .compute_fixed(hash)

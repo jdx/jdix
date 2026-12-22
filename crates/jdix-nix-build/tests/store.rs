@@ -17,6 +17,8 @@ mod multi;
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
 const DATA: &str = "/nix/store/33333333333333333333333333333333-data";
+/// `builtins.placeholder "out"` in official Nix 2.36.
+const OUT_PLACEHOLDER: &str = "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9";
 const DRV: &str = "44444444444444444444444444444444-answer.drv";
 const OUT: &str = "/nix/store/55555555555555555555555555555555-answer";
 const BUSYBOX_DRV: &str = "66666666666666666666666666666666-busybox.drv";
@@ -40,8 +42,8 @@ $bin/ln -s "$data" "$out/share/data"
 printf '#!%s/sh\necho hello\n' "$bin" > "$out/bin/hello"
 $bin/chmod +x "$out/bin/hello"
 printf '%s\n' "$out" > "$out/share/self"
+printf '%s\n' "$flags" > "$out/share/flags"
 printf '%s\n' "$NIX_STORE/${suffix-}" > "$out/share/extra"
-printf '%s\n' "$prefix" > "$out/share/prefix"
 {
   printf '%s\n' "$HOME" "$NIX_BUILD_TOP" "$TMPDIR" "$NIX_STORE" "$PWD" "$PATH"
   $bin/id -un
@@ -49,6 +51,7 @@ printf '%s\n' "$prefix" > "$out/share/prefix"
   $bin/id -g
   $bin/hostname
   /bin/sh -c 'echo sandbox-sh'
+  if test -e "$HOME"; then echo home; else echo no-home; fi
 } > "$out/share/env"
 "#;
 
@@ -68,7 +71,7 @@ fn inputs(objects: &Path, shell: &[u8]) -> StoreInputs {
     fs::create_dir_all(busybox.join("bin")).unwrap();
     fs::write(busybox.join("bin/sh"), shell).unwrap();
     fs::set_permissions(busybox.join("bin/sh"), fs::Permissions::from_mode(0o555)).unwrap();
-    for applet in ["mkdir", "ln", "chmod", "id", "hostname"] {
+    for applet in ["mkdir", "ln", "chmod", "id", "hostname", "uname"] {
         symlink("sh", busybox.join("bin").join(applet)).unwrap();
     }
     let builder = name(BUILDER).join("file");
@@ -109,8 +112,7 @@ fn document(extra: Option<&str>) -> Value {
         "outputs": "out",
         "out": OUT,
         "data": DATA,
-        // `builtins.placeholder "out"`, resolved when the build starts.
-        "prefix": "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9/bin",
+        "flags": format!("-L{OUT_PLACEHOLDER}/lib:{OUT_PLACEHOLDER}"),
     });
     if let Some(suffix) = extra {
         env["suffix"] = json!(suffix);
@@ -191,11 +193,11 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(read("share/ref"), format!("{DATA}/value\n"));
     assert_eq!(read("share/value"), "42\n");
     assert_eq!(read("share/self"), format!("{OUT}\n"));
-    assert_eq!(read("share/prefix"), format!("{OUT}/bin\n"));
+    assert_eq!(read("share/flags"), format!("-L{OUT}/lib:{OUT}\n"));
     assert_eq!(
         read("share/env"),
         "/homeless-shelter\n/build\n/build\n/nix/store\n/build\n/path-not-set\n\
-         nixbld\n1000\n100\nlocalhost\nsandbox-sh\n"
+         nixbld\n1000\n100\nlocalhost\nsandbox-sh\nno-home\n"
     );
     assert_eq!(
         fs::read_link(tree.join("share/data")).unwrap(),
@@ -271,17 +273,220 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(dangling.as_os_str().len(), foreign.len());
     assert!(dangling.starts_with(&prefix) && dangling.symlink_metadata().is_err());
 
-    // An input's hash with another name is a reference to Nix that
-    // relocation cannot map. It fails the build and frees its directory.
-    let before = builds.read_dir().unwrap().count();
+    // An input's hash with another name references that input, as in Nix.
+    // The path itself names no object, so it is listed as dangling too.
+    // The output references that input anyway, so only the graph test
+    // `an_input_hash_under_another_name_references_the_input` proves the first.
     let renamed = format!("{}-other", &DATA[11..43]);
-    match build(&builds, &inputs, Some(&renamed)) {
-        Err(BuildError::Reference { reference, .. }) => {
-            assert_eq!(reference, format!("/nix/store/{renamed}"));
-        }
-        other => panic!("expected a reference error, got {other:?}"),
+    let output = build(&builds, &inputs, Some(&renamed)).unwrap();
+    assert_eq!(
+        output.dangling,
+        BTreeSet::from([format!("/nix/store/{renamed}")])
+    );
+    assert_eq!(output.object.references, expected);
+}
+
+fn for_system(system: &str) -> Vec<u8> {
+    let mut job = document(None);
+    let drv = &mut job["derivations"][DRV];
+    drv["system"] = json!(system);
+    drv["env"]["system"] = json!(system);
+    drv["builder"] = json!(format!("{BUSYBOX}/bin/sh"));
+    drv["env"]["builder"] = drv["builder"].clone();
+    drv["args"] = json!([
+        "-c",
+        format!(
+            "{BUSYBOX}/bin/uname -m > $out; while read -r x; do echo $x; done \
+             < /proc/self/personality >> $out"
+        )
+    ]);
+    serde_json::to_vec(&job).unwrap()
+}
+
+#[test]
+fn only_x86_64_linux_also_builds_for_i686_linux() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let inputs = inputs(&root.join("objects"), b"not executed");
+    let plan = |system: &str| {
+        let doc: Value = serde_json::from_slice(&for_system(system)).unwrap();
+        let runtime = jdix_nix_runtime::DerivationPlan {
+            drv_path: format!("/nix/store/{DRV}"),
+            outputs: BTreeMap::from([("out".into(), OUT.into())]),
+            derivation: doc["derivations"][DRV].clone(),
+        };
+        StorePlan::from_runtime(&runtime, &root, &inputs).map(|plan| plan.recipe_id().to_owned())
+    };
+    let host = format!("{}-linux", std::env::consts::ARCH);
+    let native = plan(&host).unwrap();
+    if cfg!(target_arch = "x86_64") {
+        // The same recipe for the other system is another build.
+        assert_ne!(plan("i686-linux").unwrap(), native);
     }
-    assert_eq!(builds.read_dir().unwrap().count(), before);
+    for system in [
+        "i486-linux",
+        "i586-linux",
+        "armv7l-linux",
+        "x86_64-darwin",
+        "i686-darwin",
+        "aarch64-linux",
+        "x86_64-linux",
+        "i686-linux",
+    ] {
+        if system == host || (host == "x86_64-linux" && system == "i686-linux") {
+            continue;
+        }
+        let error = plan(system).unwrap_err().to_string();
+        assert!(error.ends_with(&format!("system {system}")), "{error}");
+    }
+}
+
+/// Recorded from Nix 2.36.0 on x86_64-linux: a builder for i686-linux sees an
+/// i686 machine and the 32-bit personality, one for x86_64-linux neither.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires Linux Bubblewrap, util-linux and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn builders_see_the_machine_of_their_system() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    for (system, expected) in [
+        ("x86_64-linux", "x86_64\n00000000\n"),
+        ("i686-linux", "i686\n00000008\n"),
+    ] {
+        let outputs = BuildGraph::from_json(&for_system(system), DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+            .unwrap();
+        let text = fs::read_to_string(&outputs["out"].object.path).unwrap();
+        assert_eq!(text, expected, "{system}");
+    }
+}
+
+/// `cp -r` of a store path leaves an output its owner can't write to, and
+/// moving a directory needs write access to it. Nix accepts any mode.
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn outputs_may_be_unwritable_or_unreadable() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let build = |script: &str| {
+        let mut job = document(None);
+        let drv = &mut job["derivations"][DRV];
+        drv["builder"] = json!(format!("{BUSYBOX}/bin/sh"));
+        drv["env"]["builder"] = drv["builder"].clone();
+        drv["args"] = json!(["-euc", format!("PATH={BUSYBOX}/bin\n{script}")]);
+        BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+    };
+    let outputs = build(
+        "mkdir -p $out/closed; echo data > $out/closed/data\n\
+         chmod 000 $out/closed/data; chmod 000 $out/closed; chmod 555 $out",
+    )
+    .unwrap();
+    let data = outputs["out"].object.path.join("closed/data");
+    assert_eq!(fs::read_to_string(data).unwrap(), "data\n");
+
+    // A missing output is still reported as one.
+    let error = build("exit 0").unwrap_err();
+    assert!(matches!(error, BuildError::Output(_)), "{error:?}");
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_derivation_home_reaches_the_builder_without_access_to_it() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let (builds, home) = (root.join("builds"), root.join("home"));
+    fs::create_dir(&builds).unwrap();
+    // It exists on the host, but not in the sandbox.
+    fs::create_dir(&home).unwrap();
+    let mut job = document(None);
+    job["derivations"][DRV]["env"]["HOME"] = json!(home);
+    let json = serde_json::to_vec(&job).unwrap();
+    let outputs = BuildGraph::from_json(&json, DRV, &builds, &inputs)
+        .unwrap()
+        .execute_trusted(&mut BuildCache::default())
+        .unwrap();
+    let env = fs::read_to_string(outputs["out"].object.path.join("share/env")).unwrap();
+    assert_eq!(env.lines().next(), home.to_str());
+    assert_eq!(env.lines().last(), Some("no-home"));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn reference_lists_of_ordinary_derivations_are_enforced() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let plan = |lists: &[(&str, &str)]| {
+        let mut doc = document(None);
+        for (list, items) in lists {
+            doc["derivations"][DRV]["env"][*list] = json!(items);
+        }
+        BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), DRV, &builds, &inputs)
+    };
+    let build = |lists: &[(&str, &str)]| {
+        plan(lists)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+    };
+
+    // The output refers to itself, which counts as a reference but not as a
+    // requisite.
+    let inputs_only = format!("{BUSYBOX} {DATA}");
+    build(&[
+        ("allowedReferences", &format!("{inputs_only}\n out ")),
+        ("allowedRequisites", &inputs_only),
+        ("disallowedReferences", BUILDER),
+        ("disallowedRequisites", "out"),
+    ])
+    .unwrap();
+    for (list, items, expected) in [
+        ("allowedReferences", "", &[BUSYBOX, DATA, OUT][..]),
+        ("allowedReferences", &inputs_only, &[OUT]),
+        ("allowedRequisites", BUSYBOX, &[DATA]),
+        ("disallowedReferences", "out", &[OUT]),
+        ("disallowedRequisites", DATA, &[DATA]),
+    ] {
+        match build(&[(list, items)]) {
+            Err(BuildError::Disallowed { output, paths }) => {
+                assert_eq!(output, OUT);
+                assert_eq!(paths, expected, "{list}");
+            }
+            other => panic!("{list}: {other:?}"),
+        }
+    }
+    // A name that can never match fails before anything is built.
+    assert!(matches!(
+        plan(&[("disallowedReferences", "dev")]),
+        Err(BuildError::Invalid(message)) if message.contains("disallowedReferences")
+    ));
 }
 
 #[test]
@@ -314,121 +519,6 @@ fn runtime_plans_do_not_depend_on_private_locations() {
     let id = plan(b"not executed", None);
     assert_eq!(plan(b"not executed", None), id);
     assert_ne!(plan(b"not executed", Some(FOREIGN)), id);
-}
-
-#[test]
-fn validates_legacy_reference_lists_before_planning_the_build() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let inputs = inputs(&root.join("objects"), b"not executed");
-    let builds = root.join("builds");
-    fs::create_dir(&builds).unwrap();
-    let mut job = document(None);
-    for (attr, value) in [
-        ("disallowedReferences", "missing-output"),
-        ("disallowedRequisites", "/tmp/elsewhere"),
-        ("allowedReferences", "missing-output"),
-        ("allowedRequisites", "/tmp/elsewhere"),
-    ] {
-        job["derivations"][DRV]["env"][attr] = json!(value);
-        let error =
-            BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs);
-        assert!(matches!(error, Err(BuildError::Invalid(message)) if message.contains(attr)));
-        job["derivations"][DRV]["env"]
-            .as_object_mut()
-            .unwrap()
-            .remove(attr);
-    }
-    for (attr, value) in [
-        ("disallowedReferences", format!("{DATA}\t out")),
-        ("allowedReferences", format!("{DATA}\t out")),
-        ("allowedReferences", String::new()),
-        ("allowedRequisites", String::new()),
-    ] {
-        let mut job = job.clone();
-        job["derivations"][DRV]["env"][attr] = json!(value);
-        BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs).unwrap();
-    }
-}
-
-#[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
-fn audits_legacy_direct_and_transitive_reference_lists() {
-    const INDIRECT: &str = "/nix/store/88888888888888888888888888888888-indirect";
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
-    let mut inputs = inputs(&root.join("objects"), &shell);
-    let indirect = root.join("objects").join(&INDIRECT[11..]);
-    fs::write(&indirect, b"indirect object").unwrap();
-    inputs
-        .objects
-        .iter_mut()
-        .find(|obj| obj.store_path == DATA)
-        .unwrap()
-        .references
-        .insert(INDIRECT.into());
-    inputs.objects.push(object(INDIRECT, indirect, &[]));
-
-    // The output refers to itself, `DATA` and `BUSYBOX`.
-    let direct = format!("{BUSYBOX} {DATA} out");
-    let closure = format!("{BUSYBOX} {DATA} {INDIRECT}");
-    for (name, attr, value, rejected) in [
-        ("direct", "disallowedReferences", DATA, vec![DATA]),
-        ("self", "disallowedReferences", "out", vec![OUT]),
-        ("indirect-only", "disallowedReferences", INDIRECT, vec![]),
-        (
-            "transitive",
-            "disallowedRequisites",
-            INDIRECT,
-            vec![INDIRECT],
-        ),
-        ("none", "allowedReferences", "", vec![BUSYBOX, DATA, OUT]),
-        ("one", "allowedReferences", DATA, vec![BUSYBOX, OUT]),
-        ("all", "allowedReferences", &direct, vec![]),
-        (
-            "no-closure",
-            "allowedRequisites",
-            "",
-            vec![BUSYBOX, DATA, INDIRECT],
-        ),
-        (
-            "direct-closure",
-            "allowedRequisites",
-            &direct,
-            vec![INDIRECT],
-        ),
-        ("closure", "allowedRequisites", &closure, vec![]),
-    ] {
-        let builds = root.join(name);
-        fs::create_dir(&builds).unwrap();
-        let mut job = document(None);
-        job["derivations"][DRV]["env"][attr] = json!(value);
-        let plan = BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs)
-            .unwrap();
-        let result = plan.execute_trusted(&mut BuildCache::default());
-        if !rejected.is_empty() {
-            assert!(
-                matches!(&result, Err(BuildError::Disallowed { output, paths }) if output == OUT && *paths == rejected),
-                "{name}: {:?}",
-                result.err()
-            );
-            assert_eq!(builds.read_dir().unwrap().count(), 0);
-        } else {
-            let outputs = result.unwrap();
-            let output = &outputs["out"];
-            assert!(!output.object.references.contains(INDIRECT));
-            assert!(
-                output
-                    .runtime_closure
-                    .iter()
-                    .any(|item| item.store_path == INDIRECT)
-            );
-        }
-    }
 }
 
 #[test]

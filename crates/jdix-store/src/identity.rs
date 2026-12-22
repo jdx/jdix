@@ -20,6 +20,12 @@ pub fn placeholder(name: &str) -> String {
     token
 }
 
+/// The 32-character hash part of `path`, if `path` is a well-formed store
+/// path directly in `/nix/store`. Paths below a store object have none.
+pub fn hash_part(path: &str) -> Option<&str> {
+    path_hash(path)
+}
+
 // Nix treats the digest as a little-endian integer, most significant digit first.
 pub(crate) fn append_nix32(result: &mut String, bytes: &[u8]) {
     for bit in (0..bytes.len() * 8).step_by(5).rev() {
@@ -39,11 +45,16 @@ pub fn nar(name: &str, nar_sha256: [u8; 32], references: &[&str]) -> Result<Stri
 
 /// Text object, including any referenced paths from the string context.
 pub fn text(name: &str, contents: &[u8], references: &[&str]) -> Result<String, Error> {
-    finish(
-        referenced("text", references)?,
-        name,
-        Sha256::digest(contents).into(),
-    )
+    text_digest(name, Sha256::digest(contents).into(), references)
+}
+
+/// [text], from the SHA-256 of the contents.
+pub fn text_digest(
+    name: &str,
+    contents_sha256: [u8; 32],
+    references: &[&str],
+) -> Result<String, Error> {
+    finish(referenced("text", references)?, name, contents_sha256)
 }
 
 /// Flat fixed output. Pass the SHA-256 of the file bytes, without NAR framing.
@@ -341,6 +352,11 @@ mod tests {
         let contents = format!("{b}:{a}:{b}");
         assert_eq!(
             text("joined", contents.as_bytes(), &[&b, &a, &b]).unwrap(),
+            "/nix/store/0cv47b0p6lj8s1lixzlp2d0vllpgmjsi-joined"
+        );
+        let hash = Sha256::digest(&contents).into();
+        assert_eq!(
+            text_digest("joined", hash, &[&a, &b]).unwrap(),
             "/nix/store/0cv47b0p6lj8s1lixzlp2d0vllpgmjsi-joined"
         );
     }

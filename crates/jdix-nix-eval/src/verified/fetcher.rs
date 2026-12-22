@@ -9,9 +9,11 @@ use std::fmt;
 /// NAR hash.
 ///
 /// Every field comes from evaluated code. Treat the request as untrusted
-/// input to a transport: check the URL, send no credentials and bound the
-/// transfer. The evaluator checks the returned NAR against any hash the
-/// expression gave before it reads a single file.
+/// input to a transport: check the URL and bound the transfer. Send a
+/// credential only to the exact host and port that the user configured it
+/// for, and never forward it on a redirect: an untrusted expression can
+/// make any request to that host with it. The evaluator checks the returned
+/// NAR against any hash the expression gave before it reads a single file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum LockedFetch {
@@ -19,7 +21,8 @@ pub enum LockedFetch {
     /// from github.com as `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`.
     /// `rev` is a full lowercase SHA-1 commit. Without `nar_hash` the
     /// commit is the only lock, as in Nix: only HTTPS to github.com
-    /// authenticates the archive.
+    /// authenticates the archive. `builtins.getFlake` of a full commit and
+    /// GitHub inputs in that flake's lock make the same request.
     GitHub {
         owner: String,
         repo: String,
@@ -42,12 +45,19 @@ pub enum LockedFetch {
     /// `builtins.fetchTree { type = "git"; url; rev; ref = "HEAD"; shallow = true; }`,
     /// or `builtins.fetchGit` of a full `rev`, for an HTTPS repository on
     /// GitHub.com, GitLab.com, Codeberg.org or git.sr.ht.
-    /// Fetch only `rev`, without submodules or LFS. Its commit ID
-    /// authenticates the tree. `last_modified` is the committer time.
+    /// Fetch only `rev`, without LFS. Its commit ID authenticates the tree.
+    /// `last_modified` is the committer time.
+    ///
+    /// `submodules` asks for the tree with every submodule checked out,
+    /// recursively, at the commit its parent tree names. Those commit IDs
+    /// authenticate the submodules. Their URLs come from `.gitmodules`, so
+    /// they are as untrusted as this request. Return an error rather than
+    /// a tree with a submodule left out.
     Git {
         url: String,
         rev: String,
         nar_hash: Option<String>,
+        submodules: bool,
     },
 }
 
@@ -93,7 +103,15 @@ impl fmt::Display for LockedFetch {
             Self::Tarball { url, .. } => f.write_str(url),
             Self::File { url, .. } => write!(f, "file+{url}"),
             Self::Url { url, .. } => write!(f, "url+{url}"),
-            Self::Git { url, rev, .. } => write!(f, "git+{url}?rev={rev}"),
+            Self::Git {
+                url,
+                rev,
+                submodules,
+                ..
+            } => {
+                let submodules = if *submodules { "&submodules=1" } else { "" };
+                write!(f, "git+{url}?rev={rev}{submodules}")
+            }
         }
     }
 }

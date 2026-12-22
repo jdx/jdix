@@ -1,6 +1,7 @@
 use super::fixture::{directory, file, from_entries, symlink};
 use super::{closure, digest, package};
 use jdix_nix_build::{BuildError, FlakeSources, LockedFlakeBundle};
+use jdix_store::source::nar_hash;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -72,6 +73,28 @@ fn preflight_checks_the_entire_root_bundle_without_forcing_outputs() {
 }
 
 #[test]
+fn reads_a_flake_below_a_directory_with_extra_slashes() {
+    let nar = archive(&library());
+    let hash = nar_hash(&nar);
+    for dir in ["/sub", "sub/", "//sub/.", "./sub"] {
+        let mut lock = lock(&hash);
+        for record in ["original", "locked"] {
+            lock["nodes"]["child"][record]["dir"] = json!(dir);
+        }
+        let lock = lock.to_string();
+        let mut root = root();
+        let bare = LockedFlakeBundle::digest(&root).unwrap();
+        // The declaration still says `dir=sub`.
+        assert!(bind(&lock, &nar).check_declarations(&root, bare).is_err());
+        let flake = ROOT.replace("dir=sub", &format!("dir={dir}"));
+        root.insert("flake.nix".into(), flake);
+        let pin = LockedFlakeBundle::digest(&root).unwrap();
+        let checked = bind(&lock, &nar).check_declarations(&root, pin);
+        assert!(checked.is_ok(), "{dir}: {:?}", checked.err());
+    }
+}
+
+#[test]
 fn rejects_unrepresentable_members_even_if_an_input_never_imports_them() {
     let mut link = library();
     link[1].1 = symlink(b"read.nix");
@@ -138,7 +161,7 @@ fn file_and_text_limits_are_shared_by_the_root_and_selected_trees() {
 }
 
 #[test]
-fn rejects_mismatched_root_declarations_and_source_only_flags() {
+fn rejects_mismatched_root_declarations_and_follows_the_locked_flag() {
     let nar = archive(&library());
     let mut lock = lock(PIN);
     let raw = lock.to_string();
@@ -148,9 +171,11 @@ fn rejects_mismatched_root_declarations_and_source_only_flags() {
     assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
     lock["nodes"]["child"]["flake"] = json!(false);
     let raw = lock.to_string();
+    assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
+    // Nix keeps a source-only pin even if the root declares a flake.
     root.insert("flake.nix".into(), ROOT.into());
     let pin = LockedFlakeBundle::digest(&root).unwrap();
-    assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
+    bind(&raw, &nar).check_declarations(&root, pin).unwrap();
 }
 
 #[test]

@@ -173,6 +173,10 @@ impl<'a> Eval<'a> {
                 // returns the second argument, just as addErrorContext does.
                 "traceVerbose" => Primitive::AddErrorContext,
                 "seq" => Primitive::Seq(None),
+                // Nix 2.36 evaluates the message to its outer value, prints it
+                // to stderr and returns the body. Printing is left out, as for
+                // `warn`, and what remains is `seq`.
+                "trace" => Primitive::Seq(None),
                 "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,
                 #[cfg(feature = "verified-sources")]
@@ -283,8 +287,13 @@ impl<'a> Eval<'a> {
                 "readFileType" if self.archive_mode() => Primitive::ReadFileType,
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,
+                "scopedImport" if self.imports.is_some() => Primitive::ScopedImport(None),
                 "derivation" if self.derivations => Primitive::Derivation,
                 "fetchurl" => Primitive::SourceFetcher("fetchurl"),
+                #[cfg(feature = "verified-sources")]
+                "getFlake" if self.identities.records.is_some() => {
+                    Primitive::SourceFetcher("getFlake")
+                }
                 _ => match super::GLOBAL_FETCHERS.into_iter().find(|&key| key == name) {
                     Some(key) => Primitive::SourceFetcher(key),
                     #[cfg(feature = "verified-sources")]

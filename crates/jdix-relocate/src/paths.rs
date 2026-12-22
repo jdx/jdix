@@ -61,6 +61,31 @@ pub(super) fn next_reference(bytes: &[u8], mut offset: usize) -> Option<std::ops
     None
 }
 
+/// Where the first [next_reference] of a file of `len` bytes starts, reading
+/// it in chunks with `read_at`.
+pub(super) fn first_reference(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<u64>> {
+    const CHUNK: u64 = 1 << 20;
+    let mut buffer = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let start = buffer.len();
+        let n = CHUNK.min(len - at);
+        buffer.resize(start + n as usize, 0);
+        read_at(at, &mut buffer[start..])?;
+        at += n;
+        if let Some(found) = next_reference(&buffer, 0) {
+            return Ok(Some(at - (buffer.len() - found.start) as u64));
+        }
+        // One could start in the last bytes and be decided by the next chunk.
+        let decided = buffer.len().saturating_sub(SHORTEST_REFERENCE - 1);
+        buffer.drain(..decided);
+    }
+    Ok(None)
+}
+
 fn hash_alias(path: &str, nar_hash: &str, len: usize) -> String {
     let digest = Sha256::new()
         .chain_update(HASH_ALIAS_VERSION.to_be_bytes())
@@ -365,6 +390,28 @@ impl Paths {
         Some(Cow::Owned(store.join(&source[STORE.len()..])))
     }
 
+    /// The closure objects that share the hash part of `key`, a scanned
+    /// reference, with their local paths.
+    pub(super) fn with_hash_of<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        use std::ops::Bound;
+        let object = &key[..STORE.len() + 33];
+        self.by_source
+            .range::<str, _>((Bound::Included(object), Bound::Unbounded))
+            .take_while(move |(path, _)| path.starts_with(object))
+            .map(|(path, local)| (path.as_str(), local.as_os_str().as_bytes()))
+    }
+
+    /// The closure object `key`, a scanned reference, is or continues past,
+    /// with its local path.
+    pub(super) fn object<'a>(&'a self, key: &'a str) -> Option<(&'a str, &'a [u8])> {
+        self.with_hash_of(key)
+            .filter(|(path, _)| key.starts_with(path))
+            .max_by_key(|(path, _)| path.len())
+    }
+
     /// The local path of a scanned reference that continues past the path of
     /// a closure object with the same hash part, such as a wrapper's
     /// `/nix/store/<hash>-strip.sh-config` built from `<hash>-strip.sh`. The
@@ -376,22 +423,18 @@ impl Paths {
     /// query (`A` + `AAAA?x=1`). Refuse that, ignoring case as macOS volumes
     /// do, rather than point at the other object.
     fn suffixed(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        use std::ops::Bound;
-        let object = &key[..STORE.len() + 33];
         let Some((path, local)) = self
-            .by_source
-            .range::<str, _>((Bound::Included(object), Bound::Unbounded))
-            .take_while(|(path, _)| path.starts_with(object))
-            .filter(|(path, _)| key.len() > path.len() && key.starts_with(path.as_str()))
+            .with_hash_of(key)
+            .filter(|(path, _)| key.len() > path.len() && key.starts_with(path))
             .max_by_key(|(path, _)| path.len())
         else {
             return Ok(None);
         };
-        let mut target = local.as_os_str().as_bytes().to_vec();
+        let mut target = local.to_vec();
         target.extend_from_slice(&key.as_bytes()[path.len()..]);
         if self.by_source.iter().any(|(other, other_local)| {
             let other_local = other_local.as_os_str().as_bytes();
-            other != path
+            other.as_str() != path
                 && target.len() >= other_local.len()
                 && target[..other_local.len()].eq_ignore_ascii_case(other_local)
                 && target
@@ -407,10 +450,21 @@ impl Paths {
 
     /// How much of `bytes`, a part of a longer stream, [Self::rewrite] can
     /// rename now. A reference that reaches the end of `bytes` may continue
-    /// past it, and while it is no longer than the longest closure path, its
-    /// full name decides whether it is a case alias of one. Leave it out.
+    /// past it. In a prefix its full name decides its alias. Renaming the
+    /// store directory, it decides whether it is a case alias of a closure
+    /// path while it is no longer than the longest one. Leave it out.
     pub(super) fn settled(&self, bytes: &[u8]) -> usize {
         let run = bytes.iter().rev().take_while(|&&b| name_byte(b)).count();
+        if !self.renames_store() {
+            return match (bytes.len() - run).checked_sub(STORE.len()) {
+                // A shorter one is not a reference yet, and the caller keeps
+                // the bytes one could start in.
+                Some(start) if next_reference(&bytes[start..], 0).is_some_and(|r| r.start == 0) => {
+                    start
+                }
+                _ => bytes.len(),
+            };
+        }
         let longest = self.by_source.keys().map(String::len).max().unwrap_or(0);
         match (bytes.len() - run).checked_sub(STORE.len()) {
             Some(start)
@@ -446,8 +500,17 @@ impl Paths {
     /// as text. It points into the reserved namespace instead, so it can
     /// never resolve to an object or to a host store path.
     pub fn rewrite(&self, bytes: &mut [u8]) -> io::Result<bool> {
-        let mut changed = false;
-        let mut offset = 0;
+        Ok(self.rewrite_from(bytes, 0)?.is_some())
+    }
+
+    /// [Self::rewrite] from `offset`, returning where the last reference
+    /// replaced ends.
+    pub(super) fn rewrite_from(
+        &self,
+        bytes: &mut [u8],
+        mut offset: usize,
+    ) -> io::Result<Option<usize>> {
+        let mut last = None;
         while let Some(range) = next_reference(bytes, offset) {
             let start = range.start;
             offset = range.end;
@@ -465,9 +528,28 @@ impl Paths {
                 return Err(invalid(format!("{key} maps to a path of another length")));
             }
             bytes[start..offset].copy_from_slice(&target);
-            changed = true;
+            last = Some(offset);
         }
-        Ok(changed)
+        Ok(last)
+    }
+
+    /// Rename the store directory where the shell script `bytes` names it
+    /// alone, not as part of a reference: nixpkgs' `remove-references-to`
+    /// matches its argument against `^/nix/store/` and a pattern for the hash
+    /// part, and the arguments of a build name the renamed directory. Returns
+    /// whether anything changed. Only for a store rename, after
+    /// [Self::rewrite].
+    pub(super) fn rename_words(&self, bytes: &mut [u8]) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        crate::shell::rename(bytes, store.as_os_str().as_bytes())
+    }
+
+    /// Whether [Self::rename_words] would change a script, read in pieces.
+    pub(super) fn words(&self) -> Option<crate::shell::Words> {
+        let store = self.store.as_ref()?;
+        Some(crate::shell::Words::new(store.as_os_str().as_bytes()))
     }
 
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
