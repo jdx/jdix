@@ -11,6 +11,9 @@ const SIGNATURE: &[u8] = b".signature.p7s";
 const LOCAL: usize = 30;
 const CENTRAL: usize = 46;
 const END: usize = 22;
+/// Bits in the first byte of an entry's flags.
+const ENCRYPTED: u8 = 1;
+const DESCRIPTOR: u8 = 1 << 3;
 
 /// Whether `script` is exactly nixpkgs' script with some `zip` 3.0.
 pub(super) fn is_unsign(script: &str) -> bool {
@@ -31,9 +34,11 @@ struct Entry<'a> {
 }
 
 /// `archive` without its signature, the way `zip -d` writes it: the other
-/// entries are copied as they are, and their central headers get the new
-/// offsets. Like `zip`, fail if there is no signature. ZIP64 archives, comments
-/// and data outside the entries are not supported.
+/// entries follow in the order of their central headers, which get the new
+/// offsets. Each local header gets the checksum and sizes of its central
+/// header, and a data descriptor is dropped with its flag. Like `zip`, fail if
+/// there is no signature. ZIP64 sizes, encrypted entries, an archive comment and
+/// data before the first entry are not supported.
 pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
     let bad = || invalid("unsupported NuGet package layout");
     let word =
@@ -74,15 +79,19 @@ pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
         0 => return Err(invalid("the NuGet package has no signature")),
         _ => return Err(bad()),
     }
-    entries.sort_by_key(|entry| entry.offset);
-    if entries[0].offset != 0 {
+    // An entry ends where the next one in the file starts.
+    let mut offsets: Vec<_> = entries.iter().map(|entry| entry.offset).collect();
+    offsets.sort_unstable();
+    if offsets[0] != 0 {
         return Err(bad());
     }
+    offsets.push(start);
 
     let mut out = Vec::with_capacity(archive.len());
     let mut central = Vec::with_capacity(size);
-    for (index, entry) in entries.iter().enumerate() {
-        let next = entries.get(index + 1).map_or(start, |next| next.offset);
+    for entry in &entries {
+        let index = offsets.partition_point(|&offset| offset <= entry.offset);
+        let next = *offsets.get(index).ok_or_else(bad)?;
         let local = archive.get(entry.offset..next).ok_or_else(bad)?;
         if local.len() < LOCAL
             || !local.starts_with(b"PK\x03\x04")
@@ -91,12 +100,34 @@ pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
         {
             return Err(bad());
         }
-        if entry.name != SIGNATURE {
-            central.extend_from_slice(&entry.header[..42]);
-            central.extend_from_slice(&u32::try_from(out.len()).map_err(|_| bad())?.to_le_bytes());
-            central.extend_from_slice(&entry.header[CENTRAL..]);
-            out.extend_from_slice(local);
+        if entry.name == SIGNATURE {
+            continue;
         }
+        // The checksum, the compressed and the full size.
+        let sums = &entry.header[16..28];
+        let zip64 = |sizes: &[u8]| sizes[..4] == [0xff; 4] || sizes[4..] == [0xff; 4];
+        if zip64(&sums[4..])
+            || zip64(&local[18..26])
+            || (entry.header[8] | local[6]) & ENCRYPTED != 0
+        {
+            return Err(bad());
+        }
+        let data = LOCAL + entry.name.len() + word(local, 28);
+        let end = data.checked_add(long(sums, 4)).ok_or_else(bad)?;
+        let content = local.get(LOCAL..end).ok_or_else(bad)?;
+
+        let offset = u32::try_from(out.len()).map_err(|_| bad())?;
+        central.extend_from_slice(&entry.header[..8]);
+        central.push(entry.header[8] & !DESCRIPTOR);
+        central.extend_from_slice(&entry.header[9..42]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(&entry.header[CENTRAL..]);
+        out.extend_from_slice(&local[..6]);
+        out.push(local[6] & !DESCRIPTOR);
+        out.extend_from_slice(&local[7..14]);
+        out.extend_from_slice(sums);
+        out.extend_from_slice(&local[26..LOCAL]);
+        out.extend_from_slice(content);
     }
     let offset = u32::try_from(out.len()).map_err(|_| bad())?;
     let size = u32::try_from(central.len()).map_err(|_| bad())?;
