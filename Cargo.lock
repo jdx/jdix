@@ -2135,6 +2135,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "tempfile",
  "toml",
  "toml_parser",
 ]
@@ -2155,13 +2156,16 @@ dependencies = [
 name = "jdix-relocate"
 version = "1.1.0"
 dependencies = [
+ "crc32fast",
  "data-encoding",
  "exacl",
+ "flate2",
  "jdix-core",
  "memchr",
  "object",
  "proptest",
  "rustix",
+ "sha1",
  "sha2",
  "tempfile",
 ]

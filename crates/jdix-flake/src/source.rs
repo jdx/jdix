@@ -339,7 +339,7 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
         })?;
         open_git(report, warn_dirty, &root, &dir)
     } else {
-        let snapshot = LocalFlake::snapshot(&dir, |_| true)?;
+        let snapshot = LocalFlake::snapshot(&dir, |_| true)?.with_archive_source();
         let last_modified = newest_mtime(&dir);
         Ok(Flake {
             snapshot,
@@ -668,6 +668,21 @@ mod tests {
         );
         let path = root.display().to_string();
         assert_eq!(flake.original_json()["path"], path);
+    }
+
+    // As in Nix, only a Git tree is asked for its submodules.
+    #[test]
+    fn a_plain_directory_ignores_the_submodule_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let text = r#"{ inputs.self.submodules = true; outputs = { self }: { packages.x86_64-linux.default = derivation { name = if self ? submodules then "git" else "directory"; system = "x86_64-linux"; builder = "/never"; }; }; }"#;
+        std::fs::write(root.join("flake.nix"), text).unwrap();
+        let flake = open(&Quiet, false, &local(&root)).unwrap().snapshot;
+        let inputs = flake
+            .fetch(|_| -> std::io::Result<std::io::Empty> { unreachable!() })
+            .unwrap();
+        let closure = flake.closure(&inputs, "x86_64-linux", "default").unwrap();
+        assert!(closure.drv_path.ends_with("-directory.drv"));
     }
 
     #[test]

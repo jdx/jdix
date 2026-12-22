@@ -28,6 +28,46 @@ trap 'rm -rf -- "$home"' EXIT
 git=(env -i "PATH=$PATH" "HOME=$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
      GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c protocol.version=2
      -c advice.detachedHead=false -c credential.helper= -c init.defaultBranch=main)
+# Lists a submodule's files if it is checked out, and else its commit.
+list_tracked() {
+    "${git[@]}" -C "$1" ls-files -s -z --recurse-submodules
+}
+# Whether the checkout has an edit. `ignore` in a .gitmodules file hides
+# edits, also from a command that runs in a parent, so ask each repository.
+edited() {
+    local diff=(diff --quiet --ignore-submodules=none HEAD --)
+    ! { "${git[@]}" -C "$1" "${diff[@]}" &&
+        "${git[@]}" -C "$1" submodule --quiet foreach --recursive "git ${diff[*]}"; }
+}
+# Check out the submodules of a flake that asks for them, if they are not there
+# yet, and record its files as Git stores them.
+checkout_submodules() {
+    local dir=$1 slug=$2 commit=$3 modified=$4
+    if [[ $("$binary" requests-submodules "$dir" "$dir.tracked" "$commit" "$modified") != true ]]; then
+        return
+    fi
+    # No gitlink is listed if every submodule is checked out.
+    if grep -qzE '^160000 ' "$dir.tracked"; then
+        # A relative URL is resolved against the origin of the repository that
+        # declares it, so set the root's origin in the root only.
+        "${git[@]}" -C "$dir" config remote.origin.url "https://github.com/$slug"
+        # The commits that the project pins, over HTTPS only.
+        "${git[@]}" -c protocol.allow=never -c protocol.https.allow=always \
+            -C "$dir" submodule --quiet update --init --recursive --depth=1
+    fi
+    # With this option Nix reads every file as Git stores it, but without it
+    # the converted file in the working tree. So turn off the conversions that
+    # .gitattributes asks for, and write the files again. Do so on every run,
+    # also without submodules: nothing tells how an older checkout was made.
+    # shellcheck disable=SC2016 # The shell that Git starts expands these.
+    local store='!attributes=$(git rev-parse --git-path info/attributes) &&
+        mkdir -p "$(dirname "$attributes")" &&
+        echo "* -text -eol -ident -filter -working-tree-encoding" > "$attributes" &&
+        rm "$(git rev-parse --git-path index)" && git reset -q --hard'
+    "${git[@]}" -c "alias.store=$store" -C "$dir" store
+    "${git[@]}" -c "alias.store=$store" -C "$dir" submodule --quiet foreach --recursive 'git store'
+    list_tracked "$dir" > "$dir.tracked"
+}
 while IFS=$'\t' read -r id slug commit _ || [[ -n ${id:-} ]]; do
     if (($#)) && [[ " $* " != *" $id "* ]]; then
         continue
@@ -44,15 +84,21 @@ while IFS=$'\t' read -r id slug commit _ || [[ -n ${id:-} ]]; do
         "${git[@]}" -C "$dir" fetch -q --depth=1 "https://github.com/$slug" "$commit"
         "${git[@]}" -C "$dir" checkout -q FETCH_HEAD
         test "$("${git[@]}" -C "$dir" rev-parse HEAD)" = "$commit"
-        "${git[@]}" -C "$dir" ls-files -s -z > "$dir.tracked"
-        echo "$commit $("${git[@]}" -C "$dir" log -1 --format=%ct)" > "$dir.meta"
+        modified=$("${git[@]}" -C "$dir" log -1 --format=%ct)
+        list_tracked "$dir" > "$dir.tracked"
+        checkout_submodules "$dir" "$slug" "$commit" "$modified"
+        echo "$commit $modified" > "$dir.meta"
     elif [[ $(cut -d' ' -f1 "$dir.meta") != "$commit" ]] ||
         [[ $("${git[@]}" -C "$dir" rev-parse HEAD) != "$commit" ]] ||
-        ! "${git[@]}" -C "$dir" diff --quiet HEAD -- ||
-        ! cmp -s <("${git[@]}" -C "$dir" ls-files -s -z) "$dir.tracked"; then
+        edited "$dir" ||
+        ! cmp -s <(list_tracked "$dir") "$dir.tracked"; then
         # Never refresh HEAD: a stale or edited checkout needs a fresh fetch.
         echo "$id: $dir is not the unchanged commit $commit; remove $dir.meta to fetch it again" >&2
         exit 1
+    else
+        # A checkout from before prepare.sh knew submodules does not have them.
+        read -r rev modified < "$dir.meta"
+        checkout_submodules "$dir" "$slug" "$rev" "$modified"
     fi
     read -r rev modified < "$dir.meta"
     "$binary" fetch "$data/nars" "$dir" "$dir.tracked" "$rev" "$modified" > "$data/fetch/$id.json"

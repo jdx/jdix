@@ -405,6 +405,7 @@ fn path_exists_answers_for_store_names_beside_a_generated_file() {
         ("${file}/../url", false),
         ("${dirOf copy}/url", false),
         ("${copy}/../url", false),
+        ("${copy}-other", false),
         ("${store}", true),
         ("${store}/", true),
         ("${store}/..", false),
@@ -438,7 +439,6 @@ fn path_exists_answers_for_store_names_beside_a_generated_file() {
         "${file}/url",
         "${store}/00000000000000000000000000000000-x",
         "${copy}/../00000000000000000000000000000000-x",
-        "${copy}-other",
     ] {
         assert_eq!(
             eval(&format!(r#"builtins.pathExists "{path}""#)),

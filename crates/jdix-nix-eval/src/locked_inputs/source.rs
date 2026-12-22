@@ -17,13 +17,24 @@ pub enum Forge {
     GithubTarball,
     /// An immutable nixpkgs-weekly release from api.flakehub.com.
     FlakeHub,
+    /// An immutable link that a server gave for a movable archive, on any
+    /// other HTTPS host. The corresponding download location is
+    /// [super::Location::Tarball].
+    Tarball,
     /// An immutable cached source identified by its verified NAR alone.
     CachedPath,
     /// A raw, non-flake JSON file on GitHub.
     GithubFile,
+    /// The null device as a non-flake file, always empty. Never open it.
+    EmptyFile,
 }
 
 impl Forge {
+    /// Whether the source is one regular file rather than a tree.
+    pub fn is_file(self) -> bool {
+        matches!(self, Self::GithubFile | Self::EmptyFile)
+    }
+
     pub(super) fn valid_owner(self, owner: &str) -> bool {
         match self {
             Self::Github => component(owner),
@@ -37,8 +48,10 @@ impl Forge {
             | Self::NixosReleases
             | Self::GithubTarball
             | Self::FlakeHub
+            | Self::Tarball
             | Self::CachedPath
-            | Self::GithubFile => false, // Release paths have their own grammar.
+            | Self::GithubFile
+            | Self::EmptyFile => false, // Release paths have their own grammar.
         }
     }
 }
@@ -70,14 +83,19 @@ pub struct Source {
     /// organization, without the query Nix may add. For a cached
     /// store path, the logical store identity. Never open this path.
     /// For raw GitHub files, the exact URL path after the owner.
-    /// For [Forge::Git], the literal repository URL from the lock.
+    /// For the null device, the literal `file:` URL from the lock.
+    /// For [Forge::Tarball], the literal URL from the lock.
+    /// For [Forge::Git], the repository URL from the lock, without a `?dir=`
+    /// that repeats `dir`.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
-    /// for raw files, cached paths and release tarballs without a revision.
+    /// for raw files, cached paths and tarballs without a revision.
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
     pub nar_hash: String,
+    /// The directory of the flake below the source, exactly as the lock spells
+    /// it. Nix keeps that spelling in `outPath`. See [Source::directory].
     pub dir: Option<String>,
     pub last_modified: Option<u64>,
     pub rev_count: Option<u64>,
@@ -97,6 +115,13 @@ impl Source {
             && self.last_modified.is_some_and(|t| i64::try_from(t).is_ok())
             && self.dir.is_none()
             && self.rev_count.is_none()
+    }
+
+    /// The normalized path of the flake below the source, empty for its root.
+    pub fn directory(&self) -> String {
+        // A source without a valid directory cannot be parsed from a lock.
+        let dir = self.dir.as_deref().unwrap_or_default();
+        flake_directory(dir).unwrap_or_else(|| dir.into())
     }
 
     pub(super) fn parse(id: &str, node: &wire::Node) -> Result<Self, Error> {
@@ -191,8 +216,28 @@ pub(super) fn revision(rev: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Normalize the directory in a flake reference, as in `?dir=/flakes/tool`.
+///
+/// Nix 2.36 reads it below the source even with a leading slash, and ignores
+/// empty and `.` components. This refuses every `..`, also one that would stay
+/// inside the source, and the empty string.
+pub fn flake_directory(dir: &str) -> Option<String> {
+    if dir.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in dir.split('/') {
+        match part {
+            "" | "." => {}
+            part if component(part) => parts.push(part),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
 pub(super) fn subdirectory(path: &str) -> bool {
-    path.split('/').all(component)
+    flake_directory(path).is_some()
 }
 
 pub(crate) fn sha256_sri(hash: &str) -> bool {

@@ -218,7 +218,8 @@ pub(super) fn export_string(value: &str) -> String {
 }
 
 /// PHP's `strnatcmp`, the order of `sort($list, SORT_NATURAL)`: runs of digits
-/// compare as numbers. Strings that differ can be equal, such as `1.2` and `01.2`.
+/// compare as numbers, and most spaces are skipped. Strings that differ can be
+/// equal, such as `1.2` and `01.2`.
 pub(super) fn natural_order(left: &str, right: &str) -> Ordering {
     fn digits(text: &[u8]) -> usize {
         text.iter().take_while(|b| b.is_ascii_digit()).count()
@@ -230,30 +231,44 @@ pub(super) fn natural_order(left: &str, right: &str) -> Ordering {
         &text[zeros.min(digits(text).saturating_sub(1))..]
     }
 
+    fn skip_spaces(text: &[u8]) -> &[u8] {
+        let spaces = text.iter().take_while(|b| matches!(b, 9..=13 | b' '));
+        &text[spaces.count()..]
+    }
+    /// The next byte, or the NUL that ends a string in PHP.
+    fn next(text: &mut &[u8]) -> u8 {
+        let Some((first, rest)) = text.split_first() else {
+            return 0;
+        };
+        *text = rest;
+        *first
+    }
+
     let (mut left, mut right) = (trim(left), trim(right));
-    while let (Some(a), Some(b)) = (left.first(), right.first()) {
-        let run_a = &left[..digits(left)];
-        let run_b = &right[..digits(right)];
-        let order = if run_a.is_empty() || run_b.is_empty() {
-            left = &left[1..];
-            right = &right[1..];
-            a.cmp(b)
-        } else {
-            left = &left[run_a.len()..];
-            right = &right[run_b.len()..];
+    while !left.is_empty() && !right.is_empty() {
+        (left, right) = (skip_spaces(left), skip_spaces(right));
+        let (run_a, rest_a) = left.split_at(digits(left));
+        let (run_b, rest_b) = right.split_at(digits(right));
+        if !run_a.is_empty() && !run_b.is_empty() {
             // Digits after a zero are like a fraction.
-            let length = if *a == b'0' || *b == b'0' {
+            let length = if run_a[0] == b'0' || run_b[0] == b'0' {
                 Ordering::Equal
             } else {
                 run_a.len().cmp(&run_b.len())
             };
-            length.then_with(|| run_a.cmp(run_b))
-        };
+            let order = length.then_with(|| run_a.cmp(run_b));
+            (left, right) = (rest_a, rest_b);
+            if order.is_ne() || left.is_empty() || right.is_empty() {
+                return order.then((!left.is_empty()).cmp(&!right.is_empty()));
+            }
+        }
+        // PHP does not skip the spaces after a run of digits here.
+        let order = next(&mut left).cmp(&next(&mut right));
         if order.is_ne() {
             return order;
         }
     }
-    left.len().cmp(&right.len())
+    (!left.is_empty()).cmp(&!right.is_empty())
 }
 
 impl<'de> Deserialize<'de> for Value {
@@ -399,6 +414,13 @@ mod tests {
             ("1.10", "1.9", Ordering::Greater),
             ("01.2", "1.2", Ordering::Equal),
             ("0", "0.1", Ordering::Less),
+            // Spaces, as PHP 8.5.12 orders them.
+            (">=2.0", ">= 10.0", Ordering::Less),
+            ("^1.0 || ^2.0", "^1.0||^2.0", Ordering::Less),
+            ("1 2", "1.2", Ordering::Less),
+            ("> 1", ">\t1", Ordering::Equal),
+            ("", " ", Ordering::Less),
+            ("a", "a ", Ordering::Less),
         ] {
             assert_eq!(natural_order(left, right), order, "{left} {right}");
             assert_eq!(

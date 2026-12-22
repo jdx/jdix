@@ -208,12 +208,22 @@ pub(crate) fn on_worker<T: Send>(
     limits: &Limits,
     run: impl FnOnce() -> Result<T> + Send,
 ) -> Result<T> {
+    on_worker_with(limits, run, || ())
+}
+
+/// Like [on_worker], and call `serve` on this thread until it returns.
+pub(crate) fn on_worker_with<T: Send>(
+    limits: &Limits,
+    run: impl FnOnce() -> Result<T> + Send,
+    serve: impl FnOnce(),
+) -> Result<T> {
     let progress = jdix_core::progress::context();
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .stack_size(limits.stack_bytes)
             .spawn_scoped(scope, || jdix_core::progress::enter(progress.as_ref(), run))
             .map_err(|_| Error::Limit)?;
+        serve();
         worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
