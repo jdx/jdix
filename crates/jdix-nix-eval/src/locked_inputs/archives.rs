@@ -47,11 +47,14 @@ fn plain(url: &str) -> bool {
 /// URL there. Require one below the declared archive's directory, so that a
 /// lock cannot name another project or host. GitHub never sends such a link.
 fn immutable_link(declared: &str, locked: &str) -> bool {
+    // As in [plain], an escaped slash ends a directory too.
+    let end = declared
+        .rfind('/')
+        .map(|at| at + 1)
+        .max(declared.rfind("%2F").map(|at| at + 3));
     plain(declared)
         && !declared.starts_with(GH)
-        && declared
-            .rfind('/')
-            .is_some_and(|end| locked.starts_with(&declared[..=end]))
+        && end.is_some_and(|end| locked.starts_with(&declared[..end]))
 }
 
 fn release_asset(path: &str) -> bool {

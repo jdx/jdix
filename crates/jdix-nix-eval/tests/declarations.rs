@@ -255,6 +255,10 @@ fn an_immutable_link_locks_a_movable_https_archive() {
     );
     let escaped = "https://example.org/pkgs/a%3D.tar.gz";
     assert!(check(escaped, escaped, escaped, &json!({})).is_ok());
+    // An escaped slash in the declaration ends its directory.
+    let nested = "https://example.org/pkgs%2Fstable%2Flatest.tar.zst";
+    let sibling = "https://example.org/pkgs%2Fstable%2Fb.tar.zst";
+    assert!(check(nested, nested, sibling, &json!({})).is_ok());
     for (declared, locked) in [
         (latest, "https://example.org/other/b.tar.zst"),
         (latest, "https://example.org/pkgs-other/b.tar.zst"),
@@ -266,6 +270,9 @@ fn an_immutable_link_locks_a_movable_https_archive() {
         (latest, "https://example.org/pkgs/..%2Fother/b.tar.zst"),
         (latest, "https://example.org/pkgs/%2E%2E/other/b.tar.zst"),
         (latest, "https://example.org/pkgs%2Fb.tar.zst"),
+        (nested, "https://example.org/b.tar.zst"),
+        (nested, "https://example.org/pkgs%2Fb.tar.zst"),
+        (nested, "https://example.org/pkgs%2Fother%2Fb.tar.zst"),
         (latest, "https://example.org/pkgs/b.tar.zst?token=1"),
         (latest, "https://example.org/pkgs/b.json"),
         // Not an archive URL jdix can declare.
