@@ -627,3 +627,75 @@ fn locked_sourcehut_input_evaluates_with_source_info() {
     assert_eq!(env["narHash"], dep.hash);
     assert_eq!(env["hasSubmodules"], "no");
 }
+
+// Some locks in use omit `lastModified` from a FlakeHub release. Nix 2.36.0
+// evaluates them, and the input then has no `lastModified` either.
+#[test]
+fn a_flakehub_release_can_be_locked_without_its_time() {
+    let dep = archive(&[("flake.nix", "{ outputs = { self }: { }; }\n")]);
+    let range = "https://flakehub.com/f/example/dep/0.1.%2A.tar.gz";
+    let url = format!(
+        "https://api.flakehub.com/f/pinned/example/dep/0.1.5%2Brev-{}/018d7c73-3161-76d5-aca1-5929105b0aa0/source.tar.gz",
+        super::REV
+    );
+    let root = format!(
+        r#"{{
+  inputs.dep.url = "{range}";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "dep-${{toString dep.revCount}}";
+      system = "x86_64-linux";
+      builder = "/never";
+      inherit (dep) rev narHash;
+      time = dep.lastModified or "none";
+      date = dep.sourceInfo.lastModifiedDate or "none";
+    }};
+  }};
+}}"#
+    );
+    let locked = json!({"type":"tarball","url":url,"narHash":dep.hash,
+                        "rev":super::REV,"revCount":5});
+    let eval = |locked: serde_json::Value| {
+        let lock = lock(
+            json!({"dep":{"original":{"type":"tarball","url":range},"locked":locked}}),
+            json!({"dep":"dep"}),
+        );
+        closure(&root, &lock, &[("dep", &dep)], "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"].clone())
+    };
+    let env = eval(locked.clone()).unwrap();
+    assert_eq!(env["name"], "dep-5");
+    assert_eq!(env["rev"], super::REV);
+    assert_eq!(env["narHash"], dep.hash);
+    assert_eq!(
+        (&env["time"], &env["date"]),
+        (&json!("none"), &json!("none"))
+    );
+
+    let with = |key: &str, value: serde_json::Value| {
+        let mut locked = locked.clone();
+        locked[key] = value;
+        eval(locked)
+    };
+    let env = with("lastModified", json!(1700000000)).unwrap();
+    assert_eq!(env["time"], "1700000000");
+    // The other attributes stay required and checked.
+    for (key, value) in [
+        ("lastModified", json!(-1)),
+        ("lastModified", json!("1700000000")),
+        ("revCount", json!(0)),
+        ("rev", json!("1".repeat(40))),
+        ("submodules", json!(true)),
+        (
+            "narHash",
+            json!("sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ),
+    ] {
+        assert!(with(key, value.clone()).is_err(), "{key} = {value}");
+    }
+    for key in ["narHash", "rev", "revCount"] {
+        let mut locked = locked.clone();
+        locked.as_object_mut().unwrap().remove(key);
+        assert!(eval(locked).is_err(), "{key}");
+    }
+}
