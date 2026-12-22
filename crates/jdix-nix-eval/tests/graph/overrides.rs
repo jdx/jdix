@@ -56,6 +56,9 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original?ref=0123456789abcdef",
         "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?dir=flakes/library",
+        "github://github.com/sample/original/release-26.05",
+        "gitlab://gitlab.com/sample/original?ref=main",
+        "sourcehut://git.sr.ht/~sample/original?ref=main",
         // easy-template declares FlakeHub ranges that the root replaces.
         "https://flakehub.com/f/NixOS/nixpkgs/0.1",
         "https://flakehub.com/f/ipetkov/crane/*",
@@ -229,6 +232,22 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         consumer.replace("github:sample/original", "nixpkgs/a..b"),
         consumer.replace("github:sample/original", "nixpkgs//some-branch"),
         consumer.replace("github:sample/original", "flake:nixpkgs?dir=lib"),
+        consumer.replace(
+            "github:sample/original",
+            "github://example.org/sample/original",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github://github.com:443/sample/original",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "gitlab://github.com/sample/original",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "sourcehut://git.sr.ht//~sample/original",
+        ),
         consumer.replace(
             "github:sample/original",
             "https://flakehub.com/f/NixOS/nixpkgs/0.1?dir=x",
