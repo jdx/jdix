@@ -508,10 +508,10 @@ pub(super) fn is_package_name(name: &str) -> bool {
         }
 }
 
-/// A registry package that a lockfile pins.
+/// A package that a lockfile pins.
 #[derive(Debug, PartialEq, Eq)]
 struct Package {
-    /// `<name>@<version>`.
+    /// `<name>@<version>`, or the URL of a tarball from no registry.
     id: String,
     url: String,
     integrity: Integrity,
@@ -593,7 +593,7 @@ fn packages<E: From<LockError>>(
                 .and_then(|packages| packages.get(id))
                 .ok_or_else(|| BadLock(format!("no package {id:?}")))?;
             if !is_directory(id, package) {
-                found.insert(id.to_owned(), registry_package(id, package)?);
+                found.insert(id.to_owned(), pinned_package(id, package)?);
             }
         }
         seen.insert(key);
@@ -639,15 +639,35 @@ fn is_directory(id: &str, package: &Yaml) -> bool {
     id.contains("@file:") && kind.and_then(Yaml::text) == Some("directory")
 }
 
-fn registry_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
+/// The URL in the `id` of a package that a project gets as a tarball from there.
+fn tarball_url(id: &str) -> Option<&str> {
+    // pnpm prepares the tarballs of these hosts as it does Git repositories.
+    const GIT_HOSTS: [&str; 3] = [
+        "https://bitbucket.org/",
+        "https://codeload.github.com/",
+        "https://gitlab.com/",
+    ];
+    let (name, _) = id.split_once("@https://")?;
+    let url = &id[name.len() + 1..];
+    // The URL is quoted in the text of the database.
+    let supported = is_package_name(name)
+        && normal_url(url)
+        && !url.contains('\'')
+        && !GIT_HOSTS.iter().any(|host| url.starts_with(host));
+    supported.then_some(url)
+}
+
+fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
+    let from_url = tarball_url(id);
     let (name, version) = id
         .rsplit_once('@')
         .filter(|(name, version)| {
-            is_package_name(name)
-                && version.starts_with(|c: char| c.is_ascii_digit())
-                && version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            from_url.is_some()
+                || is_package_name(name)
+                    && version.starts_with(|c: char| c.is_ascii_digit())
+                    && version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
         })
         .ok_or_else(|| UnsupportedLock(format!("has a dependency {id} from no registry")))?;
     let resolution =
@@ -670,6 +690,7 @@ fn registry_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
             .text()
             .ok_or_else(|| BadLock(format!("{id}: tarball is not a string")))?
             .to_owned(),
+        None if from_url.is_some() => return Err(BadLock(format!("{id}: no tarball"))),
         None => {
             let file = name.rsplit('/').next().unwrap_or_default();
             let version = version.split('+').next().unwrap_or_default();
@@ -681,8 +702,11 @@ fn registry_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
             "has an unsupported URL for {id}: {url:?}"
         )));
     }
+    if from_url.is_some_and(|from| from != url) {
+        return Err(UnsupportedLock(format!("has another URL for {id}: {url}")));
+    }
     Ok(Package {
-        id: id.to_owned(),
+        id: from_url.unwrap_or(id).to_owned(),
         url,
         plain: integrity.sri() == text,
         integrity,
@@ -778,6 +802,14 @@ pub(super) fn realize(
         )));
     }
 
+    if deps.pnpm != Pnpm::V11
+        && let Some(package) = packages.iter().find(|p| p.id.starts_with("https://"))
+    {
+        return Err(unsupported(format!(
+            "lockfile has a dependency {} from no registry",
+            package.id
+        )));
+    }
     // The keys of the database have the text of the lockfile.
     if deps.pnpm == Pnpm::V11
         && let Some(package) = packages.iter().find(|package| !package.plain)
