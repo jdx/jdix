@@ -12,6 +12,9 @@ use std::rc::Rc;
 // The pinned Hackage package set is 16,633,890 bytes and 1,782,217 tokens.
 // File, path and evaluation work are still shared with ordinary modules.
 pub(crate) const MAX_BYTES: usize = 16 << 20;
+/// Large modules per evaluation. A flake that locks two nixpkgs revisions can
+/// use Haskell packages of both.
+pub(crate) const MAX_MODULES: usize = 2;
 const MAX_TOKENS: usize = 2 << 20;
 const MAX_FIELDS: usize = 32_768;
 const FIELD_TOKENS: usize = 8192;
