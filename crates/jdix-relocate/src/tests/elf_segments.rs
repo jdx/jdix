@@ -92,7 +92,7 @@ fn a_string_table_may_go_on_in_the_next_segment() {
 #[test]
 fn a_string_table_must_be_one_range_in_the_file_and_in_memory() {
     let source = &jq()[0].store_path;
-    let cases: [(&str, &[Segment]); 9] = [
+    let cases: [(&str, &[Segment]); 11] = [
         ("no next segment", &[FIRST]),
         ("not loadable", &[FIRST, (PT_NOTE, CUT, CUT, REST, REST)]),
         (
@@ -124,6 +124,11 @@ fn a_string_table_must_be_one_range_in_the_file_and_in_memory() {
             &[FIRST, (PT_LOAD, CUT, CUT, 8, 8)],
         ),
         ("the wrong order", &[SECOND, FIRST]),
+        ("less memory than file", &[(PT_LOAD, 0, 0, FILE_SIZE, CUT)]),
+        (
+            "less memory than file in the next segment",
+            &[FIRST, (PT_LOAD, CUT, CUT, REST, 8)],
+        ),
     ];
     for wide in [true, false] {
         for (what, loads) in cases {
