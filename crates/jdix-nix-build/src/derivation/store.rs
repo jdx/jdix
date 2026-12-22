@@ -863,7 +863,14 @@ impl StorePlan {
         }
         for output in &outputs {
             let path = self.directory.join(output);
-            fs::rename(store.join(output), &path).map_err(|_| BuildError::Output(path.clone()))?;
+            let built = store.join(output);
+            if built.symlink_metadata().is_err() {
+                return Err(BuildError::Output(path));
+            }
+            // The sandbox and everything in it are gone.
+            #[cfg(unix)]
+            crate::output::open_up(&built, 0)?;
+            fs::rename(&built, &path)?;
             crate::output::canonicalize(&path, 0)?;
         }
         fs::remove_dir(&store)?;
