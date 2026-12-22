@@ -103,6 +103,9 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs";"#,
         r#"inputs.dep.inputs = { nixpkgs.follows = ""; lib.follows = "a/b-c.d_e"; };"#,
         r#"inputs.dep = { inputs.nixpkgs.follows = "nixpkgs"; flake = false; };"#,
+        // As TrevRPC overrides an input of gomod2nix's flake-utils.
+        r#"inputs.dep.inputs = { nixpkgs.follows = "nixpkgs"; utils.inputs.systems.follows = "systems"; };"#,
+        r#"inputs.dep.inputs.a.inputs.b.inputs.c.follows = "gone/too";"#,
     ];
     for overrides in nested {
         let child = consumer.replace("outputs =", &format!("{overrides} outputs ="));
@@ -119,7 +122,13 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs = { };"#,
         r#"inputs.dep.inputs.nixpkgs.url = "github:sample/nixpkgs";"#,
         r#"inputs.dep.inputs.nixpkgs = { follows = "nixpkgs"; flake = false; };"#,
-        r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = "lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs = { };"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib = { };"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib.url = "github:sample/lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = "../lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs."1x".follows = "lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = (throw "computed");"#,
+        r#"inputs.dep.inputs.nixpkgs = { flake = 0; inputs.lib.follows = "lib"; };"#,
         r#"inputs.dep.inputs.nixpkgs.follows = "../nixpkgs";"#,
         r#"inputs.dep.inputs.nixpkgs.follows = "a//b";"#,
         r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs/";"#,
@@ -137,6 +146,19 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "{child}"
         );
     }
+    // Nix has no limit of its own. Here `inputs` may nest up to 16 deep.
+    let nested = |depth| {
+        let names = "a.inputs.".repeat(depth);
+        consumer.replace(
+            "outputs =",
+            &format!("inputs.dep.inputs.{names}b.follows = \"b\"; outputs ="),
+        )
+    };
+    check(&helpers, &nested(15)).unwrap();
+    assert!(matches!(
+        check(&helpers, &nested(16)),
+        Err(Error::Inputs(_))
+    ));
     // Nix 2.36.0 uses the replacement's flake status, even when the
     // child requested a non-flake. The selected flake exports value.
     for flag in ["false", "true"] {
