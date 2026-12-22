@@ -359,6 +359,13 @@ impl FlakeClosure {
 /// evaluation error. [resolve_installable_at_with_sources] can supply a
 /// [LockedFetcher] for the locked ones.
 ///
+/// `builtins.getFlake` accepts `github:OWNER/REPO/REV` with a full commit
+/// and finds its tree as `fetchTree` does. The flake is called like a
+/// locked input. If it has inputs, its own `flake.lock` must match their
+/// declarations and pin each one to a GitHub commit, HTTPS tarball or HTTPS
+/// file by NAR hash. They are all fetched before the flake is called. Its
+/// `nixConfig` is never applied. Other references fail without I/O.
+///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// with larger shared budgets of 2,048 files, 3,072 lookup paths, 12 MiB
 /// of source, 1,048,576 tokens and 512 times the usual work budget
@@ -481,7 +488,8 @@ pub fn resolve_installable_at_with_git(
 ///
 /// With [SourceOptions::fetcher], a forced `fetchTree` of a full GitHub
 /// commit or of an HTTPS tarball with a `narHash`, or a `fetchTarball`
-/// with a `sha256`, that no verified tree matches goes to the fetcher. The
+/// with a `sha256`, that no verified tree matches goes to the fetcher. So do
+/// the commit that `getFlake` names and the inputs its `flake.lock` pins. The
 /// evaluator requires the fetcher to report any requested hash, checks the
 /// NAR bytes against the reported hash, and mounts the tree as `source`. Up to
 /// 512 trees can be fetched. Like extra trees, they are reachable only

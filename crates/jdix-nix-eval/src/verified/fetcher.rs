@@ -19,7 +19,8 @@ pub enum LockedFetch {
     /// from github.com as `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`.
     /// `rev` is a full lowercase SHA-1 commit. Without `nar_hash` the
     /// commit is the only lock, as in Nix: only HTTPS to github.com
-    /// authenticates the archive.
+    /// authenticates the archive. `builtins.getFlake` of a full commit and
+    /// GitHub inputs in that flake's lock make the same request.
     GitHub {
         owner: String,
         repo: String,

@@ -1,6 +1,9 @@
-//! Every fixture supplies the entire pinned tree. Only `locked` uses a fetcher.
+//! Every fixture supplies the entire pinned tree. Only `locked` and
+//! `get_flake` use a fetcher.
 #[path = "fetch_tree/external.rs"]
 mod external;
+#[path = "fetch_tree/get_flake.rs"]
+mod get_flake;
 #[path = "fetch_tree/locked.rs"]
 mod locked;
 #[path = "fetch_tree/shallow.rs"]

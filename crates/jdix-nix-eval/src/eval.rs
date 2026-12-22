@@ -21,6 +21,8 @@ mod fetch_url;
 mod field_name;
 mod fields;
 mod flakes;
+#[cfg(feature = "verified-sources")]
+mod get_flake;
 mod imports;
 mod inspect;
 pub(crate) mod json;
@@ -201,7 +203,7 @@ struct Eval<'a> {
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     #[cfg(feature = "verified-sources")]
-    github_trees: Vec<(crate::locked_inputs::Source, Id)>,
+    github_trees: Vec<(crate::locked_inputs::Source, crate::bundle::TreeId, Id)>,
     #[cfg(feature = "verified-sources")]
     git_trees: Vec<fetch_tree::GitTree>,
     #[cfg(feature = "verified-sources")]

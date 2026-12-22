@@ -40,13 +40,16 @@ fn pure_builtin_names_and_updates_match_nix_2_36() {
 fn selecting_a_known_unsupported_field_still_fails() {
     let lock = lock(json!({}), json!({}));
     for expr in [
-        "builtins.getFlake or null",
-        "merged.getFlake or null",
-        "if builtins ? getFlake then merged.getFlake else null",
+        "builtins.parseFlakeRef or null",
+        "merged.parseFlakeRef or null",
+        "if builtins ? parseFlakeRef then merged.parseFlakeRef else null",
     ] {
         let flake = FLAKE.replace("override.getFlake", &format!("({expr})"));
         let err = closure(&flake, &lock, &[], "default").unwrap_err();
-        assert_eq!(err.root(), &Error::UnsupportedBuiltin("getFlake".into()));
+        assert_eq!(
+            err.root(),
+            &Error::UnsupportedBuiltin("parseFlakeRef".into())
+        );
     }
 }
 
