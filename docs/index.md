@@ -1,12 +1,12 @@
 ---
 layout: home
 title: Nix without Nix
-description: A ground-up, clean-room MIT reimplementation of Nix in Rust — evaluator, store, relocator, and sandboxed builder. No daemon, no /nix, no Nix required.
+description: An MIT-licensed reimplementation of Nix in Rust — evaluator, store, relocator, and sandboxed builder. No daemon, no /nix, no Nix required.
 
 hero:
   name: "jdix"
   text: "Nix without Nix."
-  tagline: "A ground-up, clean-room MIT reimplementation of Nix in Rust — evaluator, store, relocator, and sandboxed builder. Clone any Nix flake and run its dev shells, packages, and apps with no daemon, no root, and no /nix."
+  tagline: "An MIT-licensed reimplementation of Nix in Rust — evaluator, store, relocator, and sandboxed builder. Clone any Nix flake and run its dev shells, packages, and apps with no daemon, no root, and no /nix."
   image:
     src: /logo.svg
     alt: jdix crystalline hexagon logo
@@ -42,8 +42,8 @@ features:
     details: Substitutes from Ed25519-signed binary caches and builds cache misses in Bubblewrap (Linux) or Seatbelt (macOS). Never runs package code or shell hooks merely by entering a directory.
     link: /architecture/security
     linkText: Security model
-  - title: Clean-room MIT Rust
-    details: Written from scratch from published formats and black-box behavioral tests — zero Nix, Lix, GPL, or LGPL code or dependencies, with unsafe_code forbidden across the entire workspace.
+  - title: MIT-licensed Rust
+    details: An embeddable Rust implementation with no dependencies on Nix, Lix, or GPL/LGPL crates, and unsafe_code forbidden across the entire workspace.
     link: /architecture/how-it-works
     linkText: How jdix works
 ---

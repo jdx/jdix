@@ -9,9 +9,7 @@ interface InstallMethod {
 
 const methods: InstallMethod[] = [
   { id: "mise", label: "mise", command: "mise use -g jdix" },
-  { id: "curl", label: "Shell", command: "curl -fsSL https://jdix.jdx.dev/install.sh | sh" },
   { id: "cargo", label: "Cargo", command: "cargo install jdix" },
-  { id: "brew", label: "Homebrew", command: "brew install jdx/tap/jdix" },
 ];
 
 const selected = ref("mise");
@@ -91,7 +89,7 @@ async function copyCommand() {
     </div>
     <p class="copy-status" role="status" aria-live="polite">{{ status }}</p>
     <p class="install-note">
-      <span>Linux (x86_64 &amp; aarch64) · macOS (Apple Silicon &amp; Intel) · MIT License</span>
+      <span>Linux (x86_64 &amp; aarch64) · macOS (Apple Silicon) · MIT License</span>
       <a href="/installation"
         >All install options <span aria-hidden="true">→</span></a
       >
