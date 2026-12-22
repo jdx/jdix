@@ -24,6 +24,9 @@ pub(super) fn direct_matches(
         return hosted_url_matches(declaration, original);
     }
     if declaration.contains_key("url") {
+        if super::super::file::is_null_device(original) {
+            return null_device_matches(declaration, declared_flake, original);
+        }
         if declaration.contains_key("type") {
             return typed_url_matches(declaration, original);
         }
@@ -61,6 +64,36 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(&declared, url));
     }
     fields_match(declaration, original)
+}
+
+fn null_device_matches(
+    declaration: &Fields,
+    declared_flake: bool,
+    original: &wire::Attrs,
+) -> Result<bool, Error> {
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "type" | "url" | "narHash" | "flake" | "inputs"))
+    {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    let optional = |key: &str| {
+        declaration
+            .contains_key(key)
+            .then(|| literal(declaration, key))
+            .transpose()
+    };
+    let url = literal(declaration, "url")?;
+    // As for any plain URL, only `flake = false` makes this a file.
+    if declared_flake && !declaration.contains_key("type") && !url.starts_with("file+") {
+        return Ok(false);
+    }
+    Ok(super::super::file::null_device_matches(
+        optional("type")?,
+        url,
+        optional("narHash")?,
+        original,
+    ))
 }
 
 // Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL

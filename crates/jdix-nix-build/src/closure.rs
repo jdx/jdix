@@ -884,7 +884,8 @@ impl ClosurePlan {
             &preferred,
             &inline_mirrors,
         )?
-        .with_pinned_outputs(closure.imported_outputs.clone())?;
+        .with_pinned_outputs(closure.imported_outputs.clone())?
+        .with_input_addressed(input_addressed_outputs(closure));
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
@@ -1110,6 +1111,25 @@ fn local_file(mut nar: &[u8]) -> Option<&[u8]> {
     (key == b"contents").then_some(())?;
     let contents = token(&mut nar)?;
     (token(&mut nar)? == b")" && nar.is_empty()).then_some(contents)
+}
+
+/// Base names of the outputs of input-addressed derivations. The others carry
+/// a hash of their contents instead of only a path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn input_addressed_outputs(closure: &FlakeClosure) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for node in closure.derivations.values() {
+        let Some(outputs) = node.json["outputs"].as_object() else {
+            continue;
+        };
+        for (name, path) in &node.outputs {
+            let only_path = outputs.get(name).and_then(Value::as_object);
+            if only_path.is_some_and(|o| o.len() == 1 && o.contains_key("path")) {
+                names.insert(base(path).to_owned());
+            }
+        }
+    }
+    names
 }
 
 fn base(path: &str) -> &str {

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use ureq::config::{AutoHeaderValue, RedirectAuthHeaders};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
-use ureq::{Agent, BodyReader};
+use ureq::{Agent, BodyReader, ResponseExt};
 
 /// The most redirects followed for one request.
 pub const MAX_REDIRECTS: u32 = 5;
@@ -178,7 +178,15 @@ pub fn is_not_found(err: &io::Error) -> bool {
 /// A response body, read from the connection as the caller reads it.
 pub struct Body {
     reader: BodyReader<'static>,
+    url: String,
     task: Option<Task>,
+}
+
+impl Body {
+    /// The URL that answered, after any redirects.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
 }
 
 impl Read for Body {
@@ -495,6 +503,7 @@ fn request(
     if !(200..300).contains(&status) {
         return Err(io::Error::other(Status(status)));
     }
+    let final_url = response.get_uri().to_string();
     let body = response.into_body();
     let task = Task::bytes(
         format!("downloading {}", redact_url(url)),
@@ -502,6 +511,7 @@ fn request(
     );
     Ok(Body {
         reader: body.into_reader(),
+        url: final_url,
         task: Some(task),
     })
 }
@@ -829,6 +839,21 @@ mod tests {
         let err = fetch(&server, "/r/0?6", &[], None).unwrap_err();
         assert!(err.to_string().contains("too many redirects"), "{err}");
         assert!(!is_not_found(&err));
+    }
+
+    #[test]
+    fn a_body_names_the_url_that_answered() {
+        let server = Server::start(|req, _| match req.path.as_str() {
+            "/old?q=1" => redirect("/new?q=1".into()),
+            _ => ok("x"),
+        });
+        let token = [("PRIVATE-TOKEN", "glpat-top-secret")];
+        for headers in [&[][..], &token] {
+            for (path, answered) in [("/old?q=1", "/new?q=1"), ("/new?q=1", "/new?q=1")] {
+                let body = request(&server.agent(), &server.url(path), headers, None).unwrap();
+                assert_eq!(body.url(), server.url(answered));
+            }
+        }
     }
 
     #[test]

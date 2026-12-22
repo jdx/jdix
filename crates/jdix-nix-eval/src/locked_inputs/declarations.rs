@@ -49,6 +49,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Names can be dotted or hyphenated numbers such as `24.05` or `2026-09-23`,
 /// or start with a lowercase ASCII letter followed by ASCII letters, digits,
 /// dots, underscores or hyphens.
+/// `file:///dev/null` and `file:/dev/null` must be locked as a non-flake with the hash
+/// of an empty file. They are always empty and never opened.
 /// GitHub raw JSON files require `flake = false`, an identical original and
 /// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
 /// The declaration URL may include the explicit `file+` prefix.
@@ -922,7 +924,9 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Sourcehut => "sourcehut",
         Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
-        Forge::GithubFile => return super::file::declaration(id, source, original),
+        Forge::GithubFile | Forge::EmptyFile => {
+            return super::file::declaration(id, source, original);
+        }
         Forge::CachedPath => return Ok("nixpkgs".into()),
         Forge::GithubTarball | Forge::FlakeHub => {
             return super::archives::declaration(id, source, original);

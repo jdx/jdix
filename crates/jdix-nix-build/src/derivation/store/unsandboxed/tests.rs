@@ -99,6 +99,7 @@ impl Fixture {
             args: vec!["-c".into(), script.into()],
             env,
             build_files: vec![("attrs".into(), "text".into())],
+            graphs: None,
             build_paths: BTreeSet::from(["NIX_BUILD_TOP".into(), "TMPDIR".into()]),
             checks: Default::default(),
             closure: Default::default(),
