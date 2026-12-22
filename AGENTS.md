@@ -27,8 +27,8 @@ Keep changes focused and testable. No external PRs.
   commit, license, notices and local changes. Check transitive dependencies with
   cargo deny. Never lower the license checks to add a dependency.
 - Do not read implementation source from Nix, Lix, Tvix, Snix, nix-direnv, devenv or
-  other copyleft Nix tools. This covers every route: GitHub pages and raw files, API
-  and code search, clones, source tarballs, store paths, patches, web search excerpts,
+  other Nix implementations, whatever their license. This covers every route: GitHub
+  pages and raw files, API and code search, clones, source tarballs, store paths, patches, web search excerpts,
   subagents and other people's summaries. Work from the published manuals, format
   specifications, MIT-licensed nixpkgs expressions, and black-box runs of released
   binaries. If a behavior is undocumented, write a differential test for it.
