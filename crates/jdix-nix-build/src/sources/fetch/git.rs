@@ -536,7 +536,7 @@ fn serialize_tree_with_submodules<R: Read>(
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
             let (sub_objects, sub_tree) =
-                fetch_rev_tree(send, &sub_url, &sub_rev, false, ctx.budget, fail)?;
+                fetch_rev_tree(send, &sub_url, &sub_rev, RevObject::Tag, ctx.budget, fail)?;
             Ok(tree::SubmoduleCheckout::Tree {
                 objects: sub_objects,
                 tree: sub_tree,
@@ -594,8 +594,11 @@ pub(crate) fn fetch_fixed<R: Read>(
     }
     let mut budget = FetchBudget::new(limits, fetch_submodules);
     budget.pack.objects = budget.pack.objects.saturating_add(8);
-    let (objects, root_tree) =
-        fetch_rev_tree(send, url, rev, nar_hash.is_some(), &mut budget, &fail)?;
+    let allowed = match nar_hash {
+        Some(_) => RevObject::Tree,
+        None => RevObject::Commit,
+    };
+    let (objects, root_tree) = fetch_rev_tree(send, url, rev, allowed, &mut budget, &fail)?;
 
     let (nar, _) = if !fetch_submodules {
         let tree_limits = tree::Limits {
@@ -633,14 +636,23 @@ pub(crate) fn fetch_fixed<R: Read>(
     limits.verify_nar(nar, nar_hash).map_err(fail)
 }
 
-/// Fetch `rev` and return its objects and root tree. With `any_object`, `rev`
-/// may also name a tag object or a tree, not only a commit. A tag object that
-/// leads to a tree is refused either way, as `nix-prefetch-git` does.
+/// What the ID of a revision may name.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RevObject {
+    Commit,
+    /// Also a tag that leads to a commit.
+    Tag,
+    /// Also a tree itself.
+    Tree,
+}
+
+/// Fetch `rev` and return its objects and root tree. A tag object that leads to
+/// a tree is refused in any case, as `nix-prefetch-git` does.
 fn fetch_rev_tree<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
-    any_object: bool,
+    allowed: RevObject,
     budget: &mut FetchBudget,
     fail: &impl Fn(io::Error) -> BuildError,
 ) -> Result<(Objects, Oid), BuildError> {
@@ -726,10 +738,10 @@ fn fetch_rev_tree<R: Read>(
                 let commit = tree::commit(data).map_err(fail)?;
                 return Ok((objects, commit.tree));
             }
-            Some((Kind::Tag, data)) if any_object => {
+            Some((Kind::Tag, data)) if allowed >= RevObject::Tag => {
                 current = tree::peel_tag(data).map_err(fail)?;
             }
-            Some((Kind::Tree, _)) if any_object && !peeled && current == want => {
+            Some((Kind::Tree, _)) if allowed == RevObject::Tree && !peeled && current == want => {
                 return Ok((objects, want));
             }
             Some(_) => return Err(fail(invalid("git rev is not a commit"))),
