@@ -76,6 +76,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A replaced URL can also be a registry name: `ID`, `ID/REF`, `ID/FULL_REV` or
 /// `ID/REF/FULL_REV`, optionally after `flake:`. Only its spelling is checked.
 /// Relative paths, queries, fragments, percent-escapes and authorities are refused.
+/// A replaced literal `follows` path only needs valid input names, as Nix
+/// never resolves it.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert, however deep `inputs` nests them.
 /// A checked parent override may supply a required child output parameter
@@ -104,6 +106,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `commit-lock-file-summary` string and `allow-import-from-derivation = false`.
 /// Flakes cannot enable imports from derivations, change the caller's cache
 /// configuration or grant trust to a signing key.
+/// The root may otherwise declare only `description`, `inputs` and `outputs`.
+/// [super::reconcile_all] ignores other attributes of a locked input, such
+/// as an old `edition`. They are never part of the input's value, but in a
+/// recursive set its outputs can still refer to them.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. The outputs body uses the verified source grammar. Path literals
@@ -176,7 +182,7 @@ pub(super) fn check_inputs(
     let mut children = BTreeMap::new();
     let empty = Fields::default();
     let root = literal_fields(expr)?;
-    let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
+    let inputs = declared_inputs(root, edges, prefix.is_empty(), ignored)?.unwrap_or(&empty);
     let submodules = if prefix.is_empty() || node.ancestor().is_some() {
         submodule_flag(inputs)?
     } else {
@@ -461,6 +467,11 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if attributes != 1 {
         return Ok(false);
     }
+    // Nix 2.36 never resolves the replaced path either, even when it names
+    // nothing, so it is as inert as a replaced URL.
+    if declaration.contains_key("follows") {
+        return Ok(follows_path(literal(declaration, "follows")?));
+    }
     let url = literal(declaration, "url")?;
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
@@ -613,16 +624,18 @@ fn replaced_overrides(inputs: &Expr, depth: usize) -> Result<bool, Error> {
         if !fields.contains_key("follows") {
             return Ok(false);
         }
-        let path = literal(fields, "follows")?;
-        if !path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .all(input_name)
-        {
+        if !follows_path(literal(fields, "follows")?) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A follows path is empty, for the root, or slash-separated input names.
+// Nix ignores empty components, so "a//b" is "a/b" and "/" is the root.
+fn follows_path(path: &str) -> bool {
+    path.split('/')
+        .all(|name| name.is_empty() || input_name(name))
 }
 
 /// `self` names the flake itself. Nix refuses it as an input at any depth, but
@@ -715,10 +728,18 @@ fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Res
 fn declared_inputs<'a>(
     root: &'a Fields,
     edges: &BTreeMap<String, Input>,
+    is_root: bool,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<Option<&'a Fields>, Error> {
     let mut inputs = None;
     for (key, binding) in root {
+        // Nix refuses other attributes only when it reads a flake to lock
+        // it. For an input with a lock entry it uses just the outputs, so
+        // an old `edition` or `epoch` there matters only if the set is
+        // recursive and the outputs refer to it.
+        if !is_root && !matches!(key.as_str(), "nixConfig" | "inputs" | "outputs") {
+            continue;
+        }
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
             ("nixConfig", config) => ignore_nix_config(config, ignored)?,

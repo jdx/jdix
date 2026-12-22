@@ -189,6 +189,21 @@ fn replays_a_directory_import_with_the_producer_output_as_its_logical_root() {
         with_imports(r#"mk (import "${generated.dev}/name.nix")"#, inputs).unwrap(),
         expected
     );
+    for (scope, file) in [
+        ("{ }", "generated.dev"),
+        ("builtins", "generated.dev"),
+        (
+            "(builtins // { extra = 1; })",
+            r#""${generated.dev}/name.nix""#,
+        ),
+    ] {
+        let scoped = format!("mk (builtins.scopedImport {scope} {file})");
+        assert_eq!(with_imports(&scoped, inputs).unwrap(), expected);
+        assert!(matches!(
+            step(&scoped).unwrap(),
+            EvaluationStep::NeedsOutput { .. }
+        ));
+    }
     // crane's findCargoFiles walks a generated source through discarded
     // strings once the output is imported, as Nix 2.36 does.
     let walk = r#"let
@@ -507,6 +522,59 @@ fn equivalent_project_link_is_available_in_either_evaluation_order() {
         evaluate("remote", "different").unwrap_err().root(),
         Error::Unsupported("imported symlink as a standalone source")
     ));
+}
+
+// Stock Nix 2.36.0. opam-nix reads a directory of a built output, drops the
+// context of its string and copies the path it names. The copy depends on its
+// own content instead of the derivation.
+#[test]
+fn a_path_spelled_from_a_read_output_is_copied_by_content() {
+    let consumer = r#"derivation { name = "consumer"; system = "x86_64-linux";
+        builder = "/never"; src = "${SRC}"; }"#;
+    let discarded = r#"/. + builtins.unsafeDiscardStringContext "${generated.dev}/files""#;
+    let read =
+        format!(r#"builtins.deepSeq (builtins.readDir "${{generated.dev}}/files") ({discarded})"#);
+    let expr = consumer.replace("SRC", &read);
+    let EvaluationStep::NeedsOutput { producer, .. } = step(&expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let nar = {
+        use super::nar::{entry, file, tokens};
+        let mut nar = vec![];
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        entry(&mut nar, "files", b"directory");
+        file(&mut nar, "a", b"hi\n");
+        tokens(&mut nar, &[b")", b")", b")"]);
+        nar
+    };
+    let source = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let evaluate = |expr: &str| {
+        let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+        with_imports(expr, &[bound])
+    };
+    let EvaluationStep::Resolved(found) = evaluate(&expr).unwrap() else {
+        panic!("expected a closure")
+    };
+    let copied = source
+        .named_path_metered("files", "files", |_| Ok(()))
+        .unwrap();
+    let closure = found.closure;
+    let drv = &closure.derivations[&closure.drv_path].json;
+    assert_eq!(drv["env"]["src"], copied.as_str());
+    assert!(closure.sources.contains(&copied));
+    assert_eq!(
+        closure.generated_sources.get(&copied),
+        source
+            .copied_nar_metered("files", |_| Ok(()))
+            .unwrap()
+            .as_ref()
+    );
+    // Nix forbids the path until the evaluation has built the output, and
+    // plain text never names it.
+    for src in [discarded.to_owned(), format!(r#"/. + "{path}/files""#)] {
+        assert!(evaluate(&consumer.replace("SRC", &src)).is_err(), "{src}");
+    }
 }
 
 #[test]
