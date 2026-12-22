@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use tar::EntryType;
 
-const ANY_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+pub(super) const ANY_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 // Write raw header fields so tests can describe entries a well-behaved
 // builder would refuse, such as traversal and absolute paths.
@@ -42,7 +42,7 @@ fn gzip(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-fn sri(bytes: &[u8]) -> String {
+pub(super) fn sri(bytes: &[u8]) -> String {
     format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(bytes)))
 }
 
@@ -95,7 +95,7 @@ fn github_style() -> Vec<u8> {
 
 // Assembled token by token from the published NAR grammar, independently of
 // the encoder under test.
-fn nar(tokens: &[&[u8]]) -> Vec<u8> {
+pub(super) fn nar(tokens: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for token in tokens {
         out.extend_from_slice(&(token.len() as u64).to_le_bytes());
@@ -105,7 +105,7 @@ fn nar(tokens: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn expected_nar() -> Vec<u8> {
+pub(super) fn expected_nar() -> Vec<u8> {
     nar(&[
         b"nix-archive-1",
         b"(",

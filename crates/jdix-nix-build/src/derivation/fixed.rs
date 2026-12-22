@@ -11,7 +11,7 @@ use base64::prelude::*;
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
-use jdix_store::source::{LargeSource, TarballLimits, nar_from_tarball};
+use jdix_store::source::{LargeSource, TarballLimits, nar_from_tarball, nar_from_zip};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
@@ -186,8 +186,9 @@ struct GitCheckout {
 enum Kind {
     /// The download is the output, a regular file.
     File { executable: bool },
-    /// fetchzip: unpack a tarball and strip its lone top-level directory.
-    Unpack,
+    /// fetchzip: unpack a tarball, or a ZIP archive if its temporary name
+    /// ends in `.zip`, and strip its lone top-level directory.
+    Unpack { zip: bool },
     /// fetchpatch: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
@@ -1060,7 +1061,7 @@ impl Fixed {
                 crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
-            Kind::Unpack => {
+            Kind::Unpack { zip } => {
                 let Hash::Sha256(_) = self.hash else {
                     unreachable!("recipe requires SHA-256 for unpacked outputs")
                 };
@@ -1080,7 +1081,8 @@ impl Fixed {
                     return Err(self.failed("download exceeds the archive limit"));
                 }
                 let sri = self.hash.sri();
-                let unpacked = nar_from_tarball(&archive, &sri, limits).map_err(|err| {
+                let unpack = if *zip { nar_from_zip } else { nar_from_tarball };
+                let unpacked = unpack(&archive, &sri, limits).map_err(|err| {
                     if err.kind() == io::ErrorKind::Unsupported {
                         Unsupported(format!("fixed-output derivation {}: {err}", self.drv))
                     } else {
@@ -1720,7 +1722,11 @@ fn recipe(
         if !matches!(hash, Hash::Sha256(_)) {
             return Err("fetchzip with a non-SHA-256 hash is unsupported".into());
         }
-        Kind::Unpack
+        // As in nixpkgs' unpackFile, the name alone selects `unzip`.
+        let zip = post_fetch
+            .strip_suffix(FETCHZIP_TAIL)
+            .is_some_and(|head| head.ends_with(".zip"));
+        Kind::Unpack { zip }
     } else if !to_temp
         && !executable
         && method == Method::Flat
