@@ -189,6 +189,21 @@ fn replays_a_directory_import_with_the_producer_output_as_its_logical_root() {
         with_imports(r#"mk (import "${generated.dev}/name.nix")"#, inputs).unwrap(),
         expected
     );
+    for (scope, file) in [
+        ("{ }", "generated.dev"),
+        ("builtins", "generated.dev"),
+        (
+            "(builtins // { extra = 1; })",
+            r#""${generated.dev}/name.nix""#,
+        ),
+    ] {
+        let scoped = format!("mk (builtins.scopedImport {scope} {file})");
+        assert_eq!(with_imports(&scoped, inputs).unwrap(), expected);
+        assert!(matches!(
+            step(&scoped).unwrap(),
+            EvaluationStep::NeedsOutput { .. }
+        ));
+    }
     // crane's findCargoFiles walks a generated source through discarded
     // strings once the output is imported, as Nix 2.36 does.
     let walk = r#"let

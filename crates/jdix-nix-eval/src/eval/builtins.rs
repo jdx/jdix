@@ -79,6 +79,7 @@ pub(super) enum Primitive {
     Path,
     #[cfg(feature = "verified-sources")]
     FilterSource(Option<Id>),
+    ScopedImport(Option<Id>),
     #[cfg(feature = "verified-sources")]
     PathExists,
     #[cfg(feature = "verified-sources")]
@@ -420,6 +421,10 @@ impl<'a> Eval<'a> {
             }
             Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
+            Primitive::ScopedImport(None) => {
+                Ok(Head::Primitive(Primitive::ScopedImport(Some(arg))))
+            }
+            Primitive::ScopedImport(Some(scope)) => self.scoped_import(scope, arg, depth),
             #[cfg(feature = "verified-sources")]
             Primitive::FetchUrl => self.fetch_url(arg, depth),
             #[cfg(feature = "verified-sources")]
