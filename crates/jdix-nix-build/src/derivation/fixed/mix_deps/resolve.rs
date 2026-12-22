@@ -4,7 +4,7 @@
 use super::project::{Dep, From, HexLock, Locked, MIX_LOCK, Project};
 use super::{Context, MIX_EXS};
 use crate::BuildError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Dependencies of dependencies.
 const MAX_DEPTH: usize = 256;
@@ -55,6 +55,7 @@ pub(super) fn resolve(
                     from: From::Path(format!("{apps_path}/{directory}")),
                     app: directory,
                     skipped: false,
+                    overrides: false,
                     umbrella: true,
                     env: String::new(),
                 });
@@ -62,7 +63,7 @@ pub(super) fn resolve(
         }
     }
     deps.extend(resolver.nodes(&root.deps, "", None)?);
-    resolver.level(deps, &BTreeSet::new(), 0)?;
+    resolver.level(deps, &BTreeMap::new(), 0)?;
     Ok(resolver.packages)
 }
 
@@ -72,6 +73,8 @@ struct Node {
     from: From,
     /// `only` excludes it.
     skipped: bool,
+    /// Even for the dependencies that require it.
+    overrides: bool,
     /// Mix treats a project of the umbrella like the root.
     umbrella: bool,
     env: String,
@@ -130,6 +133,7 @@ impl Resolver<'_> {
                     from => from.clone(),
                 },
                 skipped: self.env.is_some_and(excluded),
+                overrides: dep.overrides,
                 umbrella: false,
                 env: dep.env.clone(),
             });
@@ -138,11 +142,13 @@ impl Resolver<'_> {
     }
 
     /// Visit `nodes`, which have the same parent, and then what they depend on.
-    /// An ancestor or a sibling of one overrides any dependency below.
+    /// An ancestor or a sibling of one overrides any dependency below. `upper` has
+    /// their names, and whether Mix fails if a dependency below requires one of
+    /// them because `only` excludes it here.
     fn level(
         &mut self,
         nodes: Vec<Node>,
-        upper: &BTreeSet<String>,
+        upper: &BTreeMap<String, bool>,
         depth: usize,
     ) -> Result<(), BuildError> {
         if depth > MAX_DEPTH {
@@ -151,10 +157,19 @@ impl Resolver<'_> {
                 .unsupported("dependencies are nested too deeply"));
         }
         let mut names = upper.clone();
-        names.extend(nodes.iter().map(|node| node.app.clone()));
+        for node in &nodes {
+            let excluded = node.skipped && !node.overrides;
+            names.entry(node.app.clone()).or_insert(excluded);
+        }
         let mut visited = Vec::new();
         for node in nodes {
-            if upper.contains(&node.app) {
+            if let Some(excluded) = upper.get(&node.app) {
+                if *excluded && !node.skipped {
+                    let app = &node.app;
+                    let reason =
+                        format!("has {app} excluded by only, but another dependency requires it");
+                    return Err(self.context.unsupported(&reason));
+                }
                 continue;
             }
             if let Some((from, skipped)) = self.known.get(&node.app)
@@ -375,6 +390,64 @@ mod tests {
         let test = git.replace("override", "only: :test, override");
         let texts = [("", root(&format!("{{:a, \"1\"}}, {test}")))];
         assert_eq!(fetched(&texts, &["a>git"], Some("prod")), Ok("a".into()));
+    }
+
+    #[test]
+    fn a_dependency_that_is_excluded_and_required_is_refused() {
+        // Mix says that the dependencies have diverged.
+        let reason = "has x excluded by only, but another dependency requires it";
+        let git = "{:git, git: \"https://example.invalid/g\"}";
+        let list =
+            |deps: &str| -> &'static str { format!("def project, do: [deps: [{deps}]]").leak() };
+        let (x, test) = ("{:x, \"1\"}", "{:x, \"1\", only: :test}");
+        for (texts, packages) in [
+            (
+                vec![("", list(&format!("{{:a, \"1\"}}, {test}")))],
+                &["a>x", "x"][..],
+            ),
+            (
+                vec![("", list(&format!("{test}, {{:a, \"1\"}}")))],
+                &["a>x", "x"],
+            ),
+            (
+                vec![("", list(&format!("{{:a, \"1\"}}, {test}")))],
+                &["a>b", "b>x", "x"],
+            ),
+            (
+                vec![("", list(&format!("{git}, {test}"))), ("git", list(x))],
+                &["x"],
+            ),
+            (
+                vec![
+                    ("", "def project, do: [apps_path: \"apps\"]"),
+                    ("apps/one", list(&format!("{{:a, \"1\"}}, {test}"))),
+                ],
+                &["a>x", "x"],
+            ),
+        ] {
+            let error = fetched(&texts, packages, Some("prod")).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            for env in [Some("test"), None] {
+                assert!(fetched(&texts, packages, env).is_ok());
+            }
+        }
+        // Not required, or only by another project of the umbrella.
+        let texts = [("", list(&format!("{{:a, \"1\"}}, {test}")))];
+        assert_eq!(
+            fetched(&texts, &["a>x?", "x"], Some("prod")),
+            Ok("a".into())
+        );
+        for (one, two) in [("{:a, \"1\"}", test), (test, "{:a, \"1\"}")] {
+            let texts = [
+                ("", "def project, do: [apps_path: \"apps\"]"),
+                ("apps/one", list(one)),
+                ("apps/two", list(two)),
+            ];
+            assert_eq!(
+                fetched(&texts, &["a>x", "x"], Some("prod")),
+                Ok("a x".into())
+            );
+        }
     }
 
     #[test]

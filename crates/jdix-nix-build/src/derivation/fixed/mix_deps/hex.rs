@@ -88,7 +88,16 @@ pub(super) fn unpack(
         Entry::File(_, size) => *size,
         _ => 0,
     });
-    budget.spend(bytes.sum(), entries.len() + 3)?;
+    let bytes: u64 = bytes.sum();
+    let tools = build_tools(&metadata)?;
+    let (new, old) = (
+        manifest(lock, &tools, false)?,
+        manifest(lock, &tools, true)?,
+    );
+    // The directory itself, these two files, and the one older versions of
+    // Elixir add.
+    let own = metadata.len() + new.len().max(old.len());
+    budget.spend(bytes + own as u64, entries.len() + 4)?;
 
     fs::create_dir(path)?;
     for (name, entry) in &entries {
@@ -108,12 +117,11 @@ pub(super) fn unpack(
             Entry::Symlink(target) => symlink(target, &to)?,
         }
     }
-    let tools = build_tools(&metadata)?;
     write_file(&path.join(METADATA), &metadata)?;
-    write_file(&path.join(MANIFEST), &manifest(lock, &tools, false)?)?;
+    write_file(&path.join(MANIFEST), &new)?;
     drop(tar);
     fs::remove_file(scratch)?;
-    manifest(lock, &tools, true)
+    Ok(old)
 }
 
 /// Replace the manifest of the package at `path`.
@@ -576,13 +584,19 @@ pub(super) mod tests {
     }
 
     fn run(tar: &[u8], lock: &HexLock) -> io::Result<tempfile::TempDir> {
+        run_within(tar, lock, 1000, 100)
+    }
+
+    fn run_within(
+        tar: &[u8],
+        lock: &HexLock,
+        bytes: u64,
+        entries: usize,
+    ) -> io::Result<tempfile::TempDir> {
         let directory = tempfile::tempdir()?;
         let path = |name: &str| directory.path().join(name);
         fs::write(path("tar"), tar)?;
-        let mut budget = Budget {
-            bytes: 1000,
-            entries: 100,
-        };
+        let mut budget = Budget { bytes, entries };
         unpack(
             &path("tar"),
             lock,
@@ -631,6 +645,19 @@ pub(super) mod tests {
             assert_eq!(mode.mode() & 0o777, 0o444);
         }
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn everything_that_is_written_counts() {
+        let (tar, lock) = tarball("a", TOOLS, &[file("lib/a.ex", b"a")]);
+        let tools = build_tools(TOOLS.as_bytes()).unwrap();
+        let manifest = |old| manifest(&lock, &tools, old).unwrap().len();
+        let bytes = 1 + TOOLS.len() + manifest(false).max(manifest(true));
+        let bytes = bytes as u64;
+        // lib, lib/a.ex, and four of Mix and Hex.
+        assert!(run_within(&tar, &lock, bytes, 6).is_ok());
+        assert!(run_within(&tar, &lock, bytes - 1, 6).is_err());
+        assert!(run_within(&tar, &lock, bytes, 5).is_err());
     }
 
     #[test]
