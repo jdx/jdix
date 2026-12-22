@@ -81,6 +81,7 @@ impl Client {
                 true,
                 crate::XZ_MEMORY_KIB,
             )),
+            Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(transfer)),
             Compression::None => Box::new(transfer),
         };
         Ok(Some(Box::new(SignedSize {

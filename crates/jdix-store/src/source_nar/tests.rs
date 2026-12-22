@@ -66,6 +66,7 @@ impl Cache {
         let suffix = match self.compression {
             "zstd" => ".zst",
             "xz" => ".xz",
+            "bzip2" => ".bz2",
             _ => "",
         };
         // The unsigned FileHash and FileSize are deliberately wrong: only
@@ -133,6 +134,23 @@ fn opens_a_signed_source_in_every_compression() {
     cache.file = xz.finish().unwrap();
     cache.compression = "xz";
     assert_eq!(cache.open(&nar, u64::MAX).unwrap().unwrap(), nar);
+
+    // Parallel compressors write several streams one after another.
+    let bzip2 = |bytes: &[u8]| {
+        let level = bzip2::Compression::best();
+        let mut writer = bzip2::write::BzEncoder::new(Vec::new(), level);
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap()
+    };
+    let (head, tail) = nar.split_at(nar.len() / 2);
+    cache.file = [bzip2(head), bzip2(tail)].concat();
+    cache.compression = "bzip2";
+    assert_eq!(cache.open(&nar, u64::MAX).unwrap().unwrap(), nar);
+    // The checksum at the end of the last stream is read too.
+    let last = cache.file.len() - 2;
+    cache.file[last] ^= 0xff;
+    let mut reader = cache.reader(&nar, u64::MAX).unwrap().unwrap();
+    assert!(reader.read_to_end(&mut Vec::new()).is_err());
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
