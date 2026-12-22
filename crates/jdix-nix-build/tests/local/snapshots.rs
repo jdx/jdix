@@ -323,22 +323,14 @@ fn query_rejects_unsupported_self_options_and_nonliteral_values() {
 }
 
 #[test]
-fn ancestor_declarations_check_the_same_snapshot_mode() {
-    let flake = "{ inputs.self.submodules = false; outputs = {self}: { name = self.outPath; }; }";
-    let snapshot = with_ancestor(LOCK, NESTED, flake);
-    assert!(!snapshot.requests_submodules().unwrap());
-    assert_eq!(
-        selected(&snapshot).unwrap(),
-        "/nix/store/pb9ws4z7fhp1plapjggciq2zfvbrfad8-probe.drv"
-    );
-    let incompatible = with_ancestor(LOCK, NESTED, &flake.replace("false", "true"));
-    assert!(!incompatible.requests_submodules().unwrap());
-    assert!(selected(&incompatible).is_err());
-    let hash = incompatible.nar_hash().to_owned();
-    let expanded = incompatible
-        .with_git_submodules(REV, TIME, Some(1), &hash)
-        .unwrap();
-    assert!(selected(&expanded).is_ok());
+fn only_the_root_flake_sets_the_options_of_its_tree() {
+    for option in ["submodules = false", "submodules = true", "lfs = true"] {
+        let parent =
+            format!("{{ inputs.self.{option}; outputs = {{self}}: {{ name = self.outPath; }}; }}");
+        let snapshot = with_ancestor(LOCK, NESTED, &parent);
+        assert!(!snapshot.requests_submodules().unwrap());
+        assert!(selected(&snapshot).is_ok(), "{option}");
+    }
 }
 
 #[test]

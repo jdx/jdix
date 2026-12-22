@@ -152,8 +152,7 @@ fn self_options(inputs: &Fields) -> Result<Option<SelfOptions>, Error> {
 
 pub(super) struct CheckedInputs {
     pub overrides: BTreeMap<String, BTreeSet<String>>,
-    /// The options that apply to the root tree: those of the root flake, or of
-    /// a parent directory's flake in the same tree.
+    /// The options that apply to the root tree. Only the root flake sets them.
     pub root_options: SelfOptions,
 }
 pub(super) fn check_inputs(
@@ -173,8 +172,8 @@ pub(super) fn check_inputs(
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    // The lock already says how to fetch any other flake. Nix then ignores the
-    // options that the flake itself declares.
+    // The lock already says how to fetch any other flake, and a relative input
+    // is part of its parent's tree. Nix ignores the options of both.
     let options = self_options(inputs)?;
     // Only the option can explain a lock with submodules that the URL omits.
     if super::git::submodules_from_flake(node)
@@ -182,9 +181,7 @@ pub(super) fn check_inputs(
     {
         return Err(Error::DeclarationMismatch("self.submodules".into()));
     }
-    let root_options = options
-        .filter(|_| prefix.is_empty() || node.ancestor().is_some())
-        .unwrap_or_default();
+    let root_options = options.filter(|_| prefix.is_empty()).unwrap_or_default();
     for name in inputs.keys() {
         if name == "self" && options.is_some() {
             continue;
