@@ -769,7 +769,11 @@ fn direct_url_override_of_child_input_checks_parent_url_and_marks_child_overridd
         "url = ./sub;",
         "url = ./.;",
         "url = ./sub; flake = true;",
+        "url = ./sub; shallow = true;",
+        "url = ./sub; submodules = false;",
+        "url = ./sub; flake = true; shallow = false; submodules = true;",
         r#"url = "path:./sub";"#,
+        r#"url = "path:./sub"; shallow = true; submodules = true;"#,
         r#"url = "./sub";"#,
         r#"type = "path"; path = "./sub";"#,
     ] {
@@ -782,6 +786,9 @@ fn direct_url_override_of_child_input_checks_parent_url_and_marks_child_overridd
     for dep in [
         r#"type = "path"; path = ./sub;"#,
         "url = ./sub; extra = true;",
+        "url = ./sub; shallow = 1;",
+        r#"url = ./sub; submodules = "true";"#,
+        "url = ../sub; shallow = true;",
         r#"url = ./sub; dir = "lib";"#,
         r#"url = ./. + "/sub";"#,
         "url = [ ./sub ];",
