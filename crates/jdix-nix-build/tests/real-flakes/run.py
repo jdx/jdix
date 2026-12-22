@@ -79,8 +79,19 @@ CATEGORY = {"package": "packages", "shell": "devShells", "app": "apps"}
 FLAKE = "git+file:///project?shallow=1"
 
 
-# A source line, or the caret below one, that Nix quotes in an evaluation error.
-EXCERPT = re.compile(r"^[ \t]*(?:\d+\|.*|\|[ \t]*\^[ \t]*)(?:\n|$)", re.M)
+# Lines like those that Nix quotes in an evaluation error: numbered source
+# lines, and a caret below one of them.
+NUMBERED = re.compile(r"(?:^[ \t]*(?:\d+\|.*|\|[ \t]*\^[ \t]*)(?:\n|\Z))+", re.M)
+CARET = re.compile(r"^[ \t]*\|", re.M)
+# The line above them.
+POSITION = re.compile(r"[ \t]at .*:\d+:\n\Z")
+
+
+def drop_excerpt(match):
+    """Nothing for quoted source, but a command can print `1|text` too."""
+    start = match.start()
+    above = match.string[match.string.rfind("\n", 0, max(start - 1, 0)) + 1:start]
+    return "" if CARET.search(match[0]) or POSITION.search(above) else match[0]
 
 
 def error_tail(path, limit):
@@ -88,7 +99,7 @@ def error_tail(path, limit):
     that Nix quotes. Some come from expressions built into Nix, whose source
     this project does not read. The position above each one stays."""
     try:
-        return EXCERPT.sub("", Path(path).read_text(errors="replace"))[-limit:]
+        return NUMBERED.sub(drop_excerpt, Path(path).read_text(errors="replace"))[-limit:]
     except OSError:
         return ""
 
