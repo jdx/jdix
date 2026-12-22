@@ -22,12 +22,14 @@ if ! cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml 
   # Pinning one crate can unblock another, so go around until nothing is left.
   for _ in 1 2 3 4 5; do
     python3 -I - "$tmp/before.lock" >"$tmp/pins" <<'PY'
-import sys, tomllib
+import re, sys
 
+# Cargo writes one field per line. tomllib needs Python 3.11.
 def versions(path):
     found = {}
-    with open(path, "rb") as f:
-        for p in tomllib.load(f)["package"]:
+    with open(path, encoding="utf-8") as f:
+        for block in f.read().split("[[package]]\n")[1:]:
+            p = dict(re.findall(r'^(name|version|source) = "([^"]*)"$', block, re.M))
             if p.get("source", "").startswith("registry+"):
                 found.setdefault(p["name"], set()).add(p["version"])
     return found
