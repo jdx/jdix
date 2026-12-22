@@ -29,6 +29,8 @@ mod path;
 mod path_interpolation;
 #[path = "archive/positions.rs"]
 mod positions;
+#[path = "archive/scoped_import.rs"]
+mod scoped_import;
 #[path = "archive/toml.rs"]
 mod toml;
 
