@@ -64,6 +64,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "https://example.org/data.json?version=1&raw=true",
         "file+https://example.org/data.tar.gz",
         "tarball+https://example.org/releases/active",
+        "file:///dev/null",
+        "file+file:///dev/null",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
         "gitlab:sample/original/nixos-26.05",
         "gitlab:sample/original?ref=nixos-26.05",
@@ -185,6 +187,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         format!(r#"{git} submodules = true; shallow = false; allRefs = true;"#),
         file.into(),
         format!(r#"{file} narHash = "{hash}"; flake = false;"#),
+        r#"type = "file"; url = "file:///dev/null"; flake = false;"#.into(),
         r#"type = "tarball"; url = "https://example.org/releases/active"; dir = "lib";"#.into(),
     ] {
         let child = with(&attributes);

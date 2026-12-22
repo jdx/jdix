@@ -432,12 +432,13 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
     }
-    // Nix downloads any HTTPS URL as a file or an archive.
+    // Nix downloads any HTTPS URL as a file or an archive. The null device is
+    // the only `file:` URL accepted.
     let download = ["file+", "tarball+"]
         .iter()
         .find_map(|scheme| url.strip_prefix(scheme))
         .unwrap_or(url);
-    if download.starts_with("https://") {
+    if download.starts_with("https://") || download.starts_with("file:") {
         return Ok(structured::downloadable(download));
     }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {

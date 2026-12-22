@@ -65,8 +65,12 @@ fn attribute(kind: &str, key: &str, text: &str) -> bool {
 }
 
 /// An `https://` URL that Nix can take as a file or an archive. Nix takes the
-/// path as it is, but parses the query and refuses a fragment.
+/// path as it is, but parses the query and refuses a fragment. The null device
+/// is the one local file, in the spellings that a lock can have.
 pub(super) fn downloadable(url: &str) -> bool {
+    if matches!(url, "file:///dev/null" | "file:/dev/null") {
+        return true;
+    }
     let (address, query) = url.split_once('?').unwrap_or((url, ""));
     let host = address
         .strip_prefix("https://")
@@ -110,6 +114,8 @@ mod tests {
             "https://example.org/a.json?x=1&y=%20b",
             "https://example.org/a.tar.gz?dir=lib",
             "https://flakehub.com/f/sample/crane/%2A",
+            "file:///dev/null",
+            "file:/dev/null",
         ] {
             assert!(downloadable(url), "{url}");
         }
@@ -118,7 +124,12 @@ mod tests {
             "https://",
             "https:///a",
             "http://example.org/a",
-            "file:///dev/null",
+            "file:///dev/zero",
+            "file:///dev/null/",
+            "file:///dev/../dev/null",
+            "file://localhost/dev/null",
+            "file:///dev/null#x",
+            "/dev/null",
             "https://user:secret@example.org/a",
             "https://example.org:8443/a",
             "https://exa mple.org/a",
