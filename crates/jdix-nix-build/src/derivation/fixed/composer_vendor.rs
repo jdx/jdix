@@ -1164,18 +1164,17 @@ fn is_number(part: &str) -> bool {
 /// The version that a package's branch is also known as, from
 /// `ArrayLoader::getBranchAlias`, in the form for users.
 fn branch_alias(package: &Object, version: &str) -> Option<String> {
-    /// The numbers of a branch like `1.2.x-dev`.
-    fn numbers(branch: &str) -> Option<Vec<&str>> {
+    /// The numbers of a branch like `1.2.x-dev`, with a dot after each, from
+    /// `VersionParser::parseNumericAliasPrefix`. Other forms, like `1.x.x-dev`,
+    /// `1.*-dev` or `v1.x-dev`, have none.
+    fn numbers(branch: &str) -> Option<String> {
+        let branch = branch.to_ascii_lowercase();
         let branch = branch.strip_suffix("-dev")?;
-        let numbers: Vec<_> = branch
-            .strip_suffix(".x")
-            .unwrap_or(branch)
+        let branch = branch.strip_suffix(".x").unwrap_or(branch);
+        branch
             .split('.')
-            .collect();
-        numbers
-            .iter()
-            .all(|part| is_number(part))
-            .then_some(numbers)
+            .all(is_number)
+            .then(|| format!("{branch}."))
     }
     if !version.starts_with("dev-") && !version.ends_with("-dev") {
         return None;
@@ -1193,28 +1192,27 @@ fn branch_alias(package: &Object, version: &str) -> Option<String> {
         else {
             continue;
         };
-        if alias == default() {
-            return Some(default());
-        }
-        let Some(parts) = alias.strip_suffix("-dev").and_then(numeric_branch) else {
-            continue;
+        let pretty = if alias == default() {
+            default()
+        } else {
+            let Some(parts) = alias.strip_suffix("-dev").and_then(numeric_branch) else {
+                continue;
+            };
+            // Composer looks for these digits, not for whole parts.
+            let any = format!(".{ANY}");
+            let mut version = parts.join(".");
+            while version.contains(&any.repeat(2)) {
+                version = version.replace(&any.repeat(2), &any);
+            }
+            version.replace(&any, ".x") + "-dev"
         };
         // A branch with numbers can only be a version of its own.
-        let branch = branch.to_ascii_lowercase();
-        if let (Some(branch), Some(alias)) = (numbers(&branch), numbers(alias))
+        if let (Some(branch), Some(alias)) = (numbers(branch), numbers(alias))
             && !alias.starts_with(&branch)
         {
             continue;
         }
-        let mut pretty = parts[0].to_owned();
-        for pair in parts.windows(2) {
-            match pair[1] {
-                ANY if pair[0] == ANY => {}
-                ANY => pretty += ".x",
-                part => pretty = pretty + "." + part,
-            }
-        }
-        return Some(pretty + "-dev");
+        return Some(pretty);
     }
     let is_default = package.get("default-branch") == Some(&Value::Bool(true));
     let branch = version.strip_prefix('v').unwrap_or(version);
@@ -1476,11 +1474,63 @@ mod tests {
             ("2.x-dev", "2.x-dev", "3.0.x-dev", None),
             ("2.x-dev", "2.x-dev", "20.x-dev", None),
             ("1.0.0", "1.0.0", "1.0.x-dev", None),
+            ("v2.x-dev", "v2.x-dev", "3.x-dev", Some("3.x-dev")),
+            ("V2.x-dev", "V2.x-dev", "3.x-dev", Some("3.x-dev")),
+            ("2.x.x-dev", "2.x.x-dev", "3.0.x-dev", Some("3.0.x-dev")),
+            ("2.*-dev", "2.*-dev", "3.0.x-dev", Some("3.0.x-dev")),
+            ("2.x-dev", "2.x-dev", "3.X-dev", None),
+            ("2.X-dev", "2.X-dev", "3.x-dev", None),
+            ("2.X-dev", "2.X-dev", "2.1.X-dev", Some("2.1.x-dev")),
+            ("2.x-dev", "2.x-dev", "v3.x-dev", Some("3.x-dev")),
+            ("2.x-dev", "2.x-dev", "3.*-dev", Some("3.x-dev")),
+            ("2.x-dev", "2.x-dev", "9999999-dev", None),
+            ("v2.x-dev", "v2.x-dev", "9999999-dev", Some("9999999-dev")),
+            ("2-dev", "2-dev", "2.1.x-dev", Some("2.1.x-dev")),
+            ("2.1-dev", "2.1-dev", "2.x-dev", None),
+            ("2.1-dev", "2.1-dev", "2.10.x-dev", None),
+            ("2.x-dev", "2.x-dev", "2.x.1-dev", Some("2.x.1.x-dev")),
+            ("2.x-dev", "2.x-dev", "2.x.3.x-dev", Some("2.x.3.x-dev")),
+            ("dev-main", "dev-main", "2.99999990-dev", Some("2.x0.x-dev")),
+            ("dev-main", "dev-main", "2.0.9999999-dev", Some("2.0.x-dev")),
+            (
+                "1.0.0-beta-dev",
+                "1.0.0-beta-dev",
+                "1.1.x-dev",
+                Some("1.1.x-dev"),
+            ),
+            ("1.0dev", "1.0dev", "1.1.x-dev", None),
+            ("1.0.dev", "1.0.dev", "1.1.x-dev", None),
+            ("dev-3.x", "dev-3.x", "4.x-dev", Some("4.x-dev")),
+            ("2.x-DEV", "2.x-DEV", "3.x-dev", None),
+            ("dev-main", "dev-main", "3.x-DEV", Some("9999999-dev")),
         ] {
             let found = alias(version, extra(branch, target));
             assert_eq!(found.as_deref(), expected, "{version} {branch} {target}");
         }
         assert_eq!(alias("dev-main", serde_json::json!({})), None);
+        // The default branch, unless it has numbers.
+        for (version, expected) in [
+            ("dev-main", true),
+            ("dev-1.x", true),
+            ("dev-v1", true),
+            ("V1.0-dev", true),
+            ("V2.x-dev", true),
+            ("1.x.x-dev", true),
+            ("1.*-dev", true),
+            ("1.0.0-beta-dev", true),
+            ("v2.x-dev", false),
+            ("1.x-dev", false),
+            ("1.X-dev", false),
+            ("v1.X-dev", false),
+            ("1.0-dev", false),
+            ("v1.0-dev", false),
+            ("1.2.3.4-dev", false),
+            ("1.0dev", false),
+        ] {
+            let found = alias(version, serde_json::json!({"default-branch": true}));
+            assert_eq!(found.is_some(), expected, "{version}");
+            assert!(found.is_none_or(|found| found == "9999999-dev"));
+        }
     }
 
     #[test]
