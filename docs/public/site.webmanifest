@@ -1,7 +1,7 @@
 {
   "name": "jdix",
   "short_name": "jdix",
-  "description": "A ground-up, clean-room MIT reimplementation of Nix in Rust — evaluator, store, and builder. No daemon, no /nix, no Nix required.",
+  "description": "An MIT-licensed reimplementation of Nix in Rust — evaluator, store, and builder. No daemon, no /nix, no Nix required.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0f131a",
