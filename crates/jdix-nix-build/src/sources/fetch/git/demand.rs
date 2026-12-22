@@ -102,6 +102,7 @@ impl FetchedSources {
                         installable,
                         SourceOptions {
                             fetch_trees: trees,
+                            unavailable: Some(self.unavailable()),
                             ..Default::default()
                         },
                     )

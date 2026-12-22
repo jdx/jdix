@@ -124,6 +124,15 @@ pub struct SourceOptions<'a> {
     /// the caller-supplied lock to differ from `flake.lock` on disk and from
     /// those inputs' declarations in `flake.nix` without rewriting `self`.
     pub overridden_inputs: &'a [String],
+    /// Locked inputs without a verified archive: lock label to reason, such
+    /// as [crate::locked_inputs::fetch_available_pins] reports. Leave their
+    /// labels out of `inputs`. Evaluation fails with
+    /// [crate::Error::UnavailableInput] once it needs one of them, which
+    /// `builtins.tryEval` cannot catch. Listing input names does not need
+    /// them. Declarations inside an unavailable flake cannot be compared with
+    /// the lock, so inputs locked below it are unavailable too, even when
+    /// another flake follows one of them and its archive is in `inputs`.
+    pub unavailable: Option<&'a BTreeMap<String, String>>,
 }
 
 impl SourceOptions<'_> {

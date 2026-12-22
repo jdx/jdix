@@ -2,7 +2,7 @@ mod direct;
 
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
-use super::{Error, Forge, Graph, Source, resolve_lock, wire};
+use super::{Error, Forge, Graph, Source, Unavailable, resolve_lock, wire};
 use crate::bundle::Origin;
 use crate::parse::{self, Binding, Expr, Param, ParseState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,7 +93,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
-    let urls = direct_urls(&raw, &graph)?;
+    let urls = direct_urls(&raw, &graph, &Unavailable::new())?;
     // Match the grammar used for a verified flake without raising the
     // standalone limits. This check never evaluates the outputs body.
     let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
@@ -174,7 +174,9 @@ pub(super) fn check_inputs(
             // A direct edge needs the same bare indirect ID as the argument.
             // For follows, the parent already checked the exact replacement.
             let implicit = match edge {
-                Input::Direct(id) => raw.nodes[id].flake && urls[id.as_str()] == *name,
+                Input::Direct(id) => {
+                    raw.nodes[id].flake && urls.get(id.as_str()).is_some_and(|url| url == name)
+                }
                 Input::Follows(path) => overridden.contains(name) && !path.is_empty(),
             };
             if implicit
@@ -209,7 +211,7 @@ pub(super) fn check_inputs(
                 if overridden.contains(name) {
                     overridden_declaration_valid(declaration)?
                 } else {
-                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                    direct_declaration(declaration, urls, id, &raw.nodes[id])?
                 }
             }
             // The parent already checked this exact edge. Its replacement
@@ -278,11 +280,7 @@ fn check_input_overrides(
                     let nested = nested_fields(value(nested_binding)?)?;
                     check_input_overrides(ctx, dep_id, nested, children, depth + 1, mismatch)?;
                 } else {
-                    if !direct::direct_matches(
-                        fields,
-                        &ctx.urls[dep_id.as_str()],
-                        &ctx.raw.nodes[dep_id],
-                    )? {
+                    if !direct_declaration(fields, ctx.urls, dep_id, &ctx.raw.nodes[dep_id])? {
                         return Err(mismatch());
                     }
                     if let Some(nested_binding) = fields.get("inputs") {
@@ -365,6 +363,35 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
     } else {
         prefix.chain(value.split('/')).eq(path)
     })
+}
+
+// Compare a declaration with the pin it locks. Only an unavailable node can
+// lack a URL, because its pin is of a kind this crate does not read. Nothing
+// can be evaluated from it, so require a literal reference of its own and no
+// more. The caller has checked any overrides of its inputs.
+fn direct_declaration(
+    declaration: &Fields,
+    urls: &BTreeMap<&str, String>,
+    id: &str,
+    node: &wire::Node,
+) -> Result<bool, Error> {
+    if let Some(url) = urls.get(id) {
+        return direct::direct_matches(declaration, url, node);
+    }
+    if !declaration.contains_key("url") && !declaration.contains_key("type") {
+        return Ok(false);
+    }
+    for (key, binding) in declaration {
+        match (key.as_str(), value(binding)?) {
+            ("inputs", _) => {}
+            ("follows", _) => return Ok(false),
+            ("flake", Expr::Var(flag, _)) if *flag == node.flake.to_string() => {}
+            ("flake", _) => return Ok(false),
+            (_, expr) if literal_scalar(expr) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(node.flake || declaration.contains_key("flake"))
 }
 
 // An input overridden via `--override-input` may originally have been declared
@@ -691,8 +718,10 @@ fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Er
 pub(super) fn direct_urls<'a>(
     raw: &'a Lock,
     graph: &Graph,
+    unavailable: &Unavailable,
 ) -> Result<BTreeMap<&'a str, String>, Error> {
     let mut urls = BTreeMap::new();
+    let mut direct = BTreeSet::new();
     for node in raw.nodes.values() {
         for (name, edge) in &node.inputs {
             if name.ends_with('.')
@@ -705,15 +734,29 @@ pub(super) fn direct_urls<'a>(
                 return Err(unsupported("input name"));
             }
             if let Input::Direct(id) = edge {
-                if urls.contains_key(id.as_str()) {
+                if !direct.insert(id.as_str()) {
                     return Err(Error::SharedNode(id.clone()));
                 }
                 if let Some(path) = raw.nodes[id].ancestor() {
                     urls.insert(id.as_str(), format!("path:{path}"));
                     continue;
                 }
-                let source = graph.nodes[id].source.as_ref().ok_or(Error::InvalidLock)?;
-                urls.insert(id.as_str(), canonical_url(id, source, &raw.nodes[id])?);
+                let node = &raw.nodes[id];
+                let url = match (&graph.nodes[id].source, super::unhashed(node)) {
+                    (Some(source), _) => canonical_url(id, source, node),
+                    // Compare the declaration even though nothing is fetched.
+                    (None, Some(copy)) => {
+                        Source::parse(id, &copy).and_then(|source| canonical_url(id, &source, node))
+                    }
+                    (None, None) => Err(Error::UnsupportedSource(id.clone())),
+                };
+                match url {
+                    Ok(url) => {
+                        urls.insert(id.as_str(), url);
+                    }
+                    Err(err) if unavailable.contains_key(id) && err.is_unsupported() => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
     }

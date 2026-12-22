@@ -157,7 +157,11 @@ impl Session {
         }
         let inputs = flake
             .snapshot
-            .fetch_with(&self.cache, |request| send(request))?;
+            .fetch_available(&self.cache, |request| send(request))?;
+        for (input, reason) in inputs.unavailable() {
+            self.report
+                .debug(&format!("flake input '{input}' is unavailable: {reason}"));
+        }
         Ok((flake, inputs))
     }
 

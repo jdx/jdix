@@ -14,7 +14,7 @@ pub(super) struct Lock {
     pub nodes: BTreeMap<String, Node>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Node {
     #[serde(default, deserialize_with = "unique")]
@@ -64,7 +64,7 @@ fn is_flake() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Input {
     Direct(String),

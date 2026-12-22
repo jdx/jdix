@@ -26,6 +26,8 @@ mod nar;
 mod recipes;
 #[path = "flake_closure/tails.rs"]
 mod tails;
+#[path = "flake_closure/unavailable.rs"]
+mod unavailable;
 #[path = "flake_closure/unrealized.rs"]
 mod unrealized;
 

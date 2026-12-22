@@ -61,6 +61,10 @@ pub(crate) struct Evaluated {
 pub(crate) struct Inputs<'s, 'a> {
     pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
     pub root: &'s str,
+    /// Lock labels without an archive, each with the reason.
+    pub unavailable: &'s BTreeMap<String, String>,
+    /// The number of archives mounted for the root and `nodes`.
+    pub archives: usize,
     pub extras: &'s [crate::verified::FetchTree<'s>],
     pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
     pub environment: Option<&'a BTreeMap<String, String>>,
@@ -88,10 +92,10 @@ pub(crate) fn evaluate<'a>(
     // Extras follow the graph archives in the bundle. Register only their
     // sourceInfo, without adding names, inputs or callable flakes.
     for (offset, extra) in inputs.extras.iter().enumerate() {
-        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        let tree = TreeId::archive(inputs.archives + offset);
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
-    match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
+    match eval.locked_package(&inputs, system, installable) {
         Ok(found) => Ok(Selection::Ready(found)),
         Err(error) => {
             let reason = eval.located(error);
@@ -137,12 +141,11 @@ pub(crate) fn print<'a>(
     eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
     eval.environment = request.environment;
     for (offset, extra) in inputs.extras.iter().enumerate() {
-        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        let tree = TreeId::archive(inputs.archives + offset);
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     eval.print_locked(
-        inputs.nodes,
-        inputs.root,
+        &inputs,
         system,
         request.attribute,
         request.apply,
@@ -154,12 +157,11 @@ pub(crate) fn print<'a>(
 impl<'a> Eval<'a> {
     fn locked_package(
         &mut self,
-        nodes: &BTreeMap<String, LockedNode<'_>>,
-        root: &str,
+        inputs: &Inputs<'_, 'a>,
         system: &str,
         installable: Installable<'_>,
     ) -> Result<Evaluated> {
-        let flake = self.locked_root(nodes, root)?;
+        let flake = self.locked_root(inputs)?;
         let (attribute, value) = self.installable(flake, system, installable)?;
         if matches!(installable, Installable::App(_)) {
             let (drv_path, program, output) = self.app(&attribute, value)?;
@@ -175,37 +177,38 @@ impl<'a> Eval<'a> {
     }
 
     // The root flake, with every lock node bound to its archive.
-    fn locked_root(
-        &mut self,
-        nodes: &BTreeMap<String, LockedNode<'_>>,
-        root: &str,
-    ) -> Result<Head<'a>> {
+    // An unavailable input fails only when forced.
+    fn locked_root(&mut self, inputs: &Inputs<'_, 'a>) -> Result<Head<'a>> {
         // Reserve one thunk per label before linking any edges, so an
         // input shared through follows is a single value.
         let mut ids = BTreeMap::new();
-        for label in nodes.keys() {
+        for label in inputs.nodes.keys() {
             self.charge(128 + label.len())?;
             ids.insert(label.as_str(), self.push(Thunk::Busy));
         }
-        for (label, node) in nodes {
+        for (label, reason) in inputs.unavailable {
+            self.charge(128 + 2 * label.len() + reason.len())?;
+            let missing = Thunk::Unavailable(Rc::new((label.clone(), reason.clone())));
+            ids.insert(label.as_str(), self.push(missing));
+        }
+        for (label, node) in inputs.nodes {
             let thunk = self.locked_node(node, &ids)?;
             self.heap[ids[label.as_str()]] = thunk;
         }
-        self.force(ids[root], 0)
+        self.force(ids[inputs.root], 0)
     }
 
     // Select as `nix eval` does, then print the value or the result of
     // applying a function to it. Only the demanded fields are forced.
     fn print_locked(
         &mut self,
-        nodes: &BTreeMap<String, LockedNode<'_>>,
-        root: &str,
+        inputs: &Inputs<'_, 'a>,
         system: &str,
         attribute: Attribute<'_>,
         apply: Option<&'a crate::parse::Expr>,
         output: crate::Output,
     ) -> Result<(Option<String>, Printed)> {
-        let flake = self.locked_root(nodes, root)?;
+        let flake = self.locked_root(inputs)?;
         // Search the actual outputs, excluding the call-flake metadata.
         let outputs = self.select(flake, "outputs", 0)?;
         let (attribute, value) = match attribute {

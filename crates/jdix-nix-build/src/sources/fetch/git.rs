@@ -25,6 +25,10 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+fn too_large(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, reason)
+}
+
 fn unsupported(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, reason)
 }
@@ -354,11 +358,7 @@ fn parse_ref_listing(response: &[u8]) -> io::Result<Vec<RemoteRef>> {
 }
 
 fn failure(label: &str, err: io::Error) -> BuildError {
-    let message = format!("source node {label:?}: {err}");
-    match err.kind() {
-        io::ErrorKind::Unsupported => BuildError::Unsupported(message),
-        _ => BuildError::Invalid(message),
-    }
+    super::archive_error(err.kind(), format!("source node {label:?}: {err}"))
 }
 
 fn fixed_failure(drv: &str, err: io::Error) -> BuildError {
@@ -852,7 +852,7 @@ fn transfer_raw<R: Read>(
             source,
         })?;
     if bytes.len() > max {
-        return Ok(Err(invalid("git response exceeds the remaining budget")));
+        return Ok(Err(too_large("git response exceeds the remaining budget")));
     }
     Ok(Ok(bytes))
 }

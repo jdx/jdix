@@ -467,7 +467,7 @@ pub fn realize(args: &[String]) -> Value {
         Ok(proxy) => proxy,
         Err(err) => return super::error_json("go-proxy", &err),
     };
-    let inputs = match root.fetch_with(&nars, offline) {
+    let inputs = match root.fetch_available(&nars, offline) {
         Ok(inputs) => inputs,
         Err(err) => return super::error_json("inputs", &err),
     };

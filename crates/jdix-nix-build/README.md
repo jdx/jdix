@@ -412,6 +412,19 @@ Each archive is decompressed (gzip, xz, plain tar or, on Linux and macOS, zstd) 
 
 Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each archive may hold 256 MiB of NAR bytes and 100,000 entries, which fits nixpkgs. Across all downloads the limits are 1 GiB and 400,000 entries. Each transfer is bounded by its NAR limit plus a quarter and 1 MiB for archive overhead. `FlakeSources::verify` still accepts only 64 MiB in total, so pass nixpkgs-sized inputs to `FetchedSources::closure` instead. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
 
+#### Inputs that cannot be had
+
+Nix fetches an input when evaluation first reads it, so a lock can hold inputs that no longer exist or that jdix does not support and still evaluate. `FetchedSources::fetch_available` and `LocalFlake::fetch_available` allow for that. They try every input as `fetch_with` does, but leave out those they cannot have and report each label with its reason in `unavailable()`:
+
+- a locked type, URL or attribute that is not supported
+- a failed transfer
+- a source over the size or entry limits
+- a node that locks a `rev` but no `narHash`. Nothing could verify its source, so it is never requested, never read from the cache, and cannot be supplied.
+
+Evaluation goes on without these inputs. If it needs one, it fails with an error that names the input and gives the reason, and `builtins.tryEval` does not catch that error. Everything else still stops the whole set: bytes that do not match their `narHash`, a malformed archive, a malformed lock or a failing cache.
+
+The declarations in every available `flake.nix` are compared with the lock as usual. An unavailable flake's `flake.nix` cannot be read, so the inputs locked below it are unavailable too, even when they were fetched or something else follows them. An unavailable input is tried again on each call, and one that is too large still counts against the limits across all downloads.
+
 On Linux and macOS a `SourceCache` may implement `open_file` to return an entry as a file. A directory input is then read once to check its `narHash`, index it and take a SHA-256 digest of every 16 KiB block. The index, link targets and block digests stay in memory, and so does each file body once evaluation has read it. Bodies are read on demand and each block is checked against its digest, so a body first read after its entry changed fails instead of returning other bytes. A body already read keeps serving the bytes it was checked against and is not read again. Keep entries unchanged until the `FetchedSources` is dropped. At most 64 files stay open, and no more than a quarter of the soft `RLIMIT_NOFILE`: further inputs are read into memory and their files closed. A failing `open_file` falls back to `open`. If a cache open or store still runs out of descriptors, a retained input is read into memory, checked again and its file closed, and the operation is retried. An entry streamed this way is read from its start, whatever the file's cursor. Without `open_file`, every input is read into memory.
 
 For official nixexprs archives, `jdix_nix_build::nixos_release_path(url)` returns the validated key relative to `https://releases.nixos.org/`. For example, a `nixos-25.05` channel declaration can lock a `nixos/25.05/nixos-25.05.BUILD.REVISION/nixexprs.tar.xz` archive. Only use the locked release URL and disable redirects. The recognizer checks the URL shape. The evaluator checks the channel, the archive name and the twelve-digit revision prefix against the authenticated lock.

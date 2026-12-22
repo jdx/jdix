@@ -356,7 +356,7 @@ fn activate(args: &[String]) -> Value {
         Err(err) => return error_json("snapshot", &err),
     };
     let snapshot_us = start.elapsed().as_micros() - check_us;
-    let inputs = match root.fetch_with(&cache, offline) {
+    let inputs = match root.fetch_available(&cache, offline) {
         Ok(inputs) => inputs,
         Err(err) => return error_json("inputs", &err),
     };
@@ -559,7 +559,7 @@ fn eval(args: &[String]) -> Value {
         Err(err) => return error_json("snapshot", &err),
     };
     let snapshot_ms = start.elapsed().as_millis();
-    let inputs = match root.fetch_with(&cache, offline) {
+    let inputs = match root.fetch_available(&cache, offline) {
         Ok(inputs) => inputs,
         Err(err) => return error_json("inputs", &err),
     };
@@ -643,12 +643,13 @@ fn fetch(args: &[String]) -> Value {
         Ok(root) => root,
         Err(err) => return error_json("snapshot", &err),
     };
-    match root.fetch_with(&cache, curl) {
+    match root.fetch_available(&cache, curl) {
         Ok(inputs) => json!({
             "status": "ok",
             "root_nar_hash": root.nar_hash(),
             "downloads": inputs.downloads(),
             "inputs": inputs.labels().collect::<Vec<_>>(),
+            "unavailable": inputs.unavailable(),
         }),
         Err(err) => error_json("fetch", &err),
     }

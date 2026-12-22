@@ -597,8 +597,12 @@ fn run_locked(
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
-    let (graph, alias) = locked_inputs::in_snapshot(lock, root_dir).map_err(invalid)?;
-    if inputs.len() != graph.nodes.len() - 1 - usize::from(alias.is_some()) {
+    let none = BTreeMap::new();
+    let unavailable = options.unavailable.unwrap_or(&none);
+    let (graph, alias) =
+        locked_inputs::in_snapshot(lock, root_dir, unavailable).map_err(invalid)?;
+    let archives = graph.nodes.len() - 1 - usize::from(alias.is_some()) - unavailable.len();
+    if inputs.len() != archives || inputs.keys().any(|label| unavailable.contains_key(label)) {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
@@ -619,6 +623,9 @@ fn run_locked(
         (TreeId::archive(0), format!("{prefix}flake.nix")),
     )]);
     for (label, node) in &graph.nodes {
+        if unavailable.contains_key(label) {
+            continue;
+        }
         let Some(pin) = &node.source else {
             if label != &graph.root {
                 trees.insert(label.clone(), (TreeId::archive(0), "flake.nix".into()));
@@ -668,10 +675,15 @@ fn run_locked(
             &trees,
             expanded.is_some(),
             options.overridden_inputs,
+            unavailable,
         )
         .map_err(invalid)?;
+        let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
+            if withheld.contains_key(label) {
+                continue;
+            }
             let (tree, _) = trees[label];
             let (dir, info) = match &node.source {
                 Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
@@ -705,6 +717,8 @@ fn run_locked(
         let closure_inputs = closure::Inputs {
             nodes: &nodes,
             root: &graph.root,
+            unavailable: &withheld,
+            archives: sources.len(),
             extras: options.fetch_trees,
             fetcher: options.fetcher,
             environment: options.environment,

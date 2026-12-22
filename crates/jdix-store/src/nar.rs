@@ -6,6 +6,11 @@ pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// Tell a source over a size or entry limit from a malformed one.
+pub(crate) fn too_large(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, reason)
+}
+
 // The installer's link policy also applies when evaluation copies part
 // of an archive as a new source. Use Unix path semantics on every host.
 pub(crate) fn check_link(target: &[u8], depth: usize) -> io::Result<()> {

@@ -226,6 +226,7 @@ impl LocalFlake {
                         fetch_trees: trees,
                         imports,
                         fetcher,
+                        unavailable: Some(inputs.unavailable()),
                         ..self.source_options()
                     },
                 )

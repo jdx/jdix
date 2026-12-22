@@ -200,7 +200,9 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    building in the outer sandbox (`imports_built`). So a source the native
    side cannot fetch no longer fails both sides. Inputs the native side
    could not verify while preparing (`fetch/<id>.json`) are left for Nix to
-   fetch, and that preparation error is the native row's error. A row
+   fetch, and that preparation error is the native row's error. Inputs it
+   could not have are listed there as `unavailable`, and matter only to a
+   row whose evaluation needs one. A row
    records `.drv` identity (the verdict) and output path identity
    (`outputs_match`).
 3. **native**: each matching selection that is realized, with

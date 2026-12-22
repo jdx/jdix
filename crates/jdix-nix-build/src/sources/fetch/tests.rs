@@ -700,6 +700,7 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
 
 mod files;
 mod pinned;
+mod unavailable;
 
 // FlakeSources::verify borrows each archive.
 pub(super) fn borrowed<'a>(
@@ -806,7 +807,7 @@ fn reopenable_caches_keep_a_bounded_number_of_files_open() {
         &lock,
         digest(&lock),
         &Exhausted(&cache),
-        false,
+        Accept::ARCHIVES,
         2,
         |_| panic!("unexpected network"),
     )
@@ -821,7 +822,7 @@ fn reopenable_caches_keep_a_bounded_number_of_files_open() {
                 &lock,
                 digest(&lock),
                 cache,
-                false,
+                Accept::ARCHIVES,
                 files,
                 |_| panic!("unexpected network"),
             )
@@ -926,11 +927,15 @@ fn a_low_descriptor_limit_degrades_to_resident_inputs() {
     setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
     let quarter = usize::try_from((open + 4) / 4).unwrap();
     assert_eq!(super::max_files(), quarter, "a quarter of the soft limit");
-    let fetched =
-        FetchedSources::fetch_inner::<&[u8]>(&lock, digest(&lock), &cache, false, 64, |_| {
-            panic!("unexpected network")
-        })
-        .unwrap();
+    let fetched = FetchedSources::fetch_inner::<&[u8]>(
+        &lock,
+        digest(&lock),
+        &cache,
+        Accept::ARCHIVES,
+        64,
+        |_| panic!("unexpected network"),
+    )
+    .unwrap();
     let retained = fetched.nars.iter().filter(|nar| !nar.is_resident()).count();
     assert!(retained < nars.len(), "{retained} files retained");
     for (i, nar) in nars.iter().enumerate() {
@@ -1004,17 +1009,18 @@ fn download_releases_retained_cache_files_when_headroom_is_low() {
     )
     .unwrap();
     let mut called = false;
-    let fetched = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, false, 64, |req| {
-        assert_eq!(req.url, miss_url);
-        called = true;
-        // Verify the transport can open descriptors (all 4 retained files
-        // were released to make room).
-        let _fds: Vec<_> = (0..4)
-            .map(|_| std::fs::File::open("/dev/null").unwrap())
-            .collect();
-        Ok(io::Cursor::new(miss_tarball.clone()))
-    })
-    .unwrap();
+    let fetched =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, Accept::ARCHIVES, 64, |req| {
+            assert_eq!(req.url, miss_url);
+            called = true;
+            // Verify the transport can open descriptors (all 4 retained files
+            // were released to make room).
+            let _fds: Vec<_> = (0..4)
+                .map(|_| std::fs::File::open("/dev/null").unwrap())
+                .collect();
+            Ok(io::Cursor::new(miss_tarball.clone()))
+        })
+        .unwrap();
     assert!(called);
     assert_eq!(fetched.downloads(), 1);
     assert!(fetched.nars.iter().all(PinnedArchive::is_resident));

@@ -1,0 +1,296 @@
+//! Inputs that cannot be had, and evaluation that does or does not need them.
+use super::{FetchedSources, MemoryCache, REV, Request, digest, flake_tarball, github, sri};
+use crate::BuildError;
+use jdix_store::source::{nar_from_files, nar_hash};
+use serde_json::{Value, json};
+use std::io::{self, Read};
+
+const GONE: &str = "https://gitlab.com/api/v4/projects/demo%2Fgone/repository/archive.tar.gz?sha=0123456789abcdef0123456789abcdef01234567";
+const DECLARED: &str = r#"url = "gitlab:demo/gone";"#;
+const GONE_FLAKE: &[u8] = br#"{ outputs = { self }: { name = "gone"; }; }"#;
+const LIB_FLAKE: &[u8] = br#"{ outputs = { self }: { name = "lib"; }; }"#;
+
+fn flake_hash(flake: &[u8]) -> String {
+    nar_hash(&nar_from_files([("flake.nix", flake, false)]).unwrap())
+}
+
+fn gone_node() -> Value {
+    json!({
+        "locked": {
+            "type": "gitlab", "owner": "demo", "repo": "gone", "rev": REV,
+            "narHash": flake_hash(GONE_FLAKE),
+        },
+        "original": {"type": "gitlab", "owner": "demo", "repo": "gone"},
+    })
+}
+
+// The root's inputs are "lib", served from GitHub, and "gone".
+fn lock_with(gone: Value) -> String {
+    json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"lib": "lib", "gone": "gone"}},
+        "lib": github(&flake_hash(LIB_FLAKE), json!({})),
+        "gone": gone,
+    }})
+    .to_string()
+}
+
+type Response = io::Result<Box<dyn Read>>;
+
+fn serve(gone: impl Fn() -> Response) -> impl Fn(&Request<'_>) -> Response {
+    move |request| {
+        if request.url.starts_with("https://github.com/demo/lib/") {
+            Ok(Box::new(io::Cursor::new(flake_tarball(LIB_FLAKE))))
+        } else {
+            gone()
+        }
+    }
+}
+
+fn refused() -> Response {
+    Err(io::Error::new(io::ErrorKind::TimedOut, "host is blocked"))
+}
+
+fn evaluate(inputs: &FetchedSources, gone: &str, name: &str) -> Result<String, BuildError> {
+    let flake = format!(
+        r#"{{
+          inputs.lib.url = "github:demo/lib";
+          inputs.gone = {{ {gone} }};
+          outputs = inputs: {{
+            packages.x86_64-linux.default = derivation {{
+              name = {name}; system = "x86_64-linux"; builder = "/never";
+            }};
+          }};
+        }}"#
+    );
+    let root = nar_from_files([
+        ("flake.lock", inputs.lock().as_bytes(), false),
+        ("flake.nix", flake.as_bytes(), false),
+    ])
+    .unwrap();
+    inputs
+        .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+        .map(|closure| closure.drv_path)
+}
+
+#[test]
+fn a_failed_transfer_matters_only_to_evaluation_that_needs_it() {
+    let lock = lock_with(gone_node());
+    let cache = MemoryCache::default();
+    let send = serve(refused);
+    let err = FetchedSources::fetch_with(&lock, digest(&lock), &MemoryCache::default(), &send)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BuildError::Fetch { url, .. } if url == GONE),
+        "{err}"
+    );
+
+    let partial = FetchedSources::fetch_available(&lock, digest(&lock), &cache, &send).unwrap();
+    assert_eq!(partial.unavailable().keys().collect::<Vec<_>>(), ["gone"]);
+    assert_eq!(cache.0.borrow().len(), 1);
+    let complete = FetchedSources::fetch_available(
+        &lock,
+        digest(&lock),
+        &MemoryCache::default(),
+        serve(|| Ok(Box::new(io::Cursor::new(flake_tarball(GONE_FLAKE))))),
+    )
+    .unwrap();
+    assert!(complete.unavailable().is_empty());
+    let unused = "inputs.lib.name + builtins.head (builtins.attrNames inputs)";
+    assert_eq!(
+        evaluate(&partial, DECLARED, unused).unwrap(),
+        evaluate(&complete, DECLARED, unused).unwrap()
+    );
+
+    evaluate(&complete, DECLARED, "inputs.gone.name").unwrap();
+    for needed in [
+        "inputs.gone.name",
+        r#"if (builtins.tryEval inputs.gone.name).success then "a" else "b""#,
+    ] {
+        let err = evaluate(&partial, DECLARED, needed)
+            .unwrap_err()
+            .to_string();
+        for part in ["\"gone\"", GONE, "host is blocked"] {
+            assert!(err.contains(part), "{err}");
+        }
+    }
+    let err = partial.source("gone").err().unwrap().to_string();
+    assert!(err.contains("host is blocked"), "{err}");
+}
+
+#[test]
+fn an_input_unavailable_once_is_still_verified_before_use() {
+    let lock = lock_with(gone_node());
+    let cache = MemoryCache::default();
+    let fetch = |gone: fn() -> Response| {
+        FetchedSources::fetch_available(&lock, digest(&lock), &cache, serve(gone))
+    };
+    assert_eq!(fetch(refused).unwrap().unavailable().len(), 1);
+    // Bytes that do not match fail the set, even if nothing would read them.
+    for bad in [
+        (|| Ok(Box::new(io::Cursor::new(flake_tarball(b"{ outputs = _: { }; }"))) as _))
+            as fn() -> Response,
+        || Ok(Box::new(io::Cursor::new(b"\x1f\x8b not gzip".to_vec()))),
+    ] {
+        let err = fetch(bad).err().unwrap();
+        assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+    }
+    let hash = flake_hash(GONE_FLAKE);
+    assert!(!cache.0.borrow().contains_key(&hash));
+
+    let good = fetch(|| Ok(Box::new(io::Cursor::new(flake_tarball(GONE_FLAKE))))).unwrap();
+    assert!(good.unavailable().is_empty());
+    // A changed cache entry is an error too, not an unavailable input.
+    let last = cache.0.borrow()[&hash].len() - 40;
+    cache.0.borrow_mut().get_mut(&hash).unwrap()[last] ^= 1;
+    let err = fetch(refused).err().unwrap();
+    assert!(
+        matches!(&err, BuildError::Invalid(message) if message.contains("cached source")),
+        "{err}"
+    );
+}
+
+#[test]
+fn unsupported_and_oversized_inputs_are_unavailable() {
+    let hash = flake_hash(GONE_FLAKE);
+    let git = |url: &str| {
+        json!({
+            "locked": {
+                "type": "git", "url": url, "rev": REV, "narHash": hash,
+                "lastModified": 1, "revCount": 1,
+            },
+            "original": {"type": "git", "url": url},
+        })
+    };
+    let zip: fn() -> Response = || Ok(Box::new(b"PK\x03\x04".as_slice()));
+    let endless: fn() -> Response = || Ok(Box::new(io::repeat(0)));
+    let url = "https://github.com/demo/repo/raw/abcdef1/list.json";
+    let file = json!({
+        "flake": false,
+        "locked": {"type": "file", "url": url, "narHash": hash},
+        "original": {"type": "file", "url": url},
+    });
+    for (node, declared, gone, reason) in [
+        (
+            git("ssh://git@gone.example/repo"),
+            r#"url = "git+ssh://git@gone.example/repo";"#,
+            refused as fn() -> Response,
+            "unsupported locked source",
+        ),
+        (gone_node(), DECLARED, zip, "unsupported"),
+        (
+            file,
+            r#"url = "file+https://github.com/demo/repo/raw/abcdef1/list.json"; flake = false;"#,
+            endless,
+            "budget",
+        ),
+    ] {
+        let lock = lock_with(node);
+        let cache = MemoryCache::default();
+        let send = serve(gone);
+        assert!(FetchedSources::fetch_with(&lock, digest(&lock), &cache, &send).is_err());
+        let cache = MemoryCache::default();
+        let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, &send).unwrap();
+        let found = &inputs.unavailable()["gone"];
+        assert!(found.contains(reason), "{found}");
+        evaluate(&inputs, declared, "inputs.lib.name").unwrap();
+        let err = evaluate(&inputs, declared, "inputs.gone.name").unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[test]
+fn a_lock_that_is_wrong_is_not_an_unavailable_input() {
+    let cache = MemoryCache::default();
+    let never = |_: &Request<'_>| -> Response { panic!("unexpected request") };
+    let mut malformed = gone_node();
+    malformed["locked"]["narHash"] = json!("sha256-short");
+    let mut unpinned = gone_node();
+    unpinned["locked"].as_object_mut().unwrap().remove("rev");
+    for node in [malformed, unpinned] {
+        let lock = lock_with(node);
+        let err = FetchedSources::fetch_available(&lock, digest(&lock), &cache, never)
+            .err()
+            .unwrap();
+        assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+    }
+    let lock = lock_with(gone_node());
+    let err = FetchedSources::fetch_available(&lock, [0; 32], &cache, never)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("digest mismatch"), "{err}");
+}
+
+#[test]
+fn oversized_inputs_spend_the_aggregate_budget() {
+    // A header alone claims more than one input may unpack to.
+    let mut header = tar::Header::new_ustar();
+    header.set_path("top/large").unwrap();
+    header.set_mode(0o644);
+    header.set_size(2 << 30);
+    header.set_cksum();
+    let large = header.as_bytes().to_vec();
+    for (count, fits) in [(3, true), (4, false)] {
+        // Downloads run in URL order, so "lib" from GitHub comes last.
+        let mut nodes = json!({
+            "root": {"inputs": {"lib": "lib"}},
+            "lib": github(&flake_hash(LIB_FLAKE), json!({})),
+        });
+        for index in 0..count {
+            let label = format!("large{index}");
+            let url = format!("https://a.example/{index}.tar");
+            nodes["root"]["inputs"][&label] = json!(label);
+            nodes[&label] = json!({
+                "flake": false,
+                "locked": {"type": "tarball", "url": url, "narHash": sri(label.as_bytes())},
+                "original": {"type": "tarball", "url": url},
+            });
+        }
+        let lock = json!({"version": 7, "root": "root", "nodes": nodes}).to_string();
+        let inputs = FetchedSources::fetch_available(
+            &lock,
+            digest(&lock),
+            &MemoryCache::default(),
+            serve(|| Ok(Box::new(io::Cursor::new(large.clone())))),
+        )
+        .unwrap();
+        let found = inputs.unavailable();
+        assert_eq!(
+            found.len(),
+            if fits { count } else { count + 1 },
+            "{found:?}"
+        );
+        assert_eq!(found.contains_key("lib"), !fits);
+        assert!(found["large0"].contains("exceeds size limit"), "{found:?}");
+    }
+}
+
+#[test]
+fn a_node_without_a_hash_is_never_requested() {
+    let git = json!({
+        "locked": {"type": "git", "url": "https://gone.example/repo", "rev": REV},
+        "original": {"type": "git", "url": "https://gone.example/repo"},
+    });
+    let mut forge = gone_node();
+    forge["locked"].as_object_mut().unwrap().remove("narHash");
+    let declared_git = r#"url = "git+https://gone.example/repo";"#;
+    for (node, declared) in [(forge, DECLARED), (git, declared_git)] {
+        let lock = lock_with(node);
+        let requested = || -> Response { panic!("request for a node without a narHash") };
+        let cache = MemoryCache::default();
+        let err = FetchedSources::fetch_with(&lock, digest(&lock), &cache, serve(requested))
+            .err()
+            .unwrap();
+        assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+
+        let inputs =
+            FetchedSources::fetch_available(&lock, digest(&lock), &cache, serve(requested))
+                .unwrap();
+        assert_eq!(cache.0.borrow().len(), 1);
+        evaluate(&inputs, declared, "inputs.lib.name").unwrap();
+        for needed in ["inputs.gone.name", r#""${inputs.gone}""#] {
+            let err = evaluate(&inputs, declared, needed).unwrap_err().to_string();
+            assert!(err.contains("\"gone\"") && err.contains("narHash"), "{err}");
+        }
+    }
+}

@@ -24,7 +24,7 @@ pub use tarball::{
     TarballLimits, TarballNar, nar_from_files, nar_from_tarball, nar_from_unpinned_tarball,
 };
 
-use crate::nar::{self, Root, Sink, invalid};
+use crate::nar::{self, Root, Sink, invalid, too_large};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -42,7 +42,7 @@ struct Limited {
 impl io::Write for Limited {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.bytes.len() + buf.len() > self.max {
-            return Err(invalid("source NAR exceeds size limit"));
+            return Err(too_large("source NAR exceeds size limit"));
         }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())

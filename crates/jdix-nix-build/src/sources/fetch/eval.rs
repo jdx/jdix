@@ -86,6 +86,10 @@ impl FetchedSources {
         installable: Installable<'_>,
         options: SourceOptions<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
+        let options = SourceOptions {
+            unavailable: Some(&self.unavailable),
+            ..options
+        };
         self.with_sources(|sources| {
             verified::resolve_installable_at_with_sources(
                 &self.lock,
@@ -108,6 +112,10 @@ impl FetchedSources {
         request: verified::AttributeRequest<'_>,
         options: SourceOptions<'_>,
     ) -> Result<verified::EvaluatedAttribute, BuildError> {
+        let options = SourceOptions {
+            unavailable: Some(&self.unavailable),
+            ..options
+        };
         self.with_sources(|sources| {
             verified::evaluate_attribute(
                 &self.lock, root, root_dir, sources, system, request, options,

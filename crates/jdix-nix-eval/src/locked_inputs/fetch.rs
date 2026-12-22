@@ -133,6 +133,61 @@ pub fn fetch_pins(lock: &str) -> Result<BTreeMap<String, FetchPin>, Error> {
         .collect()
 }
 
+/// The nodes of a lock that can and cannot be fetched, by label.
+#[cfg(feature = "verified-sources")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AvailablePins {
+    pub pins: BTreeMap<String, FetchPin>,
+    /// Why each other node is unavailable. The labels and messages suit
+    /// [SourceOptions::unavailable](crate::verified::SourceOptions::unavailable).
+    pub unavailable: BTreeMap<String, Error>,
+}
+
+/// Like [fetch_pins], but set aside each node whose fetch this crate does not
+/// support, with the reason. So is a node that locks a `rev` without a
+/// `narHash`, because nothing could verify its source. Any other malformed or
+/// unlocked node still fails the whole lock.
+///
+/// ```
+/// use jdix_nix_eval::locked_inputs::fetch_available_pins;
+/// let lock = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{"src":"src"}},
+///   "src":{"flake":false,"locked":{"type":"mercurial","url":"https://example.com/src",
+///   "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}}"#;
+/// let found = fetch_available_pins(lock).unwrap();
+/// assert!(found.pins.is_empty());
+/// assert!(found.unavailable["src"].to_string().contains("mercurial"));
+/// ```
+#[cfg(feature = "verified-sources")]
+pub fn fetch_available_pins(lock: &str) -> Result<AvailablePins, Error> {
+    let raw = wire::parse(lock)?;
+    let mut found = AvailablePins::default();
+    for (id, node) in &raw.nodes {
+        if *id == raw.root || node.ancestor().is_some() {
+            continue;
+        }
+        if let Some(copy) = super::unhashed(node) {
+            match parse(id, &copy) {
+                Err(err) if !err.is_unsupported() => return Err(err),
+                _ => found
+                    .unavailable
+                    .insert(id.clone(), Error::Unlocked(id.clone())),
+            };
+            continue;
+        }
+        match parse(id, node) {
+            Ok(pin) => {
+                found.pins.insert(id.clone(), pin);
+            }
+            Err(err) if err.is_unsupported() => {
+                found.unavailable.insert(id.clone(), err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(found)
+}
+
 fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     let invalid = || Error::InvalidSource(id.into());
     let unlocked = || Error::Unlocked(id.into());

@@ -287,6 +287,17 @@ impl LocalFlake {
         FetchedSources::fetch_with(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
     }
 
+    /// Like [Self::fetch_with], but only record an input that cannot be had,
+    /// as described by [FetchedSources::fetch_available]. Evaluation fails
+    /// once it needs that input.
+    pub fn fetch_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<FetchedSources, BuildError> {
+        FetchedSources::fetch_available(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
+    }
+
     /// Check this snapshot's input declarations against its lock using only
     /// a caller-supplied offline cache. Authenticate the snapshot first.
     ///

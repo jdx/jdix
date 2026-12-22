@@ -2,7 +2,7 @@
 //! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
 //! No host path is created, read or followed.
 
-use super::{Limited, MAX_PATH, invalid};
+use super::{Limited, MAX_PATH, invalid, too_large};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
@@ -144,7 +144,7 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
             }
             // The archive root is an additional node.
             if tree.entries >= limits.entries {
-                return Err(invalid("source archive exceeds entry limit"));
+                return Err(too_large("source archive exceeds entry limit"));
             }
             top
         }
@@ -370,7 +370,7 @@ impl Extensions {
 // Retained contents, names and link targets, checked while reading. The
 // encoded NAR has its own check with a different reason.
 fn content_limit() -> io::Error {
-    invalid("source archive content exceeds size limit")
+    too_large("source archive content exceeds size limit")
 }
 
 // Fail, rather than truncate, once the decompressed stream exceeds its bound.
@@ -384,7 +384,7 @@ impl<R: Read> Read for Bounded<R> {
         if self.remaining == 0 {
             return match self.inner.read(&mut [0])? {
                 0 => Ok(0),
-                _ => Err(invalid("decompressed source archive exceeds limit")),
+                _ => Err(too_large("decompressed source archive exceeds limit")),
             };
         }
         let len = buf.len().min(self.remaining);
@@ -668,7 +668,7 @@ impl Tree {
         let mut count = |name: &[u8], depth: usize| {
             *entries += 1;
             if *entries > limits.entries {
-                return Err(invalid("source archive exceeds entry limit"));
+                return Err(too_large("source archive exceeds entry limit"));
             }
             let charge = match (depth, *top) {
                 (0, None) => {

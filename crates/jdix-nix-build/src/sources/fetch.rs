@@ -63,6 +63,8 @@ pub struct FetchedSources {
     nars: Vec<PinnedArchive>,
     labels: BTreeMap<String, usize>,
     git: BTreeMap<String, GitSourceInfo>,
+    // Labels without an archive, each with the reason.
+    unavailable: BTreeMap<String, String>,
 }
 
 /// The locked metadata Nix's git fetcher puts in a `git` input's
@@ -154,7 +156,7 @@ impl FetchedSources {
             lock,
             lock_sha256,
             cache,
-            false,
+            Accept::ARCHIVES,
             max_files(),
             |request: &Request<'_>| fetch(request.url),
         )
@@ -189,7 +191,48 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        Self::fetch_inner(lock, lock_sha256, cache, true, max_files(), send)
+        Self::fetch_inner(lock, lock_sha256, cache, Accept::GIT, max_files(), send)
+    }
+
+    /// Like [Self::fetch_with], but keep going past an input that cannot be
+    /// had: its type or URL is unsupported, its transfer fails, or it is over
+    /// a size limit. [Self::unavailable] lists each with the reason, and
+    /// evaluating these sources fails with that reason once it needs one of
+    /// them. `builtins.tryEval` does not catch the failure. An input that
+    /// evaluation never reads can thus be missing, as in Nix, which fetches
+    /// an input only when something reads it.
+    ///
+    /// Nothing unverified is accepted. A malformed lock, an archive that does
+    /// not match its `narHash`, a malformed archive and a cache failure still
+    /// stop the whole set. An input over its limit spends that much of the
+    /// aggregate budget, which bounds the bytes such inputs can transfer.
+    ///
+    /// The `flake.nix` of an unavailable flake cannot be compared with the
+    /// lock, so evaluation also refuses any input locked below it. Every input
+    /// that evaluation can read has passed the same checks as after
+    /// [Self::fetch_with].
+    /// [Self::archives] leaves unavailable inputs out, so
+    /// [super::FlakeSources::verify] rejects an incomplete set.
+    pub fn fetch_available<R: Read>(
+        lock: &str,
+        lock_sha256: [u8; 32],
+        cache: &dyn SourceCache,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::fetch_inner(
+            lock,
+            lock_sha256,
+            cache,
+            Accept::AVAILABLE,
+            max_files(),
+            send,
+        )
+    }
+
+    /// Why each input without an archive is unavailable, by node label.
+    /// Empty except after [Self::fetch_available].
+    pub fn unavailable(&self) -> &BTreeMap<String, String> {
+        &self.unavailable
     }
 
     /// The `sourceInfo` metadata of a fetched `git` node, or `None` for
@@ -202,7 +245,7 @@ impl FetchedSources {
         lock: &str,
         lock_sha256: [u8; 32],
         cache: &dyn SourceCache,
-        git: bool,
+        accept: Accept,
         mut files: usize,
         mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
@@ -212,18 +255,16 @@ impl FetchedSources {
         if Sha256::digest(lock)[..] != lock_sha256 {
             return Err(BuildError::Invalid("flake lock digest mismatch".into()));
         }
-        let pins = locked_inputs::fetch_pins(lock).map_err(|err| match err {
-            locked_inputs::Error::AtNode { ref error, .. }
-                if matches!(**error, locked_inputs::Error::UnsupportedType(_)) =>
-            {
-                BuildError::Unsupported(format!("flake lock: {err}"))
+        let mut unavailable = BTreeMap::new();
+        let pins = if accept.unavailable {
+            let found = locked_inputs::fetch_available_pins(lock).map_err(lock_error)?;
+            for (label, err) in found.unavailable {
+                unavailable.insert(label, err.to_string());
             }
-            locked_inputs::Error::UnsupportedSource(_)
-            | locked_inputs::Error::UnsupportedFeature { .. } => {
-                BuildError::Unsupported(format!("flake lock: {err}"))
-            }
-            _ => BuildError::Invalid(format!("flake lock: {err}")),
-        })?;
+            found.pins
+        } else {
+            locked_inputs::fetch_pins(lock).map_err(lock_error)?
+        };
         // Group labels by the exact download and expected hash.
         // Cache-only keys sort ahead of downloads. A miss or invalid
         // cache entry must fail before any transport call can populate it.
@@ -239,7 +280,7 @@ impl FetchedSources {
                 ..
             } = &pin.location
             {
-                if !git {
+                if !accept.git {
                     return Err(BuildError::Unsupported(format!(
                         "source node {label:?}: git inputs need FetchedSources::fetch_with"
                     )));
@@ -301,7 +342,7 @@ impl FetchedSources {
             let (archive, count) = if let Some(cached) = cached {
                 cache::verify(cached, nar_hash, limits, shared[0], file)?
             } else {
-                let input = match &pin.location {
+                let fetched = match &pin.location {
                     Location::Git {
                         url,
                         rev,
@@ -312,20 +353,21 @@ impl FetchedSources {
                     } => {
                         if let Some(path) = url.strip_prefix("file://") {
                             if *submodules {
-                                return Err(BuildError::Unsupported(format!(
+                                Err(BuildError::Unsupported(format!(
                                     "source node {:?}: git+file submodules are unsupported",
                                     shared[0]
-                                )));
+                                )))
+                            } else {
+                                read_local_git(
+                                    path,
+                                    rev,
+                                    *last_modified,
+                                    *rev_count,
+                                    nar_hash,
+                                    limits,
+                                    shared[0],
+                                )
                             }
-                            read_local_git(
-                                path,
-                                rev,
-                                *last_modified,
-                                *rev_count,
-                                nar_hash,
-                                limits,
-                                shared[0],
-                            )?
                         } else {
                             make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
                             git::download(
@@ -340,18 +382,42 @@ impl FetchedSources {
                                 nar_hash,
                                 limits,
                                 shared[0],
-                            )?
+                            )
                         }
                     }
-                    _ => {
-                        let url = url.ok_or_else(|| {
-                            BuildError::Unsupported(format!(
-                                "source node {:?}: verified source missing from cache",
-                                shared[0]
-                            ))
-                        })?;
-                        make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
-                        download(&mut send, &url, nar_hash, limits, shared[0], file)?
+                    _ => match url {
+                        Some(url) => {
+                            make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
+                            download(&mut send, &url, nar_hash, limits, shared[0], file)
+                        }
+                        None => Err(BuildError::Unsupported(format!(
+                            "source node {:?}: verified source missing from cache",
+                            shared[0]
+                        ))),
+                    },
+                };
+                let input = match fetched {
+                    Ok(input) => input,
+                    Err(err) => {
+                        let reason = match &err {
+                            BuildError::Fetch { .. } => err.to_string(),
+                            BuildError::Unsupported(reason) | BuildError::SourceLimit(reason) => {
+                                reason.clone()
+                            }
+                            _ => return Err(err),
+                        };
+                        if !accept.unavailable {
+                            return Err(err);
+                        }
+                        if matches!(err, BuildError::SourceLimit(_)) {
+                            nar_bytes -= transfer_nar(limits, file);
+                        }
+                        for label in shared {
+                            infos.remove(label);
+                            unavailable.insert(label.to_owned(), reason.clone());
+                        }
+                        task.advance(1);
+                        continue;
                     }
                 };
                 let nar = input.0.nar()?;
@@ -382,6 +448,7 @@ impl FetchedSources {
             nars,
             labels,
             git: infos,
+            unavailable,
         })
     }
 
@@ -413,7 +480,12 @@ impl FetchedSources {
         let index = self
             .labels
             .get(label)
-            .ok_or_else(|| BuildError::Invalid(format!("missing source node {label:?}")))?;
+            .ok_or_else(|| match self.unavailable.get(label) {
+                Some(reason) => BuildError::Unsupported(format!(
+                    "source node {label:?} is unavailable: {reason}"
+                )),
+                None => BuildError::Invalid(format!("missing source node {label:?}")),
+            })?;
         self.nars[*index]
             .index()
             .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))
@@ -480,6 +552,53 @@ impl FetchedSources {
             }
         }
         Ok(sources)
+    }
+}
+
+// What a fetch accepts besides archives it can download and verify.
+#[derive(Clone, Copy)]
+struct Accept {
+    /// `git` nodes, which need a transport that can POST.
+    git: bool,
+    /// Record an input that cannot be had instead of failing the set.
+    unavailable: bool,
+}
+
+impl Accept {
+    const ARCHIVES: Self = Self {
+        git: false,
+        unavailable: false,
+    };
+    const GIT: Self = Self {
+        git: true,
+        unavailable: false,
+    };
+    const AVAILABLE: Self = Self {
+        git: true,
+        unavailable: true,
+    };
+}
+
+fn lock_error(err: locked_inputs::Error) -> BuildError {
+    let message = format!("flake lock: {err}");
+    match err {
+        locked_inputs::Error::UnsupportedSource(_)
+        | locked_inputs::Error::UnsupportedFeature { .. } => BuildError::Unsupported(message),
+        locked_inputs::Error::AtNode { error, .. }
+            if matches!(*error, locked_inputs::Error::UnsupportedType(_)) =>
+        {
+            BuildError::Unsupported(message)
+        }
+        _ => BuildError::Invalid(message),
+    }
+}
+
+// Classify a failure to decode a fetched archive.
+fn archive_error(kind: io::ErrorKind, message: String) -> BuildError {
+    match kind {
+        io::ErrorKind::Unsupported => BuildError::Unsupported(message),
+        io::ErrorKind::FileTooLarge => BuildError::SourceLimit(message),
+        _ => BuildError::Invalid(message),
     }
 }
 
@@ -592,6 +711,15 @@ fn reopen(
     None
 }
 
+// The NAR bytes one transfer may use. A plain file stays below 64 MiB.
+fn transfer_nar(limits: TarballLimits, file: bool) -> usize {
+    if file {
+        limits.nar_bytes.min(64 << 20)
+    } else {
+        limits.nar_bytes
+    }
+}
+
 fn download<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
@@ -603,10 +731,11 @@ fn download<R: Read>(
     // One transfer serves every label sharing the pin. A compressed
     // archive can exceed its NAR through headers, padding and
     // incompressible content, so allow a quarter more plus 1 MiB.
+    let nar_bytes = transfer_nar(limits, file);
     let max_transfer = if file {
-        limits.nar_bytes.min(64 << 20)
+        nar_bytes
     } else {
-        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20)
+        nar_bytes + nar_bytes / 4 + (1 << 20)
     };
     let mut archive = Vec::new();
     send(&Request {
@@ -620,7 +749,7 @@ fn download<R: Read>(
         source,
     })?;
     if archive.len() > max_transfer {
-        return Err(BuildError::Invalid(format!(
+        return Err(BuildError::SourceLimit(format!(
             "source node {:?}: download exceeds the remaining budget",
             label
         )));
@@ -631,13 +760,8 @@ fn download<R: Read>(
             .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))?;
         return Ok((pinned, 1));
     }
-    let unpacked = nar_from_tarball(&archive, nar_hash, limits).map_err(|err| {
-        let message = format!("source node {:?}: {err}", label);
-        match err.kind() {
-            io::ErrorKind::Unsupported => BuildError::Unsupported(message),
-            _ => BuildError::Invalid(message),
-        }
-    })?;
+    let unpacked = nar_from_tarball(&archive, nar_hash, limits)
+        .map_err(|err| archive_error(err.kind(), format!("source node {label:?}: {err}")))?;
     let entries = unpacked.archive.entries();
     Ok((unpacked.archive, entries))
 }
