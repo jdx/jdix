@@ -1388,6 +1388,22 @@ fn keeps_a_git_pin_whose_url_repeats_the_directory() {
 }
 
 #[test]
+fn refuses_to_lock_a_git_directory_the_evaluator_cannot_read() {
+    let repo = GitRepo::new();
+    repo.commit(&[("sub/flake.nix", b"{ outputs = _: { }; }")], 1);
+    let url = format!("git+file://{}", repo.path().display());
+    let lock = |dir: &str| {
+        let flake = format!(r#"{{ inputs.d.url = "{url}?dir={dir}"; outputs = _: {{ }}; }}"#);
+        FlakeLocker::new(&flake, None).resolve(offline)
+    };
+    assert!(lock("sub").is_ok());
+    for dir in ["./sub", "sub/", "sub//deep", "../sub", "sub%2Fdeep", "a b"] {
+        let error = lock(dir).unwrap_err();
+        assert!(matches!(error, BuildError::Invalid(_)), "{dir}: {error}");
+    }
+}
+
+#[test]
 fn fetches_a_locked_git_url_without_the_repeated_directory() {
     let repo = GitRepo::new();
     let rev = repo.commit(&[("sub/flake.nix", b"{ outputs = _: { }; }")], 1);

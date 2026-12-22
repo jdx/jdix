@@ -781,6 +781,16 @@ fn in_input(path: &[String], err: BuildError) -> BuildError {
     }
 }
 
+// The spelling of a flake directory that the evaluator accepts.
+fn plain_directory(dir: &str) -> bool {
+    dir.split('/').all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    })
+}
+
 // Older Nix releases repeat the directory of a Git input in its URL, as in
 // `"dir": "sub", "url": "https://example.org/r?dir=sub"`. Return the URL without
 // it, or `None` if the URL names a directory that the attribute does not.
@@ -1213,6 +1223,14 @@ fn git_source<R: Read>(
     if flag(original, "submodules") {
         return Err(BuildError::Unsupported(format!(
             "input '{label}': Git submodules"
+        )));
+    }
+    // The evaluator reads no other form, so do not record one.
+    if let Some(dir) = original.get("dir")
+        && !dir.as_str().is_some_and(plain_directory)
+    {
+        return Err(BuildError::Invalid(format!(
+            "input '{label}': invalid 'dir' {dir}"
         )));
     }
     let url = text(original, "url", label)?;

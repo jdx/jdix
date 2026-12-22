@@ -58,17 +58,27 @@ pub(super) fn declaration(
         .ok_or_else(invalid)?;
     // Git can record the resolved HEAD ref even when no ref was requested.
     // Explicit options must agree with the lock. No ref is resolved here.
-    if original.iter().any(|(k, v)| locked.get(k) != Some(v))
+    if original
+        .iter()
+        .any(|(k, v)| k != "url" && locked.get(k) != Some(v))
         || original.get("shallow") != locked.get("shallow")
         || original.get("submodules") != locked.get("submodules")
         || original.get("dir") != locked.get("dir")
     {
         return Err(invalid());
     }
-    // Compare the declaration against the current spelling, which gives the
-    // directory once, as an option.
+    // Compare both records and the declaration in the current spelling, which
+    // gives the directory once, as an option. Either record can have the older
+    // one.
     let dir = original.get("dir").and_then(|v| v.as_str());
     let url = without_directory(url, dir).ok_or_else(invalid)?;
+    let pinned = locked
+        .get("url")
+        .and_then(|v| v.as_str())
+        .and_then(|pinned| without_directory(pinned, dir));
+    if pinned != Some(url) {
+        return Err(invalid());
+    }
     let mut result = format!("git+{url}");
     let mut first = true;
     let unsupported = || Error::UnsupportedSource(id.into());

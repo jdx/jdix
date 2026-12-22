@@ -367,21 +367,42 @@ fn a_locked_git_directory_selects_the_flake_and_keeps_the_whole_tree() {
   }};
 }}"#
     );
-    for recorded in [url.to_owned(), format!("{url}?dir=sub")] {
-        let lock = lock(
+    let recorded = |original: &str, locked: &str| {
+        lock(
             json!({"dep":{
-                "original":{"type":"git","url":recorded,"dir":"sub"},
-                "locked":{"type":"git","url":recorded,"dir":"sub","ref":"refs/heads/main",
+                "original":{"type":"git","url":original,"dir":"sub"},
+                "locked":{"type":"git","url":locked,"dir":"sub","ref":"refs/heads/main",
                           "rev":super::REV,"narHash":dep.hash,
                           "lastModified":1700000000,"revCount":5}
             }}),
             json!({"dep":"dep"}),
-        );
-        let result = closure(&root, &lock, &[("dep", &dep)], "default").unwrap();
-        let name = result.derivations[&result.drv_path].json["env"]["name"]
-            .as_str()
-            .unwrap();
-        assert_eq!(name, "sub-shared-yes", "{recorded}");
+        )
+    };
+    // Either record can repeat the directory in its URL.
+    let repeated = format!("{url}?dir=sub");
+    for original in [url, &repeated] {
+        for locked in [url, &repeated] {
+            let lock = recorded(original, locked);
+            let result = closure(&root, &lock, &[("dep", &dep)], "default").unwrap();
+            let name = result.derivations[&result.drv_path].json["env"]["name"]
+                .as_str()
+                .unwrap();
+            assert_eq!(name, "sub-shared-yes", "{original} {locked}");
+        }
+    }
+    // Another repository or directory in either record is not the same input.
+    for other in [
+        "https://example.org/team/other/".to_owned(),
+        "https://example.org/team/other/?dir=sub".to_owned(),
+        format!("{url}?dir=other"),
+    ] {
+        for (original, locked) in [(url, other.as_str()), (other.as_str(), url)] {
+            let lock = recorded(original, locked);
+            assert!(
+                closure(&root, &lock, &[("dep", &dep)], "default").is_err(),
+                "{original} {locked}"
+            );
+        }
     }
 }
 
