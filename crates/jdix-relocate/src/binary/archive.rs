@@ -175,7 +175,7 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
     Some((style?, members))
 }
 
-fn check(archive: &(impl Source + ?Sized), first: usize) -> Option<()> {
+fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<()> {
     let (style, members) = members(archive)?;
     let objects: Vec<usize> = members
         .iter()
@@ -212,7 +212,7 @@ fn check(archive: &(impl Source + ?Sized), first: usize) -> Option<()> {
             return None;
         }
         let strings = match style {
-            Style::Gnu => elf_strings(data)?,
+            Style::Gnu => elf_strings(data, S::SECTIONS)?,
             Style::Bsd => vec![cstrings(macho_object(data)?, data)?],
         };
         // The ranges are disjoint and sorted by start, so only the last one
@@ -275,10 +275,12 @@ fn elf_object(data: &[u8]) -> Option<&elf::FileHeader64<LE>> {
 // Uncompressed, read-only, non-executable string sections that no
 // relocation writes to and that share no bytes with another section or the
 // ELF headers. Compressed sections, such as GCC's LTO bytecode, are not
-// inspected and keep their original bytes.
-fn elf_strings(data: &[u8]) -> Option<Vec<Range<usize>>> {
+// inspected and keep their original bytes. An object with more than `most`
+// sections is refused.
+fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
     let header = elf_object(data)?;
     let sections = header.sections(LE, data).ok()?;
+    (sections.len() <= most).then_some(())?;
     // Section names are never rewritten.
     let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
     (names.ok()?.sh_type(LE) == elf::SHT_STRTAB).then_some(())?;

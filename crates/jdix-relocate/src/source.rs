@@ -12,6 +12,8 @@ use std::os::unix::fs::FileExt;
 pub(crate) trait Source {
     /// The most archive members to keep a record of.
     const MEMBERS: usize;
+    /// The most sections of one ELF archive member to keep a record of.
+    const SECTIONS: usize;
 
     fn size(&self) -> usize;
 
@@ -28,6 +30,7 @@ pub(crate) trait Source {
 
 impl Source for [u8] {
     const MEMBERS: usize = usize::MAX;
+    const SECTIONS: usize = usize::MAX;
 
     fn size(&self) -> usize {
         self.len()
@@ -76,6 +79,9 @@ impl<'a> Ranges<'a> {
 impl Source for Ranges<'_> {
     // Records of this many take less than 64 MiB.
     const MEMBERS: usize = 1 << 20;
+    // Their records are held beside a member that can itself be as long as the
+    // limit on one read.
+    const SECTIONS: usize = 1 << 20;
 
     fn size(&self) -> usize {
         self.size

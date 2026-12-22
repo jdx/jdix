@@ -274,6 +274,38 @@ fn an_archive_of_both_styles_is_refused_before_its_bsd_name_is_read() {
     );
 }
 
+/// A record is held of each section beside the member they are in.
+#[test]
+fn an_archive_member_with_too_many_sections_is_refused() {
+    let object = |sections: usize| {
+        let mut object = elf_object(ROOT, &[0x90; 8]);
+        let table = object.len() - 4 * 64;
+        object.resize(table + sections * 64, 0);
+        // The count is in the first header when the ELF header cannot hold it.
+        object[60..62].fill(0);
+        object[table + 32..table + 40].copy_from_slice(&(sections as u64).to_le_bytes());
+        object
+    };
+    const MOST: usize = 1 << 20;
+    for sections in [MOST, MOST + 1] {
+        let bytes = gnu(&[("a.o", object(sections))]);
+        let dir = private();
+        let trees = object_with(dir.path(), "lib/lib.a", &bytes);
+        let limit = bytes.len() as u64 - 1;
+        let result = relocated(limit, &trees, private().path());
+        if sections <= MOST {
+            assert_eq!(result.unwrap().1.archives_changed, 1);
+            continue;
+        }
+        let error = result.map(drop).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(
+            error.to_string().contains("unsupported static archive"),
+            "{error}"
+        );
+    }
+}
+
 /// The tables of an ELF are held together, so they share one limit.
 #[test]
 fn elf_tables_over_the_limit_together_are_refused() {
