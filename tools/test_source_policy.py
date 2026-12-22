@@ -67,6 +67,7 @@ class Refusal(unittest.TestCase):
             "gh api repos/NixOS/nix.dev/contents",
             "grep -rn 'NixOS/nix' crates",
             "git commit -m 'docs: link NixOS/nix'",
+            "cat > a.md <<'EOF'\n`NixOS/nix` runs without `nix` here\nEOF",
             "gh search code nix --repo jdx/jdix",
             "gh search code nix --repo=jdx/jdix --owner jdx",
             "gh search code nix --repo jdx/jdix,jdx/mise",

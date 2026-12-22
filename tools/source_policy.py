@@ -138,7 +138,7 @@ def refusal(tool, tool_input):
             if not all(in_scope(part[start:end]) for start, end in zip(starts, [*starts[1:], None])):
                 return "Code searches about Nix can show source."
     if shell:
-        text = "\n".join(RELEASE.sub("", part) for part in parts)
+        text = ";".join(RELEASE.sub("", part) for part in parts)
     found = UPSTREAM.search(text)
     if found and (not shell or FETCH.search(UPSTREAM.sub("", text))):
         return f"{found[0]} serves the source of a Nix implementation."
