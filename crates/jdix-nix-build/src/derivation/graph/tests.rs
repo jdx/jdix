@@ -396,6 +396,9 @@ fn an_input_hash_under_another_name_references_the_input() {
     let missing = Path::new(text.trim_end());
     assert_eq!(missing.as_os_str().len(), renamed.len());
     assert!(missing.starts_with(&prefix) && missing.symlink_metadata().is_err());
+    // The relocated directories are read-only, so the temporary directory
+    // cannot remove them.
+    jdix_relocate::remove_tree(&prefix).unwrap();
 }
 
 // Only the opt-in sandbox test above launches a builder.

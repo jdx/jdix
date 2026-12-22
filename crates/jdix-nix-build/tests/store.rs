@@ -275,6 +275,8 @@ fn builds_at_store_paths_detects_references_and_relocates() {
 
     // An input's hash with another name references that input, as in Nix.
     // The path itself names no object, so it is listed as dangling too.
+    // The output references that input anyway, so only the graph test
+    // `an_input_hash_under_another_name_references_the_input` proves the first.
     let renamed = format!("{}-other", &DATA[11..43]);
     let output = build(&builds, &inputs, Some(&renamed)).unwrap();
     assert_eq!(
