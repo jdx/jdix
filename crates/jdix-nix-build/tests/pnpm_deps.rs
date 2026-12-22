@@ -1003,23 +1003,64 @@ fn refuses_databases_of_pnpm_11_without_a_known_text() {
             "{reason}: {error}"
         );
     }
-    // Older versions of SQLite have no other spelling to undo.
-    let mut drv = edit(4, "fixupPhase", sed, "");
-    let tools = drv["env"]["nativeBuildInputs"].as_str().unwrap();
-    drv["env"]["nativeBuildInputs"] = json!(tools.replace("3.53.3", "3.51.2"));
-    dirs.realize(&drv, &inputs, get).unwrap();
+    // Older versions of SQLite have no other spelling to undo, but those before
+    // 3.50 also have no `unistr`.
+    for removed in ["", sed] {
+        let with = |version: &str| {
+            let mut drv = edit(4, "fixupPhase", removed, "");
+            let tools = drv["env"]["nativeBuildInputs"].as_str().unwrap();
+            drv["env"]["nativeBuildInputs"] = json!(tools.replace("3.53.3", version));
+            drv
+        };
+        for version in ["3.50.0", "3.51.2"] {
+            let dirs = Dirs::new();
+            let inputs = dirs.workspace();
+            dirs.realize(&with(version), &inputs, get).unwrap();
+        }
+        let drv = with("3.49.2");
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = "a dump by sqlite 3.49.2-bin";
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+            "{error}"
+        );
+    }
 }
 
 #[test]
 fn reads_the_lockfile_and_settings_of_pnpm_11() {
-    let own = "---\nlockfileVersion: '9.0'\nimporters: {}\n---\n".to_owned();
+    let own = "---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies:
+      settings:
+        specifier: 1.0.0
+        version: 1.0.0
+    packageManagerDependencies:
+      pnpm:
+        specifier: 11.27.0
+        version: 11.27.0
+
+packages:
+
+  pnpm@11.27.0:
+    resolution: {integrity: sha512-AAAA}
+
+---
+"
+    .to_owned();
     let twice = lock().replace(
         &sha1(&tarball(TOOL)),
         &format!("{0} {0}", sha1(&tarball(TOOL))),
     );
     for (lock, npmrc, workspace, reason) in [
         (lock(), "", "", None),
-        // The document before the last one is for pnpm itself.
+        // The document before the last one is for pnpm itself, which does not
+        // install from it: nixpkgs sets `pm_on_fail=ignore`, and settings with
+        // `configDependencies` are refused.
         (own + &lock(), "", "", None),
         // Only pnpm-workspace.yaml has settings.
         (lock(), "node-linker=hoisted", "", None),
@@ -1095,10 +1136,24 @@ fn stores_tarballs_from_no_registry_with_pnpm_11() {
         "tarball: https://other.example.invalid/tool.tgz",
     );
     let git = "https://codeload.github.com/owner/tool/tar.gz/0123";
+    let named = |url| self::lock().replace(TOOL_URL, url);
     for (lock, pnpm, reason) in [
         (lock.clone(), PNPM_10, "from no registry"),
         (other, PNPM_11, "has another URL for tool@https://mirror"),
         (lock_with_url(git), PNPM_11, "from no registry"),
+        // pnpm looks at the URL, not at how the package is named.
+        (named(git), PNPM_11, "tarball of a Git host for tool@3.0.0"),
+        (named(git), PNPM_10, "tarball of a Git host for tool@3.0.0"),
+        (
+            named("https://gitlab.com/api/v4/tool.tgz"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
+        (
+            named("https://bitbucket.org/owner/tool/get/0123.tgz"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
         (
             lock_with_url("https://mirror.example.invalid/it's.tgz"),
             PNPM_11,
