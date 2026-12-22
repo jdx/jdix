@@ -238,6 +238,8 @@ fn evaluate_tarball(expr: &str) -> Result<FlakeClosure, Error> {
     let expr = format!(
         r#"let flake = get "{URL}?narHash={hash}"; info = flake.sourceInfo;
             bare = removeAttrs flake [ "rev" "shortRev" "revCount" ];
+            only = name: removeAttrs info (builtins.filter (n: n != name) [
+                "outPath" "narHash" "lastModified" "lastModifiedDate" "rev" "shortRev" "revCount" ]);
             show = value: if value then "true" else "false";
             names = set: toString (builtins.attrNames set); in {expr}"#
     );
@@ -267,6 +269,9 @@ fn metadata_that_a_tarball_server_may_set_is_refused() {
         ),
         // Call a function with a pattern.
         (r#"({ rev, ... }: "x") flake"#, commit),
+        (r#"({ shortRev, ... }: "x") flake"#, commit),
+        (r#"({ revCount, ... }: "x") flake"#, commit),
+        (r#"({ rev, ... }@args: "x") info"#, commit),
         (r#"({ rev ? 1, ... }: "x") flake"#, commit),
         (
             r#"({ outPath, ... }@args: show (args ? rev)) flake"#,
@@ -285,6 +290,9 @@ fn metadata_that_a_tarball_server_may_set_is_refused() {
         ("names info", commit),
         ("show (builtins.attrValues flake == [ ])", commit),
         ("show (info == info)", commit),
+        ("show (only \"rev\" == { })", commit),
+        ("show ({ } == only \"shortRev\")", commit),
+        ("show ([ (only \"revCount\") ] != [ { } ])", commit),
         ("show (info == removeAttrs info [ \"rev\" ])", commit),
         ("show (info != bare.sourceInfo)", commit),
         ("show (builtins.elem info [ (info // { x = 1; }) ])", commit),
