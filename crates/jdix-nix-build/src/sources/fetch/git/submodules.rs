@@ -17,7 +17,8 @@ pub(super) struct Submodule {
 
 #[derive(Default)]
 struct RawSubmodule {
-    path: Option<String>,
+    /// The path, after its position in the file.
+    path: Option<(usize, String)>,
     url: Option<String>,
     update_none: bool,
 }
@@ -75,7 +76,7 @@ pub(super) fn parse_gitmodules(data: &[u8]) -> io::Result<BTreeMap<String, Submo
                 };
                 let entry = sections.entry(name.clone()).or_default();
                 if key.eq_ignore_ascii_case("path") {
-                    entry.path = Some(value);
+                    entry.path = Some((i, value));
                 } else if key.eq_ignore_ascii_case("url") {
                     entry.url = Some(value);
                 } else if key.eq_ignore_ascii_case("update") {
@@ -85,19 +86,24 @@ pub(super) fn parse_gitmodules(data: &[u8]) -> io::Result<BTreeMap<String, Submo
         }
     }
 
-    let mut by_path = BTreeMap::new();
-    for raw in sections.into_values() {
-        let Some(path) = raw.path else {
-            continue;
-        };
-        let normalized = normalize_submodule_path(&path)?;
-        by_path.insert(
-            normalized,
-            Submodule {
+    // Several sections can name the same path. Git uses the last one in the
+    // file and refuses it without a URL. Here one with a URL comes first, since
+    // the commit is pinned and any repository that has it gives the same tree.
+    let mut declared: Vec<_> = sections
+        .into_values()
+        .filter_map(|raw| {
+            let (position, path) = raw.path?;
+            let submodule = Submodule {
                 url: raw.url,
                 update_none: raw.update_none,
-            },
-        );
+            };
+            Some((position, path, submodule))
+        })
+        .collect();
+    declared.sort_by_key(|(position, _, submodule)| (submodule.url.is_some(), *position));
+    let mut by_path = BTreeMap::new();
+    for (_, path, submodule) in declared {
+        by_path.insert(normalize_submodule_path(&path)?, submodule);
     }
     Ok(by_path)
 }
@@ -464,6 +470,38 @@ mod tests {
                 update_none: false,
             }
         );
+    }
+
+    #[test]
+    fn a_path_listed_twice_uses_the_last_section_with_a_url() {
+        let url = |name: &str, url: &str| {
+            format!("[submodule \"{name}\"]\n\tpath = dep\n\turl = {url}\n")
+        };
+        let bare = |name: &str| format!("[submodule \"{name}\"]\n\tpath = dep/\n");
+        let none = |name: &str| format!("{}\tupdate = none\n", bare(name));
+        // Section names must not matter, so each order is tried with both.
+        for (a, b) in [("a", "b"), ("b", "a")] {
+            for (input, expected, update_none) in [
+                (url(a, "../x") + &bare(b), Some("../x"), false),
+                (bare(a) + &url(b, "../x"), Some("../x"), false),
+                (url(a, "../x") + &none(b), Some("../x"), false),
+                (none(a) + &url(b, "../x"), Some("../x"), false),
+                (url(a, "../x") + &url(b, "../y"), Some("../y"), false),
+                (bare(a) + &none(b), None, true),
+                (none(a) + &bare(b), None, false),
+            ] {
+                let map = parse_gitmodules(input.as_bytes()).unwrap();
+                assert_eq!(map.len(), 1, "{input}");
+                assert_eq!(
+                    map["dep"],
+                    Submodule {
+                        url: expected.map(Into::into),
+                        update_none,
+                    },
+                    "{input}"
+                );
+            }
+        }
     }
 
     #[test]
