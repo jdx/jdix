@@ -51,7 +51,7 @@ pub(super) fn direct_matches(
 
 // Nix ignores empty components of a GitHub path, so `github:OWNER/REPO/?dir=sub`
 // names the same source without the slash. Drop only those at the path's end.
-fn without_trailing_slashes(url: &str) -> Cow<'_, str> {
+pub(super) fn without_trailing_slashes(url: &str) -> Cow<'_, str> {
     let (path, query) = url.split_at(url.find('?').unwrap_or(url.len()));
     let trimmed = path.trim_end_matches('/');
     if trimmed.len() == path.len() || !path.starts_with("github:") {

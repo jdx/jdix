@@ -412,7 +412,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if declaration.len() != 1 + usize::from(original_flag) + usize::from(overrides) {
         return Ok(false);
     }
-    let url = literal(declaration, "url")?;
+    let url = &*direct::without_trailing_slashes(literal(declaration, "url")?);
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
     }
