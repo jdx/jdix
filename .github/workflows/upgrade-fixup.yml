@@ -3,7 +3,8 @@ name: upgrade-fixup
 # Adds what `mise upgrade --pr` cannot to its pull requests: fuzz/Cargo.lock,
 # the CLI specs and docs/cli. The commit carries a Mise-Upgrade-Fixup trailer,
 # so mise keeps updating the branch and replaces the commit when it does; the
-# push it makes then starts this again.
+# push it makes then starts this again. If the commit job fails, re-run it: it
+# commits only while the branch is still at the head it ran for.
 
 on:
   push:

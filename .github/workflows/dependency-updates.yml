@@ -1,7 +1,9 @@
 # Opens the update pull requests that the [upgrade_prs] groups in mise.toml
 # describe, and redoes one whose rebase box someone ticked. For a pull request
 # with merge conflicts, run this by hand with its group instead: GitHub starts
-# no pull_request workflow for one, so its box does nothing.
+# no pull_request workflow for one, so its box does nothing. The same goes for
+# actions updates: the box would run this workflow with the new, unreviewed
+# actions in the job that holds the token.
 #
 # Written by `mise generate github-action --upgrade-pr --name dependency-updates
 # --token-secret RELEASE_PLZ_TOKEN --daily-group cargo-jdx`, then changed to run
@@ -40,6 +42,7 @@ jobs:
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.ref == 'main' &&
           startsWith(github.event.pull_request.head.ref, 'mise/upgrade-') &&
+          !startsWith(github.event.pull_request.head.ref, 'mise/upgrade-actions') &&
           github.event.sender.type != 'Bot' &&
           github.event.changes.body &&
           contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->') &&
