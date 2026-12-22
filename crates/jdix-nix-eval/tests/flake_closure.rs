@@ -463,6 +463,139 @@ fn rebuilt_filtered_nars_repeat_every_decision() {
     );
 }
 
+// The closure exports each filtered copy it uses as the archive Nix would
+// store, and none that evaluation only computed. The store paths were
+// observed with Nix 2.36.0 on the same trees.
+#[test]
+fn filtered_copies_export_exact_archives_only_when_used() {
+    use nar::{Node, tree};
+    let flake = r#"{
+      outputs = { self }: let
+        name = builtins.baseNameOf;
+        emptied = builtins.path { path = ./proj; filter = p: t: t == "directory"; };
+        pruned = builtins.filterSource (p: t: name p != "b") ./proj;
+        linked = builtins.filterSource (p: t: throw "called for a file") ./lf;
+        mixed = builtins.path { path = ./mixed; filter = p: t: name p != "drop"; };
+        unused = builtins.path { path = ./proj; name = "unused"; filter = p: t: true; };
+        unusedFile = builtins.path { path = ./f.txt; name = "unused"; filter = p: t: true; };
+      in { packages.x86_64-linux.default = builtins.seq unused (builtins.seq unusedFile (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ emptied pruned linked mixed ];
+      })); };
+    }"#;
+    let root = tree(&[
+        ("flake.nix", Node::File(flake)),
+        ("f.txt", Node::File("hello\n")),
+        ("lf", Node::Link("f.txt")),
+        ("proj", Node::Directory),
+        ("proj/a", Node::File("A")),
+        ("proj/b", Node::Directory),
+        ("proj/b/c", Node::File("C")),
+        ("proj/b/d", Node::Directory),
+        ("proj/b/d/e", Node::File("E")),
+        ("proj/z", Node::Link("b")),
+        ("mixed", Node::Directory),
+        ("mixed/foo", Node::Directory),
+        ("mixed/foo/drop", Node::Directory),
+        ("mixed/foo/drop/x", Node::File("no")),
+        ("mixed/foo/run", Node::Executable("#!/bin/sh\n")),
+        ("mixed/foo-bar", Node::Link("../outside")),
+        ("mixed/foo0", Node::File("")),
+    ]);
+    let verified = LargeSource::verify(&root, &nar_hash(&root)).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let mut file = Vec::new();
+    nar::tokens(
+        &mut file,
+        &[
+            b"nix-archive-1",
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            b"hello\n",
+            b")",
+        ],
+    );
+    let mixed = tree(&[
+        ("foo", Node::Directory),
+        ("foo/run", Node::Executable("#!/bin/sh\n")),
+        ("foo-bar", Node::Link("../outside")),
+        ("foo0", Node::File("")),
+    ]);
+    let mixed_path =
+        jdix_store::identity::nar("mixed", Sha256::digest(&mixed).into(), &[]).unwrap();
+    let expected: BTreeMap<_, _> = [
+        (
+            "/nix/store/rdgzccsxn89xhwyhcmq9kbqrkrs17yvs-proj".to_owned(),
+            tree(&[("b", Node::Directory), ("b/d", Node::Directory)]),
+        ),
+        (
+            "/nix/store/29jag0gz0sdviaj5h52ahblrbncb7zy2-proj".to_owned(),
+            tree(&[("a", Node::File("A")), ("z", Node::Link("b"))]),
+        ),
+        (
+            "/nix/store/615jbpm5yl37a6xz3dnv3kncbk2lqwz9-lf".to_owned(),
+            file,
+        ),
+        (mixed_path, mixed),
+    ]
+    .into();
+    assert_eq!(result.sources, expected.keys().cloned().collect());
+    assert_eq!(result.generated_sources, expected);
+}
+
+// Nix checks a copy with this name as a derivation when it stores it, so a
+// plan that used one could not be built.
+#[test]
+fn filtered_copies_cannot_be_named_like_derivations() {
+    let flake = r#"{ outputs = { self }: {
+      packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = builtins.path { path = ./.; name = "NAME"; filter = p: t: true; };
+      };
+    }; }"#;
+    let lock = lock(json!({}), json!({}));
+    let evaluate = |name: &str| closure(&flake.replace("NAME", name), &lock, &[], "default");
+    evaluate("x.drv.txt").unwrap();
+    assert!(matches!(
+        evaluate("x.drv").unwrap_err().root(),
+        Error::Unsupported(_)
+    ));
+}
+
+// Every distinct copy pays for its contents and for the archive the closure
+// may rebuild, so many copies of a large file exhaust the allowance.
+#[test]
+fn filtered_copies_are_charged_for_accepted_contents() {
+    let flake = r#"{ outputs = { self }: let
+        copies = builtins.genList (i: builtins.path {
+          path = self.outPath;
+          name = "c${toString i}";
+          filter = p: t: builtins.baseNameOf p KEEP "big";
+        }) 100;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let evaluate = |keep: &str| {
+        let flake = flake.replace("KEEP", keep);
+        profiled(
+            &archive(&[("flake.nix", &flake), ("big", &big)]),
+            ClosureProfile::Standard,
+        )
+    };
+    assert!(evaluate("!=").unwrap().generated_sources.is_empty());
+    assert_eq!(evaluate("==").unwrap_err().root(), &Error::Limit);
+}
+
 // A plain copy of a filtered copy, or of a file inside it, still exports
 // its own archive.
 #[test]

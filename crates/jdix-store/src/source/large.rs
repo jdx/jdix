@@ -5,7 +5,7 @@ pub use inspection::SourceIndex;
 pub use trace::{SourceReads, SourceTrace};
 
 use super::{
-    Entry, HEADER, Limited, MAX_PATH, Raw, RawKind, VerifiedSource, Window, invalid, io,
+    Entry, HEADER, Limited, MAX_PATH, Node, Raw, RawKind, VerifiedSource, Window, invalid, io,
     validate_path,
 };
 use crate::nar;
@@ -189,9 +189,15 @@ impl<'a> LargeSource<'a> {
         &self,
         path: &str,
         name: &str,
-        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+        include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<(String, Vec<u8>)> {
-        todo!()
+        let mut out = Limited {
+            bytes: Vec::new(),
+            max: Self::MAX_NAR,
+        };
+        self.write_filtered(path, &mut out, include)?;
+        let digest = Sha256::digest(&out.bytes).into();
+        Ok((copy_identity(name, digest)?, out.bytes))
     }
 
     /// Like [Self::filtered_path], but hash the canonical NAR as it is
@@ -202,9 +208,72 @@ impl<'a> LargeSource<'a> {
         &self,
         path: &str,
         name: &str,
-        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+        include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<(String, [u8; 32], usize)> {
-        todo!()
+        let mut out = Digesting {
+            hash: Sha256::new(),
+            len: 0,
+            max: Self::MAX_NAR,
+        };
+        self.write_filtered(path, &mut out, include)?;
+        let digest = out.hash.finalize().into();
+        Ok((copy_identity(name, digest)?, digest, out.len))
+    }
+
+    // Encode the node at `path` without the entries `include` rejects. Each
+    // accepted entry is written before `include` sees the next one, and an
+    // accepted directory is entered before its next sibling.
+    fn write_filtered(
+        &self,
+        path: &str,
+        out: &mut impl Write,
+        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let (resolved, _) = self.resolve(path)?;
+        let root = *self.indexed(&resolved)?;
+        let mut window = Window::new(self.0.backing, root.start + root.len);
+        nar::write_string(out, nar::MAGIC)?;
+        if !matches!(root.kind, RawKind::Directory) {
+            return window.each(root.start, root.len, |bytes| out.write_all(bytes));
+        }
+        write_tokens(out, &[b"(", b"type", b"directory"])?;
+        let mut path = resolved.into_bytes();
+        // Keep the open directories here rather than on the call stack,
+        // since `include` can evaluate deeply nested code.
+        let mut open = vec![(path.len(), self.children(&path))];
+        while let Some((parent, children)) = open.last_mut() {
+            path.truncate(*parent);
+            let Some((name, node)) = children.next() else {
+                open.pop();
+                nar::write_string(out, b")")?;
+                // A nested directory also ends its entry in the parent.
+                if !open.is_empty() {
+                    nar::write_string(out, b")")?;
+                }
+                continue;
+            };
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(name);
+            let directory = matches!(node.kind, RawKind::Directory);
+            let size = if directory { 0 } else { node.len as usize };
+            if !include(&path, &node.entry(self.0.backing), size)? {
+                continue;
+            }
+            write_tokens(out, &[b"entry", b"(", b"name", name, b"node"])?;
+            if directory {
+                write_tokens(out, &[b"(", b"type", b"directory"])?;
+                open.push((path.len(), self.children(&path)));
+            } else {
+                // The parent's listing covers the name and type of every
+                // entry. Only an accepted leaf exposes its contents.
+                self.trace(|trace| trace.entry(&path));
+                window.each(node.start, node.len, |bytes| out.write_all(bytes))?;
+                nar::write_string(out, b")")?;
+            }
+        }
+        Ok(())
     }
 
     fn copy_node(
@@ -216,7 +285,7 @@ impl<'a> LargeSource<'a> {
     ) -> io::Result<String> {
         let (resolved, _) = self.resolve_metered(path, follow_final, &mut charge)?;
         let (digest, _) = self.node_digest(&resolved, charge)?;
-        crate::identity::nar(name, digest, &[]).map_err(|_| invalid("invalid copied source name"))
+        copy_identity(name, digest)
     }
 
     fn node_digest(
@@ -330,9 +399,55 @@ impl<'a> LargeSource<'a> {
             .map(move |(name, node)| (name, node.entry(backing))))
     }
 
+    // Children share a prefix and no name contains a slash, so the index
+    // already holds them in name order. The descendants of `foo` start at
+    // `foo/`, after a sibling such as `foo-bar`. Jump over each such run.
     fn children(&self, dir: &[u8]) -> impl Iterator<Item = (&[u8], &Raw)> + use<'_, 'a> {
-        std::iter::from_fn(|| todo!())
+        self.trace(|trace| trace.listing(dir));
+        let mut prefix = dir.to_vec();
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        let mut rest = self.0.entries_from(&prefix).as_slice();
+        std::iter::from_fn(move || {
+            loop {
+                let ((key, node), tail) = rest.split_first()?;
+                let name = key.strip_prefix(prefix.as_slice())?;
+                if let Some(slash) = name.iter().position(|b| *b == b'/') {
+                    rest = skip_prefix(rest, &key[..=prefix.len() + slash]);
+                    continue;
+                }
+                rest = tail;
+                // The archive root sorts before its own children.
+                if !name.is_empty() {
+                    return Some((name, node));
+                }
+            }
+        })
     }
+}
+
+// Drop the leading nodes below `prefix`, which the first node is. Double the
+// step before searching, so a short run costs no search of the whole index.
+fn skip_prefix<'n>(nodes: &'n [Node], prefix: &[u8]) -> &'n [Node] {
+    let below = |(key, _): &Node| key.starts_with(prefix);
+    let mut end = 1;
+    while nodes.get(end).is_some_and(below) {
+        end *= 2;
+    }
+    let start = end / 2;
+    let run = &nodes[start..end.min(nodes.len())];
+    &nodes[start + run.partition_point(below)..]
+}
+
+fn copy_identity(name: &str, digest: [u8; 32]) -> io::Result<String> {
+    crate::identity::nar(name, digest, &[]).map_err(|_| invalid("invalid copied source name"))
+}
+
+fn write_tokens(out: &mut impl Write, tokens: &[&[u8]]) -> io::Result<()> {
+    tokens
+        .iter()
+        .try_for_each(|token| nar::write_string(out, token))
 }
 
 enum Kind<'a> {

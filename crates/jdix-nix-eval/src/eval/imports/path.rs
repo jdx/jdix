@@ -1,5 +1,6 @@
+use super::directory::entry_kind;
 use super::{Eval, Head, Id, Thunk};
-use crate::bundle::SourcePath;
+use crate::bundle::{SourcePath, TreeId};
 use crate::eval::context::{ArchiveCopy, FilteredCopy};
 use crate::eval::{Plain, StringBuffer};
 use crate::{Error, Result};
@@ -10,7 +11,44 @@ use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn archive_path(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        todo!()
+        let Head::Set(args) = self.force(arg, depth)? else {
+            return Err(Error::Type("attribute set argument to builtins.path"));
+        };
+        // Nix processes these three first, wherever they are written, and
+        // the remaining attributes before it looks at the source.
+        let name = match self.lookup(&args, "name")? {
+            Some(id) => Some(
+                self.force(id, depth)?
+                    .plain_string("context-free name for builtins.path")?,
+            ),
+            None => None,
+        };
+        let filter = self.lookup(&args, "filter")?;
+        let path = match self.lookup(&args, "path")? {
+            Some(id) => Some(self.source_argument(id, depth, filter.is_some())?),
+            None => None,
+        };
+        let filter = match filter {
+            Some(id) => Some(self.source_filter(id, depth)?),
+            None => None,
+        };
+        for (key, id) in args.iter() {
+            self.charge(64 + key.len())?;
+            match key.as_str() {
+                Some("name" | "path" | "filter") => {}
+                Some("recursive") => match self.force(*id, depth)? {
+                    Head::Bool(true) => {}
+                    Head::Bool(false) => return Err(Error::Unsupported("flat builtins.path")),
+                    _ => return Err(Error::Type("boolean recursive for builtins.path")),
+                },
+                Some("sha256") => return Err(Error::Unsupported("sha256 for builtins.path")),
+                _ => return Err(Error::Unexpected(key.to_string())),
+            }
+        }
+        let path = path.ok_or_else(|| Error::Missing("path".into()))?;
+        // An empty name selects the default, as if it were absent.
+        let name = name.as_deref().filter(|name| !name.is_empty());
+        self.copy_archive_path(&path, name, filter, depth)
     }
 
     pub(in crate::eval) fn filter_source(
@@ -19,7 +57,9 @@ impl<'a> Eval<'a> {
         path: Id,
         depth: usize,
     ) -> Result<Head<'a>> {
-        todo!()
+        let path = self.source_argument(path, depth, true)?;
+        let filter = self.source_filter(filter, depth)?;
+        self.copy_archive_path(&path, None, Some(filter), depth)
     }
 
     fn source_argument(&mut self, id: Id, depth: usize, filtered: bool) -> Result<Rc<SourcePath>> {
@@ -60,8 +100,46 @@ impl<'a> Eval<'a> {
         }
     }
 
+    // Checked even if the filter is never called, as for a regular file.
     fn source_filter(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
-        todo!()
+        self.list_function(id, depth, "function to filter a source path")
+    }
+
+    /// Ask a path filter about one entry below the copied root. `child` is
+    /// its canonical archive path.
+    fn filter_accepts(
+        &mut self,
+        filter: &Head<'a>,
+        tree: TreeId,
+        child: &[u8],
+        entry: &Entry<'_>,
+        depth: usize,
+    ) -> Result<bool> {
+        let child = std::str::from_utf8(child)
+            .map_err(|_| Error::Unsupported("non-UTF-8 name in a filtered source"))?;
+        let (source, root) = self.archive_unobserved(tree)?;
+        // Up to three thunks, the text and its origin.
+        self.charge(3 * 128 + root.len() + 2 * child.len())?;
+        // A few valid names, such as `a:b`, cannot be opened by path. The
+        // filter still sees their text, but reading one fails.
+        let origin = SourcePath::archive_entry(tree, child).ok().map(Rc::new);
+        let text = format!("{root}/{child}").into();
+        let mut path = self.push(Thunk::Done(Head::String(Plain { text, origin })));
+        if source.is_traced() {
+            // The store path depends on every node of the tree. Record that
+            // only if the filter looks at it.
+            path = self.push(Thunk::Observed {
+                tree,
+                value: path,
+                metadata: false,
+            });
+        }
+        let kind = self.push(Thunk::Done(Head::String(entry_kind(entry).into())));
+        let partial = self.apply(filter.clone(), path, depth + 1)?;
+        match self.apply(partial, kind, depth + 1)? {
+            Head::Bool(keep) => Ok(keep),
+            _ => Err(Error::Type("boolean source filter result")),
+        }
     }
 
     fn copy_archive_path(
@@ -105,7 +183,53 @@ impl<'a> Eval<'a> {
         let mut filtered = None;
         let mut named = None;
         let copied = if let Some(filter) = filter {
-            todo!()
+            let (resolved, entry) = source
+                .resolve_metered(&path, true, charge)
+                .map_err(source_error)?;
+            // The walk looks up the canonical path again. A regular root is
+            // copied without a filter call, so pay for its contents here.
+            let contents = match entry {
+                Entry::Regular { contents, .. } => contents.len(),
+                _ => 0,
+            };
+            let lookups = resolved.split('/').count() + 1;
+            self.charge(name.len() + contents + (resolved.len() + 32) * lookups)?;
+            let mut kept = BTreeSet::new();
+            let (copied, digest, nar_size) = source
+                .filtered_digest(&resolved, name, |child, entry, size| {
+                    // Wrap the error so that it leaves the walk unchanged.
+                    let keep = self
+                        .filter_accepts(&filter, tree, child, entry, depth)
+                        .map_err(io::Error::other)?;
+                    if keep {
+                        self.charge(128 + 2 * child.len() + size)
+                            .map_err(io::Error::other)?;
+                        kept.insert(child.into());
+                    }
+                    Ok(keep)
+                })
+                .map_err(source_error)?;
+            // Nix parses a store object with this name as a derivation,
+            // which rejects ordinary contents and every directory.
+            if self.identities.records.is_some() && name.ends_with(".drv") {
+                return Err(Error::Unsupported("filtered copy with a .drv name"));
+            }
+            let copy = Rc::new(FilteredCopy {
+                tree,
+                path: resolved,
+                digest,
+                nar_size,
+                kept,
+            });
+            let directory = matches!(entry, Entry::Directory);
+            if self.identities.records.is_some() {
+                // This also pays for the archive the closure may rebuild.
+                self.record_filtered_copy(&copied, &copy, name)?;
+            } else if directory {
+                self.charge(nar_size)?;
+            }
+            filtered = directory.then_some(copy);
+            copied
         } else {
             let copied = source
                 .named_path_metered(&path, name, charge)
