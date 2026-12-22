@@ -80,6 +80,137 @@ fn refusal_or_incorrect_output_stops_evaluation() {
     assert!(error.to_string().contains("incorrect import"), "{error}");
 }
 
+// Realize each output in turn as a directory with this default.nix.
+fn resolve_with_files(
+    expression: &str,
+    files: &[Option<&str>],
+) -> (Vec<String>, Result<String, BuildError>) {
+    let root = snapshot(expression);
+    let inputs = root.fetch(no_network).unwrap();
+    let mut demanded = vec![];
+    let result = root.resolve_with_imports_trusted(
+        &inputs,
+        SYSTEM,
+        Installable::Package(""),
+        &[],
+        |producer| {
+            let (_, name) = producer.drv_path.split_once('-').unwrap();
+            demanded.push(name.trim_end_matches(".drv").to_owned());
+            let Some(text) = files[demanded.len() - 1] else {
+                return Err(BuildError::Unsupported("the build failed".into()));
+            };
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("default.nix"), text).unwrap();
+            let output =
+                SourceSnapshot::capture(dir.path(), |_| true, &Default::default()).unwrap();
+            Ok((producer.outputs()["out"].clone(), output))
+        },
+    );
+    let drv = result.map(|found| found.closure.drv_path);
+    if let Ok(drv) = &drv {
+        let expected = root.closure(&inputs, SYSTEM, "expected").unwrap();
+        assert_eq!(drv, &expected.drv_path);
+    }
+    (demanded, drv)
+}
+
+#[test]
+fn one_evaluation_continues_after_each_import() {
+    use jdix_nix_build::{FetchedArchive, LockedFetch, LockedFetcher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Each evaluation asks the fetcher for a source it reads once.
+    const HASH: &str = "sha256-QMeo4s//veIq3I4siKqBWPU617n+nsMXGUwDX6LNG28=";
+    struct File(Vec<u8>, AtomicUsize);
+    impl LockedFetcher for File {
+        fn fetch(&self, _: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Ok(FetchedArchive {
+                nar: &self.0,
+                nar_hash: HASH,
+                last_modified: 0,
+            })
+        }
+    }
+    let file = jdix_store::source::TarballLimits::default()
+        .pin_file(br#"{"metadata":{"version":"4.2.0"}}"#, HASH)
+        .unwrap();
+    let fetcher = File(file.resident_nar().unwrap().to_vec(), AtomicUsize::new(0));
+    let root = snapshot(&format!(
+        r#"let
+          file = builtins.fetchTree {{ type = "file"; url = "https://example.com/a"; narHash = "{HASH}"; }};
+          read = builtins.readFile file;
+        in builtins.seq read (import (mk (import (mk (import (mk "first"))))))"#
+    ));
+    let inputs = root.fetch(no_network).unwrap();
+    let mut values = ["second", "third", "answer"].into_iter();
+    root.resolve_with_imports_trusted_with_fetches(
+        &inputs,
+        SYSTEM,
+        Installable::Package(""),
+        (&[], &fetcher),
+        |producer| {
+            let output = generated(values.next().unwrap());
+            Ok((producer.outputs()["out"].clone(), output))
+        },
+    )
+    .unwrap();
+    assert_eq!(values.next(), None);
+    assert_eq!(fetcher.1.into_inner(), 1);
+}
+
+#[test]
+fn a_failed_build_after_other_imports_stops_evaluation() {
+    let (demanded, result) = resolve_with_files(
+        r#"import (mk "one") + import (mk "two") + import (mk "three")"#,
+        &[Some(r#""a""#), None],
+    );
+    assert_eq!(demanded, ["one", "two"]);
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(reason) if reason == "the build failed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_imported_file_can_import_another_output() {
+    // `inner` is read while `outer` is still being evaluated.
+    let (demanded, result) = resolve_with_files(
+        r#"(import (mk "outer")) mk + import (mk "last")"#,
+        &[
+            Some(r#"mk: "an" + import (mk "inner")"#),
+            Some(r#""sw""#),
+            Some(r#""er""#),
+        ],
+    );
+    result.unwrap();
+    assert_eq!(demanded, ["outer", "inner", "last"]);
+}
+
+#[test]
+fn try_eval_catches_a_throw_in_an_output_but_not_a_failed_build() {
+    let expression = r#"let
+        tried = builtins.tryEval (import (mk "tried"));
+      in if tried.success then "unexpected" else "answer""#;
+    let (demanded, result) = resolve_with_files(expression, &[Some(r#"throw "caught""#)]);
+    result.unwrap();
+    assert_eq!(demanded, ["tried"]);
+
+    for read in [
+        "import",
+        "builtins.readFile",
+        "builtins.readDir",
+        "builtins.pathExists",
+    ] {
+        let expression = expression.replace("import", read);
+        let (demanded, result) = resolve_with_files(&expression, &[None]);
+        assert_eq!(demanded, ["tried"], "{read}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("the build failed"), "{read}: {error}");
+    }
+}
+
 #[test]
 fn resolves_more_than_eight_distinct_outputs() {
     let count = 12;

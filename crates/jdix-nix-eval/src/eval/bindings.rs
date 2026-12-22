@@ -125,10 +125,9 @@ impl<'a> Eval<'a> {
         if right.is_empty() {
             return Ok(left);
         }
-        // Charge the full logical vector before any merge, including shared
-        // ranges. The binary and linear paths compare the same keys as if
-        // both sets were contiguous.
-        self.charge((left.len() + right.len()) * size_of::<(FieldName, Id)>())?;
+        // Every path pays for what it allocates first. The binary and linear
+        // paths compare the same keys as if both sets were contiguous.
+        let whole = (left.len() + right.len()) * size_of::<(FieldName, Id)>();
         let large = left.len().max(right.len());
         let small = left.len().min(right.len());
         if small.saturating_mul(large.ilog2() as usize + 1) < large {
@@ -137,10 +136,12 @@ impl<'a> Eval<'a> {
             if large < 4096
                 && let (Fields::Flat(a), Fields::Flat(b)) = (left.as_ref(), right.as_ref())
             {
+                self.charge(whole)?;
                 return self.small_update(a, b);
             }
             return self.sparse_update(left, right);
         }
+        self.charge(whole)?;
         if let (Fields::Flat(a), Fields::Flat(b)) = (left.as_ref(), right.as_ref()) {
             return self.merge_dense(a.iter(), b.iter(), left.len() + right.len());
         }

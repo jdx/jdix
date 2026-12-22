@@ -96,7 +96,7 @@ jdix eval --expr '1 + 2' --json
 - **Dirty metadata:** Clean checkouts receive exact `self.rev`, `self.shortRev`, `self.lastModified`, and `self.revCount`; modified checkouts receive dirty metadata matching Nix.
 - **Subdirectory flakes:** `jdix build ./dev` reads `dev/flake.nix` and `dev/flake.lock` while allowing access to tracked files in the repository.
 - **Explicit `path:` references:** `jdix build path:.` includes untracked files and omits Git metadata.
-- **Submodules:** Handled identically to upstream Nix, including `?submodules=1`, replaced checkouts, and missing submodules.
+- **Submodules:** Handled identically to upstream Nix, including `?submodules=1`, replaced checkouts, and missing submodules. A local checkout whose flake sets `inputs.self.submodules = true` is refused, because `jdix` does not collect its submodule files yet.
 
 ## Supported flake inputs
 

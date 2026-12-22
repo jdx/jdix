@@ -11,7 +11,7 @@ use base64::prelude::*;
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
-use jdix_store::source::{LargeSource, TarballLimits, nar_from_tarball};
+use jdix_store::source::{Fetchzip, LargeSource, TarballLimits};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
@@ -61,6 +61,7 @@ impl<'a> Upstream<'a> {
                 url,
                 headers: &[],
                 body: None,
+                final_url: None,
             }),
         }
     }
@@ -178,15 +179,16 @@ impl Hash {
 
 struct GitCheckout {
     rev: String,
-    fetch_submodules: bool,
+    checkout: crate::sources::Checkout,
 }
 
 /// What the fetcher's builder would do with the download.
 enum Kind {
     /// The download is the output, a regular file.
     File { executable: bool },
-    /// fetchzip: unpack a tarball and strip its lone top-level directory.
-    Unpack,
+    /// fetchzip: unpack a tarball, or a ZIP archive if its temporary name
+    /// ends in `.zip`, and strip its lone top-level directory.
+    Unpack(Fetchzip),
     /// fetchpatch: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
@@ -595,8 +597,16 @@ impl Fixed {
                 Some(Attrs(attrs)) => {
                     if attrs.contains_key("urls") {
                         recipe(attrs, method, hash, &inputs, input_outputs, inline_mirrors)
-                    } else if is_fetchgit_builder(&json, attrs, &inputs) {
-                        fetchgit_recipe(&json, attrs, method, hash)
+                    } else if is_fetchgit_builder(
+                        &json,
+                        attrs.get("fetcher").and_then(Value::as_str),
+                        &inputs,
+                    ) {
+                        if json.env.len() == 1 {
+                            fetchgit_recipe(attrs, method, hash)
+                        } else {
+                            Err("custom fetchgit env is unsupported".into())
+                        }
                     } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
                         cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
@@ -616,6 +626,8 @@ impl Fixed {
                             zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
                         })
                         .or_else(|| pypi::recipe(&json, method, &inputs))
+                        // Before `fetchurl`, which takes any builder with `urls`.
+                        .or_else(|| unstructured_fetchgit(&json, method, hash, &inputs))
                         .or_else(|| {
                             unstructured_fetchurl(
                                 &json,
@@ -1049,7 +1061,7 @@ impl Fixed {
                 crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
-            Kind::Unpack => {
+            Kind::Unpack(fetchzip) => {
                 let Hash::Sha256(_) = self.hash else {
                     unreachable!("recipe requires SHA-256 for unpacked outputs")
                 };
@@ -1069,7 +1081,7 @@ impl Fixed {
                     return Err(self.failed("download exceeds the archive limit"));
                 }
                 let sri = self.hash.sri();
-                let unpacked = nar_from_tarball(&archive, &sri, limits).map_err(|err| {
+                let unpacked = fetchzip.unpack(&archive, &sri, limits).map_err(|err| {
                     if err.kind() == io::ErrorKind::Unsupported {
                         Unsupported(format!("fixed-output derivation {}: {err}", self.drv))
                     } else {
@@ -1077,11 +1089,6 @@ impl Fixed {
                     }
                 })?;
                 drop(archive);
-                // fetchzip's script fails unless the archive has exactly one
-                // top-level entry. The decoder keeps the root otherwise.
-                if unpacked.top_level != 1 {
-                    return Err(self.failed("fetchzip requires exactly one top-level entry"));
-                }
                 let tree = unpacked
                     .archive
                     .index()
@@ -1175,7 +1182,7 @@ impl Fixed {
             &mut |request| send(request),
             url,
             &git.rev,
-            git.fetch_submodules,
+            git.checkout,
             &sri,
             limits,
             &self.drv,
@@ -1485,23 +1492,55 @@ fn parse_mirrors(
     Ok(sites)
 }
 
-/// The tail of fetchzip's `postFetch` after the temporary file name, with
-/// `stripRoot = true` and no extra `postFetch` at the pinned nixpkgs.
+/// fetchzip's `postFetch` before the temporary file name.
 const FETCHZIP_HEAD: &str =
     "unpackDir=\"$TMPDIR/unpack\"\nmkdir \"$unpackDir\"\ncd \"$unpackDir\"\n\nrenamed=\"$TMPDIR/";
+/// The rest of it with `stripRoot = true` and no extra `postFetch`, since
+/// nixpkgs 725f4bc5b (December 2022).
 const FETCHZIP_TAIL: &str = "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls -A \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && ls -A)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\nchmod 755 \"$out\"\n";
+/// The rest of it in earlier revisions of nixpkgs'
+/// `pkgs/build-support/fetchzip/default.nix`, again with `stripRoot = true`
+/// and an empty `extraPostFetch`. They list the archive without hidden names.
+/// The `chmod` calls do not change what a NAR records.
+const FETCHZIP_OLD_TAILS: &[&str] = &[
+    // NixOS 18.09 to 20.09.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n",
+    // 4a5c49363 (November 2020).
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\nchmod -R a-w \"$out\"\n",
+    // 1f6d75009 (December 2020).
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\nchmod -R a-w \"$out\"\nchmod u+w \"$out\"\n",
+    // dcb6103bf (February 2021).
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\n# Remove write permissions for files unpacked with write bits set\n# Fixes https://github.com/NixOS/nixpkgs/issues/38649\n#\n# However, we should (for the moment) retain write permission on the directory\n# itself, to avoid tickling https://github.com/NixOS/nix/issues/4295 in\n# single-user Nix installations. This is because in sandbox mode we'll try to\n# move the path, and if we don't have write permissions on the directory,\n# then we can't update the \"..\" entry.\nchmod -R a-w \"$out\"\nchmod u+w \"$out\"\n",
+    // 2b94e5d93, NixOS 21.05.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\nchmod 755 \"$out\"\n",
+    // NixOS 21.11.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\nchmod 755 \"$out\"\n",
+    // NixOS 22.05 and 22.11.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\nchmod 755 \"$out\"\n",
+];
 
-fn is_fetchzip(script: &str) -> bool {
-    script
-        .strip_prefix(FETCHZIP_HEAD)
-        .and_then(|rest| rest.strip_suffix(FETCHZIP_TAIL))
-        .is_some_and(|name| {
-            !name.is_empty()
-                // The name is the end of the URL. GitLab archives have a query.
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%?".contains(&b))
-        })
+/// Recognize one of the exact scripts above.
+fn parse_fetchzip(script: &str) -> Option<Fetchzip> {
+    let rest = script.strip_prefix(FETCHZIP_HEAD)?;
+    let (name, skip_hidden) = match rest.strip_suffix(FETCHZIP_TAIL) {
+        Some(name) => (name, false),
+        None => {
+            let mut names = FETCHZIP_OLD_TAILS
+                .iter()
+                .filter_map(|tail| rest.strip_suffix(tail));
+            (names.next()?, true)
+        }
+    };
+    // The name is the end of the URL. GitLab archives have a query.
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%?".contains(&b));
+    // As in nixpkgs' unpackFile, the name alone selects `unzip`.
+    plain.then(|| Fetchzip {
+        zip: name.ends_with(".zip"),
+        skip_hidden,
+    })
 }
 
 /// Exact `buildCommand` written by nixpkgs' `writeTextFile` (`writeText`),
@@ -1701,7 +1740,7 @@ fn recipe(
         }
         Kind::File { executable }
     } else if to_temp
-        && is_fetchzip(post_fetch)
+        && let Some(fetchzip) = parse_fetchzip(post_fetch)
         && method == Method::Nar
         && !executable
         && !matches!(attrs.get("stripRoot"), Some(Value::Bool(false)))
@@ -1709,11 +1748,11 @@ fn recipe(
         if !matches!(hash, Hash::Sha256(_)) {
             return Err("fetchzip with a non-SHA-256 hash is unsupported".into());
         }
-        Kind::Unpack
+        Kind::Unpack(fetchzip)
     } else if !to_temp
         && !executable
         && method == Method::Flat
-        && let Some(patch) = FetchPatch::parse(post_fetch)
+        && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?)
     {
         Kind::Patch(patch)
     } else {
@@ -1748,6 +1787,13 @@ fn recipe(
     })
 }
 
+/// The `preFetch` of zon2nix. Git then reads attributes from its built-in empty
+/// tree instead of any `.gitattributes`, which leaves every file as committed.
+const FETCHGIT_WITHOUT_ATTRIBUTES: &str = "\
+export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+";
+
 /// Reviewed `pkgs/build-support/fetchgit/builder.sh` scripts of nixpkgs, by
 /// their store base names, which fix their contents.
 const FETCHGIT_BUILDERS: &[&str] = &[
@@ -1761,18 +1807,20 @@ const FETCHGIT_BUILDERS: &[&str] = &[
     "g9q326ika8akabxzml778da630a9vd2a-builder.sh",
     "qkmrvp7kijcp8ky6isxkmxxbbsljhxmg-builder.sh",
     "v7wqh83pzn39kjx6pdfixwyqlbmsqid3-builder.sh",
+    "q6s7g5chcr4pybil3qxxhmm4mrr70995-builder.sh",
+    "f16y4iaj8w3pnpbggcq7yc9bjq16rqpq-builder.sh",
+    "8jila4w19nb5sflkkzgh9qpva1d7wyhd-builder.sh",
+    "ydhgjgfz4g9absksiz11k9rlxclgilcn-builder.sh",
 ];
 
-fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSet<Input>) -> bool {
+fn is_fetchgit_builder(json: &Json, fetcher: Option<&str>, inputs: &BTreeSet<Input>) -> bool {
     let Some(script) = stdenv_script(json, "-builder.sh", inputs) else {
         return false;
     };
     if !FETCHGIT_BUILDERS.contains(&script) {
         return false;
     }
-    attrs
-        .get("fetcher")
-        .and_then(Value::as_str)
+    fetcher
         .and_then(|fetcher| fetcher.strip_prefix(STORE))
         .is_some_and(|name| {
             name.ends_with("-nix-prefetch-git")
@@ -1781,10 +1829,52 @@ fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSe
         })
 }
 
-/// Recognize nixpkgs' structured `fetchgit` derivations. Anything that would
-/// alter the tree or depend on unpinned repository state fails closed.
-fn fetchgit_recipe(
+/// Recognize nixpkgs' `fetchgit` before it used structured attributes, from
+/// its environment. A flag is `1` or empty, and an unset option is empty.
+fn unstructured_fetchgit(
     json: &Json,
+    method: Method,
+    hash: Hash,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    let env = &json.env;
+    if !is_fetchgit_builder(json, env.get("fetcher").map(String::as_str), inputs) {
+        return None;
+    }
+    Some((|| {
+        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
+            return Err("passAsFile is unsupported".into());
+        }
+        // Git reads its own settings from the environment. nixpkgs sets only
+        // the certificate file.
+        if env
+            .keys()
+            .any(|key| key.starts_with("GIT_") && key != "GIT_SSL_CAINFO")
+        {
+            return Err("custom fetchgit env is unsupported".into());
+        }
+        let mut attrs = Map::new();
+        for (key, value) in env {
+            let value = match key.as_str() {
+                "leaveDotGit" | "deepClone" | "fetchLFS" | "fetchTags" | "nonConeMode"
+                | "fetchSubmodules" => Value::Bool(match value.as_str() {
+                    "" => false,
+                    "1" => true,
+                    _ => return Err(format!("{key} is not a boolean")),
+                }),
+                // The structured form's own variables, not a setting here.
+                "env" => return Err("custom fetchgit env is unsupported".into()),
+                _ => Value::from(value.as_str()),
+            };
+            attrs.insert(key.clone(), value);
+        }
+        fetchgit_recipe(&attrs, method, hash)
+    })())
+}
+
+/// Read the settings of nixpkgs' `fetchgit`. Anything that would alter the
+/// tree or depend on unpinned repository state fails closed.
+fn fetchgit_recipe(
     attrs: &Map<String, Value>,
     method: Method,
     hash: Hash,
@@ -1861,9 +1951,11 @@ fn fetchgit_recipe(
     if !string("branchName")?.is_empty() || !string("NIX_PREFETCH_GIT_BRANCH_NAME")?.is_empty() {
         return Err("branchName is unsupported".into());
     }
-    if !string("preFetch")?.is_empty() {
-        return Err("preFetch is unsupported".into());
-    }
+    let attributes = match string("preFetch")? {
+        "" => true,
+        FETCHGIT_WITHOUT_ATTRIBUTES if !fetch_submodules => false,
+        _ => return Err("preFetch is unsupported".into()),
+    };
     if !string("postFetch")?.is_empty() {
         return Err("postFetch is unsupported".into());
     }
@@ -1892,15 +1984,15 @@ fn fetchgit_recipe(
         }
         Some(_) => return Err("env is not an attribute set".into()),
     }
-    if json.env.len() != 1 {
-        return Err("custom fetchgit env is unsupported".into());
-    }
     Ok(Recipe {
         urls: vec![url.to_owned()],
         mirrors: None,
         kind: Kind::Git(GitCheckout {
             rev: rev.to_owned(),
-            fetch_submodules,
+            checkout: crate::sources::Checkout {
+                submodules: fetch_submodules,
+                attributes,
+            },
         }),
         fallback: false,
     })
@@ -2044,6 +2136,7 @@ fn unstructured_fetchurl(
             "curlOpts",
             "netrcPhase",
             "postFetch",
+            "outputHash",
             "outputHashMode",
             "mirrorsListFile",
             "mirrorsFile",
@@ -2060,10 +2153,11 @@ fn unstructured_fetchurl(
 /// from a line-per-mirror `mirrorFile`, by their store base names, which fix
 /// their contents:
 /// - silversquirl/zig-flake `fetch_builder.sh`
-/// - Cloudef/zig2nix `src/zig/fetch_builder.sh`
+/// - Cloudef/zig2nix `src/zig/fetch_builder.sh`, since 2b6074b9 and before it
 const ZIG_MIRROR_FETCH_SCRIPTS: &[&str] = &[
     "b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh",
     "09pncg31a52zh34vb6kl13yjpbf5n1f9-fetch_builder.sh",
+    "2a03kh6gz1fxa1hhnk9ipn0pag6iv94c-fetch_builder.sh",
 ];
 
 /// The reviewed `src/zls/fetch_builder.sh` of Cloudef/zig2nix, by its store
@@ -2256,15 +2350,22 @@ mod tests {
     #[test]
     fn fetchzip_script_matches_the_pinned_nixpkgs() {
         // postFetch of fetchFromGitHub at nixpkgs dd3cfcafd3168dacca0c76edcb40f60247041ade.
-        let script = format!("{FETCHZIP_HEAD}download.tar.gz{FETCHZIP_TAIL}");
-        assert!(is_fetchzip(&script));
-        assert!(!is_fetchzip(&format!("{FETCHZIP_HEAD}{FETCHZIP_TAIL}")));
-        assert!(!is_fetchzip(&format!(
-            "{FETCHZIP_HEAD}x\"; curl evil; \"{FETCHZIP_TAIL}"
-        )));
-        assert!(!is_fetchzip(&format!(
-            "{FETCHZIP_HEAD}download.tar.gz{FETCHZIP_TAIL}rm -r $out\n"
-        )));
+        let tails = FETCHZIP_OLD_TAILS.iter().map(|tail| (*tail, true));
+        for (tail, skip_hidden) in [(FETCHZIP_TAIL, false)].into_iter().chain(tails) {
+            for (name, zip) in [("download.tar.gz", false), ("v1.zip", true)] {
+                assert_eq!(
+                    parse_fetchzip(&format!("{FETCHZIP_HEAD}{name}{tail}")),
+                    Some(Fetchzip { zip, skip_hidden })
+                );
+            }
+            for script in [
+                format!("{FETCHZIP_HEAD}{tail}"),
+                format!("{FETCHZIP_HEAD}x\"; curl evil; \"{tail}"),
+                format!("{FETCHZIP_HEAD}download.tar.gz{tail}rm -r $out\n"),
+            ] {
+                assert_eq!(parse_fetchzip(&script), None);
+            }
+        }
     }
 
     #[test]
