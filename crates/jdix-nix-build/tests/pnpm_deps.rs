@@ -832,3 +832,35 @@ fn fails_closed_on_unsupported_sources() {
         assert!(error.to_string().contains(reason), "{reason}: {error}");
     }
 }
+
+#[test]
+fn refuses_every_spelling_of_a_setting_that_picks_packages() {
+    for (npmrc, key) in [
+        ("omit=dev", "omit"),
+        ("omit[]=dev", "omit[]"),
+        ("omit[] = dev", "omit[]"),
+        ("\"omit[]\"=dev", "omit[]"),
+        ("include[]=dev", "include[]"),
+        ("only[]=prod", "only[]"),
+        ("dev[]=false", "dev[]"),
+        ("node-linker[]=isolated", "node-linker[]"),
+        ("registry[]=https://registry.npmjs.org/", "registry[]"),
+        // Without a value it is true.
+        ("production", "production"),
+        ("${KEY}=dev", "${KEY}"),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock()), (".npmrc", npmrc)]);
+        let drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = format!("{key} in .npmrc is unsupported");
+        assert!(error.to_string().contains(&reason), "{npmrc}: {error}");
+    }
+    // Others may be lists or have no value.
+    let npmrc = "# omit\npublic-hoist-pattern[]=*types*\nshamefully-hoist\n[section]\n\
+        //${HOST}/:_password=x\n";
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&[("pnpm-lock.yaml", &lock()), (".npmrc", npmrc)]);
+    let drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+    dirs.realize(&drv, &inputs, get).unwrap();
+}
