@@ -169,6 +169,9 @@ impl LocalFlake {
     /// uses text from `builtins.readFile` gets the output's references that
     /// the file mentions as input sources, and nothing else is added. To
     /// plan such a derivation, the binary cache must have those sources.
+    /// If evaluation first copies a path value from the output, as
+    /// `"${./sub}/file"` does, the copy has no references, so text read from
+    /// it adds none.
     pub fn resolve_with_derivation_imports(
         &self,
         inputs: &FetchedSources,
