@@ -154,8 +154,8 @@ fn requests_nix_would_answer_differently_fail_closed_without_fetching() {
 #[test]
 fn an_unsupported_host_is_named_as_the_reason() {
     let fetcher = Fetcher::new();
-    let reason = |call: &str, url: &str, rev: &str| {
-        let args = format!(r#"url = "{url}"; rev = "{rev}";"#);
+    let reason_with = |call: &str, url: &str, rev: &str, extra: &str| {
+        let args = format!(r#"url = "{url}"; rev = "{rev}"; {extra}"#);
         let expr = match call {
             "fetchGit" => format!("builtins.fetchGit {{ {args} }}"),
             _ => format!(
@@ -167,7 +167,11 @@ fn an_unsupported_host_is_named_as_the_reason() {
             .root()
             .to_string()
     };
+    let reason = |call: &str, url: &str, rev: &str| reason_with(call, url, rev, "");
     for call in ["fetchGit", "fetchTree"] {
+        let url = "https://example.com/example/grammars";
+        let err = reason_with(call, url, REV, r#"narHash = "wrong";"#);
+        assert!(!err.contains("host"), "{err}");
         for url in [
             "https://example.com/example/grammars",
             "https://example.com/grammars.git",

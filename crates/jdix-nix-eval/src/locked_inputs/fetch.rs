@@ -99,9 +99,9 @@ impl FetchPin {
     }
 
     /// Whether [Self::shallow_request] refuses an HTTPS URL for its host. A
-    /// request with credentials, an invalid revision or an overlong URL has
-    /// another reason. Only selects an error message.
-    pub(crate) fn unsupported_git_host(url: &str, rev: &str) -> bool {
+    /// request with credentials, an invalid revision or hash or an overlong
+    /// URL has another reason. Only selects an error message.
+    pub(crate) fn unsupported_git_host(url: &str, rev: &str, hash: Option<&str>) -> bool {
         let Some(rest) = url.strip_prefix("https://") else {
             return false;
         };
@@ -109,6 +109,7 @@ impl FetchPin {
             || rest.contains('@')
             || !super::source::revision(rev)
             || rev.bytes().all(|b| b == b'0')
+            || hash.is_some_and(|h| !sha256_sri(h))
         {
             return false;
         }
