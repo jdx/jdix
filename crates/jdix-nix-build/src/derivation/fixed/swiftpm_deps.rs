@@ -12,7 +12,7 @@
 //! the packages that may have some.
 
 use super::composer_deps::Context;
-use super::npm_deps::{Attributes, normal_url, read_lock, write_file};
+use super::npm_deps::{Attributes, read_lock, write_file};
 use super::php::{Object, Value};
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, Upstream, downloadable,
@@ -382,8 +382,9 @@ impl Lock {
             if rev.len() != 40 || !rev.bytes().all(hex) {
                 return Err(Unsupported(format!("has the revision {rev:?} of {url:?}")));
             }
+            // Git gets the URL as it is written, so any spelling of it will do.
             let name = checkout_name(&url)
-                .filter(|_| normal_url(&url) && downloadable(&url))
+                .filter(|_| downloadable(&url) && !url.contains(['?', '#']))
                 .ok_or_else(|| Unsupported(format!("has the URL {url:?}")))?
                 .to_owned();
             // The second one would be fetched into the directory of the first.
@@ -521,6 +522,15 @@ mod tests {
         let parsed = parse(&lock(std::slice::from_ref(&one))).unwrap();
         assert!(parsed.converted.is_none());
         assert_eq!(parsed.pins["one"].rev, REV);
+        // Git accepts these spellings, so the lockfile may have them.
+        for url in [
+            "https://Example.INVALID/a/one.git",
+            "https://example.invalid:443/a/one.git",
+            "https://xn--exmple-cua.invalid/a/one.git",
+            "https://192.0.2.1/a/one.git",
+        ] {
+            assert!(parse(&lock(&[pin(REMOTE, url, REV)])).is_ok(), "{url}");
+        }
 
         let refused = |text: &str| match parse(text) {
             Err(Unsupported(reason)) => reason,
@@ -548,6 +558,14 @@ mod tests {
                 "URL",
             ),
             (vec![pin(REMOTE, "https://example.invalid/..", REV)], "URL"),
+            (
+                vec![pin(REMOTE, "https://example.invalid/one?x", REV)],
+                "URL",
+            ),
+            (
+                vec![pin(REMOTE, "https://example.invalid/one#x", REV)],
+                "URL",
+            ),
             (vec!["1".into()], "invalid: a pin is not an object"),
         ] {
             let found = refused(&lock(&pins));
