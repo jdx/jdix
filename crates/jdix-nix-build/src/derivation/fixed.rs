@@ -595,8 +595,16 @@ impl Fixed {
                 Some(Attrs(attrs)) => {
                     if attrs.contains_key("urls") {
                         recipe(attrs, method, hash, &inputs, input_outputs, inline_mirrors)
-                    } else if is_fetchgit_builder(&json, attrs, &inputs) {
-                        fetchgit_recipe(&json, attrs, method, hash)
+                    } else if is_fetchgit_builder(
+                        &json,
+                        attrs.get("fetcher").and_then(Value::as_str),
+                        &inputs,
+                    ) {
+                        if json.env.len() == 1 {
+                            fetchgit_recipe(attrs, method, hash)
+                        } else {
+                            Err("custom fetchgit env is unsupported".into())
+                        }
                     } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
                         cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
@@ -616,6 +624,8 @@ impl Fixed {
                             zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
                         })
                         .or_else(|| pypi::recipe(&json, method, &inputs))
+                        // Before `fetchurl`, which takes any builder with `urls`.
+                        .or_else(|| unstructured_fetchgit(&json, method, hash, &inputs))
                         .or_else(|| {
                             unstructured_fetchurl(
                                 &json,
@@ -1761,18 +1771,20 @@ const FETCHGIT_BUILDERS: &[&str] = &[
     "g9q326ika8akabxzml778da630a9vd2a-builder.sh",
     "qkmrvp7kijcp8ky6isxkmxxbbsljhxmg-builder.sh",
     "v7wqh83pzn39kjx6pdfixwyqlbmsqid3-builder.sh",
+    "q6s7g5chcr4pybil3qxxhmm4mrr70995-builder.sh",
+    "f16y4iaj8w3pnpbggcq7yc9bjq16rqpq-builder.sh",
+    "8jila4w19nb5sflkkzgh9qpva1d7wyhd-builder.sh",
+    "ydhgjgfz4g9absksiz11k9rlxclgilcn-builder.sh",
 ];
 
-fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSet<Input>) -> bool {
+fn is_fetchgit_builder(json: &Json, fetcher: Option<&str>, inputs: &BTreeSet<Input>) -> bool {
     let Some(script) = stdenv_script(json, "-builder.sh", inputs) else {
         return false;
     };
     if !FETCHGIT_BUILDERS.contains(&script) {
         return false;
     }
-    attrs
-        .get("fetcher")
-        .and_then(Value::as_str)
+    fetcher
         .and_then(|fetcher| fetcher.strip_prefix(STORE))
         .is_some_and(|name| {
             name.ends_with("-nix-prefetch-git")
@@ -1781,10 +1793,52 @@ fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSe
         })
 }
 
-/// Recognize nixpkgs' structured `fetchgit` derivations. Anything that would
-/// alter the tree or depend on unpinned repository state fails closed.
-fn fetchgit_recipe(
+/// Recognize nixpkgs' `fetchgit` before it used structured attributes, from
+/// its environment. A flag is `1` or empty, and an unset option is empty.
+fn unstructured_fetchgit(
     json: &Json,
+    method: Method,
+    hash: Hash,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    let env = &json.env;
+    if !is_fetchgit_builder(json, env.get("fetcher").map(String::as_str), inputs) {
+        return None;
+    }
+    Some((|| {
+        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
+            return Err("passAsFile is unsupported".into());
+        }
+        // Git reads its own settings from the environment. nixpkgs sets only
+        // the certificate file.
+        if env
+            .keys()
+            .any(|key| key.starts_with("GIT_") && key != "GIT_SSL_CAINFO")
+        {
+            return Err("custom fetchgit env is unsupported".into());
+        }
+        let mut attrs = Map::new();
+        for (key, value) in env {
+            let value = match key.as_str() {
+                "leaveDotGit" | "deepClone" | "fetchLFS" | "fetchTags" | "nonConeMode"
+                | "fetchSubmodules" => Value::Bool(match value.as_str() {
+                    "" => false,
+                    "1" => true,
+                    _ => return Err(format!("{key} is not a boolean")),
+                }),
+                // The structured form's own variables, not a setting here.
+                "env" => return Err("custom fetchgit env is unsupported".into()),
+                _ => Value::from(value.as_str()),
+            };
+            attrs.insert(key.clone(), value);
+        }
+        fetchgit_recipe(&attrs, method, hash)
+    })())
+}
+
+/// Read the settings of nixpkgs' `fetchgit`. Anything that would alter the
+/// tree or depend on unpinned repository state fails closed.
+fn fetchgit_recipe(
     attrs: &Map<String, Value>,
     method: Method,
     hash: Hash,
@@ -1891,9 +1945,6 @@ fn fetchgit_recipe(
             }
         }
         Some(_) => return Err("env is not an attribute set".into()),
-    }
-    if json.env.len() != 1 {
-        return Err("custom fetchgit env is unsupported".into());
     }
     Ok(Recipe {
         urls: vec![url.to_owned()],
