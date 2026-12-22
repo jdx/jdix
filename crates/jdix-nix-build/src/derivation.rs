@@ -135,13 +135,15 @@ impl Derivation {
     }
 
     fn validate_store_build(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, Purpose::StoreBuild)
+        self.validate_build(name, Purpose::StoreBuild)?;
+        store::check_names(self, true)
     }
 
     /// A development shell's root, whose environment a command runs in but
     /// whose outputs are never built.
     fn validate_dev_root(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, Purpose::DevRoot)
+        self.validate_build(name, Purpose::DevRoot)?;
+        store::check_names(self, false)
     }
 
     fn output_checks(

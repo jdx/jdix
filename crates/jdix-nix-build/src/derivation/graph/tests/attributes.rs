@@ -451,3 +451,26 @@ fn names_a_builder_could_not_be_given_are_refused() {
     ));
     prepare_as(&probe(json!({ "x": placeholder("out") })), false).unwrap();
 }
+
+#[test]
+fn a_graph_refuses_variable_names_before_anything_is_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let mut doc = document();
+    let drvs = doc["derivations"].as_object_mut().unwrap();
+    drvs.retain(|name, _| name == SEED || name == LEFT);
+    let left = drvs[LEFT]["outputs"]["out"]["path"].clone();
+    let left = left.as_str().unwrap();
+    // `seed` is fine and would be built first.
+    let graph = |names: [&str; 2]| {
+        let mut doc = doc.clone();
+        for name in names {
+            doc["derivations"][LEFT]["env"][name] = json!("x");
+        }
+        BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), LEFT, &builds, &inputs)
+    };
+    let placeholder = placeholder("out");
+    let refused = graph([&placeholder, &format!("{STORE}{left}")]);
+    assert!(matches!(refused, Err(BuildError::Unsupported(m)) if m.contains("same name")));
+    graph([&placeholder, left]).unwrap();
+}

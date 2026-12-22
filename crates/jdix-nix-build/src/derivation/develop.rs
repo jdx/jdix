@@ -1026,9 +1026,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// Plan a shell with these attributes, whose `stdenv` is its only input.
+    /// A shell with these attributes, whose `stdenv` is its only input.
     #[cfg(target_os = "linux")]
-    fn plan(attributes: &str) -> Result<DevShellPlan, BuildError> {
+    fn closure(attributes: &str) -> FlakeClosure {
         use jdix_nix_eval::verified::{Installable, installable_closure};
         use jdix_store::source::{nar_from_files, nar_hash};
 
@@ -1046,14 +1046,19 @@ mod tests {
         );
         let nar = nar_from_files([("flake.nix", flake.as_bytes(), false)]).unwrap();
         let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
-        let closure = installable_closure(
+        installable_closure(
             r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
             &root,
             &BTreeMap::new(),
             &system,
             Installable::DevShell(None),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn plan(attributes: &str) -> Result<DevShellPlan, BuildError> {
+        let closure = closure(attributes);
         let temp = tempfile::tempdir().unwrap();
         let objects: Vec<_> = ["stdenv", "boot"]
             .into_iter()
@@ -1139,6 +1144,34 @@ mod tests {
         }
         let hook = shell.command_hook.as_deref();
         assert_eq!(hook, Some("secret-hook /build/out"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_output_placeholder_in_a_variable_name_fails_before_staging() {
+        for attributes in [
+            r#""${out}" = "x";"#,
+            r#""a${out}b" = "x"; passAsFile = "a${out}b";"#,
+        ] {
+            for result in [
+                DevShellPlan::preflight(&closure(attributes)),
+                plan(attributes).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(&result, Err(Unsupported(m)) if m.contains("variable name")),
+                    "{attributes}: {result:?}"
+                );
+            }
+        }
+        // Any other placeholder is plain text, and structured attributes are
+        // not variables.
+        for attributes in [
+            r#""${builtins.placeholder "nope"}" = "x"; a = out;"#,
+            r#"__structuredAttrs = true; "${out}" = "x";"#,
+        ] {
+            DevShellPlan::preflight(&closure(attributes)).unwrap();
+            plan(attributes).unwrap();
+        }
     }
 
     #[test]

@@ -32,7 +32,7 @@ impl Placeholders {
             })
     }
 
-    pub(super) fn found_in(&self, text: &str) -> bool {
+    fn found_in(&self, text: &str) -> bool {
         self.0
             .iter()
             .any(|(placeholder, _)| text.contains(placeholder))
@@ -51,6 +51,80 @@ pub(in crate::derivation) fn attribute_files(
     ]
 }
 
+/// Where the value of a variable comes from, by the attribute's name.
+enum Source<'a> {
+    Value(&'a str),
+    /// The path of the file that holds the value.
+    File(&'a str),
+}
+
+/// The name of every variable the derivation sets, as its builder gets it.
+/// Refuses names that jdix cannot pass on. `built` is false for the root of a
+/// development shell. This needs no inputs, so planners can call
+/// [check_names] before they realize any.
+fn names<'a>(
+    drv: &'a Derivation,
+    placeholders: &Placeholders,
+    built: bool,
+) -> Result<BTreeMap<String, Source<'a>>, BuildError> {
+    // Only Linux builds follow an output path in a variable's name. macOS
+    // and development shells move the output but rewrite values alone.
+    if (!built || cfg!(target_os = "macos"))
+        && let Some(name) = drv.env.keys().find(|name| placeholders.found_in(name))
+    {
+        return Err(Unsupported(format!(
+            "output placeholder in the variable name {name:?}"
+        )));
+    }
+    let listed = drv.pass_as_file();
+    // By name as written. `<name>Path` sorts after `<name>`, so a variable the
+    // derivation sets itself replaces the path of a file.
+    let mut written = BTreeMap::new();
+    for name in drv.env.keys() {
+        if listed.contains(name.as_str()) {
+            written.insert(format!("{name}Path"), Source::File(name));
+        } else {
+            written.insert(name.clone(), Source::Value(name));
+        }
+    }
+    let mut names = BTreeMap::new();
+    for (name, source) in written {
+        let resolved = placeholders.resolve(&name);
+        // An output name may hold `=`, which would end the variable's name.
+        if resolved.contains('=') {
+            return Err(Unsupported(format!(
+                "variable name {name:?} with an output path that holds \"=\""
+            )));
+        }
+        // Nix passes both variables, which a map cannot hold.
+        if names.insert(resolved, source).is_some() {
+            return Err(Unsupported(format!(
+                "variable {name:?} has the same name as another one"
+            )));
+        }
+    }
+    Ok(names)
+}
+
+/// Refuse a derivation whose variable names [Variables::new] would refuse.
+pub(in crate::derivation) fn check_names(drv: &Derivation, built: bool) -> Result<(), BuildError> {
+    if drv.structured_attrs.is_some() {
+        return Ok(());
+    }
+    let outputs = drv
+        .outputs
+        .iter()
+        .map(|(name, output)| (name.clone(), output.path.clone()))
+        .collect();
+    names(drv, &Placeholders::new(&outputs), built).map(|_| ())
+}
+
+/// The name in `/build` of the file that holds a variable's value.
+fn file_name(variable: &str) -> String {
+    let hash = nix32(&Sha256::digest(variable).into());
+    format!(".attr-{}", &hash["sha256:".len()..])
+}
+
 /// What the derivation adds to the builder's default variables.
 #[derive(Default)]
 pub(super) struct Variables {
@@ -62,11 +136,13 @@ pub(super) struct Variables {
 }
 
 impl Variables {
-    /// `outputs` maps every output name to its store base name.
+    /// `outputs` maps every output name to its store base name. `built` is
+    /// false for the root of a development shell.
     pub(super) fn new(
         drv: &Derivation,
         outputs: &BTreeMap<String, String>,
         placeholders: &Placeholders,
+        built: bool,
     ) -> Result<Self, BuildError> {
         let mut found = Self::default();
         if let Some(attrs) = &drv.structured_attrs {
@@ -81,39 +157,22 @@ impl Variables {
             }
             return Ok(found);
         }
-        let listed = drv.pass_as_file();
-        // By name as written, with whether the value is a path set here.
-        let mut written = BTreeMap::new();
-        for (name, value) in &drv.env {
-            let value = placeholders.resolve(value);
-            if listed.contains(name.as_str()) {
-                let hash = nix32(&Sha256::digest(name).into());
-                let file = format!(".attr-{}", &hash["sha256:".len()..]);
-                written.insert(format!("{name}Path"), (format!("/build/{file}"), true));
-                found.files.push((file, value));
-            } else {
-                // `<name>Path` sorts after `<name>`, so a variable the
-                // derivation sets itself replaces the path of a file.
-                written.insert(name.clone(), (value, false));
+        // A listed variable has its file even if its path is replaced.
+        for name in drv.pass_as_file() {
+            if let Some(value) = drv.env.get(name) {
+                let value = placeholders.resolve(value);
+                found.files.push((file_name(name), value));
             }
         }
-        for (name, (value, is_file)) in written {
-            let resolved = placeholders.resolve(&name);
-            // An output name may hold `=`, which would end the variable's name.
-            if resolved.contains('=') {
-                return Err(Unsupported(format!(
-                    "variable name {name:?} with an output path that holds \"=\""
-                )));
-            }
-            if is_file {
-                found.build_paths.insert(resolved.clone());
-            }
-            // Nix passes both variables, which a map cannot hold.
-            if found.env.insert(resolved, value).is_some() {
-                return Err(Unsupported(format!(
-                    "variable {name:?} has the same name as another one"
-                )));
-            }
+        for (name, source) in names(drv, placeholders, built)? {
+            let value = match source {
+                Source::Value(attribute) => placeholders.resolve(&drv.env[attribute]),
+                Source::File(attribute) => {
+                    found.build_paths.insert(name.clone());
+                    format!("/build/{}", file_name(attribute))
+                }
+            };
+            found.env.insert(name, value);
         }
         Ok(found)
     }

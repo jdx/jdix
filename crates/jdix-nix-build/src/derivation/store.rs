@@ -24,7 +24,7 @@ mod variables;
 pub(crate) use jdix_store::identity::placeholder;
 pub(crate) use mounts::check_sandbox_paths;
 use variables::Variables;
-pub(super) use variables::{Placeholders, attribute_files};
+pub(super) use variables::{Placeholders, attribute_files, check_names};
 
 // v2: placeholders resolve to the output path, and structured attributes
 // reach the builder through files. v3: every output of a derivation. v4:
@@ -596,16 +596,7 @@ impl StorePlan {
             env: own,
             files: build_files,
             mut build_paths,
-        } = Variables::new(drv, &owned, &placeholders)?;
-        // Only Linux builds follow an output path in a variable's name. macOS
-        // and development shells move the output but rewrite values alone.
-        if (!built || cfg!(target_os = "macos"))
-            && let Some(name) = drv.env.keys().find(|name| placeholders.found_in(name))
-        {
-            return Err(Unsupported(format!(
-                "output placeholder in the variable name {name:?}"
-            )));
-        }
+        } = Variables::new(drv, &owned, &placeholders, built)?;
         env.extend(own);
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
             env.insert(name.into(), "/build".into());
