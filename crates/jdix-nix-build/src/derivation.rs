@@ -223,9 +223,14 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                "disallowedReferences" | "disallowedRequisites" if purpose != Purpose::Build => {}
-                // These only constrain outputs, which a shell never builds.
-                "allowedReferences" | "allowedRequisites" if purpose == Purpose::DevRoot => {}
+                // Store-path builds audit these below, where an empty
+                // allowlist permits no reference. They only constrain
+                // outputs, which a shell never builds.
+                "allowedReferences"
+                | "allowedRequisites"
+                | "disallowedReferences"
+                | "disallowedRequisites"
+                    if purpose != Purpose::Build => {}
                 // Development shells ignore a derivation's HOME and always run
                 // stdenv/setup with HOME=/homeless-shelter.
                 "HOME" if purpose == Purpose::DevRoot => {}
@@ -641,8 +646,8 @@ enum Purpose {
     /// A build in the Linux program sandbox, which does not audit the
     /// legacy reference lists.
     Build,
-    /// A store-path build, which audits `disallowedReferences` and
-    /// `disallowedRequisites` and may grant the configd profile.
+    /// A store-path build, which audits the legacy reference lists and may
+    /// grant the configd profile.
     StoreBuild,
     /// A development shell's root, which is never built.
     DevRoot,
