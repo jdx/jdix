@@ -6,9 +6,10 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
-//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
+//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings, paths and lists.
 //! `builtins.lessThan` is the curried form of `<`.
-//! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
+//! Paths compare by the bytes of their absolute text, and never with strings.
+//! List comparison stops at the first unequal pair.
 //!
 //! Arithmetic uses checked signed 64-bit integers. Multiplication and division
 //! bind more tightly than addition and subtraction. Integer division truncates

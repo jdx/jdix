@@ -712,3 +712,19 @@ fn print_failing_members_inline_in_display_mode() {
     assert_eq!(err.to_json().unwrap_err().to_string(), "unused");
     assert_eq!(err.to_raw().unwrap_err().to_string(), "unused");
 }
+
+#[test]
+fn paths_below_the_root_directory_compare_by_their_text() {
+    for source in [
+        "!(./b < /a) && /a < ./b && ./b < /c",
+        "./b == /b && /b == ./b && ./b != /c && !(./b < /b)",
+        "./. == /. && ./. < /b && !(./b < /.)",
+    ] {
+        let mut expression = Expression::new(source);
+        expression.root_dir = Some(std::path::Path::new("/"));
+        let printed = CompatibilityTarget::Nix2_36
+            .evaluate_printed(&expression)
+            .unwrap();
+        assert_eq!(printed.to_string(), "true", "{source}");
+    }
+}

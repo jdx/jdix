@@ -1150,6 +1150,41 @@ fn linked_src(closure: &FlakeClosure) -> String {
     src
 }
 
+// Nix orders two paths by their absolute text wherever they come from, so
+// store paths decide between paths of different sources.
+#[test]
+fn paths_of_different_inputs_order_by_their_store_paths() {
+    let data = archive(&[("default.nix", "{ path = ./z; }")]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(
+        json!({ "data": node, "same": node }),
+        json!({ "data": "data", "same": "same" }),
+    );
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      inputs.same = { url = "github:example/data"; flake = false; };
+      outputs = { self, data, same }: let
+        other = (import data).path;
+        twin = (import same).path;
+        ordered = a: b: (a < b) == (toString a < toString b)
+          && ([ a ] < [ b ]) == (toString a < toString b);
+      in assert ordered other ./a && ordered ./a other;
+         assert (other < ./a) != (./a < other) && other != ./a;
+         assert other == twin && !(other < twin) && [ other 1 ] < [ twin 2 ];
+      {
+        packages.x86_64-linux.default = derivation {
+          name = "ordered";
+          system = "x86_64-linux";
+          builder = "/ignore";
+        };
+      };
+    }"#;
+    let inputs = [("data", &data), ("same", &data)];
+    let closure = closure(flake, &lock, &inputs, "default").unwrap();
+    assert_eq!(names(&closure), ["ordered"]);
+}
+
 // A retained link copied on its own from a filtered view of a locked input
 // has no archive to export. The closure still names it as a source, so a
 // cache can supply the outputs that need it and a local build that must
