@@ -46,31 +46,48 @@ pub(super) struct Archives<'a> {
     bytes: Cell<usize>,
     // Only a verified closure can spend this allowance. The ordinary file
     // and path counters apply even to these few oversized imports.
-    large: Option<LargeImports>,
+    large: Option<LargeImports<'a>>,
     // Lookup paths cached across all trees, including directories.
     cached: Cell<usize>,
     path_limit: usize,
 }
 
-struct LargeImports {
+struct LargeImports<'a> {
     module_bytes: usize,
-    modules: [LargeImport; parse::large::MAX_MODULES],
+    modules: RefCell<Vec<LargeModule<'a>>>,
+    // What the ordinary byte budget currently pays for copies.
+    copies: Cell<usize>,
 }
 
-#[derive(Default)]
-struct LargeImport {
-    slot: OnceCell<usize>,
-    charged_as_text: Cell<bool>,
+/// Every large import of the same bytes. Their fields are parsed once.
+struct LargeModule<'a> {
+    bytes: &'a [u8],
+    fields: Rc<OnceCell<parse::large::Module>>,
+    // Files whose text wasn't read, so that no budget has paid for it.
+    unread: usize,
 }
 
-impl LargeImports {
-    fn find(&self, slot: usize) -> Option<&LargeImport> {
-        self.modules.iter().find(|m| m.slot.get() == Some(&slot))
+impl LargeImports<'_> {
+    /// Whether a file of this size can still be imported. Once every module is
+    /// taken, only a copy of one can, and that has the module's size.
+    fn has_room(&self, len: usize) -> bool {
+        let modules = self.modules.borrow();
+        modules.len() < parse::large::MAX_MODULES || modules.iter().any(|m| m.bytes.len() == len)
     }
 
-    fn unused(&self) -> Result<&LargeImport> {
-        let mut modules = self.modules.iter();
-        modules.find(|m| m.slot.get().is_none()).ok_or(Error::Limit)
+    /// Each module has one allowance, for one unread file. Allowances that no
+    /// module needs go to the largest copies. The other copies pay for their
+    /// text like ordinary modules, which bounds what they keep for themselves.
+    /// Only the set of used files counts, not the order of their uses.
+    fn copies(&self) -> usize {
+        let modules = self.modules.borrow();
+        let mut copies: Vec<usize> = modules
+            .iter()
+            .flat_map(|m| std::iter::repeat_n(m.bytes.len(), m.unread.saturating_sub(1)))
+            .collect();
+        copies.sort_unstable_by(|a, b| b.cmp(a));
+        let spare = parse::large::MAX_MODULES - modules.len();
+        copies.iter().skip(spare).sum()
     }
 }
 
@@ -442,7 +459,8 @@ impl<'a> Bundle<'a> {
                     bytes: Cell::new(bytes),
                     large: limits.large_set.then(|| LargeImports {
                         module_bytes: limits.module_bytes,
-                        modules: Default::default(),
+                        modules: RefCell::default(),
+                        copies: Cell::new(0),
                     }),
                     cached: Cell::new(0),
                     path_limit: limits.paths,
@@ -593,28 +611,69 @@ impl<'a> Archives<'a> {
         if let Some(large) = &self.large
             && file.bytes.len() > large.module_bytes
         {
-            let module = large.find(i);
             if import {
-                if module.is_none() {
+                if file.large.get().is_none() {
                     // A readFile already charged this file as ordinary text.
-                    let module = large.unused()?;
-                    module.slot.set(i).map_err(|_| Error::Limit)?;
-                    module.charged_as_text.set(true);
+                    let fields = self.claim(large, file.bytes, false)?;
+                    file.large.set(fields).map_err(|_| Error::Limit)?;
                 }
-            } else if let Some(module) = module
-                && !module.charged_as_text.get()
-            {
+            } else if file.unread.replace(false) {
                 // Importing first must not raise the ordinary readFile budget.
-                self.bytes.set(
-                    self.bytes
-                        .get()
-                        .checked_sub(file.bytes.len())
-                        .ok_or(Error::Limit)?,
-                );
-                module.charged_as_text.set(true);
+                let mut modules = large.modules.borrow_mut();
+                if let Some(module) = modules.iter_mut().find(|m| m.bytes == file.bytes) {
+                    module.unread -= 1;
+                }
+                drop(modules);
+                self.settle(large, file.bytes.len())?;
             }
         }
         Ok(Some((name.as_ref(), file)))
+    }
+
+    fn spend(&self, bytes: usize) -> Result<()> {
+        let left = self.bytes.get().checked_sub(bytes).ok_or(Error::Limit)?;
+        self.bytes.set(left);
+        Ok(())
+    }
+
+    /// Pay for `text` and for a change in what the copies cost. The sum never
+    /// falls, since reading a file saves at most the cost of one copy.
+    fn settle(&self, large: &LargeImports<'_>, text: usize) -> Result<()> {
+        let copies = large.copies();
+        let left = (self.bytes.get() + large.copies.get())
+            .checked_sub(copies + text)
+            .ok_or(Error::Limit)?;
+        large.copies.set(copies);
+        self.bytes.set(left);
+        Ok(())
+    }
+
+    /// Count a large import and return the fields it shares with every other
+    /// import of the same bytes.
+    fn claim(
+        &self,
+        large: &LargeImports<'a>,
+        bytes: &'a [u8],
+        unread: bool,
+    ) -> Result<Rc<OnceCell<parse::large::Module>>> {
+        let mut modules = large.modules.borrow_mut();
+        let n = match modules.iter().position(|m| m.bytes == bytes) {
+            Some(n) => n,
+            None if modules.len() == parse::large::MAX_MODULES => return Err(Error::Limit),
+            None => {
+                modules.push(LargeModule {
+                    bytes,
+                    fields: Rc::default(),
+                    unread: 0,
+                });
+                modules.len() - 1
+            }
+        };
+        modules[n].unread += usize::from(unread);
+        let fields = modules[n].fields.clone();
+        drop(modules);
+        self.settle(large, 0)?;
+        Ok(fields)
     }
 
     fn admit(
@@ -641,11 +700,9 @@ impl<'a> Archives<'a> {
         let overflow = self
             .large
             .as_ref()
-            .filter(|large| import && contents.len() > large.module_bytes)
-            .map(LargeImports::unused)
-            .transpose()?;
-        let debit = if overflow.is_some() {
-            if contents.len() > parse::large::MAX_BYTES {
+            .filter(|large| import && contents.len() > large.module_bytes);
+        let debit = if let Some(large) = overflow {
+            if contents.len() > parse::large::MAX_BYTES || !large.has_room(contents.len()) {
                 return Err(Error::Limit);
             }
             0
@@ -663,11 +720,12 @@ impl<'a> Archives<'a> {
         // A catalog still spends a path and a file slot. If the data
         // doesn't qualify, readFile retains its ordinary byte limit.
         if !candidate || !std::str::from_utf8(contents).is_ok_and(index_catalog) {
-            self.bytes
-                .set(self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?);
+            self.spend(debit)?;
         }
-        if let Some(module) = overflow {
-            module.slot.set(i).map_err(|_| Error::Limit)?;
+        let large = OnceCell::new();
+        if let Some(imports) = overflow {
+            let fields = self.claim(imports, contents, true)?;
+            large.set(fields).map_err(|_| Error::Limit)?;
         }
         slot.get_or_init(|| {
             (
@@ -675,6 +733,8 @@ impl<'a> Archives<'a> {
                 Source {
                     bytes: contents,
                     expr: OnceCell::new(),
+                    unread: Cell::new(overflow.is_some()),
+                    large,
                 },
             )
         });

@@ -74,6 +74,7 @@ struct Project {
     untracked: BTreeSet<PathBuf>,
     gitlinks: BTreeSet<PathBuf>,
     git: Option<LocalGitRevision>,
+    archive: bool,
     last_modified: Option<u64>,
 }
 
@@ -102,6 +103,7 @@ impl Project {
             untracked: BTreeSet::new(),
             gitlinks: BTreeSet::new(),
             git: None,
+            archive: false,
             last_modified: None,
         }
     }
@@ -136,6 +138,11 @@ impl Project {
             &self.gitlinks,
         )
         .unwrap();
+        let flake = if self.archive {
+            flake.with_archive_source()
+        } else {
+            flake
+        };
         let flake = match self.last_modified {
             Some(time) => flake.with_last_modified(time),
             None => flake,
@@ -170,6 +177,7 @@ impl Project {
                 include: &mut include,
                 gitlinks: &self.gitlinks,
                 git: self.git.as_ref(),
+                archive: self.archive,
                 last_modified: self.last_modified,
             },
         )
@@ -817,6 +825,7 @@ fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
                 include: &mut include,
                 gitlinks: &p.gitlinks,
                 git: None,
+                archive: false,
                 last_modified: None,
             },
         )
@@ -830,6 +839,48 @@ fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
     project.write("data.txt", "data");
     project.gitlinks.clear();
     assert_eq!(lookup(&project).miss(), Some(changed("vendor/lib")));
+}
+
+// As in Nix, only `self` of a Git tree has a `submodules` attribute.
+#[test]
+fn an_archive_and_a_git_tree_of_the_same_files_do_not_share_an_entry() {
+    let mut project = Project::new();
+    let kind = r#"{ outputs = { self }: { packages.x86_64-linux.default = derivation { name = if self ? submodules then "git" else "archive"; system = "x86_64-linux"; builder = "/never"; }; }; }"#;
+    project.write("flake.nix", kind);
+    project.git = Some(LocalGitRevision::clean(REV, 1, None).unwrap());
+    for (archive, name) in [(false, "-git.drv"), (true, "-archive.drv")] {
+        project.archive = archive;
+        let resolved = project.evaluate(DEFAULT, SYSTEM);
+        assert!(resolved.closure.drv_path.ends_with(name));
+        assert_eq!(project.hit(DEFAULT), resolved);
+        project.archive = !archive;
+        assert_eq!(project.miss(DEFAULT), Miss::Git);
+        // Nor can the evaluation of one be stored for the other.
+        project.archive = archive;
+        let traced = traced(&project.snapshot(), SYSTEM, DEFAULT);
+        project.archive = !archive;
+        let stored = project.cache().store(
+            &project.key(DEFAULT, SYSTEM),
+            &project.snapshot(),
+            &traced,
+            b"",
+        );
+        assert_eq!(stored.unwrap(), Err(Skipped::Key));
+    }
+}
+
+#[test]
+fn an_archive_that_ignores_its_submodule_option_is_kept() {
+    let mut project = Project::new();
+    project.archive = true;
+    project.write(
+        "flake.nix",
+        &FLAKE.replacen('{', "{ inputs.self.submodules = true;", 1),
+    );
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    assert_eq!(project.hit(DEFAULT), resolved);
+    project.archive = false;
+    assert_eq!(project.miss(DEFAULT), Miss::Git);
 }
 
 #[test]

@@ -18,6 +18,13 @@ pub(crate) const MAX_PATH: usize = 512;
 struct Source<'a> {
     bytes: &'a [u8],
     expr: OnceCell<Result<Expr>>,
+    // Set when this file is imported as a large module. Files with the same
+    // bytes hold the same cell.
+    #[cfg(feature = "verified-sources")]
+    large: OnceCell<Rc<OnceCell<parse::large::Module>>>,
+    // A large import whose text no readFile has paid for.
+    #[cfg(feature = "verified-sources")]
+    unread: std::cell::Cell<bool>,
 }
 
 // A slot is local to this arena. It is never a lock label or a path
@@ -175,6 +182,10 @@ impl<'a> Bundle<'a> {
                 Source {
                     bytes: text.as_bytes(),
                     expr: OnceCell::new(),
+                    #[cfg(feature = "verified-sources")]
+                    large: OnceCell::new(),
+                    #[cfg(feature = "verified-sources")]
+                    unread: std::cell::Cell::new(false),
                 },
             );
         }
@@ -280,6 +291,10 @@ impl Source<'_> {
                 };
                 let text = std::str::from_utf8(self.bytes)
                     .map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
+                #[cfg(feature = "verified-sources")]
+                if let Some(module) = self.large.get() {
+                    return parse::large::parse(text, origin, file, &state.order, module);
+                }
                 parse::parse_module(text, Some(origin), state, Some(file))
             })
             .as_ref()

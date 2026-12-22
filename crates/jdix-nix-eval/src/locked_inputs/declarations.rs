@@ -31,7 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// An indirect input may likewise spell out `type`, `id` and any `ref` or
 /// `rev`, or write its shorthand with the `flake:` scheme.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
-/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
+/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query, and
+/// `dir=SUBDIR` when the original and locked records both name that directory.
 /// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
 /// can pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
@@ -150,22 +151,39 @@ pub(crate) fn requests_submodules(expr: &Expr) -> Result<bool, Error> {
     let Some(binding) = literal_fields(expr)?.get("inputs") else {
         return Ok(false);
     };
-    Ok(submodule_flag(nested_fields(value(binding)?)?)?.unwrap_or(false))
+    let options = self_options(nested_fields(value(binding)?)?)?.unwrap_or_default();
+    if options.lfs == Some(true) {
+        return Err(unsupported("local flake self option"));
+    }
+    Ok(options.submodules.unwrap_or(false))
 }
 
-fn submodule_flag(inputs: &Fields) -> Result<Option<bool>, Error> {
+/// What a flake asks of its own source with `inputs.self`. Nix 2.36 has these
+/// two options and applies them only to a flake that it fetches with Git.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SelfOptions {
+    pub submodules: Option<bool>,
+    pub lfs: Option<bool>,
+}
+
+fn self_options(inputs: &Fields) -> Result<Option<SelfOptions>, Error> {
     let Some(binding) = inputs.get("self") else {
         return Ok(None);
     };
-    let fields = nested_fields(value(binding)?)?;
-    if fields.len() == 1
-        && let Some(option) = fields.get("submodules")
-        && let Expr::Var(flag, _) = value(option)?
-        && matches!(flag.as_str(), "true" | "false")
-    {
-        return Ok(Some(flag == "true"));
+    let mut options = SelfOptions::default();
+    for (name, binding) in nested_fields(value(binding)?)? {
+        let option = match name.as_str() {
+            "submodules" => &mut options.submodules,
+            "lfs" => &mut options.lfs,
+            _ => return Err(unsupported("local flake self option")),
+        };
+        *option = match value(binding)? {
+            Expr::Var(flag, _) if flag == "true" => Some(true),
+            Expr::Var(flag, _) if flag == "false" => Some(false),
+            _ => return Err(unsupported("local flake self option")),
+        };
     }
-    Err(unsupported("local flake self option"))
+    Ok(Some(options))
 }
 
 /// The flake whose input declarations are checked.
@@ -177,8 +195,8 @@ pub(super) struct Declaring<'a> {
 
 pub(super) struct CheckedInputs {
     pub overrides: BTreeMap<String, BTreeSet<String>>,
-    /// Whether the root flake asks for the submodules of its tree.
-    pub submodules: Option<bool>,
+    /// The options that apply to the root tree. Only the root flake sets them.
+    pub root_options: SelfOptions,
 }
 pub(super) fn check_inputs(
     expr: &Expr,
@@ -197,14 +215,18 @@ pub(super) fn check_inputs(
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, prefix.is_empty(), ignored)?.unwrap_or(&empty);
-    // A relative input is part of its parent's tree, so Nix ignores its flag.
-    let submodules = if prefix.is_empty() || node.parent.is_some() {
-        submodule_flag(inputs)?
-    } else {
-        None
-    };
+    // The lock already says how to fetch any other flake, and a relative input
+    // is part of its parent's tree. Nix ignores the options of both.
+    let options = self_options(inputs)?;
+    // Only the option can explain a lock with submodules that the URL omits.
+    if super::git::submodules_from_flake(node)
+        && options.and_then(|options| options.submodules) != Some(true)
+    {
+        return Err(Error::DeclarationMismatch("self.submodules".into()));
+    }
+    let root_options = options.filter(|_| prefix.is_empty()).unwrap_or_default();
     for name in inputs.keys() {
-        if name == "self" && submodules.is_some() {
+        if name == "self" && options.is_some() {
             continue;
         }
         if !edges.contains_key(name) {
@@ -267,7 +289,7 @@ pub(super) fn check_inputs(
     }
     Ok(CheckedInputs {
         overrides: children,
-        submodules: submodules.filter(|_| prefix.is_empty()),
+        root_options,
     })
 }
 
@@ -504,7 +526,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if declaration.contains_key("follows") {
         return Ok(follows_path(literal(declaration, "follows")?));
     }
-    let url = literal(declaration, "url")?;
+    let url = &*direct::without_trailing_slashes(literal(declaration, "url")?);
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
     }

@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import tempfile
 import types
@@ -8,6 +9,71 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import scoreboard  # noqa: E402
+
+
+def git(directory, *args):
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-C", str(directory), *args],
+        check=True, capture_output=True, env=scoreboard.git_env())
+
+
+def repository(path, submodule=None):
+    """A repository with one file and maybe a submodule whose edits it hides."""
+    path.mkdir(parents=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "file").write_text("content\n")
+    if submodule:
+        git(path, "submodule", "add", str(submodule), "sub")
+        git(path, "config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+    git(path, "add", "-A")
+    git(path, "commit", "-qm", "test")
+
+
+class CheckProjectTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        repository(root / "nested")
+        repository(root / "sub", root / "nested")
+        repository(root / "project", root / "sub")
+        (root / "data" / "git").mkdir(parents=True)
+        self.project = root / "data" / "git" / "01"
+        git(root, "clone", "-q", str(root / "project"), str(self.project))
+        git(self.project, "submodule", "update", "--init", "--recursive")
+        for hook in self.project.glob(".git/hooks/*"):
+            hook.unlink()
+
+        def output(*args):
+            return subprocess.run(["git", "-C", str(self.project), *args], check=True,
+                                  capture_output=True, env=scoreboard.git_env()).stdout
+
+        listing = output("ls-files", "-s", "-z", "--recurse-submodules")
+        self.assertIn(b"\tsub/sub/file\0", listing)
+        self.assertNotIn(b"160000 ", listing)
+        (root / "data" / "git" / "01.tracked").write_bytes(listing)
+        commit = output("rev-parse", "HEAD").decode().strip()
+        self.ctx = types.SimpleNamespace(data=root / "data", cohort={"01": ("01", "o/r", commit)})
+
+    def check(self):
+        return scoreboard.check_project(self.ctx, "01")
+
+    def test_unchanged_submodules(self):
+        self.assertEqual(self.check(), {"status": "ok", "problems": []})
+
+    def test_changes_that_gitmodules_hides(self):
+        for path in ("file", "sub/file", "sub/sub/file", "sub/extra", "sub/sub/extra"):
+            with self.subTest(path):
+                file = self.project / path
+                before = file.read_bytes() if file.exists() else None
+                file.write_text("edited\n")
+                self.assertEqual(self.check()["status"], "error")
+                if before is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(before)
+        self.assertEqual(self.check()["status"], "ok")
 
 
 class FragmentQuotingTest(unittest.TestCase):

@@ -28,9 +28,10 @@ pub enum Location {
     Tarball { url: String },
     /// A full commit of a Git repository served over smart HTTP(S) or `file://`.
     Git {
-        /// The repository URL exactly as locked: HTTPS without credentials,
-        /// query or fragment, or an absolute `file://` path without query or
-        /// fragment.
+        /// The repository URL as locked: HTTPS without credentials, query or
+        /// fragment, or an absolute `file://` path without query or fragment.
+        /// A `?dir=` that repeats the locked `dir` is left out, because it
+        /// selects a flake in the tree and is not part of the request.
         url: String,
         rev: String,
         /// Whether the lock was made from a shallow clone. Nix then records
@@ -304,6 +305,10 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
     if flag("exportIgnore")? {
         return Err(unsupported("git export-ignore filtering"));
     }
+    // The server never sees a directory that the URL repeats.
+    let dir = attrs.get("dir").and_then(|v| v.as_str());
+    let url = super::git::without_directory(url, dir)
+        .ok_or_else(|| unsupported("git URL whose dir option differs from the locked dir"))?;
     if !(https_url(url) && !url.contains('?')) && !file_url(url) {
         return Err(unsupported(
             "git URL must be HTTPS or absolute file:// without credentials, query or fragment",
