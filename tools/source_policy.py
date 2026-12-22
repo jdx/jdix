@@ -42,7 +42,7 @@ CODE_SEARCH_TOOL = re.compile(r"search_?code|code_?search", re.I)
 SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R[= ]?)["']?((?:,[\s"']*|[^\s"'`,;|&+)])+)""", re.I)
 # Release files are binaries, but --archive downloads the source. A command
 # inside this one, as in $(...) or <(...), is not part of the match.
-RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?!.*[\s"'](?:--archive|-[a-z]*A))(?:(?!\n)[^;|&`$<>()])*""", re.S)
+RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?!.*[\s"'](?:--archive|-[a-z]*A))(?:>&|(?![$<>]\()[^;|&`()\n])*""", re.S)
 # A command that only names a repository, such as a search in this tree, is fine.
 FETCH = re.compile(
     r"""(?:^|[\s;|&(`"'/])(?:
@@ -94,7 +94,7 @@ def refusal(tool, tool_input):
     shell = tool == "Bash"
     if shell:
         # The shell joins such lines before it reads the command.
-        text = text.replace("\\\n", "")
+        text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", text)
     if not shell and tool != "WebFetch" and not tool.startswith("mcp__"):
         return None
     if CODE_SEARCH.search(text) and searches_code(text):

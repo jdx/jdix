@@ -47,6 +47,8 @@ class Refusal(unittest.TestCase):
             "gh release view 2.36.0 -R NixOS/nix <(curl https://github.com/NixOS/nix/blob/master/a)",
             "gh release view 2.36.0 -R NixOS/nix > >(curl https://github.com/NixOS/nix/blob/master/a)",
             "gh \\\n  search code nix",
+            "echo \\\\\ncurl https://github.com/NixOS/nix/blob/master/a",
+            "gh release view 2.36.0 -R NixOS/nix \"$(curl https://github.com/NixOS/nix/blob/master/a)\"",
             "gh release view 2.36.0 -R NixOS/nix; gh api repos/NixOS/nix/contents/src",
             "gh release view 2.36.0 -R NixOS/nix $(gh api repos/NixOS/nix/contents/src)",
         ], [
@@ -62,6 +64,7 @@ class Refusal(unittest.TestCase):
             "gh api '/search/code?q=user:jdx+nix'",
             "gh release download 2.36.0 --repo NixOS/nix --pattern '*.tar.xz' && ls",
             "gh release download \"$TAG\" \\\n  --repo NixOS/nix > log 2>&1",
+            "gh release download $TAG > log 2>&1 -R NixOS/nix && curl https://example.com",
             "gh search code 'fn main' --owner rust-lang",
             "cargo test -p jdix-nix-build",
         ])
