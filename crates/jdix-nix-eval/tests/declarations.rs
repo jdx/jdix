@@ -105,13 +105,51 @@ fn matches_a_full_revision_directory_and_source_only_flag() {
         source.replace(REV, &"0".repeat(40)),
         source.replace("pkgs/tools", "pkgs/../tools"),
         source.replace("pkgs/tools", "pkgs%2Ftools"),
-        source.replace("false", "true"),
-        source.replace("flake = false;", ""),
     ] {
         assert_eq!(
             reconcile(&wrong, &lock.to_string()),
             Err(Error::DeclarationMismatch("lib".into()))
         );
+    }
+}
+
+// Nix 2.36.0 never relocks an input because only its flake flag changed,
+// even with lock updates enabled. The locked flag stays in force.
+#[test]
+fn the_locked_flake_flag_wins_but_never_excuses_another_source() {
+    for locked in [true, false] {
+        let mut lock = lock();
+        if !locked {
+            lock["nodes"]["helpers_2"]["flake"] = json!(false);
+        }
+        let lock = lock.to_string();
+        for declared in ["", "flake = true;", "flake = false;"] {
+            let source = flake(&format!(
+                r#"lib = {{ url = "github:tools/helpers"; {declared} }};"#
+            ));
+            let graph = reconcile(&source, &lock).unwrap();
+            assert_eq!(graph.nodes["helpers_2"].flake, locked);
+            for wrong in [
+                source.replace("tools/", "other/"),
+                source.replace("helpers", "other"),
+                source.replace("helpers", "helpers/main"),
+                source.replace("helpers", &format!("helpers/{REV}")),
+                source.replace("helpers", "helpers?dir=lib"),
+                source.replace("github:", "gitlab:"),
+            ] {
+                assert_eq!(
+                    reconcile(&wrong, &lock),
+                    Err(Error::DeclarationMismatch("lib".into())),
+                    "{wrong}"
+                );
+            }
+        }
+        for flag in ["0", "null", r#""false""#, "(!true)", "throw"] {
+            let source = flake(&format!(
+                r#"lib = {{ url = "github:tools/helpers"; flake = {flag}; }};"#
+            ));
+            assert!(reconcile(&source, &lock).is_err(), "{flag}");
+        }
     }
 }
 

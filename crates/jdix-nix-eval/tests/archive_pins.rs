@@ -166,6 +166,72 @@ fn flakehub_releases_match_their_declared_version_range() {
     ));
 }
 
+// Nix 2.36.0 reads a plain URL as a tarball if its path names an archive.
+// For any other path the declared flag chooses a tarball or a file, so
+// changing it there selects another source and needs a new lock.
+#[test]
+fn the_declared_flake_flag_selects_the_type_of_a_plain_url() {
+    let raw = format!("https://raw.githubusercontent.com/demo/repo/{REV}/data.json");
+    let range = "https://flakehub.com/f/ipetkov/crane/0";
+    let crane = "https://api.flakehub.com/f/pinned/ipetkov/crane/0.24.0/01a024fa-8efd-7f73-ab14-d020d0f08bde/source.tar.gz";
+    let release = json!({"type":"tarball","url":crane,"narHash":HASH,"lastModified":0,"rev":REV,"revCount":69});
+    let tarball =
+        |url: &str, locked: Value| json!({"original":{"type":"tarball","url":url},"locked":locked});
+    let archive = tarball(URL, json!({"type":"tarball","url":URL,"narHash":HASH}));
+    let named = format!("{range}.tar.gz");
+    let file = json!({"flake":false,"original":{"type":"file","url":raw},"locked":{"type":"file","url":raw,"narHash":HASH}});
+    let accepts = |mut node: Value, url: &str, declared: &str, locked: bool| {
+        if !locked {
+            node["flake"] = json!(false);
+        }
+        let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"data":"src"}},"src":node}});
+        let flake = format!(
+            r#"{{ inputs.data = {{ url = "{url}"; {declared} }}; outputs = {{ self, data }}: {{}}; }}"#
+        );
+        reconcile(&flake, &lock.to_string()).is_ok()
+    };
+    for (declared, is_flake) in [
+        ("", true),
+        ("flake = true;", true),
+        ("flake = false;", false),
+    ] {
+        for locked in [true, false] {
+            assert!(accepts(archive.clone(), URL, declared, locked));
+            let node = tarball(&named, release.clone());
+            assert!(accepts(node, &named, declared, locked));
+            let node = tarball(range, release.clone());
+            assert_eq!(accepts(node, range, declared, locked), is_flake);
+        }
+        assert_eq!(accepts(file.clone(), &raw, declared, false), !is_flake);
+        // An explicit scheme leaves the flag nothing to choose.
+        let explicit = format!("file+{raw}");
+        assert!(accepts(file.clone(), &explicit, declared, false));
+        // A query is not part of the path. The lock would have to record it,
+        // and neither type may stand in for the other.
+        for query in ["?dir=sub", "?a=b.tar.gz", "?a=b.json"] {
+            for locked in [true, false] {
+                let queried = format!("{URL}{query}");
+                assert!(!accepts(archive.clone(), &queried, declared, locked));
+                let mut node = file.clone();
+                node["original"]["url"] = json!(queried);
+                node["locked"]["url"] = json!(queried);
+                // The fixture is locked with `flake = false`. Cover a file
+                // locked as a flake too, with the flag omitted or spelled out.
+                assert!(!accepts(node.clone(), &queried, declared, locked));
+                for flag in [None, Some(true)] {
+                    match flag {
+                        Some(flag) => node["flake"] = json!(flag),
+                        None => drop(node.as_object_mut().unwrap().remove("flake")),
+                    }
+                    assert!(!accepts(node.clone(), &queried, declared, true));
+                }
+            }
+            let queried = format!("{raw}{query}");
+            assert!(!accepts(file.clone(), &queried, declared, false));
+        }
+    }
+}
+
 #[test]
 fn github_archives_allow_omitted_last_modified() {
     let original = json!({"type":"tarball","url":URL});

@@ -178,11 +178,12 @@ fn checks_the_source_only_flag_and_charges_all_flakes_to_one_parser() {
     lock["nodes"]["node_2"]["flake"] = json!(false);
     let graph = resolve(&lock.to_string()).unwrap();
     let mut inputs = trees(&graph);
-    assert!(matches!(
-        reconcile_all(&root(APP), &lock.to_string(), &inputs),
-        Err(Error::AtNode { node, error }) if node == "node_1"
-            && *error == Error::DeclarationMismatch("shared".into())
-    ));
+    // The lock's flag wins over the child's declaration, so this tree is
+    // data and its flake.nix is never parsed.
+    inputs.get_mut("node_2").unwrap().files = root("not a flake {");
+    let checked = reconcile_all(&root(APP), &lock.to_string(), &inputs).unwrap();
+    assert!(!checked.nodes["node_2"].flake);
+    inputs.get_mut("node_2").unwrap().files = root(LEAF);
     lock["nodes"]["node_2"]
         .as_object_mut()
         .unwrap()
