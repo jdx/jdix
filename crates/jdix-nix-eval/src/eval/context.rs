@@ -42,6 +42,13 @@ impl Context {
             .chain(&self.rest)
     }
 
+    /// Whether no entry needs a derivation or its outputs.
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn names_only_paths(&self) -> bool {
+        self.iter()
+            .all(|(_, deps)| deps.path && !deps.all_outputs && deps.outputs.is_empty())
+    }
+
     // A deep derivation reference becomes a reference to the recipe itself.
     // Explicit output selections on that same recipe are independent.
     #[cfg(feature = "verified-sources")]
