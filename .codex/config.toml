@@ -1,0 +1,4 @@
+# Codex reads this file and hooks.json only in projects that the user trusts.
+# Hooks don't see its hosted web search, and results can quote source that
+# CLAUDE.md rules out.
+web_search = "disabled"

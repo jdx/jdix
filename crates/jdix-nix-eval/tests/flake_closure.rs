@@ -250,6 +250,37 @@ fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
 }
 
 #[test]
+fn nixpkgs_profile_decodes_large_toml_catalogs_with_a_token_bound() {
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = (builtins.fromTOML (builtins.readFile ./catalog.toml)).name;
+            system = "x86_64-linux";
+            builder = "/never";
+        };
+    }; }"#;
+    let evaluate = |text: &str, profile| {
+        profiled(
+            &archive(&[("flake.nix", flake), ("catalog.toml", text)]),
+            profile,
+        )
+    };
+    // The first line has six tokens. A comment is one token, and so is
+    // each newline.
+    let head = "name = \"example\"\n";
+    let long = format!("{head}#{}", "x".repeat((2 << 20) - head.len() - 1));
+    let dense = format!("{head}{}", "\n".repeat((512 << 10) - 6));
+    for (mut text, last) in [(long, 'x'), (dense, '\n')] {
+        let standard = evaluate(&text, ClosureProfile::Standard).unwrap_err();
+        assert_eq!(standard.root(), &Error::Limit);
+        let plan = evaluate(&text, ClosureProfile::Nixpkgs).unwrap();
+        assert_eq!(names(&plan), ["example"]);
+        text.push(last);
+        let over = evaluate(&text, ClosureProfile::Nixpkgs).unwrap_err();
+        assert_eq!(over.root(), &Error::Limit);
+    }
+}
+
+#[test]
 fn nixpkgs_profile_still_indexes_large_catalogs_outside_the_ordinary_byte_budget() {
     let flake = r#"{ outputs = { self }: {
         packages.x86_64-linux.default = derivation {
@@ -1119,6 +1150,41 @@ fn linked_src(closure: &FlakeClosure) -> String {
     src
 }
 
+// Nix orders two paths by their absolute text wherever they come from, so
+// store paths decide between paths of different sources.
+#[test]
+fn paths_of_different_inputs_order_by_their_store_paths() {
+    let data = archive(&[("default.nix", "{ path = ./z; }")]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(
+        json!({ "data": node, "same": node }),
+        json!({ "data": "data", "same": "same" }),
+    );
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      inputs.same = { url = "github:example/data"; flake = false; };
+      outputs = { self, data, same }: let
+        other = (import data).path;
+        twin = (import same).path;
+        ordered = a: b: (a < b) == (toString a < toString b)
+          && ([ a ] < [ b ]) == (toString a < toString b);
+      in assert ordered other ./a && ordered ./a other;
+         assert (other < ./a) != (./a < other) && other != ./a;
+         assert other == twin && !(other < twin) && [ other 1 ] < [ twin 2 ];
+      {
+        packages.x86_64-linux.default = derivation {
+          name = "ordered";
+          system = "x86_64-linux";
+          builder = "/ignore";
+        };
+      };
+    }"#;
+    let inputs = [("data", &data), ("same", &data)];
+    let closure = closure(flake, &lock, &inputs, "default").unwrap();
+    assert_eq!(names(&closure), ["ordered"]);
+}
+
 // A retained link copied on its own from a filtered view of a locked input
 // has no archive to export. The closure still names it as a source, so a
 // cache can supply the outputs that need it and a local build that must
@@ -1588,6 +1654,37 @@ fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
             Err(Error::Inputs(_))
         ));
     }
+}
+
+// Nix 2.36.0 produced this derivation from the same lock, whose halves
+// spell one GitHub repository differently.
+#[test]
+fn github_name_case_in_a_lock_matches_nix_2_36() {
+    let data = archive(&[
+        ("flake.nix", "{ outputs = { self }: { v = \"flake\"; }; }\n"),
+        ("file", "hello\n"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["original"] = json!({ "type": "github", "owner": "Example", "repo": "Data" });
+    let flake = r#"{
+      inputs.d.url = "github:Example/Data";
+      outputs = { self, d }: {
+        packages.x86_64-linux.default = derivation {
+          name = "flag";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          attrs = builtins.attrNames d;
+          value = d.v or "none";
+          src = d.outPath;
+        };
+      };
+    }"#;
+    let lock = lock(json!({ "d": node }), json!({ "d": "d" }));
+    let result = closure(flake, &lock, &[("d", &data)], "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/cgr3q694a6xdhnys9jm43qmszc5y2gvw-flag.drv"
+    );
 }
 
 #[test]
