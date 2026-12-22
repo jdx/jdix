@@ -490,9 +490,12 @@ impl CompatibilityTarget {
     /// `import nixpkgs { … }` or `"${./.}/sub"`. Sets with custom
     /// `__toString` hooks are unsupported. Plain strings, reconstructed
     /// contexts and copies of subpaths grant no access, except that
-    /// `pathExists` returns false for a plain absolute string outside the
-    /// store, as pure evaluation does, without checking the host. Other
-    /// strings for the store, its parents or the archive fail.
+    /// `pathExists` answers for an absolute string as pure evaluation does,
+    /// without checking the host: true for `/` and `/nix/store`, false for
+    /// other paths outside the store and for store entries whose names have
+    /// no store hash. The string can have a context of plain paths, such as
+    /// `"${dirOf (builtins.toFile "a" "")}/url"`, but not of derivation
+    /// outputs. Strings for other store paths fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.
