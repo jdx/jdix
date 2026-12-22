@@ -33,6 +33,8 @@ class Refusal(unittest.TestCase):
             "python3 -c 'urlopen(\"https://code.tvl.fyi/tvix\")'",
             "gh search code 'parseDrv language:rust nix'",
             "gh api '/search/code?q=nix+derivation'",
+            "gh search code nix --repo jdx/jdix --repo example/sample",
+            "gh api '/search/code?q=nix+repo:jdx/jdix+repo:example/sample'",
         ], [
             "curl -LO https://github.com/NixOS/nix/releases/download/2.36.0/nix.tar.xz",
             "curl https://nix.dev/manual/nix/2.36/language/builtins.html",
@@ -41,6 +43,7 @@ class Refusal(unittest.TestCase):
             "grep -rn 'NixOS/nix' crates",
             "git commit -m 'docs: link NixOS/nix'",
             "gh search code nix --repo jdx/jdix",
+            "gh search code nix --repo=jdx/jdix --owner jdx",
             "gh search code 'fn main' --owner rust-lang",
             "cargo test -p jdix-nix-build",
         ])
@@ -67,7 +70,9 @@ class Refusal(unittest.TestCase):
         self.check("mcp__browser__navigate", "url", ["https://github.com/NixOS/nix"], ["https://example.org"])
         self.assertIsNotNone(policy.refusal("mcp__github__get_file", {"owner": "NixOS", "repo": "nix", "path": "a"}))
         self.assertIsNone(policy.refusal("WebFetch", {"url": "https://nix.dev/manual", "prompt": "Not github.com/NixOS/nix"}))
-        self.check("mcp__github__search_code", "query", ["parse a derivation language:rust"], [
+        self.check("mcp__github__search_code", "query", [
+            "parse a derivation language:rust", "nix store repo:jdx/jdix org:example",
+        ], [
             "nix store repo:jdx/jdix", "seatbelt profile language:rust",
         ])
 
@@ -162,6 +167,8 @@ class Scan(unittest.TestCase):
         for record in (
             {"message": {"content": [{"type": "tool_use", "name": "WebFetch", "input": {"url": url}}]}},
             {"payload": {"type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": f"curl {url}"})}},
+            {"payload": {"type": "function_call", "name": "write_stdin",
+                         "arguments": json.dumps({"session_id": 1, "chars": f"curl {url}\n"})}},
             {"payload": {"type": "web_search_call", "action": {"query": "nix store format"}}},
             {"payload": {"type": "function_call", "name": "mcp__github__get_file",
                          "arguments": json.dumps({"owner": "NixOS", "repo": "nix"})}},
@@ -186,6 +193,8 @@ class Scan(unittest.TestCase):
         for record in (
             {"payload": {"type": "custom_tool_call", "name": "apply_patch", "input": patch}},
             self.code(f"await tools.apply_patch(`{patch}`)"),
+            self.code("await tools.apply_patch(`*** Begin Patch\n"
+                      '+tools.web__run({search_query:[{q:"nix store format"}]})\n*** End Patch`)'),
             self.code('await tools.web__run({search_query:[{q:"rust signals"}]}); text("nix")'),
             self.code('await tools.mcp__ci__logs({job:"nix"})'),
         ):
@@ -205,9 +214,17 @@ class Scan(unittest.TestCase):
         subagent = home / "projects/any/branch/subagents/helper.jsonl"
         subagent.parent.mkdir(parents=True)
         subagent.write_text("{}")
+        # Codex links a thread to its parent in the first record.
+        ids = [f"00000000-0000-0000-0000-00000000000{n}" for n in range(4)]
+        for name, parent, text in ((0, None, "codex/sample"), (1, 0, ""), (2, 1, ""), (3, None, "")):
+            path = home / f"sessions/2026/rollout-2026-01-01T00-00-00-{ids[name]}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            meta = {"id": ids[name], **({} if parent is None else {"parent_thread_id": ids[parent]})}
+            path.write_text("\n".join(map(json.dumps, ({"type": "session_meta", "payload": meta}, {"text": text}))))
         environment = {"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home)}
         with mock.patch.dict("os.environ", environment), mock.patch.object(policy, "git", lambda *args: answers[args[-1]]):
-            self.assertEqual({path.stem for path in policy.transcripts()}, {"branch", "helper", "worktree"})
+            self.assertEqual({path.stem[-36:] for path in policy.transcripts()},
+                             {"branch", "helper", "worktree", *ids[:3]})
             answers["--show-current"] = "main"
             self.assertEqual(list(policy.transcripts()), [])
             output = io.StringIO()

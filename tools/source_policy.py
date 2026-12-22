@@ -38,7 +38,7 @@ TOPIC = re.compile(r"(?<![a-z])(?:nix|nixos|nixpkgs|lix|tvix|snix|devenv|direnv|
 CODE_SEARCH = re.compile(r"\bgh\s+search\s+code\b|\bsearch/code\b|\bgrep\.app\b|\bsourcegraph\.com\b"
                          r"|\bgithub\.com/search\?\S*\btype=code\b", re.I)
 CODE_SEARCH_TOOL = re.compile(r"search_?code|code_?search", re.I)
-OWN_REPOS = re.compile(r"(?:repo:|--repo[= ]|-R )jdx/|(?:user:|org:|--owner[= ])jdx\b", re.I)
+SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R ?)["']?([\w.-]+)""", re.I)
 # A command that only names a repository, such as a search in this tree, is fine.
 FETCH = re.compile(
     r"""(?:^|[\s;|&(`"'/])(?:
@@ -64,15 +64,20 @@ def strings(value):
             yield from strings(item)
 
 
+def searches_code(text):
+    """Whether a code search could show source of a Nix implementation."""
+    # Several scopes in one query add up.
+    owners = {owner.lower() for owner in SCOPES.findall(text)}
+    return bool(TOPIC.search(text)) and owners != {"jdx"}
+
+
 def refusal(tool, tool_input):
     """Say why a tool call is not allowed, or return None."""
     fields = tool_input if isinstance(tool_input, dict) else {}
     # The prompt of a WebFetch may name a repository.
     texts = list(strings(fields.get("url") if tool == "WebFetch" else tool_input))
-    if CODE_SEARCH_TOOL.search(tool):
-        text = "\n".join(texts)
-        if TOPIC.search(text) and not OWN_REPOS.search(text):
-            return "Code searches about Nix can show source."
+    if CODE_SEARCH_TOOL.search(tool) and searches_code("\n".join(texts)):
+        return "Code searches about Nix can show source."
     if tool.startswith("mcp__"):
         # Addresses only. A message or a prompt may name a repository.
         texts = [text for text in texts if not re.search(r"\s", text)]
@@ -84,7 +89,7 @@ def refusal(tool, tool_input):
     shell = tool == "Bash"
     if not shell and tool != "WebFetch" and not tool.startswith("mcp__"):
         return None
-    if CODE_SEARCH.search(text) and TOPIC.search(text) and not OWN_REPOS.search(text):
+    if CODE_SEARCH.search(text) and searches_code(text):
         return "Code searches about Nix can show source."
     found = UPSTREAM.search(text)
     if found and (not shell or FETCH.search(UPSTREAM.sub("", text))):
@@ -185,6 +190,19 @@ def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
+def codex_children(paths):
+    """Transcripts by the ID of the Codex thread that started them."""
+    children = defaultdict(list)
+    for path in paths:
+        with path.open(errors="replace") as lines:
+            try:
+                parent = json.loads(next(lines, ""))["payload"]["parent_thread_id"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            children[parent].append(path)
+    return children
+
+
 def transcripts():
     """Sessions of Claude Code and Codex that name this branch or worktree.
 
@@ -200,21 +218,31 @@ def transcripts():
     named = re.compile(rf"(?<![\w-])(?:{'|'.join(names)})(?![\w-])".encode())
     claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    for directory in (claude / "projects", codex / "sessions", codex / "archived_sessions"):
-        for path in directory.glob("**/*.jsonl"):
-            with path.open("rb") as lines:
-                if any(named.search(line) for line in lines):
-                    yield path
-                    yield from path.with_suffix("").glob("**/*.jsonl")
+    rollouts = [path for name in ("sessions", "archived_sessions") for path in (codex / name).glob("**/*.jsonl")]
+    children = codex_children(rollouts)
+    found = set()
+    for path in [*(claude / "projects").glob("**/*.jsonl"), *rollouts]:
+        with path.open("rb") as lines:
+            if not any(named.search(line) for line in lines):
+                continue
+        # Codex writes a subagent to a file of its own, whose name ends with its ID.
+        waiting = [path, *path.with_suffix("").glob("**/*.jsonl")]
+        while waiting:
+            path = waiting.pop()
+            if path not in found:
+                found.add(path)
+                yield path
+                waiting += children.get(path.stem[-36:], [])
 
 
-SHELLS = {"exec_command", "shell", "shell_command", "local_shell"}
+SHELLS = {"exec_command", "write_stdin", "shell", "shell_command", "local_shell"}
 
 
 def code_calls(code):
     """Tool calls in the code that Codex runs, as (tool, input)."""
     # A patch only edits files.
-    yield "Bash", re.sub(r"\*\*\* Begin Patch.*?\*\*\* End Patch", "", code, flags=re.S)
+    code = re.sub(r"\*\*\* Begin Patch.*?\*\*\* End Patch", "", code, flags=re.S)
+    yield "Bash", code
     parts = re.split(r"\btools(?:\.|\[[\"'])(?=mcp__|web__)(\w+)", code)
     for tool, rest in zip(parts[1::2], parts[2::2]):
         rest = re.split(r"\btools[.\[]", rest)[0]
