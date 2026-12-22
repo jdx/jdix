@@ -23,20 +23,34 @@ pub fn rename_noreplace(
     to: &Path,
 ) -> io::Result<()> {
     let (from_dir, to_dir) = (from_dir.as_fd(), to_dir.as_fd());
-    let rename = || {
+    retrying_unsealed(from_dir, from, || {
         renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
-    };
-    match rename() {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            unsealed(from_dir, from, rename).unwrap_or(Err(error))
-        }
-        result => result,
-    }
+    })
 }
 
 /// [rename_noreplace] for two paths.
 pub fn rename_path_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     rename_noreplace(CWD, from, CWD, to)
+}
+
+/// [std::fs::rename], where what moves may be a sealed directory.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    retrying_unsealed(CWD, from, || std::fs::rename(from, to))
+}
+
+/// Run `rename`, which moves `from` in `dir`. If it is refused and `from` is a
+/// sealed directory, run it again with the directory opened up to its owner.
+fn retrying_unsealed(
+    dir: impl AsFd,
+    from: &Path,
+    rename: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    match rename() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            unsealed(dir.as_fd(), from, rename).unwrap_or(Err(error))
+        }
+        result => result,
+    }
 }
 
 /// Run `rename` with the sealed directory `name` opened up to its owner, and
