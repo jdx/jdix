@@ -349,6 +349,46 @@ fn gnu_archive_accepts_string_sections_without_string_flags() {
     refused("relocated", object(data));
 }
 
+#[test]
+fn gnu_archive_reads_shared_unmarked_strings_once() {
+    let text = format!("{ROOT}/lib\0{}\0", "x".repeat(4 << 20));
+    // `count` string sections over the same text, or one part of it each.
+    let library = |count: usize, shared: bool| {
+        let mut data = elf(ROOT, &[0; 8]);
+        let start = data.len();
+        let [old_table, first] = [0, STRINGS].map(|index| sh(&data, index, 0));
+        let old = data[old_table..].to_vec();
+        for _ in 0..if shared { 1 } else { count } {
+            data.extend_from_slice(text.as_bytes());
+        }
+        data.resize(data.len().next_multiple_of(8), 0);
+        let table = data.len();
+        put(&mut data, 40, table as u64, 8);
+        put(&mut data, 60, 4 + count as u64, 2);
+        data.extend_from_slice(&old);
+        let header = old[first - old_table..][..64].to_vec();
+        for i in 0..count {
+            data.extend_from_slice(&header);
+            let offset = start + if shared { 0 } else { i * text.len() };
+            for (field, value) in [
+                (FLAGS, 0x2),
+                (ENTSIZE, 0),
+                (OFFSET, offset as u64),
+                (SIZE, text.len() as u64),
+            ] {
+                let at = sh(&data, 4 + i, field);
+                put(&mut data, at, value, 8);
+            }
+        }
+        gnu(&[("many.o", data)])
+    };
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    binary::rewrite(&mut library(2, false), &paths, &mut Report::default()).unwrap();
+    // Reading the text once per section would take over 100 GB of reads.
+    refused("shared", library(30_000, true));
+}
+
 /// Replace the first occurrence of `from` with `to`, which has the same length.
 fn patched(mut bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());

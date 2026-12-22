@@ -313,6 +313,7 @@ fn object_strings<H: FileHeader<Endian = LE>>(
     // Section names are never rewritten.
     let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
     (names.ok()?.sh_type(LE) == elf::SHT_STRTAB).then_some(())?;
+    let names = names.ok()?.data(LE, data).ok()?;
     let table = usize::try_from(header.e_shoff(LE).into()).ok()?;
     let mut used = vec![
         (0..size_of_val(header), Vec::new()),
@@ -342,6 +343,8 @@ fn object_strings<H: FileHeader<Endian = LE>>(
         references.get(first).is_some_and(|&at| at < range.end)
     };
     let mut ocaml = false;
+    // Sections that share no bytes hold no more text than the object has bytes.
+    let mut unread = data.len();
     // Header zero holds extended counts rather than describing file data.
     for (index, section) in sections.iter().enumerate().skip(1) {
         let Some((offset, size)) = section.file_range(LE) else {
@@ -364,17 +367,19 @@ fn object_strings<H: FileHeader<Endian = LE>>(
             && !relocated[index];
         // `1` is the width of a character. Other sections with these flags
         // hold constants of any type, which may only look like text.
-        let unmarked = || {
-            section.sh_type(LE) == elf::SHT_PROGBITS
-                && flags == elf::SHF_ALLOC.0
-                && section.sh_entsize(LE).into() == 0
-                && sections
-                    .section_name(LE, section)
-                    .is_ok_and(|name| name.starts_with(b".rodata.str1."))
-                && whole_strings(bytes)
-                && !relocated[index]
-        };
-        let strings = if string || (referenced(&range) && unmarked()) {
+        let unmarked = referenced(&range)
+            && section.sh_type(LE) == elf::SHT_PROGBITS
+            && flags == elf::SHF_ALLOC.0
+            && section.sh_entsize(LE).into() == 0
+            && names
+                .get(section.sh_name(LE) as usize..)
+                .is_some_and(|name| name.starts_with(b".rodata.str1."))
+            && !relocated[index]
+            && {
+                unread = unread.checked_sub(bytes.len())?;
+                whole_strings(bytes)
+            };
+        let strings = if string || unmarked {
             vec![range.clone()]
         } else if referenced(&range) {
             // The compiler writes a single data section, and reading one goes
