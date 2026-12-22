@@ -223,7 +223,7 @@ fn curl_url(
         cmd.args(["--data-binary", "@-"]);
     }
     if final_url.is_some() {
-        cmd.args(["-w", "%{stderr}%{url_effective}"]);
+        cmd.args(["-w", "%{stderr}\\n%{url_effective}"]);
         cmd.stderr(Stdio::piped());
     }
     cmd.arg("--").arg(url);
@@ -273,7 +273,8 @@ fn curl_url(
                 url
             )));
         }
-        let _ = final_url.set(stderr.into_owned());
+        // A retry may leave messages before it.
+        let _ = final_url.set(stderr.lines().last().unwrap_or_default().to_owned());
         return Ok(Box::new(io::Cursor::new(body)));
     }
     let stdout = child.stdout.take().expect("piped");

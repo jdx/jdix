@@ -183,10 +183,11 @@ impl Mirror {
             let (code, final_url) = written.split_once(' ').unwrap_or((&written, url));
             let (code, final_url) = (code.to_owned(), final_url.to_owned());
             let transient = code == "000"
+                || code == "408"
                 || code == "429"
                 || code.starts_with('5')
                 || !status.status.success();
-            if !transient || code == "404" || tries == 3 {
+            if !transient || code == "404" || tries == 5 {
                 break (status, code, final_url);
             }
             std::thread::sleep(std::time::Duration::from_secs(5 * tries));

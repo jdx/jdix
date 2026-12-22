@@ -42,6 +42,31 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 const USER_AGENT: &str = concat!("mise-pkg-http/", env!("CARGO_PKG_VERSION"));
 
+/// How often one request was sent, and whether to send it again. A caller that
+/// asks several servers keeps one of these for each. See [Http::attempt].
+#[derive(Debug, Default)]
+pub struct Retry {
+    sent: u32,
+    wait: Option<Duration>,
+}
+
+impl Retry {
+    /// How long to wait before the next attempt, or `None` if the last answer
+    /// was final.
+    pub fn wait(&mut self) -> Option<Duration> {
+        self.wait.take()
+    }
+
+    /// Record an attempt that ended with `err`, and the wait the server asked for.
+    pub fn failed(&mut self, err: &io::Error, retry_after: Option<Duration>) {
+        self.sent += 1;
+        let backoff = Duration::from_secs(1 << (self.sent - 1).min(6));
+        let asked = retry_after.unwrap_or(backoff);
+        self.wait = (is_temporary(err) && self.sent < MAX_ATTEMPTS && asked <= MAX_RETRY_AFTER)
+            .then_some(asked);
+    }
+}
+
 /// An HTTPS client.
 ///
 /// Clients with the same `connect_timeout` share one connection pool in the
@@ -274,6 +299,14 @@ impl Http {
         request_retrying(&agent, url, headers, body, std::thread::sleep)
     }
 
+    /// GET `url` once and record a failure in `retry`, for a caller that waits
+    /// and repeats the request itself. The rules are those of [Http::send_retrying].
+    pub fn attempt(&self, url: &str, retry: &mut Retry) -> io::Result<Body> {
+        self.check(url)?;
+        let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
+        attempt(&agent, url, &[], None, retry)
+    }
+
     fn check(&self, url: &str) -> io::Result<()> {
         if self.offline {
             return Err(io::Error::other(format!(
@@ -477,26 +510,34 @@ fn request_retrying(
     body: Option<&[u8]>,
     mut wait: impl FnMut(Duration),
 ) -> io::Result<Body> {
-    let mut delay = Duration::from_secs(1);
-    for _ in 1..MAX_ATTEMPTS {
-        let mut retry_after = None;
-        let err = match request(agent, url, headers, body, &mut retry_after) {
-            Err(err) if is_temporary(&err) => err,
-            done => return done,
-        };
-        let asked = retry_after.unwrap_or(delay);
-        if asked > MAX_RETRY_AFTER {
-            return Err(err);
+    let mut retry = Retry::default();
+    loop {
+        let result = attempt(agent, url, headers, body, &mut retry);
+        match retry.wait() {
+            Some(asked) if result.is_err() => wait(asked),
+            _ => return result,
         }
-        wait(asked);
-        delay *= 2;
     }
-    request(agent, url, headers, body, &mut None)
+}
+
+fn attempt(
+    agent: &Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    retry: &mut Retry,
+) -> io::Result<Body> {
+    let mut retry_after = None;
+    let result = request(agent, url, headers, body, &mut retry_after);
+    if let Err(err) = &result {
+        retry.failed(err, retry_after);
+    }
+    result
 }
 
 /// Whether `err` is a status that [Http::send_retrying] retries. curl's
 /// `--retry` documents the same ones as transient.
-pub fn is_temporary(err: &io::Error) -> bool {
+fn is_temporary(err: &io::Error) -> bool {
     err.get_ref()
         .and_then(|err| err.downcast_ref::<Status>())
         .is_some_and(|status| matches!(status.0, 408 | 429 | 500 | 502 | 503 | 504))

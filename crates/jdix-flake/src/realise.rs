@@ -9,6 +9,7 @@ use crate::nix_config;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::progress::Task;
+use jdix_http::Retry;
 use jdix_nix_build::{
     AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
     LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
@@ -24,6 +25,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// The transport for locked inputs: HTTPS responses streamed as they arrive.
 pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<http::Body> + std::marker::Send>;
@@ -1015,59 +1017,66 @@ fn substitute_from(
     key: &str,
     mut on_debug: impl FnMut(String),
 ) -> io::Result<Box<dyn Read>> {
-    ask_each(substituters, |base, retrying| {
-        let base = base.trim_end_matches('/');
-        let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://") {
-            local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
-        } else if http.offline {
-            Err(io::ErrorKind::NotFound.into())
-        } else {
-            let url = format!("{base}/{key}");
-            let body = if retrying {
-                http.send_retrying(&url, &[], None)
+    ask_each(
+        substituters,
+        |base, retry| {
+            let base = base.trim_end_matches('/');
+            let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
+            {
+                local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
+            } else if http.offline {
+                Err(io::ErrorKind::NotFound.into())
             } else {
-                http.get(&url)
+                let url = format!("{base}/{key}");
+                http.attempt(&url, retry)
+                    .map(|f| Box::new(f) as Box<dyn Read>)
             };
-            body.map(|f| Box::new(f) as Box<dyn Read>)
-        };
-        if let Err(err) = &result
-            && !is_missing(err)
-        {
-            on_debug(format!("{base}/{key}: {err}"));
-        }
-        result
-    })
+            if let Err(err) = &result
+                && !is_missing(err)
+            {
+                on_debug(format!("{base}/{key}: {err}"));
+            }
+            result
+        },
+        std::thread::sleep,
+    )
     .map_err(|err| cache_error(key, err))
 }
 
 /// The first answer `ask` gets from a cache. Every cache is asked once first,
 /// so that one with a temporary error does not delay what another one has. If
-/// none answers and one had such an error, they are asked again with retries.
+/// none answers, only those with such an error are asked again. The others
+/// keep the answer they gave.
 fn ask_each<T>(
     substituters: &[String],
-    mut ask: impl FnMut(&str, bool) -> io::Result<T>,
+    mut ask: impl FnMut(&str, &mut Retry) -> io::Result<T>,
+    mut wait: impl FnMut(Duration),
 ) -> io::Result<T> {
-    let mut last = None;
-    let mut failed = None;
-    let mut temporary = false;
-    for retrying in [false, true] {
-        if retrying && !temporary {
-            break;
+    let mut answers = Vec::with_capacity(substituters.len());
+    for base in substituters {
+        let mut retry = Retry::default();
+        match ask(base, &mut retry) {
+            Ok(body) => return Ok(body),
+            Err(err) => answers.push((base, retry, err)),
         }
-        (last, failed) = (None, None);
-        for base in substituters {
-            match ask(base, retrying) {
+    }
+    for (base, retry, err) in &mut answers {
+        while let Some(asked) = retry.wait() {
+            wait(asked);
+            match ask(base, retry) {
                 Ok(body) => return Ok(body),
-                Err(err) if is_missing(&err) => last = Some(err),
-                Err(err) => {
-                    temporary |= jdix_http::is_temporary(&err);
-                    failed.get_or_insert(err);
-                }
+                Err(latest) => *err = latest,
             }
         }
     }
+    let (missing, failed): (Vec<_>, Vec<_>) = answers
+        .into_iter()
+        .map(|(_, _, err)| err)
+        .partition(is_missing);
     Err(failed
-        .or(last)
+        .into_iter()
+        .next()
+        .or(missing.into_iter().next_back())
         .unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
 
@@ -1279,36 +1288,85 @@ fn matching_access_token<'a>(
 mod tests {
     use super::*;
 
+    /// Ask caches `a` and `b`, which answer their nth request with
+    /// `answer(name, n)`: a value, or a status and its `Retry-After`. Returns
+    /// the result, and the requests and waits in order.
+    fn ask_two(
+        answer: impl Fn(&str, usize) -> std::result::Result<u8, (u16, Option<u64>)>,
+    ) -> (std::result::Result<u8, String>, String) {
+        let bases = ["a".to_owned(), "b".to_owned()];
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        let result = ask_each(
+            &bases,
+            |base, retry| {
+                let n = log.borrow().iter().filter(|entry| *entry == base).count();
+                log.borrow_mut().push(base.to_owned());
+                answer(base, n).map_err(|(code, after)| {
+                    let err = io::Error::other(jdix_http::Status(code));
+                    retry.failed(&err, after.map(Duration::from_secs));
+                    err
+                })
+            },
+            |asked| log.borrow_mut().push(asked.as_secs().to_string()),
+        );
+        (
+            result.map_err(|err| err.to_string()),
+            log.into_inner().join(" "),
+        )
+    }
+
     #[test]
     fn caches_are_asked_once_before_any_retry() {
-        let bases = ["a".to_owned(), "b".to_owned()];
-        let run = |answer: &dyn Fn(&str, bool) -> std::result::Result<u8, u16>| {
-            let mut asked = Vec::new();
-            let result = ask_each(&bases, |base, retrying| {
-                asked.push(format!("{base}{}", u8::from(retrying)));
-                answer(base, retrying).map_err(|code| io::Error::other(jdix_http::Status(code)))
-            });
-            (result.map_err(|err| err.to_string()), asked.join(" "))
-        };
         // Another cache has it, so nothing waits for the busy one.
-        let (result, asked) = run(&|base, _| if base == "b" { Ok(1) } else { Err(503) });
-        assert_eq!((result, asked.as_str()), (Ok(1), "a0 b0"));
-        // The busy one has it.
-        let (result, asked) = run(&|base, retrying| match (base, retrying) {
-            ("a", true) => Ok(1),
-            ("a", false) => Err(503),
-            _ => Err(404),
+        let (result, log) = ask_two(|base, _| if base == "b" { Ok(1) } else { Err((503, None)) });
+        assert_eq!((result, log.as_str()), (Ok(1), "a b"));
+        // The busy one has it. The other one's answer was final.
+        let (result, log) = ask_two(|base, n| match (base, n) {
+            ("a", 0) => Err((503, None)),
+            ("a", _) => Ok(1),
+            _ => Err((404, None)),
         });
-        assert_eq!((result, asked.as_str()), (Ok(1), "a0 b0 a1"));
-        // It stays busy, and that error is not reported as a missing file.
-        let (result, asked) = run(&|base, _| Err(if base == "a" { 429 } else { 404 }));
-        let busy = "HTTP status 429".to_owned();
-        assert_eq!((result, asked.as_str()), (Err(busy), "a0 b0 a1 b1"));
-        // Neither a missing file nor a refusal is worth another round.
-        let (_, asked) = run(&|_, _| Err(404));
-        assert_eq!(asked, "a0 b0");
-        let (_, asked) = run(&|_, _| Err(401));
-        assert_eq!(asked, "a0 b0");
+        assert_eq!((result, log.as_str()), (Ok(1), "a b 1 a"));
+        // Neither a missing file nor a refusal is asked for again.
+        for code in [401, 404] {
+            assert_eq!(ask_two(|_, _| Err((code, None))).1, "a b");
+        }
+    }
+
+    #[test]
+    fn a_busy_cache_gets_five_requests_in_all() {
+        let (result, log) = ask_two(|base, _| Err((if base == "a" { 429 } else { 404 }, None)));
+        // Its error is not reported as a missing file.
+        assert_eq!(result, Err("HTTP status 429".to_owned()));
+        assert_eq!(log, "a b 1 a 2 a 4 a 8 a");
+    }
+
+    #[test]
+    fn the_first_retry_after_of_a_cache_counts() {
+        let busy = |after| {
+            ask_two(move |base, n| match (base, n) {
+                ("a", 0) => Err((429, Some(after))),
+                ("a", _) => Ok(1),
+                _ => Err((404, None)),
+            })
+        };
+        assert_eq!(busy(60), (Ok(1), "a b 60 a".to_owned()));
+        assert_eq!(
+            busy(61),
+            (Err("HTTP status 429".to_owned()), "a b".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_retry_keeps_the_final_answers_of_other_caches() {
+        // `a` turns out not to have the file, but `b` refused to say.
+        let (result, log) = ask_two(|base, n| match (base, n) {
+            ("a", 0) => Err((503, None)),
+            ("a", _) => Err((404, None)),
+            _ => Err((401, None)),
+        });
+        assert_eq!(result, Err("HTTP status 401".to_owned()));
+        assert_eq!(log, "a b 1 a");
     }
 
     #[test]
