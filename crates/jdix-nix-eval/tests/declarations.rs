@@ -692,6 +692,137 @@ fn bare_nixpkgs_requires_a_matching_indirect_pin_without_a_ref() {
 }
 
 #[test]
+fn indirect_inputs_accept_the_flake_scheme_and_exact_attributes() {
+    for (reference, accepted, refused) in [
+        (
+            json!({}),
+            [
+                r#"lib.url = "nixpkgs";"#,
+                r#"lib.url = "flake:nixpkgs";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; };"#,
+            ],
+            [
+                r#"lib.url = "flake:other";"#,
+                r#"lib.url = "flake:nixpkgs/main";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "main"; };"#,
+                r#"lib = { type = "indirect"; id = "other"; };"#,
+                r#"lib = { type = "github"; id = "nixpkgs"; };"#,
+                r#"lib = { id = "nixpkgs"; };"#,
+            ],
+        ),
+        (
+            json!({"ref":"main"}),
+            [
+                r#"lib.url = "nixpkgs/main";"#,
+                r#"lib.url = "flake:nixpkgs/main";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "main"; };"#,
+            ],
+            [
+                r#"lib.url = "flake:nixpkgs";"#,
+                r#"lib.url = "flake:nixpkgs/other";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; };"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "other"; };"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; rev = "main"; };"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "main"; dir = "x"; };"#,
+            ],
+        ),
+    ] {
+        let mut lock = lock();
+        let node = &mut lock["nodes"]["helpers_2"];
+        node["original"] = json!({"type":"indirect", "id":"nixpkgs"});
+        for (key, value) in reference.as_object().unwrap() {
+            node["original"][key] = value.clone();
+        }
+        node["locked"]["owner"] = json!("NixOS");
+        node["locked"]["repo"] = json!("nixpkgs");
+        let text = lock.to_string();
+        for input in accepted {
+            assert_eq!(
+                reconcile(&flake(input), &text).expect(input),
+                resolve(&text).unwrap()
+            );
+        }
+        for input in refused {
+            assert!(reconcile(&flake(input), &text).is_err(), "{input}");
+        }
+    }
+    // The scheme belongs to indirect references only.
+    let direct = flake(r#"lib.url = "flake:github:demo/helpers";"#);
+    assert!(reconcile(&direct, &lock().to_string()).is_err());
+}
+
+#[test]
+fn every_supported_indirect_id_accepts_an_exact_ref_or_revision() {
+    for (id, owner, repo) in [
+        ("flake-parts", "hercules-ci", "flake-parts"),
+        ("flake-utils", "numtide", "flake-utils"),
+        ("hydra", "NixOS", "hydra"),
+        ("nixpkgs", "NixOS", "nixpkgs"),
+        ("systems", "nix-systems", "default"),
+    ] {
+        for (key, pin, other) in [("ref", "main", "other"), ("rev", REV, &"f".repeat(40))] {
+            let mut graph = lock();
+            let node = &mut graph["nodes"]["helpers_2"];
+            node["original"] = json!({"type":"indirect", "id":id, key:pin});
+            node["locked"]["owner"] = json!(owner);
+            node["locked"]["repo"] = json!(repo);
+            let text = graph.to_string();
+            let inputs = |pin: &str| {
+                [
+                    format!(r#"lib.url = "{id}/{pin}";"#),
+                    format!(r#"lib.url = "flake:{id}/{pin}";"#),
+                    format!(r#"lib = {{ type = "indirect"; id = "{id}"; {key} = "{pin}"; }};"#),
+                ]
+            };
+            for input in inputs(pin) {
+                assert_eq!(
+                    reconcile(&flake(&input), &text).expect(&input),
+                    resolve(&text).unwrap()
+                );
+                for (side, key, value) in [
+                    ("original", "id", "custom"),
+                    ("original", key, other),
+                    ("original", "dir", "sub"),
+                    ("locked", "type", "gitlab"),
+                    ("locked", "owner", "other"),
+                    ("locked", "repo", "other"),
+                    ("locked", "dir", "sub"),
+                    ("locked", "rev", &"0".repeat(40)),
+                ] {
+                    let mut bad = graph.clone();
+                    bad["nodes"]["helpers_2"][side][key] = json!(value);
+                    assert!(
+                        reconcile(&flake(&input), &bad.to_string()).is_err(),
+                        "{input} {side}.{key}"
+                    );
+                }
+            }
+            for input in inputs(other).into_iter().chain([
+                format!(r#"lib.url = "{id}";"#),
+                format!(r#"lib.url = "github:{owner}/{repo}/{pin}";"#),
+            ]) {
+                assert!(reconcile(&flake(&input), &text).is_err(), "{input}");
+            }
+            // A ref together with a revision cannot come from Nix.
+            graph["nodes"]["helpers_2"]["original"] =
+                json!({"type":"indirect", "id":id, "ref":"main", "rev":REV});
+            let both = [
+                format!(r#"lib.url = "{id}/main/{REV}";"#),
+                format!(
+                    r#"lib = {{ type = "indirect"; id = "{id}"; ref = "main"; rev = "{REV}"; }};"#
+                ),
+            ];
+            for input in both {
+                assert!(
+                    reconcile(&flake(&input), &graph.to_string()).is_err(),
+                    "{input}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn nixpkgs_shorthand_requires_the_exact_indirect_ref_and_official_forge_pin() {
     let input = |url: &str| flake(&format!(r#"lib.url = "{url}";"#));
     let root = input("nixpkgs/nixos-unstable");
@@ -705,7 +836,11 @@ fn nixpkgs_shorthand_requires_the_exact_indirect_ref_and_official_forge_pin() {
     for url in [
         "nixpkgs",
         "nixpkgs/stable",
-        "flake:nixpkgs/nixos-unstable",
+        "flake:nixpkgs",
+        "flake:nixpkgs/stable",
+        "flake:flake:nixpkgs/nixos-unstable",
+        "FLAKE:nixpkgs/nixos-unstable",
+        "flake:github:NixOS/nixpkgs/nixos-unstable",
         "github:NixOS/nixpkgs/nixos-unstable",
     ] {
         assert!(reconcile(&input(url), &text).is_err(), "{url}");

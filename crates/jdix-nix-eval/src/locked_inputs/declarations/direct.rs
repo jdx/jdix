@@ -47,6 +47,10 @@ pub(super) fn direct_matches(
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));
         }
+        // `flake:nixpkgs` is the full spelling of `nixpkgs`.
+        if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
+            return Ok(declared.strip_prefix("flake:").unwrap_or(declared) == url);
+        }
         let declared = match declared.split_once(':') {
             Some((forge, locator)) => format!("{forge}:{}", forge_locator(forge, locator)),
             None => declared.to_owned(),
@@ -55,7 +59,7 @@ pub(super) fn direct_matches(
             || forge_pin_query(&declared, url)
             || sourcehut_pin_query(&declared, url));
     }
-    forge_fields_match(declaration, original)
+    fields_match(declaration, original)
 }
 
 // Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL
@@ -81,10 +85,10 @@ fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<boo
 // direct_urls already validated the original against the resolved source.
 // Check the declaration against that original, so a branch cannot silently
 // become a revision or acquire an extra directory or fetch option.
-fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+fn fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
     if !matches!(
         original.get("type").and_then(|v| v.as_str()),
-        Some("github" | "gitlab" | "sourcehut")
+        Some("github" | "gitlab" | "sourcehut" | "indirect")
     ) {
         return Ok(false);
     }
@@ -94,11 +98,11 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     for (key, binding) in declaration {
         match key.as_str() {
             "flake" | "inputs" => continue,
-            "type" | "host" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
+            "type" | "host" | "id" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
             _ => return Err(unsupported("unsupported direct input option")),
         }
         let Expr::String(text) = value(binding)? else {
-            return Err(unsupported("non-literal forge input field"));
+            return Err(unsupported("non-literal input field"));
         };
         if original.get(key).and_then(|v| v.as_str()) != Some(text.as_ref()) {
             return Ok(false);
