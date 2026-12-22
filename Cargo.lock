@@ -2153,6 +2153,7 @@ dependencies = [
 name = "jdix-relocate"
 version = "1.1.0"
 dependencies = [
+ "crc32fast",
  "data-encoding",
  "exacl",
  "jdix-core",
@@ -2160,6 +2161,7 @@ dependencies = [
  "object",
  "proptest",
  "rustix",
+ "sha1",
  "sha2",
  "tempfile",
 ]

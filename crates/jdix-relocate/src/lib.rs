@@ -137,7 +137,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 24;
+pub const TRANSFORM_VERSION: u32 = 25;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -181,6 +181,8 @@ pub struct Report {
     pub ghc_pkg_db_files_changed: usize,
     /// OpenJDK `jimage` module archives (`lib/modules`).
     pub jimage_files_changed: usize,
+    /// PHP archives (`.phar`), with their checksums and valid signatures.
+    pub phar_files_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
@@ -289,6 +291,10 @@ impl Report {
 /// that relocates may be reached through one relative link to a file of its
 /// object, but not through other links, a linked cache or a linked
 /// `__pycache__`),
+/// the stub and uncompressed text files of PHP archives without a signature
+/// or signed with SHA-1, SHA-256 or SHA-512, whose checksums and signature are
+/// recorded again (a signature that did not match before is kept, so PHP
+/// still refuses the archive),
 /// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement

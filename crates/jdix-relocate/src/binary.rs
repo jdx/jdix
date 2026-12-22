@@ -2,6 +2,7 @@
 pub(crate) mod adhoc;
 mod archive;
 mod jimage;
+pub(crate) mod phar;
 pub(crate) mod python;
 pub(crate) mod zsh;
 
@@ -163,6 +164,10 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
     }
+    if let Some(changed) = phar::rewrite(bytes, paths)? {
+        report.phar_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     let text = !bytes.starts_with(b"\x7fELF") && !is_macho(bytes) && is_relocatable_text(bytes);
     if !paths.rewrite(bytes)? {
         return Ok(Rewritten::UNCHANGED);
@@ -312,7 +317,7 @@ fn tar_header(header: &[u8; 512]) -> bool {
 /// A store directory as long as `/nix/store` changes only those bytes, so
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Mach-O signatures and the checksums of
-/// ZIP and tar archives cover the bytes.
+/// ZIP, tar and PHP archives cover the bytes.
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
@@ -341,6 +346,13 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         && let Some(rewritten) = wordcode(bytes, paths, report)?
     {
         return Ok(rewritten);
+    }
+    // A PHP archive's checksums cover the bytes a rename changes.
+    if paths::next_reference(bytes, 0).is_some()
+        && let Some(changed) = phar::rewrite(bytes, paths)?
+    {
+        report.phar_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
     }
     if !paths.rewrite(bytes)? && !walked {
         return Ok(Rewritten::UNCHANGED);

@@ -461,6 +461,10 @@ impl CopyState {
         let archive = binary::checksummed_archive(size, |at, buffer| {
             std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
         })?;
+        // A changed PHP archive needs its whole content to be signed again.
+        let mut tail = [0; 8];
+        std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), &mut tail, size - 8)?;
+        let phar = binary::phar::ends_signed(&tail);
         let mut file = File::create_new(output)?;
         let mut hash = file_digest(executable);
         let renamed = rename_stream(&mut reader, &mut file, &mut hash, paths)?;
@@ -473,6 +477,12 @@ impl CopyState {
             }
             if wordcode {
                 return Err(too_large());
+            }
+            if phar {
+                return Err(unsupported(format!(
+                    "PHP archive with store references exceeds the {} MiB file limit",
+                    input_limit() >> 20
+                )));
             }
             binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
         }

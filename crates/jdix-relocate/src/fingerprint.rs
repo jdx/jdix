@@ -548,7 +548,7 @@ fn put_report(out: &mut Vec<u8>, report: &Report) {
     }
 }
 
-fn counts(report: &Report) -> [usize; 13] {
+fn counts(report: &Report) -> [usize; 14] {
     [
         report.text_files_changed,
         report.elf_files_changed,
@@ -562,6 +562,7 @@ fn counts(report: &Report) -> [usize; 13] {
         report.ghc_iface_files_changed,
         report.ghc_pkg_db_files_changed,
         report.jimage_files_changed,
+        report.phar_files_changed,
         report.links_changed,
     ]
 }
@@ -620,7 +621,7 @@ fn report(input: &mut Input<'_>) -> Option<Report> {
             tree_sha256,
         });
     }
-    let mut counts = [0; 13];
+    let mut counts = [0; 14];
     for count in &mut counts {
         *count = input.count()?;
     }
@@ -637,6 +638,7 @@ fn report(input: &mut Input<'_>) -> Option<Report> {
         report.ghc_iface_files_changed,
         report.ghc_pkg_db_files_changed,
         report.jimage_files_changed,
+        report.phar_files_changed,
         report.links_changed,
     ] = counts;
     let dangling = input.count()?;
