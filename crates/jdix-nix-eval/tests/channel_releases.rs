@@ -50,6 +50,10 @@ fn channel_declarations_match_only_the_corresponding_release() {
             "https://channels.nixos.org/nixos-25.05-small/nixexprs.tar.xz",
             "https://releases.nixos.org/nixos/25.05-small/nixos-25.05.813814.0123456789ab/nixexprs.tar.xz",
         ),
+        (
+            "https://channels.nixos.org/nixpkgs-25.05-darwin/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixpkgs/25.05-darwin/nixpkgs-darwin-25.05pre813816.0123456789ab/nixexprs.tar.xz",
+        ),
         // The older spelling redirects to the same channel.
         (
             "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.xz",
@@ -93,6 +97,36 @@ fn a_small_stable_channel_is_distinct_from_the_full_one() {
     assert!(!check(STABLE, &archive));
     assert!(!check(&small, ARCHIVE));
     assert!(!check(&small.replace("25.05", "25.11"), &archive));
+}
+
+#[test]
+fn a_darwin_release_repeats_the_series_of_its_channel() {
+    let channel = "https://channels.nixos.org/nixpkgs-25.05-darwin/nixexprs.tar.xz";
+    let release = "https://releases.nixos.org/nixpkgs/25.05-darwin/nixpkgs-darwin-25.05pre813816.0123456789ab/nixexprs.tar.xz";
+    assert!(nixos_release_path(release).is_some());
+    for bad in [
+        release.replace("25.05-darwin/", "25.11-darwin/"),
+        release.replace("25.05-darwin/", "25.05/"),
+        release.replace("25.05-darwin/", "25.05-small/"),
+        release.replace("25.05-darwin/", ""),
+        release.replace("nixpkgs-darwin-", "nixpkgs-"),
+        release.replace("nixpkgs/", "nixos/"),
+        release.replace("pre", "."),
+        release.replace("pre", "beta"),
+        release.replace("25.05", "25.06"),
+    ] {
+        assert_eq!(nixos_release_path(&bad), None, "{bad}");
+    }
+    let text = lock(channel, release).to_string();
+    reconcile(&flake(channel), &text).unwrap();
+    for other in [
+        channel.replace("25.05", "25.11"),
+        channel.replace("25.05-darwin", "unstable"),
+        STABLE.into(),
+    ] {
+        let text = lock(&other, release).to_string();
+        assert!(reconcile(&flake(&other), &text).is_err(), "{other}");
+    }
 }
 
 #[test]

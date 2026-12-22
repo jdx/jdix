@@ -5,7 +5,7 @@ use super::source::{revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
 
 /// Return the exact relative archive key of an official NixOS stable,
-/// NixOS unstable or nixpkgs unstable release URL. Moving channel URLs,
+/// NixOS unstable, nixpkgs unstable or Darwin release URL. Moving channel URLs,
 /// queries, fragments, encoded paths and other origins are rejected.
 ///
 /// This checks syntax only. Use a fixed HTTPS origin with no redirects,
@@ -36,6 +36,15 @@ fn release(url: &str) -> Option<Release<'_>> {
         ("nixos-unstable-small".to_owned(), v.split_once("pre")?)
     } else if let Some(v) = stem.strip_prefix("nixpkgs/nixpkgs-") {
         ("nixpkgs-unstable".to_owned(), v.split_once("pre")?)
+    } else if let Some(v) = stem.strip_prefix("nixpkgs/") {
+        // The Darwin channel of a stable series, which uses preBUILD too.
+        let (dir, release) = v.split_once('/')?;
+        let release = release.strip_prefix("nixpkgs-darwin-")?;
+        let (series, build) = release.split_once("pre")?;
+        if dir.strip_suffix("-darwin")? != series {
+            return None;
+        }
+        (format!("nixpkgs-{dir}"), (series, build))
     } else {
         let (dir, release) = stem.strip_prefix("nixos/")?.split_once('/')?;
         let series = dir.strip_suffix("-small").unwrap_or(dir);
