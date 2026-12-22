@@ -1,6 +1,10 @@
 use super::{FixedHash, Result, invalid};
 use crate::metadata::ALPHABET;
-use base64::prelude::*;
+use base64::{
+    alphabet,
+    engine::general_purpose::{GeneralPurpose, NO_PAD},
+    prelude::*,
+};
 
 impl FixedHash {
     /// The SRI form Nix's derivation JSON uses for a fixed output's hash.
@@ -86,6 +90,16 @@ impl FixedHash {
         }
     }
 
+    /// Like [`FixedHash::parse`], but reads Base64 as loosely as Nix 2.36.0
+    /// reads a derivation's `outputHash`. Newlines are skipped, the digest
+    /// ends at the first `=` whatever follows, and unused low bits of its last
+    /// character are ignored. Other hashes, such as a lock's `narHash`, should
+    /// use the strict form.
+    pub fn parse_output_hash(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
+        let canonical = canonical_base64(hash, algo);
+        Self::parse(canonical.as_deref().unwrap_or(hash), algo, mode)
+    }
+
     /// Parse outputHash, outputHashAlgo and outputHashMode for a fixed `out`.
     /// SHA-256 SRI with padded or unpadded Base64 may omit the algorithm.
     /// Base64, Nix base32 and lowercase hex require outputHashAlgo = `sha256`
@@ -104,6 +118,40 @@ impl FixedHash {
             _ => Err(invalid("unsupported output hash mode")),
         }
     }
+}
+
+/// The canonical SRI form of a loosely written Base64 hash, or `None` when
+/// `hash` is something else.
+fn canonical_base64(hash: &str, algo: Option<&str>) -> Option<String> {
+    let (name, text, sri) = if let Some((name, text)) = hash.split_once(':') {
+        (name, text, false)
+    } else if let Some((name, text)) = hash.split_once('-') {
+        (name, text, true)
+    } else {
+        (algo?, hash, false)
+    };
+    let len: usize = match name {
+        "sha256" => 32,
+        "sha512" => 64,
+        "sha1" => 20,
+        "md5" => 16,
+        _ => return None,
+    };
+    // Without a dash, the length of the whole text selects the encoding.
+    if !sri && text.len() != len.div_ceil(3) * 4 {
+        return None;
+    }
+    let digits: String = text
+        .chars()
+        .take_while(|&c| c != '=')
+        .filter(|&c| c != '\n')
+        .collect();
+    let engine = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        NO_PAD.with_decode_allow_trailing_bits(true),
+    );
+    let digest = engine.decode(digits).ok()?;
+    (digest.len() == len).then(|| format!("{name}-{}", BASE64_STANDARD.encode(digest)))
 }
 
 fn decode<const N: usize>(hash: &str, prefix: &str) -> Option<[u8; N]> {
@@ -464,5 +512,101 @@ mod tests {
         assert!(FixedHash::parse(sri, ALGO, None).is_err());
         assert!(FixedHash::parse_sha256(sri, None, None).is_err());
         assert!(FixedHash::parse(sri, algo, Some("text")).is_err());
+    }
+
+    // Every expectation comes from Nix 2.36.0, which was given the same
+    // endings as the `outputHash` of a derivation.
+    #[test]
+    fn output_hashes_read_base64_loosely() {
+        for (name, padding) in [("sha256", 1), ("sha512", 2), ("sha1", 1), ("md5", 2)] {
+            let len = match name {
+                "sha256" => 32,
+                "sha512" => 64,
+                "sha1" => 20,
+                _ => 16,
+            };
+            let bytes: Vec<u8> = (0..len).map(|i| i * 3 + 3).collect();
+            let sri = format!("{name}-{}", BASE64_STANDARD.encode(bytes));
+            let expected = FixedHash::parse(&sri, None, None).unwrap();
+            let digits = sri[name.len() + 1..].trim_end_matches('=');
+            let accepts = |hash: &str, algo| match FixedHash::parse_output_hash(hash, algo, None) {
+                Ok(actual) => {
+                    assert_eq!(actual, expected, "{hash:?}");
+                    true
+                }
+                Err(_) => false,
+            };
+
+            for end in [
+                "",
+                "=",
+                "==",
+                "===",
+                "=r",
+                "==r",
+                "=rr",
+                "=r=",
+                "=\n",
+                "\n",
+                "\n\n",
+                "=\nr",
+                "= ",
+                "=\t",
+                "=\r",
+                "=!",
+                "=-",
+                "=é",
+                "=AAAAAAAAAAAA",
+            ] {
+                let hash = format!("{name}-{digits}{end}");
+                assert!(accepts(&hash, None), "{hash:?}");
+                assert!(accepts(&hash, Some(name)), "{hash:?}");
+            }
+            for end in [
+                "r", "r=", "\nr", " ", "\t", "\r", "!", "A", "AAAA", "A=", "=:",
+            ] {
+                let hash = format!("{name}-{digits}{end}");
+                assert!(!accepts(&hash, None), "{hash:?}");
+            }
+
+            // Without a dash, the padded length has to be exact.
+            let (exact, other): (&[&str], &[&str]) = if padding == 1 {
+                (&["=", "\n"], &["", "==", "=r", "=\n", "\n\n", " ", "r"])
+            } else {
+                (
+                    &["==", "=r", "=\n", "\n\n", "= ", "=!"],
+                    &["", "=", "===", "==r", "\n", "\nr", " ", "r="],
+                )
+            };
+            for (ends, accepted) in [(exact, true), (other, false)] {
+                for end in ends {
+                    let bare = format!("{digits}{end}");
+                    assert_eq!(accepts(&bare, Some(name)), accepted, "{bare:?}");
+                    let typed = format!("{name}:{bare}");
+                    assert_eq!(accepts(&typed, None), accepted, "{typed:?}");
+                }
+            }
+            // A dash names the algorithm, unless a colon already has.
+            if padding == 2 {
+                assert!(accepts(&format!("{name}:{digits}=-"), None));
+                assert!(!accepts(&format!("{digits}=-"), Some(name)));
+            }
+
+            let (head, tail) = digits.split_at(10);
+            assert!(accepts(&format!("{name}-{head}\n{tail}"), None));
+            assert!(!accepts(&format!("{name}-{head} {tail}"), None));
+            assert!(!accepts(&format!("{name}-{head}={tail}"), None));
+            assert!(!accepts(&format!("{name}-={digits}"), None));
+            assert!(!accepts(&format!("\n{name}-{digits}"), None));
+            assert!(!accepts(&sri, Some("blake3")));
+
+            // Unused low bits of the last character do not count.
+            let last = digits.as_bytes()[digits.len() - 1] as char;
+            let next = (last as u8 + 1) as char;
+            let loose = format!("{name}-{}{next}=", &digits[..digits.len() - 1]);
+            assert!(accepts(&loose, None), "{loose}");
+            assert!(FixedHash::parse(&loose, None, None).is_err());
+            assert!(FixedHash::parse(&format!("{name}-{digits}=r"), None, None).is_err());
+        }
     }
 }

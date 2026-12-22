@@ -267,10 +267,35 @@ fn files(text: &str) -> Vec<(String, String)> {
     files
 }
 
+/// What the files say for a Go that does not know `//go:build` lines or
+/// patterns with `all:`.
+fn for_go(minor: u32, text: &str) -> String {
+    if minor >= 18 {
+        return text.to_owned();
+    }
+    let mut text = text.replace("//go:embed all:tree", "//go:embed tree");
+    for (build, plus) in [
+        ("ignore", "// +build ignore\n"),
+        ("linux && !linux", "// +build linux\n// +build !linux\n"),
+        (
+            "cgo && (darwin || !go1.5)",
+            "// +build cgo\n// +build darwin !go1.5\n",
+        ),
+    ] {
+        let line = format!("//go:build {build}\n");
+        text = text.replace(&line, &format!("{line}{plus}"));
+    }
+    text
+}
+
 /// The proxy's files by their path in it, and a `go.sum` for all of them.
 fn proxy() -> (BTreeMap<String, Vec<u8>>, String) {
+    proxy_for(25)
+}
+
+fn proxy_for(minor: u32) -> (BTreeMap<String, Vec<u8>>, String) {
     let mut modules = BTreeMap::<(String, String), Vec<(String, String)>>::new();
-    for (name, text) in files(MODULES) {
+    for (name, text) in files(&for_go(minor, MODULES)) {
         let (path, rest) = name.split_once('@').unwrap();
         let (version, _) = rest.split_once('/').unwrap();
         let module = (path.to_owned(), version.to_owned());
@@ -338,6 +363,10 @@ struct Case {
 
 impl Case {
     fn new(go_mod: &str) -> Self {
+        Self::with_go(25, go_mod)
+    }
+
+    fn with_go(minor: u32, go_mod: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let case = Self {
             dir,
@@ -349,17 +378,17 @@ impl Case {
                 dir: String::new(),
                 delete_vendor: false,
                 ignore_workspace: false,
-                go: Some(25),
+                go: Some(minor),
                 hooks: Vec::new(),
             },
             policy: approved(),
             requests: Vec::new(),
         };
-        for (name, text) in files(MAIN) {
+        for (name, text) in files(&for_go(minor, MAIN)) {
             case.write(&name, &text);
         }
         case.write("go.mod", &format!("module example.org/app\n{go_mod}"));
-        case.write("go.sum", &proxy().1);
+        case.write("go.sum", &proxy_for(minor).1);
         case
     }
 
@@ -374,7 +403,7 @@ impl Case {
     }
 
     fn vendor(&mut self) -> Result<BTreeMap<String, String>, String> {
-        let (proxy, _) = proxy();
+        let (proxy, _) = proxy_for(self.modules.go.unwrap_or(25));
         let out = self.dir.path().join("out");
         let _ = fs::remove_dir_all(&out);
         let requests = &mut self.requests;
@@ -441,12 +470,18 @@ fn cases() -> Vec<(&'static str, String)> {
 
 /// Compare with a real Go, which reads the same modules from files.
 #[test]
-#[ignore = "requires MISE_PKG_TEST_GO with the path of Go 1.21 or newer"]
+#[ignore = "requires MISE_PKG_TEST_GO with the path of Go 1.16 or newer"]
 fn vendors_what_go_vendors() {
     let go = std::env::var_os("MISE_PKG_TEST_GO").unwrap();
+    let version = std::process::Command::new(&go)
+        .args(["env", "GOVERSION"])
+        .env("GOTOOLCHAIN", "local")
+        .output();
+    let version = String::from_utf8(version.unwrap().stdout).unwrap();
+    let minor: u32 = version.split('.').nth(1).unwrap().trim().parse().unwrap();
     let shared = tempfile::tempdir().unwrap();
     let mut versions = BTreeMap::<String, String>::new();
-    for (path, bytes) in proxy().0 {
+    for (path, bytes) in proxy_for(minor).0 {
         let file = shared.path().join("proxy").join(&path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, bytes).unwrap();
@@ -461,24 +496,26 @@ fn vendors_what_go_vendors() {
         fs::write(file, list).unwrap();
     }
     let mut different = Vec::new();
-    let version = std::process::Command::new(&go)
-        .args(["env", "GOVERSION"])
-        .env("GOTOOLCHAIN", "local")
-        .output();
-    let version = String::from_utf8(version.unwrap().stdout).unwrap();
-    let minor: u32 = version.split('.').nth(1).unwrap().trim().parse().unwrap();
     for (name, go_mod) in cases() {
         let needs = match name {
             "tool" => 24,
             "ignore" => 25,
             _ => 22,
         };
-        // Go 1.21 has no newer language version to vendor for.
+        // Older ones have no newer language version to vendor for.
         if minor < needs && !matches!(name, "1.21" | "1.17" | "1.16" | "1.13" | "none") {
             continue;
         }
-        let mut case = Case::new(&go_mod);
-        case.modules.go = Some(minor);
+        // Refused, see below.
+        let refused = match minor {
+            16 => matches!(name, "1.21" | "1.17" | "none"),
+            17..=20 => name == "none",
+            _ => false,
+        };
+        if refused {
+            continue;
+        }
+        let mut case = Case::with_go(minor, &go_mod);
         let ours = case.vendor();
         let output = std::process::Command::new(&go)
             .args(["mod", "vendor"])
@@ -707,6 +744,24 @@ fn stops_where_go_or_the_builder_would() {
     case.modules.hooks.push("postPatch");
     assert!(case.vendor().is_ok());
 
+    let mut case = Case::with_go(16, &go_1_22().replace("go 1.22", "go 1.17"));
+    let stop = case.vendor().unwrap_err();
+    assert!(stop.starts_with("go.mod is for Go 1.17 or later"), "{stop}");
+    assert!(case.requests.is_empty());
+
+    let mut case = Case::with_go(20, REQUIRED);
+    let stop = case.vendor().unwrap_err();
+    assert_eq!(stop, "go.mod has no go directive");
+    assert!(case.requests.is_empty());
+    let old = go_1_22().replace("go 1.22", "go 1.16");
+    assert!(Case::with_go(16, &old).vendor().is_ok());
+    for (minor, stops) in [(16, true), (17, false)] {
+        let mut case = Case::with_go(minor, &old);
+        case.write("local/pkg/only.go", "//go:build ignore\n\npackage pkg\n");
+        let stop = "Go 1.16 needs a // +build line in example.org/local/pkg/only.go";
+        assert_eq!(case.vendor().err().as_deref(), stops.then_some(stop));
+    }
+
     let mut case = Case::new("go 1.22\n");
     for (name, _) in files(MAIN) {
         fs::remove_file(case.source().join(name)).unwrap();
@@ -840,8 +895,7 @@ mkdir -p vendor
 runHook postBuild
 ";
 
-fn parse_with(changes: &[(&str, &str)]) -> Result<GoModules, String> {
-    let install = "
+const INSTALL: &str = "
 runHook preInstall
 
 cp -r --reflink=auto vendor $out
@@ -853,6 +907,8 @@ fi
 
 runHook postInstall
 ";
+
+fn parse_with(changes: &[(&str, &str)]) -> Result<GoModules, String> {
     let configure = "
 runHook preConfigure
 export GOCACHE=$TMPDIR/go-cache
@@ -864,7 +920,7 @@ runHook postConfigure
     let mut env: BTreeMap<String, String> = [
         ("buildPhase", PACKAGE),
         ("configurePhase", configure),
-        ("installPhase", install),
+        ("installPhase", INSTALL),
         ("dontFixup", "1"),
         ("GO111MODULE", "on"),
         ("modRoot", "./"),
@@ -882,6 +938,91 @@ runHook postConfigure
     };
     let inputs = BTreeSet::from([Input::Source(SRC["/nix/store/".len()..].into())]);
     parse(&attrs, Method::Nar, &inputs, &BTreeMap::new())
+}
+
+#[test]
+fn go_1_16_ignores_go_build_lines() {
+    let only = "//go:build ignore\n\npackage a";
+    let both = "//go:build ignore\n// +build ignore\n\npackage a";
+    let plus = "//go:build linux\n// +build ignore\n\npackage a";
+    for (text, before, since) in [
+        (only, true, false),
+        (both, false, false),
+        (plus, false, true),
+    ] {
+        let can = |go| source::can_build(text.as_bytes(), go);
+        assert_eq!(
+            (can(Some(16)), can(Some(17)), can(None)),
+            (before, since, since)
+        );
+    }
+}
+
+/// The phases of each time, and none that mix two of them.
+#[test]
+fn recognizes_the_phases_of_older_nixpkgs() {
+    let both = |text: &str| {
+        text.replace(
+            "'vendorHash = null;'",
+            "'vendorHash = null;' or 'vendorSha256 = null;'",
+        )
+    };
+    let sha256 = |text: &str| text.replace("vendorHash", "vendorSha256");
+    let certificates = "export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE\n";
+    let build = PACKAGE.replace(certificates, "");
+    let start = build.find("if ((").unwrap();
+    let end = build.find("go mod vendor").unwrap();
+    let plain = format!("{}{}", &build[..start], &build[end..]);
+    let plain = plain.replace(" \"${goModVendorFlags[@]}\"", "");
+    let install = "
+runHook preInstall
+cp -r --reflink=auto vendor $out
+runHook postInstall
+";
+    let configure = "
+runHook preConfigure
+export GOCACHE=$TMPDIR/go-cache
+export GOPATH=\"$TMPDIR/go\"
+cd \"./\"
+runHook postConfigure
+";
+    let go = "/nix/store/33333333333333333333333333333333-go-1.16.13";
+    let builds = [&build, &both(&build), &sha256(&build), &sha256(&plain)];
+    let installs = [INSTALL, &both(INSTALL), install];
+    for (i, build) in builds.into_iter().enumerate() {
+        for (j, install) in installs.into_iter().enumerate() {
+            let result = parse_with(&[
+                ("buildPhase", build),
+                ("installPhase", install),
+                ("configurePhase", configure),
+                ("nativeBuildInputs", go),
+            ]);
+            match (i, j) {
+                (0, 0) | (1, 1) | (1..=3, 2) => {
+                    let modules = result.unwrap();
+                    assert_eq!((modules.dir.as_str(), modules.go), ("", Some(16)));
+                }
+                _ => assert!(result.unwrap_err().contains("installPhase"), "{i} {j}"),
+            }
+        }
+    }
+
+    let old = "/nix/store/33333333333333333333333333333333-go-1.15.15";
+    for (key, value, reason) in [
+        ("buildPhase", plain.as_str(), "buildPhase"),
+        ("buildPhase", &both(&plain), "buildPhase"),
+        ("nativeBuildInputs", old, "Go 1.15 is unsupported"),
+    ] {
+        let error = parse_with(&[(key, value)]).unwrap_err();
+        assert!(error.contains(reason), "{key}: {error}");
+    }
+    let older = |build: &str, go| {
+        let phases = [("buildPhase", build), ("installPhase", install)];
+        let error = parse_with(&[phases[0], phases[1], ("nativeBuildInputs", go)]);
+        error.unwrap_err()
+    };
+    assert!(older(&sha256(PACKAGE), go).contains("buildPhase"));
+    assert!(older(&sha256(&plain), "").contains("unknown version of Go"));
 }
 
 #[test]

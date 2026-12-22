@@ -75,17 +75,23 @@ impl<'a> Eval<'a> {
                 }
                 #[cfg(feature = "verified-sources")]
                 Expr::AbsolutePath(_) => Err(Error::InvalidSourcePath),
-                Expr::FilesystemRoot
-                | Expr::BlockedPath
-                | Expr::InterpolatedPath(_)
-                | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
+                Expr::FilesystemRoot | Expr::BlockedPath | Expr::InterpolatedPath(_) => {
+                    Err(Error::InvalidSourcePath)
+                }
+                Expr::FetchUrlPath => match self.find_file("nix/fetchurl.nix", env, depth)? {
+                    Some(value) => Ok(value),
+                    None => Err(Error::InvalidSourcePath),
+                },
                 // Nix serves <nix/...> from files built into the evaluator, so
                 // those names would resolve. Every other name fails catchably,
                 // because pure evaluation has no search path.
-                Expr::LookupPath(name) if name == "nix" || name.starts_with("nix/") => {
-                    Err(Error::Unsupported("search paths"))
-                }
-                Expr::LookupPath(name) => Err(Error::LookupPath(name.clone())),
+                Expr::LookupPath(name) => match self.find_file(name, env, depth)? {
+                    Some(value) => Ok(value),
+                    None if name == "nix" || name.starts_with("nix/") => {
+                        Err(Error::Unsupported("search paths"))
+                    }
+                    None => Err(Error::LookupPath(name.clone())),
+                },
                 Expr::CurrentPosition(Some(pos)) => self.position_value(pos),
                 Expr::CurrentPosition(None) => Ok(Head::Null),
                 Expr::Int(n) => Ok(Head::Int(*n)),
@@ -109,6 +115,11 @@ impl<'a> Eval<'a> {
                     right,
                     comparison,
                 } => {
+                    if let Some(value) =
+                        self.redefined_order(comparison, left, right, env, depth)?
+                    {
+                        return Ok(value);
+                    }
                     let lhs = self.evaluate(left, env, depth + 1)?;
                     let rhs = self.evaluate(right, env, depth + 1)?;
                     let result = match comparison {
@@ -192,14 +203,7 @@ impl<'a> Eval<'a> {
                     }
                     Ok(output.finish())
                 }
-                Expr::Arithmetic(first, rest) => {
-                    let mut value = self.evaluate(first, env, depth + 1)?;
-                    for (op, term) in rest {
-                        let right = self.evaluate(term, env, depth + 1)?;
-                        value = self.arithmetic(value, op, right, depth)?;
-                    }
-                    Ok(value)
-                }
+                Expr::Arithmetic(_, rest) => self.infix(expr, rest.len(), env, depth),
                 Expr::Not(value) => Ok(Head::Bool(!self.condition(value, env, depth)?)),
                 Expr::And(terms) | Expr::Or(terms) | Expr::Imply(terms) => {
                     // In a right-associated implication any false premise makes

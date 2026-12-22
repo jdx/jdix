@@ -614,6 +614,20 @@ fn fails_closed_on_unsupported_lockfiles() {
 
 #[test]
 fn plans_and_realizes_a_lockfile_from_a_fetched_source() {
+    realize_with_source(FETCHZIP_POST_FETCH);
+    // fetchzip as it was in nixpkgs from December 2020 to February 2021.
+    let old = FETCHZIP_POST_FETCH
+        .replace("chmod -R +w \"$unpackDir\"\n", "")
+        .replace("ls -A \"$unpackDir\"", "ls \"$unpackDir\"")
+        .replace("&& ls -A)", "&& echo *)")
+        .replace(
+            "\n\nchmod 755 \"$out\"\n",
+            "chmod -R a-w \"$out\"\nchmod u+w \"$out\"\n",
+        );
+    realize_with_source(&old);
+}
+
+fn realize_with_source(fetchzip: &str) {
     let source: Files = vec![("package-lock.json".into(), lock())];
     let (source_hash, source_sri) = sri(&source);
     let source_out = FixedOutput::from_hash("source", source_hash).unwrap().path;
@@ -641,7 +655,7 @@ fn plans_and_realizes_a_lockfile_from_a_fetched_source() {
         "structuredAttrs": {
             "urls": [archive_url],
             "downloadToTemp": true,
-            "postFetch": FETCHZIP_POST_FETCH,
+            "postFetch": fetchzip,
             "outputHashMode": "recursive",
         },
     });

@@ -34,6 +34,7 @@ use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
@@ -409,11 +410,11 @@ fn parse(
         // Its shell writes a tab with `unistr` since 3.50, and blobs with a
         // lowercase x since 3.53.
         let sqlite = store_names(&tools).find_map(|name| name.strip_prefix("sqlite-"));
-        let older = |than| sqlite.is_some_and(|version| before(version, than));
-        if sqlite.is_none()
-            || older([3, 50, 0])
-            || !fixup.contains(UPPERCASE_BLOBS) && !older([3, 53, 0])
-        {
+        let minor = sqlite.and_then(|version| {
+            let mut parts = version.strip_prefix("3.")?.split('.');
+            parts.next()?.parse::<u32>().ok()
+        });
+        if minor.is_none_or(|minor| minor < 50 || minor >= 53 && !fixup.contains(UPPERCASE_BLOBS)) {
             return Err(format!(
                 "fetchPnpmDeps with a dump by sqlite {}",
                 sqlite.unwrap_or("of an unknown version")
@@ -635,14 +636,35 @@ fn package_id<'k>(
     key: &'k str,
     packages: Option<&BTreeMap<String, Yaml>>,
 ) -> Result<&'k str, LockError> {
-    let ends = key.match_indices('(').map(|(at, _)| at).chain([key.len()]);
-    let mut ids = ends
-        .map(|end| &key[..end])
-        .filter(|id| packages.is_some_and(|packages| packages.contains_key(*id)));
-    match (ids.next(), ids.next()) {
-        (Some(id), None) => Ok(id),
-        (Some(_), Some(_)) => Err(BadLock(format!("two packages for {key:?}"))),
-        (None, _) => {
+    let mut found = None;
+    // A key that starts with an ID sorts after it, and so does all between the
+    // two, which starts with the ID too. So each step can go on with the start
+    // that the key shares with the one before it, instead of trying each `(`.
+    let mut end = Bound::Included(key);
+    while let Some((id, _)) = packages.and_then(|packages| {
+        packages
+            .range::<str, _>((Bound::Unbounded, end))
+            .next_back()
+    }) {
+        let shared = key
+            .char_indices()
+            .zip(id.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(key.len().min(id.len()), |((at, _), _)| at);
+        if shared < id.len() {
+            end = Bound::Included(&key[..shared]);
+            continue;
+        }
+        if matches!(key.as_bytes().get(shared), None | Some(b'('))
+            && found.replace(&key[..shared]).is_some()
+        {
+            return Err(BadLock(format!("two packages for {key:?}")));
+        }
+        end = Bound::Excluded(&key[..shared]);
+    }
+    match found {
+        Some(id) => Ok(id),
+        None => {
             let id = key.split('(').next().unwrap_or_default();
             Err(BadLock(format!("no package {id:?}")))
         }
@@ -674,7 +696,9 @@ fn is_directory(id: &str, package: &Yaml) -> bool {
     id.contains("@file:") && kind.and_then(Yaml::text) == Some("directory")
 }
 
-/// Whether pnpm prepares a tarball from this URL as it does a Git repository.
+/// Whether pnpm prepares a tarball from this URL as it does a Git repository,
+/// also for a package that is named like one from a registry. pnpm 9 to 11 then
+/// store only the files that the package would publish, or refuse it (10.34.10).
 /// Other spellings of these hosts are taken for them too.
 fn is_git_host(url: &str) -> bool {
     let authority = url.strip_prefix("https://").unwrap_or(url);
@@ -1740,6 +1764,50 @@ mod tests {
         };
         let inputs = BTreeSet::from([Input::Source(SRC.into())]);
         parse(&attrs, version, "", Method::Nar, &inputs, &BTreeMap::new())
+    }
+
+    #[test]
+    fn finds_the_package_of_a_snapshot() {
+        let url = "a@https://b.example/(x)/a(1).tgz";
+        let with_peer = format!("{url}(b@1)");
+        let keys = [
+            "a@1.0.0",
+            "a@1.0.0-é",
+            "a@1",
+            "ab@1.0.0",
+            "b@1",
+            "b@1(c@1)",
+            url,
+        ];
+        let packages = keys.map(|key| (key.to_owned(), Yaml::Text(String::new())));
+        let packages = BTreeMap::from(packages);
+        let find = |key| {
+            package_id(key, Some(&packages)).map_err(|error| match error {
+                BadLock(error) | UnsupportedLock(error) => error,
+            })
+        };
+        for (key, id) in [
+            ("a@1.0.0", "a@1.0.0"),
+            ("a@1.0.0(b@1)(c@2(d@3))", "a@1.0.0"),
+            ("a@1.0.0-é(b@1)", "a@1.0.0-é"),
+            ("a@1(z@1)", "a@1"),
+            (url, url),
+            (with_peer.as_str(), url),
+        ] {
+            assert_eq!(find(key).unwrap(), id, "{key}");
+        }
+        for (key, reason) in [
+            ("a@1.0.0-è(b@1)", "no package \"a@1.0.0-è\""),
+            ("a@1.0", "no package \"a@1.0\""),
+            ("a", "no package \"a\""),
+            ("b@1(c@1)(d@1)", "two packages for \"b@1(c@1)(d@1)\""),
+        ] {
+            assert_eq!(find(key).unwrap_err(), reason);
+        }
+        // This takes two steps, not one for each `(`.
+        let many = format!("a@1.0.0{}", "(".repeat(8 << 20));
+        assert_eq!(find(&many).unwrap(), "a@1.0.0");
+        assert!(package_id("a@1", None).is_err());
     }
 
     fn tar(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {

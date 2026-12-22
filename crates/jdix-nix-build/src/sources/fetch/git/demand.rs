@@ -92,7 +92,7 @@ impl FetchedSources {
                 installable,
                 git,
                 send,
-                |trees, _| {
+                |held| {
                     verified::resolve_installable_at_with_sources(
                         &self.lock,
                         root,
@@ -101,7 +101,7 @@ impl FetchedSources {
                         system,
                         installable,
                         SourceOptions {
-                            fetch_trees: trees,
+                            fetch_trees: held.trees,
                             ..Default::default()
                         },
                     )

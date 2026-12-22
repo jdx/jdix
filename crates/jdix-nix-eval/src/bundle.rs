@@ -18,6 +18,13 @@ pub(crate) const MAX_PATH: usize = 512;
 struct Source<'a> {
     bytes: &'a [u8],
     expr: OnceCell<Result<Expr>>,
+    // Set when this file is imported as a large module. Files with the same
+    // bytes hold the same cell.
+    #[cfg(feature = "verified-sources")]
+    large: OnceCell<Rc<OnceCell<parse::large::Module>>>,
+    // A large import whose text no readFile has paid for.
+    #[cfg(feature = "verified-sources")]
+    unread: std::cell::Cell<bool>,
 }
 
 // A slot is local to this arena. It is never a lock label or a path
@@ -32,6 +39,11 @@ impl TreeId {
     #[cfg(feature = "verified-sources")]
     pub(crate) const fn archive(index: usize) -> Self {
         Self(index)
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(crate) const fn index(self) -> usize {
+        self.0
     }
 }
 
@@ -81,8 +93,6 @@ pub(crate) struct Bundle<'a> {
     archive: Option<archive::Archives<'a>>,
     #[cfg(feature = "verified-sources")]
     local: Option<local::LocalDir>,
-    #[cfg(feature = "verified-sources")]
-    pub(crate) ancestor_alias: Option<String>,
     trees: Vec<Tree<'a>>,
     remaining_files: usize,
     remaining_bytes: usize,
@@ -96,8 +106,6 @@ impl<'a> Bundle<'a> {
             archive: None,
             #[cfg(feature = "verified-sources")]
             local: None,
-            #[cfg(feature = "verified-sources")]
-            ancestor_alias: None,
             trees: Vec::new(),
             remaining_files: MAX_FILES,
             remaining_bytes: parse::MAX_SOURCE,
@@ -118,7 +126,6 @@ impl<'a> Bundle<'a> {
         let bundle = Self {
             archive: None,
             local: Some(local),
-            ancestor_alias: None,
             trees: Vec::new(),
             remaining_files: limits.files,
             remaining_bytes: limits.bytes,
@@ -175,6 +182,10 @@ impl<'a> Bundle<'a> {
                 Source {
                     bytes: text.as_bytes(),
                     expr: OnceCell::new(),
+                    #[cfg(feature = "verified-sources")]
+                    large: OnceCell::new(),
+                    #[cfg(feature = "verified-sources")]
+                    unread: std::cell::Cell::new(false),
                 },
             );
         }
@@ -222,6 +233,12 @@ impl<'a> Bundle<'a> {
     }
 
     pub(crate) fn load(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr)> {
+        self.load_sized(tree, path)
+            .map(|(name, expr, _)| (name, expr))
+    }
+
+    /// Like `load`, with the length of the module's source text.
+    pub(crate) fn load_sized(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr, usize)> {
         #[cfg(feature = "verified-sources")]
         if let Some(local) = &self.local {
             if tree != ROOT_TREE {
@@ -234,7 +251,8 @@ impl<'a> Bundle<'a> {
             let (name, source) = archive.get(tree, path, true)?;
             // Positions name the file by its logical store path.
             let file = format!("{}/{name}", archive.root(tree)?);
-            return Ok((name, source.parse(tree, name, &file, &self.state)?));
+            let expr = source.parse(tree, name, &file, &self.state)?;
+            return Ok((name, expr, source.bytes.len()));
         }
         let index = self.trees.get(tree.0).ok_or(Error::InvalidSourcePath)?;
         let default;
@@ -250,7 +268,8 @@ impl<'a> Bundle<'a> {
             .files
             .get_key_value(path)
             .ok_or_else(|| Error::MissingSource(path.to_owned()))?;
-        Ok((name, source.parse(tree, name, name, &self.state)?))
+        let expr = source.parse(tree, name, name, &self.state)?;
+        Ok((name, expr, source.bytes.len()))
     }
 }
 
@@ -272,6 +291,10 @@ impl Source<'_> {
                 };
                 let text = std::str::from_utf8(self.bytes)
                     .map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
+                #[cfg(feature = "verified-sources")]
+                if let Some(module) = self.large.get() {
+                    return parse::large::parse(text, origin, file, &state.order, module);
+                }
                 parse::parse_module(text, Some(origin), state, Some(file))
             })
             .as_ref()
@@ -485,6 +508,36 @@ impl SourcePath {
             prefix_len: 0,
             tail,
         })
+    }
+
+    /// The target relative to the directory of the file naming it, in normal
+    /// form. Nix 2.36 locks a path literal in a flake's inputs this way.
+    pub(crate) fn relative_to_importer(&self) -> String {
+        let (_, target) = self.target();
+        let split = |path: &str| -> Vec<String> {
+            let parts = path.split('/').filter(|part| !part.is_empty());
+            parts.map(str::to_owned).collect()
+        };
+        let mut from = split(&self.importer.path);
+        from.pop();
+        let to = split(&target);
+        let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        let mut path = vec!["..".to_owned(); from.len() - shared];
+        path.extend_from_slice(&to[shared..]);
+        if path.is_empty() {
+            return ".".into();
+        }
+        path.join("/")
+    }
+
+    /// The module file that `origin` names.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn module(origin: Rc<Origin>) -> Self {
+        Self {
+            prefix_len: origin.path.len(),
+            importer: origin,
+            tail: String::new(),
+        }
     }
 
     pub(crate) fn target_len(&self) -> usize {

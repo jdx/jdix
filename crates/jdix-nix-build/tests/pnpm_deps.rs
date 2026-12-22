@@ -957,6 +957,7 @@ fn refuses_databases_of_pnpm_11_without_a_known_text() {
         drv["env"][key] = json!(value.replace(from, to));
         drv
     };
+    let sqlite = |name: &str| edit(4, "nativeBuildInputs", "sqlite-3.53.3-bin", name);
     let sed = "sed -i \"s/,x'/,X'/g\" \"$storePath/v11/index.db.sql\"";
     for (drv, reason) in [
         // Without a dump the store has the database itself.
@@ -983,6 +984,12 @@ fn refuses_databases_of_pnpm_11_without_a_known_text() {
             edit(4, "nativeBuildInputs", SQLITE, ""),
             "a dump by sqlite of an unknown version",
         ),
+        (sqlite("sqlite-3"), "a dump by sqlite 3"),
+        (sqlite("sqlite-abc"), "a dump by sqlite abc"),
+        (sqlite("sqlite-2.8.17"), "a dump by sqlite 2.8.17"),
+        (sqlite("sqlite-3.x.1"), "a dump by sqlite 3.x.1"),
+        (sqlite("sqlite-3.49.2"), "a dump by sqlite 3.49.2"),
+        (sqlite("sqlite-4.60.0"), "a dump by sqlite 4.60.0"),
         (
             edit(
                 4,

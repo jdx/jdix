@@ -435,6 +435,10 @@ impl Root {
                 }
             }
         };
+        // Composer also writes a `.bat` file for each binary then.
+        if nested("config", "bin-compat").is_some_and(|value| value.as_str() == Some("full")) {
+            return Err(UnsupportedLock("has bin-compat full".into()));
+        }
         if json.get("target-dir").is_some() {
             return Err(UnsupportedLock("has a target-dir".into()));
         }
@@ -795,12 +799,18 @@ impl Entry {
         let invalid = |what: &str| BadLock(format!("{}: {what}", package.name));
         let name = package.name.to_lowercase();
         let pretty_version = &package.version;
-        let version = normalize_package(pretty_version).ok_or_else(|| {
-            UnsupportedLock(format!(
-                "has version {pretty_version:?} of {}",
-                package.name
-            ))
-        })?;
+        let unsupported =
+            |version: &str| UnsupportedLock(format!("has version {version:?} of {}", package.name));
+        let version =
+            normalize_package(pretty_version).ok_or_else(|| unsupported(pretty_version))?;
+        // Composer prefers the normalized version of a lockfile that has one, unless
+        // it is the one with which Composer 1 marked a default branch.
+        let given = entry.get("version_normalized").and_then(Value::as_str);
+        let version = match given.filter(|given| *given != "9999999-dev") {
+            Some(given) if normalize_package(given).as_deref() == Some(given) => given.to_owned(),
+            Some(given) => return Err(unsupported(given)),
+            None => version,
+        };
         if entry.get("target-dir").is_some() {
             return Err(UnsupportedLock(format!(
                 "has a target-dir of {}",

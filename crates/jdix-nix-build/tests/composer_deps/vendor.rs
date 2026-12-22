@@ -332,11 +332,10 @@ fn vendor_hash(dev: bool) -> FixedHash {
     } else {
         (INSTALLED_JSON.into(), INSTALLED_PHP.into())
     };
-    vendor_output(VENDOR_LOCK, json, php, dev)
+    vendor_hash_of(VENDOR_LOCK, json, php, dev)
 }
 
-/// The hash of the output with these records of the packages.
-fn vendor_output(lock: &str, json: String, php: String, dev: bool) -> FixedHash {
+fn vendor_hash_of(lock: &str, json: String, php: String, dev: bool) -> FixedHash {
     use Node::{Dir, Executable, File, Text};
     let one = Dir(vec![
         ("bin", Dir(vec![("run", Executable("run"))])),
@@ -479,13 +478,52 @@ fn records_branches_and_their_aliases() {
             ("1.0.0.0-beta2", "5.2.9999999.9999999-dev"),
         ],
     );
-    let drv = vendor(vendor_output(&lock, json, php, false));
+    let drv = vendor(vendor_hash_of(&lock, json, php, false));
     let dirs = Dirs::new();
     let inputs = dirs.source(
         &[("composer.json", PROJECT), ("composer.lock", &lock)],
         None,
     );
     dirs.realize(&drv, &inputs, vendor_get).unwrap();
+}
+
+/// Composer writes the normalized version of a lockfile that has one.
+#[test]
+fn keeps_the_normalized_versions_of_a_lockfile() {
+    let version = r#""version": "1.0.0-beta.2""#;
+    let lock = |normalized: &str| {
+        let both = format!(r#"{version}, "version_normalized": {normalized}"#);
+        assert!(VENDOR_LOCK.contains(version));
+        VENDOR_LOCK.replace(version, &both)
+    };
+    let realize = |lock: &str, written: &str| {
+        let written = |text: &str| text.replace("1.0.0.0-beta2", written);
+        let (json, php) = (written(INSTALLED_JSON), written(INSTALLED_PHP));
+        let dirs = Dirs::new();
+        let files = [("composer.json", PROJECT), ("composer.lock", lock)];
+        let inputs = dirs.source(&files, None);
+        let drv = vendor(vendor_hash_of(lock, json, php, false));
+        dirs.realize(&drv, &inputs, vendor_get).map(|_| ())
+    };
+    for (normalized, written) in [
+        (r#""1.0.0.0-patch1""#, "1.0.0.0-patch1"),
+        (r#""1.0.0.0-beta2""#, "1.0.0.0-beta2"),
+        // Composer normalizes the version again.
+        (r#""9999999-dev""#, "1.0.0.0-beta2"),
+        ("1", "1.0.0.0-beta2"),
+        (r#""dev-main""#, "dev-main"),
+        (r#""1.0.0.0-dev""#, "1.0.0.0-dev"),
+    ] {
+        realize(&lock(normalized), written).unwrap();
+    }
+    for normalized in ["1.0", "1.x-dev", "main", ""] {
+        let error = realize(&lock(&format!("{normalized:?}")), "").unwrap_err();
+        let reason = format!("has version {normalized:?} of acme/meta");
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(&reason)),
+            "{error}"
+        );
+    }
 }
 
 /// A project and packages with each kind of autoload rule and binary.
@@ -650,6 +688,12 @@ fn fails_closed_on_projects_that_composer_installs_otherwise() {
             r#""type": "project""#,
             r#""config": {"bin-dir": "~/bin"}"#,
             "unusual bin-dir",
+        ),
+        (
+            &drv,
+            r#""type": "project""#,
+            r#""config": {"bin-compat": "full"}"#,
+            "bin-compat full",
         ),
         (
             &drv,

@@ -1116,6 +1116,15 @@ fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
         let error = error.err().unwrap().to_string();
         assert!(error.contains("is not a commit ID"), "{error}");
     }
+    // Nor does the ID of its tag object, although that leads to one commit.
+    let without_hash = |oid: &Oid| {
+        let mut send = |request: &Request<'_>| server.respond(request);
+        super::fetch_fixed(&mut send, URL, &hex::encode(oid), true, None, limits, drv)
+    };
+    let archive = without_hash(&commit).unwrap();
+    assert_eq!(archive.nar().unwrap(), expected);
+    let error = without_hash(&annotated).err().unwrap().to_string();
+    assert!(error.contains("git rev is not a commit"), "{error}");
 
     // Missing refs and NAR hash mismatches fail closed with BuildError::Fixed.
     let mut send = |request: &Request<'_>| server.respond(request);

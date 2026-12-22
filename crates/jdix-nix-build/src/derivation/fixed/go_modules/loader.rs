@@ -126,6 +126,8 @@ pub(super) struct Loader<'a, 'b> {
     source: &'a Path,
     /// The main module's directory in the source.
     dir: &'a str,
+    /// The minor version of Go 1, if it is known.
+    go: Option<u32>,
     /// The version of every module that can have packages, by its path.
     selected: BTreeMap<String, String>,
     downloads: Downloads<'a, 'b>,
@@ -164,6 +166,18 @@ impl<'a, 'b> Loader<'a, 'b> {
                 format!("go.mod requires go >= {go}, but the builder has Go 1.{minor}").into(),
             );
         }
+        // Go 1.16 does not know what Go 1.17 changed, and goes on.
+        if modules.go.is_some_and(|minor| minor < 17) && main.at_least(17) {
+            return Err(
+                "go.mod is for Go 1.17 or later, but the builder has an older one"
+                    .to_owned()
+                    .into(),
+            );
+        }
+        // Go before 1.21 chooses a version itself, not always the same one.
+        if modules.go.is_some_and(|minor| minor < 21) && main.go.is_none() {
+            return Err("go.mod has no go directive".to_owned().into());
+        }
         if !modules.ignore_workspace {
             refuse_workspace(source, dir)?;
         }
@@ -190,6 +204,7 @@ impl<'a, 'b> Loader<'a, 'b> {
             main_tree,
             source,
             dir,
+            go: modules.go,
             selected: BTreeMap::new(),
             downloads: Downloads {
                 policy,
@@ -323,6 +338,7 @@ impl<'a, 'b> Loader<'a, 'b> {
 
     /// Every package the main module needs, by its import path.
     pub(super) fn packages(&mut self) -> Result<BTreeMap<String, Package>, Stop> {
+        let go = self.go;
         let mut packages = BTreeMap::new();
         let mut queue = self.main_packages()?;
         queue.extend(self.main.tool.iter().cloned());
@@ -335,7 +351,7 @@ impl<'a, 'b> Loader<'a, 'b> {
                 continue;
             };
             let tree = self.tree(package.module.as_deref())?;
-            let imports = scan(&tree, &package.dir)?
+            let imports = scan(&tree, &package.dir, go)?
                 .ok_or_else(|| format!("the package {path} has no Go files that can be built"))?;
             queue.extend(imports.package);
             if package.module.is_none() {
@@ -353,7 +369,7 @@ impl<'a, 'b> Loader<'a, 'b> {
         let mut packages = Vec::new();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
-            if scan(tree, &dir)?.is_some() {
+            if scan(tree, &dir, self.go)?.is_some() {
                 packages.push(join(&self.main_path, &dir));
             }
             if dir == "vendor" || dir.ends_with("/vendor") {
@@ -505,7 +521,7 @@ struct Imports {
 
 /// The imports of all Go files in `dir` that some choice of tags builds, or
 /// `None` if there is no such file.
-fn scan(tree: &Tree, dir: &str) -> Result<Option<Imports>, Stop> {
+fn scan(tree: &Tree, dir: &str, go: Option<u32>) -> Result<Option<Imports>, Stop> {
     let mut imports = None;
     for (name, kind) in tree.list(dir)?.unwrap_or_default() {
         let path = join(dir, &name);
@@ -516,7 +532,7 @@ fn scan(tree: &Tree, dir: &str) -> Result<Option<Imports>, Stop> {
         let text = tree.read(&path)?;
         let header = source::header(&text);
         let header = header.map_err(|source::Binary| format!("{path} has a NUL byte"))?;
-        if !source::can_build(&text) {
+        if !source::can_build(&text, go) {
             continue;
         }
         let imports: &mut Imports = imports.get_or_insert_default();

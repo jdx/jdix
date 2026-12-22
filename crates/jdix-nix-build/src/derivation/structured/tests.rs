@@ -157,6 +157,7 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, &outs(), true);
     for falsy in [
         json!({"requiredSystemFeatures": [], "passAsFile": null, "__darwinAllowLocalNetworking": false}),
+        json!({"requiredSystemFeatures": ["big-parallel", "benchmark", "nixos-test", "big-parallel"]}),
         json!({"__noChroot": false}),
         json!({"__combine": true, "__formatsOf": "pdftex"}),
         json!({"exportReferencesGraph": {}, "unsafeDiscardReferences": {}, "impureEnvVars": []}),
@@ -184,6 +185,31 @@ fn validation_rejects_attributes_with_unsupported_effects() {
             true,
         ),
         (json!({"requiredSystemFeatures": ["kvm"]}), true),
+        (
+            json!({"requiredSystemFeatures": ["big-parallel", "kvm"]}),
+            true,
+        ),
+        (json!({"requiredSystemFeatures": ["uid-range"]}), true),
+        (json!({"requiredSystemFeatures": ["recursive-nix"]}), true),
+        (
+            json!({"requiredSystemFeatures": ["gccarch-x86-64-v3"]}),
+            true,
+        ),
+        (json!({"requiredSystemFeatures": ["Big-Parallel"]}), true),
+        // One name each: Nix splits only the variable.
+        (
+            json!({"requiredSystemFeatures": ["big-parallel benchmark"]}),
+            true,
+        ),
+        (json!({"requiredSystemFeatures": [""]}), true),
+        // Nix 2.36 cannot even evaluate these.
+        (json!({"requiredSystemFeatures": "big-parallel"}), false),
+        (json!({"requiredSystemFeatures": null}), false),
+        (
+            json!({"requiredSystemFeatures": ["big-parallel", 1]}),
+            false,
+        ),
+        (json!({"requiredSystemFeatures": [["big-parallel"]]}), false),
         (json!({"unsafeDiscardReferences": {"out": true}}), true),
         (json!({"impureEnvVars": ["HOME"]}), true),
         (json!({"outputHash": "sha256-x"}), true),

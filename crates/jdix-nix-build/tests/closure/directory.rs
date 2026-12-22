@@ -1,6 +1,9 @@
-use super::{BUSYBOX, BuildCache, Dirs, FakeCache, OUT, PlanOptions, base, no_upstream, populate};
+use super::{
+    BUSYBOX, BuildCache, Dirs, FakeCache, Node, OUT, PlanOptions, base, no_upstream, populate,
+};
+use jdix_store::source::Entry;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 #[test]
 fn directory_snapshot_keeps_logical_paths_and_rechecks_verbatim_bytes() {
@@ -17,6 +20,14 @@ fn directory_snapshot_keeps_logical_paths_and_rechecks_verbatim_bytes() {
         snapshot.index().unwrap().file("bin/hello").unwrap(),
         expected.as_bytes()
     );
+    // Evaluation can also read the other objects of the runtime closure.
+    let closure = snapshot.closure().unwrap();
+    let object = closure.object(OUT).unwrap();
+    assert_eq!(object.nar_hash, snapshot.index().unwrap().nix_nar_hash());
+    assert_eq!(Some(&object.references), snapshot.references());
+    let busybox = closure.object(BUSYBOX).unwrap();
+    assert_eq!(busybox.path, dirs.store.join(base(BUSYBOX)));
+    assert!(closure.object("/nix/store/unrelated").is_none());
     let file = dirs.store.join(base(OUT)).join("bin/hello");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&file, b"changed").unwrap();
@@ -25,6 +36,44 @@ fn directory_snapshot_keeps_logical_paths_and_rechecks_verbatim_bytes() {
         snapshot.index().unwrap().file("bin/hello").unwrap(),
         expected.as_bytes()
     );
+}
+
+#[test]
+fn a_captured_output_may_hold_more_link_text_than_an_input_and_is_still_checked() {
+    // An input may hold 8 MiB. Nothing copies the targets of an output.
+    const LINKS: usize = 2100;
+    let target = |i: usize| format!("{i:04}{}", "/x".repeat(2000));
+    // The fixture takes static names and targets.
+    let link = |i: usize| -> (&'static str, Node) {
+        (format!("{i:04}").leak(), Node::Link(target(i).leak()))
+    };
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"#!/not/executed\n", &[BUSYBOX]);
+    cache.add(OUT, Node::Dir((0..LINKS).map(link).collect()), &[]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan(&cache).unwrap();
+    let capture = || plan.execute_source_trusted(&mut BuildCache::default(), no_upstream);
+    let snapshot = capture().unwrap();
+    let last = || {
+        let source = snapshot.index().unwrap();
+        let (_, entry) = source.resolve_metered("2099", false, |_| Ok(())).unwrap();
+        assert_eq!(
+            entry,
+            Entry::Symlink {
+                target: target(2099).as_bytes()
+            }
+        );
+    };
+    last();
+    let out = dirs.store.join(base(OUT));
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = out.join("2099");
+    fs::remove_file(&link).unwrap();
+    // The same length, so only the digest can tell.
+    symlink(target(2098), &link).unwrap();
+    let error = capture().err().unwrap().to_string();
+    assert!(error.contains("hash mismatch"), "{error}");
+    last();
 }
 
 #[test]
