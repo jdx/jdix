@@ -1,8 +1,9 @@
 //! Read authority for a single, independently realised derivation output.
 use super::{FlakeClosure, References};
+use crate::archive::{Limits, on_worker_with as on_worker};
 use crate::{Error, Result};
 use jdix_store::source::{ClosureFiles, LargeSource};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 /// A file or directory output a caller has independently authenticated for evaluation.
 /// A bare store path, or even an identical output from a different derivation,
@@ -77,6 +78,61 @@ impl<'a> ImportedOutput<'a> {
         self.closure = Some(closure);
         Ok(self)
     }
+}
+
+/// Supplies derivation outputs to an evaluation that is waiting for them.
+///
+/// Called on the thread that started the evaluation, once for each output
+/// it reads that [super::SourceOptions::imports] does not hold. `producer`
+/// is the graph that [super::EvaluationStep::NeedsOutput] would report at
+/// that point, including the outputs read so far. The producers' graphs
+/// spend the same budget as the rest of the evaluation.
+///
+/// Bind the output to `producer` under the conditions of
+/// [ImportedOutput::from_trusted_output]. Return `None` to refuse it: the
+/// evaluation then fails with [Error::UnrealizedOutput], which
+/// `builtins.tryEval` cannot catch. The realizer keeps its own reason.
+pub trait OutputRealizer<'a> {
+    fn realize(&self, producer: &FlakeClosure) -> Option<ImportedOutput<'a>>;
+}
+
+/// [OutputRealizer::realize] as the evaluator's own thread sees it.
+pub(crate) type Realize<'a> = &'a dyn Fn(FlakeClosure) -> Option<ImportedOutput<'a>>;
+
+/// Run one evaluation on a worker, as [on_worker] does, and answer its
+/// requests for outputs on this thread. Realizers can so use state that
+/// must not leave the caller's thread.
+pub(crate) fn on_worker_realizing<'i, T: Send>(
+    limits: &Limits,
+    realizer: Option<&dyn OutputRealizer<'i>>,
+    run: impl for<'r> FnOnce(
+        Option<&'r dyn Fn(FlakeClosure) -> Option<ImportedOutput<'i>>>,
+    ) -> Result<T>
+    + Send,
+) -> Result<T> {
+    let Some(realizer) = realizer else {
+        return on_worker(limits, || run(None), || ());
+    };
+    let (ask, asked) = mpsc::channel::<FlakeClosure>();
+    let (answer, answered) = mpsc::channel();
+    on_worker(
+        limits,
+        move || {
+            run(Some(&|producer| {
+                ask.send(producer).ok()?;
+                answered.recv().ok()?
+            }))
+        },
+        // Ends when the worker drops its sender. If the realizer panics,
+        // dropping `answer` makes the worker stop.
+        move || {
+            for producer in asked {
+                if answer.send(realizer.realize(&producer)).is_err() {
+                    break;
+                }
+            }
+        },
+    )
 }
 
 /// A checked output identity. Keeping the identity between evaluations

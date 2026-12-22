@@ -59,7 +59,8 @@ fn ignores_lazy_imports_and_does_not_infer_dependencies_from_text() {
 
 use super::{LargeSource, SYSTEM, archive};
 use jdix_nix_eval::verified::{
-    EvaluationStep, ImportedOutput, Installable, ResolvedInstallable, plan_installable_at,
+    EvaluationStep, ImportedOutput, Installable, OutputRealizer, ResolvedInstallable,
+    SourceOptions, plan_installable_at,
 };
 use std::collections::BTreeMap;
 
@@ -68,6 +69,16 @@ fn step(expression: &str) -> Result<EvaluationStep, Error> {
 }
 
 fn with_imports(expression: &str, imports: &[ImportedOutput<'_>]) -> Result<EvaluationStep, Error> {
+    with_options(
+        expression,
+        SourceOptions {
+            imports,
+            ..Default::default()
+        },
+    )
+}
+
+fn with_options(expression: &str, options: SourceOptions<'_>) -> Result<EvaluationStep, Error> {
     let flake = r#"{
       nixConfig.extra-substituters = [ "https://ignored.invalid" ];
       outputs = { self }: let
@@ -102,10 +113,7 @@ fn with_imports(expression: &str, imports: &[ImportedOutput<'_>]) -> Result<Eval
         &BTreeMap::new(),
         SYSTEM,
         Installable::Package(""),
-        jdix_nix_eval::verified::SourceOptions {
-            imports,
-            ..Default::default()
-        },
+        options,
     )
 }
 
@@ -916,6 +924,161 @@ fn a_copy_an_imported_output_also_makes_is_exported_in_either_order() {
                 .unwrap()
                 .unwrap(),
             "{first} copied first"
+        );
+    }
+}
+
+// Answers each demand with the archive of the producer it equals.
+struct Known<'a> {
+    outputs: Vec<(&'a FlakeClosure, &'a LargeSource<'a>)>,
+    demands: std::cell::Cell<usize>,
+}
+
+impl<'a> OutputRealizer<'a> for Known<'a> {
+    fn realize(&self, producer: &FlakeClosure) -> Option<ImportedOutput<'a>> {
+        let (known, archive) = self.outputs[self.demands.replace(self.demands.get() + 1)];
+        assert_eq!(producer, known);
+        let path = &known.outputs()[known.output_name.as_ref().unwrap()];
+        Some(ImportedOutput::from_trusted_output(known, path, archive).unwrap())
+    }
+}
+
+#[test]
+fn realizing_during_evaluation_matches_a_restart_with_each_output() {
+    use super::nar::{entry, file, tokens};
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    // The second output is demanded from inside the first one, and depends
+    // on it through a copy of one of its files.
+    let nested = br#"wrap: wrap "nested-${import (wrap "inner" ./sub/data)}" null"#;
+    file(&mut nar, "default.nix", nested);
+    entry(&mut nar, "sub", b"directory");
+    file(&mut nar, "data", b"text");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let outer = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "default.nix", br#""inner""#);
+    tokens(&mut nar, &[b")"]);
+    let inner = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "name", b"last");
+    tokens(&mut nar, &[b")"]);
+    let last = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let archives = [&outer, &inner, &last];
+    // Text, copied and generated sources, and recipes used as sources are
+    // needed by a producer and again by the result.
+    let expression = r#"let
+        text = builtins.toFile "text" "see ${builtins.toFile "deep" "deep"}";
+        copied = builtins.path { path = ./.; name = "all"; filter = path: type: true; };
+        recipe = mk "recipe";
+        shared = derivation {
+          name = "shared";
+          system = "x86_64-linux";
+          builder = "/never-run";
+          inherit text copied;
+          plain = "${./input}";
+          drv = recipe.drvPath;
+        };
+        wrap = name: input: derivation {
+          inherit name input;
+          system = "x86_64-linux";
+          builder = "/never-run";
+        };
+        first = import (wrap "outer" shared) wrap;
+        final = builtins.readFile "${wrap "last" first}/name";
+      in derivation {
+        name = final;
+        system = "x86_64-linux";
+        builder = "/never-run";
+        inherit first shared text copied;
+      }"#;
+
+    let mut producers: Vec<FlakeClosure> = vec![];
+    let restarted = loop {
+        let imports: Vec<_> = producers
+            .iter()
+            .zip(archives)
+            .map(|(producer, archive)| {
+                ImportedOutput::from_trusted_output(producer, &producer.outputs()["out"], archive)
+                    .unwrap()
+            })
+            .collect();
+        let step = with_imports(expression, &imports).unwrap();
+        drop(imports);
+        match step {
+            EvaluationStep::NeedsOutput { producer, .. } => producers.push(producer),
+            resolved => break resolved,
+        }
+    };
+    assert_eq!(producers.len(), archives.len());
+
+    let known = Known {
+        outputs: producers.iter().zip(archives).collect(),
+        demands: Default::default(),
+    };
+    let continued = with_options(
+        expression,
+        SourceOptions {
+            realizer: Some(&known),
+            ..Default::default()
+        },
+    );
+    assert_eq!(continued.unwrap(), restarted);
+    assert_eq!(known.demands.get(), archives.len());
+}
+
+#[test]
+fn a_refused_or_mismatched_output_stops_evaluation() {
+    struct Refuse;
+    impl<'a> OutputRealizer<'a> for Refuse {
+        fn realize(&self, _: &FlakeClosure) -> Option<ImportedOutput<'a>> {
+            None
+        }
+    }
+    struct Other<'a>(&'a FlakeClosure, &'a LargeSource<'a>);
+    impl<'a> OutputRealizer<'a> for Other<'a> {
+        fn realize(&self, _: &FlakeClosure) -> Option<ImportedOutput<'a>> {
+            let path = &self.0.outputs()["dev"];
+            Some(ImportedOutput::from_trusted_output(self.0, path, self.1).unwrap())
+        }
+    }
+    let EvaluationStep::NeedsOutput { producer, .. } = step("import generated.dev").unwrap() else {
+        panic!("expected a demand")
+    };
+    let root = archive(&[("default.nix", "true")]);
+    let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    for expression in [
+        "import generated",
+        "(builtins.tryEval (import generated)).value",
+    ] {
+        let error = with_options(
+            expression,
+            SourceOptions {
+                realizer: Some(&Refuse),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error.root(), Error::UnrealizedOutput { output, .. } if output == "out"),
+            "{expression}: {error}"
+        );
+        let error = with_options(
+            expression,
+            SourceOptions {
+                realizer: Some(&Other(&producer, &source)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.root(),
+                Error::InvalidPackage("incorrect import from derivation output")
+            ),
+            "{expression}: {error}"
         );
     }
 }

@@ -72,6 +72,7 @@ impl Identities {
 
 /// Defer constructing JSON objects for the environment, outputs and input
 /// edges until closure traversal, after the evaluator heap has been released.
+#[derive(Clone)]
 pub(in crate::eval) struct Recorded {
     name: String,
     system: String,

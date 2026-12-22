@@ -12,7 +12,7 @@ use crate::print::Printed;
 use crate::verified::{Attribute, Installable, TreePin};
 use crate::{Error, Result};
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::rc::Rc;
 
 pub(super) struct Call<'a> {
@@ -66,6 +66,7 @@ pub(crate) struct Inputs<'s, 'a> {
     pub root: &'s str,
     pub extras: &'s [crate::verified::FetchTree<'s>],
     pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
+    pub realize: Option<crate::verified::Realize<'a>>,
     pub environment: Option<&'a BTreeMap<String, String>>,
 }
 
@@ -87,6 +88,7 @@ pub(crate) fn evaluate<'a>(
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
     eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.realize = inputs.realize;
     eval.environment = inputs.environment;
     // Extras follow the graph archives in the bundle. Register only their
     // sourceInfo, without adding names, inputs or callable flakes.
@@ -101,17 +103,13 @@ pub(crate) fn evaluate<'a>(
             let Error::UnrealizedOutput { drv_path, output } = reason.root() else {
                 return Err(reason);
             };
-            if !plan_imports {
+            // A caller that realizes outputs has already refused this one.
+            if !plan_imports || eval.realize.is_some() {
                 return Err(reason);
             }
             // Keep only the demanded producer and its reachable inputs. A
             // dependency forced earlier need not belong to this closure.
-            let producer = eval.closure(
-                format!("{drv_path}^{output}"),
-                drv_path.clone(),
-                Some(output.clone()),
-                None,
-            )?;
+            let producer = eval.producer(drv_path, output, false)?;
             Ok(Selection::NeedsOutput { producer, reason })
         }
     }
@@ -154,6 +152,19 @@ pub(crate) fn print<'a>(
     .map_err(|error| eval.located(error))
 }
 
+// Move a value out of the evaluator's state, or copy it if evaluation goes on.
+fn take<K, Q, V>(map: &mut BTreeMap<K, V>, key: &Q, keep: bool) -> Option<V>
+where
+    K: std::borrow::Borrow<Q> + Ord,
+    Q: Ord + ?Sized,
+    V: Clone,
+{
+    match keep {
+        true => map.get(key).cloned(),
+        false => map.remove(key),
+    }
+}
+
 impl<'a> Eval<'a> {
     fn locked_package(
         &mut self,
@@ -166,7 +177,7 @@ impl<'a> Eval<'a> {
         let (attribute, value) = self.installable(flake, system, installable)?;
         if matches!(installable, Installable::App(_)) {
             let (drv_path, program, output) = self.app(&attribute, value)?;
-            return self.closure(attribute, drv_path, Some(output), Some(program));
+            return self.closure(attribute, drv_path, (Some(output), Some(program)), false);
         }
         let drv_path = self.package_drv(&value)?;
         // `nix develop` uses the derivation itself, never its outputName.
@@ -174,7 +185,7 @@ impl<'a> Eval<'a> {
             Installable::DevShell(_) => None,
             _ => self.package_output(&value)?,
         };
-        self.closure(attribute, drv_path, output, None)
+        self.closure(attribute, drv_path, (output, None), false)
     }
 
     // The root flake, with every lock node bound to its archive.
@@ -411,19 +422,60 @@ impl<'a> Eval<'a> {
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }
 
+    fn producer(&mut self, drv: &str, output: &str, keep: bool) -> Result<Evaluated> {
+        self.closure(
+            format!("{drv}^{output}"),
+            drv.to_owned(),
+            (Some(output.to_owned()), None),
+            keep,
+        )
+    }
+
+    /// Ask the caller for a derivation output that evaluation reads, and
+    /// make it readable. Returns false if no output can be realized or the
+    /// caller refused this one. The producer's graph is charged to this
+    /// evaluation, whose state stays as it is.
+    pub(super) fn realize_output(&mut self, drv: &str, output: &str) -> Result<bool> {
+        let Some(realize) = self.realize else {
+            return Ok(false);
+        };
+        let bundle = self
+            .imports
+            .as_ref()
+            .ok_or(Error::InvalidSourcePath)?
+            .bundle;
+        let producer = self.producer(drv, output, true)?;
+        let producer = crate::verified::producer(producer, bundle.read_outputs()?);
+        let Some(found) = realize(producer) else {
+            return Ok(false);
+        };
+        if (found.drv, found.name) != (drv, output) {
+            return Err(Error::InvalidPackage(
+                "incorrect import from derivation output",
+            ));
+        }
+        bundle.mount_import(found)?;
+        Ok(true)
+    }
+
     // Every input of a lowered derivation was itself lowered first, since
-    // its hash enters the dependent's identity.
+    // its hash enters the dependent's identity. With `keep`, evaluation
+    // continues afterwards, so copy what the graph needs. Otherwise move it.
     fn closure(
         &mut self,
         attribute: String,
         drv_path: String,
-        output_name: Option<String>,
-        program: Option<String>,
+        (output_name, program): (Option<String>, Option<String>),
+        keep: bool,
     ) -> Result<Evaluated> {
-        // Selection has forced all required paths. Release the thunks before
-        // expanding each reachable input edge into its version 4 JSON object.
-        self.heap = Vec::new();
-        let mut records = self.identities.take_records();
+        let mut records = if keep {
+            self.identities.records.take().unwrap_or_default()
+        } else {
+            // Selection has forced all required paths. Release the thunks before
+            // expanding each reachable input edge into its version 4 JSON object.
+            self.heap = Vec::new();
+            self.identities.take_records()
+        };
         let mut derivations = BTreeMap::new();
         let mut aterms = BTreeMap::new();
         let mut sources = BTreeSet::new();
@@ -434,8 +486,7 @@ impl<'a> Eval<'a> {
             if derivations.contains_key(&path) {
                 continue;
             }
-            let record = records
-                .remove(&path)
+            let record = take(&mut records, path.as_str(), keep)
                 .ok_or(Error::Unsupported("unknown input derivation"))?;
             // Recursive listings visit recipes referenced as sources, even
             // indirectly via toFile. Follow each recorded text object once.
@@ -445,7 +496,9 @@ impl<'a> Eval<'a> {
             for source in &record.sources {
                 if source.ends_with(".drv") && records.contains_key(source) {
                     pending.push(source.clone());
-                } else if let Some(refs) = text.remove(source.as_str()) {
+                } else if visited_text.contains_key(source.as_str()) {
+                    continue;
+                } else if let Some(refs) = take(text, source.as_str(), keep) {
                     indirect.extend(refs.iter().cloned());
                     visited_text.insert(Rc::from(source.as_str()), refs);
                 }
@@ -458,14 +511,19 @@ impl<'a> Eval<'a> {
                     pending.push(source.to_string());
                 } else if source.ends_with(".drv") && derivations.contains_key(source.as_ref()) {
                     indirect_drvs.push(source.to_string());
-                } else if let Some(refs) = text.remove(&source) {
+                } else if let btree_map::Entry::Vacant(slot) = visited_text.entry(source)
+                    && let Some(refs) = take(text, slot.key(), keep)
+                {
                     indirect.extend(refs.iter().cloned());
-                    visited_text.insert(source, refs);
+                    slot.insert(refs);
                 }
             }
             let (entry, aterm) = record.finish(&mut pending, &mut sources);
             derivations.insert(path.clone(), entry);
             aterms.insert(path, aterm);
+        }
+        if keep {
+            self.identities.records = Some(records);
         }
         // Retain ATerms only for recipes referenced as plain `.drv` sources
         // (directly or via generated text sources) and their transitive `.drv`
@@ -541,7 +599,10 @@ impl<'a> Eval<'a> {
             .cloned()
             .collect();
         while let Some(path) = pending_texts.pop() {
-            let Some(text) = all_texts.remove(&path) else {
+            if generated_texts.contains_key(&path) {
+                continue;
+            }
+            let Some(text) = take(&mut all_texts, &path, keep) else {
                 continue;
             };
             for reference in &text.references {
@@ -554,49 +615,61 @@ impl<'a> Eval<'a> {
             }
             generated_texts.insert(path, text);
         }
-        let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
-        generated_sources.retain(|path, _| sources.contains(path));
+        if keep {
+            self.identities.generated_texts = all_texts;
+        }
+        let mut generated_sources = BTreeMap::new();
+        for path in &sources {
+            if let Some(nar) = take(&mut self.identities.generated_sources, path, keep) {
+                generated_sources.insert(path.clone(), nar);
+            }
+        }
         // Names of one filtered copy share its archive bytes. Rebuild it
         // once, since each rebuild visits every entry the filter rejected.
         let mut rebuilt = std::collections::HashMap::new();
-        for (path, (copy, name)) in std::mem::take(&mut self.identities.filtered_copies) {
-            if !sources.contains(&path) || generated_sources.contains_key(&path) {
+        for (path, (copy, name)) in &self.identities.filtered_copies {
+            if !sources.contains(path) || generated_sources.contains_key(path) {
                 continue;
             }
-            if let Some(first) = rebuilt.get(&Rc::as_ptr(&copy)) {
+            if let Some(first) = rebuilt.get(&Rc::as_ptr(copy)) {
                 // The first rebuild matched its path, so its bytes have
                 // this copy's digest. Only the name differs.
-                let named = jdix_store::identity::nar(&name, copy.digest, &[])
+                let named = jdix_store::identity::nar(name, copy.digest, &[])
                     .map_err(|_| Error::InvalidSourcePath)?;
-                if named != path {
+                if &named != path {
                     return Err(Error::InvalidSourcePath);
                 }
-                let nar = generated_sources[first].clone();
-                generated_sources.insert(path, nar);
+                let nar = generated_sources[*first].clone();
+                generated_sources.insert(path.clone(), nar);
                 continue;
             }
             // Repeat the filter's decisions. Only a directory's descendants
             // are ever offered, and a regular root needs none.
             let archive = self.archive_source(copy.tree)?;
             let (copied, nar) = archive
-                .filtered_path(&copy.path, &name, |child, _, _| {
+                .filtered_path(&copy.path, name, |child, _, _| {
                     Ok(copy.kept.contains(child))
                 })
                 .map_err(|_| Error::InvalidSourcePath)?;
-            if copied != path || nar.len() != copy.nar_size {
+            if &copied != path || nar.len() != copy.nar_size {
                 return Err(Error::InvalidSourcePath);
             }
-            rebuilt.insert(Rc::as_ptr(&copy), path.clone());
-            generated_sources.insert(path, nar);
+            rebuilt.insert(Rc::as_ptr(copy), path);
+            generated_sources.insert(path.clone(), nar);
         }
         // A copy made only from locked inputs can also come from the signed
         // cache, as it did before such copies were exported. Export the
         // copies that need it first, so a locked copy that exhausts the
         // budget is left to the cache instead of failing the closure.
-        let mut copies = std::mem::take(&mut self.identities.copied_subpaths)
-            .into_iter()
-            .filter(|(path, _)| sources.contains(path) && !generated_sources.contains_key(path))
-            .map(|(path, copy)| (!self.identities.checked_copies.contains(&path), path, copy))
+        let mut copies = self
+            .identities
+            .copied_subpaths
+            .iter()
+            .filter(|(path, _)| sources.contains(*path) && !generated_sources.contains_key(*path))
+            .map(|(path, copy)| {
+                let locked = !self.identities.checked_copies.contains(path);
+                (locked, path.clone(), copy.clone())
+            })
             .collect::<Vec<_>>();
         copies.sort_by_key(|(locked, ..)| *locked);
         let mut exhausted = false;

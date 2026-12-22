@@ -20,7 +20,9 @@ pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_at
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
-pub use import::{ImportRequest, ImportedOutput};
+pub use import::{ImportRequest, ImportedOutput, OutputRealizer};
+pub(crate) use import::{Realize, on_worker_realizing};
+pub(crate) use plan::producer;
 pub use plan::{EvaluationStep, plan_installable_at};
 pub(crate) use references::References;
 
@@ -670,14 +672,26 @@ fn run_locked(
     let relative = relative::bind(&graph, root_dir, &sources, &mut trees).map_err(invalid)?;
     let limits = options.profile.limits();
     let task = jdix_core::progress::Task::start(job.label());
-    let result = on_worker(&limits, || {
+    // Each output counts like a caller-supplied source, as in the check above.
+    let realizable = match options.realizer {
+        Some(_) => options.sources_left(&graph),
+        None => 0,
+    };
+    let result = on_worker_realizing(&limits, options.realizer, |realize| {
+        // Narrow each output's lifetime to that of the bundle.
+        let realize = realize.map(|ask| {
+            move |producer: FlakeClosure| {
+                let output: ImportedOutput<'_> = ask(producer)?;
+                Some(output)
+            }
+        });
         let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
             options.imports,
             &limits,
-            options.fetcher.is_some(),
+            (options.fetcher.is_some(), realizable),
         )?;
         let ignored = locked_inputs::check_archives(
             lock,
@@ -731,6 +745,7 @@ fn run_locked(
             root: &graph.root,
             extras: options.fetch_trees,
             fetcher: options.fetcher,
+            realize: realize.as_ref().map(|realize| realize as Realize<'_>),
             environment: options.environment,
         };
         let (installable, plan_imports) = match job {
