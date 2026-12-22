@@ -2,7 +2,6 @@
 use super::FlakeClosure;
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
-use std::collections::BTreeSet;
 
 /// A file or directory output a caller has independently authenticated for evaluation.
 /// A bare store path, or even an identical output from a different derivation,
@@ -12,7 +11,6 @@ pub struct ImportedOutput<'a> {
     pub(crate) name: &'a str,
     pub(crate) path: &'a str,
     pub(crate) archive: &'a LargeSource<'a>,
-    pub(crate) references: Option<&'a BTreeSet<String>>,
 }
 
 impl<'a> ImportedOutput<'a> {
@@ -35,25 +33,7 @@ impl<'a> ImportedOutput<'a> {
             name,
             path,
             archive,
-            references: None,
         })
-    }
-
-    /// Attach the authenticated store-path references of this realized output.
-    /// When `builtins.readFile` reads a file from this output, any store path
-    /// in `references` whose hash appears in the file contents is attached as
-    /// plain (`Opaque`) string context, matching Nix's `prim_readFile`.
-    /// Each entry must be a valid `/nix/store/<hash>-<name>` store path.
-    pub fn with_references(mut self, references: &'a BTreeSet<String>) -> Result<Self> {
-        for reference in references {
-            if store_path_hash(reference).is_none() {
-                return Err(Error::InvalidPackage(
-                    "invalid import from derivation reference",
-                ));
-            }
-        }
-        self.references = Some(references);
-        Ok(self)
     }
 }
 
@@ -85,30 +65,8 @@ impl ImportRequest {
             name: &self.name,
             path: &self.path,
             archive,
-            references: None,
         }
     }
-}
-
-pub(crate) fn is_nix32_byte(byte: u8) -> bool {
-    matches!(byte, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
-}
-
-pub(crate) fn store_path_hash(path: &str) -> Option<[u8; 32]> {
-    let base = path.strip_prefix("/nix/store/")?;
-    let (hash, name) = base.split_once('-')?;
-    if hash.len() != 32
-        || !hash.bytes().all(is_nix32_byte)
-        || name.is_empty()
-        || name.len() > 211
-        || matches!(name, "." | "..")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
-    {
-        return None;
-    }
-    hash.as_bytes().try_into().ok()
 }
 
 fn check_output<'a>(producer: &'a FlakeClosure, path: &str) -> Result<(&'a str, &'a str)> {

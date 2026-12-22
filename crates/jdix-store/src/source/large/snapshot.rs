@@ -12,7 +12,6 @@ pub struct SourceSnapshot {
     nar: Vec<u8>,
     digest: [u8; 32],
     hash: String,
-    references: BTreeSet<String>,
 }
 
 impl SourceSnapshot {
@@ -42,37 +41,13 @@ impl SourceSnapshot {
         let digest = archive.digest();
         let hash = archive.nar_hash();
         let nar = archive.into_nar()?;
-        Ok(Self {
-            nar,
-            digest,
-            hash,
-            references: BTreeSet::new(),
-        })
+        Ok(Self { nar, digest, hash })
     }
 
     fn from_nar(nar: Vec<u8>) -> Self {
         let digest = Sha256::digest(&nar).into();
         let hash = format!("sha256-{}", BASE64_STANDARD.encode(digest));
-        Self {
-            nar,
-            digest,
-            hash,
-            references: BTreeSet::new(),
-        }
-    }
-
-    /// Attach the authenticated store-path references of a realized output.
-    /// Evaluation uses these to attach `Opaque` string context when
-    /// `builtins.readFile` reads files from this output.
-    #[must_use]
-    pub fn with_references(mut self, references: BTreeSet<String>) -> Self {
-        self.references = references;
-        self
-    }
-
-    /// Authenticated store-path references recorded for this output, if any.
-    pub fn references(&self) -> &BTreeSet<String> {
-        &self.references
+        Self { nar, digest, hash }
     }
 
     /// The exact canonical archive, independent of subsequent filesystem edits.

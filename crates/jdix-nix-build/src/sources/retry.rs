@@ -35,13 +35,8 @@ pub(crate) fn retry<R: Read>(
             let imports = outputs
                 .iter()
                 .zip(&indexed)
-                .map(|((request, snapshot), archive)| {
-                    request
-                        .bind_trusted(archive)
-                        .with_references(snapshot.references())
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| FetchedSources::selection_error(installable, err))?;
+                .map(|((request, _), archive)| request.bind_trusted(archive))
+                .collect::<Vec<_>>();
             git.with_trees(|trees| plan(trees, &imports))?
         };
         let producer = match step {
