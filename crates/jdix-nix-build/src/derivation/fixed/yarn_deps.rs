@@ -408,8 +408,8 @@ pub(super) fn realize(
 }
 
 /// Write the ZIP archive Yarn makes of `tarball`, with its files in `root`, and
-/// return the size of the tar archive in it, which is an error above `limit`.
-/// `tar` is overwritten.
+/// return the size of it or of the tar archive in it, whichever is larger. More
+/// than `limit` is an error. `tar` is overwritten.
 fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -> io::Result<u64> {
     let size = decompress(tarball, tar, limit)?;
     let mut tar = fs::File::open(tar)?;
@@ -477,11 +477,15 @@ fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -
         }
         Ok(())
     })?;
+    // It has names twice, and directories that the tar archive leaves out.
     let mut out = BufWriter::new(fs::File::create_new(archive)?);
     entries.write(&mut tar, &mut out)?;
-    out.into_inner()
-        .map_err(io::IntoInnerError::into_error)?
-        .sync_all()?;
+    let out = out.into_inner().map_err(io::IntoInnerError::into_error)?;
+    let size = size.max(out.metadata()?.len());
+    if size > limit {
+        return Err(invalid("exceeds the unpacked size limit"));
+    }
+    out.sync_all()?;
     set_mode(archive, 0o444)?;
     Ok(size)
 }
@@ -702,6 +706,29 @@ mod tests {
         convert_names(&['a', 'b', 'c'].map(long)).unwrap();
         let error = convert_names(&['a', 'b', 'c', 'd', 'e'].map(long)).unwrap_err();
         assert_eq!(error.to_string(), "names in the archive exceed 32 MiB");
+    }
+
+    #[test]
+    fn charges_an_archive_larger_than_its_tarball() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        // One file in 200 directories, which are entries of their own.
+        let name = pax("path", &format!("package/{}file", "directory/".repeat(200)));
+        let members: [Raw<'_>; 2] = [
+            (b"pax", b"0", b"", b'x', &name),
+            (b"file", b"0", b"", b'0', b""),
+        ];
+        fs::write(path("tarball"), archive(&members)).unwrap();
+        let convert = |zip: &str, limit| {
+            let [tarball, tar, zip] = ["tarball", "tar", zip].map(path);
+            convert(&tarball, &tar, "node_modules/x", &zip, limit)
+        };
+        let size = convert("a", MAX_UNPACKED).unwrap();
+        assert_eq!(size, fs::metadata(path("a")).unwrap().len());
+        assert!(size > 10 * fs::metadata(path("tar")).unwrap().len());
+        convert("b", size).unwrap();
+        let error = convert("c", size - 1).unwrap_err();
+        assert_eq!(error.to_string(), "exceeds the unpacked size limit");
     }
 
     #[test]
