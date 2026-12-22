@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 16] = b"mise-pkg-activ\x00\x01";
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 // A file changed less than this long before it was fingerprinted could
 // change again without a visible stat change, so it is always rehashed.
 const RACY: Duration = Duration::from_secs(2);
@@ -107,6 +107,9 @@ pub struct ActivationSource<'a> {
     pub gitlinks: &'a BTreeSet<PathBuf>,
     /// The Git metadata the caller would attach now.
     pub git: Option<&'a LocalGitRevision>,
+    /// Whether the caller would call [LocalFlake::with_archive_source]. The
+    /// same files evaluate differently as an archive and as a Git tree.
+    pub archive: bool,
     /// The time the caller would attach now with
     /// [LocalFlake::with_last_modified]. Ignored when `git` is set.
     pub last_modified: Option<u64>,
@@ -188,7 +191,8 @@ pub enum Miss {
     Unreadable,
     /// The entry was saved by a different build of the evaluator.
     Evaluator,
-    /// The Git metadata differs in a way the evaluation could see.
+    /// The Git metadata differs in a way the evaluation could see, or only
+    /// one of the two sources is an archive.
     Git,
     /// The modification time of a tree without Git metadata differs in a
     /// way the evaluation could see.
@@ -287,7 +291,9 @@ impl ActivationCache {
             Some(identity) if identity == stored.evaluator => {}
             _ => return Lookup::Miss(Miss::Evaluator),
         }
-        if !git_matches(&stored.git, source.git, stored.metadata) {
+        if stored.archive != source.archive
+            || !git_matches(&stored.git, source.git, stored.metadata)
+        {
             return Lookup::Miss(Miss::Git);
         }
         // As for Git metadata, whether the field exists is always visible.
@@ -369,6 +375,7 @@ impl ActivationCache {
             flake_dir: flake.flake_dir().to_owned(),
             profile: flake.profile(),
             git: flake.git().cloned(),
+            archive: flake.is_archive(),
             last_modified: flake.last_modified(),
             system: key.system.to_owned(),
             installable: format!("{:?}", key.installable),
@@ -388,6 +395,7 @@ impl ActivationCache {
             evaluator,
             lock: hex(&Sha256::digest(flake.lock())),
             git: flake.git().map(StoredGit::from),
+            archive: flake.is_archive(),
             last_modified: flake.last_modified(),
             identity: reads.identity,
             metadata: reads.metadata,
@@ -1409,6 +1417,7 @@ struct Header {
     // Recorded for diagnostics. The lock file is also a traced node.
     lock: String,
     git: Option<StoredGit>,
+    archive: bool,
     last_modified: Option<u64>,
     // Recorded for diagnostics. The facts already cover every node.
     identity: bool,

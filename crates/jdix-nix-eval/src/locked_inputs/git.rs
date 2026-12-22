@@ -62,7 +62,7 @@ pub(super) fn declaration(
         .iter()
         .any(|(k, v)| k != "url" && locked.get(k) != Some(v))
         || original.get("shallow") != locked.get("shallow")
-        || original.get("submodules") != locked.get("submodules")
+        || (original.get("submodules") != locked.get("submodules") && !submodules_from_flake(node))
         || original.get("dir") != locked.get("dir")
     {
         return Err(invalid());
@@ -118,6 +118,24 @@ pub(super) fn without_directory<'a>(url: &'a str, dir: Option<&str>) -> Option<&
         None => Some(url),
         Some((base, named)) => (Some(named) == dir).then_some(base),
     }
+}
+
+/// Whether the lock includes submodules that the input's URL does not ask for.
+/// Nix locks them so for a flake that sets `inputs.self.submodules = true`,
+/// which the caller must check in the fetched flake.
+pub(super) fn submodules_from_flake(node: &wire::Node) -> bool {
+    let flag = |attrs: &Option<wire::Attrs>| {
+        let attrs = attrs.as_ref()?;
+        attrs.get("submodules").and_then(|v| v.as_bool())
+    };
+    let git = |attrs: &wire::Attrs| attrs.get("type").and_then(|v| v.as_str()) == Some("git");
+    node.flake
+        && node.locked.as_ref().is_some_and(git)
+        && flag(&node.locked) == Some(true)
+        && node
+            .original
+            .as_ref()
+            .is_some_and(|original| !original.contains_key("submodules"))
 }
 
 // Compare a declared git URL against the canonical declaration URL, allowing

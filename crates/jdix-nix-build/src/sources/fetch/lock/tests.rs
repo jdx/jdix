@@ -932,6 +932,55 @@ fn locks_a_local_git_input_as_recorded() {
     assert_eq!(lock["nodes"]["dep"]["locked"]["revCount"], 2);
 }
 
+// Nix locks such an input with its submodule contents, which this locker does
+// not fetch. It must not lock the plain tree instead.
+#[test]
+fn a_git_input_that_requests_submodules_is_not_locked_without_them() {
+    let lock = |options: &str| {
+        let repo = GitRepo::new();
+        let dep = format!("{{ inputs.self = {{ {options} }}; outputs = _: {{ }}; }}\n");
+        repo.commit(&[("flake.nix", dep.as_bytes())], 1_797_707_685);
+        let url = format!("git+file://{}", repo.path().display());
+        let flake = format!(r#"{{ inputs.dep.url = "{url}"; outputs = _: {{ }}; }}"#);
+        let outcome = FlakeLocker::new(&flake, None).resolve(offline);
+        // An input that is no flake has no options.
+        let source = flake.replace("dep.url", "dep.flake = false; inputs.dep.url");
+        FlakeLocker::new(&source, None).resolve(offline).unwrap();
+        outcome.map(|_| ()).map_err(|err| err.to_string())
+    };
+    for option in ["submodules", "lfs"] {
+        let err = lock(&format!("{option} = true;")).unwrap_err();
+        let expected = format!("input 'dep': its flake sets inputs.self.{option} = true");
+        assert!(err.contains(&expected), "{err}");
+    }
+    lock("").unwrap();
+    lock("submodules = false; lfs = false;").unwrap();
+}
+
+#[test]
+fn a_github_flake_ignores_its_self_options() {
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+
+    let flake_nix: &[u8] = br#"{
+        inputs.self.submodules = true;
+        outputs = { self }: { info = self ? submodules; };
+    }"#;
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", flake_nix)]);
+    let fetched = fetch_flake(&format!("github:o/x/{REV_A}"), |req| fake.send(req)).unwrap();
+    let inputs = fetched
+        .flake
+        .fetch::<io::Empty>(|_| unreachable!())
+        .unwrap();
+    let mut req = AttributeRequest::new(Attribute::Fragment("info"));
+    req.output = jdix_nix_eval::Output::Json;
+    let evaluated = fetched
+        .flake
+        .evaluate_attribute(&inputs, "x86_64-linux", req, None)
+        .unwrap();
+    assert_eq!(evaluated.value.to_json().unwrap(), "false");
+}
+
 #[test]
 fn fetches_local_git_input_and_rejects_mismatches() {
     use crate::sources::fetch::{FetchedSources, cache::Disabled};

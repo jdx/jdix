@@ -538,6 +538,59 @@ fn locked_git_submodules_and_multi_option_queries() {
     assert!(closure(file_sub_root, &file_sub_lock, &[("dep", &dep)], "default").is_err());
 }
 
+// Recorded from Nix 2.36.0. An input whose own flake sets
+// `inputs.self.submodules = true` is locked with `submodules` although its URL
+// does not ask for them. A lock without the attribute stays valid: Nix reads
+// the input as locked and ignores the option.
+#[test]
+fn an_inputs_own_submodule_request_explains_its_lock() {
+    let url = "https://github.com/example/firmware.git";
+    let root = format!(
+        r#"{{
+  inputs.dep.url = "git+{url}?ref=main";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "dep-${{if dep.submodules then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+    );
+    let name = |options: &str, locked_submodules: Option<bool>| {
+        let dep = archive(&[(
+            "flake.nix",
+            &format!("{{ inputs.self = {{ {options} }}; outputs = {{ self }}: {{ }}; }}\n"),
+        )]);
+        let mut node = json!({
+            "original":{"type":"git","url":url,"ref":"main"},
+            "locked":{"type":"git","url":url,"ref":"main",
+                      "rev":super::REV,"narHash":dep.hash,
+                      "lastModified":1700000000,"revCount":5}
+        });
+        if let Some(flag) = locked_submodules {
+            node["locked"]["submodules"] = json!(flag);
+        }
+        let lock = lock(json!({ "dep": node }), json!({"dep":"dep"}));
+        let result = closure(&root, &lock, &[("dep", &dep)], "default").ok()?;
+        let name = &result.derivations[&result.drv_path].json["env"]["name"];
+        Some(name.as_str().unwrap().to_owned())
+    };
+    let yes = Some("dep-yes".to_owned());
+    let no = Some("dep-no".to_owned());
+    assert_eq!(name("submodules = true;", Some(true)), yes);
+    assert_eq!(name("submodules = true; lfs = false;", Some(true)), yes);
+    assert_eq!(name("submodules = true;", None), no);
+    assert_eq!(name("submodules = false;", None), no);
+    assert_eq!(name("lfs = true;", None), no);
+    // Nothing else explains submodules that the URL does not ask for.
+    assert_eq!(name("", Some(true)), None);
+    assert_eq!(name("submodules = false;", Some(true)), None);
+    assert_eq!(name("lfs = false;", Some(true)), None);
+    assert_eq!(name("submodules = true;", Some(false)), None);
+    assert_eq!(name("other = true;", None), None);
+}
+
 #[test]
 fn locked_sourcehut_input_evaluates_with_source_info() {
     let dep = archive(&[(
