@@ -47,9 +47,13 @@ const MAX_NAMES: usize = 32 << 20;
 const MAX_ALL_FILES: usize = 2_000_000;
 /// One downloaded tarball.
 const MAX_TARBALL: u64 = 256 << 20;
-/// All downloaded tarballs. Tarballs and unpacked files are streamed through
-/// the disk, so these bound disk use and not memory. A 2,284-package workspace
-/// has a store of 4.4 GB that compresses to 1.5 GB.
+/// One unpacked tarball.
+const MAX_TAR: u64 = 4 << 30;
+/// All downloaded tarballs, and all unpacked ones with the store's indexes. They
+/// are streamed through the disk, so these bound disk use and not memory. Only
+/// the store stays there, next to one package's tarball while it is added, and
+/// it shrinks as its archive grows. A 2,284-package workspace has a store of
+/// 4.4 GB that compresses to 1.5 GB.
 const MAX_DOWNLOADS: u64 = 4 << 30;
 const MAX_UNPACKED: u64 = 16 << 30;
 /// A `package.json`, a tar header's extension and a project's settings file,
@@ -706,6 +710,12 @@ pub(super) fn realize(
         )?;
     }
     if deps.fetcher_version > 2 {
+        for name in ["tarball", "tar"] {
+            fs::remove_file(scratch.join(name)).or_else(|err| match err.kind() {
+                io::ErrorKind::NotFound => Ok(()),
+                _ => Err(err),
+            })?;
+        }
         let archive = fs::File::create_new(out_path.join("pnpm-store.tar.zst"))?;
         // The `zstd` command that tar runs compresses in a worker thread, which
         // splits the input into other blocks than a single thread would.
@@ -873,10 +883,10 @@ impl<'a> Store<'a> {
     }
 
     /// Add the files and the index of a package's verified tarball, and return
-    /// how much was unpacked, which is an error above `limit`.
+    /// how much was written, which is an error above `limit`.
     fn add(&mut self, package: &Package, tarball: &Path, limit: u64) -> io::Result<u64> {
         let path = self.scratch.join("tar");
-        let size = decompress(tarball, &path, limit)?;
+        let size = decompress(tarball, &path, limit.min(MAX_TAR))?;
         let mut tar = fs::File::open(&path)?;
         let entries = tar_entries(&mut tar, size)?;
         self.files_left = self
@@ -923,13 +933,17 @@ impl<'a> Store<'a> {
         };
         let mut json = serde_json::to_vec_pretty(&index)?;
         json.push(b'\n');
+        let written = size + json.len() as u64;
+        if written > limit {
+            return Err(invalid("exceeds the unpacked size limit"));
+        }
         // With pnpm 9 packages with the same tarball share their index, which
         // depends on nothing else.
         let path = self.index_path(package)?;
         if !path.try_exists()? {
             write_file(&path, &json)?;
         }
-        Ok(size)
+        Ok(written)
     }
 
     /// Store a file under its SHA-512, once for each kind of mode.
@@ -1255,8 +1269,8 @@ impl<W: Write> Archive<W> {
         Ok(self.out)
     }
 
-    /// Add the directory at `path` as `name`, which ends with a slash, and
-    /// everything in it.
+    /// Move the files in the directory at `path` into the archive, where its
+    /// `name` ends with a slash. Their space is then free for the archive.
     fn directory(&mut self, path: &Path, name: &str) -> io::Result<()> {
         self.header(name, 0o555, b'5', 0)?;
         let mut entries = fs::read_dir(path)?
@@ -1284,6 +1298,7 @@ impl<W: Write> Archive<W> {
             }
             self.written += size;
             self.pad(512)?;
+            fs::remove_file(entry.path())?;
         }
         Ok(())
     }
@@ -1395,6 +1410,47 @@ mod tests {
         assert_eq!(read(&entries[..4]).unwrap().len(), 2);
         let error = read(&entries).unwrap_err();
         assert_eq!(error.to_string(), "tar entry names exceed 32 MiB");
+    }
+
+    #[test]
+    fn counts_indexes_and_frees_what_is_in_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        fs::create_dir(&root).unwrap();
+        let mut store = Store::create(&root, dir.path(), Pnpm::V10).unwrap();
+        let tarball = dir.path().join("tarball");
+        let bytes = tar(&[
+            ("package/package.json", b'0', b"{}"),
+            ("package/a", b'0', b"a"),
+        ]);
+        fs::write(&tarball, &bytes).unwrap();
+        let package = Package {
+            id: "a@1.0.0".into(),
+            url: String::new(),
+            integrity: Integrity::Sha512([1; 64]),
+        };
+        // Enough for the files, but not for their index.
+        let error = store
+            .add(&package, &tarball, bytes.len() as u64 + 1)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "exceeds the unpacked size limit");
+        let written = store.add(&package, &tarball, MAX_UNPACKED).unwrap();
+        let index = fs::read(store.index_path(&package).unwrap()).unwrap();
+        assert_eq!(written, (bytes.len() + index.len()) as u64);
+
+        fn files(dir: &Path) -> usize {
+            let entries = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path());
+            entries
+                .map(|path| if path.is_dir() { files(&path) } else { 1 })
+                .sum()
+        }
+        assert_eq!(files(&root), 3);
+        let mut archive = Archive::new(Vec::new());
+        archive.directory(&root, "./").unwrap();
+        assert!(archive.finish().unwrap().len() > bytes.len());
+        assert_eq!(files(&root), 0);
     }
 
     #[test]
