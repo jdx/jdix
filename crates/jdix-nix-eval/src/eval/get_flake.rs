@@ -1,0 +1,351 @@
+//! `builtins.getFlake` of a full GitHub commit. The tree is the root lock's
+//! or comes from the caller's fetcher, exactly as for `builtins.fetchTree`.
+//! The flake is then called like a locked input of the root, with its own
+//! `flake.lock` and declarations checked first.
+
+use super::closure::{LockedNode, Meta};
+use super::fetch_tree::{full_rev, https, sri, valid_name};
+use super::{Eval, Head, Id};
+use crate::bundle::TreeId;
+use crate::locked_inputs::{self, Forge, Location, RootTree, Spelling};
+use crate::verified::LockedFetch;
+use crate::{Error, Result};
+use std::collections::BTreeMap;
+
+const REFERENCE: Error =
+    Error::Unsupported("builtins.getFlake expects a pinned github:OWNER/REPO/REV reference");
+const MISMATCH: Error = Error::Unsupported("builtins.getFlake narHash mismatch");
+const UNLOCKED_INPUTS: Error =
+    Error::Unsupported("builtins.getFlake of a flake with inputs but no flake.lock");
+const INPUT: Error = Error::Unsupported(
+    "builtins.getFlake of a flake with locked inputs other than GitHub commits and HTTPS files",
+);
+const NO_INPUTS: &str = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
+
+/// A flake reference that names one immutable tree.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Reference {
+    owner: String,
+    repo: String,
+    rev: String,
+    nar_hash: Option<String>,
+    /// The flake's directory inside the tree, or empty.
+    dir: String,
+}
+
+type Info = Vec<(&'static str, Meta)>;
+
+impl<'a> Eval<'a> {
+    pub(super) fn get_flake(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let head = self.force(arg, depth)?;
+        let Head::String(text) = head else {
+            // Nix refuses a reference that depends on a store path.
+            return Err(match head.without_context() {
+                Head::String(_) => {
+                    Error::Unsupported("builtins.getFlake of a string that refers to a store path")
+                }
+                _ => Error::Type("flake reference string"),
+            });
+        };
+        self.charge(256 + text.len())?;
+        let reference = Reference::parse(&text)?;
+        // One value per reference, so repeated calls share their work.
+        self.charge(256 * self.fetched.flakes.len())?;
+        let known = self.fetched.flakes.iter().find(|(r, _)| *r == reference);
+        let id = match known {
+            Some((_, id)) => *id,
+            None => {
+                let id = self.pinned_flake(&reference)?;
+                self.fetched.flakes.push((reference, id));
+                id
+            }
+        };
+        self.force(id, depth)
+    }
+
+    // Bind the flake and its locked inputs to verified trees. Nothing is
+    // evaluated until the returned thunk is forced.
+    fn pinned_flake(&mut self, reference: &Reference) -> Result<Id> {
+        let invalid = |err| Error::Inputs(Box::new(err));
+        let dir = reference.dir.as_str();
+        let (tree, info, _) = self.github_source(
+            &reference.owner,
+            &reference.repo,
+            &reference.rev,
+            reference.nar_hash.clone(),
+            MISMATCH,
+        )?;
+        let file = |name: &str| match dir {
+            "" => name.to_owned(),
+            dir => format!("{dir}/{name}"),
+        };
+        let entry = file("flake.nix");
+        let source = self.archive_source(tree)?;
+        if source.file(&entry).is_err() || source.resolve(dir).ok().is_none_or(|(at, _)| at != dir)
+        {
+            return Err(Error::Fetch(format!(
+                "github:{}/{}/{}: '{entry}' is not a file in the tree",
+                reference.owner, reference.repo, reference.rev
+            )));
+        }
+        let text = match source.file(&file("flake.lock")) {
+            Ok(bytes) => {
+                self.charge(bytes.len())?;
+                Some(
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| invalid(locked_inputs::Error::InvalidLock))?,
+                )
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(Error::InvalidSourcePath),
+        };
+        let lock = text.unwrap_or(NO_INPUTS);
+        let graph = locked_inputs::resolve(lock).map_err(invalid)?;
+        let pins = locked_inputs::fetch_pins(lock).map_err(invalid)?;
+        // An ancestor input shares its flake's tree and has no pin.
+        if pins.len() + 1 != graph.nodes.len() {
+            return Err(INPUT);
+        }
+        // Refuse the whole lock before any input is fetched.
+        let mut requests = BTreeMap::new();
+        for (label, pin) in &pins {
+            requests.insert(label, input_request(pin)?);
+        }
+        let mut root = Some(info);
+        let mut trees = BTreeMap::new();
+        let mut bound = BTreeMap::new();
+        for (label, node) in &graph.nodes {
+            let (tree, dir, info) = match &node.source {
+                None => (tree, dir.to_owned(), root.take().ok_or(INPUT)?),
+                Some(pin) => (
+                    self.locked_source(requests.remove(label).ok_or(INPUT)?)?,
+                    pin.directory(),
+                    crate::verified::source_info(pin),
+                ),
+            };
+            let path = match dir.as_str() {
+                "" => "flake.nix".to_owned(),
+                dir => format!("{dir}/flake.nix"),
+            };
+            trees.insert(label.clone(), (tree, path));
+            bound.insert(label, (dir, info));
+        }
+        let bundle = self
+            .imports
+            .as_ref()
+            .ok_or(Error::InvalidSourcePath)?
+            .bundle;
+        // Like Nix, never apply the flake's nixConfig. The check still
+        // rejects a setting that would be rejected in a locked input.
+        let checked = locked_inputs::check_archives(lock, bundle, &trees, RootTree::Archive, &[])
+            .map_err(|err| {
+            // Declared, or only named by the arguments of `outputs`.
+            let undeclared = matches!(&err, locked_inputs::Error::AtNode { error, .. }
+                if matches!(**error, locked_inputs::Error::DeclarationMismatch(_)
+                    | locked_inputs::Error::Flake(Error::Unsupported("implicit flake inputs"))));
+            if text.is_none() && undeclared {
+                UNLOCKED_INPUTS
+            } else {
+                invalid(err)
+            }
+        })?;
+        let mut nodes = BTreeMap::new();
+        for (label, (dir, info)) in bound {
+            let node = &graph.nodes[label];
+            // A lock without relative inputs or overrides leaves no spelling
+            // open.
+            let display = match (checked.spellings.get(label), &node.source) {
+                (Some(Spelling::Locked), Some(pin)) => pin.dir.clone().unwrap_or_default(),
+                (Some(Spelling::Normalized), _) => dir.clone(),
+                _ => return Err(INPUT),
+            };
+            nodes.insert(
+                label.clone(),
+                LockedNode {
+                    tree: trees[label].0,
+                    // Only the root lock's own pins can serve fetchTree.
+                    pin: None,
+                    flake: node.flake,
+                    dir,
+                    display,
+                    inputs: &node.inputs,
+                    info,
+                },
+            );
+        }
+        self.locked_graph(&nodes, &graph.root)
+    }
+
+    // The tree of one input that the fetched flake's lock pins by hash.
+    fn locked_source(&mut self, request: LockedFetch) -> Result<TreeId> {
+        match request {
+            LockedFetch::GitHub {
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            } => self
+                .github_source(&owner, &repo, &rev, nar_hash, MISMATCH)
+                .map(|(tree, ..)| tree),
+            request => self.locked_fetch(request, "source").map(|(tree, _)| tree),
+        }
+    }
+
+    // A GitHub tree with its sourceInfo fields. A tree from the root lock
+    // keeps its identity and lock metadata, and also has a sourceInfo value.
+    // Only a missing tree may be fetched. Ambiguous pins and exhausted
+    // budgets stay errors.
+    pub(super) fn github_source(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+        hash: Option<String>,
+        mismatch: Error,
+    ) -> Result<(TreeId, Info, Option<Id>)> {
+        let mut pinned = None;
+        if let Some((pin, found)) = self.github_tree(owner, repo, rev)? {
+            if hash.as_deref().is_some_and(|given| given != pin.nar_hash) {
+                return Err(mismatch);
+            }
+            if let Some((tree, id)) = found {
+                return Ok((tree, crate::verified::source_info(pin), Some(id)));
+            }
+            // A pin the lock has but cannot serve still fixes the content.
+            pinned = Some(pin.nar_hash.clone());
+        }
+        // Without a fetcher this reports the request it would make.
+        let request = LockedFetch::GitHub {
+            owner: owner.into(),
+            repo: repo.into(),
+            rev: rev.into(),
+            nar_hash: hash.or(pinned),
+        };
+        let (tree, modified) = self.locked_fetch(request, "source")?;
+        let source = self.archive_source(tree)?;
+        let mut info = crate::verified::revision_fields(rev, source.nar_hash());
+        info.extend(crate::verified::modified_fields(modified));
+        Ok((tree, info, None))
+    }
+}
+
+// The request for one locked input. Only requests that fetchTree also
+// accepts are made.
+fn input_request(pin: &locked_inputs::FetchPin) -> Result<LockedFetch> {
+    let nar_hash = pin.nar_hash.clone();
+    Ok(match &pin.location {
+        Location::Forge {
+            forge: Forge::Github,
+            host: None,
+            owner,
+            repo,
+            rev,
+        } if valid_name(owner) && valid_name(repo) && full_rev(rev) => LockedFetch::GitHub {
+            owner: owner.clone(),
+            repo: repo.clone(),
+            rev: rev.clone(),
+            nar_hash: Some(nar_hash),
+        },
+        Location::Tarball { url } => LockedFetch::Tarball {
+            url: https(url.clone())?,
+            nar_hash,
+        },
+        Location::File { url } => LockedFetch::File {
+            url: https(url.clone())?,
+            nar_hash,
+        },
+        _ => return Err(INPUT),
+    })
+}
+
+impl Reference {
+    /// Parse `github:OWNER/REPO/REV` or `github:OWNER/REPO?rev=REV`, with
+    /// optional `dir`, `narHash` and default `host` parameters.
+    fn parse(text: &str) -> Result<Self> {
+        if text.len() > 4096 {
+            return Err(REFERENCE);
+        }
+        let (url, fragment) = text.split_once('#').unwrap_or((text, ""));
+        if !fragment.is_empty() {
+            return Err(REFERENCE);
+        }
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let mut params = BTreeMap::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').ok_or(REFERENCE)?;
+            if params.insert(key, value).is_some() {
+                return Err(REFERENCE);
+            }
+        }
+        let unlocked = || {
+            Error::PureEval(format!(
+                "cannot call 'getFlake' on unlocked flake reference '{text}'"
+            ))
+        };
+        let commit = |rev: &str| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+        let Some(path) = path.strip_prefix("github:") else {
+            // Other pinned references are only unsupported.
+            let forge = path.starts_with("gitlab:") || path.starts_with("sourcehut:");
+            let locked = params.contains_key("rev")
+                || params.contains_key("narHash")
+                || forge && path.split('/').nth(2).is_some_and(commit);
+            return Err(if locked { REFERENCE } else { unlocked() });
+        };
+        if params
+            .keys()
+            .any(|key| !matches!(*key, "rev" | "ref" | "narHash" | "dir" | "host"))
+            || params.get("host").is_some_and(|host| *host != "github.com")
+        {
+            return Err(REFERENCE);
+        }
+        let mut path = path.strip_suffix('/').unwrap_or(path).splitn(3, '/');
+        let (Some(owner), Some(repo)) = (path.next(), path.next()) else {
+            return Err(REFERENCE);
+        };
+        if !valid_name(owner) || !valid_name(repo) {
+            return Err(REFERENCE);
+        }
+        // The last component is a commit or the name of a branch or tag.
+        let rev = match (
+            path.next(),
+            params.get("rev").copied(),
+            params.contains_key("ref"),
+        ) {
+            (Some(rev), None, false) if commit(rev) => rev,
+            (None, Some(rev), false) if commit(rev) => rev,
+            (Some(rev), _, _) if commit(rev) => return Err(REFERENCE),
+            (_, None, _) => return Err(unlocked()),
+            _ => return Err(REFERENCE),
+        };
+        let nar_hash = params
+            .get("narHash")
+            .map(|hash| sri(&decoded(hash).ok_or(REFERENCE)?, "getFlake narHash"))
+            .transpose()?;
+        let dir = params.get("dir").copied().unwrap_or_default();
+        if !dir.is_empty() && !dir.split('/').all(valid_name) {
+            return Err(REFERENCE);
+        }
+        Ok(Self {
+            owner: owner.into(),
+            repo: repo.into(),
+            rev: rev.to_ascii_lowercase(),
+            nar_hash,
+            dir: dir.into(),
+        })
+    }
+}
+
+// Percent-decode ASCII, as Nix writes the `+`, `/` and `=` of a hash.
+fn decoded(text: &str) -> Option<String> {
+    let mut parts = text.split('%');
+    let mut out = parts.next()?.to_owned();
+    for part in parts {
+        let byte = u8::from_str_radix(part.get(..2)?, 16).ok()?;
+        if !byte.is_ascii_graphic() {
+            return None;
+        }
+        out.push(byte.into());
+        out.push_str(&part[2..]);
+    }
+    Some(out)
+}
