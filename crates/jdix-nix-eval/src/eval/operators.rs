@@ -5,7 +5,7 @@
 //! therefore replaces it, while `with`, an importing file and the plain
 //! builtins have no effect. The replacement is an ordinary function that
 //! receives both operands unevaluated.
-use super::{Env, Eval, Head, Id, Thunk, variables::frames};
+use super::{Env, Eval, Head, Id, Thunk};
 use crate::parse::{Arithmetic, Comparison, Expr};
 use crate::{Error, Result};
 
@@ -16,14 +16,11 @@ impl<'a> Eval<'a> {
         if !self.order.redefines_operators() {
             return Ok(None);
         }
-        let Some((slot, id)) = self.lexical(name, env)? else {
-            return Ok(None);
-        };
         // Only the outermost scope, which holds the globals, has no parent.
-        let scope = frames(env).nth(slot.parents as usize);
-        Ok(scope
-            .is_some_and(|scope| scope.parent.is_some())
-            .then_some(id))
+        Ok(self
+            .lexical(name, env)?
+            .filter(|(_, _, scope)| scope.parent.is_some())
+            .map(|(_, id, _)| id))
     }
 
     fn call_operator(&mut self, function: Id, args: [Id; 2], depth: usize) -> Result<Head<'a>> {
