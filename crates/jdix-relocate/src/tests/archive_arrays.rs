@@ -12,24 +12,24 @@ const SECTION: u8 = 3;
 /// An object with one read-only data section and the symbols that name parts
 /// of it.
 #[derive(Clone)]
-struct Object {
+pub(super) struct Object {
     wide: bool,
     flags: u64,
     data: Vec<u8>,
     /// Start, size, type and section.
-    symbols: Vec<(usize, usize, u8, u16)>,
+    pub(super) symbols: Vec<(usize, usize, u8, u16)>,
     /// 62 for x86-64 or 183 for AArch64 if `wide`.
     machine: u64,
     /// The type of the relocations.
     kind: u64,
     relocations: Vec<usize>,
     /// The name of the array with the text.
-    name: &'static [u8],
+    pub(super) name: &'static [u8],
 }
 
 impl Object {
     /// Number tables around an array that holds `text`.
-    fn new(text: &str) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         let mut object = Self {
             wide: true,
             flags: 2, // SHF_ALLOC
@@ -60,7 +60,7 @@ impl Object {
         start..start + size
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         let (word, header, section) = if self.wide { (8, 64, 64) } else { (4, 52, 40) };
         let mut names = b"\0.rodata\0.rel\0.symtab\0.strtab\0".to_vec();
         let name = names.len() as u64;

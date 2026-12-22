@@ -40,6 +40,30 @@ pub(super) fn validate(archive: &(impl Source + ?Sized), first: usize) -> io::Re
     })
 }
 
+/// Whether `bytes` is an ELF relocatable object, which has no segments for the
+/// loader and is only an input of the linker.
+pub(super) fn is_object(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF") && bytes.get(16..18) == Some(&elf::ET_REL.0.to_le_bytes())
+}
+
+/// Rewrite an object outside an archive under the rules for a member of one.
+/// A Linux kernel module can also carry a signature over its bytes, which ends
+/// in a fixed line, so a signed one is refused.
+pub(super) fn rewrite_object(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
+    let Some(first) = next_reference(bytes, 0) else {
+        return Ok(false);
+    };
+    if bytes.ends_with(b"~Module signature appended~\n") {
+        return Err(unsupported("store reference in a signed kernel module"));
+    }
+    elf_strings(bytes, usize::MAX)
+        .and_then(|strings| within(&strings, 0, bytes, first, bytes.len()))
+        .ok_or_else(|| {
+            unsupported("unsupported ELF object or store reference outside its strings")
+        })?;
+    paths.rewrite(bytes)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Style {
     /// `name/` and `/offset` into the `//` member, with an optional `/` or
@@ -211,11 +235,11 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<()> {
             continue;
         }
         let inside = member.next - member.header;
-        let mut found = next_reference(&bytes, first.saturating_sub(member.header))
-            .filter(|reference| reference.start < inside);
-        if found.is_none() {
+        let Some(found) = next_reference(&bytes, first.saturating_sub(member.header))
+            .filter(|reference| reference.start < inside)
+        else {
             continue;
-        }
+        };
         if member.kind != Kind::Object {
             return None;
         }
@@ -223,15 +247,28 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<()> {
             Style::Gnu => elf_strings(data, S::SECTIONS)?,
             Style::Bsd => vec![cstrings(macho_object(data)?, data)?],
         };
-        // The ranges are disjoint and sorted by start, so only the last one
-        // starting at or before a reference can contain it.
-        while let Some(reference) = found {
-            let after = strings.partition_point(|s| base + s.start <= reference.start);
-            let range = &strings[after.checked_sub(1)?];
-            (reference.end <= base + range.end).then_some(())?;
-            found =
-                next_reference(&bytes, reference.end).filter(|reference| reference.start < inside);
-        }
+        within(&strings, base, &bytes, found, inside)?;
+    }
+    Some(())
+}
+
+// Check that each reference in `bytes` that starts before `end`, from `first`
+// on, is inside one of an object's strings. Those are relative to `base`,
+// disjoint and sorted by start, so only the last one that starts at or before
+// a reference can contain it.
+fn within(
+    strings: &[Range<usize>],
+    base: usize,
+    bytes: &[u8],
+    first: Range<usize>,
+    end: usize,
+) -> Option<()> {
+    let mut found = Some(first);
+    while let Some(reference) = found {
+        let after = strings.partition_point(|s| base + s.start <= reference.start);
+        let range = &strings[after.checked_sub(1)?];
+        (reference.end <= base + range.end).then_some(())?;
+        found = next_reference(bytes, reference.end).filter(|reference| reference.start < end);
     }
     Some(())
 }
