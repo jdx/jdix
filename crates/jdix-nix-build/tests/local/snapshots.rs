@@ -290,6 +290,7 @@ fn query_reads_the_selected_manifest_without_forcing_outputs_or_opening_the_chec
         ("inputs.self = { submodules = true; lfs = false; };", true),
         ("inputs.self.submodules = false;", false),
         ("inputs.self.submodules = true;", true),
+        ("inputs = rec { self.submodules = true; };", true),
         (r#"inputs = { "self" = { submodules = true; }; };"#, true),
     ] {
         let flake = format!(r#"{{ {declaration} outputs = _: throw "never evaluate"; }}"#);
@@ -310,7 +311,7 @@ fn query_rejects_unsupported_self_options_and_nonliteral_values() {
         "inputs.self.submodules = throw \"unsupported\";",
         "inputs.self.submodules = true; inputs.self.lfs = true;",
         "inputs.self.submodules = \"true\";",
-        "inputs = rec { self.submodules = true; };",
+        "inputs = rec { self.submodules = true; true = false; };",
         "inputs.self.submodules = true; inputs.self.submodules = false;",
         "inputs.self.submodules = ;",
     ] {

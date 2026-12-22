@@ -31,6 +31,7 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
     }
     Ok(Source {
         forge,
+        host: None,
         owner,
         repo,
         rev,
