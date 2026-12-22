@@ -3,6 +3,7 @@ mod clone;
 mod compact;
 mod dangling;
 mod deep;
+mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
