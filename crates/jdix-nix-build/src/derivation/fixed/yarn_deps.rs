@@ -414,69 +414,75 @@ fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -
     let size = decompress(tarball, tar, limit)?;
     let mut tar = fs::File::open(tar)?;
     let mut entries = Entries::default();
-    let some = |name: &str| Some(name.to_owned());
     let mut buffer = [0; 1 << 16];
     let mut contents = tar.try_clone()?;
     let refused = ["path", "linkpath", "size"];
-    walk_tar(&mut tar, size, &refused, some, |member| {
-        let name = match &member.extended_name {
-            Some(name) => package_path(root, name),
-            None => match member.header_name()? {
-                ("", name) => package_path(root, name),
-                (prefix, name) => package_path(root, &format!("{prefix}/{name}")),
-            },
-        };
-        let Some(name) = name else {
-            return Ok(());
-        };
-        entries.charge(&name)?;
-        let (parent, _) = name.rsplit_once('/').unwrap_or_default();
-        match member.kind {
-            TarKind::HardLink => {}
-            TarKind::Directory => entries.directory(&name)?,
-            TarKind::Symlink => {
-                entries.directory(parent)?;
-                let link = member.link()?;
-                entries.charge(link)?;
-                let mut crc = flate2::Crc::new();
-                crc.update(link.as_bytes());
-                entries.insert(Entry {
-                    name,
-                    mode: 0o120_777,
-                    crc: crc.sum(),
-                    data: Data::Inline(link.to_owned()),
-                })?;
-            }
-            TarKind::File => {
-                entries.directory(parent)?;
-                let mut crc = flate2::Crc::new();
-                contents.seek(SeekFrom::Start(member.offset))?;
-                let mut left = (&mut contents).take(member.size);
-                loop {
-                    let read = left.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    crc.update(&buffer[..read]);
+    walk_tar(
+        &mut tar,
+        size,
+        &refused,
+        false,
+        |_| true,
+        |member| {
+            let name = match &member.extended_name {
+                Some(name) => package_path(root, name),
+                None => match member.header_name()? {
+                    ("", name) => package_path(root, name),
+                    (prefix, name) => package_path(root, &format!("{prefix}/{name}")),
+                },
+            };
+            let Some(name) = name else {
+                return Ok(());
+            };
+            entries.charge(&name)?;
+            let (parent, _) = name.rsplit_once('/').unwrap_or_default();
+            match member.kind {
+                TarKind::HardLink => {}
+                TarKind::Directory => entries.directory(&name)?,
+                TarKind::Symlink => {
+                    entries.directory(parent)?;
+                    let link = member.link()?;
+                    entries.charge(link)?;
+                    let mut crc = flate2::Crc::new();
+                    crc.update(link.as_bytes());
+                    entries.insert(Entry {
+                        name,
+                        mode: 0o120_777,
+                        crc: crc.sum(),
+                        data: Data::Inline(link.to_owned()),
+                    })?;
                 }
-                let executable = if member.mode()? & 0o111 == 0 {
-                    0
-                } else {
-                    0o111
-                };
-                entries.insert(Entry {
-                    name,
-                    mode: 0o100_644 | executable,
-                    crc: crc.sum(),
-                    data: Data::Tar {
-                        offset: member.offset,
-                        size: member.size,
-                    },
-                })?;
+                TarKind::File => {
+                    entries.directory(parent)?;
+                    let mut crc = flate2::Crc::new();
+                    contents.seek(SeekFrom::Start(member.offset))?;
+                    let mut left = (&mut contents).take(member.size);
+                    loop {
+                        let read = left.read(&mut buffer)?;
+                        if read == 0 {
+                            break;
+                        }
+                        crc.update(&buffer[..read]);
+                    }
+                    let executable = if member.mode()? & 0o111 == 0 {
+                        0
+                    } else {
+                        0o111
+                    };
+                    entries.insert(Entry {
+                        name,
+                        mode: 0o100_644 | executable,
+                        crc: crc.sum(),
+                        data: Data::Tar {
+                            offset: member.offset,
+                            size: member.size,
+                        },
+                    })?;
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     // It has names twice, and directories that the tar archive leaves out.
     let mut out = BufWriter::new(fs::File::create_new(archive)?);
     entries.write(&mut tar, &mut out)?;
