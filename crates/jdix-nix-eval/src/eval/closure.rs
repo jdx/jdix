@@ -136,6 +136,7 @@ pub(crate) fn print<'a>(
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
     eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.realize = inputs.realize;
     eval.environment = request.environment;
     for (offset, extra) in inputs.extras.iter().enumerate() {
         let tree = TreeId::archive(inputs.archives + offset);
@@ -445,6 +446,8 @@ impl<'a> Eval<'a> {
             .ok_or(Error::InvalidSourcePath)?
             .bundle;
         let producer = self.producer(drv, output, true)?;
+        // Each request gets its own copy of the evidence so far.
+        self.charge(bundle.read_outputs_size()?)?;
         let producer = crate::verified::producer(producer, bundle.read_outputs()?);
         let Some(found) = realize(producer) else {
             return Ok(false);
@@ -906,6 +909,26 @@ mod charges {
         let few = run(&sum(64), size, 64, one.units + 10 * each);
         assert_eq!(few.result.err().unwrap().root(), &Error::Limit);
         assert!((10..=11).contains(&few.asked), "{}", few.asked);
+    }
+
+    #[test]
+    fn each_request_pays_for_its_copy_of_the_evidence() {
+        // Two-digit counts and items, so that every import costs the same
+        // except for the outputs read before it.
+        let units = |count: usize| {
+            let items = format!("builtins.genList (n: n + 10) {count}");
+            let sum = format!(r#"make "sum-${{toString (sum ({items}))}}" null"#);
+            let run = run(&sum, 64, 64, AMPLE);
+            run.result.unwrap();
+            assert_eq!(run.asked, count);
+            run.units
+        };
+        let entry = |name: &str| {
+            let path = format!("/nix/store/{}-{name}", "0".repeat(32));
+            64 + path.len() + "sha256:".len() + 52
+        };
+        let (a, b, c) = (units(20), units(21), units(22));
+        assert_eq!((c - b) - (b - a), entry("item-10"));
     }
 
     #[test]

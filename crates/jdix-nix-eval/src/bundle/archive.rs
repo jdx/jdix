@@ -32,6 +32,8 @@ pub(super) struct Archives<'a> {
     next_fetched: Cell<usize>,
     imports: RefCell<BTreeMap<(&'a str, &'a str), TreeId>>,
     read_outputs: RefCell<BTreeMap<String, String>>,
+    // The work of copying `read_outputs`.
+    read_outputs_size: Cell<usize>,
     // The outputs read through their own context. Two outputs can share a
     // logical path, so this is kept apart from `read_outputs`.
     read_imports: RefCell<BTreeSet<TreeId>>,
@@ -264,6 +266,9 @@ impl<'a> Bundle<'a> {
             Some(_) => Ok(()),
             None => {
                 read.insert(path.into(), nar_hash.into());
+                let size = archives.read_outputs_size.get();
+                let entry = 64 + path.len() + nar_hash.len();
+                archives.read_outputs_size.set(size.saturating_add(entry));
                 Ok(())
             }
         }
@@ -326,6 +331,12 @@ impl<'a> Bundle<'a> {
         let left = archives.bytes.get().checked_sub(len).ok_or(Error::Limit)?;
         archives.bytes.set(left);
         Ok(())
+    }
+
+    /// The work of one call of [Self::read_outputs], to charge before it.
+    pub(crate) fn read_outputs_size(&self) -> Result<usize> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        Ok(archives.read_outputs_size.get())
     }
 
     /// What [Self::take_read_outputs] would return at this point.
@@ -477,6 +488,7 @@ impl<'a> Bundle<'a> {
                     next_fetched: Cell::new(first_fetched),
                     imports: RefCell::new(imports),
                     read_outputs: RefCell::default(),
+                    read_outputs_size: Cell::new(0),
                     read_imports: RefCell::default(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
