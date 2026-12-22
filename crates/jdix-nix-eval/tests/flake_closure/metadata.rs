@@ -342,6 +342,71 @@ fn locked_generic_git_inputs_evaluate_with_source_info() {
 }
 
 #[test]
+fn a_locked_git_directory_selects_the_flake_and_keeps_the_whole_tree() {
+    let flake = |label: &str| {
+        format!(
+            "{{ outputs = {{ self }}: {{ label = \"{label}\"; shared = import ../shared.nix; }}; }}\n"
+        )
+    };
+    let dep = archive(&[
+        ("flake.nix", &flake("root")),
+        ("shared.nix", "\"shared\"\n"),
+        ("sub/flake.nix", &flake("sub")),
+    ]);
+    let url = "https://example.org/team/dep/";
+    let root = format!(
+        r#"{{
+  inputs.dep.url = "git+{url}?dir=sub";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "${{dep.label}}-${{dep.shared}}-${{
+        if dep.outPath == dep.sourceInfo.outPath + "/sub" then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+    );
+    let recorded = |original: &str, locked: &str| {
+        lock(
+            json!({"dep":{
+                "original":{"type":"git","url":original,"dir":"sub"},
+                "locked":{"type":"git","url":locked,"dir":"sub","ref":"refs/heads/main",
+                          "rev":super::REV,"narHash":dep.hash,
+                          "lastModified":1700000000,"revCount":5}
+            }}),
+            json!({"dep":"dep"}),
+        )
+    };
+    // Either record can repeat the directory in its URL.
+    let repeated = format!("{url}?dir=sub");
+    for original in [url, &repeated] {
+        for locked in [url, &repeated] {
+            let lock = recorded(original, locked);
+            let result = closure(&root, &lock, &[("dep", &dep)], "default").unwrap();
+            let name = result.derivations[&result.drv_path].json["env"]["name"]
+                .as_str()
+                .unwrap();
+            assert_eq!(name, "sub-shared-yes", "{original} {locked}");
+        }
+    }
+    // Another repository or directory in either record is not the same input.
+    for other in [
+        "https://example.org/team/other/".to_owned(),
+        "https://example.org/team/other/?dir=sub".to_owned(),
+        format!("{url}?dir=other"),
+    ] {
+        for (original, locked) in [(url, other.as_str()), (other.as_str(), url)] {
+            let lock = recorded(original, locked);
+            assert!(
+                closure(&root, &lock, &[("dep", &dep)], "default").is_err(),
+                "{original} {locked}"
+            );
+        }
+    }
+}
+
+#[test]
 fn locked_git_submodules_and_multi_option_queries() {
     let dep = archive(&[(
         "flake.nix",
