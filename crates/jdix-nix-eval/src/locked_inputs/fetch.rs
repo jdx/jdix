@@ -98,19 +98,26 @@ impl FetchPin {
         .then_some(())
     }
 
-    /// Whether [Self::shallow_request] refuses an HTTPS URL for its host,
-    /// whatever its path and revision. Only selects an error message.
-    pub(crate) fn unsupported_git_host(url: &str) -> bool {
-        url.strip_prefix("https://")
-            .and_then(|rest| rest.split('/').next())
-            .is_some_and(|host| {
-                !host.is_empty()
-                    && !host.contains('@')
-                    && !matches!(
-                        host,
-                        "github.com" | "gitlab.com" | "codeberg.org" | "git.sr.ht"
-                    )
-            })
+    /// Whether [Self::shallow_request] refuses an HTTPS URL for its host. A
+    /// request with credentials, an invalid revision or an overlong URL has
+    /// another reason. Only selects an error message.
+    pub(crate) fn unsupported_git_host(url: &str, rev: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        if url.len() > 4096
+            || rest.contains('@')
+            || !super::source::revision(rev)
+            || rev.bytes().all(|b| b == b'0')
+        {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.split(':').next().unwrap_or_default();
+        !host.is_empty()
+            && !["github.com", "gitlab.com", "codeberg.org", "git.sr.ht"]
+                .iter()
+                .any(|known| host.eq_ignore_ascii_case(known))
     }
 }
 

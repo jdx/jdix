@@ -417,7 +417,7 @@ impl<'a> Eval<'a> {
         let Some(tree) = self.git_trees.iter().find(|p| p.url == url && p.rev == rev) else {
             // Keep arbitrary locations out of typed requests and diagnostics.
             FetchPin::shallow_request(&url, &rev, hash.as_deref()).ok_or_else(|| {
-                if FetchPin::unsupported_git_host(&url) {
+                if FetchPin::unsupported_git_host(&url, &rev) {
                     GIT_HOST
                 } else {
                     REQUEST

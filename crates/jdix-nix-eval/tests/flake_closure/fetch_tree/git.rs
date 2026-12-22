@@ -172,6 +172,8 @@ fn an_unsupported_host_is_named_as_the_reason() {
             "https://example.com/example/grammars",
             "https://example.com/grammars.git",
             "https://github.com.example.com/example/grammars",
+            "https://example.com:8443/example/grammars",
+            "https://example.com?example/grammars",
         ] {
             let err = reason(call, url, REV);
             assert!(err.contains("from a host other than github.com"), "{err}");
@@ -182,7 +184,14 @@ fn an_unsupported_host_is_named_as_the_reason() {
         for (url, rev) in [
             (URL, &REV[..7]),
             ("https://github.com/example", REV),
+            ("https://example.com/example/grammars", &REV[..7]),
+            ("https://example.com/example/grammars", &"0".repeat(40)),
             ("https://user@github.com/example/grammars", REV),
+            ("https://user:a/b@github.com/example/grammars", REV),
+            ("https://github.com:8443/example/grammars", REV),
+            ("https://github.com?example/grammars", REV),
+            ("https://github.com#example/grammars", REV),
+            ("https://GitHub.com/example/grammars", REV),
             ("http://example.com/example/grammars", REV),
         ] {
             let err = reason(call, url, rev);
