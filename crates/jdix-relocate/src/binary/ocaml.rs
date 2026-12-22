@@ -10,8 +10,9 @@
 // - `#!` bytecode programs: code and marshalled sections, then a table of
 //   their names and lengths, a count and a magic.
 // - `runtime-launch-info`: the directory of the runtime, then a program. An
-//   ELF one has store references of its own. A Mach-O one, whose signature
-//   covers its bytes, has none.
+//   ELF one has store references of its own, and is rewritten and checked
+//   like the same program in a file of its own. A Mach-O one, whose signature
+//   covers its bytes, has none and is copied.
 //
 // Marshalled strings carry their lengths, so an equal-width rewrite keeps a
 // value valid, and a store path can end a string right before a byte that a
@@ -162,23 +163,21 @@ fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
         // the debugging values of each unit in between are.
         Some(b'A' | b'O') => {
             let table = walk.word()?;
-            let units_at = std::mem::replace(&mut walk.at, table);
-            let units = walk.marshalled(|walk| {
+            // Check each unit as the table names it, since a file can name
+            // more units than there is memory for.
+            let mut units = Walk::new(bytes);
+            units.at = std::mem::replace(&mut walk.at, table);
+            walk.marshalled(|walk| {
                 if magic == Some(b'O') {
-                    return Ok(vec![walk.unit()?]);
+                    return units.unit_data(&walk.unit()?);
                 }
-                walk.library()
+                walk.library(|unit| units.unit_data(&unit))
             })?;
-            let end = std::mem::replace(&mut walk.at, units_at);
-            let of_table = std::mem::take(&mut walk.strings);
-            for unit in units {
-                walk.unit_data(&unit)?;
-            }
-            if walk.at != table {
+            if units.at != table {
                 return Err(malformed());
             }
-            walk.at = end;
-            walk.strings.extend(of_table);
+            units.strings.append(&mut walk.strings);
+            walk.strings = units.strings;
         }
         _ => return Err(malformed()),
     }
@@ -197,22 +196,23 @@ fn bytecode(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
         .checked_mul(8)
         .and_then(|len| count_at.checked_sub(len))
         .ok_or_else(malformed)?;
-    let mut sections = Vec::new();
-    let mut total = 0usize;
-    walk.at = table;
-    while walk.at < count_at {
-        let name = &bytes[walk.take(4)?];
-        let len = walk.word()?;
-        total = total.checked_add(len).ok_or_else(malformed)?;
-        sections.push((name, len));
-    }
+    // Read the table twice rather than keep it: it can be most of the file.
+    let sections = || {
+        bytes[table..count_at].chunks_exact(8).map(|entry| {
+            let (name, len) = entry.split_at(4);
+            (name, u32::from_be_bytes(len.try_into().unwrap()) as usize)
+        })
+    };
+    let total = sections()
+        .try_fold(0usize, |total, (_, len)| total.checked_add(len))
+        .ok_or_else(malformed)?;
     let start = table.checked_sub(total).ok_or_else(malformed)?;
     if !bytes[..start].ends_with(b"\n") || !is_relocatable_text(&bytes[..start]) {
         return Err(malformed());
     }
     walk.strings.push(0..start);
     walk.at = start;
-    for (name, len) in sections {
+    for (name, len) in sections() {
         let end = walk.at + len;
         match name {
             // The directories of shared libraries, each ended by a NUL.
@@ -338,17 +338,16 @@ impl<'a> Walk<'a> {
         Ok(read)
     }
 
-    /// The table of a `.cma`: a list of units, then four other fields.
-    fn library(&mut self) -> io::Result<Vec<Unit>> {
+    /// The table of a `.cma`: a list of units, each given to `read`, then
+    /// four other fields.
+    fn library(&mut self, mut read: impl FnMut(Unit) -> io::Result<()>) -> io::Result<()> {
         self.block(5)?;
-        let mut units = Vec::new();
         // An empty list is the integer zero.
         while self.bytes.get(self.at) != Some(&0x40) {
             self.block(2)?;
-            units.push(self.unit()?);
+            read(self.unit()?)?;
         }
-        self.data(5)?;
-        Ok(units)
+        self.data(5)
     }
 
     /// The table's entry for a unit. Every release has written ten fields: the

@@ -558,6 +558,43 @@ fn values_end_where_their_header_says() {
     assert_eq!(refused(&debug).kind(), ErrorKind::Unsupported);
 }
 
+/// Files that are mostly table, whose entries are smaller than what is known
+/// about each of them.
+fn files_with_large_tables(count: usize, path: &str) -> [Vec<u8>; 2] {
+    let mut sections = vec![(b"NONE", vec![]); count];
+    sections.push((b"DATA", tree(path).marshal()));
+    let units = vec![(vec![], vec![]); count];
+    [
+        bytecode(&format!("#!{path}/bin/ocamlrun\n"), &sections),
+        library(b'A', &units, path),
+    ]
+}
+
+#[test]
+fn relocates_files_with_large_tables() {
+    let (store, paths) = fixture();
+    let relocated = paths.by_source[&store.store_path].to_str().unwrap();
+    let expected = files_with_large_tables(1_000, relocated);
+    for (mut bytes, expected) in files_with_large_tables(1_000, &store.store_path)
+        .into_iter()
+        .zip(expected)
+    {
+        binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+        assert!(bytes == expected);
+    }
+}
+
+#[test]
+fn relocates_the_program_of_a_launcher_like_a_file_of_its_own() {
+    let (store, paths) = fixture();
+    let mut launcher = launch_info(&store.store_path);
+    let start = launcher.windows(4).position(|w| w == b"\x7fELF").unwrap();
+    let mut program = launcher[start..].to_vec();
+    binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
+    binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
+    assert_eq!(launcher[start..], program);
+}
+
 #[test]
 fn restores_the_file_when_a_rewrite_fails() {
     let (store, _) = fixture();
