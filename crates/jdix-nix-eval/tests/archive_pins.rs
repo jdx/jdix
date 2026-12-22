@@ -474,3 +474,52 @@ fn raw_githubusercontent_json_files_require_strict_pins() {
         format!(r#"{{ inputs.data.url = "{raw_url}"; outputs = {{ self, data }}: {{}}; }}"#);
     assert!(reconcile(&flake_true, &as_flake.to_string()).is_err());
 }
+
+#[test]
+fn a_declared_type_and_url_must_both_equal_the_original() {
+    let file = format!("https://raw.githubusercontent.com/demo/repo/{REV}/nested/data.json");
+    for (kind, url, other_kind) in [("file", file.as_str(), "tarball"), ("tarball", URL, "file")] {
+        let text = json!({
+            "version": 7,
+            "root": "root",
+            "nodes": {
+                "root": { "inputs": { "data": "src" } },
+                "src": {
+                    "flake": false,
+                    "original": { "type": kind, "url": url },
+                    "locked": { "type": kind, "url": url, "narHash": HASH }
+                }
+            }
+        })
+        .to_string();
+        let check = |fields: &str| {
+            reconcile(
+                &format!("{{ inputs.data = {{ {fields} }}; outputs = {{ self, data }}: {{ }}; }}"),
+                &text,
+            )
+        };
+        let expected = check(&format!(r#"url = "{url}"; flake = false;"#)).unwrap();
+        for fields in [
+            format!(r#"type = "{kind}"; url = "{url}"; flake = false;"#),
+            format!(r#"flake = false; url = "{url}"; type = "{kind}";"#),
+        ] {
+            assert_eq!(check(&fields).unwrap(), expected, "{fields}");
+        }
+        for fields in [
+            format!(r#"type = "{other_kind}"; url = "{url}"; flake = false;"#),
+            format!(r#"type = "git"; url = "{url}"; flake = false;"#),
+            format!(r#"type = "path"; url = "{url}"; flake = false;"#),
+            format!(r#"type = ""; url = "{url}"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{kind}+{url}"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}?x=1"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "file:///etc/passwd"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}"; narHash = "{HASH}"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}"; name = "data"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}"; follows = "data"; flake = false;"#),
+            format!(r#"type = throw "x"; url = "{url}"; flake = false;"#),
+            format!(r#"type = "{kind}"; flake = false;"#),
+        ] {
+            assert!(check(&fields).is_err(), "{fields}");
+        }
+    }
+}
