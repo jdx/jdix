@@ -95,6 +95,7 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
     }
     if let Some(url) = url {
         let mut parsed = reference::parse(url)?;
+        reference::check_null_device(name, url, &parsed, &attrs)?;
         // Attributes beside a URL refine it, as in `{ url = …; dir = …; }`.
         for (key, value) in attrs {
             parsed.insert(key, value);
