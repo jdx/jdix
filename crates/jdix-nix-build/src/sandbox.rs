@@ -15,8 +15,10 @@ mod seatbelt;
 use seatbelt as backend;
 
 use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use bwrap::SETARCH;
 #[cfg(target_os = "linux")]
-pub(crate) use bwrap::{GoVendorMount, go_vendor_command, program_command};
+pub(crate) use bwrap::{GoVendorMount, check_linux32, go_vendor_command, linux32, program_command};
 
 #[cfg(target_os = "linux")]
 pub(crate) enum Workspace<'a> {
