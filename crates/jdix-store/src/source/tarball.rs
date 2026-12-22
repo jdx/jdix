@@ -4,6 +4,7 @@
 
 use super::{Limited, MAX_PATH, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
+use bzip2::bufread::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
 use std::collections::BTreeMap;
@@ -46,8 +47,8 @@ pub struct TarballNar {
     pub last_modified: u64,
 }
 
-/// Unpack a gzip, xz or uncompressed tar archive and serialize it as a NAR
-/// the way Nix's tarball fetchers do. Return it only if its SHA-256 matches
+/// Unpack a gzip, bzip2, xz or uncompressed tar archive and serialize it as a
+/// NAR the way Nix's tarball fetchers do. Return it only if its SHA-256 matches
 /// the caller-pinned SRI `nar_hash`. Linux and macOS also accept zstd archives.
 ///
 /// As in current Nix, a lone top-level directory becomes the root. Otherwise,
@@ -133,7 +134,13 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
     if !pending.is_empty() {
         return Err(invalid("source archive ends after an extension record"));
     }
-    drop(tar);
+    let mut rest = tar.into_inner();
+    // The parser stops at the end blocks, but bzip2 checks a block only after
+    // its last byte. As in Nix, a damaged or cut stream fails.
+    if archive.starts_with(b"BZh") {
+        io::copy(&mut rest, &mut io::sink())?;
+    }
+    drop(rest);
     let mut top = std::mem::take(&mut tree.root);
     let top_level = top.len();
     let root = match top.pop_first() {
@@ -231,6 +238,9 @@ pub fn nar_from_files<'a>(
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     Ok(match archive {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
+        // Level 1 to 9. The decoder needs at most a few MiB. Parallel
+        // compressors write several streams one after another.
+        [b'B', b'Z', b'h', b'1'..=b'9', ..] => Box::new(MultiBzDecoder::new(archive)),
         // A zstd stream can start with one or more skippable frames.
         // Let the same bounded decoder consume their lengths and payloads.
         [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {

@@ -542,6 +542,63 @@ fn xz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
     writer.finish().unwrap()
 }
 
+fn bzip2(data: &[u8]) -> Vec<u8> {
+    let mut writer = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+    writer.write_all(data).unwrap();
+    writer.finish().unwrap()
+}
+
+#[test]
+fn bzip2_archives_match_and_are_bounded() {
+    let mut tar = Vec::new();
+    decompress(&github_style())
+        .unwrap()
+        .read_to_end(&mut tar)
+        .unwrap();
+    let expected = expected_nar();
+    let hash = sri(&expected);
+    let unpack = |archive: &[u8]| nar_from_tarball(archive, &hash, TarballLimits::default());
+    let whole = bzip2(&tar);
+    assert_eq!(unpack(&whole).unwrap().archive.nar().unwrap(), expected);
+
+    // Parallel compressors write concatenated streams, some of them empty.
+    let (head, tail) = tar.split_at(700);
+    let streams = [bzip2(head), bzip2(b""), bzip2(tail)].concat();
+    assert_eq!(unpack(&streams).unwrap().archive.nar().unwrap(), expected);
+
+    // A missing stream, a cut stream, a wrong block checksum, other data.
+    let mut damaged = whole.clone();
+    damaged[10] ^= 1;
+    for archive in [
+        &bzip2(head)[..],
+        &whole[..whole.len() / 2],
+        &whole[..whole.len() - 1],
+        &damaged,
+        &[&whole[..], b"junk"].concat(),
+    ] {
+        unpack(archive).unwrap_err();
+    }
+    // Only levels 1 to 9 exist.
+    let mut level = whole;
+    level[3] = b'0';
+    assert_eq!(
+        unpack(&level).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    // Highly compressed contents still count in full.
+    let mut tar = tar::Builder::new(Vec::new());
+    raw(&mut tar, "top/a", EntryType::Regular, 0o644, &[0; 1 << 20]);
+    let bomb = bzip2(&tar.into_inner().unwrap());
+    assert!(bomb.len() < 1 << 10);
+    let limits = TarballLimits {
+        nar_bytes: 1 << 19,
+        entries: 10,
+    };
+    let err = nar_from_tarball(&bomb, ANY_HASH, limits).unwrap_err();
+    assert!(err.to_string().contains("size limit"), "{err}");
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for byte in bytes {
