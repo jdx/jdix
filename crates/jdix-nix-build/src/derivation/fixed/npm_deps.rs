@@ -185,8 +185,13 @@ impl Attributes<'_> {
         }
     }
 
-    /// A shell variable of the builder, exported or not.
+    /// A shell variable of the builder, exported or not. nixpkgs' setup script
+    /// exports the nested `env` over structured attributes of the same name.
     fn get(&self, key: &str) -> Result<String, String> {
+        let nested = self.structured.and_then(|attrs| attrs.get("env"));
+        if nested.is_some_and(|env| env.get(key).is_some()) {
+            return self.exported(key);
+        }
         match self.structured.and_then(|attrs| attrs.get(key)) {
             Some(value) => Self::text(key, Some(value)),
             None => self.exported(key),
