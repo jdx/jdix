@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
 FINGERPRINTS = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "jdix/source-fingerprints.json"
 
@@ -34,7 +35,9 @@ UPSTREAM = re.compile(
     re.I | re.X,
 )
 TOPIC = re.compile(r"(?<![a-z])(?:nix|nixos|nixpkgs|lix|tvix|snix|devenv|direnv|flakes?|derivations?)(?![a-z])", re.I)
-CODE_SEARCH = re.compile(r"\bgh\s+search\s+code\b|\bsearch/code\b|\bgrep\.app\b|\bsourcegraph\.com\b", re.I)
+CODE_SEARCH = re.compile(r"\bgh\s+search\s+code\b|\bsearch/code\b|\bgrep\.app\b|\bsourcegraph\.com\b"
+                         r"|\bgithub\.com/search\?\S*\btype=code\b", re.I)
+CODE_SEARCH_TOOL = re.compile(r"search_?code|code_?search", re.I)
 OWN_REPOS = re.compile(r"(?:repo:|--repo[= ]|-R )jdx/|(?:user:|org:|--owner[= ])jdx\b", re.I)
 # A command that only names a repository, such as a search in this tree, is fine.
 FETCH = re.compile(
@@ -63,13 +66,18 @@ def strings(value):
 
 def refusal(tool, tool_input):
     """Say why a tool call is not allowed, or return None."""
-    texts = list(strings(tool_input))
+    fields = tool_input if isinstance(tool_input, dict) else {}
+    # The prompt of a WebFetch may name a repository.
+    texts = list(strings(fields.get("url") if tool == "WebFetch" else tool_input))
+    if CODE_SEARCH_TOOL.search(tool):
+        text = "\n".join(texts)
+        if TOPIC.search(text) and not OWN_REPOS.search(text):
+            return "Code searches about Nix can show source."
     if tool.startswith("mcp__"):
         # Addresses only. A message or a prompt may name a repository.
         texts = [text for text in texts if not re.search(r"\s", text)]
-        if isinstance(tool_input, dict):
-            texts.append(f"{tool_input.get('owner')}/{tool_input.get('repo')}")
-    text = "\n".join(texts)
+        texts.append(f"{fields.get('owner')}/{fields.get('repo')}")
+    text = unquote("\n".join(texts))
     if tool == "WebSearch":
         # Results quote pages that nobody has chosen to open.
         return "Web searches about Nix can quote source." if TOPIC.search(text) else None
@@ -111,7 +119,13 @@ def digest(line):
 
 def candidates(text):
     """Normalized lines, also without the prefixes that grep, diff and cat add."""
-    for raw in text.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').split("\n"):
+    lines = text.split("\n")
+    # A result can hold encoded JSON. Source can hold the same escapes, so try both.
+    for raw in list(lines):
+        decoded = raw.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+        if decoded != raw:
+            lines += decoded.split("\n")
+    for raw in lines:
         line = normal(raw)
         if len(line) < MINIMUM:
             continue
@@ -168,6 +182,7 @@ def transcripts():
     """Sessions of Claude Code and Codex that name this branch or worktree.
 
     A session can work here from another directory, so its own is not enough.
+    The subagents of a session count too, whatever they name.
     """
     root, branch = git("rev-parse", "--show-toplevel"), git("branch", "--show-current")
     main = str(Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent)
@@ -183,6 +198,26 @@ def transcripts():
             with path.open("rb") as lines:
                 if any(named.search(line) for line in lines):
                     yield path
+                    yield from path.with_suffix("").glob("**/*.jsonl")
+
+
+SHELLS = {"exec_command", "shell", "shell_command", "local_shell"}
+
+
+def code_calls(code):
+    """Tool calls in the code that Codex runs, as (tool, input)."""
+    # A patch only edits files.
+    yield "Bash", re.sub(r"\*\*\* Begin Patch.*?\*\*\* End Patch", "", code, flags=re.S)
+    parts = re.split(r"\btools(?:\.|\[[\"'])(?=mcp__|web__)(\w+)", code)
+    for tool, rest in zip(parts[1::2], parts[2::2]):
+        rest = re.split(r"\btools[.\[]", rest)[0]
+        pairs = re.findall(r"""(\w+)["']?\s*:\s*(["'`])(.*?)(?<!\\)\2""", rest, re.S)
+        # Keys can repeat, as in a list of queries.
+        given = {"all": [value for _, _, value in pairs], **{key: value for key, _, value in pairs}}
+        if tool.startswith("web__"):
+            yield "WebSearch", [value for key, _, value in pairs if key == "q"]
+            tool = "mcp__web"
+        yield tool, given
 
 
 def calls(record):
@@ -198,36 +233,56 @@ def calls(record):
         if kind == "web_search_call":
             yield "WebSearch", payload.get("action")
         elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
-            name = payload.get("name", "")
+            name = payload.get("name") or "local_shell"
+            if str(payload.get("namespace")).startswith("mcp__"):
+                name = f"{payload['namespace']}__{name}"
             given = payload.get("arguments") or payload.get("input") or payload.get("action")
-            yield name if name.startswith("mcp__") else "Bash", given
+            if name == "exec" and isinstance(given, str):
+                yield from code_calls(given)
+                return
+            if isinstance(given, str):
+                try:
+                    given = json.loads(given)
+                except ValueError:
+                    pass
+            yield "Bash" if name in SHELLS else name, given
 
 
-def check(path, prints, own):
-    """Findings in one transcript, as (line number, description)."""
-    names, known = prints
-    seen = set()
+def records(path):
+    """Records of a transcript and the large results stored beside it, as (place, record)."""
     with path.open(errors="replace") as lines:
         for number, line in enumerate(lines, 1):
             try:
-                record = json.loads(line)
+                yield number, json.loads(line)
             except ValueError:
-                record = {"text": line}
-            for tool, given in calls(record):
-                if reason := refusal(tool, given):
-                    yield number, f"call: {reason}"
-            found = defaultdict(set)
-            for text in strings(record):
-                for candidate in candidates(text):
-                    key = digest(candidate)
-                    if key in known and key not in own:
-                        found[names[known[key]]].add(key)
-            keys = set().union(*found.values())
-            # One or two lines can be a coincidence. Records repeat each other.
-            if len(keys) >= 3 and not keys <= seen:
-                seen |= keys
-                most = sorted(found, key=lambda name: -len(found[name]))[:3]
-                yield number, f"content: {len(keys)} lines known from {', '.join(most)}"
+                yield number, {"text": line}
+    for result in sorted(path.with_suffix("").glob("tool-results/*")):
+        data = result.read_bytes() if result.is_file() else b""
+        # Skip images.
+        if b"\0" not in data:
+            yield result.name, {"text": data.decode("utf8", "replace")}
+
+
+def check(path, prints, own):
+    """Findings in one transcript, as (place, description)."""
+    names, known = prints
+    seen = set()
+    for place, record in records(path):
+        for tool, given in calls(record) if isinstance(record, dict) else ():
+            if reason := refusal(tool, given):
+                yield place, f"call: {reason}"
+        found = defaultdict(set)
+        for text in strings(record):
+            for candidate in candidates(text):
+                key = digest(candidate)
+                if key in known and key not in own:
+                    found[names[known[key]]].add(key)
+        keys = set().union(*found.values())
+        # One or two lines can be a coincidence. Records repeat each other.
+        if len(keys) >= 3 and not keys <= seen:
+            seen |= keys
+            most = sorted(found, key=lambda name: -len(found[name]))[:3]
+            yield place, f"content: {len(keys)} lines known from {', '.join(most)}"
 
 
 def scan(paths):
@@ -237,7 +292,7 @@ def scan(paths):
     else:
         print(f"source policy: no {FINGERPRINTS}, so only tool calls are checked", file=sys.stderr)
         prints = [], {}
-    paths = [Path(path) for path in paths] or sorted(transcripts())
+    paths = [Path(path) for path in paths] or sorted(set(transcripts()))
     if not paths:
         print("source policy: no local transcripts name this branch, so nothing was checked")
         return 1
@@ -250,8 +305,8 @@ def scan(paths):
     for path in paths:
         findings = list(check(path, prints, own))
         bad += bool(findings)
-        for number, text in findings[:20]:
-            print(f"{path}:{number}: {text}")
+        for place, text in findings[:20]:
+            print(f"{path}:{place}: {text}")
         if len(findings) > 20:
             print(f"{path}: {len(findings) - 20} more")
     print(f"source policy: {bad} of {len(paths)} transcripts need a review")

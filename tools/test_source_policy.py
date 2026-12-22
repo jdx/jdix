@@ -51,17 +51,25 @@ class Refusal(unittest.TestCase):
             "https://github.com/NixOS/nix/blob/master/flake.nix",
             "https://git.snix.dev/snix/snix",
             "https://docs.rs/nix-compat/latest/src",
+            "https://github.com/search?q=parseDrv+nix&type=code",
+            "https://github.com/search?type=code&q=path%3Alibstore%20nix",
         ], [
             "https://nix.dev/manual/nix/2.36",
             "https://github.com/NixOS/nix/releases",
             "https://github.com/nix-rust/nix",
             "https://docs.rs/nix/latest/nix/",
+            "https://github.com/search?q=repo%3Ajdx%2Fjdix+nix&type=code",
+            "https://github.com/search?q=nix&type=issues",
         ])
         self.check("WebSearch", "query", ["nix output checks", "How does Lix read flakes"], [
             "rust unix signals", "seatbelt profile syntax",
         ])
         self.check("mcp__browser__navigate", "url", ["https://github.com/NixOS/nix"], ["https://example.org"])
         self.assertIsNotNone(policy.refusal("mcp__github__get_file", {"owner": "NixOS", "repo": "nix", "path": "a"}))
+        self.assertIsNone(policy.refusal("WebFetch", {"url": "https://nix.dev/manual", "prompt": "Not github.com/NixOS/nix"}))
+        self.check("mcp__github__search_code", "query", ["parse a derivation language:rust"], [
+            "nix store repo:jdx/jdix", "seatbelt profile language:rust",
+        ])
 
     def test_text_that_is_not_fetched(self):
         for tool in ("Write", "Edit", "Agent", "mcp__sessions__start"):
@@ -119,6 +127,24 @@ class Scan(unittest.TestCase):
             self.assertIn("session.jsonl:2: content: 3 lines known from sample:a.c", output)
             self.assertNotIn("synthetic", output)
 
+    def test_lines_that_contain_escapes(self):
+        lines = [f'printf("synthetic %d of the sample\\n", value_{n});' for n in range(3)]
+        (self.root / "sample/b.c").write_text("\n".join(lines))
+        with contextlib.redirect_stdout(io.StringIO()):
+            policy.fingerprint([self.root / "sample"], [], policy.FINGERPRINTS)
+        code, output = self.scan(self.result("\n".join(lines)))
+        self.assertTrue(code)
+        self.assertIn("3 lines known from sample:b.c", output)
+
+    def test_results_stored_beside_the_transcript(self):
+        results = self.root / "session/tool-results"
+        results.mkdir(parents=True)
+        (results / "image.png").write_bytes(b"\0")
+        (results / "large.txt").write_text("\n".join(self.LINES[:3]))
+        code, output = self.scan(self.result("a preview"))
+        self.assertTrue(code)
+        self.assertIn("session.jsonl:large.txt: content: 3 lines", output)
+
     def test_few_lines_or_published_ones_pass(self):
         code, _ = self.scan(self.result("\n".join([*self.LINES[:2], self.LINES[4]])))
         self.assertFalse(code)
@@ -129,10 +155,34 @@ class Scan(unittest.TestCase):
             {"message": {"content": [{"type": "tool_use", "name": "WebFetch", "input": {"url": url}}]}},
             {"payload": {"type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": f"curl {url}"})}},
             {"payload": {"type": "web_search_call", "action": {"query": "nix store format"}}},
+            {"payload": {"type": "function_call", "name": "mcp__github__get_file",
+                         "arguments": json.dumps({"owner": "NixOS", "repo": "nix"})}},
+            {"payload": {"type": "function_call", "namespace": "mcp__github", "name": "search_code",
+                         "arguments": json.dumps({"query": "nix store format"})}},
+            *map(self.code, (
+                f'await tools.exec_command({{cmd:"curl {url}"}})',
+                'await tools.web__run({search_query:[{q:"rust signals"},{q:"nix store format"}]})',
+                f'await tools.web__run({{open:[{{ref_id:"{url}/blob/master/a"}}]}})',
+                "await tools.mcp__github__get_file({owner:'NixOS',repo:'nix',path:'a'})",
+            )),
         ):
             code, output = self.scan(record)
             self.assertTrue(code, record)
             self.assertIn(":1: call: ", output)
+
+    def code(self, text):
+        return {"payload": {"type": "custom_tool_call", "name": "exec", "input": text}}
+
+    def test_calls_that_fetch_nothing(self):
+        patch = "*** Begin Patch\n+curl https://github.com/NixOS/nix\n*** End Patch"
+        for record in (
+            {"payload": {"type": "custom_tool_call", "name": "apply_patch", "input": patch}},
+            self.code(f"await tools.apply_patch(`{patch}`)"),
+            self.code('await tools.web__run({search_query:[{q:"rust signals"}]}); text("nix")'),
+            self.code('await tools.mcp__ci__logs({job:"nix"})'),
+        ):
+            code, output = self.scan(record)
+            self.assertFalse(code, output)
 
     def test_sessions_are_found_by_branch_or_worktree(self):
         home, answers = self.root / "home", {
@@ -144,9 +194,12 @@ class Scan(unittest.TestCase):
             path = home / "projects/any" / f"{name}.jsonl"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"text": text}))
+        subagent = home / "projects/any/branch/subagents/helper.jsonl"
+        subagent.parent.mkdir(parents=True)
+        subagent.write_text("{}")
         environment = {"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home)}
         with mock.patch.dict("os.environ", environment), mock.patch.object(policy, "git", lambda *args: answers[args[-1]]):
-            self.assertEqual({path.stem for path in policy.transcripts()}, {"branch", "worktree"})
+            self.assertEqual({path.stem for path in policy.transcripts()}, {"branch", "helper", "worktree"})
             answers["--show-current"] = "main"
             self.assertEqual(list(policy.transcripts()), [])
             output = io.StringIO()
