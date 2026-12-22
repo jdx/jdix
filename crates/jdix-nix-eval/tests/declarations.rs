@@ -705,7 +705,7 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
         ("url", json!("https://github.com/tools/other")),
         ("rev", json!("0".repeat(40))),
         ("dir", json!("sub")),
-        ("submodules", json!(true)),
+        ("submodules", json!(false)),
         ("shallow", json!(true)),
         ("allRefs", json!(true)),
     ] {
@@ -713,6 +713,21 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
         graph["nodes"]["helpers_2"]["locked"][key] = value;
         assert!(reconcile(&root, &graph.to_string()).is_err(), "{key}");
     }
+    // Only the input's own flake can explain submodules that the URL omits, so
+    // evaluation checks that flake. A source without a flake cannot.
+    let mut graph = git_lock(url);
+    graph["nodes"]["helpers_2"]["locked"]["submodules"] = json!(true);
+    reconcile(&root, &graph.to_string()).unwrap();
+    graph["nodes"]["helpers_2"]["flake"] = json!(false);
+    let declared = format!("inputs.lib.url = \"git+{url}\";");
+    let source_only = root.replace(&declared, &format!("{declared} inputs.lib.flake = false;"));
+    assert_ne!(source_only, root);
+    assert!(reconcile(&source_only, &graph.to_string()).is_err());
+    graph["nodes"]["helpers_2"]["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("submodules");
+    reconcile(&source_only, &graph.to_string()).unwrap();
 }
 
 #[test]
