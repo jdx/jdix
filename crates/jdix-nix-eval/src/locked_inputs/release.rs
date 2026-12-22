@@ -80,7 +80,13 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .and_then(|v| v.as_str())
             .ok_or_else(unsupported)
     };
-    let release = release(text("url")?).ok_or_else(unsupported)?;
+    // Some Nix versions keep the query of the channel's immutable link.
+    let url = text("url")?;
+    let (url, query) = match url.split_once('?') {
+        Some((url, query)) => (url, Some(query)),
+        None => (url, None),
+    };
+    let release = release(url).ok_or_else(unsupported)?;
     let nar_hash = text("narHash")?;
     if !sha256_sri(nar_hash) {
         return Err(Error::InvalidSource(id.into()));
@@ -103,6 +109,10 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         .and_then(|v| v.as_u64())
         .filter(|time| i64::try_from(*time).is_ok())
         .ok_or_else(unsupported)?;
+    // It can only repeat the lock's own attributes.
+    if query.is_some_and(|q| rev.is_empty() || q != format!("lastModified={modified}&rev={rev}")) {
+        return Err(unsupported());
+    }
     Ok(Source {
         forge: Forge::NixosReleases,
         owner: release.channel.into(),

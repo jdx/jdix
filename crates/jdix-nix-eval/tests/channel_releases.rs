@@ -78,6 +78,69 @@ fn channel_declarations_match_only_the_corresponding_release() {
 }
 
 #[test]
+fn a_release_query_can_only_repeat_the_locked_revision_and_time() {
+    let query = format!("?lastModified=123&rev={REV}");
+    let nixpkgs = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
+    let release =
+        "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1234.0123456789ab/nixexprs.tar.zst";
+    for (channel, url) in [(nixpkgs, release), (CHANNEL, RELEASE), (STABLE, ARCHIVE)] {
+        let plain = reconcile(&flake(channel), &lock(channel, url).to_string()).unwrap();
+        let data = lock(channel, &format!("{url}{query}"));
+        let text = data.to_string();
+        assert_eq!(reconcile(&flake(channel), &text).unwrap(), plain);
+        // Like Nix, fetch the URL that the lock records.
+        assert_eq!(
+            fetch_pins(&text).unwrap()["source"].location,
+            Location::Tarball {
+                url: format!("{url}{query}")
+            }
+        );
+        for (key, value) in [
+            ("lastModified", json!(124)),
+            ("rev", json!(format!("0123456789ab{}", "0".repeat(28)))),
+            ("narHash", json!("sha256-bad")),
+        ] {
+            let mut bad = data.clone();
+            bad["nodes"]["source"]["locked"][key] = value;
+            assert!(
+                reconcile(&flake(channel), &bad.to_string()).is_err(),
+                "{key}"
+            );
+        }
+        for key in ["lastModified", "rev"] {
+            let mut bad = data.clone();
+            bad["nodes"]["source"]["locked"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(
+                reconcile(&flake(channel), &bad.to_string()).is_err(),
+                "{key}"
+            );
+        }
+    }
+    for bad in [
+        "?".to_string(),
+        "?lastModified=123".into(),
+        format!("?rev={REV}"),
+        format!("?rev={REV}&lastModified=123"),
+        format!("?lastModified=0123&rev={REV}"),
+        format!("{query}&"),
+        format!("{query}&dir=lib"),
+        format!("{query}{query}"),
+        format!("{query}#frag"),
+        query.replace("0123456789ab", "0123456789AB"),
+        query.replace("&rev", "&%72ev"),
+    ] {
+        let url = format!("{RELEASE}{bad}");
+        assert!(
+            reconcile(&flake(CHANNEL), &lock(CHANNEL, &url).to_string()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn an_indirect_nixpkgs_channel_must_match_the_lock() {
     let mut data = lock(CHANNEL, &RELEASE.replace(".xz", ".zst"));
     data["nodes"]["source"]["original"] =
