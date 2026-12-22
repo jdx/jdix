@@ -904,12 +904,22 @@ fn rename_opened(parent: &File, from: &CStr, to: &CStr, made: &rustix::fs::Stat)
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    // Held open from before its mode changes, so that sealing it again never
-    // depends on finding or opening it.
+    // Not even readable, maybe, so its mode changes before it is opened.
+    set_mode(parent, from, &stat, mode | Mode::RWXU)?;
+    // Held open from before the rename, so that sealing it again never
+    // depends on finding or opening it at its new name.
     let flags = OFlags::RDONLY | OFlags::DIRECTORY;
-    let copy = open_at(parent, from, flags, Mode::empty())?;
-    same(&copy, &stat)?;
-    rustix::fs::fchmod(&copy, mode | Mode::RWXU).map_err(errno)?;
+    let opened = open_at(parent, from, flags, Mode::empty())
+        .and_then(|copy| same(&copy, &stat).map(|_| copy));
+    let copy = match opened {
+        Ok(copy) => copy,
+        Err(error) => {
+            if same_entry(parent, from, made) {
+                let _ = set_mode(parent, from, &stat, mode);
+            }
+            return Err(error);
+        }
+    };
     let rename = |from, to| {
         rustix::fs::renameat_with(parent, from, parent, to, RenameFlags::NOREPLACE).map_err(errno)
     };
@@ -1509,5 +1519,13 @@ mod tests {
         rename_opened(&parent, copy, out, &made).unwrap();
         assert_eq!(mode("out"), 0o555);
         assert!(!same_entry(&parent, copy, &made));
+        // A build can leave a root that not even its owner can read.
+        for sealed in [0o000, 0o111] {
+            let path = temp.path().join("out");
+            fs::set_permissions(path, fs::Permissions::from_mode(sealed)).unwrap();
+            rename_opened(&parent, out, copy, &made).unwrap();
+            assert_eq!(mode("copy"), sealed);
+            rename_opened(&parent, copy, out, &made).unwrap();
+        }
     }
 }
