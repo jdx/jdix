@@ -716,6 +716,93 @@ fn stops_where_go_or_the_builder_would() {
     assert_eq!(stop, "there are no dependencies to vendor");
 }
 
+/// Go 1.21, 1.22, 1.24 and 1.25 vendor the same files of these modules.
+#[test]
+fn vendors_unusual_files_like_go() {
+    const EMBED: &str = "package pkg\n\nimport _ \"embed\"\n\n//go:embed";
+    let project = |files: &[(&str, &str)], links: &[(&str, &str)]| {
+        let require = "require example.org/dep v0.0.0\nreplace example.org/dep => ./dep\n";
+        let mut case = Case::new(&format!("go 1.21\n{require}"));
+        fs::remove_dir_all(case.source()).unwrap();
+        let go_mod = format!("module example.org/app\ngo 1.21\n{require}");
+        case.write("go.mod", &go_mod);
+        case.write(
+            "main.go",
+            "package main\nimport _ \"example.org/dep/pkg\"\n",
+        );
+        case.write("dep/go.mod", "module example.org/dep\ngo 1.21\n");
+        case.write("dep/pkg/a.go", &format!("{EMBED} data\nvar A string\n"));
+        case.write("dep/pkg/data/a.txt", "a");
+        case.write("dep/other/other.go", "package other\n");
+        for (name, text) in files {
+            case.write(name, text);
+        }
+        for (name, target) in links {
+            std::os::unix::fs::symlink(target, case.source().join(name)).unwrap();
+        }
+        let vendored = case.vendor()?;
+        let names = vendored.into_keys().filter(|name| name != "modules.txt");
+        let names = names.map(|name| name.replace("example.org/dep/", ""));
+        Ok::<_, String>(names.collect::<Vec<_>>())
+    };
+
+    // What a file embeds is copied even if no build has the file.
+    let ignored = |build: &str, pattern: &str| format!("{build}{EMBED} {pattern}\nvar B string\n");
+    for build in ["//go:build ignore\n\n", "// +build ignore\n\n"] {
+        let file = ignored(build, "extra/x.txt");
+        let files = [("dep/pkg/b.go", &*file), ("dep/pkg/extra/x.txt", "x")];
+        assert_eq!(
+            project(&files, &[]).unwrap(),
+            ["pkg/a.go", "pkg/data/a.txt", "pkg/extra/x.txt"]
+        );
+        let stop = project(&files[..1], &[]).unwrap_err();
+        assert!(stop.contains("extra/x.txt"), "{stop}");
+    }
+
+    // Symbolic links are never copied, but the imports of one to a Go file count.
+    // A pattern may match one inside a directory, but not name it.
+    let files = [
+        (
+            "dep/src/linked.go",
+            "package pkg\nimport _ \"example.org/dep/other\"\n",
+        ),
+        ("dep/src/text", "text"),
+        ("dep/PATENTS", "patents"),
+    ];
+    let links = [
+        ("dep/pkg/linked.go", "../src/linked.go"),
+        ("dep/pkg/note.txt", "../src/text"),
+        ("dep/pkg/data/linked.txt", "../../src/text"),
+        ("dep/LICENSE", "src/text"),
+    ];
+    assert_eq!(
+        project(&files, &links).unwrap(),
+        ["PATENTS", "other/other.go", "pkg/a.go", "pkg/data/a.txt"]
+    );
+
+    let embeds = format!("{EMBED} data/linked.txt\nvar B string\n");
+    let files = [("dep/pkg/b.go", &*embeds), ("dep/src/text", "text")];
+    let stop = project(&files, &links[2..3]).unwrap_err();
+    assert!(stop.contains("cannot embed irregular file"), "{stop}");
+
+    // A nested `vendor` directory is a package, but those below it are not.
+    let files = [
+        (
+            "sub/vendor/v.go",
+            "package vendor\nimport _ \"example.org/dep/other\"\n",
+        ),
+        (
+            "sub/vendor/below/b.go",
+            "package below\nimport _ \"example.org/dep/below\"\n",
+        ),
+        ("dep/below/below.go", "package below\n"),
+    ];
+    assert_eq!(
+        project(&files, &[]).unwrap(),
+        ["other/other.go", "pkg/a.go", "pkg/data/a.txt"]
+    );
+}
+
 #[test]
 fn reads_only_files_in_the_source() {
     let mut case = Case::new(&go_1_22());
