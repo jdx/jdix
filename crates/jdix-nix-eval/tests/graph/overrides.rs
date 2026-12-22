@@ -1,6 +1,6 @@
 use super::{
-    APP, Error, FlakeInput, HELPERS, SYSTEM, json, lock, node, plan_locked_package_graph, recipe,
-    resolve, root, trees,
+    APP, Error, FlakeInput, HELPERS, LEAF, SYSTEM, json, lock, node, plan_locked_package_graph,
+    recipe, resolve, root, trees,
 };
 
 #[test]
@@ -10,7 +10,6 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     lock["nodes"]["node_3"] = node("consumer");
     lock["nodes"]["node_3"]["inputs"]["dep"] = json!(["helpers", "copy"]);
     let lock = lock.to_string();
-    let graph = resolve(&lock).unwrap();
     let app = root(&APP.replace(
         "value = inputs.direct.value;",
         &recipe("inputs.helpers.value"),
@@ -25,7 +24,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         inputs.dep.url = "github:sample/original";
         outputs = { self, dep }: { inherit (dep) value; };
     }"#;
-    let check = |parent: &str, child: &str| {
+    let plan = |lock: &str, parent: &str, child: &str| {
+        let graph = resolve(lock).unwrap();
         let mut inputs = trees(&graph);
         inputs.get_mut("node_1").unwrap().files = root(parent);
         inputs.insert(
@@ -35,8 +35,34 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
                 files: root(child),
             },
         );
-        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
+        if let Some(library) = graph.nodes.get("node_4") {
+            inputs.insert(
+                "node_4".into(),
+                FlakeInput {
+                    source: library.source.as_ref().unwrap(),
+                    files: root(LEAF),
+                },
+            );
+        }
+        plan_locked_package_graph(&app, lock, &inputs, SYSTEM, "default")
     };
+    let check = |parent: &str, child: &str| plan(&lock, parent, child);
+    // Without the parent's replacement, this lock records the child's own path.
+    let kept = helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", "");
+    let mut own: serde_json::Value = serde_json::from_str(&lock).unwrap();
+    own["nodes"]["node_3"]["inputs"] =
+        json!({"lib": "node_4", "dep": ["helpers", "consumer", "lib"]});
+    own["nodes"]["node_4"] = node("library");
+    let own = own.to_string();
+    let follows = |path: &str| {
+        consumer
+            .replace(
+                "dep.url = \"github:sample/original\"",
+                &format!("lib.url = \"github:sample/library\"; inputs.dep.follows = \"{path}\""),
+            )
+            .replace("{ self, dep }", "{ self, lib, dep }")
+    };
+    assert_eq!(plan(&own, &kept, &follows("lib")).unwrap().args, ["ok"]);
     for url in [
         "github:sample/original?dir=lib&ref=v0.45.2",
         "gitlab:sample/original?dir=lib&ref=v0.45.2",
@@ -110,6 +136,11 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "nixpkgs/",
         "/nixpkgs",
     ] {
+        // Without the parent's replacement the path must match the lock.
+        assert!(
+            matches!(plan(&own, &kept, &follows(path)), Err(Error::Inputs(_))),
+            "{path}"
+        );
         for extra in [
             "",
             "inputs.dep.flake = false;",
@@ -126,9 +157,6 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
                 check(&helpers, consumer).unwrap(),
                 "{child}"
             );
-            // Without the parent's replacement the path must match the lock.
-            let parent = helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", "");
-            assert!(matches!(check(&parent, &child), Err(Error::Inputs(_))));
         }
     }
     for declaration in [
