@@ -2,7 +2,7 @@
 //! Every case compares that with the same file read whole.
 use super::archive::{ROOT, archive, object, source};
 use super::gnu_archive::{elf as elf_object, gnu, header};
-use super::{StoreObject, fs, private, relocate_trees, support};
+use super::{StoreObject, checked_pyc, fs, private, relocate_trees, support};
 use crate::{Report, tree, verify_relocated_trees};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -387,6 +387,34 @@ fn large_files_that_need_a_whole_read_are_refused() {
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}: {error}");
         assert!(error.to_string().contains("MiB"), "{name}: {error}");
     }
+}
+
+/// A checked cache records its source's hash, which needs the whole source.
+#[test]
+fn a_checked_python_cache_of_a_large_source_is_refused() {
+    let text = format!("PATH = \"{ROOT}\"\n").repeat(LIMIT as usize / ROOT.len());
+    let dir = private();
+    let trees = object_with(dir.path(), "lib/x.py", text.as_bytes());
+    let cache = trees[0].1.join("lib/__pycache__");
+    fs::create_dir(&cache).unwrap();
+    let pyc = checked_pyc(text.as_bytes());
+    fs::write(cache.join("x.cpython-312.pyc"), pyc).unwrap();
+    let run = |limit| {
+        let output = private();
+        tree::with_input_limit(limit, || {
+            relocate_trees(&trees, output.path(), private().path())
+        })
+    };
+    let report = run(tree::INPUT_LIMIT).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 1);
+    let error = run(LIMIT).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    let error = error.to_string();
+    assert!(error.contains("x.cpython-312.pyc: "), "{error}");
+    assert!(
+        error.contains("x.py exceeds the 2 MiB file limit"),
+        "{error}"
+    );
 }
 
 /// A reused prefix is compared with what a new relocation would write.

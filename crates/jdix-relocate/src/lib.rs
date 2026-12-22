@@ -305,9 +305,12 @@ impl Report {
 /// if it is an ELF image, a static archive with no member over 512 MiB or
 /// UTF-8 text, or in any format but CPython bytecode if it has no store
 /// reference. Any other is refused, including a Mach-O image that needs
-/// signing again. A streamed archive may have up to 1,048,576 members, and an
-/// ELF member with references as many sections. A signed Mach-O image may grow
-/// to 528 MiB. Verification streams files of up to 4 GiB.
+/// signing again. So is a checked CPython file of any size whose source is over
+/// 512 MiB, because its source hash needs the whole source; renaming the store
+/// directory instead keeps the hash. A streamed archive may have up to
+/// 1,048,576 members, and an ELF member with references as many sections. A
+/// signed Mach-O image may grow to 528 MiB. Verification streams files of up to
+/// 4 GiB.
 /// Unrecognized binaries without store references are copied unchanged.
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with
