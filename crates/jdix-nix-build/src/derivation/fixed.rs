@@ -24,6 +24,7 @@ mod cargo_vendor;
 mod composer_deps;
 mod composer_vendor;
 mod fetchpatch;
+mod go_modules;
 mod go_proxy;
 mod npm_deps;
 mod nupkg;
@@ -39,6 +40,7 @@ use cargo_vendor::CargoVendorStaging;
 use composer_deps::ComposerDeps;
 use composer_vendor::ComposerVendor;
 use fetchpatch::{FetchPatch, MAX_PATCH};
+use go_modules::GoModules;
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -226,6 +228,8 @@ enum Kind {
     ComposerDeps(ComposerDeps),
     /// nixpkgs `mkComposerVendor` vendor directory.
     ComposerVendor(Box<ComposerVendor>),
+    /// The vendor directory of nixpkgs `buildGoModule`.
+    GoModules(Box<GoModules>),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -241,6 +245,7 @@ impl Kind {
             Kind::YarnDeps(deps) => deps.sources(),
             Kind::ComposerDeps(deps) => deps.sources(),
             Kind::ComposerVendor(vendor) => vendor.sources(),
+            Kind::GoModules(modules) => modules.sources(),
             _ => Vec::new(),
         }
     }
@@ -455,6 +460,9 @@ impl Recipe {
     fn authorized(&self, public_go_proxy: Option<&PublicGoProxy>) -> bool {
         match &self.kind {
             Kind::GoModule(module) => public_go_proxy.is_some_and(|policy| policy.allows(module)),
+            // Which modules it needs is only known from the source, so each is
+            // checked before its download.
+            Kind::GoModules(_) => public_go_proxy.is_some(),
             _ => true,
         }
     }
@@ -905,6 +913,11 @@ impl Fixed {
                     let matches = |path: &Path| self.matches(path);
                     composer_vendor::realize(&self.drv, vendor, pool, &path, &matches, upstream)?;
                 }
+                Kind::GoModules(modules) => {
+                    let policy = fetcher.public_go_proxy.expect("authorized above");
+                    go_modules::realize(&self.drv, modules, pool, &path, policy, upstream)?;
+                    ignored = modules.ignored();
+                }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
@@ -1193,7 +1206,8 @@ impl Fixed {
             | Kind::PnpmDeps(_)
             | Kind::YarnDeps(_)
             | Kind::ComposerDeps(_)
-            | Kind::ComposerVendor(_) => {
+            | Kind::ComposerVendor(_)
+            | Kind::GoModules(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -2092,6 +2106,7 @@ fn dependencies(
         yarn_deps::recipe,
         composer_deps::recipe,
         composer_vendor::recipe,
+        go_modules::recipe,
     ]
     .into_iter()
     .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))

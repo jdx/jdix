@@ -1,0 +1,856 @@
+use super::*;
+use crate::derivation::fixed::Upstream;
+use crate::derivation::fixed::go_proxy::GoModule;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{self, Cursor, Write};
+use std::path::PathBuf;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+/// The files of every module, each after a line with its version and path.
+const MODULES: &str = r#"
+-- example.org/a@v1.2.0/go.mod --
+module example.org/a
+
+go 1.18
+
+require (
+	example.org/b v1.1.0
+	example.org/testonly v1.0.0
+)
+-- example.org/a@v1.2.0/LICENSE --
+license of a
+-- example.org/a@v1.2.0/a.go --
+// Package a is described here.
+package a
+
+import (
+	"embed"
+	_ "example.org/b/sub"
+	"fmt"
+)
+
+//go:embed data/*.txt "with space.txt"
+//go:embed all:tree
+var files embed.FS
+
+func A() { fmt.Println(files) }
+-- example.org/a@v1.2.0/a_windows.go --
+package a
+
+import _ "example.org/win/deep/er"
+-- example.org/a@v1.2.0/a_test.go --
+package a
+
+import _ "example.org/testonly"
+-- example.org/a@v1.2.0/generate.go --
+//go:build ignore
+
+package main
+
+import _ "example.org/nowhere"
+-- example.org/a@v1.2.0/old.go --
+// +build ignore
+
+package main
+-- example.org/a@v1.2.0/both.go --
+//go:build linux && !linux
+
+package a
+-- example.org/a@v1.2.0/cgo.go --
+//go:build cgo && (darwin || !go1.5)
+
+package a
+
+import "C"
+-- example.org/a@v1.2.0/asm.s --
+TEXT
+-- example.org/a@v1.2.0/_hidden.go --
+package broken import
+-- example.org/a@v1.2.0/syntax_error.txt --
+text
+-- example.org/a@v1.2.0/with space.txt --
+space
+-- example.org/a@v1.2.0/data/one.txt --
+one
+-- example.org/a@v1.2.0/data/two.md --
+two
+-- example.org/a@v1.2.0/tree/.hidden --
+hidden
+-- example.org/a@v1.2.0/tree/deep/_under --
+under
+-- example.org/a@v1.2.0/tree/deep/file --
+file
+-- example.org/a@v1.2.0/unused/unused.go --
+package unused
+-- example.org/a@v1.2.0/used/used.go --
+package used
+-- example.org/a@v1.2.0/used/used_test.go --
+package used
+
+import (
+	_ "embed"
+)
+
+//go:embed testdata/golden
+var golden string
+-- example.org/a@v1.2.0/used/testdata/golden --
+golden
+-- example.org/a@v1.1.0/go.mod --
+module example.org/a
+
+go 1.18
+-- example.org/a@v1.1.0/a.go --
+package a
+-- example.org/b@v1.1.0/go.mod --
+module example.org/b
+
+require example.org/win v1.4.0
+-- example.org/b@v1.1.0/b.go --
+package b
+-- example.org/b@v1.1.0/NOTICE --
+notice of b
+-- example.org/b@v1.1.0/COPYING.md --
+copying of b
+-- example.org/b@v1.1.0/sub/sub.go --
+package sub
+-- example.org/b@v1.1.0/sub/go.sum --
+a sum
+-- example.org/win@v1.4.0/go.mod --
+module example.org/win
+
+go 1.20
+-- example.org/win@v1.4.0/PATENTS --
+patents of win
+-- example.org/win@v1.4.0/deep/LICENSE.txt --
+license of deep
+-- example.org/win@v1.4.0/deep/LICENSES/x --
+not copied
+-- example.org/win@v1.4.0/deep/er/er.go --
+package er
+
+import _ "appengine/urlfetch"
+-- example.org/win@v1.3.0/go.mod --
+module example.org/win
+-- example.org/win@v1.3.0/deep/er/er.go --
+package er
+-- example.org/win/deep@v0.1.0/go.mod --
+module example.org/win/deep
+-- example.org/win/deep@v0.1.0/other.go --
+package deep
+-- example.org/win/deep@v0.2.0/go.mod --
+module example.org/win/deep
+-- example.org/win/deep@v0.2.0/er/er.go --
+package er
+-- example.org/testonly@v1.0.0/go.mod --
+module example.org/testonly
+-- example.org/testonly@v1.0.0/testonly.go --
+package testonly
+-- example.org/Upper/v2@v2.0.0-pre.1/go.mod --
+module example.org/Upper/v2
+
+go 1.17
+-- example.org/Upper/v2@v2.0.0-pre.1/lib/lib.go --
+package lib
+-- example.org/old@v3.0.0+incompatible/go.mod --
+module example.org/old
+-- example.org/old@v3.0.0+incompatible/old.go --
+package old
+-- example.org/fork@v0.0.9/go.mod --
+module example.org/fork
+
+go 1.15
+-- example.org/fork@v0.0.9/old.go --
+package old
+-- example.org/fork@v0.0.9/fork.txt --
+fork
+-- example.org/cmd@v1.0.0/go.mod --
+module example.org/cmd
+-- example.org/cmd@v1.0.0/run/main.go --
+package main
+
+func main() {}
+"#;
+
+/// The main module without its `go.mod`.
+const MAIN: &str = r#"
+-- main.go --
+package main
+
+import (
+	_ "example.org/Upper/v2/lib"
+	_ "example.org/a"
+	_ "example.org/app/internal"
+	"example.org/old"
+)
+
+func main() {}
+-- main_test.go --
+package main
+
+import _ "example.org/testonly"
+-- internal/internal.go --
+package internal
+
+import _ "example.org/a/used"
+-- local/go.mod --
+module example.org/local
+
+go 1.19
+-- local/pkg/pkg.go --
+package pkg
+-- local/pkg/pkg_test.go --
+package pkg
+
+import _ "example.org/nowhere"
+-- local/AUTHORS --
+authors of local
+-- nested/go.mod --
+module example.org/nested
+-- nested/nested.go --
+package nested
+
+import _ "example.org/nowhere"
+-- _tools/tools.go --
+package tools
+
+import _ "example.org/nowhere"
+-- cmd/x/testdata/x.go --
+package x
+
+import _ "example.org/nowhere"
+-- cmd/x/main.go --
+package main
+
+import _ "example.org/local/pkg"
+
+func main() {}
+-- cmd/x/ignored.go --
+//go:build ignore
+
+package main
+
+import _ "example.org/nowhere"
+"#;
+
+const REQUIRED: &str = "
+require (
+	example.org/a v1.2.0
+	example.org/b v1.1.0 // indirect
+	example.org/local v0.0.0
+	example.org/old v3.0.0+incompatible
+	\"example.org/Upper/v2\" v2.0.0-pre.1
+	example.org/testonly v1.0.0
+	example.org/win v1.4.0 // indirect
+	example.org/win/deep v0.1.0 // indirect
+)
+replace (
+	example.org/local => ./local
+	example.org/old v3.0.0+incompatible => example.org/fork v0.0.9
+	example.org/none v1.0.0 => ../none
+	example.org/any => example.org/fork v0.0.9
+)
+";
+
+fn files(text: &str) -> Vec<(String, String)> {
+    let mut files = Vec::<(String, String)>::new();
+    for line in text.split_inclusive('\n') {
+        let name = line
+            .strip_prefix("-- ")
+            .and_then(|line| line.strip_suffix(" --\n"));
+        match (name, files.last_mut()) {
+            (Some(name), _) => files.push((name.into(), String::new())),
+            (None, Some((_, text))) => text.push_str(line),
+            (None, None) => {}
+        }
+    }
+    files
+}
+
+/// The proxy's files by their path in it, and a `go.sum` for all of them.
+fn proxy() -> (BTreeMap<String, Vec<u8>>, String) {
+    let mut modules = BTreeMap::<(String, String), Vec<(String, String)>>::new();
+    for (name, text) in files(MODULES) {
+        let (path, rest) = name.split_once('@').unwrap();
+        let (version, _) = rest.split_once('/').unwrap();
+        let module = (path.to_owned(), version.to_owned());
+        modules.entry(module).or_default().push((name, text));
+    }
+    let mut proxy = BTreeMap::new();
+    let mut sums = String::new();
+    for ((path, version), files) in modules {
+        let module = GoModule::new(&path, &version).unwrap();
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, text) in &files {
+            let options = SimpleFileOptions::default();
+            zip.start_file(name.as_str(), options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            if name.ends_with("/go.mod") {
+                let sum = sum("go.mod", text);
+                sums += &format!("{path} {version}/go.mod {sum}\n");
+                let at = module.proxy_path();
+                proxy.insert(format!("{at}.mod"), text.clone().into_bytes());
+                let info = format!("{{\"Version\":\"{version}\"}}");
+                proxy.insert(format!("{at}.info"), info.into_bytes());
+            }
+        }
+        let zip = zip.finish().unwrap().into_inner();
+        let mut names: Vec<_> = files.iter().collect();
+        names.sort();
+        let lines = names.iter().map(|(name, text)| line(name, text));
+        sums += &format!("{path} {version} {}\n", h1(&lines.collect::<String>()));
+        proxy.insert(format!("{}.zip", module.proxy_path()), zip);
+    }
+    (proxy, sums)
+}
+
+fn line(name: &str, text: &str) -> String {
+    format!("{}  {name}\n", hex::encode(Sha256::digest(text)))
+}
+
+fn h1(lines: &str) -> String {
+    use base64::prelude::*;
+    format!("h1:{}", BASE64_STANDARD.encode(Sha256::digest(lines)))
+}
+
+fn sum(name: &str, text: &str) -> String {
+    h1(&line(name, text))
+}
+
+fn approved() -> PublicGoProxy {
+    let names: BTreeSet<_> = files(MODULES)
+        .into_iter()
+        .map(|(name, _)| {
+            let (path, rest) = name.split_once('@').unwrap();
+            let version = rest.split('/').next().unwrap();
+            (path.to_owned(), version.to_owned())
+        })
+        .collect();
+    PublicGoProxy::new(names.iter().map(|(a, b)| (a.as_str(), b.as_str()))).unwrap()
+}
+
+struct Case {
+    dir: tempfile::TempDir,
+    modules: GoModules,
+    policy: PublicGoProxy,
+    requests: Vec<String>,
+}
+
+impl Case {
+    fn new(go_mod: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let case = Self {
+            dir,
+            modules: GoModules {
+                src: SourceInput {
+                    input: Input::Source(String::new()),
+                    name: String::new(),
+                },
+                dir: String::new(),
+                delete_vendor: false,
+                ignore_workspace: false,
+                go: Some(25),
+                hooks: Vec::new(),
+            },
+            policy: approved(),
+            requests: Vec::new(),
+        };
+        for (name, text) in files(MAIN) {
+            case.write(&name, &text);
+        }
+        case.write("go.mod", &format!("module example.org/app\n{go_mod}"));
+        case.write("go.sum", &proxy().1);
+        case
+    }
+
+    fn source(&self) -> PathBuf {
+        self.dir.path().join("src")
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.source().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn vendor(&mut self) -> Result<BTreeMap<String, String>, String> {
+        let (proxy, _) = proxy();
+        let out = self.dir.path().join("out");
+        let _ = fs::remove_dir_all(&out);
+        let requests = &mut self.requests;
+        requests.clear();
+        let mut upstream = Upstream::Get(Box::new(|url: &str| {
+            let path = url.strip_prefix("https://proxy.golang.org/").unwrap();
+            requests.push(path.to_owned());
+            let body = proxy.get(path).ok_or(io::ErrorKind::NotFound)?.clone();
+            Ok(Box::new(Cursor::new(body)) as Box<dyn io::Read>)
+        }));
+        let source = self.dir.path().join("src");
+        let result = vendor::vendor(&self.modules, &source, &out, &self.policy, &mut upstream);
+        result.map(|()| tree(&out)).map_err(|stop| match stop {
+            Stop::Reason(reason) => reason,
+            Stop::Unapproved(module) => format!("unapproved {module}"),
+            Stop::Error(error) => error.to_string(),
+        })
+    }
+}
+
+/// The files below `root` with their contents, and its empty directories.
+fn tree(root: &Path) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let mut empty = true;
+        for entry in fs::read_dir(&dir).unwrap() {
+            empty = false;
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            files.insert(name.to_owned(), fs::read_to_string(&path).unwrap());
+        }
+        if empty {
+            let name = dir.strip_prefix(root).unwrap().to_str().unwrap();
+            files.insert(format!("{name}/"), String::new());
+        }
+    }
+    files
+}
+
+/// `go` directives for which Go vendors differently.
+fn cases() -> Vec<(&'static str, String)> {
+    let tool = "tool example.org/cmd/run\nrequire example.org/cmd v1.0.0\n";
+    let ignore = "ignore (\n\t./cmd\n\tnested\n)\n";
+    // Before Go 1.17 what only another module needs is not listed.
+    let old = REQUIRED
+        .replace("\texample.org/win v1.4.0 // indirect\n", "")
+        .replace("\texample.org/b v1.1.0 // indirect\n", "");
+    vec![
+        ("tool", format!("go 1.24\n{tool}{REQUIRED}")),
+        ("ignore", format!("go 1.25.0\n{ignore}{REQUIRED}")),
+        ("1.22", format!("go 1.22\n{REQUIRED}")),
+        ("1.21", format!("go 1.21\n{REQUIRED}")),
+        ("1.17", format!("go 1.17\n{REQUIRED}")),
+        ("1.16", format!("go 1.16\n{old}")),
+        ("1.13", format!("go 1.13\n{old}")),
+        ("none", old),
+    ]
+}
+
+/// Compare with a real Go, which reads the same modules from files.
+#[test]
+#[ignore = "requires MISE_PKG_TEST_GO with the path of Go 1.21 or newer"]
+fn vendors_what_go_vendors() {
+    let go = std::env::var_os("MISE_PKG_TEST_GO").unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let mut versions = BTreeMap::<String, String>::new();
+    for (path, bytes) in proxy().0 {
+        let file = shared.path().join("proxy").join(&path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+        if let Some((module, version)) = path.split_once("/@v/")
+            && let Some(version) = version.strip_suffix(".info")
+        {
+            *versions.entry(module.to_owned()).or_default() += &format!("{version}\n");
+        }
+    }
+    for (module, list) in versions {
+        let file = shared.path().join("proxy").join(module).join("@v/list");
+        fs::write(file, list).unwrap();
+    }
+    let mut different = Vec::new();
+    let version = std::process::Command::new(&go)
+        .args(["env", "GOVERSION"])
+        .env("GOTOOLCHAIN", "local")
+        .output();
+    let version = String::from_utf8(version.unwrap().stdout).unwrap();
+    let minor: u32 = version.split('.').nth(1).unwrap().trim().parse().unwrap();
+    for (name, go_mod) in cases() {
+        let needs = match name {
+            "tool" => 24,
+            "ignore" => 25,
+            _ => 22,
+        };
+        // Go 1.21 has no newer language version to vendor for.
+        if minor < needs && !matches!(name, "1.21" | "1.17" | "1.16" | "1.13" | "none") {
+            continue;
+        }
+        let mut case = Case::new(&go_mod);
+        case.modules.go = Some(minor);
+        let ours = case.vendor();
+        let output = std::process::Command::new(&go)
+            .args(["mod", "vendor"])
+            .current_dir(case.source())
+            .env_clear()
+            .env("HOME", shared.path())
+            .env("GOTOOLCHAIN", "local")
+            .env("GONOSUMDB", "*")
+            .env("GOFLAGS", "-modcacherw")
+            .env(
+                "GOPROXY",
+                format!("file://{}/proxy", shared.path().display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let theirs = tree(&case.source().join("vendor"));
+        if ours.as_ref() != Ok(&theirs) {
+            different.push(format!("{name}\nours: {ours:#?}\ntheirs: {theirs:#?}"));
+        }
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
+}
+
+fn go_1_22() -> String {
+    format!("go 1.22\n{REQUIRED}")
+}
+
+/// `vendors_what_go_vendors` shows that Go writes the same files.
+#[test]
+fn vendors_the_packages_that_are_imported() {
+    let mut case = Case::new(&go_1_22());
+    let mut vendored = case.vendor().unwrap();
+    let list = "\
+# example.org/Upper/v2 v2.0.0-pre.1
+## explicit; go 1.17
+example.org/Upper/v2/lib
+# example.org/a v1.2.0
+## explicit; go 1.18
+example.org/a
+example.org/a/used
+# example.org/b v1.1.0
+## explicit
+example.org/b/sub
+# example.org/local v0.0.0 => ./local
+## explicit; go 1.19
+example.org/local/pkg
+# example.org/old v3.0.0+incompatible => example.org/fork v0.0.9
+## explicit; go 1.15
+example.org/old
+# example.org/testonly v1.0.0
+## explicit
+example.org/testonly
+# example.org/win v1.4.0
+## explicit; go 1.20
+example.org/win/deep/er
+# example.org/win/deep v0.1.0
+## explicit
+# example.org/local => ./local
+# example.org/none v1.0.0 => ../none
+# example.org/any => example.org/fork v0.0.9
+";
+    assert_eq!(vendored.remove("modules.txt").as_deref(), Some(list));
+    let names = [
+        "Upper/v2/lib/lib.go",
+        "a/LICENSE",
+        "a/_hidden.go",
+        "a/a.go",
+        "a/a_windows.go",
+        "a/asm.s",
+        "a/both.go",
+        "a/cgo.go",
+        "a/data/one.txt",
+        "a/syntax_error.txt",
+        "a/tree/.hidden",
+        "a/tree/deep/_under",
+        "a/tree/deep/file",
+        "a/used/used.go",
+        "a/with space.txt",
+        "b/COPYING.md",
+        "b/NOTICE",
+        "b/sub/sub.go",
+        "local/AUTHORS",
+        "local/pkg/pkg.go",
+        "old/fork.txt",
+        "old/old.go",
+        "testonly/testonly.go",
+        "win/PATENTS",
+        "win/deep/LICENSE.txt",
+        "win/deep/er/er.go",
+    ];
+    let names = names.map(|name| format!("example.org/{name}"));
+    assert_eq!(vendored.keys().collect::<Vec<_>>(), Vec::from_iter(&names));
+    let modules: BTreeMap<_, _> = files(MODULES).into_iter().collect();
+    for (name, module) in [
+        ("a/a.go", "a@v1.2.0/a.go"),
+        ("old/old.go", "fork@v0.0.9/old.go"),
+        ("win/deep/er/er.go", "win@v1.4.0/deep/er/er.go"),
+    ] {
+        let module = format!("example.org/{module}");
+        assert_eq!(vendored[&format!("example.org/{name}")], modules[&module]);
+    }
+    // Each file is asked for once, and those of unused versions never.
+    let mut requests = case.requests.clone();
+    requests.sort();
+    requests.dedup();
+    assert_eq!(requests.len(), case.requests.len());
+    assert!(!requests.iter().any(|path| path.contains("v1.3.0")));
+}
+
+#[test]
+fn asks_the_proxy_only_for_approved_modules() {
+    let mut case = Case::new(&go_1_22());
+    case.policy = PublicGoProxy::default();
+    let unapproved = case.vendor().unwrap_err();
+    assert!(unapproved.starts_with("unapproved example.org/"));
+    assert!(case.requests.is_empty(), "{:?}", case.requests);
+
+    case.policy = PublicGoProxy::new([("example.org/a", "v1.2.0")]).unwrap();
+    assert!(case.vendor().unwrap_err().starts_with("unapproved "));
+    let only_a = |path: &String| path.starts_with("example.org/a/@v/v1.2.0.");
+    assert!(case.requests.iter().all(only_a), "{:?}", case.requests);
+}
+
+/// The hash of `line` in the `go.sum`, replaced by one of nothing.
+fn wrong_sum(module: &str) -> String {
+    let (_, sums) = proxy();
+    let lines = sums.lines().map(|line| match line.strip_prefix(module) {
+        Some(_) => format!("{module}{}\n", h1("")),
+        None => format!("{line}\n"),
+    });
+    lines.collect()
+}
+
+#[test]
+fn stops_where_go_or_the_builder_would() {
+    let sums = proxy().1;
+    let without = |module: &str| {
+        let lines = sums.lines().filter(|line| !line.starts_with(module));
+        lines.map(|line| format!("{line}\n")).collect::<String>()
+    };
+    let deep = go_1_22().replace("win/deep v0.1.0", "win/deep v0.2.0");
+    let import = |path: &str| format!("package main\nimport _ \"{path}\"\n");
+    let nothing = "module example.org/app\ngo 1.22\n".to_owned();
+    for (name, text, reason) in [
+        (
+            "go.sum",
+            without("example.org/a v1.2.0 "),
+            "go.sum has no hash for example.org/a@v1.2.0",
+        ),
+        (
+            "go.sum",
+            wrong_sum("example.org/a v1.2.0 "),
+            "https://proxy.golang.org/example.org/a/@v/v1.2.0.zip does not match its hash in go.sum",
+        ),
+        (
+            "go.sum",
+            wrong_sum("example.org/a v1.2.0/go.mod "),
+            "https://proxy.golang.org/example.org/a/@v/v1.2.0.mod does not match its hash in go.sum",
+        ),
+        (
+            "go.mod",
+            format!("module example.org/app\n{deep}"),
+            "more than one module has the package example.org/win/deep/er",
+        ),
+        (
+            "new.go",
+            import("example.org/nowhere"),
+            "no required module has the package example.org/nowhere",
+        ),
+        (
+            "new.go",
+            import("example.org/none/x"),
+            "no required module has the package example.org/none/x",
+        ),
+        (
+            "go.mod",
+            format!("module example.org/app\n{}", go_1_22()).replace("=> ./local", "=> ../local"),
+            "the replacement ../local is no directory",
+        ),
+        (
+            "go.mod",
+            nothing,
+            "no required module has the package example.org/",
+        ),
+        (
+            "vendor/modules.txt",
+            String::new(),
+            "src has a vendor directory",
+        ),
+        (
+            "go.work",
+            "go 1.22\nuse .\n".to_owned(),
+            "the workspace go.work is unsupported",
+        ),
+    ] {
+        let mut case = Case::new(&go_1_22());
+        case.write(name, &text);
+        let stop = case.vendor().unwrap_err();
+        assert!(stop.starts_with(reason), "{name}: {stop}");
+    }
+
+    let mut case = Case::new(&go_1_22());
+    let expected = case.vendor().unwrap();
+    case.modules.delete_vendor = true;
+    let stop = case.vendor().unwrap_err();
+    assert_eq!(stop, "src has no vendor directory for deleteVendor");
+    case.write("vendor/example.org/a/a.go", "package broken");
+    assert_eq!(case.vendor().as_ref(), Ok(&expected));
+    case.write("go.work", "go 1.22\n");
+    case.modules.ignore_workspace = true;
+    assert_eq!(case.vendor(), Ok(expected));
+
+    let mut case = Case::new(&go_1_22());
+    case.modules.go = Some(21);
+    let stop = case.vendor().unwrap_err();
+    assert_eq!(
+        stop,
+        "go.mod requires go >= 1.22, but the builder has Go 1.21"
+    );
+    assert!(case.requests.is_empty());
+    case.modules.hooks.push("postPatch");
+    assert!(case.vendor().is_ok());
+
+    let mut case = Case::new("go 1.22\n");
+    for (name, _) in files(MAIN) {
+        fs::remove_file(case.source().join(name)).unwrap();
+    }
+    case.write("main.go", "package main\nimport _ \"fmt\"\n");
+    let stop = case.vendor().unwrap_err();
+    assert_eq!(stop, "there are no dependencies to vendor");
+}
+
+#[test]
+fn reads_only_files_in_the_source() {
+    let mut case = Case::new(&go_1_22());
+    let outside = case.dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("pkg.go"), "package pkg\n").unwrap();
+    fs::remove_dir_all(case.source().join("local/pkg")).unwrap();
+    std::os::unix::fs::symlink(&outside, case.source().join("local/pkg")).unwrap();
+    let stop = case.vendor().unwrap_err();
+    assert!(stop.ends_with("pkg leads out of src"), "{stop}");
+
+    let mut case = Case::new(&go_1_22().replace("=> ./local", "=> ../local"));
+    case.write("../local/go.mod", "module example.org/local\n");
+    let stop = case.vendor().unwrap_err();
+    assert_eq!(stop, "../local leads out of src");
+}
+
+const SRC: &str = "/nix/store/55555555555555555555555555555555-source";
+const PACKAGE: &str = "
+runHook preBuild
+
+if [ -d vendor ]; then
+  echo \"vendor folder exists, please set 'vendorHash = null;' in your expression\"
+  exit 10
+fi
+
+export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE
+if (( \"${NIX_DEBUG:-0}\" >= 1 )); then
+  goModVendorFlags+=(-v)
+fi
+go mod vendor \"${goModVendorFlags[@]}\"
+
+mkdir -p vendor
+
+runHook postBuild
+";
+
+fn parse_with(changes: &[(&str, &str)]) -> Result<GoModules, String> {
+    let install = "
+runHook preInstall
+
+cp -r --reflink=auto vendor $out
+
+if ! [ \"$(ls -A $out)\" ]; then
+  echo \"vendor folder is empty, please set 'vendorHash = null;' in your expression\"
+  exit 10
+fi
+
+runHook postInstall
+";
+    let configure = "
+runHook preConfigure
+export GOCACHE=$TMPDIR/go-cache
+export GOPATH=\"$TMPDIR/go\"
+cd \"$modRoot\"
+runHook postConfigure
+";
+    let go = "/nix/store/33333333333333333333333333333333-go-1.25.4 /nix/store/33333333333333333333333333333333-git-2.51.2";
+    let mut env: BTreeMap<String, String> = [
+        ("buildPhase", PACKAGE),
+        ("configurePhase", configure),
+        ("installPhase", install),
+        ("dontFixup", "1"),
+        ("GO111MODULE", "on"),
+        ("modRoot", "./"),
+        ("nativeBuildInputs", go),
+        ("src", SRC),
+    ]
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .into();
+    for (key, value) in changes {
+        env.insert((*key).to_owned(), (*value).to_owned());
+    }
+    let attrs = Attributes {
+        env: &env,
+        structured: None,
+    };
+    let inputs = BTreeSet::from([Input::Source(SRC["/nix/store/".len()..].into())]);
+    parse(&attrs, Method::Nar, &inputs, &BTreeMap::new())
+}
+
+#[test]
+fn recognizes_the_phases_of_build_go_module() {
+    let modules = parse_with(&[]).unwrap();
+    assert_eq!((modules.dir.as_str(), modules.go), ("", Some(25)));
+    assert!(!modules.delete_vendor && !modules.ignore_workspace);
+    assert_eq!(modules.ignored(), None);
+
+    let delete = PACKAGE.replace(
+        "if [ -d vendor ]",
+        "if [ ! -d vendor ]; then
+  echo \"vendor folder does not exist, 'deleteVendor' is not needed\"
+  exit 10
+else
+  rm -rf vendor
+fi
+
+if [ -d vendor ]",
+    );
+    let modules = parse_with(&[
+        ("buildPhase", &delete),
+        ("sourceRoot", "source/cmd/"),
+        ("modRoot", "./tool"),
+        ("GOWORK", "off"),
+        ("nativeBuildInputs", ""),
+        ("postPatch", "rm -r gopls"),
+        ("preBuild", "go generate"),
+    ])
+    .unwrap();
+    assert_eq!((modules.dir.as_str(), modules.go), ("cmd/tool", None));
+    assert!(modules.delete_vendor && modules.ignore_workspace);
+    let ignored = modules.ignored().unwrap();
+    assert!(ignored.contains("postPatch") && ignored.contains("preBuild"));
+
+    let download = PACKAGE.replace("go mod vendor", "go mod download");
+    let tidy = PACKAGE.replace("go mod vendor", "go mod tidy; go mod vendor");
+    for (key, value, reason) in [
+        ("buildPhase", download.as_str(), "proxyVendor"),
+        ("buildPhase", tidy.as_str(), "buildPhase"),
+        ("installPhase", "cp -r vendor $out", "installPhase"),
+        ("configurePhase", "cd \"$modRoot\"", "configurePhase"),
+        ("dontFixup", "", "dontFixup"),
+        ("goModVendorFlags", "-e", "goModVendorFlags"),
+        ("GOWORK", "/build/go.work", "GOWORK"),
+        ("modRoot", "../other", "modRoot"),
+        ("modRoot", "/etc", "modRoot"),
+        ("modRoot", "$HOME", "modRoot"),
+        ("sourceRoot", "other", "sourceRoot"),
+        (
+            "src",
+            "/nix/store/44444444444444444444444444444444-source",
+            "src",
+        ),
+    ] {
+        let error = parse_with(&[(key, value)]).unwrap_err();
+        assert!(error.contains(reason), "{key}: {error}");
+    }
+}
