@@ -35,6 +35,7 @@ use jdix_store::source::{Entry, LargeSource, TarballLimits};
 use project::{HexLock, Locked, MIX_EXS, MIX_LOCK, Project};
 use resolve::Projects;
 use serde_json::{Map, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -259,7 +260,7 @@ struct Fetch<'a, 'b> {
     src: &'a Path,
     out_path: &'a Path,
     upstream: &'a mut Upstream<'b>,
-    /// The bytes that may still be downloaded from hex.pm.
+    /// The bytes that may still be downloaded, from hex.pm and Git servers.
     downloads: u64,
     budget: Budget,
     /// The directory of each fetched project.
@@ -390,8 +391,15 @@ impl Projects for Fetch<'_, '_> {
             nar_bytes: LargeSource::MAX_NAR,
             ..TarballLimits::default()
         };
+        let left = Cell::new(self.downloads);
         let archive = crate::sources::fetch_git_fixed(
-            &mut |request| send(request),
+            &mut |request| {
+                let response = send(request)?;
+                Ok(Counted {
+                    response,
+                    left: &left,
+                })
+            },
             &source.url,
             rev,
             false,
@@ -399,6 +407,7 @@ impl Projects for Fetch<'_, '_> {
             limits,
             context.drv,
         )?;
+        self.downloads = left.get();
         let tree = archive
             .index()
             .map_err(|err| context.failed(err.to_string()))?;
@@ -530,6 +539,22 @@ impl<'a> Sparse<'a> {
     }
 }
 
+/// A response whose bytes count towards the downloads that are `left`.
+struct Counted<'a, R> {
+    response: R,
+    left: &'a Cell<u64>,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let size = self.response.read(buffer)?;
+        let left = self.left.get().checked_sub(size as u64);
+        let left = left.ok_or_else(|| super::tar::invalid("exceeds the download size limit"))?;
+        self.left.set(left);
+        Ok(size)
+    }
+}
+
 /// Create `path` with its parents, which all count.
 fn create_parents(path: &Path, budget: &mut Budget) -> io::Result<()> {
     let new = path.ancestors().take_while(|path| !path.exists());
@@ -557,6 +582,21 @@ mod tests {
         create("a").unwrap();
         assert!(create("f").is_err());
         assert!(!directory.path().join("f").exists());
+    }
+
+    #[test]
+    fn responses_share_the_downloads() {
+        let left = Cell::new(5);
+        let response = |size: usize| Counted {
+            response: io::repeat(0).take(size as u64),
+            left: &left,
+        };
+        io::copy(&mut response(3), &mut io::sink()).unwrap();
+        assert_eq!(left.get(), 2);
+        let error = io::copy(&mut response(3), &mut io::sink()).unwrap_err();
+        assert_eq!(error.to_string(), "exceeds the download size limit");
+        io::copy(&mut response(2), &mut io::sink()).unwrap();
+        assert_eq!(left.get(), 0);
     }
 
     #[test]
