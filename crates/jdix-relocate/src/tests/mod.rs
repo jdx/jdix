@@ -6,6 +6,7 @@ mod dangling;
 mod deep;
 mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod elf_segments;
 mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fingerprint;
@@ -20,6 +21,7 @@ mod large;
 mod link;
 mod nixpkgs;
 mod ocaml;
+mod ocaml_archive;
 mod phar;
 mod sealed;
 mod shell;
@@ -33,6 +35,7 @@ mod sync;
 mod terminfo;
 mod typelib;
 mod universal;
+mod zipapp;
 mod zsh;
 
 use crate::{

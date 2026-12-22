@@ -10,6 +10,9 @@ use std::rc::Rc;
 
 mod deep;
 
+/// An all-zero SHA-512 digest in hexadecimal. Shorter digests are prefixes.
+const ZERO_HEX: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
 // Cache only the identities needed by dependents, never the full ATerm.
 struct Computed {
     drv_path: String,
@@ -301,6 +304,8 @@ impl<'a> Eval<'a> {
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::String(_),
                 ) => {}
+                // Null becomes the empty string here, as for any variable.
+                ("outputHash", Head::Null) if !structured => {}
                 (
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::ByteString(_, None),
@@ -430,6 +435,17 @@ impl<'a> Eval<'a> {
                             && !s.ends_with('='))
                 })
                 .unwrap_or(digest);
+            // Nix reads an empty hash with an explicit algorithm as that
+            // algorithm's all-zero digest, for example an unfilled `mvnHash`.
+            // The recipe keeps the empty string, and since no real output has
+            // that digest, realizing the derivation still fails.
+            let digest = match (digest, algo) {
+                ("", Some("sha256")) => &ZERO_HEX[..64],
+                ("", Some("sha1")) => &ZERO_HEX[..40],
+                ("", Some("sha512")) => ZERO_HEX,
+                ("", Some("md5")) => &ZERO_HEX[..32],
+                _ => digest,
+            };
             let hash = FixedHash::parse(digest, algo, mode)
                 .map_err(|_| Error::Unsupported("invalid or unsupported output hash"))?;
             let fixed = recipe
