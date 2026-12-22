@@ -100,7 +100,51 @@ pub fn nar_from_unpinned_tarball(
     ))
 }
 
+/// How nixpkgs' `fetchzip` with `stripRoot = true` unpacks a download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fetchzip {
+    /// Read a ZIP archive as [nar_from_zip] does instead of a tar archive.
+    pub zip: bool,
+    /// Leave out top-level entries whose name starts with a dot. Before
+    /// December 2022, `fetchzip` listed the archive with `ls` and `echo *`,
+    /// which do not show them.
+    pub skip_hidden: bool,
+}
+
+impl Fetchzip {
+    /// Unpack an archive like [nar_from_tarball] or [nar_from_zip], but
+    /// require exactly one top-level entry, as the `fetchzip` script does.
+    pub fn unpack(
+        self,
+        archive: &[u8],
+        nar_hash: &str,
+        limits: TarballLimits,
+    ) -> io::Result<TarballNar> {
+        let mut tree = if self.zip {
+            zip::read(archive, limits)?
+        } else {
+            read(archive, limits)?
+        };
+        if self.skip_hidden {
+            tree.root.retain(|name, _| !name.starts_with(b"."));
+        }
+        if tree.root.len() != 1 {
+            return Err(invalid("fetchzip requires exactly one top-level entry"));
+        }
+        let (nar, top_level, last_modified) = tree.finish()?;
+        Ok(TarballNar {
+            archive: limits.verify_nar(nar, nar_hash)?,
+            top_level,
+            last_modified,
+        })
+    }
+}
+
 fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, u64)> {
+    read(archive, limits)?.finish()
+}
+
+fn read(archive: &[u8], limits: TarballLimits) -> io::Result<Tree> {
     let mut tree = Tree::new(limits);
     let limits = tree.limits;
     let decoded = Bounded {
@@ -134,7 +178,7 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
         io::copy(&mut rest, &mut io::sink())?;
     }
     drop(rest);
-    tree.finish()
+    Ok(tree)
 }
 
 /// Serialize regular files as the canonical NAR of a source directory, as

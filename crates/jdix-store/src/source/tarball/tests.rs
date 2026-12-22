@@ -1251,3 +1251,26 @@ fn file_data_spools_to_tempfile_past_threshold_and_preserves_nar_encoding() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(matches!(mem, FileData::Memory(_)));
 }
+
+#[test]
+fn fetchzip_counts_and_keeps_only_the_entries_it_lists() {
+    let archive = gzip(|t| {
+        raw(t, ".hidden", EntryType::Regular, 0o644, b"x");
+        raw(t, "root/a", EntryType::Regular, 0o644, b"x");
+    });
+    let root = gzip(|t| raw(t, "root/a", EntryType::Regular, 0o644, b"x"));
+    let (_, hash) = nar_from_unpinned_tarball(&root, TarballLimits::default()).unwrap();
+    let run = |archive: &[u8], skip_hidden| {
+        let zip = false;
+        Fetchzip { zip, skip_hidden }.unpack(archive, &hash, TarballLimits::default())
+    };
+    assert_eq!(run(&root, false).unwrap().top_level, 1);
+    assert_eq!(run(&archive, true).unwrap().archive.entries(), 2);
+    let hidden = gzip(|t| raw(t, ".root/a", EntryType::Regular, 0o644, b"x"));
+    run(&hidden, false).unwrap();
+    for (archive, skip_hidden) in [(&archive, false), (&hidden, true)] {
+        let error = run(archive, skip_hidden).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exactly one top-level entry"));
+    }
+}
