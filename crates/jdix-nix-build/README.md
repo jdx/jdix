@@ -652,7 +652,7 @@ let original = saved.replay_source(&root, &producer, &client, dirs, PlanOptions:
 let source = original.index()?;
 ```
 
-Use `execute_source_trusted_with_downloads(upstream)` for explicitly approved native downloads. The snapshot contains the unrelocated bytes of `receipt.store_path()` under the evaluator's source limits. Only regular files and directories can be captured. A root symlink is rejected. Replay checks the selection and original trees without executing a builder, fetching missing content or creating an installation prefix.
+Use `execute_source_trusted_with_downloads(upstream)` for explicitly approved native downloads. The snapshot contains the unrelocated bytes of `receipt.store_path()` under the evaluator's source limits. It also carries the output's verified references (`SourceSnapshot::references`). `builtins.readFile` adds those that the file mentions to the context of its text, so a derivation that uses the text gets them as input sources. A copy that evaluation makes of a path value from the output, as `"${./sub}/file"` does, has no references, so text read from it adds none. Only regular files and directories can be captured. A root symlink is rejected. Replay checks the selection and original trees without executing a builder, fetching missing content or creating an installation prefix.
 
 ### Replay a development shell on Linux or macOS
 
