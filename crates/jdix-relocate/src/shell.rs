@@ -120,8 +120,10 @@ struct Word {
     assigns: bool,
     /// Whether the word is the target of a redirection.
     target: bool,
+    /// Whether it has an unquoted `=`, so that it names no program.
+    equals: bool,
     /// The first bytes after the last `/`, to recognize a program.
-    name: [u8; 4],
+    name: [u8; 8],
     name_len: usize,
 }
 
@@ -134,14 +136,22 @@ impl Word {
         len: 0,
         assigns: false,
         target: false,
-        name: [0; 4],
+        equals: false,
+        name: [0; 8],
         name_len: 0,
     };
 
-    /// Whether the word names a program that runs patterns.
-    fn edits(&self) -> bool {
-        let name = self.name.get(..self.name_len);
-        !self.target && matches!(name, Some(b"sed" | b"gsed" | b"perl"))
+    /// What the words after this one are, if it tells.
+    fn operands(&self) -> Option<Operands> {
+        if self.target || self.equals {
+            return None;
+        }
+        match self.name.get(..self.name_len)? {
+            b"sed" | b"gsed" | b"perl" => Some(Operands::Patterns),
+            b"echo" | b"print" | b"printf" => Some(Operands::Text),
+            b"-exec" | b"-execdir" => Some(Operands::Unknown),
+            _ => None,
+        }
     }
 
     fn is(&self, text: &[u8]) -> bool {
@@ -187,6 +197,7 @@ impl Word {
         }
         self.started = true;
         self.assigns = byte == b'=' && !quoted;
+        self.equals |= self.assigns;
     }
 
     /// Anything else in the word, such as an expansion or an escape.
@@ -205,6 +216,16 @@ impl Word {
             self.pattern = Pattern::None;
         }
     }
+}
+
+/// What a command does with its words.
+#[derive(Clone, Copy, PartialEq)]
+enum Operands {
+    Unknown,
+    /// One of them can be a pattern that the command runs.
+    Patterns,
+    /// It prints them, also the name of another program.
+    Text,
 }
 
 /// What the scan is inside.
@@ -242,7 +263,7 @@ enum Pending {
     Output,
     /// `&` after a command with or without `sed` or `perl`, which a `>` can
     /// turn into the redirection `&>`.
-    Background(bool),
+    Background(Operands),
     /// A `(` after a word, which only a function definition allows.
     Function,
     Comment,
@@ -256,11 +277,11 @@ struct Scanner {
     bash: bool,
     /// The script itself and what is open in it.
     stack: Vec<Context>,
-    /// The words that hold the open substitutions, with `edits`.
-    outer: Vec<(Word, bool)>,
+    /// The words that hold the open substitutions, with `operands`.
+    outer: Vec<(Word, Operands)>,
     word: Word,
     /// Whether a word before this one in the command is `sed` or `perl`.
-    edits: bool,
+    operands: Operands,
     pending: Pending,
 }
 
@@ -273,7 +294,7 @@ impl Scanner {
             stack: vec![Context::Commands(0)],
             outer: Vec::new(),
             word: Word::NEW,
-            edits: false,
+            operands: Operands::Unknown,
             pending: Pending::None,
         }
     }
@@ -319,7 +340,10 @@ impl Scanner {
             Pending::None | Pending::Comment => {}
             // Other shells run the command in the background, and what
             // follows is another one.
-            Pending::Background(edits) => self.edits = edits && byte == b'>' && self.bash,
+            Pending::Background(operands) if byte == b'>' && self.bash => {
+                self.operands = operands;
+            }
+            Pending::Background(_) => {}
             // An escaped newline can hide the rest of an operator.
             _ if byte == b'\\' => return Err(Unsure),
             Pending::Dollar => match byte {
@@ -431,9 +455,9 @@ impl Scanner {
             b'\n' | b';' | b'&' | b'|' => {
                 let found = self.end_word();
                 if byte == b'&' {
-                    self.pending = Pending::Background(self.edits);
+                    self.pending = Pending::Background(self.operands);
                 }
-                self.edits = false;
+                self.operands = Operands::Unknown;
                 return found;
             }
             b'<' | b'>' => {
@@ -451,15 +475,15 @@ impl Scanner {
             }
             b'(' => {
                 self.word = Word::NEW;
-                self.edits = false;
+                self.operands = Operands::Unknown;
                 self.replace(Context::Commands(open + 1));
             }
             b')' => {
                 let found = self.end_word()?;
-                self.edits = false;
+                self.operands = Operands::Unknown;
                 if nested && open == 0 {
                     self.leave();
-                    (self.word, self.edits) = self.outer.pop().ok_or(Unsure)?;
+                    (self.word, self.operands) = self.outer.pop().ok_or(Unsure)?;
                 } else {
                     // The script's own can also end a pattern of `case`.
                     self.replace(Context::Commands(open.saturating_sub(1)));
@@ -517,8 +541,14 @@ impl Scanner {
             return Err(Unsure);
         }
         // Elsewhere the same string is data, such as an operand of a test.
-        let edits = self.edits && !word.target;
-        self.edits |= word.edits();
+        let edits = self.operands == Operands::Patterns && !word.target;
+        match word.operands() {
+            // These words are what an earlier one works on.
+            Some(Operands::Patterns) if self.operands == Operands::Text => {}
+            Some(Operands::Text) if self.operands == Operands::Patterns => {}
+            Some(operands) => self.operands = operands,
+            None => {}
+        }
         // Blanks can come before the target of a redirection.
         self.word.target = word.target && !word.started;
         Ok(match (word.path, word.pattern) {
@@ -549,9 +579,9 @@ impl Scanner {
 
     /// Read the commands of a substitution, which is part of the word.
     fn substitution(&mut self) -> Result<(), Unsure> {
-        self.outer.push((self.word, self.edits));
+        self.outer.push((self.word, self.operands));
         self.word = Word::NEW;
-        self.edits = false;
+        self.operands = Operands::Unknown;
         self.enter(Context::Commands(0))
     }
 

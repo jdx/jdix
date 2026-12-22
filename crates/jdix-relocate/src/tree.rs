@@ -434,7 +434,9 @@ impl CopyState {
         std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), &mut magic, 0)?;
         let kind = if binary::is_macho(&magic) {
             Some("Mach-O image")
-        } else if binary::python_bytecode(&magic) {
+        } else if binary::python_bytecode(&magic)
+            || paths.renames_store() && binary::trusted_python_bytecode(&magic)
+        {
             Some("CPython bytecode")
         } else {
             None
@@ -1379,6 +1381,8 @@ impl<'a> Object<'a> {
         let mut at = PathBuf::new();
         let mut rest = names(path);
         let mut links = 0;
+        // Whether a link to the last name asks for a directory, with a `/`.
+        let mut directory = false;
         while let Some(name) = rest.pop() {
             at.push(name);
             let full = root.join(&at);
@@ -1389,6 +1393,9 @@ impl<'a> Object<'a> {
                 meta => meta?,
             };
             if !meta.is_symlink() {
+                if directory && rest.is_empty() && !meta.is_dir() {
+                    return Ok(None);
+                }
                 continue;
             }
             links += 1;
@@ -1413,6 +1420,7 @@ impl<'a> Object<'a> {
             if root.symlink_metadata()?.is_symlink() {
                 return Err(lost());
             }
+            directory |= rest.is_empty() && next.directory_only;
             rest.extend(names(&next.path));
             at = PathBuf::new();
         }

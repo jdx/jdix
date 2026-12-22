@@ -144,10 +144,20 @@ fn patterns_that_no_program_runs_stay() {
             "echo $(sed p) 's|^/nix/store/||'",
             "used 's|^/nix/store/||' sed/x 's|^/nix/store/||'",
             "se$d 's|^/nix/store/||'",
+            // The name of a program as text, or in an assignment.
+            "printf '%s\\n' sed 's|^/nix/store/||'",
+            "printf '%s\\n' sed &>out 's|^/nix/store/||'",
+            "echo perl 's|^/nix/store/||' && print sed 's|^/nix/store/||'",
+            "SED=/bin/sed used 's|^/nix/store/||'",
             // Wherever the program comes from.
             "/bin/sed -e 's|^@/||' -e 's,^@/,,' <x >y",
             "$out/bin/gsed 's|^@/||'",
             "find . -exec perl -pi -e 's|^@/||' {} +",
+            "find . -name echo -execdir sed -i 's|^@/||' {} +",
+            // However it is run, and whatever its other words are.
+            "env -i x=1 sed 's|^@/||'; xargs -0 sed -i 's|^@/||'",
+            "sed -n -f echo -e 's|^@/||'",
+            "echo $(sed 's|^@/||')",
             "if ! LC_ALL=C 'sed' \\\n 's|^@/||'; then :; fi",
             "sed $(echo x) 's|^@/||'",
         ],
@@ -590,6 +600,26 @@ fn renamed_words_refuse_caches_behind_links() {
         relocate(&word, 3, *source, *cache, links).expect(name);
         relocate(&path, 1, *source, *cache, links).expect(name);
     }
+    // A link with a slash at its end leads to a directory only, so CPython
+    // finds no cache there, also if another link is on the way.
+    for links in [
+        &[(1, cache, "../../c/a.pyc/")][..],
+        &[(1, cache, "../../c/a.pyc/.")],
+        &[(1, cache, "../../c/b/"), (1, "c/b", "a.pyc")],
+        &[(1, cache, "b"), (1, "py/__pycache__/b", "../../c/a.pyc/")],
+    ] {
+        relocate(&word, 1, (1, "py/x.py"), (1, "c/a.pyc"), links).unwrap();
+    }
+    refused(
+        relocate(
+            &word,
+            1,
+            (1, "py/x.py"),
+            (1, "c/x.cpython-312.pyc"),
+            &[(1, caches, "../c/")],
+        ),
+        "directory with a slash",
+    );
     // Links that end nowhere, as CPython then finds no source or no cache.
     let gone = "../gone/x.py";
     relocate(
@@ -620,6 +650,40 @@ fn renamed_words_refuse_caches_behind_links() {
         let other = if source.0 == 0 { 0 } else { 1 };
         relocate(&path, other, source, cache, &[link]).expect(link.2);
     }
+}
+
+/// A cache too large to read whole is refused if CPython would load it with
+/// the old constant, also one of a version whose strings are not read.
+#[test]
+fn large_caches_of_older_versions_are_refused() {
+    const LIMIT: u64 = 2 << 20;
+    crate::tree::with_input_limit(LIMIT, || {
+        let relocate = |magic: u16, header: [u32; 2]| {
+            let source = tempfile::tempdir().unwrap();
+            let trees = sources(source.path());
+            let py = trees[1].1.join("lib/py");
+            fs::create_dir_all(py.join("__pycache__")).unwrap();
+            fs::write(py.join("x.py"), format!("{POLYGLOT}X = '/nix/store'\n")).unwrap();
+            let mut pyc = magic.to_le_bytes().to_vec();
+            pyc.extend(b"\r\n");
+            pyc.extend(header.iter().flat_map(|word| word.to_le_bytes()));
+            pyc.resize(LIMIT as usize + 1, 0);
+            fs::write(py.join("__pycache__/x.cpython-38.pyc"), pyc).unwrap();
+            relocate_store(&trees, store_dir().path())
+        };
+        for (magic, header) in [(3413, [1, 0]), (3413, [0, 2]), (3379, [2, 0])] {
+            let error = relocate(magic, header).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            assert!(
+                error.to_string().contains("CPython bytecode exceeds"),
+                "{error}"
+            );
+        }
+        // CPython notices that the source changed.
+        for (magic, header) in [(3413, [3, 0]), (3413, [0, 1]), (3379, [1, 0])] {
+            relocate(magic, header).unwrap();
+        }
+    });
 }
 
 /// A script too large to read whole is refused if a word would be renamed,

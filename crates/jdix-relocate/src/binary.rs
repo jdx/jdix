@@ -503,7 +503,7 @@ pub(crate) const RENAMED_MTIME: u32 = 2;
 /// [RENAMED_MTIME]: it is hash-based and unchecked, or records that time.
 /// Unlike [python_bytecode], this knows the header of every version that
 /// reads `__pycache__`. Before 3.7 (PEP 552) it had no flags.
-fn trusted_python_bytecode(bytes: &[u8]) -> bool {
+pub(crate) fn trusted_python_bytecode(bytes: &[u8]) -> bool {
     if bytes.len() <= 16 || bytes[2..4] != *b"\r\n" {
         return false;
     }
