@@ -932,10 +932,7 @@ fn rename_opened(parent: &File, from: &CStr, to: &CStr, made: &rustix::fs::Stat)
         rename(to, from).map_err(|back| {
             io::Error::new(
                 error.kind(),
-                format!(
-                    "a copy is there, but it could not be made read-only ({error}) \
-                     or taken back ({back}): remove it before trying again"
-                ),
+                format!("it could not be made read-only ({error}) or taken back ({back})"),
             )
         })?;
     }
@@ -1333,6 +1330,11 @@ impl Claim {
                 // It got there but could not be taken back, so the output
                 // is out all the same, and nothing may move it again.
                 self.published = true;
+                let _ = parent.sync_all();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("the output is at {}, but {error}", to.display()),
+                ));
             }
             self.reseal(store_lock, c, &loosened);
             return Err(context(error));

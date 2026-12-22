@@ -965,6 +965,7 @@ fn a_copy_that_a_failed_rename_left_in_place_counts_as_published() {
     let error = claim.move_out(&out).unwrap_err();
     crate::store::BEFORE_RENAME.set(|_, _| {});
     assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    assert!(error.to_string().contains("the output is at"), "{error}");
     check_sealed_output(&out);
     // A second destination never gets another copy.
     let again = root.path().join("again");
