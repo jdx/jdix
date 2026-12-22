@@ -25,7 +25,7 @@ use std::process::{Command, Output, Stdio};
 /// directory is an input the sandbox already allows. The host's `/bin/sh`
 /// stays out of reach. A `PATH` that setup made readonly stays as it is.
 const OWN_SH: &str = r#"
-if [[ -x ${BASH%/*}/sh ]] && (PATH=$PATH) 2>/dev/null; then
+if [[ -x ${BASH%/*}/sh ]] && (PATH=${PATH-}) 2>/dev/null; then
     export PATH="${PATH:+$PATH:}${BASH%/*}" || exit 125
 fi
 "#;

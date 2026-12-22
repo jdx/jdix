@@ -231,6 +231,11 @@ fn sh_is_the_shells_own_bash_after_the_setup_path() {
         assert!(own.starts_with('/') && !own.contains(':'), "{stdout}");
         assert!(!own.starts_with("/bin"), "{stdout}");
     }
+    // Setup can also remove it and make unset variables an error.
+    let output = run("set -u\nunset PATH\n", &["sh", "-c", "echo \"$PATH\""]);
+    assert!(output.status.success(), "{output:?}");
+    let own = String::from_utf8(output.stdout).unwrap();
+    assert!(own.starts_with('/') && !own.contains(':'), "{own}");
     // A program of the shell with that name comes first.
     let output = run(
         "printf '#!%s\\necho setup\\n' \"$BASH\" > \"$PWD/sh\"\n\
