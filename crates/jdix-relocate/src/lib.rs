@@ -182,6 +182,8 @@ pub struct Report {
     pub ghc_pkg_db_files_changed: usize,
     /// OpenJDK `jimage` module archives (`lib/modules`).
     pub jimage_files_changed: usize,
+    /// Compiled Erlang modules (`.beam`).
+    pub beam_files_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
