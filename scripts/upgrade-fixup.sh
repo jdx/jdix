@@ -14,14 +14,10 @@ git diff --quiet HEAD -- fuzz/Cargo.lock "${generated[@]}" || {
   exit 1
 }
 
-if ! cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null 2>&1; then
-  cp fuzz/Cargo.lock "$tmp/before.lock"
-  cargo update --workspace --manifest-path fuzz/Cargo.toml
-  # Cargo picks the newest release here, which may be younger than the group's
-  # minimum_release_age. Hold every version this moved to the root lockfile's.
-  # Pinning one crate can unblock another, so go around until nothing is left.
-  for _ in 1 2 3 4 5; do
-    python3 -I - "$tmp/before.lock" >"$tmp/pins" <<'PY'
+# Lists each version the update brought in that neither the old fuzz lockfile nor
+# the root lockfile has, with the root's compatible version, or - without one.
+unheld() {
+  python3 -I - "$tmp/before.lock" <<'PY'
 import re, sys
 
 # Cargo writes one field per line. tomllib needs Python 3.11.
@@ -43,16 +39,28 @@ before, root = versions(sys.argv[1]), versions("Cargo.lock")
 for name, now in versions("fuzz/Cargo.lock").items():
     for version in sorted(now - before.get(name, set()) - root.get(name, set())):
         same = [v for v in root.get(name, ()) if line(v) == line(version)]
-        if len(same) == 1:
-            print(f"{name}@{version}", same[0])
+        print(f"{name}@{version}", same[0] if len(same) == 1 else "-")
 PY
+}
+
+if ! cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null 2>&1; then
+  cp fuzz/Cargo.lock "$tmp/before.lock"
+  # This keeps locked versions that still satisfy their requirements. For the
+  # rest Cargo picks the newest release, which may be younger than the group's
+  # minimum_release_age, so hold those to the root lockfile's versions.
+  cargo update --workspace --manifest-path fuzz/Cargo.toml
+  unheld >"$tmp/pins"
+  # Pinning one crate can unblock another, so go around until nothing is left.
+  for _ in 1 2 3 4 5; do
     [[ -s "$tmp/pins" ]] || break
     while read -r spec version; do
-      cargo update --manifest-path fuzz/Cargo.toml -p "$spec" --precise "$version" || true
+      [[ $version == - ]] ||
+        cargo update --manifest-path fuzz/Cargo.toml -p "$spec" --precise "$version" || true
     done <"$tmp/pins"
+    unheld >"$tmp/pins"
   done
   if [[ -s "$tmp/pins" ]]; then
-    echo "fuzz/Cargo.lock cannot use the root lockfile's versions:" >&2
+    echo "fuzz/Cargo.lock needs versions the root lockfile does not have:" >&2
     cat "$tmp/pins" >&2
     exit 1
   fi

@@ -65,3 +65,44 @@ stale_fuzz_lock() {
   bash "$script" "$out"
   jq -e '(.additions | map(.path)) == ["fuzz/Cargo.lock"] and .deletions == []' "$out"
 }
+
+# Serves the given versions of the crate `dep` in place of crates.io.
+vendor_dep() {
+  local registry="$BATS_TEST_TMPDIR/registry" version crate
+  mkdir -p .cargo "$registry/index/3/d"
+  printf '[source.crates-io]\nreplace-with="local"\n[source.local]\nlocal-registry="%s"\n' \
+    "$registry" > .cargo/config.toml
+  for version in "$@"; do
+    crate="$BATS_TEST_TMPDIR/dep-$version"
+    mkdir -p "$crate/src"
+    touch "$crate/src/lib.rs"
+    printf '[package]\nname="dep"\nversion="%s"\nedition="2024"\n' "$version" > "$crate/Cargo.toml"
+    tar -czf "$registry/dep-$version.crate" -C "$BATS_TEST_TMPDIR" "dep-$version"
+    jq -cn --arg vers "$version" \
+      --arg cksum "$(sha256sum "$registry/dep-$version.crate" | cut -d' ' -f1)" \
+      '{name: "dep", $vers, deps: [], $cksum, features: {}, yanked: false}' >> "$registry/index/3/d/dep"
+  done
+}
+
+@test "upgrade fixup holds new fuzz versions to the root lockfile" {
+  vendor_dep 1.0.0 1.0.1 1.0.2
+  printf '[dependencies]\ndep="1.0.1"\n' >> Cargo.toml
+  cargo update --workspace
+  cargo update -p dep --precise 1.0.1
+  git add .
+  git commit -qm update
+  bash "$script" "$out"
+  jq -r '.additions[0].contents' "$out" | base64 -d > "$BATS_TEST_TMPDIR/new.lock"
+  grep -A1 'name = "dep"' "$BATS_TEST_TMPDIR/new.lock" | grep -F 'version = "1.0.1"'
+}
+
+@test "upgrade fixup rejects a new fuzz version the root lockfile lacks" {
+  vendor_dep 1.0.0
+  echo 'dep="1.0.0"' >> fuzz/Cargo.toml
+  git add .
+  git commit -qm update
+  run bash "$script" "$out"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"dep@1.0.0 -"* ]]
+  [ ! -e "$out" ]
+}
