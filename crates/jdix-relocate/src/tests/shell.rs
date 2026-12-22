@@ -168,6 +168,39 @@ fn patterns_that_no_program_runs_stay() {
     );
 }
 
+/// Only the command's own program, or the one that a known wrapper runs, reads
+/// patterns. After any other program, its name is data.
+#[test]
+fn a_program_among_the_operands_of_another_is_text() {
+    check(
+        HEAD,
+        &[
+            "grep -F -e sed -e 's|^/nix/store/||' input",
+            "ls | xargs -n 1 grep -F -e sed -e 's|^/nix/store/||'",
+            "env LC_ALL=C egrep -e perl -e 's|^/nix/store/||'",
+            "find . -exec fgrep -e sed -e 's|^/nix/store/||' {} +",
+            "find . -name sed -name 's|^/nix/store/||'",
+            "awk -f sed 's|^/nix/store/||'",
+            "test sed = 's|^/nix/store/||' || [ sed = 's|^/nix/store/||' ]",
+            "for x in sed 's|^/nix/store/||'; do :; done",
+            "case sed in 's|^/nix/store/||') ;; esac",
+            "a-longer-name sed 's|^/nix/store/||'",
+            // The programs that they are piped to or run are not theirs.
+            "grep sed x | xargs sed 's|^@/||'",
+            "grep -l x * | xargs -n 1 env LC_ALL=C sed -i 's|^@/||'",
+            "nice -n 5 timeout 9 sed 's|^@/||'; exec perl -pe 's|^@/||'",
+            "command sed 's|^@/||'; sudo -u x sed 's|^@/||'",
+            // Words of the shell come before a program.
+            "if sed 's|^@/||'; then sed 's|^@/||'; else sed 's|^@/||'; fi",
+            "while ! sed 's|^@/||'; do sed 's|^@/||'; done",
+            "f() { sed 's|^@/||'; }; { time sed 's|^@/||'; }",
+            "case $1 in x) sed 's|^@/||' ;; esac",
+            // An expansion can be empty or a wrapper.
+            "$run sed 's|^@/||'; ${run} \\\n sed 's|^@/||'",
+        ],
+    );
+}
+
 /// The `&` and `|` of a redirection end no command, and its target is no
 /// program.
 #[test]
@@ -182,6 +215,7 @@ fn redirections_keep_the_program() {
             "sed <>x 's|^@/||' >>x 's|^@/||' <<<x 's|^@/||'",
             "sed >&$fd 's|^@/||'",
             "2>&1 sed 's|^@/||'",
+            "2 >&1 sed 's|^/nix/store/||'",
             ">x sed 's|^@/||'",
             "sed > >(cat) 's|^@/||' < <(ls) 's|^@/||'",
             "echo $(sed 2>&1 's|^@/||')",
@@ -472,10 +506,11 @@ fn renamed_words_leave_no_valid_cache_with_the_directory() {
         pyc[4..4 + header.len()].copy_from_slice(header);
         pyc
     };
+    let size = (word.len() as u32).to_le_bytes();
     for pyc in [
         old(3413, &[1, 0, 0, 0]),
-        old(3413, &[0, 0, 0, 0, 2, 0, 0, 0]),
-        old(3379, &[2, 0, 0, 0]),
+        old(3413, &[&[0, 0, 0, 0, 2, 0, 0, 0], &size[..]].concat()),
+        old(3379, &[&[2, 0, 0, 0], &size[..]].concat()),
     ] {
         refused(relocate(&word, &pyc, 2), "old");
     }
@@ -493,6 +528,54 @@ fn renamed_words_leave_no_valid_cache_with_the_directory() {
     ] {
         let pyc = cache_with(text, constant, flags, mtime);
         relocate(text, &pyc, mtime.into()).unwrap();
+    }
+    // CPython compiles the source again if it has another size.
+    let resize = |mut pyc: Vec<u8>, at: usize, by: usize| {
+        let size = (word.len() + by) as u32;
+        pyc[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        pyc
+    };
+    let timed = || cache_with(&word, store, 0, 2);
+    let older = || old(3379, &[2, 0, 0, 0]);
+    for (pyc, at) in [(timed(), 12), (older(), 8)] {
+        refused(relocate(&word, &resize(pyc.clone(), at, 0), 2), "same size");
+        relocate(&word, &resize(pyc, at, 1), 2).unwrap();
+    }
+    // Neither an unchecked cache nor Python 3.2 records a size.
+    let unchecked = cache_with(&word, store, 1, 1);
+    refused(relocate(&word, &resize(unchecked, 12, 1), 1), "unchecked");
+    let without = old(3180, &[2, 0, 0, 0]);
+    refused(relocate(&word, &resize(without, 8, 1), 2), "3.2");
+}
+
+/// The recorded size is also compared with a source behind a link.
+#[test]
+fn renamed_words_keep_linked_caches_of_another_size() {
+    let word = format!("{POLYGLOT}X = '/nix/store'\n");
+    let relocate = |by: usize, link: &str, target: &str| {
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let object = &trees[1].1;
+        for dir in ["src", "c", "py"] {
+            fs::create_dir_all(object.join(dir)).unwrap();
+        }
+        let mut pyc = cache_with(&word, "/nix/store", 0, 2);
+        pyc[12..16].copy_from_slice(&((word.len() + by) as u32).to_le_bytes());
+        fs::write(object.join("src/x.py"), &word).unwrap();
+        fs::write(object.join("c/x.cpython-312.pyc"), pyc).unwrap();
+        symlink("../src/x.py", object.join("py/x.py")).unwrap();
+        let link = object.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(target, link).unwrap();
+        let store = store_dir();
+        relocate_store(&trees, store.path())
+    };
+    for (link, target) in [
+        (format!("py/{CACHE}"), "../../c/x.cpython-312.pyc"),
+        ("py/__pycache__".into(), "../c"),
+    ] {
+        refused(relocate(0, &link, target), &link);
+        relocate(1, &link, target).unwrap();
     }
 }
 

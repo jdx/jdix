@@ -15,8 +15,8 @@ const MAX_DEPTH: usize = 32;
 
 /// Rename the store directory in the shell script `bytes` where it is a whole
 /// word, the whole default in `${name:-…}` or `${name:+…}`, or what a quoted
-/// pattern such as `s|^/nix/store/…` is anchored to, after `sed` or `perl` in
-/// the same command. Returns whether anything changed.
+/// pattern such as `s|^/nix/store/…` is anchored to, if the command runs
+/// `sed` or `perl`. Returns whether anything changed.
 pub(crate) fn rename(bytes: &mut [u8], store: &[u8]) -> bool {
     debug_assert_eq!(store.len(), DIRECTORY.len());
     // An error can come after any word, so read the whole script first.
@@ -122,9 +122,12 @@ struct Word {
     target: bool,
     /// Whether it has an unquoted `=`, so that it names no program.
     equals: bool,
-    /// The first bytes after the last `/`, to recognize a program.
-    name: [u8; 8],
+    /// The first bytes after the last `/`, to recognize a program. One more
+    /// than the longest name that matters.
+    name: [u8; 9],
     name_len: usize,
+    /// Whether an expansion or an escape is part of that name.
+    unnamed: bool,
 }
 
 impl Word {
@@ -137,16 +140,24 @@ impl Word {
         assigns: false,
         target: false,
         equals: false,
-        name: [0; 8],
+        name: [0; 9],
         name_len: 0,
+        unnamed: false,
     };
 
     /// The last part of the word, if it can name a program or option.
     fn program(&self) -> Option<&[u8]> {
-        if self.target || self.equals {
+        if !self.started || self.target || self.equals || self.unnamed {
             return None;
         }
-        self.name.get(..self.name_len)
+        Some(&self.name[..self.name_len.min(self.name.len())])
+    }
+
+    fn is_number(&self) -> bool {
+        self.len == self.name_len
+            && self
+                .program()
+                .is_some_and(|name| !name.is_empty() && name.iter().all(u8::is_ascii_digit))
     }
 
     fn is(&self, text: &[u8]) -> bool {
@@ -184,6 +195,7 @@ impl Word {
         self.len += 1;
         if byte == b'/' {
             self.name_len = 0;
+            self.unnamed = false;
         } else {
             if let Some(slot) = self.name.get_mut(self.name_len) {
                 *slot = byte;
@@ -201,7 +213,7 @@ impl Word {
         self.close_pattern();
         self.len += 1;
         // No name until the next `/`.
-        self.name_len = self.name.len() + 1;
+        self.unnamed = true;
         self.started = true;
         self.assigns = false;
     }
@@ -223,20 +235,41 @@ struct Command {
 
 impl Command {
     const NEW: Self = Self {
-        operands: Operands::Unknown,
+        operands: Operands::Program,
         find: false,
     };
 
-    fn read(&mut self, program: &[u8]) {
-        match (program, self.operands) {
-            // What `find` tests before can be the name of a program too.
-            (b"-exec" | b"-execdir", _) if self.find => self.operands = Operands::Unknown,
+    fn read(&mut self, name: &[u8]) {
+        self.operands = match (self.operands, name) {
+            (_, b"-exec" | b"-execdir") if self.find => Operands::Program,
             // Later words are what an earlier one works on.
-            (_, Operands::Patterns | Operands::Text) => {}
-            (b"sed" | b"gsed" | b"perl", _) => self.operands = Operands::Patterns,
-            (b"echo" | b"print" | b"printf", _) => self.operands = Operands::Text,
-            (b"find" | b"gfind", _) => self.find = true,
-            _ => {}
+            (Operands::Patterns | Operands::Text, _) => return,
+            (_, b"sed" | b"gsed" | b"perl") => Operands::Patterns,
+            (_, b"find" | b"gfind") => {
+                self.find = true;
+                Operands::Text
+            }
+            // The shell's own words before a program.
+            (
+                Operands::Program,
+                b"!" | b"{" | b"if" | b"then" | b"elif" | b"else" | b"while" | b"until" | b"do",
+            ) => Operands::Program,
+            // Programs that run the one that their operands name.
+            (
+                Operands::Program,
+                b"env" | b"xargs" | b"gxargs" | b"parallel" | b"command" | b"exec" | b"time"
+                | b"nice" | b"nohup" | b"setsid" | b"timeout" | b"gtimeout" | b"stdbuf"
+                | b"gstdbuf" | b"sudo" | b"doas" | b"busybox" | b"toybox",
+            ) => Operands::Wrapped,
+            (Operands::Program, _) => Operands::Text,
+            // After a wrapper, an unknown word can be the value of an option.
+            // These programs take text that can be the name of another.
+            (
+                Operands::Wrapped,
+                b"echo" | b"print" | b"printf" | b"grep" | b"egrep" | b"fgrep" | b"zgrep"
+                | b"ggrep" | b"rg" | b"awk" | b"gawk" | b"test",
+            ) => Operands::Text,
+            (Operands::Wrapped, _) => return,
         }
     }
 }
@@ -244,10 +277,13 @@ impl Command {
 /// What a command does with its words.
 #[derive(Clone, Copy, PartialEq)]
 enum Operands {
-    Unknown,
+    /// The next word names the program.
+    Program,
+    /// One of the next words does.
+    Wrapped,
     /// One of them can be a pattern that the command runs.
     Patterns,
-    /// It prints them, also the name of another program.
+    /// They are data, also the name of another program.
     Text,
 }
 
@@ -484,6 +520,10 @@ impl Scanner {
                 return found;
             }
             b'<' | b'>' => {
+                // The descriptor right before it is no word.
+                if self.word.is_number() {
+                    self.word = Word::NEW;
+                }
                 let found = self.end_word();
                 self.word.target = true;
                 self.pending = if byte == b'<' {

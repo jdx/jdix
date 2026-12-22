@@ -520,6 +520,19 @@ pub(crate) fn trusted_python_bytecode(bytes: &[u8]) -> bool {
     }
 }
 
+/// Whether the cache `bytes` can belong to a source of `size` bytes, if that
+/// is known. CPython also takes a cache that records another size as stale.
+/// Since 3.3 the size follows the time.
+pub(crate) fn matches_source_size(bytes: &[u8], size: Option<u64>) -> bool {
+    let recorded = match u16::from_le_bytes([bytes[0], bytes[1]]) {
+        3200..3392 => word(bytes, 8),
+        3392.. if word(bytes, 4) == 0 => word(bytes, 12),
+        _ => return true,
+    };
+    // It records the low 32 bits.
+    size.is_none_or(|size| size as u32 == recorded)
+}
+
 /// Whether the relocated cache `bytes` still names the store directory and
 /// CPython would load it next to a source with renamed words.
 pub(crate) fn keeps_directory(bytes: &[u8]) -> bool {

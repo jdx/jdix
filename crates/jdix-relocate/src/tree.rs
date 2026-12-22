@@ -1326,6 +1326,7 @@ impl<'a> Object<'a> {
         if self.paths.renames_store()
             && let Some(py) = cached_source(self.at)
             && binary::keeps_directory(data)
+            && binary::matches_source_size(data, self.size(&py)?)
             && self.renames_words(&py)?
         {
             return Err(stale_constant());
@@ -1336,7 +1337,7 @@ impl<'a> Object<'a> {
     /// Check a link to a cache or to a directory of them.
     fn check_link(&self) -> io::Result<()> {
         if let Some(py) = cached_source(self.at) {
-            if self.keeps_directory(self.at)? && self.renames_words(&py)? {
+            if self.keeps_directory(self.at, &py)? && self.renames_words(&py)? {
                 return Err(stale_constant());
             }
             return Ok(());
@@ -1366,7 +1367,8 @@ impl<'a> Object<'a> {
         for name in directory_names(&caches, None)? {
             if let Some(stem) = python_cache_stem(name.as_bytes())
                 && renamed.iter().any(|renamed| renamed == stem)
-                && self.keeps_directory(&self.at.join(&name))?
+                && let py = [stem, b".py"].concat()
+                && self.keeps_directory(&self.at.join(&name), &dir.join(OsStr::from_bytes(&py)))?
             {
                 return Err(stale_constant());
             }
@@ -1374,12 +1376,25 @@ impl<'a> Object<'a> {
         Ok(())
     }
 
-    /// Whether CPython would load the cache at `path` and find the old store
-    /// directory in it, or this cannot tell.
-    fn keeps_directory(&self, path: &Path) -> io::Result<bool> {
+    /// Whether CPython would load the cache at `path` for the source `py` and
+    /// find the old store directory in it, or this cannot tell.
+    fn keeps_directory(&self, path: &Path, py: &Path) -> io::Result<bool> {
+        let size = self.size(py)?;
         self.read(path, |mut data| {
             binary::will_keep_directory(&mut data, self.paths)
+                && binary::matches_source_size(&data, size)
         })
+    }
+
+    /// The size of the file at `path`, which relocation keeps, if this can
+    /// tell.
+    fn size(&self, path: &Path) -> io::Result<Option<u64>> {
+        match self.follow(path) {
+            Ok(Some(file)) => Ok(Some(file.symlink_metadata()?.len())),
+            Ok(None) => Ok(None),
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether relocation renames words of the source at `path`, or this
