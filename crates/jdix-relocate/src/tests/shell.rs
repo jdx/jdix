@@ -209,6 +209,63 @@ fn a_program_among_the_operands_of_another_is_text() {
     );
 }
 
+/// The shell reads its own words only where a command starts, and only
+/// without quotes. Anywhere else they name programs.
+#[test]
+fn quoted_words_of_the_shell_are_programs() {
+    check(
+        HEAD,
+        &[
+            "'if' sed 's|^/nix/store/||'; \"{\" sed 's|^/nix/store/||'",
+            "\\if sed 's|^/nix/store/||'; i'f' sed 's|^/nix/store/||'",
+            "/bin/if sed 's|^/nix/store/||'; ./{ sed 's|^/nix/store/||'",
+            "$x!; ${x}if sed 's|^/nix/store/||'",
+            "x=1 if sed 's|^/nix/store/||'; >x ! sed 's|^/nix/store/||'",
+            "exec if sed 's|^/nix/store/||'; env ! sed 's|^/nix/store/||'",
+            "'time' sed 's|^@/||'; /bin/time sed 's|^@/||'",
+            "if ! { x=1 sed 's|^@/||'; }; then :; fi",
+            "time ! sed 's|^@/||'; ! x=1 >y z=2 sed 's|^@/||'",
+        ],
+    );
+}
+
+/// An assignment starts with the name of a variable. Other words with an
+/// equals sign name programs, and so does one after a program that takes no
+/// variables.
+#[test]
+fn only_assignments_come_before_a_program() {
+    check(
+        HEAD,
+        &[
+            "x.y=1 sed 's|^/nix/store/||'; 1x=1 sed 's|^/nix/store/||'",
+            "=1 sed 's|^/nix/store/||'; ./x=1 sed 's|^/nix/store/||'",
+            "'x'=1 sed 's|^/nix/store/||'; x\"=\"1 sed 's|^/nix/store/||'",
+            "x\\=1 sed 's|^/nix/store/||'; $x=1 sed 's|^/nix/store/||'",
+            "x$y=1 sed 's|^/nix/store/||'; ${x}y=1 sed 's|^/nix/store/||'",
+            "exec x=1 sed 's|^/nix/store/||'; xargs x=1 sed 's|^/nix/store/||'",
+            "find . -exec x=1 sed 's|^/nix/store/||' {} +",
+            // Not every shell reads these as assignments.
+            "x+=1 sed 's|^/nix/store/||'; x[1]=1 sed 's|^/nix/store/||'",
+            "x= sed 's|^@/||'; _x1=a=b sed 's|^@/||'; x\\\ny=1 sed 's|^@/||'",
+            "x='a b' y=$(id) z=${y:-1} sed 's|^@/||'",
+            "sudo x=1 sed 's|^@/||'; env x=1 y=2 sed 's|^@/||'",
+        ],
+    );
+}
+
+/// Arithmetic keeps the words in it, and a default there is a number.
+#[test]
+fn arithmetic_is_not_a_command() {
+    check(
+        HEAD,
+        &[
+            "x=$((sed + ${y:-/nix/store})); ls @",
+            "( (ls @); sed 's|^@/||' ); ( ls @ )",
+            "(sed 's|^@/||'); (\nls @\n)",
+        ],
+    );
+}
+
 /// The elements of an array are text, whatever their first word is.
 #[test]
 fn array_elements_are_text() {
@@ -339,6 +396,10 @@ fn scripts_the_scan_cannot_follow_stay() {
             &both("ls x@(/nix/store|y)").replace('@', "+"),
             &both("[[ $x =~ (/nix/store)x ]]"),
             &both("x=$(case $y in z) id;; esac)"),
+            // Arithmetic or two subshells.
+            &both("((x = ${y:-/nix/store}))"),
+            &both("((ls /nix/store); id)"),
+            &both("if ((sed)); then :; fi"),
             &both(&"$(".repeat(40)),
         ],
     );

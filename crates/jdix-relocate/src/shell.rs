@@ -107,6 +107,16 @@ enum Pattern {
     Closed(usize),
 }
 
+/// How much of `name=value` a word is. Only some shells assign with
+/// `name+=value` and `name[1]=value`, so these count as names of programs.
+#[derive(Clone, Copy, PartialEq)]
+enum Assignment {
+    /// The name so far.
+    Name,
+    Yes,
+    No,
+}
+
 #[derive(Clone, Copy)]
 struct Word {
     path: Path,
@@ -120,8 +130,8 @@ struct Word {
     assigns: bool,
     /// Whether the word is the target of a redirection.
     target: bool,
-    /// Whether it has an unquoted `=`, so that it names no program.
-    equals: bool,
+    /// Whether it assigns to a variable.
+    assignment: Assignment,
     /// The first bytes after the last `/`, to recognize a program. One more
     /// than the longest name that matters.
     name: [u8; 9],
@@ -141,30 +151,27 @@ impl Word {
         len: 0,
         assigns: false,
         target: false,
-        equals: false,
+        assignment: Assignment::Name,
         name: [0; 9],
         name_len: 0,
         unnamed: false,
         quoted: false,
     };
 
-    /// The last part of the word if it is one of the command's own, empty if
-    /// an expansion is in it. Assignments and redirections are not.
-    fn program(&self) -> Option<&[u8]> {
-        if !self.started || self.target || self.equals {
-            return None;
-        }
+    /// The last part of the word, empty if an expansion is in it.
+    fn program(&self) -> &[u8] {
         let len = if self.unnamed { 0 } else { self.name_len };
-        Some(&self.name[..len.min(self.name.len())])
+        &self.name[..len.min(self.name.len())]
+    }
+
+    /// Whether the shell can read the whole word as one of its own.
+    fn is_plain(&self) -> bool {
+        self.len == self.name_len && !self.quoted && !self.unnamed
     }
 
     /// Whether the word is the descriptor of the redirection right after it.
     fn is_descriptor(&self) -> bool {
-        self.len == self.name_len
-            && !self.quoted
-            && self
-                .program()
-                .is_some_and(|name| !name.is_empty() && name.iter().all(u8::is_ascii_digit))
+        self.is_plain() && self.len > 0 && self.program().iter().all(u8::is_ascii_digit)
     }
 
     fn is(&self, text: &[u8]) -> bool {
@@ -196,6 +203,14 @@ impl Word {
             Pattern::Found(start) => Pattern::Found(start),
             _ => Pattern::None,
         };
+        self.assignment = match (self.assignment, byte) {
+            (Assignment::Name, _) if quoted => Assignment::No,
+            (Assignment::Name, b'=') if self.len > 0 => Assignment::Yes,
+            (Assignment::Name, b'_' | b'a'..=b'z' | b'A'..=b'Z') => Assignment::Name,
+            (Assignment::Name, b'0'..=b'9') if self.len > 0 => Assignment::Name,
+            (Assignment::Name, _) => Assignment::No,
+            (read, _) => read,
+        };
         if let Some(slot) = self.head.get_mut(self.len) {
             *slot = byte;
         }
@@ -211,18 +226,25 @@ impl Word {
         }
         self.started = true;
         self.assigns = byte == b'=' && !quoted;
-        self.equals |= self.assigns;
     }
 
     /// Anything else in the word, such as an expansion or an escape.
     fn other(&mut self) {
         self.path = Path::Other;
         self.close_pattern();
+        self.no_name();
         self.len += 1;
         // No name until the next `/`.
         self.unnamed = true;
         self.started = true;
         self.assigns = false;
+    }
+
+    /// The name of a variable is neither quoted nor expanded.
+    fn no_name(&mut self) {
+        if self.assignment == Assignment::Name {
+            self.assignment = Assignment::No;
+        }
     }
 
     fn close_pattern(&mut self) {
@@ -242,7 +264,7 @@ struct Command {
 
 impl Command {
     const NEW: Self = Self {
-        operands: Operands::Program,
+        operands: Operands::Program(Before::Nothing),
         find: false,
     };
     /// The words of an array.
@@ -251,29 +273,40 @@ impl Command {
         find: false,
     };
 
-    fn read(&mut self, name: &[u8]) {
-        self.operands = match (self.operands, name) {
-            (_, b"-exec" | b"-execdir") if self.find => Operands::Program,
-            // Later words are what an earlier one works on.
-            (Operands::Patterns | Operands::Text, _) => return,
-            (Operands::Program, b"sed" | b"gsed" | b"perl") => Operands::Patterns,
-            (Operands::Program, b"find" | b"gfind") => {
+    fn read(&mut self, word: &Word) {
+        let name = word.program();
+        if self.find && matches!(name, b"-exec" | b"-execdir") {
+            self.operands = Operands::Program(Before::Wrapper);
+            return;
+        }
+        // Later words are what an earlier one works on.
+        let Operands::Program(before) = self.operands else {
+            return;
+        };
+        let assigns = matches!(before, Before::Nothing | Before::Assignment);
+        self.operands = match name {
+            _ if assigns && word.assignment == Assignment::Yes => {
+                Operands::Program(Before::Assignment)
+            }
+            // The shell's own words before a program.
+            b"!" | b"{" | b"if" | b"then" | b"elif" | b"else" | b"while" | b"until" | b"do"
+            | b"time"
+                if before == Before::Nothing && word.is_plain() =>
+            {
+                Operands::Program(Before::Nothing)
+            }
+            b"sed" | b"gsed" | b"perl" => Operands::Patterns,
+            b"find" | b"gfind" => {
                 self.find = true;
                 Operands::Text
             }
-            // The shell's own words before a program.
-            (
-                Operands::Program,
-                b"!" | b"{" | b"if" | b"then" | b"elif" | b"else" | b"while" | b"until" | b"do",
-            ) => Operands::Program,
+            // These also take variables for the program that they run.
+            b"env" | b"sudo" | b"doas" => Operands::Program(Before::Assignment),
             // Programs that run the one that the next word names. Which word
             // does after an option depends on the option, so none does then.
-            (
-                Operands::Program,
-                b"env" | b"xargs" | b"gxargs" | b"parallel" | b"command" | b"exec" | b"time"
-                | b"nice" | b"nohup" | b"setsid" | b"sudo" | b"doas" | b"busybox" | b"toybox",
-            ) => Operands::Program,
-            (Operands::Program, _) => Operands::Text,
+            b"xargs" | b"gxargs" | b"parallel" | b"command" | b"exec" | b"time" | b"nice"
+            | b"nohup" | b"setsid" | b"busybox" | b"toybox" => Operands::Program(Before::Wrapper),
+            _ => Operands::Text,
         }
     }
 }
@@ -282,11 +315,23 @@ impl Command {
 #[derive(Clone, Copy, PartialEq)]
 enum Operands {
     /// The next word names the program.
-    Program,
+    Program(Before),
     /// One of them can be a pattern that the command runs.
     Patterns,
     /// They are data, also the name of another program.
     Text,
+}
+
+/// What comes before the name of a program.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    /// The next word can still be one of the shell's own.
+    Nothing,
+    /// The next word can still assign to a variable.
+    Assignment,
+    /// Another program or command, which runs the one that the next word
+    /// names.
+    Wrapper,
 }
 
 /// What the scan is inside.
@@ -329,6 +374,8 @@ enum Pending {
     Background(Command),
     /// A `(` after a word, which only a function definition allows.
     Function,
+    /// A `(` that opens a subshell. After another one it can be arithmetic.
+    Subshell,
     Comment,
 }
 
@@ -458,6 +505,8 @@ impl Scanner {
                 return Ok(None);
             }
             Pending::Function => return Err(Unsure),
+            Pending::Subshell if byte == b'(' => return Err(Unsure),
+            Pending::Subshell => {}
             Pending::Input | Pending::Output => {}
         }
         match self.context() {
@@ -562,6 +611,7 @@ impl Scanner {
                 self.word = Word::NEW;
                 self.command = Command::NEW;
                 self.replace(Context::Commands(open + 1));
+                self.pending = Pending::Subshell;
             }
             b')' => {
                 let found = self.end_word()?;
@@ -628,8 +678,13 @@ impl Scanner {
         }
         // Elsewhere the same string is data, such as an operand of a test.
         let edits = self.command.operands == Operands::Patterns && !word.target;
-        if let Some(program) = word.program() {
-            self.command.read(program);
+        if word.started && !word.target {
+            self.command.read(&word);
+        } else if word.started
+            && let Operands::Program(before @ Before::Nothing) = &mut self.command.operands
+        {
+            // The shell's own words do not follow a redirection.
+            *before = Before::Assignment;
         }
         // Blanks can come before the target of a redirection.
         self.word.target = word.target && !word.started;
@@ -646,6 +701,7 @@ impl Scanner {
         } else {
             Pattern::Part(0)
         };
+        self.word.no_name();
         self.word.started = true;
         self.word.assigns = false;
         self.word.quoted = true;
