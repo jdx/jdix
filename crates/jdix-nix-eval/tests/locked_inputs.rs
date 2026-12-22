@@ -195,6 +195,28 @@ fn only_gitlab_owners_accept_encoded_subgroup_separators() {
 }
 
 #[test]
+fn sourcehut_owners_require_tilde_prefix_and_single_component() {
+    let mut node = pinned(json!({}));
+    node["locked"]["type"] = json!("sourcehut");
+    node["locked"]["owner"] = json!("~alice");
+    let graph = one(node.clone()).unwrap();
+    let source = graph.nodes["x"].source.as_ref().unwrap();
+    assert_eq!(source.forge, Forge::Sourcehut);
+    assert_eq!(source.owner, "~alice");
+    for bad in ["alice", "~", "~.", "~..", "~a/b", "~a%2Fb", "~~alice"] {
+        node["locked"]["owner"] = json!(bad);
+        assert_eq!(
+            one(node.clone()),
+            Err(Error::InvalidSource("x".into())),
+            "{bad}"
+        );
+    }
+    node["locked"]["owner"] = json!("~alice");
+    node["locked"]["host"] = json!("git.example.org");
+    assert_eq!(one(node), Err(Error::UnsupportedSource("x".into())));
+}
+
+#[test]
 fn rejects_unimplemented_fetchers_options_and_malformed_pins() {
     let relative = json!({
         "parent": [], "locked": {"type":"path","path":"./child","narHash":NAR_HASH},

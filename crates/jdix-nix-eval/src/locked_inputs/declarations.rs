@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The outer set can be recursive. Its outputs function may reference sibling
 /// attributes, but input declarations must still be literal and non-recursive.
 ///
-/// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`
-/// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
+/// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`,
+/// `gitlab:OWNER/REPO` or `sourcehut:~OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
 /// and an optional boolean `flake`. These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
 /// owners and registry lookups are unsupported. A GitHub root can instead
@@ -420,11 +420,13 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(url.len() <= 4096
             && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
-    let Some((forge @ ("github" | "gitlab"), locator)) = url.split_once(':') else {
+    let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
-    let path = match locator.split_once('?') {
-        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
+    let (path, query_pins_ref) = match locator.split_once('?') {
+        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => {
+            (path, false)
+        }
         Some((path, query)) if forge == "github" => {
             let Some((owner, repo)) = path.split_once('/') else {
                 return Ok(false);
@@ -437,18 +439,54 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
                     .is_some_and(|reference| github_archive_ref(reference, None))
                     || query.strip_prefix("rev=").is_some_and(revision)));
         }
+        Some((path, query)) if forge == "sourcehut" => {
+            let Some(pins_ref) = sourcehut_replaced_query(query) else {
+                return Ok(false);
+            };
+            (path, pins_ref)
+        }
         Some(_) => return Ok(false),
-        None => locator,
+        None => (locator, false),
     };
     let mut components = path.splitn(3, '/');
     let (Some(owner), Some(repo)) = (components.next(), components.next()) else {
         return Ok(false);
     };
-    Ok(component(owner)
+    let valid_owner = if forge == "sourcehut" {
+        Forge::Sourcehut.valid_owner(owner)
+    } else {
+        component(owner)
+    };
+    Ok(valid_owner
         && component(repo)
-        && components.next().is_none_or(|reference| {
-            revision(reference) || (forge == "github" && github_archive_ref(reference, None))
-        }))
+        && match components.next() {
+            None => true,
+            Some(_) if query_pins_ref => false,
+            Some(reference) => {
+                revision(reference)
+                    || (forge == "github" && github_archive_ref(reference, None))
+                    || (forge == "sourcehut" && github_ref(reference))
+            }
+        })
+}
+
+// Validate a replaced `sourcehut:` query string. Returns `Some(true)` when it
+// pins a `ref` or `rev`, `Some(false)` when it only sets `host` and/or `dir`,
+// and `None` when invalid.
+fn sourcehut_replaced_query(query: &str) -> Option<bool> {
+    let mut seen_host = false;
+    let mut seen_dir = false;
+    let mut seen_pin = false;
+    for pair in query.split('&') {
+        match pair.split_once('=')? {
+            ("host", host) if !seen_host && super::fetch::hostname(host) => seen_host = true,
+            ("dir", dir) if !seen_dir && subdirectory(dir) => seen_dir = true,
+            ("ref", name) if !seen_pin && github_ref(name) => seen_pin = true,
+            ("rev", rev) if !seen_pin && revision(rev) => seen_pin = true,
+            _ => return None,
+        }
+    }
+    Some(seen_pin)
 }
 
 // The overrides of a replaced input: a non-empty set of
@@ -735,14 +773,10 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     let forge = match source.forge {
         Forge::Github => "github",
         Forge::Gitlab => "gitlab",
+        Forge::Sourcehut => "sourcehut",
         Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
-        Forge::GithubFile => {
-            return Ok(format!(
-                "https://github.com/{}/{}",
-                source.owner, source.repo
-            ));
-        }
+        Forge::GithubFile => return super::file::declaration(id, source, original),
         Forge::CachedPath => return Ok("nixpkgs".into()),
         Forge::GithubTarball | Forge::FlakeHub => {
             return super::archives::declaration(id, source, original);
@@ -840,7 +874,7 @@ pub(super) fn github_ref(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::archive_locator;
+    use super::{archive_locator, sourcehut_replaced_query};
 
     #[test]
     fn overwritten_https_archives_allow_only_simple_locators() {
@@ -856,6 +890,30 @@ mod tests {
             "example.org/lib.git",
         ] {
             assert!(!archive_locator(locator), "{locator}");
+        }
+    }
+
+    #[test]
+    fn replaced_sourcehut_queries_validate_host_dir_and_pin() {
+        assert_eq!(sourcehut_replaced_query("host=git.sr.ht"), Some(false));
+        assert_eq!(
+            sourcehut_replaced_query("host=git.example.org&dir=sub/flake"),
+            Some(false)
+        );
+        assert_eq!(sourcehut_replaced_query("ref=main"), Some(true));
+        assert_eq!(
+            sourcehut_replaced_query("host=git.example.org&ref=main"),
+            Some(true)
+        );
+        for bad in [
+            "",
+            "host=evil.com/x",
+            "host=git.sr.ht&host=git.example.org",
+            "dir=../x",
+            "ref=main&rev=0123456789abcdef0123456789abcdef01234567",
+            "unknown=1",
+        ] {
+            assert_eq!(sourcehut_replaced_query(bad), None, "{bad}");
         }
     }
 }

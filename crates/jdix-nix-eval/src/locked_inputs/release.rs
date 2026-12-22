@@ -125,6 +125,10 @@ pub(super) fn declaration(
     let channel = source.owner.as_str();
     match text("type") {
         Some("tarball") if original.len() == 2 => {
+            let exact = format!("https://releases.nixos.org/{}", source.repo);
+            if text("url") == Some(exact.as_str()) {
+                return Ok(exact);
+            }
             let (_, file) = source.repo.rsplit_once('/').ok_or(Error::InvalidLock)?;
             // nixos.org/channels redirects to the same channel.
             ["https://channels.nixos.org", "https://nixos.org/channels"]
@@ -132,6 +136,13 @@ pub(super) fn declaration(
                 .map(|origin| format!("{origin}/{channel}/{file}"))
                 .find(|url| text("url") == Some(url.as_str()))
                 .ok_or_else(|| Error::InvalidSource(id.into()))
+        }
+        Some("indirect")
+            if original.len() == 2
+                && text("id") == Some("nixpkgs")
+                && channel == "nixpkgs-unstable" =>
+        {
+            Ok("nixpkgs".into())
         }
         Some("indirect")
             if original.len() == 3

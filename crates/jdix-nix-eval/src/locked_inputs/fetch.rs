@@ -12,7 +12,7 @@ pub enum Location {
     CachedPath,
     /// Fetch literal bytes and authenticate a regular-file NAR.
     File { url: String },
-    /// A full commit on a forge. `host` is `None` for github.com or gitlab.com.
+    /// A full commit on a forge. `host` is `None` for github.com, gitlab.com or git.sr.ht.
     Forge {
         forge: Forge,
         host: Option<String>,
@@ -97,8 +97,8 @@ impl FetchPin {
 
 /// List the independently pinned sources of a v7 lock, keyed by node
 /// label. In-snapshot ancestors share the caller-supplied root NAR
-/// and have no independent fetch pin. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
-/// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
+/// and have no independent fetch pin. Unlike [super::resolve], this accepts `github`, `gitlab` and
+/// `sourcehut` nodes on any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
 /// or absolute `file://` URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
 /// With `verified-sources`, an indirect nixpkgs lock pointing to the
 /// exact content-addressed store path can return [Location::CachedPath].
@@ -140,7 +140,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     let text = |key| attrs.get(key).and_then(|v| v.as_str()).ok_or_else(invalid);
     let kind = text("type")?;
     let allowed: &[&str] = match kind {
-        "github" | "gitlab" => &["host", "owner", "repo", "rev"],
+        "github" | "gitlab" | "sourcehut" => &["host", "owner", "repo", "rev"],
         "file"
             if node
                 .original
@@ -203,10 +203,11 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
         }
         Location::Tarball { url: url.into() }
     } else {
-        let (forge, default) = if kind == "github" {
-            (Forge::Github, "github.com")
-        } else {
-            (Forge::Gitlab, "gitlab.com")
+        let (forge, default) = match kind {
+            "github" => (Forge::Github, "github.com"),
+            "gitlab" => (Forge::Gitlab, "gitlab.com"),
+            "sourcehut" => (Forge::Sourcehut, "git.sr.ht"),
+            _ => unreachable!(),
         };
         if !attrs.contains_key("rev") {
             return Err(unlocked());

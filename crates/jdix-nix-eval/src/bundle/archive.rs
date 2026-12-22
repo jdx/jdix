@@ -5,7 +5,7 @@ use crate::archive::MAX_MANIFEST;
 use crate::{Error, Result, parse};
 use jdix_store::source::{Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io::ErrorKind;
 use std::rc::Rc;
 
@@ -71,6 +71,10 @@ struct Archive<'a> {
     // A read-only view of a filtered copy. Ordinary copies never share
     // its slot, since the view cannot copy its subdirectories.
     filtered: Option<Rc<crate::eval::FilteredCopy>>,
+    // Authenticated store-path references of an imported derivation output,
+    // used by `builtins.readFile` to attach `Opaque` string context.
+    references: Option<&'a BTreeSet<String>>,
+    reference_hashes: OnceCell<HashMap<[u8; 32], &'a str>>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
 }
@@ -142,6 +146,23 @@ impl<'a> Bundle<'a> {
         let archives = self.archive.as_ref()?;
         let archive = archives.trees.get(tree.0)?.get()?;
         Some((archive.storage.source(), archive.root.as_str()))
+    }
+
+    /// Authenticated store-path references of an imported output tree, indexed
+    /// by their 32-byte Nix base32 store hash. Returns `None` when the tree is
+    /// not an imported output or has no references.
+    pub(crate) fn archive_references(&self, tree: TreeId) -> Option<&HashMap<[u8; 32], &'a str>> {
+        let archives = self.archive.as_ref()?;
+        let archive = archives.trees.get(tree.0)?.get()?;
+        let references = archive.references.filter(|refs| !refs.is_empty())?;
+        Some(archive.reference_hashes.get_or_init(|| {
+            references
+                .iter()
+                .filter_map(|path| {
+                    crate::verified::import::store_path_hash(path).map(|hash| (hash, path.as_str()))
+                })
+                .collect()
+        }))
     }
 
     /// Whether this evaluation already read the imported output through
@@ -267,6 +288,8 @@ impl<'a> Bundle<'a> {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 filtered: None,
+                references: None,
+                reference_hashes: OnceCell::new(),
                 source: trees.len(),
                 storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
@@ -288,6 +311,8 @@ impl<'a> Bundle<'a> {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 filtered: None,
+                references: output.references,
+                reference_hashes: OnceCell::new(),
                 source: index,
                 storage: Storage::Input(output.archive),
                 root: output.path.to_owned(),

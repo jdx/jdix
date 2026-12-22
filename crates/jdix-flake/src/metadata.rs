@@ -42,16 +42,43 @@ fn nix32_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `sha256:<nix32>` to `sha256-<base64>`.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() || !text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let s = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
+/// `sha256:<nix32>` or `sha256:<hex>` to `sha256-<base64>`.
 pub fn sri(hash: &str) -> String {
     match hash.split_once(':') {
-        Some((algo, digest)) => match nix32_decode(digest) {
-            Some(bytes) => format!(
-                "{algo}-{}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            ),
-            None => hash.to_owned(),
-        },
+        Some((algo, digest)) => {
+            let hex_len = match algo {
+                "sha256" => Some(64),
+                "sha512" => Some(128),
+                "sha1" => Some(40),
+                "md5" => Some(32),
+                _ => None,
+            };
+            let decoded = if hex_len == Some(digest.len()) {
+                hex_decode(digest)
+            } else {
+                nix32_decode(digest)
+            };
+            match decoded {
+                Some(bytes) => format!(
+                    "{algo}-{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ),
+                None => hash.to_owned(),
+            }
+        }
         None => hash.to_owned(),
     }
 }
@@ -132,10 +159,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nix32_hashes_become_sri() {
-        // The empty string's SHA-256, in both spellings.
+    fn nix32_and_hex_hashes_become_sri() {
+        // The empty string's SHA-256, in nix32 and lowercase hex (contains 'e').
         assert_eq!(
             sri("sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"),
+            "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        );
+        assert_eq!(
+            sri("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        );
+        // 64-char lowercase hex without 'e' must decode as 32-byte hex, not nix32.
+        assert_eq!(
+            sri(&format!("sha256:{}", "0".repeat(64))),
+            "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        );
+        // parse_narinfo reports SRI for a recorded lowercase-hex NarHash.
+        let narinfo = "\
+StorePath: /nix/store/00000000000000000000000000000000-example
+NarHash: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+NarSize: 123
+";
+        let (path, info) = parse_narinfo(narinfo, 1).unwrap();
+        assert_eq!(path, "/nix/store/00000000000000000000000000000000-example");
+        assert_eq!(
+            info.nar_hash,
             "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
         );
     }

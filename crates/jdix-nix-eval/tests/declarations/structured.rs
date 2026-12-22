@@ -98,3 +98,28 @@ fn structured_gitlab_ref_requires_the_exact_original_and_a_locked_revision() {
         assert!(reconcile(&source.replace("main", name), &raw.replace("main", name)).is_err());
     }
 }
+
+#[test]
+fn structured_sourcehut_inputs_match_exact_fields() {
+    let mut lock = lock();
+    let node = &mut lock["nodes"]["helpers_2"];
+    for section in ["original", "locked"] {
+        node[section]["type"] = json!("sourcehut");
+        node[section]["owner"] = json!("~tools");
+        node[section]["dir"] = json!("pkgs/tools");
+    }
+    node["original"]["ref"] = json!("main");
+    let source = flake(
+        r#"lib = { type = "sourcehut"; owner = "~tools"; repo = "helpers"; ref = "main"; dir = "pkgs/tools"; };"#,
+    );
+    let raw = lock.to_string();
+    assert_eq!(reconcile(&source, &raw).unwrap(), resolve(&raw).unwrap());
+    for wrong in [
+        source.replace("~tools", "tools"),
+        source.replace("main", "other"),
+        source.replace("pkgs/tools", "other"),
+        source.replace("ref =", "rev ="),
+    ] {
+        assert!(reconcile(&wrong, &raw).is_err(), "{wrong}");
+    }
+}

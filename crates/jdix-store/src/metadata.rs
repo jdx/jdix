@@ -34,8 +34,7 @@ fn archive_uuid(name: &str) -> bool {
         })
 }
 
-fn transfer_hash(value: &str) -> Result<String, &'static str> {
-    let invalid = "expected a SHA-256 file hash in Nix base32 or lowercase hex";
+fn sha256_hash(value: &str, invalid: &'static str) -> Result<String, &'static str> {
     let hash = value.strip_prefix("sha256:").ok_or(invalid)?;
     if digest(hash) {
         return Ok(value.to_owned());
@@ -139,10 +138,10 @@ impl Client {
             }
             Ok(size)
         };
-        let nar_hash = field("NarHash")?;
-        if !nar_hash.strip_prefix("sha256:").is_some_and(digest) {
-            return Err("expected a SHA-256 hash in Nix base32");
-        }
+        let nar_hash = sha256_hash(
+            field("NarHash")?,
+            "expected a SHA-256 hash in Nix base32 or lowercase hex",
+        )?;
         let nar_size = size("NarSize", MAX_NAR_SIZE)?;
         let mut references = Vec::new();
         for name in fields
@@ -185,12 +184,15 @@ impl Client {
         }
         Ok(Object {
             store_path: path.into(),
-            nar_hash: nar_hash.to_owned(),
+            nar_hash,
             nar_size,
             references,
             url: url.into(),
             compression,
-            file_hash: transfer_hash(field("FileHash")?)?,
+            file_hash: sha256_hash(
+                field("FileHash")?,
+                "expected a SHA-256 file hash in Nix base32 or lowercase hex",
+            )?,
             file_size: size("FileSize", MAX_FILE_SIZE)?,
         })
     }
@@ -226,5 +228,107 @@ mod tests {
                 .unwrap()
                 .verifies("fingerprint", &sig)
         );
+    }
+
+    #[test]
+    fn lowercase_hex_nar_hash_canonicalizes_to_nix32_before_signature_verification() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        let path = "/nix/store/00000000000000000000000000000000-example";
+        let raw: [u8; 32] = Sha256::digest(b"synthetic-nar").into();
+        let hex_digest = crate::identity::hex(&raw);
+        let hex_hash = format!("sha256:{hex_digest}");
+        let mut nix32_digest = String::new();
+        crate::identity::append_nix32(&mut nix32_digest, &raw);
+        let canonical_hash = format!("sha256:{nix32_digest}");
+
+        let signer = SigningKey::from_bytes(&[7; 32]);
+        let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
+        let client = Client::new(&format!("test:{public}")).unwrap();
+
+        let canonical_sig = BASE64_STANDARD.encode(
+            signer
+                .sign(format!("1;{path};{canonical_hash};123;").as_bytes())
+                .to_bytes(),
+        );
+        let narinfo = format!(
+            "StorePath: {path}\n\
+             URL: nar/{nix32_digest}.nar.zst\n\
+             Compression: zstd\n\
+             FileHash: {hex_hash}\n\
+             FileSize: 45\n\
+             NarHash: {hex_hash}\n\
+             NarSize: 123\n\
+             Sig: test:{canonical_sig}\n"
+        );
+        let object = client.parse(path, &narinfo).unwrap();
+        assert_eq!(object.nar_hash, canonical_hash);
+        assert_eq!(object.file_hash, canonical_hash);
+
+        let hex_sig = BASE64_STANDARD.encode(
+            signer
+                .sign(format!("1;{path};{hex_hash};123;").as_bytes())
+                .to_bytes(),
+        );
+        let hex_signed = narinfo.replace(&canonical_sig, &hex_sig);
+        assert_eq!(
+            client.parse(path, &hex_signed),
+            Err("no valid trusted signature")
+        );
+    }
+
+    #[test]
+    fn rejects_uppercase_malformed_and_non_sha256_hashes() {
+        let path = "/nix/store/00000000000000000000000000000000-example";
+        let valid_nix32 = "0000000000000000000000000000000000000000000000000000";
+        let upper_hex = format!("sha256:{}", "A0".repeat(32));
+        let mixed_hex = format!("sha256:aA{}", "0".repeat(62));
+        let short_hex = format!("sha256:{}", "a".repeat(63));
+        let long_hex = format!("sha256:{}", "a".repeat(65));
+        let non_hex = format!("sha256:g{}", "0".repeat(63));
+        let bare_hex = "a".repeat(64);
+        let wrong_algo = format!("sha512:{}", "a".repeat(64));
+
+        for bad in [
+            upper_hex.as_str(),
+            mixed_hex.as_str(),
+            short_hex.as_str(),
+            long_hex.as_str(),
+            non_hex.as_str(),
+            bare_hex.as_str(),
+            wrong_algo.as_str(),
+            "sha256:",
+        ] {
+            let bad_nar = format!(
+                "StorePath: {path}\n\
+                 URL: nar/{valid_nix32}.nar.zst\n\
+                 Compression: zstd\n\
+                 FileHash: sha256:{valid_nix32}\n\
+                 FileSize: 45\n\
+                 NarHash: {bad}\n\
+                 NarSize: 123\n"
+            );
+            assert_eq!(
+                Client::parse_recorded(path, &bad_nar),
+                Err("expected a SHA-256 hash in Nix base32 or lowercase hex"),
+                "NarHash should reject {bad:?}"
+            );
+
+            let bad_file = format!(
+                "StorePath: {path}\n\
+                 URL: nar/{valid_nix32}.nar.zst\n\
+                 Compression: zstd\n\
+                 FileHash: {bad}\n\
+                 FileSize: 45\n\
+                 NarHash: sha256:{valid_nix32}\n\
+                 NarSize: 123\n"
+            );
+            assert_eq!(
+                Client::parse_recorded(path, &bad_file),
+                Err("expected a SHA-256 file hash in Nix base32 or lowercase hex"),
+                "FileHash should reject {bad:?}"
+            );
+        }
     }
 }

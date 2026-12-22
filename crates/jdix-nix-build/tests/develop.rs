@@ -203,7 +203,6 @@ fn structured_shells_cannot_bypass_hook_and_startup_checks() {
         "BASHOPTS",
         "BASH_FUNC_x%%",
         "PATH",
-        "HOME",
         "IN_NIX_SHELL",
         "NIX_STORE",
         "NIX_BUILD_TOP",
@@ -898,4 +897,195 @@ fn multi_output_and_non_out_dev_shells_plan_and_validate_outputs() {
             "expected Unsupported for {expr}"
         );
     }
+}
+
+/// Stage /bin/bash and its shared libraries with a tiny static C launcher so
+/// Bubblewrap tests run without needing an external static BusyBox binary.
+fn stage_bash_with_cc(dir: &Path, boot: &LocalObject) -> bool {
+    if jdix_nix_build::check_sandbox().is_err() || !Path::new("/bin/bash").is_file() {
+        return false;
+    }
+    fs::copy("/bin/bash", boot.path.join("bash")).unwrap();
+    let ldd = Command::new("/usr/bin/ldd")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("/bin/bash")
+        .output()
+        .unwrap();
+    if !ldd.status.success() {
+        return false;
+    }
+    let mut loader = None;
+    for path in std::str::from_utf8(&ldd.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter(|p| p.starts_with('/'))
+    {
+        let name = Path::new(path).file_name().unwrap();
+        fs::copy(path, boot.path.join(name)).unwrap();
+        if name.as_encoded_bytes().starts_with(b"ld-") {
+            loader = name.to_str().map(str::to_owned);
+        }
+    }
+    let Some(loader) = loader else {
+        return false;
+    };
+    let launcher_c = dir.join("launcher.c");
+    fs::write(
+        &launcher_c,
+        format!(
+            "#include <unistd.h>\n\
+             int main(int argc, char **argv, char **envp) {{\n\
+               char *args[argc + 4];\n\
+               args[0] = \"{store}/{loader}\";\n\
+               args[1] = \"--library-path\";\n\
+               args[2] = \"{store}\";\n\
+               args[3] = \"{store}/bash\";\n\
+               for (int i = 1; i <= argc; i++) args[i + 3] = argv[i];\n\
+               execve(args[0], args, envp);\n\
+               return 127;\n\
+             }}\n",
+            store = boot.store_path
+        ),
+    )
+    .unwrap();
+    let cc = Command::new("cc")
+        .args(["-static", "-O2"])
+        .arg(&launcher_c)
+        .arg("-o")
+        .arg(boot.path.join("bin/sh"))
+        .status();
+    if !cc.is_ok_and(|s| s.success()) {
+        return false;
+    }
+    fs::set_permissions(boot.path.join("bin/sh"), fs::Permissions::from_mode(0o555)).unwrap();
+    true
+}
+
+#[test]
+fn dev_shell_ignores_home_and_keeps_build_and_pass_as_file_rejected() {
+    use jdix_nix_build::BuildPlan;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut flat_closure, objects) = fixture(temp.path());
+    let drv_path = flat_closure.drv_path.clone();
+
+    // Flat-env devShell with untrusted HOME plans cleanly.
+    flat_closure.derivations.get_mut(&drv_path).unwrap().json["env"]["HOME"] =
+        json!("/some/untrusted/path");
+    let flat_plan = DevShellPlan::new(&flat_closure, &objects).unwrap();
+
+    // passAsFile containing HOME must still be rejected.
+    let mut pass_closure = flat_closure.clone();
+    pass_closure.derivations.get_mut(&drv_path).unwrap().json["env"]["passAsFile"] = json!("HOME");
+    assert!(matches!(
+        DevShellPlan::new(&pass_closure, &objects),
+        Err(BuildError::Unsupported(m)) if m == "passAsFile for HOME"
+    ));
+
+    // Package builds (Purpose::Build and Purpose::StoreBuild) with HOME must remain rejected.
+    let drv_name = drv_path.strip_prefix("/nix/store/").unwrap();
+    let pkg_json = json!({
+        "version": 4,
+        "derivations": {
+            drv_name: flat_closure.derivations[&drv_path].json,
+        },
+    });
+    let pkg_bytes = serde_json::to_vec(&pkg_json).unwrap();
+    assert!(matches!(
+        BuildPlan::from_json(&pkg_bytes, temp.path(), &[]),
+        Err(BuildError::Unsupported(m)) if m == "HOME"
+    ));
+    assert!(matches!(
+        jdix_nix_build::BuildGraph::from_json(
+            &pkg_bytes,
+            drv_name,
+            temp.path(),
+            &jdix_nix_build::StoreInputs::default(),
+        ),
+        Err(BuildError::Unsupported(m)) if m == "HOME"
+    ));
+
+    // Structured-attrs devShell with top-level HOME and env.HOME plans cleanly.
+    let mut structured_closure = flat_closure.clone();
+    {
+        let root = structured_closure.derivations.get_mut(&drv_path).unwrap();
+        let mut attrs = root.json["env"].take();
+        attrs.as_object_mut().unwrap().remove("out");
+        attrs["outputs"] = json!(["out"]);
+        attrs["HOME"] = json!("/some/untrusted/path");
+        attrs["env"] = json!({
+            "HOME": "/another/untrusted/path",
+            "PLAIN": "ok",
+        });
+        root.json["structuredAttrs"] = attrs;
+        root.json["env"] = json!({"out": root.outputs["out"]});
+    }
+    let structured_plan = DevShellPlan::new(&structured_closure, &objects).unwrap();
+
+    if !stage_bash_with_cc(temp.path(), &objects[1]) {
+        return;
+    }
+
+    // Flat-env: stdenv/setup sees HOME=/homeless-shelter, command sees /build,
+    // and capture drops HOME.
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+[[ $HOME == /homeless-shelter ]]
+export SAW_SETUP_HOME="$HOME"
+export PATH="$nativeBuildInputs/bin"
+"#,
+    )
+    .unwrap();
+    let out = flat_plan
+        .run_trusted(&[
+            "/bin/sh",
+            "-c",
+            r#"printf '%s|%s\n' "$SAW_SETUP_HOME" "$HOME""#,
+        ])
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"/homeless-shelter|/build\n");
+    let captured = flat_plan.capture_env().unwrap();
+    assert_eq!(captured.variables["SAW_SETUP_HOME"], "/homeless-shelter");
+    assert!(!captured.variables.contains_key("HOME"));
+    assert!(captured.dropped.iter().any(|k| k == "HOME"));
+
+    // Structured-attrs: HOME is stripped from .attrs.json and .attrs.sh,
+    // stdenv/setup sees HOME=/homeless-shelter, command sees /build, and
+    // capture drops HOME.
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+[[ $HOME == /homeless-shelter ]]
+for k in "${!env[@]}"; do
+    export "$k=${env[$k]}"
+done
+[[ $HOME == /homeless-shelter ]]
+export SAW_SETUP_HOME="$HOME"
+export PATH="${nativeBuildInputs[0]}/bin"
+"#,
+    )
+    .unwrap();
+    let out = structured_plan
+        .run_trusted(&[
+            "/bin/sh",
+            "-c",
+            r#"printf '%s|%s|%s|%s\n' "$SAW_SETUP_HOME" "$HOME" "$PLAIN" "$(<"$NIX_ATTRS_JSON_FILE")""#,
+        ])
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with("/homeless-shelter|/build|ok|"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("untrusted"), "{stdout}");
+    assert!(!stdout.contains("\"HOME\""), "{stdout}");
+    let captured = structured_plan.capture_env().unwrap();
+    assert_eq!(captured.variables["SAW_SETUP_HOME"], "/homeless-shelter");
+    assert_eq!(captured.variables["PLAIN"], "ok");
+    assert!(!captured.variables.contains_key("HOME"));
+    assert!(captured.dropped.iter().any(|k| k == "HOME"));
 }

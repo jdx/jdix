@@ -218,7 +218,7 @@ impl ClosurePlan {
                 self.store_path
             )));
         }
-        Ok(snapshot)
+        Ok(snapshot.with_references(root.references.clone()))
     }
 
     pub(super) fn realize<R: Read>(

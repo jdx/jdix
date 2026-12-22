@@ -472,3 +472,40 @@ fn locked_git_submodules_and_multi_option_queries() {
 }"#;
     assert!(closure(file_sub_root, &file_sub_lock, &[("dep", &dep)], "default").is_err());
 }
+
+#[test]
+fn locked_sourcehut_input_evaluates_with_source_info() {
+    let dep = archive(&[(
+        "flake.nix",
+        "{ outputs = { self }: { label = \"srht\"; }; }\n",
+    )]);
+    let lock = lock(
+        json!({"dep":{
+            "original":{"type":"sourcehut","owner":"~alice","repo":"dep"},
+            "locked":{"type":"sourcehut","owner":"~alice","repo":"dep",
+                      "rev":super::REV,"narHash":dep.hash,
+                      "lastModified":1700000000}
+        }}),
+        json!({"dep":"dep"}),
+    );
+    let root = r#"{
+  inputs.dep.url = "sourcehut:~alice/dep";
+  outputs = { self, dep }: {
+    packages.x86_64-linux.default = derivation {
+      name = "${dep.label}-${dep.shortRev}";
+      system = "x86_64-linux";
+      builder = "/never";
+      inherit (dep) rev shortRev lastModified lastModifiedDate narHash;
+      hasSubmodules = if dep.sourceInfo ? submodules then "yes" else "no";
+    };
+  };
+}"#;
+    let result = closure(root, &lock, &[("dep", &dep)], "default").unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["name"], format!("srht-{}", &super::REV[..7]));
+    assert_eq!(env["rev"], super::REV);
+    assert_eq!(env["shortRev"], &super::REV[..7]);
+    assert_eq!(env["lastModified"], "1700000000");
+    assert_eq!(env["narHash"], dep.hash);
+    assert_eq!(env["hasSubmodules"], "no");
+}
