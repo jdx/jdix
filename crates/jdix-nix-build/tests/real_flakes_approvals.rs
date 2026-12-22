@@ -4,7 +4,6 @@
 mod go_approvals;
 
 use go_approvals::{Approval, GO_MODULES, GO_SUMS, approval};
-use jdix_nix_build::PublicGoProxy;
 
 const FIRST: &str = "1111111111111111111111111111111111111111";
 const SECOND: &str = "2222222222222222222222222222222222222222";
@@ -70,6 +69,14 @@ fn a_bad_or_duplicate_row_is_an_error_for_every_project() {
         (row.replace("v1.0.0", "v1.0.0 "), "line 1: expected 5 tab"),
         (row.replace("v1.0.0", "v1.0.0\tx"), "line 1: expected 5 tab"),
         (row.replace('\t', " "), "line 1: expected 5 tab"),
+        (
+            row.replace("example.org/a", "/"),
+            "line 1: invalid module or version",
+        ),
+        (
+            row.replace("v1.0.0", "main"),
+            "line 1: invalid module or version",
+        ),
     ] {
         let error = approval(&two(), &modules, SECOND).unwrap_err();
         assert!(error.contains(reason), "{modules:?}: {error}");
@@ -126,7 +133,6 @@ fn the_committed_tables_are_valid() {
         if row[0].bytes().all(|byte| byte.is_ascii_digit()) {
             assert!(cohort.contains(&row), "{row:?} is not in cohort.tsv");
         }
-        let found = approval(GO_SUMS, GO_MODULES, row[2]).unwrap().unwrap();
-        PublicGoProxy::new(found.modules).unwrap();
+        assert!(approval(GO_SUMS, GO_MODULES, row[2]).unwrap().is_some());
     }
 }

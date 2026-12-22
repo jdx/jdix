@@ -2,6 +2,7 @@
 //!
 //! Merging a row into either table is the approval. Nothing here reads a
 //! checkout, so a project cannot approve its own modules.
+use jdix_nix_build::PublicGoProxy;
 use std::collections::BTreeSet;
 
 pub(crate) const GO_SUMS: &str = include_str!("go-sums.tsv");
@@ -54,6 +55,7 @@ pub(crate) fn approval<'a>(
         if !projects.contains(&(id, project, pinned)) {
             return Err(bad("no go-sums.tsv row has this id, project and commit"));
         }
+        PublicGoProxy::new([(module, version)]).map_err(|_| bad("invalid module or version"))?;
         if !seen.insert((pinned, module, version)) {
             return Err(bad("duplicate module"));
         }
