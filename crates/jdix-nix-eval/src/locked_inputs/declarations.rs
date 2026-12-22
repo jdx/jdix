@@ -35,13 +35,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// exact ID and named ref or matching full revision, locked to GitHub's `NixOS/nixpkgs` root.
 /// Only GitHub URLs accept a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
-/// Names can be dotted numbers such as `24.05`, or start with a lowercase
-/// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
+/// Names can be dotted or hyphenated numbers such as `24.05` or `2026-09-23`,
+/// or start with a lowercase ASCII letter followed by ASCII letters, digits,
+/// dots, underscores or hyphens.
 /// GitHub raw JSON files require `flake = false`, an identical original and
 /// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
 /// The declaration URL may include the explicit `file+` prefix.
 /// GitHub original refs also accept `release/NAME` where NAME starts with a
-/// digit, `pull/N/head`, `pull/N/merge`, or
+/// digit, `pull/N/head`, `pull/N/merge`, `refs/heads/NAME` or `refs/tags/NAME`
+/// with one of the names above, or
 /// a 12–39 digit hex prefix matching the full locked commit.
 /// Other pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
@@ -727,7 +729,13 @@ fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
             && !tail.ends_with('.')
             && !tail.ends_with(".lock");
     }
-    if github_ref(name) {
+    // A qualified name stays distinct from its short form, and neither can
+    // spell a commit.
+    let short = name
+        .strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/tags/"))
+        .unwrap_or(name);
+    if name.len() <= 255 && github_ref(short) {
         return true;
     }
     if (12..40).contains(&name.len())
@@ -852,14 +860,14 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     Ok(url)
 }
 
-// Dotted numbers are literal refs, never compared as versions, and so are
-// maintenance branches such as `2.36-maintenance`. Keep symbolic names
+// Dotted numbers and dates are literal refs, never compared as versions, and
+// so are maintenance branches such as `2.36-maintenance`. Keep symbolic names
 // like HEAD and even abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             || name
-                .split('.')
+                .split(['.', '-'])
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
             || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
                 && name

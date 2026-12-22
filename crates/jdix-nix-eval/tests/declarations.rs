@@ -292,6 +292,11 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "2.6.0",
         // NixOS/nix maintenance branches.
         "2.36-maintenance",
+        // Dated snapshots.
+        "2026-09-23",
+        "refs/tags/v0.5.0.0",
+        "refs/tags/2026-09-23",
+        "refs/heads/main",
     ] {
         let mut named = lock();
         named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
@@ -310,6 +315,10 @@ fn github_names_match_exactly_without_changing_the_pin() {
             "?rev=24.05",
             "?ref=other",
             "?rev=nixos-unstable",
+            "/2026-09-24",
+            "/refs/tags/v0.5.0.1",
+            "/v0.5.0.0",
+            "?ref=main",
         ] {
             let source = ROOT.replace("helpers", &format!("helpers{wrong}"));
             assert_eq!(
@@ -359,6 +368,19 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         ".hidden",
         "1234567",
         "1deadbeef-cafe",
+        "2026--23",
+        "2026-09-",
+        "refs/tags/",
+        "refs/tags/HEAD",
+        "refs/tags/../main",
+        "refs/tags/a/b",
+        "refs/tags/v1.lock",
+        "refs/tags/refs/tags/v1",
+        "refs/pull/1/head",
+        "refs/notes/main",
+        &format!("refs/tags/{REV}"),
+        &format!("refs/heads/{}", &REV[..12]),
+        &format!("refs/tags/{}", "x".repeat(246)),
         ".24",
         "24.",
         "24..05",
