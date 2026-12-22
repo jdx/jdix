@@ -107,6 +107,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `commit-lock-file-summary` string and `allow-import-from-derivation = false`.
 /// Flakes cannot enable imports from derivations, change the caller's cache
 /// configuration or grant trust to a signing key.
+/// The root may otherwise declare only `description`, `inputs` and `outputs`.
+/// [super::reconcile_all] ignores other attributes of a locked input, such
+/// as an old `edition`. They are never part of the input's value, but in a
+/// recursive set its outputs can still refer to them.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. The outputs body uses the verified source grammar. Path literals
@@ -179,7 +183,7 @@ pub(super) fn check_inputs(
     let mut children = BTreeMap::new();
     let empty = Fields::default();
     let root = literal_fields(expr)?;
-    let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
+    let inputs = declared_inputs(root, edges, prefix.is_empty(), ignored)?.unwrap_or(&empty);
     let submodules = if prefix.is_empty() || node.ancestor().is_some() {
         submodule_flag(inputs)?
     } else {
@@ -725,10 +729,18 @@ fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Res
 fn declared_inputs<'a>(
     root: &'a Fields,
     edges: &BTreeMap<String, Input>,
+    is_root: bool,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<Option<&'a Fields>, Error> {
     let mut inputs = None;
     for (key, binding) in root {
+        // Nix refuses other attributes only when it reads a flake to lock
+        // it. For an input with a lock entry it uses just the outputs, so
+        // an old `edition` or `epoch` there matters only if the set is
+        // recursive and the outputs refer to it.
+        if !is_root && !matches!(key.as_str(), "nixConfig" | "inputs" | "outputs") {
+            continue;
+        }
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
             ("nixConfig", config) => ignore_nix_config(config, ignored)?,
