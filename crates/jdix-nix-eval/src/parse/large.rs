@@ -1,4 +1,6 @@
-//! Import one large, flat attribute set without retaining every field's AST.
+//! Import one large module without retaining every field's AST. The module ends
+//! in a flat attribute set. Its wrapper can also bind large flat sets in a let,
+//! as node2nix does for the sources that its packages share.
 //! Validate each field now, keeping its source, position and free variables.
 //! Only fields that evaluation actually forces get a persistent syntax tree.
 use super::{
@@ -10,12 +12,31 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 // The pinned Hackage package set is 16,633,890 bytes and 1,782,217 tokens.
+// The node2nix package set of nixpkgs 0b07d495 is 5,276,335 bytes and about
+// 475,000 tokens: 8,924 shared sources and 378 packages.
 // File, path and evaluation work are still shared with ordinary modules.
 pub(crate) const MAX_BYTES: usize = 16 << 20;
 const MAX_TOKENS: usize = 2 << 20;
 const MAX_FIELDS: usize = 32_768;
 const FIELD_TOKENS: usize = 8192;
 const RETAINED_TOKENS: usize = 128 << 10;
+
+/// The sets of one module that keep only the source of their fields. All of
+/// them share the module's field, free variable and forced token budgets.
+pub(super) struct Sets<'a> {
+    // Offsets of the opening braces, the next one last.
+    openings: Vec<usize>,
+    source: &'a str,
+    fields: usize,
+    free: usize,
+    remaining: Rc<Cell<usize>>,
+}
+
+impl Sets<'_> {
+    pub(super) fn starts_at(&self, offset: usize) -> bool {
+        self.openings.last() == Some(&offset)
+    }
+}
 
 pub(crate) struct Part {
     pub(super) free: Vec<String>,
@@ -38,16 +59,26 @@ pub(super) fn parse(
     }
     let state = ParseState::archive(MAX_TOKENS, MAX_BYTES);
     let tokens = tokenize(source, true, &state)?;
-    let opening = trailing_set(&tokens)?;
+    let openings = flat_sets(&tokens)?;
     let mut parser = Parser {
-        compact: Some((opening, source)),
+        compact: Some(Sets {
+            openings,
+            source,
+            fields: MAX_FIELDS,
+            free: RETAINED_TOKENS,
+            remaining: Rc::new(Cell::new(RETAINED_TOKENS)),
+        }),
         stop: tokens.len().saturating_sub(FIELD_TOKENS),
         cursor: Some(Cursor::new(file, source)),
         origin: Some(Rc::new(origin)),
         tokens: &tokens,
     };
     let expr = parser.expression(0)?;
-    if parser.compact.is_some() || parser.tokens.len() != 1 {
+    let parsed = parser
+        .compact
+        .as_ref()
+        .is_some_and(|sets| sets.openings.is_empty());
+    if !parsed || parser.tokens.len() != 1 {
         return Err(Error::Limit);
     }
     // Symbol order is fixed by the original file, never by demand order.
@@ -57,53 +88,77 @@ pub(super) fn parse(
 
 // Let the ordinary grammar parse the wrapper, including a let expression
 // or a call like makeScope scope (self: { ... }). Keep the entire wrapper
-// within the existing header budget. The lexer includes interpolation
-// braces in the surrounding string or path segments.
-fn trailing_set(tokens: &[Token<'_>]) -> Result<usize> {
-    let (last, close) = tokens
+// within the existing header budget. A let binding whose whole value is a
+// larger set is read like the trailing set and does not count as wrapper.
+// The lexer includes interpolation braces in the surrounding string or path
+// segments. Return the opening braces from last to first.
+fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
+    let (last, end) = tokens
         .iter()
         .enumerate()
         .rev()
         .skip(1)
         .find(|(_, token)| token.text != ")")
         .ok_or(Error::Limit)?;
-    if close.text != "}" {
+    if end.text != "}" {
         return Err(Error::Limit);
     }
-    let mut depth = 1;
-    for (i, token) in tokens[..last].iter().enumerate().rev() {
+    let mut openings = Vec::new();
+    let mut wrapper = tokens.len();
+    let mut depth = 0_usize;
+    let mut close = last;
+    for (i, token) in tokens[..=last].iter().enumerate().rev() {
         if token.text.ends_with('{') {
-            depth -= 1;
+            // The grammar reports an unmatched brace in the wrapper.
+            let Some(outer) = depth.checked_sub(1) else {
+                break;
+            };
+            depth = outer;
             if depth == 0 {
-                if token.text != "{" || i + tokens.len() - last - 1 > FIELD_TOKENS {
+                let trailing = close == last;
+                if trailing && token.text != "{" {
                     return Err(Error::Limit);
                 }
-                return Ok(token.offset);
+                let bound = token.text == "{"
+                    && close - i > FIELD_TOKENS
+                    && i > 0
+                    && tokens[i - 1].text == "="
+                    && tokens[close + 1].text == ";";
+                if trailing || bound {
+                    openings.push(token.offset);
+                    wrapper -= close - i + 1;
+                }
             }
         }
         if token.text.starts_with('}') {
+            if depth == 0 {
+                close = i;
+            }
             depth += 1;
         }
     }
-    Err(Error::Limit)
+    if openings.is_empty() || wrapper > FIELD_TOKENS {
+        return Err(Error::Limit);
+    }
+    Ok(openings)
 }
 
-pub(super) fn set(parser: &mut Parser<'_>, source: &str, depth: usize) -> Result<Expr> {
+/// Parse the set whose opening brace the parser just consumed.
+pub(super) fn set(parser: &mut Parser<'_>, depth: usize) -> Result<Expr> {
     if depth > 62 {
         return Err(Error::Limit);
     }
     let origin = parser.origin.clone().ok_or(Error::Limit)?;
-    let remaining = Rc::new(Cell::new(RETAINED_TOKENS));
-    let mut free_budget = RETAINED_TOKENS;
+    // Nested expressions are ordinary syntax and cannot start another set.
+    let mut sets = parser.compact.take().ok_or(Error::Limit)?;
+    sets.openings.pop();
     let mut fields = Box::<Bindings>::default();
     loop {
         parser.stop = parser.tokens.len().saturating_sub(FIELD_TOKENS);
         if parser.eat("}") {
             break;
         }
-        if fields.named.len() >= MAX_FIELDS {
-            return Err(Error::Limit);
-        }
+        sets.fields = sets.fields.checked_sub(1).ok_or(Error::Limit)?;
         let pos = parser.position();
         let Name::Static(key) = parser.name(depth)? else {
             return Err(Error::Limit);
@@ -115,22 +170,28 @@ pub(super) fn set(parser: &mut Parser<'_>, source: &str, depth: usize) -> Result
         let value = parser.expression(depth + 1)?;
         let end = parser.tokens[0].offset;
         let free = validate::free_names(&value)?;
-        free_budget = free_budget.checked_sub(free.len()).ok_or(Error::Limit)?;
+        sets.free = sets.free.checked_sub(free.len()).ok_or(Error::Limit)?;
         let part = Part {
             free,
-            source: source[start..end].into(),
+            source: sets.source[start..end].into(),
             tokens: count - parser.tokens.len(),
             origin: origin.clone(),
             pos: part_pos,
-            remaining: remaining.clone(),
+            remaining: sets.remaining.clone(),
             expr: OnceCell::new(),
         };
         parser.expect(";", "semicolon")?;
         fields.assign(Name::Static(key), Expr::Compact(Box::new(part)), pos)?;
     }
     fields.named.freeze();
-    // Only bounded closing parentheses and the end marker remain.
-    parser.stop = 0;
+    // After the trailing set only bounded closing parentheses and the end
+    // marker remain. Otherwise continue with the bounded wrapper.
+    parser.stop = if sets.openings.is_empty() {
+        0
+    } else {
+        parser.tokens.len().saturating_sub(FIELD_TOKENS)
+    };
+    parser.compact = Some(sets);
     Ok(Expr::Set {
         recursive: false,
         fields,

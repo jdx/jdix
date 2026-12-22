@@ -350,3 +350,104 @@ fn wrapped_set_budgets_the_whole_wrapper_and_each_field() {
         assert!(run(bad, select).is_err());
     }
 }
+
+// The shape node2nix generates: packages share a let-bound set of sources.
+fn generated(shared: &str, packages: &str) -> String {
+    let fill = (0..2500)
+        .map(|i| format!("\"@scope/dep-{i}\" = throw \"lazy\";\n"))
+        .collect::<String>();
+    format!(
+        "{{ prefix, suffix ? \"!\" }}:\nlet\n  label = name: prefix + name + suffix;\n  \
+         sources = {{\n{shared}\n{fill}}};\nin\n{{\n{packages}\n}}"
+    )
+}
+
+#[test]
+fn a_large_let_bound_set_is_shared_by_the_trailing_set() {
+    let module = generated(
+        r#""@scope/a-1.0" = { name = label "a"; };
+           b = { name = label "b"; file = builtins.readFile ./sibling; };"#,
+        r#"one = sources."@scope/a-1.0".name + sources.b.name;
+           two = (sources.b // { name = "two"; }).name + sources.b.file;
+           count = builtins.toString (builtins.length (builtins.attrNames sources));
+           unused = sources."@scope/dep-1";"#,
+    );
+    let select = r#"let f = import ./large.nix;
+                        a = f { prefix = "1"; };
+                        b = f { prefix = "2"; suffix = "?"; };
+                    in a.one + b.one + a.two + a.count"#;
+    for source in [module.clone(), padded(&module)] {
+        let files = [("large.nix", source.as_bytes()), ("sibling", b"ok")];
+        assert_eq!(plan(select, &files), Ok("1a!1b!2a?2b?twook2502".into()));
+        // The filler starts on line 7, after the module's own two lines.
+        let err = plan(
+            r#"(import ./large.nix { prefix = ""; }).unused"#,
+            &[("large.nix", source.as_bytes()), ("sibling", b"ok")],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::At {
+                    line: 8,
+                    column: 1,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_large_let_bound_set_is_checked_eagerly() {
+    let select = r#"(import ./large.nix { prefix = ""; }).ok"#;
+    let packages = r#"ok = "ok";"#;
+    assert_eq!(run(&generated("", packages), select), Ok("ok".into()));
+    for (shared, expected) in [
+        ("x = missing;", Error::Undefined("missing".into())),
+        ("x = 1; x = 2;", Error::Duplicate("x".into())),
+    ] {
+        let err = run(&generated(shared, packages), select).unwrap_err();
+        assert_eq!(err.root(), &expected, "{shared}");
+    }
+    // Only flat static names keep their source.
+    for shared in ["x = ;", "x.y = 1;", "inherit prefix;"] {
+        let err = run(&generated(shared, packages), select).unwrap_err();
+        assert!(matches!(err.root(), Error::Syntax { .. }), "{err:?}");
+    }
+}
+
+#[test]
+fn all_large_sets_of_a_module_share_one_budget() {
+    // Two sets of 9 fields each hold less than 131,072 tokens, but not
+    // together. Forcing fields of one set leaves less for the other.
+    let body = format!("builtins.length [{}]", "0 ".repeat(7800));
+    let fields = (0..9)
+        .map(|i| format!("k{i} = {body};"))
+        .collect::<String>();
+    let source = format!("let shared = {{ {fields} }}; in {{ inherited = shared; {fields} }}");
+    let select = |own: usize, shared: usize| {
+        let own = (0..own).map(|i| format!("m.k{i}"));
+        let shared = (0..shared).map(|i| format!("m.inherited.k{i}"));
+        let sum = own.chain(shared).collect::<Vec<_>>().join(" + ");
+        format!("let m = import ./large.nix; in builtins.toString ({sum})")
+    };
+    assert_eq!(run(&source, &select(8, 8)), Ok("124800".into()));
+    assert_eq!(
+        run(&source, &select(9, 8)).unwrap_err().root(),
+        &Error::Limit
+    );
+    // Fields are counted across both sets too.
+    let many = |count: usize| (0..count).map(|i| format!("k{i}=1;")).collect::<String>();
+    let source = |count| {
+        format!(
+            "let shared = {{ {} }}; in {{ ok = \"ok\"; {} }}",
+            many(16_384),
+            many(count)
+        )
+    };
+    let ok = "(import ./large.nix).ok";
+    assert_eq!(run(&source(16_383), ok), Ok("ok".into()));
+    assert_eq!(run(&source(16_384), ok).unwrap_err().root(), &Error::Limit);
+}
