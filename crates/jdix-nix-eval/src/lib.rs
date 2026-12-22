@@ -6,9 +6,10 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
-//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
+//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings, paths and lists.
 //! `builtins.lessThan` is the curried form of `<`.
-//! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
+//! Paths compare by the bytes of their absolute text, and never with strings.
+//! List comparison stops at the first unequal pair.
 //!
 //! Arithmetic uses checked signed 64-bit integers. Multiplication and division
 //! bind more tightly than addition and subtraction. Integer division truncates
@@ -63,11 +64,12 @@
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded
 //! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
 //! trailing commas in inline tables are unsupported. Each document is limited
-//! to 64 KiB (512 KiB in the Nixpkgs archive profile, 1 MiB in the Nixpkgs
-//! closure profile) and 262,144 TOML tokens
-//! including whitespace and comments. Other limits include 24 nested
-//! delimiters, 32 unquoted dots along one nested path (including
-//! decimal points), 64 decoded levels including the root and the shared work budget.
+//! to 64 KiB and 262,144 TOML tokens including whitespace and comments. The
+//! Nixpkgs archive profile and the standard closure profile allow 512 KiB,
+//! and the Nixpkgs closure profile allows 2 MiB and 524,288 tokens. Other
+//! limits include 24 nested delimiters, 32 unquoted dots along one nested
+//! path (including decimal points), 64 decoded levels including the root and
+//! the shared work budget.
 //!
 //! `builtins.match` and `__match` match a whole string using literal bytes
 //! (a multibyte character such as `λ` matches byte by byte), escaped
