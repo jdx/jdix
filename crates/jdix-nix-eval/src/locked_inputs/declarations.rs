@@ -856,16 +856,18 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
             }
             return Ok(name.into());
         }
-        if name != "nixpkgs" || original.len() != 3 {
+        // A ref or a revision, never both. Nix 2.36 cannot lock an indirect
+        // input with both to a GitHub source.
+        if original.len() != 3 {
             return Err(Error::UnsupportedSource(id.into()));
         }
         if let Some(rev) = original.get("rev") {
             if rev.as_str() != Some(source.rev.as_str()) || source.rev.bytes().all(|b| b == b'0') {
                 return Err(Error::InvalidSource(id.into()));
             }
-            return Ok(format!("nixpkgs/{}", source.rev));
+            return Ok(format!("{name}/{}", source.rev));
         }
-        return Ok(format!("nixpkgs/{}", named_ref(id, source, original)?));
+        return Ok(format!("{name}/{}", named_ref(id, source, original)?));
     }
     if source.owner.contains('%')
         || original.keys().any(|k| {
