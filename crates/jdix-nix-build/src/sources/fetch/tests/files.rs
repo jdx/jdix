@@ -303,6 +303,16 @@ fn no_other_local_file_or_null_device_pin_is_accepted() {
     ] {
         assert!(reconcile(&flake(url, flag), &lock).is_err(), "{url} {flag}");
     }
+    // Where the declaration names the type, the lock's flag decides, as in
+    // Nix 2.36.0.
+    for flag in ["flake = false;", "", "flake = true;"] {
+        for (url, flag) in [
+            ("file+file:///dev/null", flag.to_owned()),
+            ("file:///dev/null", format!(r#"type = "file"; {flag}"#)),
+        ] {
+            assert!(reconcile(&flake(url, &flag), &lock).is_ok(), "{url} {flag}");
+        }
+    }
 }
 
 #[test]

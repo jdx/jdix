@@ -1,4 +1,5 @@
 mod direct;
+mod registry;
 
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
@@ -10,17 +11,22 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Resolve a v7 lock and check its root inputs against a literal flake in memory.
 ///
 /// The outer set can be recursive. Its outputs function may reference sibling
-/// attributes, but input declarations must still be literal and non-recursive.
+/// attributes, but input declarations must still be literal. Their sets can be
+/// recursive too, unless one gives `true` or `false` another meaning.
 ///
 /// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`,
 /// `gitlab:OWNER/REPO` or `sourcehut:~OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
-/// and an optional boolean `flake`. These pins must match their original
+/// and an optional boolean `flake`. As in Nix, a lock keeps its own flag if
+/// `flake` later changes, and the resulting graph has the locked one.
+/// These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
 /// owners and registry lookups are unsupported. A GitHub or GitLab root can
 /// instead spell a full revision as `?rev=FULL_REV` or a named ref as
 /// `?ref=REF` with no other URL options.
 /// GitHub and GitLab inputs may instead spell out literal `type`, `owner`,
 /// `repo` and any `ref`, `rev` and `dir` fields exactly as in the original.
+/// A GitLab input on another host names it with `?host=HOST`, which may be
+/// combined with one `dir` and one `ref` or `rev` option in any order.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
 /// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
 /// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
@@ -31,13 +37,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// byte for byte. The bare `nixpkgs` shorthand can also use a pinned
 /// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
 /// whose logical store path matches its SHA-256 NAR identity.
+/// A FlakeHub release URL must match the original organization, project and
+/// version range, with range operators literal or percent-encoded.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref or matching full revision, locked to GitHub's `NixOS/nixpkgs` root.
 /// Every forge URL accepts a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
 /// Names can be dotted numbers such as `24.05`, or start with a lowercase
 /// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
-/// `file:///dev/null` and `file:/dev/null` require `flake = false` and the hash
+/// `file:///dev/null` and `file:/dev/null` must be locked as a non-flake with the hash
 /// of an empty file. They are always empty and never opened.
 /// GitHub raw JSON files require `flake = false`, an identical original and
 /// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
@@ -56,15 +64,18 @@ use std::collections::{BTreeMap, BTreeSet};
 /// input. [super::reconcile_all] still checks every child declaration.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
+/// A replaced URL can also be a registry name: `ID`, `ID/REF`, `ID/FULL_REV` or
+/// `ID/REF/FULL_REV`, optionally after `flake:`. Only its spelling is checked.
+/// Relative paths, queries, fragments, percent-escapes and authorities are refused.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
-/// A required `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs argument can omit its
-/// declaration when the original is exactly the matching indirect ID and
-/// the lock pins the root of GitHub's `numtide/flake-utils`,
-/// `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs` respectively, or the matching
-/// bare nixpkgs archive or cached path described above. No registry is consulted.
+/// A required `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
+/// argument can omit its declaration when the original is exactly the matching
+/// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
+/// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
+/// respectively, or the matching bare nixpkgs archive or cached path described above. No registry is consulted.
 /// Other implicit inputs are unsupported. The root and its shared ancestor may declare
 /// `inputs.self.submodules`, and it must be a literal boolean. This check
 /// never activates Git fetching. Evaluation requires a matching snapshot
@@ -74,7 +85,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
 /// must reproduce the exact root-relative input path in the lock.
-/// At the root, an empty follows string names the root itself. When a
+/// Empty components of that path are ignored, so at the root both `""` and
+/// `"/"` name the root itself. When a
 /// parent replaces an input, the target determines its flake status even
 /// if the child declared a different literal `flake` flag.
 ///
@@ -348,6 +360,8 @@ fn stale_nested_overrides(
     Ok(true)
 }
 
+// Nix ignores empty path components, so `""` and `"/"` both name the declaring
+// flake itself. Every other component must equal the locked path's.
 // The followed input decides whether it is a flake. Nix still requires a
 // Boolean `flake` here, but its value has no effect.
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
@@ -359,14 +373,11 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
     if declaration.len() != 1 + usize::from(flag) || !declaration.contains_key("follows") {
         return Ok(false);
     }
+    let components = literal(declaration, "follows")?
+        .split('/')
+        .filter(|component| !component.is_empty());
     let path = path.iter().map(String::as_str);
-    let prefix = prefix.iter().copied();
-    let value = literal(declaration, "follows")?;
-    Ok(if value.is_empty() {
-        prefix.eq(path)
-    } else {
-        prefix.chain(value.split('/')).eq(path)
-    })
+    Ok(prefix.iter().copied().chain(components).eq(path))
 }
 
 // An input overridden via `--override-input` may originally have been declared
@@ -429,9 +440,20 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(url.len() <= 4096
             && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
+    if let Some(fields) = direct::hosted_fields(url) {
+        return Ok(fields.iter().all(|(key, text)| match *key {
+            "owner" | "repo" => component(text),
+            "host" => super::fetch::hostname(text),
+            "dir" => subdirectory(text),
+            "ref" => github_ref(text),
+            "rev" => revision(text),
+            _ => true,
+        }));
+    }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
-        return Ok(false);
+        return Ok(registry::replaced_name(url));
     };
+    let locator = forge_locator(forge, locator);
     let (path, query_pins_ref) = match locator.split_once('?') {
         Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => {
             (path, false)
@@ -476,6 +498,19 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         })
 }
 
+// Nix ignores the host in `sourcehut://git.sr.ht/~OWNER/REPO` and records the
+// same original as for `sourcehut:~OWNER/REPO`. Accept only the forge's own
+// host, since another one would name a source that is never used.
+fn forge_locator<'a>(forge: &str, locator: &'a str) -> &'a str {
+    let host = match forge {
+        "github" => "//github.com/",
+        "gitlab" => "//gitlab.com/",
+        "sourcehut" => "//git.sr.ht/",
+        _ => return locator,
+    };
+    locator.strip_prefix(host).unwrap_or(locator)
+}
+
 // Validate a replaced `sourcehut:` query string. Returns `Some(true)` when it
 // pins a `ref` or `rev`, `Some(false)` when it only sets `host` and/or `dir`,
 // and `None` when invalid.
@@ -496,8 +531,8 @@ fn sourcehut_replaced_query(query: &str) -> Option<bool> {
 }
 
 // The overrides of a replaced input: a non-empty set of
-// `NAME = { follows = "PATH"; }` where PATH is empty or slash-separated
-// input names.
+// `NAME = { follows = "PATH"; }` where PATH is slash-separated input
+// names, possibly with empty components.
 fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
     let overrides = nested_fields(inputs)?;
     if overrides.is_empty() {
@@ -509,7 +544,11 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
             return Ok(false);
         }
         let path = literal(fields, "follows")?;
-        if !path.is_empty() && !path.split('/').all(input_name) {
+        if !path
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .all(input_name)
+        {
             return Ok(false);
         }
     }
@@ -534,13 +573,7 @@ fn archive_locator(locator: &str) -> bool {
     let Some((host, path)) = address.split_once('/') else {
         return false;
     };
-    super::fetch::hostname(host)
-        && subdirectory(path)
-        && [
-            ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
-        ]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+    super::fetch::hostname(host) && subdirectory(path) && direct::names_archive(path)
 }
 
 fn cache_hint(expr: &Expr) -> bool {
@@ -584,7 +617,10 @@ fn literal_scalar(expr: &Expr) -> bool {
 // Do not evaluate, store or relay any of these values. Only the static
 // names are safe to expose in diagnostics, even for a verified source.
 fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
-    for (name, binding) in nested_fields(config)? {
+    if is_recursive(config) {
+        return Err(unsupported("non-literal flake declaration"));
+    }
+    for (name, binding) in literal_fields(config)? {
         let setting = match (name.as_str(), value(binding)?) {
             ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
             ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
@@ -639,17 +675,28 @@ fn unsupported(feature: &'static str) -> Error {
 
 type Fields = parse::Named;
 
+/// The fields of a set in the input declarations. Those are literals, so `rec`
+/// only matters if it changes what `true` and `false` are in the set or below.
 fn nested_fields(expr: &Expr) -> Result<&Fields, Error> {
-    if matches!(
+    let fields = literal_fields(expr)?;
+    if is_recursive(expr)
+        && ["true", "false"]
+            .iter()
+            .any(|name| fields.contains_key(name))
+    {
+        return Err(unsupported("non-literal flake declaration"));
+    }
+    Ok(fields)
+}
+
+fn is_recursive(expr: &Expr) -> bool {
+    matches!(
         expr,
         Expr::Set {
             recursive: true,
             ..
         }
-    ) {
-        return Err(unsupported("non-literal flake declaration"));
-    }
-    literal_fields(expr)
+    )
 }
 
 fn literal_fields(expr: &Expr) -> Result<&Fields, Error> {
@@ -797,6 +844,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
             return Err(Error::UnsupportedSource(id.into()));
         }
         let name = match (name, source.owner.as_str(), source.repo.as_str()) {
+            (Some("flake-parts"), "hercules-ci", "flake-parts") => "flake-parts",
             (Some("flake-utils"), "numtide", "flake-utils") => "flake-utils",
             (Some("nixpkgs"), "NixOS", "nixpkgs") => "nixpkgs",
             (Some("hydra"), "NixOS", "hydra") => "hydra",
@@ -825,7 +873,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         || original.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "type" | "owner" | "repo" | "dir" | "rev" | "ref"
+                "type" | "host" | "owner" | "repo" | "dir" | "rev" | "ref"
             )
         })
     {
@@ -838,6 +886,8 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         || original.contains_key("dir") != source.dir.is_some()
         || text("dir") != source.dir.as_deref()
         || (original.contains_key("rev") && text("rev") != Some(&source.rev))
+        || original.contains_key("host") != source.host.is_some()
+        || text("host") != source.host.as_deref()
     {
         return Err(Error::InvalidSource(id.into()));
     }
@@ -856,6 +906,11 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     if let Some(dir) = &source.dir {
         url.push_str("?dir=");
         url.push_str(dir);
+    }
+    if let Some(host) = &source.host {
+        url.push(if source.dir.is_some() { '&' } else { '?' });
+        url.push_str("host=");
+        url.push_str(host);
     }
     Ok(url)
 }

@@ -42,6 +42,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         }
         return Ok(Source {
             forge: Forge::EmptyFile,
+            host: None,
             owner: String::new(),
             repo: url.into(),
             rev: String::new(),
@@ -101,6 +102,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     }
     Ok(Source {
         forge: Forge::GithubFile,
+        host: None,
         owner: owner.into(),
         repo: repo_path,
         rev: String::new(),
