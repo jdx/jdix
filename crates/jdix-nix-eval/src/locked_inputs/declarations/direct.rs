@@ -2,6 +2,7 @@ use super::{
     Error, Expr, Fields, Forge, github_archive_ref, github_ref, literal, revision, unsupported,
     value, wire,
 };
+use std::borrow::Cow;
 
 pub(super) fn direct_matches(
     declaration: &Fields,
@@ -34,7 +35,7 @@ pub(super) fn direct_matches(
         {
             return Err(unsupported("unsupported direct input option"));
         }
-        let declared = literal(declaration, "url")?;
+        let declared = &*without_trailing_slashes(literal(declaration, "url")?);
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
             return Ok(declared == url || declared.strip_prefix("file+") == Some(url));
         }
@@ -46,6 +47,17 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(declared, url));
     }
     forge_fields_match(declaration, original)
+}
+
+// Nix ignores empty components of a GitHub path, so `github:OWNER/REPO/?dir=sub`
+// names the same source without the slash. Drop only those at the path's end.
+fn without_trailing_slashes(url: &str) -> Cow<'_, str> {
+    let (path, query) = url.split_at(url.find('?').unwrap_or(url.len()));
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.len() == path.len() || !path.starts_with("github:") {
+        return url.into();
+    }
+    format!("{trimmed}{query}").into()
 }
 
 // direct_urls already validated the original against the resolved source.
