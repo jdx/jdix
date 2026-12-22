@@ -118,8 +118,12 @@
 //! features. A lookup path such as `<nixpkgs>` parses, but no search path is
 //! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
 //! unsupported because Nix resolves them from files built into the evaluator.
-//! `builtins.addErrorContext` preserves the primary error. Trace messages
+//! `builtins.addErrorContext` preserves the primary error. Error traces
 //! are not rendered, so the context expression remains unevaluated.
+//! `builtins.trace` and `__trace` evaluate the message to its outer value and
+//! return the second argument. Nix prints the message to stderr. This library
+//! prints nothing and drops it. `builtins.traceVerbose` never evaluates its
+//! message, as in Nix without `trace-verbose`.
 //! Verified archives support the value semantics of `builtins.warn` and
 //! `__warn`. They evaluate the warning string without printing it. The
 //! archive evaluator can discard context from plain strings and coercible
