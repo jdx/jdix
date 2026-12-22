@@ -33,16 +33,16 @@ Yes. Configure `extra_substituters` and `extra_trusted_public_keys` in `~/.confi
 
 To match Nix's sandboxed builds without requiring root or a privileged daemon, `jdix` uses Bubblewrap (`/usr/bin/bwrap`) with unprivileged user namespaces to mount your private store read-only at `/nix/store` and isolate the network, filesystem, and environment. Substitution from binary caches does not require Bubblewrap.
 
-## Why write a clean-room MIT implementation instead of wrapping Nix or Lix?
+## Why write an MIT-licensed implementation instead of wrapping Nix or Lix?
 
 Two reasons:
 
 1. **Zero host dependency:** Users of `mise` and `jdix` shouldn't have to install a system daemon or modify `/nix` just to clone a project and run `cargo test`.
-2. **MIT embeddability:** Upstream Nix and Lix are LGPL-2.1 C++. A clean-room MIT Rust library lets `mise` and other developer tools embed the evaluator, store, relocator, and builder directly with no `unsafe` code and no C++ toolchain dependency.
+2. **MIT embeddability:** Upstream Nix and Lix are LGPL-2.1 C++. An MIT-licensed Rust library lets `mise` and other developer tools embed the evaluator, store, relocator, and builder directly with no `unsafe` code and no C++ toolchain dependency.
 
 ## What about Windows?
 
-`jdix` targets Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) because nixpkgs packages and Nix derivation builders are Unix-native. On Windows, use `jdix` inside WSL2, where rootless Linux mode works natively.
+`jdix` targets Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (release binaries are not published for Intel Macs) because nixpkgs packages and Nix derivation builders are Unix-native. On Windows, use `jdix` inside WSL2, where rootless Linux mode works natively.
 
 ## Why is it called `jdix`?
 

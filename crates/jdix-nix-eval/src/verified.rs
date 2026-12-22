@@ -12,14 +12,16 @@
 mod attribute;
 mod fetch_tree;
 mod fetcher;
-pub(crate) mod import;
+mod import;
 mod plan;
+mod references;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput};
 pub use plan::{EvaluationStep, plan_installable_at};
+pub(crate) use references::References;
 
 pub use crate::archive::ClosureProfile;
 use crate::archive::on_worker;
@@ -266,9 +268,9 @@ pub struct FlakeClosure {
     pub sources: BTreeSet<String>,
     /// Canonical NARs from filtered sources, root flake subpaths and copies
     /// of locked inputs or imported outputs, keyed by their referenced store
-    /// paths. A copy of a whole input has the input's archive. A copy of a
-    /// locked input whose links leave its root cannot be staged, so it is
-    /// left to the binary cache like any other source. An imported
+    /// paths. A copy of a whole input has the input's archive. A copy's
+    /// links can leave its root, so stage it with
+    /// [jdix_store::install_source_verbatim]. An imported
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
@@ -364,16 +366,16 @@ impl FlakeClosure {
 /// of source, 1,048,576 tokens and 512 times the usual work budget
 /// (capped at `usize::MAX`) across all trees on one scoped worker.
 /// Each `fromJSON` document and ordinary imported module may use up to
-/// 3 MiB. One larger module may end in a flat set of static bindings,
+/// 3 MiB. Up to two larger modules may end in a flat set of static bindings,
 /// including inside a let expression or a function argument such as
 /// `makeScope scope (self: { ... })`. A let around it may bind further large
 /// flat sets, as node2nix does for shared sources. They don't count as wrapper.
 /// One of these sets has to be flat, and any other set must fit in the wrapper.
 /// A dotted binding may extend a field of a flat set, which forces that field.
-/// The module has a separate allowance of 16 MiB and 2,097,152 tokens. Up to
+/// Each module has a separate allowance of 16 MiB and 2,097,152 tokens. Up to
 /// 32,768 fields, 8,192 tokens per field or wrapper, 131,072 additional
 /// identifiers, 131,072 free variable references and 131,072 tokens across all
-/// forced fields are supported, shared by all of its flat sets. Reading the
+/// forced fields are supported, shared by all flat sets of a module. Reading a
 /// file as text still spends the ordinary aggregate byte budget.
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
@@ -744,19 +746,7 @@ fn run_locked(
             &limits,
             plan_imports,
         )?;
-        let graph = match &result {
-            closure::Selection::Ready(found) => found,
-            closure::Selection::NeedsOutput { producer, .. } => producer,
-        };
         let imported_outputs = bundle.take_read_outputs()?;
-        if !imported_outputs.is_empty() {
-            // Also check filtered builtins.path copies. A link can be
-            // valid in the authenticated output but escape the new root.
-            for nar in graph.generated_sources.values() {
-                jdix_store::source::check_local_links(nar)
-                    .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
-            }
-        }
         Ok((
             Outcome::Closure(Box::new(result), imported_outputs),
             ignored,

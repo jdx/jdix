@@ -16,6 +16,9 @@ use std::rc::Rc;
 // 475,000 tokens: 8,924 shared sources and 378 packages.
 // File, path and evaluation work are still shared with ordinary modules.
 pub(crate) const MAX_BYTES: usize = 16 << 20;
+/// Large modules per evaluation. A flake that locks two nixpkgs revisions can
+/// use Haskell packages of both.
+pub(crate) const MAX_MODULES: usize = 2;
 const MAX_TOKENS: usize = 2 << 20;
 const MAX_FIELDS: usize = 32_768;
 const FIELD_TOKENS: usize = 8192;
