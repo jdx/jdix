@@ -1730,7 +1730,7 @@ fn recipe(
     } else if !to_temp
         && !executable
         && method == Method::Flat
-        && let Some(patch) = FetchPatch::parse(post_fetch)
+        && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?)
     {
         Kind::Patch(patch)
     } else {
@@ -2114,6 +2114,7 @@ fn unstructured_fetchurl(
             "curlOpts",
             "netrcPhase",
             "postFetch",
+            "outputHash",
             "outputHashMode",
             "mirrorsListFile",
             "mirrorsFile",
