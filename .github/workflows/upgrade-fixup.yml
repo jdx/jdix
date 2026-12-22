@@ -18,7 +18,9 @@ permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A push replaces the run for the head before it. A re-run may be for an old
+  # head, so it waits instead of cancelling a newer one.
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
   generate:
