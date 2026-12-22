@@ -1103,7 +1103,12 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
 
     let zig_file = "src.txt";
     let mirrors_text = "https://mirror1.invalid/zig\nhttps://mirror2.invalid\n";
-    let make_zig_closure = |structured: bool| {
+    // As older nixpkgs write it, and as NixOS 24.05 to 25.11 do, which put an
+    // empty destination into the command instead of an attribute.
+    let echo_cmd = WRITE_TEXT_CMD.replace("printf \"%s\"", "echo -n");
+    let inline_cmd = echo_cmd.replace("$out$destination", "$out''");
+    assert!(inline_cmd.starts_with("target=$out''\nmkdir") && inline_cmd.contains("echo -n"));
+    let make_zig_closure = |structured: bool, command: &str| {
         let mut closure = with_source(|drv| {
             drv.as_object_mut().unwrap().remove("structuredAttrs");
             drv["builder"] = json!(BASH);
@@ -1122,7 +1127,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "urlQuery": "?source=zig2nix",
             });
         });
-        let mirror_json = if structured {
+        let mut mirror_json = if structured {
             json!({
                 "version": 4,
                 "name": "community-mirrors.txt",
@@ -1133,7 +1138,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "inputs": { "drvs": {}, "srcs": [base(WRAPPER), base(DEFAULT_BUILDER)] },
                 "outputs": { "out": { "path": MIRRORS } },
                 "structuredAttrs": {
-                    "buildCommand": WRITE_TEXT_CMD,
+                    "buildCommand": command,
                     "checkPhase": "",
                     "destination": "",
                     "executable": false,
@@ -1148,7 +1153,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "builder": BASH,
                 "args": ["-e", DEFAULT_BUILDER],
                 "env": {
-                    "buildCommand": WRITE_TEXT_CMD,
+                    "buildCommand": command,
                     "checkPhase": "",
                     "destination": "",
                     "executable": "",
@@ -1160,6 +1165,11 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "outputs": { "out": { "path": MIRRORS } },
             })
         };
+        if command.contains("$out''") {
+            let attrs = if structured { "structuredAttrs" } else { "env" };
+            let attrs = mirror_json[attrs].as_object_mut().unwrap();
+            attrs.remove("destination").unwrap();
+        }
         closure.derivations.insert(
             MIRRORS_DRV.to_owned(),
             ClosureDerivation {
@@ -1173,8 +1183,12 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
 
     // Both structuredAttrs and unstructured writeText mirrors lists work without
     // being in the binary cache and without scheduling a local build for MIRRORS_DRV.
-    for structured in [true, false] {
-        let closure = make_zig_closure(structured);
+    let commands = [WRITE_TEXT_CMD, &echo_cmd, &inline_cmd];
+    for (structured, command) in [true, false]
+        .into_iter()
+        .flat_map(|structured| commands.map(|command| (structured, command)))
+    {
+        let closure = make_zig_closure(structured, command);
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&closure, &FakeCache::new()).unwrap();
         assert_eq!(plan.fetches(), [SRC_DRV]);
@@ -1210,7 +1224,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
         |drv| drv["structuredAttrs"]["destination"] = json!("/share/mirrors.txt"),
         |drv| drv["structuredAttrs"]["buildCommand"] = json!("echo hi > $out"),
     ] {
-        let mut closure = make_zig_closure(true);
+        let mut closure = make_zig_closure(true, WRITE_TEXT_CMD);
         edit(&mut closure.derivations.get_mut(MIRRORS_DRV).unwrap().json);
         let error = Dirs::new()
             .plan_closure(&closure, &FakeCache::new())
@@ -1218,6 +1232,44 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
             .unwrap();
         assert!(
             matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+            "{error}"
+        );
+    }
+
+    // So do other destinations and commands in the inline form.
+    for command in [
+        inline_cmd.replace("$out''", "$out/share/mirrors.txt"),
+        inline_cmd.replace("$out''", "$out'/share/a b.txt'"),
+        inline_cmd.replace("$out''", "$out"),
+        format!("{inline_cmd}echo more >> \"$target\"\n"),
+        format!("text=other\n{inline_cmd}"),
+    ] {
+        for structured in [true, false] {
+            let error = Dirs::new()
+                .plan_closure(&make_zig_closure(structured, &command), &FakeCache::new())
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+                "{command}: {error}"
+            );
+        }
+    }
+
+    // The list is read only from the derivation whose output is `mirrorFile`.
+    for command in commands {
+        let mut closure = make_zig_closure(false, command);
+        let other = MIRRORS.replace('d', "f");
+        let drv = closure.derivations.get_mut(MIRRORS_DRV).unwrap();
+        drv.json["env"]["out"] = json!(other);
+        drv.json["outputs"]["out"]["path"] = json!(other);
+        drv.outputs.insert("out".to_owned(), other);
+        let error = Dirs::new()
+            .plan_closure(&closure, &FakeCache::new())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("mirrorFile among the inputs")),
             "{error}"
         );
     }
