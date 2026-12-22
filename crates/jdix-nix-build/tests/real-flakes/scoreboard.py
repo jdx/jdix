@@ -398,13 +398,13 @@ def sanitize_log_text(text):
 
 def opens_unclear(data, partial):
     """Whether what comes before `data` decides if it opens with quoted source:
-    its first whole line is numbered, or it has no whole line."""
+    its first whole line is numbered, or it has only blank whole lines."""
     if partial:
         data = data.partition(b"\n")[2]
-        if not data.strip():
-            return True
-    line = data.partition(b"\n")[0].decode("utf-8", errors="replace")
-    return h.NUMBERED.match(sanitize_log_text(line)[0]) is not None
+    lines = sanitize_log_text(data.decode("utf-8", errors="replace"))
+    if partial and not any(line.strip() for line in lines):
+        return True
+    return h.NUMBERED.match(lines[0]) is not None
 
 
 def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):

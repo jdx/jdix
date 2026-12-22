@@ -220,6 +220,15 @@ class ErrorTailTest(unittest.TestCase):
                     mock.patch.object(scoreboard, "LOG_TAIL_MAX_READ_BYTES", 64):
                 self.assertEqual(scoreboard.log_tail(log, max_bytes=8), "end")
 
+    def test_a_long_line_before_lines_that_only_hold_escapes_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            for blank in ("\x1b[0m\n", "\x01\n", " \n"):
+                with self.subTest(blank=blank):
+                    log.write_text("first\nerror: " + "x" * 40 + "\n" + blank)
+                    with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 16):
+                        self.assertEqual(scoreboard.log_tail(log, max_bytes=8), "x" * 8)
+
 
 class ScoreboardFixesTest(unittest.TestCase):
     def test_enumerate_project_inits_ifd_cache_and_keeps_seed_error(self):
