@@ -42,7 +42,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || rev.bytes().all(|b| b == b'0')
-            || !valid_json_path(path)
+            || !valid_path(path)
         {
             return Err(unsupported());
         }
@@ -58,7 +58,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
             || !component(repo)
             || !revision(rev)
             || rev.bytes().all(|b| b == b'0')
-            || !valid_json_path(path)
+            || !valid_path(path)
         {
             return Err(unsupported());
         }
@@ -124,16 +124,20 @@ fn plain(url: &str) -> bool {
                 hostname(host)
                     && host != "github.com"
                     && host != "raw.githubusercontent.com"
-                    && path
-                        .split('/')
-                        .all(|part| part.len() <= 255 && component(part))
+                    && valid_path(path)
             })
 }
 
-fn valid_json_path(path: &str) -> bool {
+// The characters Nix locks unchanged. It rewrites the others, such as `+` to
+// `%2B`, so they never appear in a lock. Dot and empty segments are left out:
+// a server or a transport may resolve them to another path.
+fn valid_path(path: &str) -> bool {
     path.len() <= 4096
-        && path.ends_with(".json")
-        && path
-            .split('/')
-            .all(|part| part.len() <= 255 && component(part))
+        && path.split('/').all(|part| {
+            part.len() <= 255
+                && !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~:@".contains(&b))
+        })
 }

@@ -324,7 +324,7 @@ fn raw_githubusercontent_json_files_require_strict_pins() {
         raw_url.replace("nested", ".."),
         raw_url.replace("nested", "."),
         raw_url.replace("nested", "%2e%2e"),
-        raw_url.replace("data.json", "data.txt"),
+        raw_url.replace("data.json", "a+b.json"),
         format!("{raw_url}?token=1.json"),
         format!("{raw_url}#frag.json"),
     ] {
@@ -334,6 +334,26 @@ fn raw_githubusercontent_json_files_require_strict_pins() {
         let bad_text = file_lock(&bad_url).to_string();
         assert!(reconcile(&flake, &bad_text).is_err(), "{bad_url}");
         assert!(fetch_pins(&bad_text).is_err(), "{bad_url}");
+    }
+
+    // Any file name, but an archive's needs `file+`, or Nix would unpack it.
+    let html = raw_url.replace("data.json", "langref.html.in");
+    let tar = raw_url.replace("data.json", "data.tar.gz");
+    let short = html
+        .replace("raw.githubusercontent.com", "github.com")
+        .replace(REV, "raw/abcdef1");
+    for (url, prefix, accepted) in [
+        (&html, "", true),
+        (&html, "file+", true),
+        (&short, "", true),
+        (&tar, "file+", true),
+        (&tar, "", false),
+    ] {
+        let flake = format!(
+            r#"{{ inputs.data = {{ url = "{prefix}{url}"; flake = false; }}; outputs = {{ self, data }}: {{}}; }}"#
+        );
+        let result = reconcile(&flake, &file_lock(url).to_string());
+        assert_eq!(result.is_ok(), accepted, "{prefix}{url}");
     }
 
     // Mismatched original vs locked URL or flake = true must fail.
@@ -381,6 +401,8 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         (URL, "file+", true),
         (URL, "tarball+", false),
         ("https://example.org/v1.2/data.json", "", true),
+        // Nix 2.36.0 locks these characters unchanged.
+        ("https://example.org/~user/a~b/c:d/e@f", "", true),
         // Nix records an archive URL as a tarball unless it has a prefix.
         (archive, "file+", true),
         (archive, "", false),
@@ -408,6 +430,12 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         "https://www.example.org/releases/../active",
         "https://www.example.org/releases//active",
         "https://www.example.org/%2e%2e/active",
+        // Nix locks the first as the second, which jdix does not read.
+        "https://www.example.org/releases/a+b",
+        "https://www.example.org/releases/a%2Bb",
+        "https://www.example.org/releases/a b",
+        "https://www.example.org/releases/a=b",
+        "https://www.example.org/releases/./active",
         "https://www.example.org/releases/active?version=8",
         "https://www.example.org/releases/active?narHash=x",
         "https://www.example.org/releases/active#top",

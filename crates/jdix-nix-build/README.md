@@ -404,7 +404,7 @@ let sources = FlakeSources::verify(lock, lock_sha256, &borrowed)?;
 
 Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. The in-snapshot ancestor described below is handled separately. No other relative or host paths are supported.
 
-A file URL is `https://github.com/OWNER/REPO/raw/HEX/PATH.json`, `https://raw.githubusercontent.com/OWNER/REPO/FULL_REV/PATH.json`, or any path on another HTTPS host without a port, credentials, query, fragment or percent-encoding.
+A file URL is `https://github.com/OWNER/REPO/raw/HEX/PATH`, `https://raw.githubusercontent.com/OWNER/REPO/FULL_REV/PATH`, or `https://HOST/PATH` on another host, without a port, credentials, query or fragment. `PATH` may contain ASCII letters, digits and `-._~:@`, with no empty, `.` or `..` segment. Nix locks other characters percent-encoded, such as `+` as `%2B`, and jdix does not accept percent-encoding.
 
 The transport supplies the response body without unpacking. A revision in the URL only locates the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix. It must do so if the path ends in an archive extension such as `.tar.gz`, since Nix would otherwise unpack it.
 

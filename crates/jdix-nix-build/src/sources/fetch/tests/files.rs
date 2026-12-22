@@ -150,7 +150,7 @@ fn reject_untrusted_or_mismatched_file_pins_before_transport() {
         URL.replace("abcdef1", "branch"),
         URL.replace("macosx-amd64", "."),
         URL.replace("macosx-amd64", "%2e%2e"),
-        URL.replace("list.json", "file.tar.gz"),
+        URL.replace("list.json", "a+b.json"),
         format!("{URL}?token=test.json"),
     ] {
         let mut data = file();
