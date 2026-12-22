@@ -5,12 +5,13 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 mod clone;
@@ -154,7 +155,7 @@ impl CopyState {
         output: &Path,
         mut data: Vec<u8>,
         executable: bool,
-        sign: bool,
+        binary::Rewritten { sign, words, .. }: binary::Rewritten,
     ) -> io::Result<Copied> {
         // Cheap: a mount ID and a shared label.
         if let Some(existing) = self.existing.clone() {
@@ -223,6 +224,10 @@ impl CopyState {
             };
             if !filled {
                 file.write_all(&data)?;
+            }
+            if words {
+                let time = Duration::from_secs(binary::RENAMED_MTIME.into());
+                file.set_modified(UNIX_EPOCH + time)?;
             }
             file.set_permissions(Permissions::from_mode(mode))?;
             #[cfg(target_os = "linux")]
@@ -434,7 +439,9 @@ impl CopyState {
         let limit = input_limit() >> 20;
         let too_large =
             |kind: &str| unsupported(format!("{kind} exceeds the {limit} MiB file limit"));
-        if binary::python_bytecode(&head) {
+        if binary::python_bytecode(&head)
+            || paths.renames_store() && binary::trusted_python_bytecode(&head)
+        {
             return Err(too_large("CPython bytecode"));
         }
         // Renaming the store directory refuses an image before it copies it.
@@ -484,6 +491,12 @@ impl CopyState {
         };
         if renamed.len != size {
             return Err(invalid("file size changed during relocation"));
+        }
+        if renamed.words {
+            return Err(unsupported(format!(
+                "shell script that names the store directory exceeds the {} MiB file limit",
+                input_limit() >> 20
+            )));
         }
         if renamed.changed {
             if let Some(kind) = archive {
@@ -1061,7 +1074,7 @@ fn copy_node(
         // allocations for a larger one, whose checks fewer formats have.
         let mut data = read_file(input, limit)?;
         let terminfo = !executable && depth == 4 && crate::terminfo::candidate(input, &data);
-        let sign = if terminfo && paths.renames_store() {
+        let rewritten = if terminfo && paths.renames_store() {
             // Renaming the store directory keeps every length, so terminfo
             // records need none of their prefix-mode checks. The candidate
             // check reads only two bytes, which can start a tar header.
@@ -1071,12 +1084,12 @@ fn copy_node(
                     return Err(binary::stale_archive(kind));
                 }
                 state.report.terminfo_files_changed += usize::from(changed);
-                Ok(false)
+                Ok(binary::Rewritten::default())
             })
         } else if terminfo {
             crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {
                 state.report.terminfo_files_changed += 1;
-                false
+                binary::Rewritten::default()
             })
         } else {
             binary::rewrite_file(&mut data, paths, &mut state.report, || {
@@ -1084,9 +1097,13 @@ fn copy_node(
                     .map(|py| read_file(&py, limit))
                     .transpose()
             })
+            .and_then(|rewritten| {
+                Object::new(input, depth, paths, source, &state.roots)?.check_cache(&data)?;
+                Ok(rewritten)
+            })
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
-        state.finish_file(input, output, data, executable, sign)
+        state.finish_file(input, output, data, executable, rewritten)
     } else {
         Err(invalid("unexpected special file in extracted tree"))
     }
@@ -1107,7 +1124,8 @@ const MAX_PYTHON_CACHE_LINKS: usize = 16;
 // `D/<dir'>/__pycache__` under the same rule for its one sibling, and
 // otherwise only when relocation leaves its source alone. Renaming the store
 // directory keeps every name, and a cache it changes records its source's
-// new hash, so a link there reaches a consistent cache.
+// new hash, so a link there reaches a consistent cache, unless the cache
+// keeps a word that its source does not.
 fn check_linked_python_cache(
     link: &Path,
     depth: usize,
@@ -1116,7 +1134,7 @@ fn check_linked_python_cache(
     roots: &BTreeMap<String, PathBuf>,
 ) -> io::Result<()> {
     if paths.renames_store() {
-        return Ok(());
+        return Object::new(link, depth, paths, source, roots)?.check_link();
     }
     if depth >= 1 && link.file_name() == Some("__pycache__".as_ref()) {
         return check_linked_pycache_dir(link, depth, paths, source, roots);
@@ -1331,6 +1349,215 @@ impl LinkedPycache<'_> {
         }
         Ok(false)
     }
+}
+
+/// As many links as Linux follows in one path.
+const MAX_LINKS: usize = 40;
+
+/// An entry of a store object, to check the CPython caches at it when the
+/// store directory is renamed. Relocation then also renames words of shell
+/// scripts, but not the constants of the caches of a script that is a Python
+/// source too. A cache that CPython would load regardless is refused, however
+/// links lead to it and to its source.
+struct Object<'a> {
+    paths: &'a Paths,
+    roots: &'a BTreeMap<String, PathBuf>,
+    /// The declared store path of the object.
+    source: &'a str,
+    root: &'a Path,
+    /// The entry's path in the object.
+    at: &'a Path,
+}
+
+impl<'a> Object<'a> {
+    fn new(
+        input: &'a Path,
+        depth: usize,
+        paths: &'a Paths,
+        source: &'a str,
+        roots: &'a BTreeMap<String, PathBuf>,
+    ) -> io::Result<Self> {
+        let root = input
+            .ancestors()
+            .nth(depth)
+            .ok_or_else(|| invalid("expected an entry of a store object"))?;
+        Ok(Self {
+            paths,
+            roots,
+            source,
+            root,
+            at: input.strip_prefix(root).map_err(io::Error::other)?,
+        })
+    }
+
+    /// Check the regular file `data`, already relocated.
+    fn check_cache(&self, data: &[u8]) -> io::Result<()> {
+        if self.paths.renames_store()
+            && let Some((py, _)) = cached_source(self.at)
+            && binary::keeps_directory(data)
+            && binary::matches_source_size(data, self.size(&py)?)
+            && self.renames_words(&py)?
+        {
+            return Err(stale_constant());
+        }
+        Ok(())
+    }
+
+    /// Check a link to a cache or to a directory of them.
+    fn check_link(&self) -> io::Result<()> {
+        if let Some((py, _)) = cached_source(self.at) {
+            if self.keeps_directory(self.at, &py)? && self.renames_words(&py)? {
+                return Err(stale_constant());
+            }
+            return Ok(());
+        }
+        if self.at.file_name() != Some("__pycache__".as_ref()) {
+            return Ok(());
+        }
+        // The caches may be out of reach, so begin with the sources.
+        let dir = self.at.parent().unwrap_or(Path::new(""));
+        let mut renamed = Vec::new();
+        for name in directory_names(&self.root.join(dir), None)? {
+            if let Some(stem) = name.as_bytes().strip_suffix(b".py")
+                && self.renames_words(&dir.join(&name))?
+            {
+                renamed.push(stem.to_vec());
+            }
+        }
+        if renamed.is_empty() {
+            return Ok(());
+        }
+        let caches = match self.follow(self.at) {
+            Ok(Some(caches)) if caches.is_dir() => caches,
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Err(stale_constant()),
+            Err(e) => return Err(e),
+        };
+        for name in directory_names(&caches, None)? {
+            if let Some(stem) = python_cache_stem(name.as_bytes())
+                && renamed.iter().any(|renamed| renamed == stem)
+                && let py = [stem, b".py"].concat()
+                && self.keeps_directory(&self.at.join(&name), &dir.join(OsStr::from_bytes(&py)))?
+            {
+                return Err(stale_constant());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether CPython would load the cache at `path` for the source `py` and
+    /// find the old store directory in it, or this cannot tell.
+    fn keeps_directory(&self, path: &Path, py: &Path) -> io::Result<bool> {
+        let size = self.size(py)?;
+        self.read(path, |mut data| {
+            binary::will_keep_directory(&mut data, self.paths)
+                && binary::matches_source_size(&data, size)
+        })
+    }
+
+    /// The size of the file at `path`, which relocation keeps, if this can
+    /// tell.
+    fn size(&self, path: &Path) -> io::Result<Option<u64>> {
+        match self.follow(path) {
+            Ok(Some(file)) => Ok(Some(file.symlink_metadata()?.len())),
+            Ok(None) => Ok(None),
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether relocation renames words of the source at `path`, or this
+    /// cannot tell.
+    fn renames_words(&self, path: &Path) -> io::Result<bool> {
+        self.read(path, |mut data| {
+            binary::rename_script(&mut data, self.paths)
+        })
+    }
+
+    /// Check the file at `path`. One that is missing passes, as does one over
+    /// the limit, which the copy itself refuses if it matters. One that this
+    /// cannot follow fails.
+    fn read(&self, path: &Path, check: impl FnOnce(Vec<u8>) -> bool) -> io::Result<bool> {
+        let file = match self.follow(path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        let meta = file.symlink_metadata()?;
+        if !meta.is_file() || meta.len() > input_limit() {
+            return Ok(false);
+        }
+        Ok(check(read_file(&file, input_limit())?))
+    }
+
+    /// Follow every link on the way to `path` in this object, also into other
+    /// objects of the closure. A missing path is None. A link that leaves the
+    /// closure, or that this cannot follow, is unsupported.
+    fn follow(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        let lost = || unsupported("a link that leads out of the closure");
+        let names = |path: &Path| -> Vec<OsString> {
+            let mut names: Vec<_> = path.iter().map(OsStr::to_owned).collect();
+            names.reverse();
+            names
+        };
+        let mut source = self.source;
+        let mut root = self.root;
+        let mut at = PathBuf::new();
+        let mut rest = names(path);
+        let mut links = 0;
+        // Whether a link to the last name asks for a directory, with a `/`.
+        let mut directory = false;
+        while let Some(name) = rest.pop() {
+            at.push(name);
+            let full = root.join(&at);
+            let meta = match full.symlink_metadata() {
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    return Ok(None);
+                }
+                meta => meta?,
+            };
+            if !meta.is_symlink() {
+                if directory && rest.is_empty() && !meta.is_dir() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            links += 1;
+            let target = fs::read_link(&full)?;
+            // `x/..` is not the directory of `x` if that is a link.
+            let mut parts = target.components().skip_while(|part| {
+                matches!(
+                    part,
+                    Component::RootDir | Component::CurDir | Component::ParentDir
+                )
+            });
+            if links > MAX_LINKS || parts.any(|part| part == Component::ParentDir) {
+                return Err(lost());
+            }
+            let next = self
+                .paths
+                .resolve_link(source, &at, &target)
+                .ok_or_else(lost)?;
+            source = next.source;
+            root = self.roots.get(source).ok_or_else(lost)?;
+            // The object can be a link itself, which leads out of `root`.
+            if root.symlink_metadata()?.is_symlink() {
+                return Err(lost());
+            }
+            directory |= rest.is_empty() && next.directory_only;
+            rest.extend(names(&next.path));
+            at = PathBuf::new();
+        }
+        Ok(Some(root.join(at)))
+    }
+}
+
+fn stale_constant() -> io::Error {
+    unsupported(
+        "CPython would load this bytecode without noticing that its source, a shell script that \
+         names the store directory, changed",
+    )
 }
 
 // The source whose hash a checked cache records. Renaming the store
@@ -1603,6 +1830,9 @@ pub(crate) struct Renamed {
     pub(crate) changed: bool,
     /// Whether the file is NUL-free UTF-8.
     pub(crate) text: bool,
+    /// Whether it is a shell script with words that only the whole-file
+    /// rename changes.
+    pub(crate) words: bool,
     pub(crate) head: Vec<u8>,
     pub(crate) len: u64,
 }
@@ -1619,9 +1849,11 @@ pub(crate) fn rename_stream(
     let mut renamed = Renamed {
         changed: false,
         text: true,
+        words: false,
         head: Vec::new(),
         len: 0,
     };
+    let mut words = paths.words();
     // Where the last replaced reference ends in `buffer`. Its replacement is
     // never read as a reference again.
     let mut done = 0;
@@ -1667,11 +1899,15 @@ pub(crate) fn rename_stream(
             }
             renamed.text &= !buffer[..emit].contains(&0);
         }
+        if let Some(words) = &mut words {
+            words.read(&buffer[..emit]);
+        }
         hash.update(&buffer[..emit]);
         writer.write_all(&buffer[..emit])?;
         buffer.drain(..emit);
         done = done.saturating_sub(emit);
         if last {
+            renamed.words = renamed.text && words.is_some_and(crate::shell::Words::finish);
             return Ok(renamed);
         }
     }
