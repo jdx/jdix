@@ -379,7 +379,8 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
 // Compare a declaration with the pin it locks. Only an unavailable node can
 // lack a URL, because its pin is of a kind this crate does not read. Nothing
 // can be evaluated from it, so require a literal reference of its own and no
-// more. The caller has checked any overrides of its inputs.
+// more. As in direct_matches, the lock's own `flake` flag decides. The caller
+// has checked any overrides of its inputs.
 fn direct_declaration(
     declaration: &Fields,
     urls: &BTreeMap<&str, String>,
@@ -392,11 +393,14 @@ fn direct_declaration(
     if !declaration.contains_key("url") && !declaration.contains_key("type") {
         return Ok(false);
     }
+    let mut declared_flake = true;
     for (key, binding) in declaration {
         match (key.as_str(), value(binding)?) {
             ("inputs", _) => {}
             ("follows", _) => return Ok(false),
-            ("flake", Expr::Var(flag, _)) if *flag == node.flake.to_string() => {}
+            ("flake", Expr::Var(flag, _)) if flag == "true" || flag == "false" => {
+                declared_flake = flag == "true";
+            }
             ("flake", _) => return Ok(false),
             ("url" | "type", _) => {
                 literal(declaration, key)?;
@@ -405,7 +409,21 @@ fn direct_declaration(
             _ => return Ok(false),
         }
     }
-    Ok(node.flake || declaration.contains_key("flake"))
+    // The declared flag selects the type of a plain URL that names no archive.
+    if declaration.contains_key("type") {
+        return Ok(true);
+    }
+    let url = literal(declaration, "url")?;
+    let plain = ["http://", "https://", "file://"];
+    if !plain.iter().any(|scheme| url.starts_with(scheme)) || direct::names_archive(url) {
+        return Ok(true);
+    }
+    let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    Ok(match original.get("type").and_then(|v| v.as_str()) {
+        Some("file") => !declared_flake,
+        Some("tarball") => declared_flake,
+        _ => true,
+    })
 }
 
 // An input overridden via `--override-input` may originally have been declared

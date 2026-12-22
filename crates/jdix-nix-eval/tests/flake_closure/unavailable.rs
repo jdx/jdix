@@ -285,6 +285,131 @@ fn a_missing_input_keeps_its_locked_flake_flag() {
     }
 }
 
+// The same holds for a kind of source this crate does not read, which has no
+// pin to compare the declaration with.
+#[test]
+fn an_unsupported_missing_input_keeps_its_locked_flake_flag() {
+    let data = Fixture::new();
+    let run = |locked_flake: bool, original: Value, declared: &str, name: &str| {
+        let mut locked = original.clone();
+        locked["rev"] = json!(REV);
+        locked["narHash"] = json!(data.parent.hash);
+        let mut parent = json!({ "locked": locked, "original": original });
+        if !locked_flake {
+            parent["flake"] = json!(false);
+        }
+        let nodes = json!({ "lib": github("lib", &data.lib.hash), "parent": parent });
+        let lock = lock(nodes, json!({ "lib": "lib", "parent": "parent" }));
+        let flake =
+            root("", name).replace(r#"inputs.parent.url = "github:example/parent";"#, declared);
+        data.run(&flake, &lock, &[("lib", &data.lib)], &["parent"])
+    };
+    let hg = json!({ "type": "hg", "url": "https://example.com/repo" });
+    for locked in [true, false] {
+        for reference in [
+            r#"url = "hg+https://example.com/repo";"#,
+            r#"type = "hg"; url = "https://example.com/repo";"#,
+        ] {
+            for flag in ["", "flake = true;", "flake = false;"] {
+                let declared = format!("inputs.parent = {{ {reference} {flag} }};");
+                let found = run(locked, hg.clone(), &declared, "inputs.lib.name").unwrap();
+                assert_eq!(names(&found), ["lib"], "{locked}: {declared}");
+                let err = run(locked, hg.clone(), &declared, "toString inputs.parent");
+                assert_eq!(unavailable(err.unwrap_err(), "parent"), "host is gone");
+            }
+            for flag in ["0", r#""false""#, "null", "(1 == 1)", "[ ]"] {
+                let declared = format!("inputs.parent = {{ {reference} flake = {flag}; }};");
+                let err = run(locked, hg.clone(), &declared, "inputs.lib.name").unwrap_err();
+                assert!(matches!(err.root(), Error::Inputs(_)), "{declared}: {err}");
+            }
+        }
+    }
+}
+
+// An input's overrides of a missing input's own inputs follow the same rule.
+#[test]
+fn an_override_below_a_missing_input_keeps_the_locked_flake_flag() {
+    let data = Fixture::new();
+    let hg = |url: &str| json!({ "type": "hg", "url": url });
+    let node = |url: &str| {
+        let mut locked = hg(url);
+        locked["rev"] = json!(REV);
+        locked["narHash"] = json!(data.parent.hash);
+        json!({ "locked": locked, "original": hg(url) })
+    };
+    let run = |locked_flake: bool, flag: &str| {
+        let mut parent = node("https://example.com/parent");
+        parent["inputs"] = json!({ "child": "child" });
+        let mut child = node("https://example.com/child");
+        if !locked_flake {
+            child["flake"] = json!(false);
+        }
+        let nodes = json!({
+            "lib": github("lib", &data.lib.hash),
+            "parent": parent,
+            "child": child,
+        });
+        let lock = lock(nodes, json!({ "lib": "lib", "parent": "parent" }));
+        let declared = format!(
+            r#"inputs.parent = {{
+              url = "hg+https://example.com/parent";
+              inputs.child = {{ url = "hg+https://example.com/child"; {flag} }};
+            }};"#
+        );
+        let flake = root("", "inputs.lib.name")
+            .replace(r#"inputs.parent.url = "github:example/parent";"#, &declared);
+        let missing = ["parent", "child"];
+        data.run(&flake, &lock, &[("lib", &data.lib)], &missing)
+    };
+    for locked in [true, false] {
+        for flag in ["", "flake = true;", "flake = false;"] {
+            assert_eq!(names(&run(locked, flag).unwrap()), ["lib"], "{flag}");
+        }
+        let err = run(locked, "flake = 1;").unwrap_err();
+        assert!(matches!(err.root(), Error::Inputs(_)), "{err}");
+    }
+}
+
+// A plain URL that names no archive is a tarball for a flake and a file
+// otherwise, so there the declared flag is part of the reference.
+#[test]
+fn a_missing_plain_url_keeps_the_kind_its_flag_selects() {
+    let data = Fixture::new();
+    let run = |kind: &str, url: &str, flag: &str| {
+        let original = json!({ "type": kind, "url": url });
+        let mut locked = original.clone();
+        locked["narHash"] = json!(data.parent.hash);
+        let nodes = json!({
+            "lib": github("lib", &data.lib.hash),
+            "parent": { "locked": locked, "original": original, "flake": false },
+        });
+        let lock = lock(nodes, json!({ "lib": "lib", "parent": "parent" }));
+        let flake = root(flag, "inputs.lib.name").replace("github:example/parent", url);
+        data.run(&flake, &lock, &[("lib", &data.lib)], &["parent"])
+    };
+    let source = "inputs.parent.flake = false;";
+    let (plain, named) = (
+        "https://example.com/data",
+        "https://example.com/data.tar.gz",
+    );
+    for (kind, url, flag) in [
+        ("file", plain, source),
+        ("tarball", plain, ""),
+        ("tarball", named, ""),
+        ("tarball", named, source),
+    ] {
+        let found = run(kind, url, flag).unwrap();
+        assert_eq!(names(&found), ["lib"], "{kind} {url} {flag}");
+    }
+    for (kind, url, flag) in [("file", plain, ""), ("tarball", plain, source)] {
+        let err = run(kind, url, flag).unwrap_err();
+        assert!(
+            matches!(err.root(), Error::Inputs(_)),
+            "{kind} {flag}: {err}"
+        );
+    }
+}
+
 #[test]
 fn missing_labels_must_be_lock_nodes_without_an_archive() {
     let data = Fixture::new();
