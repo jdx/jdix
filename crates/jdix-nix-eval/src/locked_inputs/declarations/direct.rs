@@ -1,6 +1,6 @@
 use super::{
-    Error, Expr, Fields, Forge, github_archive_ref, github_ref, literal, revision, unsupported,
-    value, wire,
+    Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, literal, revision,
+    unsupported, value, wire,
 };
 
 pub(super) fn direct_matches(
@@ -34,9 +34,13 @@ pub(super) fn direct_matches(
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));
         }
+        let declared = match declared.split_once(':') {
+            Some((forge, locator)) => format!("{forge}:{}", forge_locator(forge, locator)),
+            None => declared.to_owned(),
+        };
         return Ok(declared == url
-            || forge_pin_query(declared, url)
-            || sourcehut_pin_query(declared, url));
+            || forge_pin_query(&declared, url)
+            || sourcehut_pin_query(&declared, url));
     }
     forge_fields_match(declaration, original)
 }

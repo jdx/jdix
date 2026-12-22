@@ -849,6 +849,53 @@ fn dotted_input_names_and_release_branches_are_literal() {
 }
 
 #[test]
+fn a_forge_url_can_name_only_the_default_host() {
+    for (forge, owner, host, other) in [
+        ("github", "tools", "github.com", "example.org"),
+        ("gitlab", "tools", "gitlab.com", "gitlab.example.org"),
+        ("sourcehut", "~tools", "git.sr.ht", "hg.sr.ht"),
+    ] {
+        let mut lock = lock();
+        let node = &mut lock["nodes"]["helpers_2"];
+        for key in ["original", "locked"] {
+            node[key]["type"] = json!(forge);
+            node[key]["owner"] = json!(owner);
+        }
+        let url = |rest: &str| flake(&format!(r#"lib.url = "{forge}:{rest}";"#));
+        let plain = lock.to_string();
+        let mut named = lock.clone();
+        named["nodes"]["helpers_2"]["original"]["ref"] = json!("main");
+        let named = named.to_string();
+        for (raw, suffix) in [(&plain, ""), (&named, "/main"), (&named, "?ref=main")] {
+            let source = url(&format!("//{host}/{owner}/helpers{suffix}"));
+            assert_eq!(reconcile(&source, raw).unwrap(), resolve(raw).unwrap());
+            for wrong in [
+                format!("//{other}/{owner}/helpers{suffix}"),
+                format!("//user@{host}/{owner}/helpers{suffix}"),
+                format!("//{host}:443/{owner}/helpers{suffix}"),
+                format!("///{owner}/helpers{suffix}"),
+                format!("//{host}//{owner}/helpers{suffix}"),
+                format!("//{host}//{host}/{owner}/helpers{suffix}"),
+                format!("//{host}/{owner}/other{suffix}"),
+                format!("//{host}/{owner}/helpers{suffix}/extra"),
+                format!("//{owner}/helpers{suffix}"),
+            ] {
+                assert_eq!(
+                    reconcile(&url(&wrong), raw),
+                    Err(Error::DeclarationMismatch("lib".into())),
+                    "{forge}:{wrong}"
+                );
+            }
+        }
+        // A branch is still not a missing ref, and neither is a revision.
+        for suffix in ["/main".to_string(), format!("/{REV}")] {
+            let source = url(&format!("//{host}/{owner}/helpers{suffix}"));
+            assert!(reconcile(&source, &plain).is_err(), "{forge}{suffix}");
+        }
+    }
+}
+
+#[test]
 fn matches_sourcehut_url_ref_rev_and_dir_declarations() {
     let mut graph = lock();
     let node = &mut graph["nodes"]["helpers_2"];

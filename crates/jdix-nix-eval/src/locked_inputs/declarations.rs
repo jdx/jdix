@@ -430,6 +430,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
+    let locator = forge_locator(forge, locator);
     let (path, query_pins_ref) = match locator.split_once('?') {
         Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => {
             (path, false)
@@ -472,6 +473,19 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
                     || (matches!(forge, "gitlab" | "sourcehut") && github_ref(reference))
             }
         })
+}
+
+// Nix ignores the host in `sourcehut://git.sr.ht/~OWNER/REPO` and records the
+// same original as for `sourcehut:~OWNER/REPO`. Accept only the forge's own
+// host, since another one would name a source that is never used.
+fn forge_locator<'a>(forge: &str, locator: &'a str) -> &'a str {
+    let host = match forge {
+        "github" => "//github.com/",
+        "gitlab" => "//gitlab.com/",
+        "sourcehut" => "//git.sr.ht/",
+        _ => return locator,
+    };
+    locator.strip_prefix(host).unwrap_or(locator)
 }
 
 // Validate a replaced `sourcehut:` query string. Returns `Some(true)` when it
