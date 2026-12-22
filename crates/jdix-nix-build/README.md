@@ -425,7 +425,7 @@ let sources = FlakeSources::verify(lock, lock_sha256, &borrowed)?;
 | `github` | `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`, or `https://<host>/api/v3/repos/<owner>/<repo>/tarball/<rev>` when `host` is set |
 | `gitlab` | `https://<host or gitlab.com>/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<rev>` |
 | `tarball` | The locked `url`, which must use HTTPS and contain no credentials |
-| `git` | Git smart HTTP (protocol version 2) at the locked `url`, which must use HTTPS and contain no credentials, query or fragment. Needs `FetchedSources::fetch_with` |
+| `git` | Git smart HTTP (protocol version 2) at the locked `url`, which must use HTTPS and contain no credentials, query or fragment. The one exception is a `?dir=SUBDIR` that repeats the locked `dir`, which is not sent to the server. `check_declarations` also requires the original and locked records to name the same directory. `FlakeSources::verify` alone reads only the locked record and does not compare them. Needs `FetchedSources::fetch_with` |
 | `file` | A non-flake `https://github.com/OWNER/REPO/raw/HEX/PATH.json` with an identical original URL and a locked SHA-256 NAR hash. |
 | `path` | None: read from the source cache, which `substitute_paths` fills from a signed binary cache. A bare indirect `nixpkgs` input must lock the exact `/nix/store/<hash>-source` identity derived from its SHA-256 NAR hash. |
 
