@@ -3,13 +3,15 @@
 # the CLI specs and docs. Writes the changed files to $1 as GitHub's
 # FileChanges JSON, and writes nothing when they are already current. This runs
 # code from updated dependencies, so the workflow gives it no credentials.
+# Exits 3 when the specs and docs could not be regenerated; $1 is still valid.
 set -euo pipefail
 
 out=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 generated=(mise-pkg.usage.kdl jdix.usage.kdl docs/cli)
-git diff --quiet HEAD -- fuzz/Cargo.lock "${generated[@]}" || {
+dirty=$(git status --porcelain --untracked-files=all -- fuzz/Cargo.lock "${generated[@]}")
+[[ -z $dirty ]] || {
   echo "commit or discard changes to the generated files first" >&2
   exit 1
 }
@@ -66,25 +68,28 @@ if ! cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml 
   fi
 fi
 
-# A breaking update may not compile. Still commit the lockfile, and leave the
-# compile error to the pull request's own checks.
+# A breaking update may not compile. Still commit the lockfile, and report the
+# failure: the pull request's own checks do not cover all of docs/cli.
+status=0
 if ! mise run render; then
-  echo "::warning::could not regenerate the CLI specs and docs"
+  status=3
+  echo "could not regenerate the CLI specs and docs" >&2
   git checkout -q HEAD -- "${generated[@]}"
   git clean -fdq -- docs/cli
 fi
 
 git add -A -- fuzz/Cargo.lock "${generated[@]}"
 : >"$tmp/changes"
-while IFS= read -r -d '' status && IFS= read -r -d '' path; do
-  if [[ $status == D ]]; then
+while IFS= read -r -d '' change && IFS= read -r -d '' path; do
+  if [[ $change == D ]]; then
     jq -cn --arg path "$path" '{deletions: {path: $path}}'
   else
     # Through a file: the generated JSON is too long for an argument.
-    base64 -w0 "$path" >"$tmp/contents"
+    base64 <"$path" | tr -d '\n' >"$tmp/contents"
     jq -cn --arg path "$path" --rawfile contents "$tmp/contents" \
       '{additions: {path: $path, contents: $contents}}'
   fi >>"$tmp/changes"
 done < <(git diff --cached --no-renames --name-status -z HEAD -- fuzz/Cargo.lock "${generated[@]}")
-[[ -s "$tmp/changes" ]] || exit 0
+[[ -s "$tmp/changes" ]] || exit "$status"
 jq -s '{additions: map(.additions // empty), deletions: map(.deletions // empty)}' "$tmp/changes" >"$out"
+exit "$status"

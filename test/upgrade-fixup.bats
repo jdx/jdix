@@ -62,8 +62,18 @@ stale_fuzz_lock() {
 @test "upgrade fixup keeps the lockfile when the docs cannot be rendered" {
   stale_fuzz_lock
   export RENDER=': > jdix.usage.kdl; echo partial > docs/cli/new.md; exit 1'
-  bash "$script" "$out"
+  run bash "$script" "$out"
+  [ "$status" -eq 3 ]
   jq -e '(.additions | map(.path)) == ["fuzz/Cargo.lock"] and .deletions == []' "$out"
+}
+
+@test "upgrade fixup refuses untracked files in the generated paths" {
+  echo mine > docs/cli/draft.md
+  export RENDER='exit 1'
+  run bash "$script" "$out"
+  [ "$status" -eq 1 ]
+  [ "$(cat docs/cli/draft.md)" = mine ]
+  [ ! -e "$out" ]
 }
 
 # Serves the given versions of the crate `dep` in place of crates.io.

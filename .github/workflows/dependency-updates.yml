@@ -32,12 +32,13 @@ concurrency:
 jobs:
   dependency-updates:
     # A description edit runs only when it ticked the rebase box of a pull
-    # request mise opened from this repository. mise checks the box again.
+    # request mise opened from this repository against main. mise checks the box again.
     if: >-
       github.repository == 'jdx/jdix' && (
         (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') || (
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.ref == 'main' &&
           startsWith(github.event.pull_request.head.ref, 'mise/upgrade-') &&
           github.event.sender.type != 'Bot' &&
           github.event.changes.body &&

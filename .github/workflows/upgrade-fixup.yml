@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       changed: ${{ steps.fixup.outputs.changed }}
+      stale: ${{ steps.fixup.outputs.stale }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +45,13 @@ jobs:
       - name: Regenerate the files
         id: fixup
         run: |
-          bash scripts/upgrade-fixup.sh "$RUNNER_TEMP/changes.json"
+          status=0
+          bash scripts/upgrade-fixup.sh "$RUNNER_TEMP/changes.json" || status=$?
+          case $status in
+            0) ;;
+            3) echo "stale=true" >>"$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
           if [[ -f "$RUNNER_TEMP/changes.json" ]]; then
             echo "changed=true" >>"$GITHUB_OUTPUT"
           fi
@@ -94,3 +101,16 @@ jobs:
               }}
             }' "$RUNNER_TEMP/fixup/changes.json" >"$RUNNER_TEMP/commit.json"
           gh api graphql --input "$RUNNER_TEMP/commit.json"
+
+  # Separate, so a failed render still lets the lockfile be committed. That
+  # commit starts this workflow again, so the new head gets this check too.
+  rendered:
+    needs: generate
+    if: needs.generate.outputs.stale == 'true'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "::error::could not regenerate the CLI specs and docs/cli; run 'mise run render' on this branch"
+          exit 1
