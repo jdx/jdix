@@ -50,7 +50,7 @@ impl Mirror {
         key: &str,
         url: &str,
     ) -> io::Result<Cursor<Vec<u8>>> {
-        self.send(namespace, key, url, &[], None)
+        self.send(namespace, key, url, &[], None, false)
     }
 
     pub(crate) fn upstream(
@@ -74,8 +74,14 @@ impl Mirror {
             hasher.update(body);
         }
         let key = format!("request:{}", hex(&hasher.finalize()));
-        let response =
-            self.send("upstream", &key, request.url, request.headers, request.body)?;
+        let response = self.send(
+            "upstream",
+            &key,
+            request.url,
+            request.headers,
+            request.body,
+            request.final_url.is_some(),
+        )?;
         if let Some(final_url) = request.final_url
             && let Ok(url) = fs::read_to_string(answered_by(
                 &self.file("upstream", &key),
@@ -94,13 +100,18 @@ impl Mirror {
         url: &str,
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
+        // Whether the caller needs the URL that answered. Entries from before
+        // the mirror kept it are fetched again online.
+        wants_final_url: bool,
     ) -> io::Result<Cursor<Vec<u8>>> {
         use std::io::Write;
         use std::process::Stdio;
         self.requests += 1;
         let file = self.file(namespace, key);
         let missing = file.with_extension("404");
-        if let Ok(bytes) = fs::read(&file) {
+        if let Ok(bytes) = fs::read(&file)
+            && !(self.online && wants_final_url && !answered_by(&file, &bytes).exists())
+        {
             return Ok(Cursor::new(bytes));
         }
         if missing.exists() {
@@ -188,7 +199,7 @@ impl Mirror {
                 // Before the body, which marks the entry as complete. An
                 // earlier interrupted download may have left a stale one.
                 let sidecar = answered_by(&file, &fs::read(&tmp)?);
-                if final_url != url {
+                if wants_final_url || final_url != url {
                     let part = tmp.with_extension(format!("url-part{}", std::process::id()));
                     fs::write(&part, final_url)?;
                     fs::rename(part, sidecar)?;
@@ -214,7 +225,8 @@ impl Mirror {
     }
 }
 
-/// Where the mirror keeps the URL that answered with `body` after a redirect.
+/// Where the mirror keeps the URL that answered with `body`, if the caller
+/// asked for it or a redirect led there.
 /// Runs share a mirror without a lock, so it is named after the body: another
 /// run's answer to the same request cannot change which URL this one has.
 fn answered_by(file: &Path, body: &[u8]) -> PathBuf {
