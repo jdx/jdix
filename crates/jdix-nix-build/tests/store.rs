@@ -17,6 +17,8 @@ mod multi;
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
 const DATA: &str = "/nix/store/33333333333333333333333333333333-data";
+/// `builtins.placeholder "out"` in official Nix 2.36.
+const OUT_PLACEHOLDER: &str = "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9";
 const DRV: &str = "44444444444444444444444444444444-answer.drv";
 const OUT: &str = "/nix/store/55555555555555555555555555555555-answer";
 const BUSYBOX_DRV: &str = "66666666666666666666666666666666-busybox.drv";
@@ -40,8 +42,8 @@ $bin/ln -s "$data" "$out/share/data"
 printf '#!%s/sh\necho hello\n' "$bin" > "$out/bin/hello"
 $bin/chmod +x "$out/bin/hello"
 printf '%s\n' "$out" > "$out/share/self"
+printf '%s\n' "$flags" > "$out/share/flags"
 printf '%s\n' "$NIX_STORE/${suffix-}" > "$out/share/extra"
-printf '%s\n' "$prefix" > "$out/share/prefix"
 {
   printf '%s\n' "$HOME" "$NIX_BUILD_TOP" "$TMPDIR" "$NIX_STORE" "$PWD" "$PATH"
   $bin/id -un
@@ -109,8 +111,7 @@ fn document(extra: Option<&str>) -> Value {
         "outputs": "out",
         "out": OUT,
         "data": DATA,
-        // `builtins.placeholder "out"`, resolved when the build starts.
-        "prefix": "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9/bin",
+        "flags": format!("-L{OUT_PLACEHOLDER}/lib:{OUT_PLACEHOLDER}"),
     });
     if let Some(suffix) = extra {
         env["suffix"] = json!(suffix);
@@ -191,7 +192,7 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(read("share/ref"), format!("{DATA}/value\n"));
     assert_eq!(read("share/value"), "42\n");
     assert_eq!(read("share/self"), format!("{OUT}\n"));
-    assert_eq!(read("share/prefix"), format!("{OUT}/bin\n"));
+    assert_eq!(read("share/flags"), format!("-L{OUT}/lib:{OUT}\n"));
     assert_eq!(
         read("share/env"),
         "/homeless-shelter\n/build\n/build\n/nix/store\n/build\n/path-not-set\n\
