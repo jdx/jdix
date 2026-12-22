@@ -1,4 +1,4 @@
-// CPython 3.11 to 3.15 bytecode. Marshalled strings carry their own lengths, so a
+// CPython 3.10 to 3.15 bytecode. Marshalled strings carry their own lengths, so a
 // store path can end a string right before a tag byte such as `N` or `r`,
 // which the generic scan would take as part of the name. Walk the marshal
 // stream and rewrite only inside complete string payloads.
@@ -10,6 +10,9 @@ use std::ops::Range;
 // CPython's own limit on marshal nesting. The walk keeps its own stack, a
 // few entries per level, so deep input cannot exhaust the thread's.
 const MAX_DEPTH: usize = 2000;
+// 3.10's final release. Its code objects have another layout, and it hashes
+// sources with SipHash-2-4, which 3.11 replaced with SipHash-1-3.
+pub(super) const PY310: u16 = 3439;
 // Slice constants from 3.14a1 (magic 3608), and frozendicts from 3.15, which
 // starts at magic 3650.
 const SLICE: u16 = 3608;
@@ -37,9 +40,14 @@ pub(super) fn rewrite(
 }
 
 /// The source hash in a hash-based file: CPython's `_imp.source_hash`,
-/// SipHash-1-3 keyed with the header's first word and zero, in the byte
-/// order of a little-endian host.
+/// SipHash-1-3 (2-4 in 3.10) keyed with the header's first word and zero, in
+/// the byte order of a little-endian host.
 pub(crate) fn source_hash(magic: u32, source: &[u8]) -> [u8; 8] {
+    let (rounds, last_rounds) = if magic as u16 == PY310 {
+        (2, 4)
+    } else {
+        (1, 3)
+    };
     let (k0, k1) = (u64::from(magic), 0u64);
     let mut v = [
         k0 ^ 0x736f_6d65_7073_6575,
@@ -61,7 +69,9 @@ pub(crate) fn source_hash(magic: u32, source: &[u8]) -> [u8; 8] {
     };
     let compress = |v: &mut [u64; 4], m: u64| {
         v[3] ^= m;
-        round(v);
+        for _ in 0..rounds {
+            round(v);
+        }
         v[0] ^= m;
     };
     let (words, rest) = source.as_chunks::<8>();
@@ -73,7 +83,7 @@ pub(crate) fn source_hash(magic: u32, source: &[u8]) -> [u8; 8] {
     last[7] = source.len() as u8;
     compress(&mut v, u64::from_le_bytes(last));
     v[2] ^= 0xff;
-    for _ in 0..3 {
+    for _ in 0..last_rounds {
         round(&mut v);
     }
     (v[0] ^ v[1] ^ v[2] ^ v[3]).to_le_bytes()
@@ -194,6 +204,17 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
             // Key and value pairs up to a NULL key: a dict or a frozendict.
             b'{' => pending.push(Pending::Pairs(inner)),
             b'}' if self.magic >= FROZENDICT => pending.push(Pending::Pairs(inner)),
+            // 3.10: argcount, posonlyargcount, kwonlyargcount, nlocals,
+            // stacksize and flags; code, consts, names, varnames, freevars,
+            // cellvars, filename and name; firstlineno; linetable.
+            b'c' if self.magic == PY310 => {
+                self.skip(6 * 4)?;
+                pending.extend([
+                    Pending::Objects(1, inner),
+                    Pending::Skip(4),
+                    Pending::Objects(8, inner),
+                ]);
+            }
             // 3.11+: argcount, posonlyargcount, kwonlyargcount, stacksize
             // and flags; code, consts, names, localsplusnames,
             // localspluskinds, filename, name and qualname; firstlineno;
@@ -226,7 +247,12 @@ mod tests {
     fn source_hash_matches_cpython() {
         let source = b"print(\"/nix/store/abc\")\n".as_slice();
         for (magic, data, hash) in [
-            (3531, b"".as_slice(), "baf18eedc9387a25"),
+            (3439, b"".as_slice(), "8cc0cd2525e7fd27"),
+            (3439, b"x", "844f8d016fe2e3c3"),
+            (3439, b"1234567", "4ddf7317308ac8dc"),
+            (3439, b"12345678", "b849ee5673b9ef96"),
+            (3439, source, "87659350f9ab26d8"),
+            (3531, b"", "baf18eedc9387a25"),
             (3531, b"x", "6aab892215f1cd94"),
             (3531, b"1234567", "56964585ee43bbf1"),
             (3531, b"12345678", "64efc1c8505ebb34"),

@@ -18,9 +18,11 @@ pub use develop::{
 mod fixed;
 mod graph;
 mod native;
+mod output_checks;
 mod relocated;
 pub(crate) mod store;
 mod structured;
+
 pub(crate) use fixed::downloadable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{
@@ -34,6 +36,7 @@ pub use graph::{BuildCache, BuildGraph};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
+use output_checks::OutputChecks;
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
@@ -144,13 +147,15 @@ impl Derivation {
         self.validate_build(name, Purpose::DevRoot)
     }
 
+    /// The checks each output must pass, by output name. `outputs` maps every
+    /// output to its store base name. An output without checks may be absent.
     fn output_checks(
         &self,
         outputs: &BTreeMap<&str, &str>,
-    ) -> Result<BTreeMap<String, structured::OutputChecks>, BuildError> {
+    ) -> Result<BTreeMap<String, OutputChecks>, BuildError> {
         match &self.structured_attrs {
-            Some(attrs) => structured::OutputChecks::parse(attrs, outputs),
-            None => structured::OutputChecks::parse_legacy(&self.env, outputs),
+            Some(attrs) => OutputChecks::parse(attrs, outputs),
+            None => OutputChecks::parse_legacy(&self.env, outputs),
         }
     }
 
@@ -223,14 +228,6 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                // Store-path builds audit these below, where an empty
-                // allowlist permits no reference. They only constrain
-                // outputs, which a shell never builds.
-                "allowedReferences"
-                | "allowedRequisites"
-                | "disallowedReferences"
-                | "disallowedRequisites"
-                    if purpose != Purpose::Build => {}
                 // As in Nix, a derivation's HOME replaces /homeless-shelter for
                 // its builder. The sandbox grants nothing for it. Development
                 // shells ignore it and always run stdenv/setup with
@@ -249,6 +246,13 @@ impl Derivation {
                     if purpose == Purpose::StoreBuild
                         && self.system.ends_with("-darwin")
                         && configd_profile(value) => {}
+                // Store-path builds parse these below and check the outputs.
+                // A development shell's root has no outputs to check.
+                "allowedReferences"
+                | "allowedRequisites"
+                | "disallowedReferences"
+                | "disallowedRequisites"
+                    if purpose != Purpose::Build => {}
                 "requiredSystemFeatures"
                 | "exportReferencesGraph"
                 | "allowedReferences"
@@ -283,6 +287,7 @@ impl Derivation {
             }
         }
         if purpose == Purpose::StoreBuild {
+            // Fail before building anything if a check is malformed.
             self.output_checks(&outputs)?;
         }
         Ok(())

@@ -1,3 +1,4 @@
+use super::context::{Context, contextual};
 use super::{Env, Eval, Fields, Frame, Head, Id, Thunk, validate};
 use crate::bundle::{Bundle, TreeId};
 use crate::{Error, Result};
@@ -80,74 +81,49 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let (tree, bytes) =
-            self.source_bytes_in_tree(arg, depth, "readFile requires a source path")?;
+        let (tree, bytes) = self.source_bytes(arg, depth, "readFile requires a source path")?;
         let text =
             std::str::from_utf8(bytes).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
         if text.contains('\0') {
             return Err(Error::Unsupported("NUL in readFile"));
         }
-        let text: Rc<str> = text.into();
-        #[cfg(feature = "verified-sources")]
-        {
-            let context = self.read_file_context(tree, &text)?;
-            Ok(super::context::contextual(text, context))
-        }
-        #[cfg(not(feature = "verified-sources"))]
-        {
-            let _ = tree;
-            Ok(Head::String(text.into()))
-        }
+        let context = self.mentioned_references(tree, text)?;
+        Ok(contextual(text.into(), context))
     }
 
+    // The text of an imported output depends on the references it mentions,
+    // but not on the output itself. They come from the output's record, so
+    // no text can name a dependency that the output does not have. The tree
+    // holds the file after its links, however the path was spelled.
     #[cfg(feature = "verified-sources")]
-    fn read_file_context(&mut self, tree: TreeId, text: &str) -> Result<super::context::Context> {
-        let Some(bundle) = self.imports.as_ref().map(|imports| imports.bundle) else {
-            return Ok(super::context::Context::new());
-        };
-        let Some(by_hash) = bundle.archive_references(tree) else {
-            return Ok(super::context::Context::new());
-        };
-        let bytes = text.as_bytes();
-        self.charge(by_hash.len() * 64 + bytes.len())?;
-        let mut found = std::collections::BTreeSet::new();
-        let mut run = 0usize;
-        for (end, &byte) in bytes.iter().enumerate() {
-            run = if crate::verified::import::is_nix32_byte(byte) {
-                run + 1
-            } else {
-                0
-            };
-            if run >= 32 {
-                let window: [u8; 32] = bytes[end + 1 - 32..=end].try_into().unwrap();
-                if let Some(&path) = by_hash.get(&window) {
-                    found.insert(path);
-                }
+    fn mentioned_references(&mut self, tree: TreeId, text: &str) -> Result<Context> {
+        let mut context = Context::new();
+        let references = self
+            .imports
+            .as_ref()
+            .and_then(|imports| imports.bundle.import_references(tree));
+        if let Some(references) = references {
+            for path in references.mentioned(text, |cost| self.charge(cost))? {
+                self.charge_insert(path, context.len())?;
+                context.dependencies(path.into()).path = true;
             }
-        }
-        let mut context = super::context::Context::new();
-        for path in found {
-            self.charge_insert(path, context.len())?;
-            context.dependencies(path.into()).path = true;
         }
         Ok(context)
     }
 
+    // Imported outputs need verified archives.
+    #[cfg(not(feature = "verified-sources"))]
+    fn mentioned_references(&mut self, _: TreeId, _: &str) -> Result<Context> {
+        Ok(Context::new())
+    }
+
+    /// The bytes of a source file, and the tree that contains it.
     pub(super) fn source_bytes(
         &mut self,
         arg: Id,
         depth: usize,
         invalid: &'static str,
-    ) -> Result<&[u8]> {
-        Ok(self.source_bytes_in_tree(arg, depth, invalid)?.1)
-    }
-
-    fn source_bytes_in_tree(
-        &mut self,
-        arg: Id,
-        depth: usize,
-        invalid: &'static str,
-    ) -> Result<(TreeId, &[u8])> {
+    ) -> Result<(TreeId, &'a [u8])> {
         let (tree, path) = match self.force(arg, depth)? {
             Head::Path(literal) => literal.target(),
             Head::RawPath(tree, path) => (tree, path.to_string()),
