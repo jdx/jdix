@@ -5,6 +5,17 @@ use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+// Nix resolves these through the lexical scope when a file uses `-`, `<`, `*`,
+// `/` or `<name>`. This evaluator does not, so a scope must not define them.
+const SYNTAX_NAMES: [&str; 6] = [
+    "__div",
+    "__findFile",
+    "__lessThan",
+    "__mul",
+    "__nixPath",
+    "__sub",
+];
+
 pub(super) struct Imports<'a> {
     pub(super) bundle: &'a Bundle<'a>,
     globals: Env<'a>,
@@ -51,17 +62,57 @@ impl<'a> Eval<'a> {
             }
             return Ok(Head::Primitive(super::Primitive::FetchUrl));
         }
-        let id = match self.force(arg, depth)? {
-            Head::Path(literal) => {
-                let (tree, path) = literal.target();
-                self.module(tree, &path)?
+        let (tree, path) = self.import_target(arg, depth)?;
+        let id = self.module(tree, &path)?;
+        self.force(id, depth + 1)
+    }
+
+    /// `scopedImport scope file`: evaluate the file with the names of `scope`
+    /// between its own bindings and the globals. As in Nix, a file that it
+    /// imports in turn sees the globals alone, and each call evaluates anew.
+    pub(super) fn scoped_import(&mut self, scope: Id, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let (tree, path) = self.import_target(arg, depth)?;
+        // Nix demands the set, even for a file that never uses it. Its fields
+        // stay lazy.
+        let fields = self.ordinary_fields(scope, depth)?;
+        for name in SYNTAX_NAMES {
+            if self.lookup(&fields, name)?.is_some() {
+                return Err(Error::Unsupported(
+                    "scopedImport scope that redefines operators or search paths",
+                ));
             }
-            Head::Raw(tree, _) => self.module(tree, "")?,
-            Head::RawPath(tree, path) => self.module(tree, &path)?,
+        }
+        let imports = self.imports.as_ref().ok_or(Error::Unsupported("import"))?;
+        let (bundle, globals) = (imports.bundle, imports.globals.clone());
+        let global_fields = imports.global_fields()?.clone();
+        self.charge(128 + path.len() + 32 * (fields.len() + global_fields.len()))?;
+        for (name, _) in fields.iter() {
+            self.charge(name.len())?;
+        }
+        let (_, expr, bytes) = bundle.load_sized(tree, &path)?;
+        // Parsing is shared, but every call checks the names in the file.
+        self.charge(bytes)?;
+        let names = [&global_fields, &fields].map(|fields| {
+            fields
+                .iter()
+                .filter_map(|(name, _)| name.as_str())
+                .collect()
+        });
+        validate(expr, &mut names.into())?;
+        let env = globals.extend(Frame::Import(fields.clone()));
+        let id = self.push(Thunk::Pending(expr, env));
+        self.force(id, depth + 1)
+    }
+
+    /// The verified tree and the path in it that an import names.
+    fn import_target(&mut self, arg: Id, depth: usize) -> Result<(TreeId, String)> {
+        Ok(match self.force(arg, depth)? {
+            Head::Path(literal) => literal.target(),
+            Head::Raw(tree, _) => (tree, String::new()),
+            Head::RawPath(tree, path) => (tree, path.to_string()),
             #[cfg(feature = "verified-sources")]
             Head::String(text) if text.origin.is_some() => {
-                let (tree, path) = self.lexical_source_path(&text)?.target();
-                self.module(tree, &path)?
+                self.lexical_source_path(&text)?.target()
             }
             // Never interpret other text: load only a verified tree through
             // the ordinary confined module cache.
@@ -69,10 +120,7 @@ impl<'a> Eval<'a> {
             value => {
                 let set = matches!(value, Head::Set(_));
                 match self.archive_string_path(value, depth)? {
-                    Some(literal) => {
-                        let (tree, path) = literal.target();
-                        self.module(tree, &path)?
-                    }
+                    Some(literal) => literal.target(),
                     None if set => {
                         return Err(Error::Unsupported("unverified archive input outPath"));
                     }
@@ -83,8 +131,7 @@ impl<'a> Eval<'a> {
             }
             #[cfg(not(feature = "verified-sources"))]
             _ => return Err(Error::Unsupported("import requires a relative path value")),
-        };
-        self.force(id, depth + 1)
+        })
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
