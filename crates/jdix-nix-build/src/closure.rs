@@ -539,12 +539,12 @@ impl ClosurePlan {
             let mut added_wanted = false;
             for (out_path, mut siblings) in by_out {
                 // A fallback recipe only if no other sibling works, and prefer
-                // direct fetchers over siblings that read a lockfile from an extra
-                // `src` input.
+                // direct fetchers over siblings that read a lockfile from
+                // extra inputs.
                 siblings.sort_by_key(|drv| {
                     (
                         matches!(&fixed[drv], Ok(d) if d.fallback()),
-                        matches!(&fixed[drv], Ok(d) if d.src().is_some()),
+                        matches!(&fixed[drv], Ok(d) if d.sources().next().is_some()),
                     )
                 });
                 let mut reason = None;
@@ -633,31 +633,27 @@ impl ClosurePlan {
                         }
                         Err(e) => return Err(e),
                     }
-                    // For a sibling that reads a lockfile from the `src` of an input
-                    // derivation, verify that `src` is cached, supplied, fixed, or
-                    // buildable before choosing it over another sibling.
-                    let src_edge = if let Some((
-                        Input::Output {
+                    // For a sibling that reads sources from input derivations, such
+                    // as the lockfile in its `src`, verify that they are cached,
+                    // supplied, fixed, or buildable before choosing it over another
+                    // sibling.
+                    let mut src_edges = Vec::new();
+                    let mut missing = None;
+                    for input in download.sources() {
+                        let Input::Output {
                             drv: src_drv,
                             output: src_out,
-                        },
-                        _,
-                    )) = download.src()
-                    {
-                        let mut found_edge = None;
-                        for (input_drv, names) in &derivations.edges[drv].drvs {
-                            if base(input_drv) == src_drv
-                                && let Some(out_name) = names.iter().find(|n| n.as_str() == src_out)
-                            {
-                                found_edge = Some((input_drv.as_str(), out_name.as_str()));
-                                break;
-                            }
-                        }
-                        let Some((full_src_drv, out_name)) = found_edge else {
-                            reason.get_or_insert_with(|| {
-                                format!("{drv}: missing src derivation {src_drv}")
-                            });
+                        } = input
+                        else {
                             continue;
+                        };
+                        let edge = derivations.edges[drv].drvs.iter().find_map(|(drv, names)| {
+                            let name = names.iter().find(|name| *name == src_out)?;
+                            (base(drv) == src_drv).then_some((drv.as_str(), name.as_str()))
+                        });
+                        let Some((full_src_drv, out_name)) = edge else {
+                            missing = Some(format!("{drv}: missing src derivation {src_drv}"));
+                            break;
                         };
                         let src_out_path = derivations.output(full_src_drv, out_name)?;
                         let src_usable = fixed_nars.0.contains_key(src_out_path)
@@ -670,15 +666,17 @@ impl ClosurePlan {
                                         validate_store_build_json(base(full_src_drv), &json).is_ok()
                                     }));
                         if !src_usable {
-                            reason.get_or_insert_with(|| {
-                                format!("{drv}: src {full_src_drv} is neither cached nor buildable")
-                            });
-                            continue;
+                            missing = Some(format!(
+                                "{drv}: src {full_src_drv} is neither cached nor buildable"
+                            ));
+                            break;
                         }
-                        Some((full_src_drv, out_name))
-                    } else {
-                        None
-                    };
+                        src_edges.push((full_src_drv, out_name));
+                    }
+                    if let Some(missing) = missing {
+                        reason.get_or_insert(missing);
+                        continue;
+                    }
                     if let Some((mirror_input, name, path, text, origin)) = list {
                         match origin {
                             MirrorOrigin::LocalSource => {
@@ -712,7 +710,7 @@ impl ClosurePlan {
                             }
                         }
                     }
-                    if let Some((full_src_drv, out_name)) = src_edge {
+                    for (full_src_drv, out_name) in src_edges {
                         wanted.entry(full_src_drv).or_default().insert(out_name);
                         added_wanted = true;
                     }
@@ -752,9 +750,10 @@ impl ClosurePlan {
             .iter()
             .filter(|(drv, _)| preferred.contains(base(drv)))
             .filter_map(|(_, res)| res.as_ref().ok())
-            .filter_map(|download| match download.src() {
-                Some((Input::Source(src), _)) => Some(src.as_str()),
-                _ => None,
+            .flat_map(|download| download.sources())
+            .filter_map(|input| match input {
+                Input::Source(src) => Some(src.as_str()),
+                Input::Output { .. } => None,
             })
             .collect();
         let SourceTexts {
@@ -879,35 +878,36 @@ impl ClosurePlan {
             if let Some(res) = fixed.get(drv) {
                 if preferred.contains(base(drv))
                     && let Ok(download) = res
-                    && let Some((src_input, _)) = download.src()
                 {
-                    match src_input {
-                        Input::Source(src) => {
-                            let path = format!("{STORE}{src}");
-                            if !closure.derivations.contains_key(&path)
-                                && !closure.generated_texts.contains_key(&path)
-                                && !supplied.contains_key(path.as_str())
-                            {
-                                cache.source(
-                                    &path,
-                                    drv,
-                                    sources,
-                                    &mut required_sources,
-                                    &mut cached_sources,
-                                )?;
+                    for src_input in download.sources() {
+                        match src_input {
+                            Input::Source(src) => {
+                                let path = format!("{STORE}{src}");
+                                if !closure.derivations.contains_key(&path)
+                                    && !closure.generated_texts.contains_key(&path)
+                                    && !supplied.contains_key(path.as_str())
+                                {
+                                    cache.source(
+                                        &path,
+                                        drv,
+                                        sources,
+                                        &mut required_sources,
+                                        &mut cached_sources,
+                                    )?;
+                                }
+                                bindings.insert(Input::Source(src.clone()), path);
                             }
-                            bindings.insert(Input::Source(src.clone()), path);
-                        }
-                        Input::Output {
-                            drv: src_drv,
-                            output: src_out,
-                        } => {
-                            let full_src_drv = format!("{STORE}{src_drv}");
-                            if !building.contains(full_src_drv.as_str()) {
-                                bindings.insert(
-                                    src_input.clone(),
-                                    derivations.output(&full_src_drv, src_out)?.to_owned(),
-                                );
+                            Input::Output {
+                                drv: src_drv,
+                                output: src_out,
+                            } => {
+                                let full_src_drv = format!("{STORE}{src_drv}");
+                                if !building.contains(full_src_drv.as_str()) {
+                                    bindings.insert(
+                                        src_input.clone(),
+                                        derivations.output(&full_src_drv, src_out)?.to_owned(),
+                                    );
+                                }
                             }
                         }
                     }

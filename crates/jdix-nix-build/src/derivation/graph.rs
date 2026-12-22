@@ -245,7 +245,7 @@ impl BuildGraph {
             // pick one whose inputs are all bound.
             let bound = |name: &String| {
                 matches!(&drvs[name], Recipe::Fixed(f)
-                    if f.required_input().is_none_or(|(input, _)| inputs.bindings.contains_key(input)))
+                    if f.required_inputs().iter().all(|(input, _)| inputs.bindings.contains_key(input)))
             };
             let fallback = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fallback());
             let canonical = names
@@ -424,8 +424,8 @@ impl BuildGraph {
                 Recipe::Build(drv) => drv,
                 Recipe::Fixed(fixed) => {
                     // A fixed output never runs its builder, so none of its
-                    // inputs are mounted or built, except a single input read
-                    // natively (a mirrors list or a dependency fetcher's src).
+                    // inputs are mounted or built, except the ones read natively
+                    // (a mirrors list or a dependency fetcher's sources).
                     // Bound inputs count as used.
                     used.extend(
                         fixed
@@ -435,7 +435,7 @@ impl BuildGraph {
                             .cloned(),
                     );
                     pending.push((name, true));
-                    if let Some((input, expected)) = fixed.required_input() {
+                    for (input, expected) in fixed.required_inputs() {
                         if leaf_names.get(input).copied() == Some(expected) {
                             // Bound leaf input.
                         } else if let Input::Output { drv, output } = input
@@ -542,9 +542,9 @@ impl BuildGraph {
             let edges = match &recipe {
                 Recipe::Build(drv) => drv.inputs.required()?,
                 Recipe::Fixed(fixed) => fixed
-                    .required_input()
-                    .map(|(input, _)| input.clone())
+                    .required_inputs()
                     .into_iter()
+                    .map(|(input, _)| input.clone())
                     .collect(),
             };
             let kept = kept.remove(&name).unwrap_or_default();

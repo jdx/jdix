@@ -2320,3 +2320,6 @@ fn sandboxed_build_reads_discarded_drv_source_closure_and_replays_offline() {
 #[cfg(target_os = "linux")]
 #[path = "closure/generated.rs"]
 mod generated;
+#[cfg(target_os = "linux")]
+#[path = "closure/yarn_deps.rs"]
+mod yarn_deps;

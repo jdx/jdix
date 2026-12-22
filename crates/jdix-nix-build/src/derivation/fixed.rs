@@ -26,7 +26,9 @@ mod go_proxy;
 mod npm_deps;
 mod pnpm_deps;
 mod pypi;
+mod tar;
 mod yaml;
+mod yarn_deps;
 use cargo_vendor::CargoVendorStaging;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
@@ -36,6 +38,7 @@ pub use go_proxy::{GoProxyInput, GoProxyLimits};
 use npm_deps::NpmDeps;
 use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
+use yarn_deps::YarnDeps;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
@@ -204,24 +207,28 @@ enum Kind {
     NpmDeps(NpmDeps),
     /// nixpkgs `fetchPnpmDeps` pnpm store.
     PnpmDeps(PnpmDeps),
+    /// nixpkgs `fetchYarnBerryDeps` offline cache.
+    YarnDeps(YarnDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
 
 impl Kind {
-    /// The `src` a fetcher reads a lockfile from, if any.
-    fn src(&self) -> Option<&SourceInput> {
+    /// The inputs a dependency fetcher reads, such as the `src` with its
+    /// lockfile. Other fetchers have none.
+    fn sources(&self) -> Vec<&SourceInput> {
         match self {
-            Kind::CargoVendorStaging(staging) => Some(&staging.src),
-            Kind::NpmDeps(deps) => Some(&deps.src),
-            Kind::PnpmDeps(deps) => Some(&deps.src),
-            _ => None,
+            Kind::CargoVendorStaging(staging) => vec![&staging.src],
+            Kind::NpmDeps(deps) => vec![&deps.src],
+            Kind::PnpmDeps(deps) => vec![&deps.src],
+            Kind::YarnDeps(deps) => deps.sources(),
+            _ => Vec::new(),
         }
     }
 }
 
-/// A declared input (`Input::Source` or `Input::Output`) read natively as the
-/// `src` of a fetcher, with its store base name (`<hash>-<name>`).
+/// A declared input (`Input::Source` or `Input::Output`) that a dependency
+/// fetcher reads natively, with its store base name (`<hash>-<name>`).
 #[derive(Clone, Debug)]
 struct SourceInput {
     input: Input,
@@ -407,11 +414,10 @@ impl Download {
         }
     }
 
-    /// Declared input and store base name of the `src` a dependency fetcher
-    /// (such as `fetchNpmDeps`) reads its lockfile from, if any.
-    pub(crate) fn src(&self) -> Option<(&Input, &str)> {
-        let src = self.recipe.kind.src()?;
-        Some((&src.input, src.name.as_str()))
+    /// The declared inputs a dependency fetcher (such as `fetchNpmDeps`) reads,
+    /// such as the `src` with its lockfile.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &Input> {
+        self.recipe.kind.sources().into_iter().map(|src| &src.input)
     }
 
     /// Whether it has a URL the transport may be asked for, once `mirror://`
@@ -472,7 +478,7 @@ impl Recipe {
     /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`,
     /// or the recipe produces its output locally without downloading.
     fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
-        if self.kind.src().is_some() || matches!(self.kind, Kind::Inline(_) | Kind::Pypi(_)) {
+        if !self.kind.sources().is_empty() || matches!(self.kind, Kind::Inline(_) | Kind::Pypi(_)) {
             return Ok(true);
         }
         let mirrors = match (&self.mirrors, list) {
@@ -606,16 +612,7 @@ impl Fixed {
                     } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
                         cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
-                        npm_deps::recipe(&json, Some(attrs), method, &inputs, input_outputs)
-                            .or_else(|| {
-                                pnpm_deps::recipe(
-                                    &json,
-                                    Some(attrs),
-                                    method,
-                                    &inputs,
-                                    input_outputs,
-                                )
-                            })
+                        dependencies(&json, Some(attrs), method, &inputs, input_outputs)
                             .unwrap_or_else(|| {
                                 Err("unsupported fetcher without fetchurl's urls".into())
                             })
@@ -642,8 +639,7 @@ impl Fixed {
                             )
                         })
                         .or_else(|| inline_shell_file(&json, method, &inputs))
-                        .or_else(|| npm_deps::recipe(&json, None, method, &inputs, input_outputs))
-                        .or_else(|| pnpm_deps::recipe(&json, None, method, &inputs, input_outputs))
+                        .or_else(|| dependencies(&json, None, method, &inputs, input_outputs))
                         .unwrap_or_else(|| {
                             Err("unsupported fetcher without structured fetchurl attributes".into())
                         })
@@ -660,18 +656,24 @@ impl Fixed {
         })
     }
 
-    /// The input and expected store base name this realization reads, if any
-    /// (either a mirrors list or the `src` of a dependency fetcher).
-    pub(super) fn required_input(&self) -> Option<(&Input, &str)> {
-        let recipe = self.recipe.as_ref().ok()?;
-        if let Some(list) = recipe.mirrors.as_ref() {
-            if let MirrorSource::Input(input) = &list.source {
-                return Some((input, list.name.as_str()));
-            }
-            return None;
+    /// The inputs and expected store base names this realization reads (either
+    /// a mirrors list or the sources of a dependency fetcher).
+    pub(super) fn required_inputs(&self) -> Vec<(&Input, &str)> {
+        let Ok(recipe) = &self.recipe else {
+            return Vec::new();
+        };
+        match &recipe.mirrors {
+            Some(list) => match &list.source {
+                MirrorSource::Input(input) => vec![(input, list.name.as_str())],
+                MirrorSource::Inline(_) => Vec::new(),
+            },
+            None => recipe
+                .kind
+                .sources()
+                .into_iter()
+                .map(|src| (&src.input, src.name.as_str()))
+                .collect(),
         }
-        let src = recipe.kind.src()?;
-        Some((&src.input, src.name.as_str()))
     }
 
     /// Whether another ready recipe for the same output should be used
@@ -696,15 +698,16 @@ impl Fixed {
             // The closure planner can explicitly prefer an authorized recipe.
             return false;
         }
-        if let Some(src) = recipe.kind.src() {
-            let expected = format!("{STORE}{}", src.name);
-            if inputs.bindings.get(&src.input).map(String::as_str) == Some(expected.as_str()) {
-                return true;
-            }
-            return matches!(
-                &src.input,
-                Input::Output { drv, output } if has_local_output(drv, output, &src.name)
-            );
+        let sources = recipe.kind.sources();
+        if !sources.is_empty() {
+            return sources.into_iter().all(|src| {
+                let expected = format!("{STORE}{}", src.name);
+                inputs.bindings.get(&src.input) == Some(&expected)
+                    || matches!(
+                        &src.input,
+                        Input::Output { drv, output } if has_local_output(drv, output, &src.name)
+                    )
+            });
         }
         let list = match &recipe.mirrors {
             None => None,
@@ -852,7 +855,7 @@ impl Fixed {
             let object = self.write_inline(bytes, directory)?;
             return Ok((object, FixedSource::Download));
         }
-        if recipe.kind.src().is_some() {
+        if !recipe.kind.sources().is_empty() {
             let path = directory.join(&self.out);
             let upstream = &mut fetcher.upstream;
             match &recipe.kind {
@@ -865,7 +868,10 @@ impl Fixed {
                 Kind::PnpmDeps(deps) => {
                     pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
-                _ => unreachable!("only dependency fetchers have a src"),
+                Kind::YarnDeps(deps) => {
+                    yarn_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
             self.verify(&path)?;
@@ -1122,7 +1128,10 @@ impl Fixed {
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
-            Kind::CargoVendorStaging(_) | Kind::NpmDeps(_) | Kind::PnpmDeps(_) => {
+            Kind::CargoVendorStaging(_)
+            | Kind::NpmDeps(_)
+            | Kind::PnpmDeps(_)
+            | Kind::YarnDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -2003,6 +2012,19 @@ fn source_input(
         input,
         name: name.to_owned(),
     })
+}
+
+/// Recognize a fetcher that downloads the packages a lockfile pins.
+fn dependencies(
+    json: &Json,
+    structured: Option<&Map<String, Value>>,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Option<Result<Recipe, String>> {
+    [npm_deps::recipe, pnpm_deps::recipe, yarn_deps::recipe]
+        .into_iter()
+        .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))
 }
 
 /// Recognize nixpkgs' `fetchurl` before it used structured attributes, from

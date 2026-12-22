@@ -445,30 +445,40 @@ pub(super) fn realize(
 
 /// The first of `names` in the root of `src`, without following symlinks.
 pub(super) fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>, BuildError> {
+    for name in names {
+        if let Some(lock) = read_file(&src.join(name), name, drv)? {
+            return Ok(lock);
+        }
+    }
+    Err(BuildError::Fixed {
+        drv: drv.to_owned(),
+        reason: format!("src has no {}", names.join(" or ")),
+    })
+}
+
+/// The regular file at `path`, or nothing if there is none. Errors call it
+/// `name`.
+pub(super) fn read_file(path: &Path, name: &str, drv: &str) -> Result<Option<Vec<u8>>, BuildError> {
     let failed = |reason: String| BuildError::Fixed {
         drv: drv.to_owned(),
         reason,
     };
-    for name in names {
-        let path = src.join(name);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if !meta.is_file() {
-            return Err(failed(format!("{name} is not a regular file")));
-        }
-        let mut lock = Vec::new();
-        fs::File::open(&path)?
-            .take(MAX_LOCK + 1)
-            .read_to_end(&mut lock)?;
-        if lock.len() as u64 > MAX_LOCK {
-            return Err(failed(format!("{name} exceeds 16 MiB")));
-        }
-        return Ok(lock);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_file() {
+        return Err(failed(format!("{name} is not a regular file")));
     }
-    Err(failed(format!("src has no {}", names.join(" or "))))
+    let mut text = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_LOCK + 1)
+        .read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_LOCK {
+        return Err(failed(format!("{name} exceeds 16 MiB")));
+    }
+    Ok(Some(text))
 }
 
 /// Create the directories of cacache's `<2 digits>/<2 digits>/<rest>` layout.
