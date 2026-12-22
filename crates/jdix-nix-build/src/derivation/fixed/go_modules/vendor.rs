@@ -188,7 +188,7 @@ impl Output<'_> {
     fn package(&mut self, tree: &Tree, module: &str, path: &str, dir: &str) -> Result<(), Stop> {
         let entries = tree.list(dir)?.unwrap_or_default();
         self.directory(path)?;
-        let mut patterns = Vec::new();
+        let mut patterns = BTreeSet::new();
         for (name, kind) in entries {
             let from = join(dir, &name);
             let test = name.ends_with("_test.go");
@@ -205,7 +205,7 @@ impl Output<'_> {
                     && header.package != "documentation"
                     && header.imports.iter().any(|path| path == "embed")
                 {
-                    patterns.extend(source::embeds(&text));
+                    embed::add(&mut patterns, dir, source::embeds(&text))?;
                 }
             }
             if keep {

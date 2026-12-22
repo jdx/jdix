@@ -4,6 +4,29 @@ use super::Stop;
 use super::tree::{Kind, Tree};
 use std::collections::BTreeSet;
 
+/// The most patterns that one package has, and the bytes of one. A pattern names
+/// a path, and those have at most 4 KiB.
+const MAX_PATTERNS: usize = 10_000;
+const MAX_PATTERN: usize = 4096;
+
+/// Add the patterns of a file in the package directory `dir` to `patterns`.
+pub(super) fn add(
+    patterns: &mut BTreeSet<String>,
+    dir: &str,
+    new: Vec<String>,
+) -> Result<(), Stop> {
+    for pattern in new {
+        if pattern.len() > MAX_PATTERN {
+            return Err(format!("{dir}: a pattern exceeds {MAX_PATTERN} bytes").into());
+        }
+        patterns.insert(pattern);
+        if patterns.len() > MAX_PATTERNS {
+            return Err(format!("{dir}: more than {MAX_PATTERNS} patterns").into());
+        }
+    }
+    Ok(())
+}
+
 /// The paths of all files in the package directory `dir` that `pattern` embeds,
 /// relative to `dir`.
 pub(super) fn resolve(tree: &Tree, dir: &str, pattern: &str) -> Result<BTreeSet<String>, Stop> {
@@ -247,6 +270,26 @@ mod tests {
         for bad in ["[", "[]a]", "[-]", "[a-]", "\\", "[a"] {
             assert!(Matcher::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn limits_patterns() {
+        let mut patterns = BTreeSet::new();
+        add(&mut patterns, "p", vec!["*".into(); MAX_PATTERNS + 1]).unwrap();
+        assert_eq!(patterns.len(), 1);
+        add(&mut patterns, "p", vec!["*".repeat(MAX_PATTERN)]).unwrap();
+        let stop = add(&mut patterns, "p", vec!["*".repeat(MAX_PATTERN + 1)]);
+        let Err(Stop::Reason(reason)) = stop else {
+            panic!("{stop:?}");
+        };
+        assert_eq!(reason, "p: a pattern exceeds 4096 bytes");
+        let new = |count| (0..count).map(|i| i.to_string()).collect();
+        add(&mut patterns, "p", new(MAX_PATTERNS - 2)).unwrap();
+        let stop = add(&mut patterns, "p", new(MAX_PATTERNS - 1));
+        let Err(Stop::Reason(reason)) = stop else {
+            panic!("{stop:?}");
+        };
+        assert_eq!(reason, "p: more than 10000 patterns");
     }
 
     #[test]
