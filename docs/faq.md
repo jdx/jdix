@@ -42,7 +42,7 @@ Two reasons:
 
 ## What about Windows?
 
-`jdix` targets Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) because nixpkgs packages and Nix derivation builders are Unix-native. On Windows, use `jdix` inside WSL2, where rootless Linux mode works natively.
+`jdix` targets Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (release binaries are not published for Intel Macs) because nixpkgs packages and Nix derivation builders are Unix-native. On Windows, use `jdix` inside WSL2, where rootless Linux mode works natively.
 
 ## Why is it called `jdix`?
 

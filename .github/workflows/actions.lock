@@ -3,11 +3,13 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/aube-lock.yml': []
     '.github/workflows/auto-merge-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/comment-release-fixes.yml': []
     '.github/workflows/deny-advisories.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
+    '.github/workflows/dependency-updates.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
     '.github/workflows/docs.yml':
@@ -21,7 +23,6 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
     '.github/workflows/link-discussions.yml': []
-    '.github/workflows/mise-lock.yml': []
     '.github/workflows/nix-discovery.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
@@ -60,6 +61,11 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609'
         - 'taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6'
+    '.github/workflows/upgrade-fixup.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
         ref: 'v4.2.2'
