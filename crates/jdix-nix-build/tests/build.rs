@@ -268,6 +268,8 @@ fn rejects_unsupported_derivations_during_planning() {
         // Seatbelt cannot confine it to loopback, see the README.
         ("/env/__darwinAllowLocalNetworking", json!("1")),
         ("/env/__structuredAttrs", json!("1")),
+        ("/env/__unknown", json!("1")),
+        ("/env/__combined", json!("1")),
         ("/env/requiredSystemFeatures", json!("recursive-nix")),
         ("/env/DEP", json!(format!("/nix/store/{TOOL}-unknown"))),
         ("/args/1", json!("/nix/store/not-bound")),
@@ -312,6 +314,18 @@ fn accepts_a_disabled_no_chroot() {
     let mut f = Fixture::new(":");
     f.json["derivations"][DRV]["env"]["__noChroot"] = json!("");
     f.plan().unwrap();
+}
+
+#[test]
+fn accepts_attributes_only_nixpkgs_builders_read() {
+    // nixpkgs' TeX Live environments set these for their build script.
+    let mut f = Fixture::new(":");
+    for (combine, format) in [("1", ""), ("", "pdftex")] {
+        let env = &mut f.json["derivations"][DRV]["env"];
+        env["__combine"] = json!(combine);
+        env["__formatsOf"] = json!(format);
+        f.plan().unwrap();
+    }
 }
 
 #[test]
