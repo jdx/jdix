@@ -528,12 +528,13 @@ enum Data {
     Inline(String),
 }
 
-/// The entries of a ZIP archive in order. An entry with the name of an earlier
-/// one takes its place.
+/// The entries of a ZIP archive in order. The first one with a name is kept, as
+/// nixpkgs' fetcher does. Yarn itself keeps the last, so only a checksum from
+/// `missingHashes` can match the archive of a package that repeats a name.
 #[derive(Default)]
 struct Entries {
     list: Vec<Entry>,
-    by_name: BTreeMap<String, usize>,
+    names: BTreeSet<String>,
     /// The length of the names and link targets so far.
     text: usize,
 }
@@ -555,14 +556,13 @@ impl Entries {
     }
 
     fn insert(&mut self, entry: Entry) -> io::Result<()> {
-        if let Some(&index) = self.by_name.get(&entry.name) {
-            self.list[index] = entry;
+        if self.names.contains(&entry.name) {
             return Ok(());
         }
         if self.list.len() == MAX_ENTRIES {
             return Err(too_large());
         }
-        self.by_name.insert(entry.name.clone(), self.list.len());
+        self.names.insert(entry.name.clone());
         self.list.push(entry);
         Ok(())
     }
@@ -577,7 +577,7 @@ impl Entries {
         let mut parent = Some(path);
         while let Some(path) = parent {
             let name = format!("{path}/");
-            if self.by_name.contains_key(&name) {
+            if self.names.contains(&name) {
                 break;
             }
             self.charge(&name)?;
