@@ -2130,10 +2130,11 @@ fn unstructured_fetchurl(
 /// from a line-per-mirror `mirrorFile`, by their store base names, which fix
 /// their contents:
 /// - silversquirl/zig-flake `fetch_builder.sh`
-/// - Cloudef/zig2nix `src/zig/fetch_builder.sh`
+/// - Cloudef/zig2nix `src/zig/fetch_builder.sh`, since 2b6074b9 and before it
 const ZIG_MIRROR_FETCH_SCRIPTS: &[&str] = &[
     "b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh",
     "09pncg31a52zh34vb6kl13yjpbf5n1f9-fetch_builder.sh",
+    "2a03kh6gz1fxa1hhnk9ipn0pag6iv94c-fetch_builder.sh",
 ];
 
 /// The reviewed `src/zls/fetch_builder.sh` of Cloudef/zig2nix, by its store

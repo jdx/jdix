@@ -1480,6 +1480,49 @@ const ZIG2NIX_ZLS_SCRIPT: &str = "/nix/store/0x5m23rzagc9px28ks917lyzpxilam4y-fe
 const ZIG2NIX_MIRRORS_DRV: &str = "gggggggggggggggggggggggggggggggg-community-mirrors.txt.drv";
 const ZLS_FILE: &str = "zls-x86_64-linux-0.15.0.tar.xz";
 
+/// Revision 0af0f496 of the script, before it read `NIX_CURL_FLAGS`.
+const ZIG2NIX_OLD_ZIG_SCRIPT: &str = "/nix/store/2a03kh6gz1fxa1hhnk9ipn0pag6iv94c-fetch_builder.sh";
+
+#[test]
+fn older_zig2nix_script_downloads_verify_hashes() {
+    let data = b"synthetic older zig2nix tarball";
+    let hash = FixedHash::Flat(sha256(data));
+    let (mut doc, path) = zig(hash);
+    let node = &mut doc["derivations"][HELLO_DRV];
+    node["args"][2] = json!(ZIG2NIX_OLD_ZIG_SCRIPT);
+    node["inputs"]["srcs"][0] = json!(&ZIG2NIX_OLD_ZIG_SCRIPT[11..]);
+    node["env"]["urlQuery"] = json!("?source=zig2nix");
+    node["env"].as_object_mut().unwrap().remove("mirrorUrl");
+
+    let first = format!("https://a.invalid/zig/{ZIG_FILE}?source=zig2nix");
+    let good = format!("https://b.invalid/{ZIG_FILE}?source=zig2nix");
+    let run = |s: &Scratch, server: &Server| {
+        let inputs = zig_mirrors(s, "https://a.invalid/zig\nhttps://b.invalid\n");
+        plan(&doc, HELLO_DRV, s, &inputs)
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+    };
+    let s = scratch();
+    let server = Server::new(&[(&good, data)]);
+    let output = run(&s, &server).unwrap().remove("out").unwrap();
+    assert_eq!(server.requests(), [first.clone(), good.clone()]);
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // Other bytes fail closed.
+    let s = scratch();
+    let server = Server::new(&[(&good, b"tampered")]);
+    let error = run(&s, &server).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), [first, good]);
+}
+
 #[test]
 fn zig2nix_zig_and_zls_downloads_verify_hashes() {
     // Cloudef/zig2nix src/zig/fetch_builder.sh with mirrorFile from an Input::Output.
