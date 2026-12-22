@@ -20,6 +20,7 @@ mod large;
 mod link;
 mod nixpkgs;
 mod ocaml;
+mod ocaml_archive;
 mod phar;
 mod sealed;
 mod shell;

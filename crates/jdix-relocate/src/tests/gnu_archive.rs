@@ -4,7 +4,7 @@ use super::{Paths, Report, binary, fs, private, relocate_trees};
 use std::io::ErrorKind;
 
 #[track_caller]
-fn refused(case: impl std::fmt::Debug, mut bytes: Vec<u8>) {
+pub(super) fn refused(case: impl std::fmt::Debug, mut bytes: Vec<u8>) {
     let original = bytes.clone();
     let prefix = private();
     let paths = Paths::new(prefix.path(), &[source()]).unwrap();
@@ -25,7 +25,7 @@ const SIZE: usize = 32;
 const INFO: usize = 44;
 const ENTSIZE: usize = 56;
 
-fn put(data: &mut [u8], at: usize, value: u64, width: usize) {
+pub(super) fn put(data: &mut [u8], at: usize, value: u64, width: usize) {
     data[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
 }
 
