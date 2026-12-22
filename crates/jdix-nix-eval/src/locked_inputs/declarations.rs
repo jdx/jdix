@@ -1,5 +1,6 @@
 mod direct;
 mod registry;
+mod structured;
 
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
@@ -27,6 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `repo` and any `ref`, `rev` and `dir` fields exactly as in the original.
 /// A GitLab input on another host names it with `?host=HOST`, which may be
 /// combined with one `dir` and one `ref` or `rev` option in any order.
+/// An indirect input may likewise spell out `type`, `id` and any `ref` or
+/// `rev`, or write its shorthand with the `flake:` scheme.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
 /// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
 /// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
@@ -43,18 +46,26 @@ use std::collections::{BTreeMap, BTreeSet};
 /// exact ID and named ref or matching full revision, locked to GitHub's `NixOS/nixpkgs` root.
 /// Every forge URL accepts a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
-/// Names can be dotted numbers such as `24.05`, or start with a lowercase
-/// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
+/// Names can be dotted or hyphenated numbers such as `24.05` or `2026-09-23`,
+/// or start with a lowercase ASCII letter followed by ASCII letters, digits,
+/// dots, underscores or hyphens.
+/// `file:///dev/null` and `file:/dev/null` must be locked as a non-flake with the hash
+/// of an empty file. They are always empty and never opened.
 /// GitHub raw JSON files require `flake = false`, an identical original and
 /// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
 /// The declaration URL may include the explicit `file+` prefix.
-/// GitHub original refs also accept `release/NAME` where NAME starts with a
-/// digit, `pull/N/head`, `pull/N/merge`, or
-/// a 12–39 digit hex prefix matching the full locked commit.
+/// GitHub original refs also accept names with slashes such as `release/1.0` or
+/// `user/topic`, `pull/N/head`, `pull/N/merge`, `refs/heads/NAME` or
+/// `refs/tags/NAME` with one of the names above, or
+/// a 12–39 digit hex prefix matching the full locked commit. The full locked
+/// commit is accepted only as `?ref=FULL_REV` or a structured `ref`, which Nix
+/// keeps apart from a revision.
 /// Other pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
 /// must authenticate the lock, including the full revision and archive hash.
 /// No branch or tag is resolved or checked for current membership.
+/// The owner and repository of a GitHub original can differ from the locked
+/// ones in ASCII case only. The declaration must use the original's spelling.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
 /// If the child has no such lock edge, a literal `DEP.follows = "DEP"`
@@ -65,8 +76,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A replaced URL can also be a registry name: `ID`, `ID/REF`, `ID/FULL_REV` or
 /// `ID/REF/FULL_REV`, optionally after `flake:`. Only its spelling is checked.
 /// Relative paths, queries, fragments, percent-escapes and authorities are refused.
+/// A replaced literal `follows` path only needs valid input names, as Nix
+/// never resolves it.
 /// As in Nix, the child's literal follows overrides of that replaced input's
-/// own dependencies are inert.
+/// own dependencies are inert, however deep `inputs` nests them.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
 /// A required `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
@@ -310,14 +323,13 @@ fn check_input_overrides(
                         .insert(dep.clone());
                 }
             }
-            // Nix warns about stale overrides. Ignore only a same-name sibling
-            // pin (directly or nested under `inputs`), never invent an edge or
-            // grant an override when checking the child.
-            None if dep != ctx.root_input
-                && matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
-                && follows(fields, &[], std::slice::from_ref(dep))? => {}
-            None if fields.len() == 1
-                && input_name(dep)
+            // Nix warns about stale overrides. Ignore only one that follows a
+            // direct sibling pin (itself or nested under `inputs`), never
+            // invent an edge or grant an override when checking the child.
+            // That check fails if the child does declare the input.
+            None if override_name(dep) && stale_follows(ctx, fields)? => {}
+            None if only(fields, "inputs")?
+                && override_name(dep)
                 && let Some(nested_binding) = fields.get("inputs")
                 && stale_nested_overrides(
                     ctx,
@@ -340,35 +352,48 @@ fn stale_nested_overrides(
     }
     for (dep, binding) in overrides {
         let fields = nested_fields(value(binding)?)?;
-        if fields.len() == 1
+        if only(fields, "inputs")?
             && let Some(nested_binding) = fields.get("inputs")
         {
-            if !input_name(dep)
+            if !override_name(dep)
                 || !stale_nested_overrides(ctx, nested_fields(value(nested_binding)?)?, depth + 1)?
             {
                 return Ok(false);
             }
-        } else if dep == ctx.root_input
-            || !matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
-            || !follows(fields, &[], std::slice::from_ref(dep))?
-        {
+        } else if !override_name(dep) || !stale_follows(ctx, fields)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-// Nix ignores empty path components, so `""` and `"/"` both name the declaring
-// flake itself. Every other component must equal the locked path's.
+// The stale override's own name selects nothing, so it can differ from the
+// sibling it follows, as when the child renamed or dropped that input. The
+// sibling can itself be a `follows`, as when a parent replaces it.
+fn stale_follows(ctx: &OverrideContext<'_>, declaration: &Fields) -> Result<bool, Error> {
+    if !only(declaration, "follows")? {
+        return Ok(false);
+    }
+    let target = literal(declaration, "follows")?;
+    Ok(target != ctx.root_input && ctx.edges.contains_key(target))
+}
+
 // The followed input decides whether it is a flake. Nix still requires a
-// Boolean `flake` here, but its value has no effect.
-fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
+// Boolean `flake` beside `follows`, but its value has no effect. The same goes
+// for a stale override's nested `inputs`.
+fn only(declaration: &Fields, field: &str) -> Result<bool, Error> {
     let flag = match declaration.get("flake").map(value).transpose()? {
         None => false,
         Some(Expr::Var(flag, _)) if flag == "true" || flag == "false" => true,
         Some(_) => return Ok(false),
     };
-    if declaration.len() != 1 + usize::from(flag) || !declaration.contains_key("follows") {
+    Ok(declaration.len() == 1 + usize::from(flag) && declaration.contains_key(field))
+}
+
+// Nix ignores empty path components, so `""` and `"/"` both name the declaring
+// flake itself. Every other component must equal the locked path's.
+fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
+    if !only(declaration, "follows")? {
         return Ok(false);
     }
     let components = literal(declaration, "follows")?
@@ -394,7 +419,7 @@ fn overridden_declaration_valid(declaration: &Fields) -> Result<bool, Error> {
                 _ => return Ok(false),
             },
             "inputs" => {
-                if !replaced_overrides(expr)? {
+                if !replaced_overrides(expr, 0)? {
                     return Ok(false);
                 }
             }
@@ -424,26 +449,44 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     // follows paths there. They name nothing in this lock.
     let overrides = match declaration.get("inputs").map(value).transpose()? {
         None => false,
-        Some(inputs) if replaced_overrides(inputs)? => true,
+        Some(inputs) if replaced_overrides(inputs, 0)? => true,
         Some(_) => return Ok(false),
     };
-    if declaration.len() != 1 + usize::from(original_flag) + usize::from(overrides) {
+    let attributes = declaration.len() - usize::from(original_flag) - usize::from(overrides);
+    // Nix needs no source here at all, as the parent supplies one.
+    if attributes == 0 {
+        return Ok(true);
+    }
+    if declaration.contains_key("type") {
+        return structured::valid(declaration);
+    }
+    if attributes != 1 {
         return Ok(false);
+    }
+    // Nix 2.36 never resolves the replaced path either, even when it names
+    // nothing, so it is as inert as a replaced URL.
+    if declaration.contains_key("follows") {
+        return Ok(follows_path(literal(declaration, "follows")?));
     }
     let url = literal(declaration, "url")?;
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
     }
-    if let Some(locator) = url.strip_prefix("https://") {
-        return Ok(url.len() <= 4096
-            && (archive_locator(locator) || super::archives::flakehub_range(locator)));
+    // Nix downloads any HTTPS URL as a file or an archive. The null device is
+    // the only `file:` URL accepted.
+    let download = ["file+", "tarball+"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme))
+        .unwrap_or(url);
+    if download.starts_with("https://") || download.starts_with("file:") {
+        return Ok(structured::downloadable(download));
     }
     if let Some(fields) = direct::hosted_fields(url) {
         return Ok(fields.iter().all(|(key, text)| match *key {
             "owner" | "repo" => component(text),
             "host" => super::fetch::hostname(text),
             "dir" => subdirectory(text),
-            "ref" => github_ref(text),
+            "ref" => gitlab_ref(text, None),
             "rev" => revision(text),
             _ => true,
         }));
@@ -461,9 +504,12 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
                 return Ok(false);
             };
             // poetry2nix and nix-overlays pin nixpkgs with ?rev=FULL_REV.
+            let (query, dir) = take_dir(query);
             return Ok(component(owner)
                 && component(repo)
-                && direct::pin_option(forge, query).is_some());
+                && dir.is_none_or(subdirectory)
+                && (direct::pin_option(forge, query).is_some()
+                    || forge == "github" && revision_ref(query)));
         }
         Some((path, query)) if forge == "sourcehut" => {
             let Some(pins_ref) = sourcehut_replaced_query(query) else {
@@ -491,9 +537,32 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             Some(reference) => {
                 revision(reference)
                     || (forge == "github" && github_archive_ref(reference, None))
-                    || (matches!(forge, "gitlab" | "sourcehut") && github_ref(reference))
+                    || (forge == "gitlab" && gitlab_ref(reference, None))
+                    || (forge == "sourcehut" && github_ref(reference))
             }
         })
+}
+
+// `ref=REV`, full or abbreviated. A replaced input has no locked revision for an
+// abbreviation to begin.
+fn revision_ref(query: &str) -> bool {
+    query
+        .strip_prefix("ref=")
+        .is_some_and(|name| revision(name) || github_short_commit(name))
+}
+
+// Take the `dir` option out of a query with exactly one other option. Nix
+// accepts the two in either order. The rest stays unchecked: a second `dir` or
+// a third option is left in it, and is no valid pin.
+fn take_dir(query: &str) -> (&str, Option<&str>) {
+    match query.split_once('&') {
+        Some((first, rest)) => match (first.strip_prefix("dir="), rest.strip_prefix("dir=")) {
+            (Some(dir), None) => (rest, Some(dir)),
+            (None, Some(dir)) => (first, Some(dir)),
+            _ => (query, None),
+        },
+        None => (query, None),
+    }
 }
 
 // Nix ignores the host in `sourcehut://git.sr.ht/~OWNER/REPO` and records the
@@ -530,27 +599,45 @@ fn sourcehut_replaced_query(query: &str) -> Option<bool> {
 
 // The overrides of a replaced input: a non-empty set of
 // `NAME = { follows = "PATH"; }` where PATH is slash-separated input
-// names, possibly with empty components.
-fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
+// names, possibly with empty components, or of `NAME = { inputs = OVERRIDES; }`
+// for the inputs of that dependency. Nix 2.36 ignores them at any depth.
+fn replaced_overrides(inputs: &Expr, depth: usize) -> Result<bool, Error> {
     let overrides = nested_fields(inputs)?;
-    if overrides.is_empty() {
+    if depth >= MAX_OVERRIDE_DEPTH || overrides.is_empty() {
         return Ok(false);
     }
     for (name, binding) in overrides {
         let fields = nested_fields(value(binding)?)?;
-        if !input_name(name) || fields.len() != 1 || !fields.contains_key("follows") {
+        if !input_name(name) || fields.len() != 1 {
             return Ok(false);
         }
-        let path = literal(fields, "follows")?;
-        if !path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .all(input_name)
-        {
+        if let Some(nested) = fields.get("inputs") {
+            if !replaced_overrides(value(nested)?, depth + 1)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        if !fields.contains_key("follows") {
+            return Ok(false);
+        }
+        if !follows_path(literal(fields, "follows")?) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A follows path is empty, for the root, or slash-separated input names.
+// Nix ignores empty components, so "a//b" is "a/b" and "/" is the root.
+fn follows_path(path: &str) -> bool {
+    path.split('/')
+        .all(|name| name.is_empty() || input_name(name))
+}
+
+/// `self` names the flake itself. Nix refuses it as an input at any depth, but
+/// never looks at the overrides of a replaced input.
+fn override_name(name: &str) -> bool {
+    name != "self" && input_name(name)
 }
 
 /// The documented input names: dots only singly and inside the name.
@@ -560,18 +647,6 @@ fn input_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         && !name.ends_with('.')
         && !name.contains("..")
-}
-
-fn archive_locator(locator: &str) -> bool {
-    let address = match locator.split_once('?') {
-        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
-        Some(_) => return false,
-        None => locator,
-    };
-    let Some((host, path)) = address.split_once('/') else {
-        return false;
-    };
-    super::fetch::hostname(host) && subdirectory(path) && direct::names_archive(path)
 }
 
 fn cache_hint(expr: &Expr) -> bool {
@@ -770,31 +845,64 @@ pub(super) fn direct_urls<'a>(
 // Direct archive declarations must match the full pin. A replaced
 // child has no pin, and a query is checked against the validated URL.
 fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
-    if let Some(tail) = name.strip_prefix("release/") {
-        return name.len() <= 255
-            && tail.starts_with(|c: char| c.is_ascii_digit())
-            && component(tail)
-            && !tail.contains("..")
-            && !tail.ends_with('.')
-            && !tail.ends_with(".lock");
-    }
-    if github_ref(name) {
+    // A qualified name stays distinct from its short form, and neither can
+    // spell a commit.
+    let short = name
+        .strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/tags/"))
+        .unwrap_or(name);
+    if name.len() <= 255 && (github_ref(short) || slashed_ref(short)) {
         return true;
     }
-    if (12..40).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    // GitHub shows a commit as its first seven digits. Nix asks GitHub for such
+    // a ref as for any branch, so it must begin the locked revision.
+    if github_short_commit(name) {
         return rev.is_none_or(|full| full.starts_with(name));
     }
-    let Some((number, kind)) = name.strip_prefix("pull/").and_then(|s| s.split_once('/')) else {
+    // `refs/pull/1/head` and `pull/1/head` are two names of one ref to GitHub.
+    // To Nix they are different refs, so the lock must have the declared one.
+    let pull = name.strip_prefix("refs/").unwrap_or(name);
+    let Some((number, kind)) = pull.strip_prefix("pull/").and_then(|s| s.split_once('/')) else {
         return false;
     };
     matches!(kind, "head" | "merge")
         && !number.starts_with('0')
         && number.bytes().all(|b| b.is_ascii_digit())
         && number.parse::<u64>().is_ok()
+}
+
+// GitLab shows a commit as its first eight digits. Like a longer prefix, such
+// a ref must begin the locked revision when there is one.
+fn gitlab_ref(name: &str, rev: Option<&str>) -> bool {
+    github_ref(name)
+        || name.len() >= 8
+            && abbreviated_commit(name)
+            && rev.is_none_or(|full| full.starts_with(name))
+}
+
+fn github_short_commit(name: &str) -> bool {
+    name.len() >= 7 && abbreviated_commit(name)
+}
+
+fn abbreviated_commit(name: &str) -> bool {
+    name.len() < 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+// A branch or tag such as `release/1.0` or `user/topic`. The slash keeps it
+// from spelling a commit. `refs/` and `pull/` names have their own grammar.
+fn slashed_ref(name: &str) -> bool {
+    name.contains('/')
+        && !name.starts_with("refs/")
+        && !name.starts_with("pull/")
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && name
+            .split('/')
+            .all(|part| component(part) && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result<&'a str, Error> {
@@ -805,14 +913,12 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
     original
         .get("ref")
         .and_then(|value| value.as_str())
-        .filter(|name| {
-            if source.forge == Forge::Github
-                && original.get("type").and_then(|v| v.as_str()) == Some("github")
-            {
-                github_archive_ref(name, Some(&source.rev))
-            } else {
-                github_ref(name)
+        .filter(|name| match original.get("type").and_then(|v| v.as_str()) {
+            Some("github") if source.forge == Forge::Github => {
+                github_archive_ref(name, Some(&source.rev)) || **name == source.rev
             }
+            Some("gitlab") if source.forge == Forge::Gitlab => gitlab_ref(name, Some(&source.rev)),
+            _ => github_ref(name),
         })
         .ok_or_else(|| Error::UnsupportedSource(id.into()))
 }
@@ -827,7 +933,9 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Sourcehut => "sourcehut",
         Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
-        Forge::GithubFile => return super::file::declaration(id, source, original),
+        Forge::GithubFile | Forge::EmptyFile => {
+            return super::file::declaration(id, source, original);
+        }
         Forge::CachedPath => return Ok("nixpkgs".into()),
         Forge::GithubTarball | Forge::FlakeHub => {
             return super::archives::declaration(id, source, original);
@@ -854,16 +962,18 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
             }
             return Ok(name.into());
         }
-        if name != "nixpkgs" || original.len() != 3 {
+        // A ref or a revision, never both. Nix 2.36 cannot lock an indirect
+        // input with both to a GitHub source.
+        if original.len() != 3 {
             return Err(Error::UnsupportedSource(id.into()));
         }
         if let Some(rev) = original.get("rev") {
             if rev.as_str() != Some(source.rev.as_str()) || source.rev.bytes().all(|b| b == b'0') {
                 return Err(Error::InvalidSource(id.into()));
             }
-            return Ok(format!("nixpkgs/{}", source.rev));
+            return Ok(format!("{name}/{}", source.rev));
         }
-        return Ok(format!("nixpkgs/{}", named_ref(id, source, original)?));
+        return Ok(format!("{name}/{}", named_ref(id, source, original)?));
     }
     if source.owner.contains('%')
         || original.keys().any(|k| {
@@ -876,9 +986,18 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         return Err(Error::UnsupportedSource(id.into()));
     }
     let text = |key| original.get(key).and_then(|v| v.as_str());
+    let (Some(owner), Some(repo)) = (text("owner"), text("repo")) else {
+        return Err(Error::InvalidSource(id.into()));
+    };
+    // GitHub ignores ASCII case in account and repository names. Nix keeps
+    // a lock whose two halves spell one repository differently.
+    let same_name = |declared: &str, locked: &str| match source.forge {
+        Forge::Github => declared.eq_ignore_ascii_case(locked),
+        _ => declared == locked,
+    };
     if text("type") != Some(forge)
-        || text("owner") != Some(&source.owner)
-        || text("repo") != Some(&source.repo)
+        || !same_name(owner, &source.owner)
+        || !same_name(repo, &source.repo)
         || original.contains_key("dir") != source.dir.is_some()
         || text("dir") != source.dir.as_deref()
         || (original.contains_key("rev") && text("rev") != Some(&source.rev))
@@ -887,12 +1006,24 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     {
         return Err(Error::InvalidSource(id.into()));
     }
-    let mut url = format!("{forge}:{}/{}", source.owner, source.repo);
+    // flake.nix must repeat the original's spelling exactly.
+    let mut url = format!("{forge}:{owner}/{repo}");
     if original.contains_key("ref") {
         if original.contains_key("rev") {
             return Err(Error::UnsupportedSource(id.into()));
         }
         let name = named_ref(id, source, original)?;
+        // Nix reads `/FULL_REV` as a revision, so only `?ref=FULL_REV` is
+        // the declaration of a ref that spells the locked commit.
+        if revision(name) {
+            url.push_str("?ref=");
+            url.push_str(name);
+            if let Some(dir) = &source.dir {
+                url.push_str("&dir=");
+                url.push_str(dir);
+            }
+            return Ok(url);
+        }
         url.push('/');
         url.push_str(name);
     } else if original.contains_key("rev") {
@@ -911,14 +1042,14 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     Ok(url)
 }
 
-// Dotted numbers are literal refs, never compared as versions, and so are
-// maintenance branches such as `2.36-maintenance`. Keep symbolic names
+// Dotted numbers and dates are literal refs, never compared as versions, and
+// so are maintenance branches such as `2.36-maintenance`. Keep symbolic names
 // like HEAD and even abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             || name
-                .split('.')
+                .split(['.', '-'])
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
             || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
                 && name
@@ -933,24 +1064,7 @@ pub(super) fn github_ref(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{archive_locator, sourcehut_replaced_query};
-
-    #[test]
-    fn overwritten_https_archives_allow_only_simple_locators() {
-        assert!(archive_locator(
-            "example.org/archives/lib.tar.gz?dir=flakes/library"
-        ));
-        for locator in [
-            "user@example.org/lib.tar.gz",
-            "example.org/../lib.tar.gz",
-            "example.org/lib.tar.gz?dir=../library",
-            "example.org/lib.tar.gz?token=secret",
-            "example.org/lib.tar.gz#fragment",
-            "example.org/lib.git",
-        ] {
-            assert!(!archive_locator(locator), "{locator}");
-        }
-    }
+    use super::sourcehut_replaced_query;
 
     #[test]
     fn replaced_sourcehut_queries_validate_host_dir_and_pin() {
