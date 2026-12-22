@@ -302,12 +302,26 @@ pub(crate) enum Expr {
 pub(crate) const MAX_SOURCE: usize = 1024 * 1024;
 pub(crate) const MAX_TOKENS: usize = 131_072;
 
+/// Names that Nix looks up when it evaluates an operator or `<name>`, so that
+/// a lexical binding of one replaces the operator within its scope.
+const OPERATOR_NAMES: [&str; 6] = [
+    "__div",
+    "__findFile",
+    "__lessThan",
+    "__mul",
+    "__nixPath",
+    "__sub",
+];
+
 #[derive(Default)]
-pub(crate) struct IdentifierOrder(RefCell<HashMap<String, usize>>);
+pub(crate) struct IdentifierOrder {
+    ranks: RefCell<HashMap<String, usize>>,
+    operators: Cell<bool>,
+}
 
 impl IdentifierOrder {
     fn record(&self, tokens: &[Token<'_>], max_new: usize) -> Result<()> {
-        let mut order = self.0.borrow_mut();
+        let mut order = self.ranks.borrow_mut();
         let initial = order.len();
         for token in tokens {
             // Most occurrences refer to an earlier symbol. Borrow the token
@@ -324,7 +338,19 @@ impl IdentifierOrder {
     }
 
     pub(crate) fn rank(&self, name: &str) -> usize {
-        self.0.borrow().get(name).copied().unwrap_or(usize::MAX)
+        self.ranks.borrow().get(name).copied().unwrap_or(usize::MAX)
+    }
+
+    /// Whether any file parsed so far might bind one of `OPERATOR_NAMES`.
+    /// Until one does, operators need no lookup.
+    pub(crate) fn redefines_operators(&self) -> bool {
+        self.operators.get()
+    }
+
+    fn note_operators(&self, parser: &Parser<'_>) {
+        if parser.operators {
+            self.operators.set(true);
+        }
     }
 }
 
@@ -407,9 +433,11 @@ pub(crate) fn parse_module(
             .filter(|_| state.archive)
             .map(|name| position::Cursor::new(name, source, origin.as_ref())),
         origin,
+        operators: false,
     };
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
+    state.order.note_operators(&parser);
     Ok(expr)
 }
 
@@ -423,9 +451,16 @@ struct Parser<'a> {
     cursor: Option<position::Cursor<'a>>,
     origin: Option<Rc<Origin>>,
     tokens: &'a [Token<'a>],
+    // Whether the source names an attribute or parameter that could
+    // replace an operator. An attribute path outside a scope counts too.
+    operators: bool,
 }
 
 impl<'a> Parser<'a> {
+    fn note_name(&mut self, name: &str) {
+        self.operators |= OPERATOR_NAMES.contains(&name);
+    }
+
     fn position(&mut self) -> Option<Position> {
         self.cursor
             .as_mut()
@@ -538,6 +573,7 @@ impl<'a> Parser<'a> {
     fn parameter(&mut self, depth: usize) -> Result<Option<Param>> {
         if identifier(self.peek(0)) && self.peek(1) == ":" {
             let name = self.take().to_owned();
+            self.note_name(&name);
             self.take();
             return Ok(Some(Param::Name(name)));
         }
@@ -680,6 +716,7 @@ impl<'a> Parser<'a> {
             }
             let pos = self.position();
             let name = self.take();
+            self.note_name(name);
             let default = if self.eat("?") {
                 Some(self.expression(depth + 1)?)
             } else {
@@ -699,10 +736,11 @@ impl<'a> Parser<'a> {
             }
             alias = Some(self.take().to_owned());
         }
-        if let Some(name) = &alias
-            && names.contains_key(name)
-        {
-            return Err(Error::Duplicate(name.clone()));
+        if let Some(name) = &alias {
+            if names.contains_key(name) {
+                return Err(Error::Duplicate(name.clone()));
+            }
+            self.note_name(name);
         }
         self.expect(":", "colon")?;
         Ok(Param::Fields { names, open, alias })
@@ -865,7 +903,9 @@ impl<'a> Parser<'a> {
 
     fn name(&mut self, depth: usize) -> Result<Name> {
         if identifier(self.peek(0)) || self.peek(0) == "or" {
-            return Ok(Name::Static(self.take().to_owned()));
+            let name = self.take();
+            self.note_name(name);
+            return Ok(Name::Static(name.to_owned()));
         }
         let expr = if self.eat("${") {
             let expr = self.expression(depth + 1)?;
@@ -877,7 +917,10 @@ impl<'a> Parser<'a> {
             return Err(self.syntax("attribute name"));
         };
         Ok(match expr {
-            Expr::String(text) => Name::Static(text.to_string()),
+            Expr::String(text) => {
+                self.note_name(&text);
+                Name::Static(text.to_string())
+            }
             other => Name::Dynamic(other),
         })
     }
@@ -1041,4 +1084,30 @@ fn finished_sets_freeze_their_bindings_including_merged_paths() {
         parse("{ a = { y = 2; }; a.y = 3; }"),
         Err(Error::Duplicate(name)) if name == "y"
     ));
+}
+
+#[test]
+fn only_names_that_could_be_bound_enable_operator_lookups() {
+    let noted = |source| parse(source).unwrap().1.redefines_operators();
+    for source in [
+        "let x = 3; in x - 2 < 1",
+        "__sub 3 2",
+        "map (__sub 3) [ 1 ]",
+        "\"__sub\"",
+        "let sub = 1; in <foo>",
+    ] {
+        assert!(!noted(source), "{source}");
+    }
+    for source in [
+        "let __sub = 1; in 1",
+        "let \"__s\\ub\" = 1; in 1",
+        "let inherit ({ }) __nixPath; in 1",
+        "rec { a.${\"__div\"} = 1; }",
+        "__mul: 1",
+        "{ __lessThan }: 1",
+        "{ ... }@__findFile: 1",
+        "__findFile@{ ... }: 1",
+    ] {
+        assert!(noted(source), "{source}");
+    }
 }

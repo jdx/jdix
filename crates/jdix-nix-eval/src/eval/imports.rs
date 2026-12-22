@@ -62,19 +62,14 @@ impl<'a> Eval<'a> {
             && self.archive_mode()
         {
             self.charge(128)?;
-            let globals = self
-                .imports
-                .as_ref()
-                .ok_or(Error::InvalidSourcePath)?
-                .global_fields()?
-                .clone();
-            for name in ["__findFile", "__nixPath"] {
-                let visible = self.lexical(name, &env)?.map(|(_, id)| id);
-                if visible != self.lookup(&globals, name)? {
-                    return Err(Error::Unsupported("shadowed search path"));
+            // A replaced __findFile chooses another file. Force the path to
+            // call it, then import the result like any other value.
+            if self.redefined("__findFile", &env)?.is_none() {
+                if self.redefined("__nixPath", &env)?.is_some() {
+                    return Err(Error::Unsupported("redefined __nixPath"));
                 }
+                return Ok(Head::Primitive(super::Primitive::FetchUrl));
             }
-            return Ok(Head::Primitive(super::Primitive::FetchUrl));
         }
         let (tree, path) = self.import_target(arg, depth)?;
         let id = self.module(tree, &path)?;

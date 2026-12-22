@@ -13,6 +13,8 @@ const MAX_DEPTH: usize = 16;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Declaration {
     pub reference: Option<Attrs>,
+    /// The reference is a Git URL whose options the evaluator does not read.
+    pub unread_options: bool,
     /// An input path relative to the declaring flake. Empty for the flake
     /// itself.
     pub follows: Option<Vec<String>>,
@@ -95,6 +97,7 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
     }
     if let Some(url) = url {
         let mut parsed = reference::parse(url)?;
+        declaration.unread_options = !reference::plain_git_options(url);
         reference::check_null_device(name, url, &parsed, &attrs)?;
         // Attributes beside a URL refine it, as in `{ url = …; dir = …; }`.
         for (key, value) in attrs {

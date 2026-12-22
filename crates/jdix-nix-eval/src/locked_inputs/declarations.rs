@@ -31,7 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// An indirect input may likewise spell out `type`, `id` and any `ref` or
 /// `rev`, or write its shorthand with the `flake:` scheme.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
-/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
+/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query, and
+/// `dir=SUBDIR` when the original and locked records both name that directory.
 /// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
 /// can pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
@@ -87,11 +88,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
 /// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
 /// respectively, or the matching bare nixpkgs archive or cached path described above. No registry is consulted.
-/// Other implicit inputs are unsupported. The root and its shared ancestor may declare
-/// `inputs.self.submodules`, and it must be a literal boolean. This check
+/// Other implicit inputs are unsupported. The root and relative inputs may declare
+/// `inputs.self.submodules`, and it must be a literal boolean. As in Nix, only
+/// the root's has an effect. This check
 /// never activates Git fetching. Evaluation requires a matching snapshot
-/// supplied by the caller. One direct ancestor input may declare an exact
-/// `path:../..`-style URL with a root-relative parent and no other options.
+/// supplied by the caller. A relative input is declared as `path:./sub`,
+/// `./sub` in a string, a literal `type` and `path`, or a path literal. The
+/// lock must repeat a string byte for byte, except that it stores a run of
+/// slashes in a URL as one. It stores a path literal in normal form,
+/// relative to the directory of the declaring flake.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -131,8 +136,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &expr,
         &raw,
         &urls,
-        &raw.root,
-        &[],
+        Declaring {
+            id: &raw.root,
+            prefix: &[],
+        },
         &BTreeMap::new(),
         &mut BTreeSet::new(),
     )?;
@@ -162,19 +169,27 @@ fn submodule_flag(inputs: &Fields) -> Result<Option<bool>, Error> {
     Err(unsupported("local flake self option"))
 }
 
+/// The flake whose input declarations are checked.
+pub(super) struct Declaring<'a> {
+    pub id: &'a str,
+    /// Input names leading here from the root.
+    pub prefix: &'a [&'a str],
+}
+
 pub(super) struct CheckedInputs {
     pub overrides: BTreeMap<String, BTreeSet<String>>,
+    /// Whether the root flake asks for the submodules of its tree.
     pub submodules: Option<bool>,
 }
 pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
     urls: &BTreeMap<&str, String>,
-    id: &str,
-    prefix: &[&str],
+    flake: Declaring<'_>,
     overridden_by_node: &BTreeMap<String, BTreeSet<String>>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
+    let Declaring { id, prefix, .. } = flake;
     let node = &raw.nodes[id];
     let empty_overridden = BTreeSet::new();
     let overridden = overridden_by_node.get(id).unwrap_or(&empty_overridden);
@@ -183,7 +198,8 @@ pub(super) fn check_inputs(
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, prefix.is_empty(), ignored)?.unwrap_or(&empty);
-    let submodules = if prefix.is_empty() || node.ancestor().is_some() {
+    // A relative input is part of its parent's tree, so Nix ignores its flag.
+    let submodules = if prefix.is_empty() || node.parent.is_some() {
         submodule_flag(inputs)?
     } else {
         None
@@ -238,7 +254,7 @@ pub(super) fn check_inputs(
                 if overridden.contains(name) {
                     overridden_declaration_valid(declaration)?
                 } else {
-                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id], prefix)?
                 }
             }
             // The parent already checked this exact edge. Its replacement
@@ -252,7 +268,7 @@ pub(super) fn check_inputs(
     }
     Ok(CheckedInputs {
         overrides: children,
-        submodules,
+        submodules: submodules.filter(|_| prefix.is_empty()),
     })
 }
 
@@ -311,6 +327,7 @@ fn check_input_overrides(
                         fields,
                         &ctx.urls[dep_id.as_str()],
                         &ctx.raw.nodes[dep_id],
+                        ctx.prefix,
                     )? {
                         return Err(mismatch());
                     }
@@ -427,6 +444,18 @@ fn overridden_declaration_valid(declaration: &Fields) -> Result<bool, Error> {
                     return Ok(false);
                 }
             }
+            // Only `url` can be a path literal. The override replaces it, so
+            // it is never read.
+            "url" if let Expr::Path(path) = expr => {
+                let options = ["url", "flake", "inputs", "shallow", "submodules"];
+                if !wire::relative_path(&path.relative_to_importer())
+                    || !declaration
+                        .keys()
+                        .all(|key| options.contains(&key.as_str()))
+                {
+                    return Ok(false);
+                }
+            }
             "url" | "follows" | "type" | "owner" | "repo" | "ref" | "rev" | "dir" | "host"
             | "id" | "path" | "narHash" => {
                 let _ = literal(declaration, key)?;
@@ -460,6 +489,10 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     // Nix needs no source here at all, as the parent supplies one.
     if attributes == 0 {
         return Ok(true);
+    }
+    // A path names nothing in this lock either, and is never read.
+    if let Some(path) = direct::declared_path(declaration)? {
+        return Ok(wire::relative_path(&path));
     }
     if declaration.contains_key("type") {
         return structured::valid(declaration);
@@ -842,7 +875,7 @@ pub(super) fn direct_urls<'a>(
                 if urls.contains_key(id.as_str()) {
                     return Err(Error::SharedNode(id.clone()));
                 }
-                if let Some(path) = raw.nodes[id].ancestor() {
+                if let Some(path) = raw.nodes[id].relative() {
                     urls.insert(id.as_str(), format!("path:{path}"));
                     continue;
                 }
