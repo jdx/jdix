@@ -42,7 +42,7 @@ CODE_SEARCH_TOOL = re.compile(r"search_?code|code_?search", re.I)
 SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R[= ]?)["']?((?:,[\s"']*|[^\s"'`,;|&+)])+)""", re.I)
 # Release files are binaries, but --archive downloads the source. A command
 # inside this one, as in $(...) or <(...), is not part of the match.
-RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?!.*[\s"'](?:--archive|-[a-z]*A))(?:>&|(?![$<>]\()[^;|&`()\n])*""", re.S)
+RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?!.*[\s"'](?:--archive|-[a-z]*A))(?:[<>][&|]|&>|(?![$<>]\()[^;|&`()\n])*""", re.S)
 # A command that only names a repository, such as a search in this tree, is fine.
 FETCH = re.compile(
     r"""(?:^|[\s;|&(`"'/])(?:
