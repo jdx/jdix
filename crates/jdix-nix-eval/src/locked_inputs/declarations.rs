@@ -100,7 +100,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// configuration or grant trust to a signing key.
 /// The root may otherwise declare only `description`, `inputs` and `outputs`.
 /// [super::reconcile_all] ignores other attributes of a locked input, such
-/// as an old `edition`, without evaluating them.
+/// as an old `edition`. They are never part of the input's value, but in a
+/// recursive set its outputs can still refer to them.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. The outputs body uses the verified source grammar. Path literals
@@ -691,7 +692,8 @@ fn declared_inputs<'a>(
     for (key, binding) in root {
         // Nix refuses other attributes only when it reads a flake to lock
         // it. For an input with a lock entry it uses just the outputs, so
-        // an old `edition` or `epoch` there has no effect.
+        // an old `edition` or `epoch` there matters only if the set is
+        // recursive and the outputs refer to it.
         if !is_root && !matches!(key.as_str(), "nixConfig" | "inputs" | "outputs") {
             continue;
         }
