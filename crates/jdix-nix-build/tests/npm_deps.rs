@@ -498,6 +498,35 @@ fn nested_env_replaces_a_structured_attribute() {
     }
 }
 
+/// In Bash, assigning a string to an array replaces only its first element.
+#[test]
+fn nested_env_leaves_the_rest_of_a_list() {
+    let files = expected();
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&[("package-lock.json", &lock())]);
+    let drv = structured(deps(&files, &format!("{STORE}{SRC}"), json!({})));
+    let with = |key: &str, list: Value| {
+        let mut drv = drv.clone();
+        drv["structuredAttrs"][key] = list;
+        drv["structuredAttrs"]["env"][key] = json!("");
+        drv
+    };
+    for key in ["patches", "srcs"] {
+        let drv = with(key, json!(["first", "second"]));
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = format!("{key} is unsupported");
+        assert!(error.to_string().contains(&reason), "{error}");
+    }
+    // Bash does not export the array either.
+    let drv = with("FORCE_EMPTY_CACHE", json!(["1"]));
+    let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+    let reason = "FORCE_EMPTY_CACHE is both a list and in env";
+    assert!(error.to_string().contains(reason), "{error}");
+    // Nothing is left of a list with one element.
+    let drv = with("patches", json!(["first"]));
+    dirs.realize(&drv, &inputs, get).unwrap();
+}
+
 #[test]
 fn fails_closed_on_unsupported_lockfiles() {
     let files = expected();
