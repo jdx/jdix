@@ -30,7 +30,7 @@ pub(crate) enum References {
 }
 
 impl References {
-    pub(super) fn new<R: AsRef<str>>(paths: impl IntoIterator<Item = R>) -> Result<Self> {
+    pub(crate) fn new<R: AsRef<str>>(paths: impl IntoIterator<Item = R>) -> Result<Self> {
         let mut known = Vec::new();
         for path in paths {
             let path = path.as_ref();
