@@ -25,9 +25,10 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const COMPOSER_LOCK: &str = "composer.lock";
+pub(super) const COMPOSER_LOCK: &str = "composer.lock";
+const HOOK: &str = "composerRepositoryHook";
 
 const MAX_PACKAGES: usize = 10_000;
 /// One downloaded archive.
@@ -40,11 +41,11 @@ const MAX_UNPACKED: u64 = 16 << 30;
 #[derive(Debug)]
 pub(super) struct ComposerDeps {
     /// A directory with a `composer.lock` in its root, unless `lock` replaces it.
-    src: SourceInput,
+    pub(super) src: SourceInput,
     /// `composerLock`.
-    lock: Option<SourceInput>,
+    pub(super) lock: Option<SourceInput>,
     /// `composerNoDev`: leave out `packages-dev`.
-    no_dev: bool,
+    pub(super) no_dev: bool,
 }
 
 impl ComposerDeps {
@@ -69,22 +70,37 @@ pub(super) fn recipe(
         env: &json.env,
         structured,
     };
-    let tools = attrs.get("nativeBuildInputs").ok()?;
-    tools
-        .split_ascii_whitespace()
-        .filter_map(|path| path.strip_prefix(STORE))
-        .find(|name| name.ends_with("-composer-repository-hook.sh") && check_name(name).is_ok())?;
-    Some(parse(&attrs, method, inputs, input_outputs))
+    has_hook(&attrs, "-composer-repository-hook.sh").then(|| {
+        let deps = parse(&attrs, HOOK, method, inputs, input_outputs)?;
+        Ok(Recipe {
+            urls: Vec::new(),
+            mirrors: None,
+            kind: Kind::ComposerDeps(deps),
+            fallback: false,
+        })
+    })
 }
 
-fn parse(
+/// Whether a store path in `nativeBuildInputs` ends in `suffix`.
+pub(super) fn has_hook(attrs: &Attributes<'_>, suffix: &str) -> bool {
+    attrs.get("nativeBuildInputs").is_ok_and(|tools| {
+        tools
+            .split_ascii_whitespace()
+            .filter_map(|path| path.strip_prefix(STORE))
+            .any(|name| name.ends_with(suffix) && check_name(name).is_ok())
+    })
+}
+
+/// The settings of a derivation whose phases only run the hooks of `hook`.
+pub(super) fn parse(
     attrs: &Attributes<'_>,
+    hook: &str,
     method: Method,
     inputs: &BTreeSet<Input>,
     input_outputs: &BTreeMap<Input, String>,
-) -> Result<Recipe, String> {
+) -> Result<ComposerDeps, String> {
     if method != Method::Nar {
-        return Err("composerRepositoryHook requires a recursive output".into());
+        return Err(format!("{hook} requires a recursive output"));
     }
     for (key, name) in [
         ("configurePhase", "Configure"),
@@ -92,12 +108,12 @@ fn parse(
         ("installPhase", "Install"),
     ] {
         if attrs.get(key)?.trim() != format!("runHook pre{name}\n\nrunHook post{name}") {
-            return Err(format!("unsupported composerRepositoryHook {key}"));
+            return Err(format!("unsupported {hook} {key}"));
         }
     }
     // Its shebangs would depend on the PHP among the build inputs.
     if !attrs.flag("dontPatchShebangs")? {
-        return Err("composerRepositoryHook requires dontPatchShebangs".into());
+        return Err(format!("{hook} requires dontPatchShebangs"));
     }
     for key in [
         "dontUnpack",
@@ -108,13 +124,13 @@ fn parse(
         "doDist",
     ] {
         if attrs.flag(key)? {
-            return Err(format!("composerRepositoryHook {key} is unsupported"));
+            return Err(format!("{hook} {key} is unsupported"));
         }
     }
     if attrs.flag("doCheck")? {
         let phase = attrs.get("checkPhase")?;
         if phase.trim() != "runHook preCheck\n\nrunHook postCheck" {
-            return Err("unsupported composerRepositoryHook checkPhase".into());
+            return Err(format!("unsupported {hook} checkPhase"));
         }
     }
     let hooks = STDENV_HOOKS
@@ -122,7 +138,7 @@ fn parse(
         .filter(|key| !matches!(**key, "configurePhase" | "installPhase"));
     for key in hooks.chain(&["preCheck", "postCheck"]) {
         if !attrs.get(key)?.is_empty() {
-            return Err(format!("composerRepositoryHook {key} is unsupported"));
+            return Err(format!("{hook} {key} is unsupported"));
         }
     }
     let input = |key: &str| {
@@ -132,18 +148,13 @@ fn parse(
         }
         source_input(&path, inputs, input_outputs)
             .map(Some)
-            .ok_or_else(|| format!("composerRepositoryHook requires {key} among the inputs"))
+            .ok_or_else(|| format!("{hook} requires {key} among the inputs"))
     };
-    Ok(Recipe {
-        urls: Vec::new(),
-        mirrors: None,
-        kind: Kind::ComposerDeps(ComposerDeps {
-            src: input("src")?.ok_or("composerRepositoryHook requires src")?,
-            lock: input("composerLock")?,
-            // The hook tests for an empty value.
-            no_dev: !attrs.get("composerNoDev")?.is_empty(),
-        }),
-        fallback: false,
+    Ok(ComposerDeps {
+        src: input("src")?.ok_or_else(|| format!("{hook} requires src"))?,
+        lock: input("composerLock")?,
+        // The hook tests for an empty value.
+        no_dev: !attrs.get("composerNoDev")?.is_empty(),
     })
 }
 
@@ -175,29 +186,29 @@ struct Dist {
 
 /// Why a lockfile's packages cannot be fetched.
 #[derive(Debug, PartialEq, Eq)]
-enum LockError {
+pub(super) enum LockError {
     Unsupported(String),
     Invalid(String),
 }
 use LockError::{Invalid as BadLock, Unsupported as UnsupportedLock};
 
 #[derive(Debug, PartialEq, Eq)]
-struct Package {
+pub(super) struct Package {
     /// `<vendor>/<name>`.
-    name: String,
+    pub(super) name: String,
     /// Part of a path, and may contain slashes.
-    version: String,
+    pub(super) version: String,
     /// Nothing for a metapackage, which has no files.
-    archive: Option<Archive>,
+    pub(super) archive: Option<Archive>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Archive {
+pub(super) struct Archive {
     url: String,
     integrity: Option<Integrity>,
 }
 
-fn packages(text: &[u8], no_dev: bool) -> Result<Vec<Package>, LockError> {
+pub(super) fn packages(text: &[u8], no_dev: bool) -> Result<Vec<Package>, LockError> {
     let lock: Lock = serde_json::from_slice(text).map_err(|err| BadLock(err.to_string()))?;
     let dev = lock.packages_dev.unwrap_or_default();
     let dev = dev.into_iter().filter(|_| !no_dev);
@@ -277,6 +288,72 @@ fn github_archive(url: &str) -> Option<String> {
         .then(|| format!("https://codeload.github.com/{owner}/{repo}/legacy.zip/{commit}"))
 }
 
+/// The bound inputs of a derivation with Composer's lockfile.
+pub(super) struct Bound {
+    /// A directory.
+    pub(super) src: PathBuf,
+    pub(super) lock: Vec<u8>,
+    pub(super) packages: Vec<Package>,
+}
+
+/// Errors that name a derivation and the hook that nixpkgs runs there.
+pub(super) struct Context<'a> {
+    pub(super) drv: &'a str,
+    pub(super) hook: &'static str,
+}
+
+impl Context<'_> {
+    pub(super) fn failed(&self, reason: String) -> BuildError {
+        BuildError::Fixed {
+            drv: self.drv.to_owned(),
+            reason,
+        }
+    }
+
+    pub(super) fn unsupported(&self, reason: &str) -> BuildError {
+        let Self { drv, hook } = self;
+        Unsupported(format!("fixed-output derivation {drv}: {hook} {reason}"))
+    }
+
+    pub(super) fn lock_error(&self, error: LockError) -> BuildError {
+        match error {
+            UnsupportedLock(reason) => self.unsupported(&format!("lockfile {reason}")),
+            BadLock(reason) => self.failed(format!("invalid {COMPOSER_LOCK}: {reason}")),
+        }
+    }
+}
+
+pub(super) fn bind(
+    context: &Context<'_>,
+    deps: &ComposerDeps,
+    pool: &Pool,
+) -> Result<Bound, BuildError> {
+    let drv = context.drv;
+    let bound = |input: &SourceInput| {
+        pool.get(&input.name)
+            .map(|object| object.path.clone())
+            .ok_or_else(|| Invalid(format!("missing Composer input {STORE}{}", input.name)))
+    };
+    let src = bound(&deps.src)?;
+    if !fs::symlink_metadata(&src)?.is_dir() {
+        return Err(context.unsupported("requires a directory src"));
+    }
+    let lock = match &deps.lock {
+        Some(lock) => read_file(&bound(lock)?, &lock.name, drv)?
+            .ok_or_else(|| context.failed(format!("{} does not exist", lock.name)))?,
+        None => read_lock(&src, &[COMPOSER_LOCK], drv)?,
+    };
+    let packages = packages(&lock, deps.no_dev).map_err(|error| context.lock_error(error))?;
+    if packages.len() > MAX_PACKAGES {
+        return Err(context.failed(format!("{COMPOSER_LOCK} exceeds {MAX_PACKAGES} packages")));
+    }
+    Ok(Bound {
+        src,
+        lock,
+        packages,
+    })
+}
+
 /// Realize the repository at `out_path`.
 pub(super) fn realize(
     drv: &str,
@@ -285,70 +362,65 @@ pub(super) fn realize(
     out_path: &Path,
     upstream: &mut super::Upstream<'_>,
 ) -> Result<(), BuildError> {
-    let failed = |reason: String| BuildError::Fixed {
-        drv: drv.to_owned(),
-        reason,
-    };
-    let unsupported = |reason: String| {
-        Unsupported(format!(
-            "fixed-output derivation {drv}: composerRepositoryHook {reason}"
-        ))
-    };
-    let bound = |input: &SourceInput| {
-        pool.get(&input.name)
-            .map(|object| object.path.clone())
-            .ok_or_else(|| Invalid(format!("missing Composer input {STORE}{}", input.name)))
-    };
-    let src = bound(&deps.src)?;
-    if !fs::symlink_metadata(&src)?.is_dir() {
-        return Err(unsupported("requires a directory src".into()));
+    let context = Context { drv, hook: HOOK };
+    let bound = bind(&context, deps, pool)?;
+    fs::create_dir(out_path)?;
+    write_file(&out_path.join(COMPOSER_LOCK), &bound.lock)?;
+    let mut archives = Archives::new(out_path);
+    for package in &bound.packages {
+        let path = out_path.join(&package.name);
+        match &package.archive {
+            None => fs::create_dir_all(&path)?,
+            Some(archive) => {
+                let path = path.join(&package.version);
+                archives.install(&context, archive, &path, upstream)?;
+            }
+        }
     }
-    let lock = match &deps.lock {
-        Some(lock) => read_file(&bound(lock)?, &lock.name, drv)?
-            .ok_or_else(|| failed(format!("{} does not exist", lock.name)))?,
-        None => read_lock(&src, &[COMPOSER_LOCK], drv)?,
-    };
-    let packages = packages(&lock, deps.no_dev).map_err(|error| match error {
-        UnsupportedLock(reason) => unsupported(format!("lockfile {reason}")),
-        BadLock(reason) => failed(format!("invalid {COMPOSER_LOCK}: {reason}")),
-    })?;
-    if packages.len() > MAX_PACKAGES {
-        return Err(failed(format!(
-            "{COMPOSER_LOCK} exceeds {MAX_PACKAGES} packages"
-        )));
+    Ok(())
+}
+
+/// Downloads and unpacks archives within the limits for a derivation.
+pub(super) struct Archives {
+    /// Beside the output. The caller removes both on failure.
+    scratch: PathBuf,
+    left: Left,
+}
+
+impl Archives {
+    pub(super) fn new(out_path: &Path) -> Self {
+        Self {
+            scratch: out_path.with_file_name(".composer-deps"),
+            left: Left {
+                downloads: MAX_DOWNLOADS,
+                unpacked: MAX_UNPACKED,
+            },
+        }
     }
 
-    fs::create_dir(out_path)?;
-    write_file(&out_path.join(COMPOSER_LOCK), &lock)?;
-    // Beside the output. The caller removes both on failure.
-    let scratch = out_path.with_file_name(".composer-deps");
-    let mut left = Left {
-        downloads: MAX_DOWNLOADS,
-        unpacked: MAX_UNPACKED,
-    };
-    for package in &packages {
-        let path = out_path.join(&package.name);
-        let Some(archive) = &package.archive else {
-            fs::create_dir_all(&path)?;
-            continue;
-        };
-        let path = path.join(&package.version);
+    /// Unpack `archive` as the new directory `path`.
+    pub(super) fn install(
+        &mut self,
+        context: &Context<'_>,
+        archive: &Archive,
+        path: &Path,
+        upstream: &mut super::Upstream<'_>,
+    ) -> Result<(), BuildError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        download(archive, &scratch, &path, &mut left, upstream).map_err(|err| match err {
+        download(archive, &self.scratch, path, &mut self.left, upstream).map_err(|err| match err {
             BuildError::Io(err)
                 if matches!(
                     err.kind(),
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                failed(format!("{}: {err}", archive.url))
+                context.failed(format!("{}: {err}", archive.url))
             }
             err => err,
-        })?;
+        })
     }
-    Ok(())
 }
 
 /// The bytes that may still be written.

@@ -1,4 +1,5 @@
-//! nixpkgs' `mkComposerRepository` realized natively from synthetic lockfiles.
+//! nixpkgs' `mkComposerRepository` and `mkComposerVendor` realized natively from
+//! synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use jdix_nix_build::{
@@ -16,6 +17,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::TempDir;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+#[path = "composer_deps/vendor.rs"]
+mod vendor;
 
 const STORE: &str = "/nix/store/";
 const BASH: &str = "/nix/store/11111111111111111111111111111111-bash-5.2/bin/bash";
@@ -272,13 +276,22 @@ impl Dirs {
 
     /// The source with a `composer.lock`, and `lock_file` beside it.
     fn inputs(&self, lock: &str, lock_file: Option<&str>) -> StoreInputs {
+        self.source(&[("composer.lock", lock)], lock_file)
+    }
+
+    /// The source with `files` in the order of their names, and `lock_file`
+    /// beside it.
+    fn source(&self, files: &[(&'static str, &str)], lock_file: Option<&str>) -> StoreInputs {
         let src = self.store.join(SRC);
         fs::create_dir(&src).unwrap();
-        fs::write(src.join("composer.lock"), lock).unwrap();
+        let mut entries = Vec::new();
+        for (name, text) in files {
+            fs::write(src.join(name), text).unwrap();
+            entries.push((*name, Node::Text((*text).to_owned())));
+        }
         let mut nar = Vec::new();
         tokens(&mut nar, &["nix-archive-1"]);
-        let lock = Node::Text(lock.to_owned());
-        encode(&mut nar, &Node::Dir(vec![("composer.lock", lock)]));
+        encode(&mut nar, &Node::Dir(entries));
         let mut objects = vec![(SRC, src, nar)];
         if let Some(text) = lock_file {
             let path = self.store.join(LOCK_FILE);

@@ -1,0 +1,557 @@
+//! `mkComposerVendor`: the unpacked packages with Composer's records of them.
+use super::*;
+
+const VENDOR_NAME: &str = "app-composer-vendor-1.0";
+const VENDOR_TOOLS: &str = "/nix/store/33333333333333333333333333333333-composer-2.8.11 /nix/store/33333333333333333333333333333333-php-8.3.1 /nix/store/33333333333333333333333333333333-composer-vendor-hook.sh";
+const VERSIONS_URL: &str =
+    "https://raw.githubusercontent.com/composer/composer/2.8.11/src/Composer/InstalledVersions.php";
+const VERSIONS: &str = "<?php class InstalledVersions {}";
+const PROJECT: &str = r#"{
+    "name": "Acme/App",
+    "type": "project",
+    "require": { "acme/one": "^1.0" },
+    "provide": { "acme/log-implementation": "2.0" }
+}"#;
+const SHELL_URL: &str = "https://example.invalid/shell.zip";
+const DEBUG_URL: &str = "https://example.invalid/debug.zip";
+
+/// Not in the order in which Composer dumps the keys, or the packages.
+const VENDOR_LOCK: &str = r#"{
+    "content-hash": "0",
+    "packages": [
+        {
+            "version": "v1.2.0",
+            "name": "acme/One",
+            "type": "Library",
+            "bin": ["/bin/run", "bin/missing"],
+            "require-dev": { "tools/debug": "*" },
+            "require": { "php": ">=8", "Acme/Meta": "^1.0" },
+            "replace": { "acme/old": "self.version", "acme/one": "*" },
+            "provide": {
+                "acme/log-implementation": "1.0|3.0",
+                "ext-json": "*",
+                "composer-runtime-api": "2"
+            },
+            "suggest": { "z/z": "for z", "a/a": "self.version" },
+            "dist": {
+                "url": "https://api.github.com/repos/acme/one-src/zipball/0123456789abcdef0123456789abcdef01234567",
+                "type": "zip",
+                "shasum": "",
+                "reference": "0123456789abcdef0123456789abcdef01234567"
+            },
+            "source": {
+                "reference": "0123456789abcdef0123456789abcdef01234567",
+                "type": "git",
+                "url": "https:\/\/github.com/acme/one-src.git"
+            },
+            "autoload": { "psr-4": { "Acme\\One\\": "src/", "": [] }, "files": [] },
+            "extra": {},
+            "scripts": { "test": "phpunit" },
+            "license": "MIT",
+            "keywords": ["z", "Caché", "a"],
+            "homepage": "",
+            "description": "It's \"one\"\n",
+            "support": { "issues": "https://example.invalid/issues" },
+            "abandoned": "acme/two",
+            "unknown": 1,
+            "notification-url": "https://packagist.org/downloads/",
+            "time": "2024-01-02T03:04:05+00:00"
+        },
+        {
+            "name": "acme/meta",
+            "version": "1.0.0-beta.2",
+            "type": "metapackage",
+            "source": { "type": "git", "url": "https://example.invalid/meta.git", "reference": "77" }
+        },
+        {
+            "name": "composer/shell",
+            "version": "3.0",
+            "dist": { "type": "zip", "url": "https://example.invalid/shell.zip", "reference": null },
+            "abandoned": true
+        }
+    ],
+    "packages-dev": [
+        {
+            "name": "tools/debug",
+            "version": "2",
+            "replace": { "tools/trace": "1.0" },
+            "dist": { "type": "zip", "url": "https://example.invalid/debug.zip" }
+        }
+    ],
+    "aliases": []
+}"#;
+
+const INSTALLED_JSON: &str = r#"{
+    "packages": [
+        {
+            "name": "acme/One",
+            "version": "v1.2.0",
+            "version_normalized": "1.2.0.0",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/acme/one-src.git",
+                "reference": "0123456789abcdef0123456789abcdef01234567"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/acme/one-src/zipball/0123456789abcdef0123456789abcdef01234567",
+                "reference": "0123456789abcdef0123456789abcdef01234567",
+                "shasum": ""
+            },
+            "require": {
+                "acme/meta": "^1.0",
+                "php": ">=8"
+            },
+            "provide": {
+                "acme/log-implementation": "1.0|3.0",
+                "composer-runtime-api": "2",
+                "ext-json": "*"
+            },
+            "replace": {
+                "acme/old": "self.version"
+            },
+            "require-dev": {
+                "tools/debug": "*"
+            },
+            "suggest": {
+                "a/a": "v1.2.0",
+                "z/z": "for z"
+            },
+            "time": "2024-01-02T03:04:05+00:00",
+            "bin": [
+                "bin/run",
+                "bin/missing"
+            ],
+            "type": "library",
+            "installation-source": "dist",
+            "autoload": {
+                "psr-4": {
+                    "Acme\\One\\": "src/",
+                    "": []
+                },
+                "files": []
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "scripts": {
+                "test": [
+                    "phpunit"
+                ]
+            },
+            "license": [
+                "MIT"
+            ],
+            "description": "It's \"one\"\n",
+            "keywords": [
+                "Caché",
+                "a",
+                "z"
+            ],
+            "support": {
+                "issues": "https://example.invalid/issues"
+            },
+            "abandoned": "acme/two",
+            "install-path": "../acme/One"
+        },
+        {
+            "name": "acme/meta",
+            "version": "1.0.0-beta.2",
+            "version_normalized": "1.0.0.0-beta2",
+            "source": {
+                "type": "git",
+                "url": "https://example.invalid/meta.git",
+                "reference": "77"
+            },
+            "type": "metapackage",
+            "install-path": null
+        },
+        {
+            "name": "composer/shell",
+            "version": "3.0",
+            "version_normalized": "3.0.0.0",
+            "dist": {
+                "type": "zip",
+                "url": "https://example.invalid/shell.zip"
+            },
+            "type": "library",
+            "installation-source": "dist",
+            "abandoned": true,
+            "install-path": "./shell"
+        }
+    ],
+    "dev": false,
+    "dev-package-names": []
+}
+"#;
+
+const INSTALLED_PHP: &str = r"<?php return array(
+    'root' => array(
+        'name' => 'acme/app',
+        'pretty_version' => '1.0',
+        'version' => '1.0.0.0',
+        'reference' => null,
+        'type' => 'project',
+        'install_path' => __DIR__ . '/../../',
+        'aliases' => array(),
+        'dev' => false,
+    ),
+    'versions' => array(
+        'acme/app' => array(
+            'pretty_version' => '1.0',
+            'version' => '1.0.0.0',
+            'reference' => null,
+            'type' => 'project',
+            'install_path' => __DIR__ . '/../../',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+        'acme/log-implementation' => array(
+            'dev_requirement' => false,
+            'provided' => array(
+                0 => '1.0|3.0',
+                1 => '2.0',
+            ),
+        ),
+        'acme/meta' => array(
+            'pretty_version' => '1.0.0-beta.2',
+            'version' => '1.0.0.0-beta2',
+            'reference' => '77',
+            'type' => 'metapackage',
+            'install_path' => null,
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+        'acme/old' => array(
+            'dev_requirement' => false,
+            'replaced' => array(
+                0 => 'v1.2.0',
+            ),
+        ),
+        'acme/one' => array(
+            'pretty_version' => 'v1.2.0',
+            'version' => '1.2.0.0',
+            'reference' => '0123456789abcdef0123456789abcdef01234567',
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../acme/One',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+        'composer/shell' => array(
+            'pretty_version' => '3.0',
+            'version' => '3.0.0.0',
+            'reference' => null,
+            'type' => 'library',
+            'install_path' => __DIR__ . '/./shell',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+    ),
+);
+";
+
+/// What `packages-dev` adds to the records.
+fn with_dev(json: &str, php: &str) -> (String, String) {
+    let entry = r#",
+        {
+            "name": "tools/debug",
+            "version": "2",
+            "version_normalized": "2.0.0.0",
+            "dist": {
+                "type": "zip",
+                "url": "https://example.invalid/debug.zip"
+            },
+            "replace": {
+                "tools/trace": "1.0"
+            },
+            "type": "library",
+            "installation-source": "dist",
+            "install-path": "../tools/debug"
+        }
+    ],
+    "dev": true,
+    "dev-package-names": [
+        "tools/debug"
+    ]
+}
+"#;
+    let end = json.find("\n    ],\n    \"dev\"").unwrap();
+    let versions = r"        'tools/debug' => array(
+            'pretty_version' => '2',
+            'version' => '2.0.0.0',
+            'reference' => null,
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../tools/debug',
+            'aliases' => array(),
+            'dev_requirement' => true,
+        ),
+        'tools/trace' => array(
+            'dev_requirement' => true,
+            'replaced' => array(
+                0 => '1.0',
+            ),
+        ),
+    ),
+);
+";
+    let php = php.replace("'dev' => false", "'dev' => true");
+    let php = php.strip_suffix("    ),\n);\n").unwrap();
+    (
+        format!("{}{entry}", &json[..end]),
+        format!("{php}{versions}"),
+    )
+}
+
+fn shell_zip() -> Vec<u8> {
+    zip(&[("shell/shell.php", 0o644, "<?php shell();")])
+}
+
+fn vendor_get(url: &str) -> io::Result<Cursor<Vec<u8>>> {
+    Ok(Cursor::new(match url {
+        // `bin/run` is not executable in the archive.
+        ONE_URL => zip(&[("one/bin/run", 0o644, "run"), ("one/one.php", 0o644, "1")]),
+        SHELL_URL => shell_zip(),
+        DEBUG_URL => dev_zip(),
+        VERSIONS_URL => VERSIONS.into(),
+        other => return Err(io::Error::new(io::ErrorKind::NotFound, other.to_owned())),
+    }))
+}
+
+fn vendor_hash(dev: bool) -> FixedHash {
+    use Node::{Dir, Executable, File, Text};
+    let (json, php) = if dev {
+        with_dev(INSTALLED_JSON, INSTALLED_PHP)
+    } else {
+        (INSTALLED_JSON.into(), INSTALLED_PHP.into())
+    };
+    let one = Dir(vec![
+        ("bin", Dir(vec![("run", Executable("run"))])),
+        ("one.php", File("1")),
+    ]);
+    let composer = Dir(vec![
+        ("InstalledVersions.php", File(VERSIONS)),
+        ("installed.json", Text(json)),
+        ("installed.php", Text(php)),
+        ("shell", Dir(vec![("shell.php", File("<?php shell();"))])),
+    ]);
+    let mut vendor = vec![("acme", Dir(vec![("One", one)])), ("composer", composer)];
+    if dev {
+        let files = Dir(vec![("dev.php", File("<?php dev();"))]);
+        vendor.push(("tools", Dir(vec![("debug", files)])));
+    }
+    hash(&Dir(vec![
+        ("composer.json", File(PROJECT)),
+        ("composer.lock", File(VENDOR_LOCK)),
+        ("vendor", Dir(vendor)),
+    ]))
+}
+
+/// `mkComposerVendor` as nixpkgs generates it without structured attributes.
+fn vendor(hash: FixedHash) -> Value {
+    let mut drv = deps(hash);
+    drv["name"] = json!(VENDOR_NAME);
+    let env = drv["env"].as_object_mut().unwrap();
+    env.insert("name".into(), json!(VENDOR_NAME));
+    env.insert("version".into(), json!("1.0"));
+    env.insert("nativeBuildInputs".into(), json!(VENDOR_TOOLS));
+    let out = FixedOutput::from_hash(VENDOR_NAME, hash).unwrap().path;
+    env.insert("out".into(), json!(out));
+    for key in [
+        "composerNoPlugins",
+        "composerNoScripts",
+        "composerStrictValidation",
+        "dontCheckForBrokenSymlinks",
+    ] {
+        env.insert(key.into(), json!("1"));
+    }
+    drv
+}
+
+fn structured_vendor(drv: Value) -> Value {
+    let mut drv = structured(drv);
+    let attrs = &mut drv["structuredAttrs"];
+    for key in [
+        "composerNoPlugins",
+        "composerNoScripts",
+        "dontCheckForBrokenSymlinks",
+    ] {
+        attrs[key] = json!(true);
+    }
+    attrs["nativeBuildInputs"] = json!(VENDOR_TOOLS.split(' ').collect::<Vec<_>>());
+    drv
+}
+
+#[test]
+fn realizes_a_vendor_directory() {
+    let drv = vendor(vendor_hash(false));
+    let mut dev = vendor(vendor_hash(true));
+    dev["env"]["composerNoDev"] = json!("");
+    for (drv, dev, lock_file) in [
+        (drv.clone(), false, false),
+        (structured_vendor(drv.clone()), false, false),
+        (with_lock_file(drv), false, true),
+        (dev, true, false),
+    ] {
+        let dirs = Dirs::new();
+        let lock = if lock_file { "{}" } else { VENDOR_LOCK };
+        let inputs = dirs.source(
+            &[("composer.json", PROJECT), ("composer.lock", lock)],
+            lock_file.then_some(VENDOR_LOCK),
+        );
+        let mut requested = Vec::new();
+        let out = dirs.realize(&drv, &inputs, |url| {
+            requested.push(url.to_owned());
+            vendor_get(url)
+        });
+        let out = out.unwrap().object;
+        let urls = [VERSIONS_URL, ONE_URL, SHELL_URL, DEBUG_URL];
+        assert_eq!(requested, urls[..if dev { 4 } else { 3 }]);
+        // The output hash covers every path and mode. Nothing else stays.
+        assert_eq!(fs::read_dir(out.path.parent().unwrap()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn rejects_other_archives_and_sources_of_composer() {
+    let dirs = Dirs::new();
+    let files = [("composer.json", PROJECT), ("composer.lock", VENDOR_LOCK)];
+    let inputs = dirs.source(&files, None);
+    let drv = vendor(vendor_hash(false));
+    let large = vec![b' '; (1 << 20) + 1];
+    let outside = zip(&[("a/bin/run", 0o120_777, "../../../../composer.json")]);
+    for (url, bytes, reason) in [
+        (VERSIONS_URL, b"<?php".to_vec(), "hash mismatch"),
+        (VERSIONS_URL, large, "exceeds 1 MiB"),
+        (SHELL_URL, dev_zip(), "hash mismatch"),
+        (ONE_URL, outside, "outside of its package"),
+    ] {
+        let error = dirs.realize(&drv, &inputs, |requested| {
+            if requested == url {
+                Ok(Cursor::new(bytes.clone()))
+            } else {
+                vendor_get(requested)
+            }
+        });
+        let error = error.unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
+fn fails_closed_on_unsupported_vendor_derivations() {
+    let dirs = Dirs::new();
+    let files = [("composer.json", PROJECT), ("composer.lock", VENDOR_LOCK)];
+    let inputs = dirs.source(&files, None);
+    let drv = vendor(vendor_hash(false));
+    let composer1 = VENDOR_TOOLS.replace("composer-2.8.11", "composer-1.10.27");
+    for (key, value, reason) in [
+        ("postInstall", "touch $out/x", "postInstall is unsupported"),
+        ("buildPhase", "composer install", "buildPhase"),
+        ("dontCheckForBrokenSymlinks", "", "requires dontCheckFor"),
+        ("nativeBuildInputs", &composer1, "requires a release of"),
+        ("version", "dev-main", "has version \"dev-main\""),
+    ] {
+        let mut drv = drv.clone();
+        drv["env"][key] = json!(value);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+            "{key}: {error}"
+        );
+    }
+}
+
+#[test]
+fn fails_closed_on_projects_that_composer_installs_otherwise() {
+    let drv = vendor(vendor_hash(false));
+    let mut plugins = drv.clone();
+    plugins["env"]["composerNoPlugins"] = json!("");
+    let mut scripts = drv.clone();
+    scripts["env"]["composerNoScripts"] = json!("");
+    let kind = r#""type": "metapackage""#;
+    for (drv, from, to, reason) in [
+        (
+            &drv,
+            r#""type": "project""#,
+            r#""config": {"vendor-dir": "lib"}"#,
+            "another vendor-dir",
+        ),
+        (
+            &drv,
+            r#""type": "project""#,
+            r#""extra": {"installer-paths": {"a": []}}"#,
+            "installer-paths",
+        ),
+        (
+            &scripts,
+            r#""type": "project""#,
+            r#""scripts": {"post-install-cmd": "x"}"#,
+            "without composerNoScripts",
+        ),
+        (
+            &plugins,
+            r#""type": "Library""#,
+            r#""type": "composer-plugin""#,
+            "without composerNoPlugins",
+        ),
+        (
+            &drv,
+            "1.0.0-beta.2",
+            "dev-main",
+            "has version \"dev-main\" of acme/meta",
+        ),
+        (
+            &drv,
+            kind,
+            r#""type": "metapackage", "target-dir": "x""#,
+            "has a target-dir of acme/meta",
+        ),
+        (
+            &drv,
+            kind,
+            r#""type": "metapackage", "time": "2024-01-02""#,
+            "has an unusual time of acme/meta",
+        ),
+        (
+            &drv,
+            kind,
+            r#""type": "metapackage", "extra": 1.5"#,
+            "without fractions",
+        ),
+        (
+            &drv,
+            r#""aliases": []"#,
+            r#""aliases": [{}]"#,
+            "has aliases",
+        ),
+    ] {
+        assert!(
+            PROJECT.contains(from) || VENDOR_LOCK.contains(from),
+            "{from}"
+        );
+        let dirs = Dirs::new();
+        let project = PROJECT.replacen(from, to, 1);
+        let lock = VENDOR_LOCK.replacen(from, to, 1);
+        let files = [("composer.json", &*project), ("composer.lock", &*lock)];
+        let inputs = dirs.source(&files, None);
+        let error = dirs.realize(drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+    for (files, reason) in [
+        (
+            &[("composer.lock", VENDOR_LOCK)][..],
+            "src has no composer.json",
+        ),
+        (
+            &[
+                ("composer.json", PROJECT),
+                ("composer.lock", VENDOR_LOCK),
+                ("vendor", ""),
+            ],
+            "already has a vendor directory",
+        ),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(files, None);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}

@@ -22,10 +22,12 @@ use std::path::{Path, PathBuf};
 
 mod cargo_vendor;
 mod composer_deps;
+mod composer_vendor;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
 mod nupkg;
+mod php;
 mod pnpm_deps;
 mod pypi;
 mod tar;
@@ -35,6 +37,7 @@ mod yaml;
 mod yarn_deps;
 use cargo_vendor::CargoVendorStaging;
 use composer_deps::ComposerDeps;
+use composer_vendor::ComposerVendor;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
@@ -221,6 +224,8 @@ enum Kind {
     YarnDeps(YarnDeps),
     /// nixpkgs `mkComposerRepository` package repository.
     ComposerDeps(ComposerDeps),
+    /// nixpkgs `mkComposerVendor` vendor directory.
+    ComposerVendor(Box<ComposerVendor>),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -235,6 +240,7 @@ impl Kind {
             Kind::PnpmDeps(deps) => vec![&deps.src],
             Kind::YarnDeps(deps) => deps.sources(),
             Kind::ComposerDeps(deps) => deps.sources(),
+            Kind::ComposerVendor(vendor) => vendor.sources(),
             _ => Vec::new(),
         }
     }
@@ -887,6 +893,9 @@ impl Fixed {
                 Kind::ComposerDeps(deps) => {
                     composer_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
+                Kind::ComposerVendor(vendor) => {
+                    composer_vendor::realize(&self.drv, vendor, pool, &path, upstream)?;
+                }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
@@ -1164,7 +1173,8 @@ impl Fixed {
             | Kind::NpmDeps(_)
             | Kind::PnpmDeps(_)
             | Kind::YarnDeps(_)
-            | Kind::ComposerDeps(_) => {
+            | Kind::ComposerDeps(_)
+            | Kind::ComposerVendor(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -2062,6 +2072,7 @@ fn dependencies(
         pnpm_deps::recipe,
         yarn_deps::recipe,
         composer_deps::recipe,
+        composer_vendor::recipe,
     ]
     .into_iter()
     .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))
