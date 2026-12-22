@@ -198,10 +198,10 @@ fn bytecode(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
         .ok_or_else(malformed)?;
     // Read the table twice rather than keep it: it can be most of the file.
     let sections = || {
-        bytes[table..count_at].chunks_exact(8).map(|entry| {
-            let (name, len) = entry.split_at(4);
-            (name, u32::from_be_bytes(len.try_into().unwrap()) as usize)
-        })
+        let (entries, _) = bytes[table..count_at].as_chunks::<8>();
+        entries
+            .iter()
+            .map(|[a, b, c, d, len @ ..]| ([*a, *b, *c, *d], u32::from_be_bytes(*len) as usize))
     };
     let total = sections()
         .try_fold(0usize, |total, (_, len)| total.checked_add(len))
@@ -214,7 +214,7 @@ fn bytecode(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
     walk.at = start;
     for (name, len) in sections() {
         let end = walk.at + len;
-        match name {
+        match &name {
             // The directories of shared libraries, each ended by a NUL.
             b"DLPT" => {
                 let list = walk.take(len)?;
