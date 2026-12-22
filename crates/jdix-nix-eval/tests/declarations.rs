@@ -314,7 +314,7 @@ fn a_url_and_a_follows_declaration_are_not_interchangeable() {
 }
 
 #[test]
-fn an_https_archive_still_requires_a_parent_follows_override() {
+fn an_https_archive_needs_a_matching_tarball_lock() {
     let lock = lock();
     let url = "https://example.org/helpers.tar.zst";
     let source = flake(&format!(r#"lib.url = "{url}";"#));
@@ -327,11 +327,15 @@ fn an_https_archive_still_requires_a_parent_follows_override() {
     let pin = &mut tarball_lock["nodes"]["helpers_2"];
     let hash = pin["locked"]["narHash"].clone();
     pin["original"] = json!({"type": "tarball", "url": url});
-    pin["locked"] = json!({"type": "tarball", "url": url, "narHash": hash});
+    // The lock can repeat a plain URL, but not one with a query.
+    let queried = format!("{url}?x=1");
+    pin["locked"] = json!({"type": "tarball", "url": queried, "narHash": hash});
     assert_eq!(
         reconcile(&source, &tarball_lock.to_string()),
         Err(Error::UnsupportedSource("helpers_2".into()))
     );
+    tarball_lock["nodes"]["helpers_2"]["locked"]["url"] = json!(url);
+    reconcile(&source, &tarball_lock.to_string()).unwrap();
 }
 
 #[test]

@@ -153,9 +153,92 @@ fn the_declaration_must_match_the_locked_original() {
         r#"{{ inputs.lib = {{ url = "{BRANCH}"; flake = false; }}; outputs = {{ self, lib }}: {{}}; }}"#
     );
     assert!(reconcile(&flake, &lock(extra, locked(LINK))).is_err());
-    // A lock that repeats the declared URL has no immutable link.
-    assert!(check(BRANCH, BRANCH, locked(BRANCH)).is_err());
+    // A lock that repeats the declared URL repeats it without a query.
     assert!(check(BRANCH, BRANCH, locked(&format!("{BRANCH}?rev={REV}"))).is_err());
+}
+
+// Without a link, Nix locks the declared URL itself.
+#[test]
+fn a_lock_can_repeat_the_declared_url() {
+    let github = "https://github.com/demo/lib/archive";
+    for url in [
+        BRANCH.to_owned(),
+        BRANCH.replace(".tar.gz", ".tgz"),
+        BRANCH.replace(".tar.gz", ".tar.xz"),
+        format!("{github}/2026-01-19.tar.gz"),
+        format!("{github}/main.tar.gz"),
+        format!("{github}/refs/tags/v1.0.0.tar.gz"),
+        "https://github.com/demo/lib/releases/download/v1/lib.tar.xz".into(),
+    ] {
+        let pin = json!({"type":"tarball","url":url,"narHash":HASH,"lastModified":7});
+        let mut undated = pin.clone();
+        undated.as_object_mut().unwrap().remove("lastModified");
+        for pin in [&pin, &undated] {
+            check(&url, &url, pin.clone()).unwrap_or_else(|err| panic!("{url}: {err}"));
+        }
+        let text = lock(json!({"type":"tarball","url":url}), pin.clone());
+        let flake = format!(
+            r#"{{ inputs.lib = {{ url = "{url}"; flake = false; }}; outputs = {{ self, lib }}: {{}}; }}"#
+        );
+        let graph = reconcile(&flake, &text).unwrap();
+        let source = graph.nodes["src"].source.as_ref().unwrap();
+        // A tag or branch in the URL is not a revision.
+        assert_eq!((source.forge, &*source.rev), (Forge::Tarball, ""));
+        assert_eq!(
+            fetch_pins(&text).unwrap()["src"].location,
+            Location::Tarball { url: url.clone() }
+        );
+
+        let mut unpinned = pin.clone();
+        unpinned.as_object_mut().unwrap().remove("narHash");
+        assert!(matches!(
+            check(&url, &url, unpinned),
+            Err(Error::Unlocked(id)) if id == "src"
+        ));
+        let mut bad = pin.clone();
+        bad["narHash"] = json!("bad");
+        assert!(check(&url, &url, bad).is_err(), "{url}");
+        let other = url.replace("lib", "other");
+        assert!(check(&other, &url, pin.clone()).is_err(), "{url}");
+        assert!(check(&url, &other, pin).is_err(), "{url}");
+    }
+    // A server can also declare the URL itself immutable and name a revision.
+    check(BRANCH, BRANCH, locked(BRANCH)).unwrap();
+}
+
+#[test]
+fn a_repeated_url_keeps_the_strict_shapes() {
+    let github = "https://github.com/demo/lib/archive/v1.tar.gz";
+    for url in [
+        BRANCH.replace("https", "http"),
+        BRANCH.replace("https://", "https://user@"),
+        BRANCH.replace(".org", ".org:8443"),
+        BRANCH.replace("/demo", "/.."),
+        BRANCH.replace("demo", "de%6Do"),
+        format!("{BRANCH}?x=1"),
+        format!("{BRANCH}?dir=sub"),
+        github.replace("https", "http"),
+        github.replace("demo", ".."),
+        github.replace("demo", "de%6Do"),
+        github.replace("github.com", "github.com:443"),
+        github.replace("github.com", "user@github.com"),
+        format!("{github}?x=1"),
+        github.replace("v1", &"0".repeat(40)),
+        "https://flakehub.com/f/demo/lib/0.1.tar.gz".into(),
+        "https://api.flakehub.com/f/demo/lib/0.1.tar.gz".into(),
+        "https://releases.nixos.org/demo/lib.tar.xz".into(),
+        "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz".into(),
+        "https://nixos.org/channels/nixos-unstable/nixexprs.tar.xz".into(),
+    ] {
+        let pin = json!({"type":"tarball","url":url,"narHash":HASH});
+        assert!(check(&url, &url, pin).is_err(), "{url}");
+    }
+    // GitHub names no revision for a tag or branch archive.
+    assert!(check(github, github, locked(github)).is_err());
+    let mut counted = locked(github);
+    counted.as_object_mut().unwrap().remove("rev");
+    counted["revCount"] = json!(9);
+    assert!(check(github, github, counted).is_err());
 }
 
 #[test]

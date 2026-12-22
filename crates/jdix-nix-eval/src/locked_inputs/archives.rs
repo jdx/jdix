@@ -91,8 +91,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     };
     let url = text("url")?;
     let (forge, owner, repo, rev, last_modified, rev_count) =
-        if let Some(path) = url.strip_prefix(GH) {
-            let (owner, repo, rev) = github(path).ok_or_else(unsupported)?;
+        if let Some((owner, repo, rev)) = url.strip_prefix(GH).and_then(github) {
             let last_modified = match attrs.get("lastModified") {
                 Some(_) => Some(number("lastModified")?),
                 None => None,
@@ -150,6 +149,22 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
 /// A plain HTTPS archive URL on a host without rules of its own. Nix records
 /// such a path as it is declared, but re-encodes other characters.
 fn plain_archive(url: &str) -> bool {
+    !OWN_RULES.iter().any(|host| on_host(url, host)) && plain_https(url)
+}
+
+/// An archive whose lock repeats its declared URL. GitHub offers no immutable
+/// link, so its other archives, such as those of a tag, are locked this way.
+fn static_archive(url: &str) -> bool {
+    plain_archive(url) || url.starts_with(GH) && plain_https(url)
+}
+
+fn on_host(url: &str, host: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        == Some(host)
+}
+
+fn plain_https(url: &str) -> bool {
     let Some((host, path)) = url
         .strip_prefix("https://")
         .and_then(|rest| rest.split_once('/'))
@@ -158,16 +173,16 @@ fn plain_archive(url: &str) -> bool {
     };
     fetch::https_url(url)
         && fetch::hostname(host)
-        && !OWN_RULES.contains(&host)
         && path
             .split('/')
             .all(|part| component(part) || part.strip_prefix('~').is_some_and(component))
 }
 
 /// The immutable link that a server gave for a movable archive, from Nix's
-/// Lockable HTTP Tarball Protocol. The server chooses the link, so its host and
-/// path need not resemble the declared URL. Only `narHash` pins the contents:
-/// `rev` and `revCount` are the server's claims, which Nix does not check.
+/// Lockable HTTP Tarball Protocol, or the declared URL itself when the server
+/// gave none. The server chooses the link, so its host and path need not
+/// resemble the declared URL. Only `narHash` pins the contents: `rev` and
+/// `revCount` are the server's claims, which Nix does not check.
 fn linked(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     let unsupported = || Error::UnsupportedSource(id.into());
     let invalid = || Error::InvalidSource(id.into());
@@ -195,7 +210,14 @@ fn linked(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         Some((address, query)) => (address, Some(query)),
         None => (url, None),
     };
-    if !plain_archive(address) || !fetch::https_url(url) {
+    if !static_archive(address) || !fetch::https_url(url) {
+        return Err(unsupported());
+    }
+    // GitHub names no revision for these, so a lock that claims one is not
+    // Nix's. An archive of a full commit has its own rule in `source`.
+    if url.starts_with(GH)
+        && (query.is_some() || attrs.contains_key("rev") || attrs.contains_key("revCount"))
+    {
         return Err(unsupported());
     }
     if !attrs.contains_key("narHash") {
@@ -271,13 +293,16 @@ pub(super) fn declaration(
                     return Ok(expected);
                 }
             }
-            // Without a link, the lock repeats the declared URL. That is not
-            // immutable, and Nix refuses it once the server offers a link.
+            // Without a link, the lock repeats the declared URL exactly, and
+            // only `narHash` pins the contents. Any other locked URL is a link.
             (Forge::Tarball, Some("tarball")) => {
                 let locked = source.repo.split('?').next().unwrap_or_default();
                 if let Some(url) = text("url")
-                    && plain_archive(url)
-                    && url != locked
+                    && if url == locked {
+                        source.repo == url && static_archive(url)
+                    } else {
+                        plain_archive(url) && plain_archive(locked)
+                    }
                 {
                     return Ok(url.into());
                 }
