@@ -482,6 +482,23 @@ fn fails_closed_on_unsupported_derivations() {
 }
 
 #[test]
+fn nested_env_replaces_a_structured_attribute() {
+    let files = expected();
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&[("package-lock.json", &lock())]);
+    let drv = structured(deps(&files, &format!("{STORE}{SRC}"), json!({})));
+    for (key, value) in [("postPatch", "rm package-lock.json"), ("dontUnpack", "1")] {
+        let mut drv = drv.clone();
+        // nixpkgs' setup script exports the nested one last.
+        drv["structuredAttrs"][key] = json!("");
+        drv["structuredAttrs"]["env"][key] = json!(value);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = format!("{key} is unsupported");
+        assert!(error.to_string().contains(&reason), "{error}");
+    }
+}
+
+#[test]
 fn fails_closed_on_unsupported_lockfiles() {
     let files = expected();
     let src = format!("{STORE}{SRC}");
