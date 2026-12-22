@@ -2467,34 +2467,70 @@ fi
     );
 }
 
-/// A ZIP archive of stored entries with extra fields, data descriptors and entry
-/// comments. The checksums are made up.
-fn stored_zip(entries: &[(&str, &[u8])], comment: &[u8]) -> Vec<u8> {
-    let (mut out, mut central) = (Vec::new(), Vec::new());
+/// How the writer of a ZIP archive stores the checksum and sizes of an entry.
+#[derive(Clone, Copy)]
+enum Sums {
+    /// In the local header.
+    Local,
+    /// In a data descriptor after the content.
+    Descriptor,
+    /// In a data descriptor that has no signature.
+    BareDescriptor,
+    /// In the local header, with the sizes in a ZIP64 extra field.
+    Zip64,
+}
+
+/// A ZIP archive of stored entries with extra fields and entry comments, whose
+/// central headers are in the order of the indices `order`. The checksums are
+/// made up.
+fn stored_zip(entries: &[(&str, &[u8])], sums: Sums, order: &[usize], comment: &[u8]) -> Vec<u8> {
+    let (mut out, mut headers) = (Vec::new(), Vec::new());
     for (name, body) in entries {
         let offset = out.len() as u32;
         let len = (body.len() as u32).to_le_bytes();
-        let mut fields = vec![20, 0, 8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
-        fields.extend(len);
-        fields.extend(len);
-        fields.extend((name.len() as u16).to_le_bytes());
+        let known = [&[5, 6, 7, 8][..], &len, &len].concat();
+        let descriptor = matches!(sums, Sums::Descriptor | Sums::BareDescriptor);
+        // The version needed, the flags (UTF-8 names), the method and the time.
+        let fields = [20, 0, if descriptor { 8 } else { 0 }, 8, 0, 0, 1, 2, 3, 4];
+        let name_len = (name.len() as u16).to_le_bytes();
+        let mut extra = b"\xfe\xca\0\0".to_vec();
         out.extend(b"PK\x03\x04");
-        out.extend(&fields);
-        out.extend([4, 0]);
+        out.extend(fields);
+        match sums {
+            Sums::Local => out.extend(&known),
+            Sums::Descriptor | Sums::BareDescriptor => out.extend([0; 12]),
+            Sums::Zip64 => {
+                out.extend(&known[..4]);
+                out.extend([0xff; 8]);
+                extra.extend([1, 0, 16, 0]);
+                for _ in 0..2 {
+                    extra.extend((body.len() as u64).to_le_bytes());
+                }
+            }
+        }
+        out.extend(name_len);
+        out.extend((extra.len() as u16).to_le_bytes());
         out.extend(name.as_bytes());
-        out.extend(b"\xfe\xca\0\0");
+        out.extend(extra);
         out.extend(*body);
-        out.extend(b"PK\x07\x08\x05\x06\x07\x08");
-        out.extend(len);
-        out.extend(len);
-        central.extend(b"PK\x01\x02\x2d\x03");
-        central.extend(&fields);
+        if matches!(sums, Sums::Descriptor) {
+            out.extend(b"PK\x07\x08");
+        }
+        if descriptor {
+            out.extend(&known);
+        }
+        let mut header = b"PK\x01\x02\x2d\x03".to_vec();
+        header.extend(fields);
+        header.extend(known);
+        header.extend(name_len);
         // No extra field, a comment, and the external attributes.
-        central.extend([0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xa4, 0x81]);
-        central.extend(offset.to_le_bytes());
-        central.extend(name.as_bytes());
-        central.extend(b"!");
+        header.extend([0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xa4, 0x81]);
+        header.extend(offset.to_le_bytes());
+        header.extend(name.as_bytes());
+        header.extend(b"!");
+        headers.push(header);
     }
+    let central: Vec<u8> = order.iter().flat_map(|&i| headers[i].clone()).collect();
     let count = (entries.len() as u16).to_le_bytes();
     let start = out.len() as u32;
     let size = central.len() as u32;
@@ -2509,75 +2545,89 @@ fn stored_zip(entries: &[(&str, &[u8])], comment: &[u8]) -> Vec<u8> {
     out
 }
 
+const NUPKG_SCRIPT: &str = "mv $downloadedFile file.zip\n/nix/store/11111111111111111111111111111111-zip-3.0/bin/zip -d file.zip \".signature.p7s\"\nmv file.zip $out\n";
+const SIGN: (&str, &[u8]) = (".signature.p7s", b"signature");
+const ONE: (&str, &[u8]) = ("Demo.nuspec", b"<package/>");
+const TWO: (&str, &[u8]) = ("lib/Demo.dll", b"PK\x03\x04 is not a header here");
+
+/// What `fetchNupkg` with this `postFetch` makes of the downloaded `body`.
+fn fetch_nupkg(
+    body: &[u8],
+    script: &str,
+    hash: FixedHash,
+    temp: bool,
+) -> Result<Vec<u8>, BuildError> {
+    const URL: &str = "https://nuget.invalid/api/v2/package/Demo/1.0.0";
+    let (mut doc, path) = hello(&[URL], hash);
+    let attrs = &mut doc["derivations"][HELLO_DRV]["structuredAttrs"];
+    attrs["postFetch"] = json!(script);
+    attrs["downloadToTemp"] = json!(temp);
+    attrs["outputHashMode"] = json!(match hash {
+        FixedHash::Flat(_) => "flat",
+        _ => "recursive",
+    });
+    let s = scratch();
+    let server = Server::new(&[(URL, body)]);
+    let result = plan(&doc, HELLO_DRV, &s, &StoreInputs::default()).and_then(|graph| {
+        graph.execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+    });
+    match result {
+        Ok(mut outputs) => {
+            let output = outputs.remove("out").unwrap();
+            assert_eq!(output.object.store_path, path);
+            assert_eq!(mode(&output.object.path), 0o444);
+            Ok(fs::read(&output.object.path).unwrap())
+        }
+        Err(error) => {
+            assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
+            Err(error)
+        }
+    }
+}
+
 #[test]
 fn fetch_nupkg_removes_only_the_signature() {
-    const URL: &str = "https://nuget.invalid/api/v2/package/Demo/1.0.0";
-    const SCRIPT: &str = "mv $downloadedFile file.zip\n/nix/store/11111111111111111111111111111111-zip-3.0/bin/zip -d file.zip \".signature.p7s\"\nmv file.zip $out\n";
-    let sign: (&str, &[u8]) = (".signature.p7s", b"signature");
-    let one: (&str, &[u8]) = ("Demo.nuspec", b"<package/>");
-    let two: (&str, &[u8]) = ("lib/Demo.dll", b"PK\x03\x04 is not a header here");
-    let unsigned = stored_zip(&[one, two], b"");
-    let fetch = |body: &[u8], script: &str, hash: FixedHash, temp: bool| {
-        let (mut doc, path) = hello(&[URL], hash);
-        let attrs = &mut doc["derivations"][HELLO_DRV]["structuredAttrs"];
-        attrs["postFetch"] = json!(script);
-        attrs["downloadToTemp"] = json!(temp);
-        attrs["outputHashMode"] = json!(match hash {
-            FixedHash::Flat(_) => "flat",
-            _ => "recursive",
-        });
-        let s = scratch();
-        let server = Server::new(&[(URL, body)]);
-        let result = plan(&doc, HELLO_DRV, &s, &StoreInputs::default()).and_then(|graph| {
-            graph.execute_trusted_with_fetcher(
-                &mut BuildCache::default(),
-                &mut Fetcher::new(|url: &str| server.get(url)),
-            )
-        });
-        match result {
-            Ok(mut outputs) => {
-                let output = outputs.remove("out").unwrap();
-                assert_eq!(output.object.store_path, path);
-                assert_eq!(mode(&output.object.path), 0o444);
-                Ok(fs::read(&output.object.path).unwrap())
-            }
-            Err(error) => {
-                assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
-                Err(error)
-            }
-        }
+    let zip = |entries: &[(&str, &[u8])], comment: &[u8]| {
+        let order: Vec<_> = (0..entries.len()).collect();
+        stored_zip(entries, Sums::Local, &order, comment)
     };
+    let unsigned = zip(&[ONE, TWO], b"");
     let hash = FixedHash::Flat(sha256(&unsigned));
 
     // The position of the signature does not matter.
-    for entries in [[one, two, sign], [sign, one, two], [one, sign, two]] {
-        let signed = stored_zip(&entries, b"");
-        assert_eq!(fetch(&signed, SCRIPT, hash, true).unwrap(), unsigned);
+    for entries in [[ONE, TWO, SIGN], [SIGN, ONE, TWO], [ONE, SIGN, TWO]] {
+        let signed = zip(&entries, b"");
+        assert_eq!(
+            fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
     }
 
     // `zip -d` fails when it has nothing to remove. Archives that it could
     // rewrite in another way, and damaged ones, fail before the hash check.
-    let signed = stored_zip(&[one, two, sign], b"");
+    let signed = zip(&[ONE, TWO, SIGN], b"");
     let mut wrong_count = signed.clone();
     let at = wrong_count.len() - 14;
     wrong_count[at] = 2;
     wrong_count[at + 2] = 2;
     let mut wrong_offset = signed.clone();
-    let at = wrong_offset.len() - 22 - (47 + sign.0.len()) + 42;
+    let at = wrong_offset.len() - 22 - (47 + SIGN.0.len()) + 42;
     wrong_offset[at] ^= 1;
     let mut wrong_name = signed.clone();
     wrong_name[30] ^= 1;
+    let mut encrypted = signed.clone();
+    encrypted[6] |= 1;
+    let start = signed.len() - 22 - 3 * 47 - ONE.0.len() - TWO.0.len() - SIGN.0.len();
+    let mut too_long = signed.clone();
+    too_long[start + 21] = 1;
     for (body, reason) in [
         (unsigned.clone(), "no signature"),
-        (stored_zip(&[sign], b""), "unsupported NuGet package"),
-        (
-            stored_zip(&[sign, one, sign], b""),
-            "unsupported NuGet package",
-        ),
-        (
-            stored_zip(&[one, sign], b"note"),
-            "unsupported NuGet package",
-        ),
+        (zip(&[SIGN], b""), "unsupported NuGet package"),
+        (zip(&[SIGN, ONE, SIGN], b""), "unsupported NuGet package"),
+        (zip(&[ONE, SIGN], b"note"), "unsupported NuGet package"),
         (
             signed[..signed.len() - 1].to_vec(),
             "unsupported NuGet package",
@@ -2589,10 +2639,12 @@ fn fetch_nupkg_removes_only_the_signature() {
         (wrong_count, "unsupported NuGet package"),
         (wrong_offset, "unsupported NuGet package"),
         (wrong_name, "unsupported NuGet package"),
+        (encrypted, "unsupported NuGet package"),
+        (too_long, "unsupported NuGet package"),
         (b"PK".to_vec(), "unsupported NuGet package"),
-        (stored_zip(&[one, sign], b""), "hash mismatch"),
+        (zip(&[ONE, SIGN], b""), "hash mismatch"),
     ] {
-        let error = fetch(&body, SCRIPT, hash, true).unwrap_err();
+        let error = fetch_nupkg(&body, NUPKG_SCRIPT, hash, true).unwrap_err();
         assert!(
             matches!(&error, BuildError::Fixed { reason: found, .. } if found.contains(reason)),
             "{reason}: {error}"
@@ -2602,18 +2654,56 @@ fn fetch_nupkg_removes_only_the_signature() {
     // Any other script, and nixpkgs' script in another setting, is rejected.
     let recursive = FixedHash::Nar(sha256(&file_nar(&unsigned, false)));
     for (script, hash, temp) in [
-        (format!("{SCRIPT}rm $out\n"), hash, true),
-        (SCRIPT.replace(".signature.p7s", "lib/*"), hash, true),
-        (SCRIPT.replace("/nix/store/", "/tmp/"), hash, true),
-        (SCRIPT.into(), hash, false),
-        (SCRIPT.into(), recursive, true),
+        (format!("{NUPKG_SCRIPT}rm $out\n"), hash, true),
+        (NUPKG_SCRIPT.replace(".signature.p7s", "lib/*"), hash, true),
+        (NUPKG_SCRIPT.replace("/nix/store/", "/tmp/"), hash, true),
+        (NUPKG_SCRIPT.into(), hash, false),
+        (NUPKG_SCRIPT.into(), recursive, true),
     ] {
-        let error = fetch(&signed, &script, hash, temp).unwrap_err();
+        let error = fetch_nupkg(&signed, &script, hash, temp).unwrap_err();
         assert!(
             matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
             "{error}"
         );
     }
+}
+
+#[test]
+fn fetch_nupkg_moves_data_descriptors_to_local_headers() {
+    let order = [0, 1, 2];
+    let unsigned = stored_zip(&[ONE, TWO], Sums::Local, &[0, 1], b"");
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    for sums in [Sums::Descriptor, Sums::BareDescriptor] {
+        let signed = stored_zip(&[ONE, TWO, SIGN], sums, &order, b"");
+        assert_eq!(
+            fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
+    }
+}
+
+#[test]
+fn fetch_nupkg_writes_entries_in_central_directory_order() {
+    let unsigned = stored_zip(&[ONE, TWO], Sums::Local, &[0, 1], b"");
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    for (entries, order) in [([TWO, ONE, SIGN], [2, 1, 0]), ([TWO, SIGN, ONE], [2, 0, 1])] {
+        let signed = stored_zip(&entries, Sums::Local, &order, b"");
+        assert_eq!(
+            fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
+    }
+}
+
+#[test]
+fn fetch_nupkg_rejects_zip64_sizes_in_local_headers() {
+    let signed = stored_zip(&[ONE, TWO, SIGN], Sums::Zip64, &[0, 1, 2], b"");
+    let hash = FixedHash::Flat(sha256(&signed));
+    let error = fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("unsupported NuGet package")),
+        "{error}"
+    );
 }
 
 #[test]

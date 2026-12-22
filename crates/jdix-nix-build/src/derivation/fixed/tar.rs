@@ -7,6 +7,8 @@ use std::path::Path;
 
 /// Entries of one archive.
 const MAX_FILES: usize = 100_000;
+/// The names of one archive's entries, which are held in memory.
+pub(super) const MAX_NAMES: usize = 32 << 20;
 /// A text file or a tar header's extension, which are held in memory.
 pub(super) const MAX_TEXT: u64 = 16 << 20;
 
@@ -49,28 +51,47 @@ pub(super) enum TarKind {
     Directory,
 }
 
-/// A file, a link or a directory of a tar archive.
+/// A file, a link or a directory of a tar archive. Fields of its header are only
+/// read on request, because a member that does not use one may have anything in it.
 pub(super) struct TarMember {
     pub(super) kind: TarKind,
     /// The name from an extension, which counts instead of the header's.
     pub(super) extended_name: Option<String>,
-    /// The name in the header, and what goes before it.
-    pub(super) name: String,
-    pub(super) prefix: String,
-    /// The target of a link.
-    pub(super) link: String,
-    /// The mode field as written, which may include the file type.
-    pub(super) mode: u32,
+    extended_link: Option<String>,
+    header: [u8; 512],
     /// Where the contents are.
     pub(super) offset: u64,
     pub(super) size: u64,
 }
 
+impl TarMember {
+    /// What goes before the name in the header, and that name.
+    pub(super) fn header_name(&self) -> io::Result<(&str, &str)> {
+        Ok((field(&self.header[345..500])?, field(&self.header[..100])?))
+    }
+
+    /// The target of a link.
+    pub(super) fn link(&self) -> io::Result<&str> {
+        match &self.extended_link {
+            Some(link) => Ok(link),
+            None => field(&self.header[157..257]),
+        }
+    }
+
+    /// The mode field as written, which may include the file type.
+    pub(super) fn mode(&self) -> io::Result<u32> {
+        u32::try_from(octal(&self.header[100..108])?).map_err(|_| invalid("invalid tar mode"))
+    }
+}
+
 /// Visit the members of a tar archive of `len` bytes in order. `extended` maps a
 /// name from an extension, and without a result the extension does not count.
+/// A global extension with a key in `refused` is an error, and others do not
+/// count.
 pub(super) fn walk_tar(
     tar: &mut fs::File,
     len: u64,
+    refused: &[&str],
     extended: impl Fn(&str) -> Option<String>,
     mut visit: impl FnMut(TarMember) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -144,7 +165,7 @@ pub(super) fn walk_tar(
             b'g' => {
                 if pax_records(&extension()?)?
                     .iter()
-                    .any(|(key, _)| matches!(key.as_str(), "path" | "linkpath" | "size"))
+                    .any(|(key, _)| refused.contains(&key.as_str()))
                 {
                     return Err(invalid("unexpected global pax record"));
                 }
@@ -163,14 +184,9 @@ pub(super) fn walk_tar(
         visit(TarMember {
             kind,
             extended_name,
-            name: field(&header[..100])?,
-            prefix: field(&header[345..500])?,
-            link: match long_link.take() {
-                Some(link) => link,
-                None => field(&header[157..257])?,
-            },
-            mode: u32::try_from(octal(&header[100..108])?)
-                .map_err(|_| invalid("invalid tar mode"))?,
+            // Every member uses up a link target, even a file.
+            extended_link: long_link.take(),
+            header,
             offset,
             size,
         })?;
@@ -179,11 +195,9 @@ pub(super) fn walk_tar(
 }
 
 /// The text of a header field, which a NUL may end.
-fn field(bytes: &[u8]) -> io::Result<String> {
+fn field(bytes: &[u8]) -> io::Result<&str> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    std::str::from_utf8(&bytes[..end])
-        .map(str::to_owned)
-        .map_err(|_| invalid("tar entry name is not UTF-8"))
+    std::str::from_utf8(&bytes[..end]).map_err(|_| invalid("tar entry name is not UTF-8"))
 }
 
 /// An octal number, which spaces or NULs may precede and end.
@@ -219,4 +233,41 @@ fn pax_records(mut text: &str) -> io::Result<Vec<(String, String)>> {
         records.push((record.0.to_owned(), record.1.to_owned()));
     }
     Ok(records)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    /// A member with the bytes of its name, mode and link target, its type and
+    /// its contents.
+    pub(in super::super) type Raw<'a> = (&'a [u8], &'a [u8], &'a [u8], u8, &'a [u8]);
+
+    pub(in super::super) fn archive(members: &[Raw<'_>]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, mode, link, kind, contents) in members {
+            let mut header = [0; 512];
+            let mut put = |at: usize, bytes: &[u8]| {
+                header[at..at + bytes.len()].copy_from_slice(bytes);
+            };
+            put(0, name);
+            put(100, mode);
+            put(124, format!("{:011o}", contents.len()).as_bytes());
+            put(148, b"        ");
+            put(156, &[*kind]);
+            put(157, link);
+            let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+            header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            tar.extend(header);
+            tar.extend(*contents);
+            tar.resize(tar.len().next_multiple_of(512), 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        tar
+    }
+
+    /// One record of a pax header.
+    pub(in super::super) fn pax(key: &str, value: &str) -> Vec<u8> {
+        let rest = format!(" {key}={value}\n");
+        let digits = (1..).find(|digits| (rest.len() + digits).to_string().len() == *digits);
+        format!("{}{rest}", rest.len() + digits.unwrap()).into_bytes()
+    }
 }

@@ -438,10 +438,42 @@ fn rejects_archives_that_leave_their_directory() {
         (vec![("a/link", 0o120_777, "")], "invalid link"),
     ] {
         let error = dirs
-            .realize(&drv, &inputs, |_| Ok(Cursor::new(zip(&entries))))
+            .realize(&drv, &inputs, |url| match url {
+                ONE_URL => Ok(Cursor::new(zip(&entries))),
+                _ => get(url),
+            })
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{reason}: {error}");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+}
+
+/// Directories count like files, also those that only the path of a file names.
+#[test]
+fn bounds_the_directories_of_archives() {
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs(&lock(), None);
+    let drv = deps(repository(false));
+    for (files, depth, reason) in [
+        (1, 257, "more than 256 nested directories"),
+        (
+            10_000,
+            100,
+            "too many files and directories in the ZIP archives",
+        ),
+    ] {
+        let names: Vec<_> = (0..files)
+            .map(|file| format!("top/{file}/{}file", "d/".repeat(depth - 3)))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), 0o644, ""))
+            .collect();
+        let archive = zip(&entries);
+        let error = dirs
+            .realize(&drv, &inputs, |_| Ok(Cursor::new(archive.clone())))
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
     }
 }
 

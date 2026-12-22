@@ -220,8 +220,9 @@ impl BuildGraph {
         // Fixed outputs with the same name and hash have the same store path,
         // whatever their URLs. Realize each path once and let the other
         // derivations alias that node. Prefer a supported fetcher whose
-        // mirrors list, if any, is bound, other than a fallback, then any
-        // supported fetcher.
+        // mirrors list or src, if any, is available. As in a closure plan, take
+        // a direct fetcher over one that reads a lockfile from a src, and a
+        // fallback last.
         let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, recipe) in &drvs {
             if let Recipe::Fixed(fixed) = recipe {
@@ -247,12 +248,14 @@ impl BuildGraph {
                 matches!(&drvs[name], Recipe::Fixed(f)
                     if f.required_inputs().iter().all(|(input, _)| inputs.bindings.contains_key(input)))
             };
-            let fallback = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fallback());
+            let rank = |name: &&String| match &drvs[*name] {
+                Recipe::Fixed(fixed) => (fixed.fallback(), fixed.reads_src()),
+                Recipe::Build(_) => unreachable!("grouped as a fixed output"),
+            };
             let canonical = names
                 .iter()
                 .find(|n| preferred.contains(*n))
-                .or_else(|| names.iter().find(|n| ready(n) && !fallback(n)))
-                .or_else(|| names.iter().find(|n| ready(n)))
+                .or_else(|| names.iter().filter(|n| ready(n)).min_by_key(rank))
                 .or_else(|| names.iter().find(|n| bound(n)))
                 .unwrap_or(&names[0])
                 .clone();
@@ -377,6 +380,8 @@ impl BuildGraph {
         let mut visiting = BTreeSet::new();
         let mut complete = BTreeSet::new();
         let mut order = Vec::new();
+        // The sources of fixed outputs that are neither bound nor in the graph.
+        let mut unstaged = BTreeSet::new();
         // The kept outputs each node can hand its consumers: those in its
         // input closure, its own, and any a local dependency can hand it.
         // Only kept paths matter, which keeps these sets small.
@@ -434,7 +439,7 @@ impl BuildGraph {
                             .filter(|input| leaf_names.contains_key(input))
                             .cloned(),
                     );
-                    pending.push((name, true));
+                    pending.push((name.clone(), true));
                     for (input, expected) in fixed.required_inputs() {
                         if leaf_names.get(input).copied() == Some(expected) {
                             // Bound leaf input.
@@ -448,8 +453,16 @@ impl BuildGraph {
                                 reached_aliases.insert(alias);
                             }
                             pending.push((resolve(drv), false));
-                        } else {
+                        } else if leaf_names.contains_key(input)
+                            || matches!(input, Input::Output { drv, .. } if drvs.contains_key(&resolve(drv)))
+                        {
+                            return Err(Invalid(format!("unexpected graph input {input:?}")));
+                        } else if !fixed.reads_src() {
                             return Err(Invalid(format!("missing graph input {input:?}")));
+                        } else {
+                            // Only the native download reads a src, and fails
+                            // without it. The binary cache may have the output.
+                            unstaged.insert((name.clone(), input.clone()));
                         }
                     }
                     continue;
@@ -545,6 +558,7 @@ impl BuildGraph {
                     .required_inputs()
                     .into_iter()
                     .map(|(input, _)| input.clone())
+                    .filter(|input| !unstaged.contains(&(name.clone(), input.clone())))
                     .collect(),
             };
             let kept = kept.remove(&name).unwrap_or_default();

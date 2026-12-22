@@ -165,14 +165,18 @@ pub(super) fn realize(
     )?;
 
     let mut archives = Archives::new(out_path);
+    for package in &bound.packages {
+        if let Some(archive) = &package.archive {
+            archives.install(&context, archive, &vendor_dir.join(&package.name), upstream)?;
+        }
+    }
+    archives.finish(&context)?;
+    // A binary can be a link.
     for (package, entry) in bound.packages.iter().zip(&installed.packages) {
-        let Some(archive) = &package.archive else {
-            continue;
-        };
-        let path = vendor_dir.join(&package.name);
-        archives.install(&context, archive, &path, upstream)?;
-        for bin in &entry.binaries {
-            make_executable(&context, &path, bin)?;
+        if package.archive.is_some() {
+            for bin in &entry.binaries {
+                make_executable(&context, &vendor_dir.join(&package.name), bin)?;
+            }
         }
     }
     Ok(())

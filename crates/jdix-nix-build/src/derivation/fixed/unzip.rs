@@ -6,7 +6,7 @@ use super::tar::invalid;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zip::{
     CompressionMethod, ZipArchive,
     read::{ArchiveOffset, Config},
@@ -14,6 +14,10 @@ use zip::{
 
 /// Longest target of a symbolic link.
 const MAX_LINK: u64 = 4096;
+/// The paths and targets of all links of an output, which are kept in memory.
+const MAX_LINKS: usize = 32 << 20;
+/// Nested directories, which is also the limit for an output.
+const MAX_DEPTH: usize = 256;
 /// The end record without a comment.
 const END: usize = 22;
 
@@ -93,101 +97,241 @@ fn directory(
     Ok((entries, start))
 }
 
-/// Unpack `archive` as the new directory `dest`, and return the size of its
-/// files, which is an error above `limit`. If a single directory holds
-/// everything, its contents are unpacked instead.
-///
-/// Links are created after everything else, so no path leads through one.
-pub(super) fn unpack(archive: &Path, dest: &Path, limit: u64) -> io::Result<u64> {
-    let reader = BufReader::new(fs::File::open(archive)?);
-    let mut archive = open(reader, usize::from(u16::MAX), true)?;
-    let mut names = Vec::with_capacity(archive.len());
-    let mut tops = BTreeSet::new();
-    let mut files_on_top = false;
-    for index in 0..archive.len() {
-        let entry = archive.by_index_raw(index)?;
-        let name = std::str::from_utf8(entry.name_raw())
-            .ok()
-            .and_then(|name| name.strip_suffix('/').or(Some(name)))
-            .filter(|name| {
-                !name
-                    .split('/')
-                    .any(|part| matches!(part, "" | "." | "..") || part.contains(['\\', '\0']))
-            })
-            .ok_or_else(|| invalid("invalid path in a ZIP archive"))?
-            .to_owned();
-        files_on_top |= !name.contains('/') && !entry.is_dir();
-        tops.insert(name.split('/').next().unwrap_or_default().to_owned());
-        names.push(name);
+/// The number of files and directories that `names` make, or an error if one has
+/// too many parents.
+fn count_entries(names: &[String]) -> io::Result<usize> {
+    let mut paths: Vec<_> = names.iter().map(|name| name.split('/')).collect();
+    if paths.iter().any(|path| path.clone().count() > MAX_DEPTH) {
+        return Err(invalid(format!("more than {MAX_DEPTH} nested directories")));
     }
-    let strip = tops.len() == 1 && !files_on_top;
+    // Next to each other in this order are the paths with the most parents in
+    // common, so only the rest of a path is new.
+    paths.sort_unstable_by(|a, b| a.clone().cmp(b.clone()));
+    let mut count = 0;
+    let mut last = "".split('/');
+    for path in paths {
+        let known = path.clone().zip(last).take_while(|(a, b)| a == b).count();
+        count += path.clone().count() - known;
+        last = path;
+    }
+    Ok(count)
+}
 
-    // Two entries of one name, or a file where a directory has to be.
-    let conflict = |err: io::Error| match err.kind() {
+/// Unpacks the archives of one output, with common limits.
+///
+/// Nothing in the output may be a link before [Self::finish], so no path leads
+/// through one, also if the file system takes the directories of two archives
+/// for the same one because it ignores case.
+#[must_use]
+pub(super) struct Unpacker {
+    /// What the files may still add up to.
+    bytes: u64,
+    /// How many files and directories may still be created. Directories that
+    /// only the path of a file names count too.
+    entries: usize,
+    /// What the paths and targets of `links` may still add up to.
+    link_bytes: usize,
+    links: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl Unpacker {
+    pub(super) fn new(bytes: u64, entries: usize) -> Self {
+        Self {
+            bytes,
+            entries,
+            link_bytes: MAX_LINKS,
+            links: Vec::new(),
+        }
+    }
+
+    /// Create the links of all archives.
+    pub(super) fn finish(self) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        for (path, target) in self.links {
+            let target = std::ffi::OsStr::from_bytes(&target);
+            std::os::unix::fs::symlink(target, &path).map_err(|err| match err.kind() {
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory => invalid(format!(
+                    "conflicting paths in a ZIP archive: {}",
+                    path.display()
+                )),
+                _ => err,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Unpack `archive` as the new directory `dest`, except for its links. If a
+    /// single directory holds everything, its contents are unpacked instead.
+    pub(super) fn unpack(&mut self, archive: &Path, dest: &Path) -> io::Result<()> {
+        let reader = BufReader::new(fs::File::open(archive)?);
+        let mut archive = open(reader, usize::from(u16::MAX), true)?;
+        let mut names = Vec::with_capacity(archive.len());
+        let mut tops = BTreeSet::new();
+        let mut files_on_top = false;
+        for index in 0..archive.len() {
+            let entry = archive.by_index_raw(index)?;
+            let name = std::str::from_utf8(entry.name_raw())
+                .ok()
+                .and_then(|name| name.strip_suffix('/').or(Some(name)))
+                .filter(|name| {
+                    !name
+                        .split('/')
+                        .any(|part| matches!(part, "" | "." | "..") || part.contains(['\\', '\0']))
+                })
+                .ok_or_else(|| invalid("invalid path in a ZIP archive"))?
+                .to_owned();
+            files_on_top |= !name.contains('/') && !entry.is_dir();
+            tops.insert(name.split('/').next().unwrap_or_default().to_owned());
+            names.push(name);
+        }
+        let strip = tops.len() == 1 && !files_on_top;
+        // Before anything is created.
+        self.entries = self
+            .entries
+            .checked_sub(count_entries(&names)?)
+            .ok_or_else(|| invalid("too many files and directories in the ZIP archives"))?;
+
+        fs::create_dir(dest)?;
+        for (index, name) in names.iter().enumerate() {
+            let name = if strip {
+                match name.split_once('/') {
+                    Some((_, name)) => name,
+                    None => continue,
+                }
+            } else {
+                name
+            };
+            let path = dest.join(name);
+            let mut entry = archive.by_index(index)?;
+            if entry.is_dir() {
+                fs::create_dir_all(&path).map_err(conflict)?;
+                continue;
+            }
+            if !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            ) {
+                return Err(invalid("unsupported compression in a ZIP archive"));
+            }
+            let mode = entry.unix_mode().unwrap_or(0);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(conflict)?;
+            }
+            let size = entry.size();
+            self.bytes = self
+                .bytes
+                .checked_sub(size)
+                .ok_or_else(|| invalid("ZIP archive exceeds the unpacked size limit"))?;
+            let copied = match mode & 0o170_000 {
+                0 | 0o100_000 => {
+                    let mut file = fs::File::create_new(&path).map_err(conflict)?;
+                    let copied = io::copy(&mut entry.by_ref().take(size + 1), &mut file)?;
+                    drop(file);
+                    set_mode(&path, if mode & 0o100 == 0 { 0o444 } else { 0o555 })?;
+                    copied
+                }
+                0o120_000 if size <= MAX_LINK => {
+                    let mut target = Vec::new();
+                    let copied = entry.by_ref().take(size + 1).read_to_end(&mut target)?;
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(invalid("invalid link in a ZIP archive"));
+                    }
+                    self.link_bytes = self
+                        .link_bytes
+                        .checked_sub(path.as_os_str().len() + target.len())
+                        .ok_or_else(|| invalid("too many links in the ZIP archives"))?;
+                    self.links.push((path, target));
+                    copied as u64
+                }
+                _ => return Err(invalid("unsupported entry in a ZIP archive")),
+            };
+            if copied != size {
+                return Err(invalid("incorrect size of an entry in a ZIP archive"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Two entries of one name, or a file where a directory has to be.
+fn conflict(err: io::Error) -> io::Error {
+    match err.kind() {
         io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory => {
             invalid("conflicting paths in a ZIP archive")
         }
         _ => err,
-    };
-    fs::create_dir(dest)?;
-    let mut links = Vec::new();
-    let mut unpacked = 0;
-    for (index, name) in names.iter().enumerate() {
-        let name = if strip {
-            match name.split_once('/') {
-                Some((_, name)) => name,
-                None => continue,
-            }
-        } else {
-            name
-        };
-        let path = dest.join(name);
-        let mut entry = archive.by_index(index)?;
-        if entry.is_dir() {
-            fs::create_dir_all(&path).map_err(conflict)?;
-            continue;
-        }
-        if !matches!(
-            entry.compression(),
-            CompressionMethod::Stored | CompressionMethod::Deflated
-        ) {
-            return Err(invalid("unsupported compression in a ZIP archive"));
-        }
-        let mode = entry.unix_mode().unwrap_or(0);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(conflict)?;
-        }
-        let size = entry.size();
-        if size > limit - unpacked {
-            return Err(invalid("ZIP archive exceeds the unpacked size limit"));
-        }
-        unpacked += size;
-        let copied = match mode & 0o170_000 {
-            0 | 0o100_000 => {
-                let mut file = fs::File::create_new(&path).map_err(conflict)?;
-                let copied = io::copy(&mut entry.by_ref().take(size + 1), &mut file)?;
-                drop(file);
-                set_mode(&path, if mode & 0o100 == 0 { 0o444 } else { 0o555 })?;
-                copied
-            }
-            0o120_000 if size <= MAX_LINK => {
-                let mut target = Vec::new();
-                let copied = entry.by_ref().take(size + 1).read_to_end(&mut target)?;
-                links.push((path, target));
-                copied as u64
-            }
-            _ => return Err(invalid("unsupported entry in a ZIP archive")),
-        };
-        if copied != size {
-            return Err(invalid("incorrect size of an entry in a ZIP archive"));
-        }
     }
-    for (path, target) in links {
-        use std::os::unix::ffi::OsStrExt;
-        if target.is_empty() || target.contains(&0) {
-            return Err(invalid("invalid link in a ZIP archive"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn archives_share_their_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let mut zip = ZipWriter::new(fs::File::create(path("zip")).unwrap());
+        for name in ["top/a/b/one", "top/a/b/two", "top/a/three", "top/c"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"text").unwrap();
         }
-        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), path).map_err(conflict)?;
+        zip.add_directory("top/a", SimpleFileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+
+        // Four files, and the directories `top`, `a` and `b`.
+        let mut unpacker = Unpacker::new(39, 20);
+        unpacker.unpack(&path("zip"), &path("1")).unwrap();
+        assert_eq!((unpacker.bytes, unpacker.entries), (23, 13));
+        unpacker.unpack(&path("zip"), &path("2")).unwrap();
+        assert_eq!((unpacker.bytes, unpacker.entries), (7, 6));
+        let error = unpacker.unpack(&path("zip"), &path("3")).unwrap_err();
+        assert!(error.to_string().contains("too many files"), "{error}");
+        assert!(!path("3").exists());
+        unpacker.entries = 7;
+        let error = unpacker.unpack(&path("zip"), &path("3")).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
     }
-    Ok(unpacked)
+
+    /// A file system that ignores case can take the directories of two packages
+    /// for the same one.
+    #[test]
+    fn no_archive_is_unpacked_through_a_link_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::create_dir(path("outside")).unwrap();
+        let options = SimpleFileOptions::default();
+        let mut zip = ZipWriter::new(fs::File::create(path("links")).unwrap());
+        zip.start_file("file", options).unwrap();
+        zip.add_symlink("link", path("outside").to_str().unwrap(), options)
+            .unwrap();
+        zip.finish().unwrap();
+        let mut zip = ZipWriter::new(fs::File::create(path("files")).unwrap());
+        zip.start_file("evil", options).unwrap();
+        zip.finish().unwrap();
+
+        let mut unpacker = Unpacker::new(100, 100);
+        unpacker.unpack(&path("links"), &path("out")).unwrap();
+        fs::create_dir_all(path("out/link")).unwrap();
+        unpacker
+            .unpack(&path("files"), &path("out/link/nested"))
+            .unwrap();
+        let error = unpacker.finish().unwrap_err();
+        assert!(error.to_string().contains("conflicting paths"), "{error}");
+        assert_eq!(fs::read_dir(path("outside")).unwrap().count(), 0);
+
+        let mut unpacker = Unpacker::new(100, 100);
+        unpacker.unpack(&path("links"), &path("alone")).unwrap();
+        assert!(!path("alone/link").exists());
+        unpacker.finish().unwrap();
+        assert_eq!(fs::read_link(path("alone/link")).unwrap(), path("outside"));
+
+        let mut unpacker = Unpacker::new(100, 100);
+        unpacker.link_bytes = 10;
+        let error = unpacker.unpack(&path("links"), &path("many")).unwrap_err();
+        assert!(error.to_string().contains("too many links"), "{error}");
+    }
 }
