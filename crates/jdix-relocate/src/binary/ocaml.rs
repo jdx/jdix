@@ -208,12 +208,18 @@ fn bytecode(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
         .try_fold(0usize, |total, (_, len)| total.checked_add(len))
         .ok_or_else(malformed)?;
     let start = table.checked_sub(total).ok_or_else(malformed)?;
-    if !bytes[..start].ends_with(b"\n") || !is_relocatable_text(&bytes[..start]) {
+    // Before OCaml 5.3, `-use-runtime` puts all of the first line but its `#!`
+    // in a section. A section of that name anywhere else is no text.
+    let (runtime, header) = match sections().next() {
+        Some(([b'R', b'N', b'T', b'M'], len)) => (1, start + len),
+        _ => (0, start),
+    };
+    if !bytes[..header].ends_with(b"\n") || !is_relocatable_text(&bytes[..header]) {
         return Err(malformed());
     }
-    walk.strings.push(0..start);
-    walk.at = start;
-    for (name, len) in sections() {
+    walk.strings.push(0..header);
+    walk.at = header;
+    for (name, len) in sections().skip(runtime) {
         let end = walk.at + len;
         match &name {
             // The directories of shared libraries, each ended by a NUL.

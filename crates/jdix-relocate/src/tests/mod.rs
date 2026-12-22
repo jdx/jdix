@@ -20,6 +20,7 @@ mod large;
 mod link;
 mod nixpkgs;
 mod ocaml;
+mod phar;
 mod sealed;
 mod shell;
 #[cfg(target_os = "macos")]
