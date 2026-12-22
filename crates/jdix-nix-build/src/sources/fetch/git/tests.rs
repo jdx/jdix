@@ -10,7 +10,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, Cursor, Write};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod demand;
@@ -1030,10 +1030,21 @@ fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
     let sub_hash = sri(&expected_nar());
     let server = Server::new(sub.repo);
     let mut send = |request: &Request<'_>| server.respond(request);
-    let archive =
-        super::fetch_fixed(&mut send, URL, &rev_hex, false, &sub_hash, limits, drv).unwrap();
+    let archive = super::fetch_fixed(
+        &mut send,
+        URL,
+        &rev_hex,
+        false,
+        Some(&sub_hash),
+        limits,
+        drv,
+    )
+    .unwrap();
     assert_eq!(archive.nar().unwrap(), expected_nar());
-    let err = super::fetch_fixed(&mut send, URL, &rev_hex, true, &sub_hash, limits, drv)
+    // A commit ID alone identifies its tree.
+    let archive = super::fetch_fixed(&mut send, URL, &rev_hex, false, None, limits, drv).unwrap();
+    assert_eq!(archive.nar().unwrap(), expected_nar());
+    let err = super::fetch_fixed(&mut send, URL, &rev_hex, true, Some(&sub_hash), limits, drv)
         .err()
         .unwrap();
     assert!(
@@ -1067,13 +1078,21 @@ fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
     ] {
         let mut send = |request: &Request<'_>| server.respond(request);
         let archive =
-            super::fetch_fixed(&mut send, URL, rev, true, &pin_hash, limits, drv).unwrap();
+            super::fetch_fixed(&mut send, URL, rev, true, Some(&pin_hash), limits, drv).unwrap();
         assert_eq!(archive.nar().unwrap(), expected, "{rev}");
+    }
+
+    // A tag does not.
+    let mut unexpected = |_: &Request<'_>| -> io::Result<Cursor<Vec<u8>>> { panic!("request") };
+    for rev in ["v0.24.8", "refs/tags/v0.24.8"] {
+        let error = super::fetch_fixed(&mut unexpected, URL, rev, true, None, limits, drv);
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("is not a commit ID"), "{error}");
     }
 
     // Missing refs and NAR hash mismatches fail closed with BuildError::Fixed.
     let mut send = |request: &Request<'_>| server.respond(request);
-    let missing = super::fetch_fixed(&mut send, URL, "v9.9.9", true, &pin_hash, limits, drv)
+    let missing = super::fetch_fixed(&mut send, URL, "v9.9.9", true, Some(&pin_hash), limits, drv)
         .err()
         .unwrap();
     assert!(
@@ -1081,7 +1100,7 @@ fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
         "{missing}"
     );
     let wrong = sri(b"tampered");
-    let mismatch = super::fetch_fixed(&mut send, URL, "v0.24.8", true, &wrong, limits, drv)
+    let mismatch = super::fetch_fixed(&mut send, URL, "v0.24.8", true, Some(&wrong), limits, drv)
         .err()
         .unwrap();
     assert!(
@@ -1226,7 +1245,8 @@ fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
     let rev_hex = hex::encode(root_commit);
     let pin = sri(&expected_with_submodules);
     let mut send = route;
-    let archive = super::fetch_fixed(&mut send, URL, &rev_hex, true, &pin, limits, drv).unwrap();
+    let archive =
+        super::fetch_fixed(&mut send, URL, &rev_hex, true, Some(&pin), limits, drv).unwrap();
     assert_eq!(archive.nar().unwrap(), expected_with_submodules);
     assert!(!direct_server.log.borrow().is_empty());
     assert!(!dep_server.log.borrow().is_empty());
@@ -1263,8 +1283,16 @@ fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
     };
     let pin_without = sri(&expected_without);
     let mut send = route;
-    let archive_without =
-        super::fetch_fixed(&mut send, URL, &rev_hex, false, &pin_without, limits, drv).unwrap();
+    let archive_without = super::fetch_fixed(
+        &mut send,
+        URL,
+        &rev_hex,
+        false,
+        Some(&pin_without),
+        limits,
+        drv,
+    )
+    .unwrap();
     assert_eq!(archive_without.nar().unwrap(), expected_without);
     assert!(direct_server.log.borrow().is_empty());
     assert!(dep_server.log.borrow().is_empty());
@@ -1276,7 +1304,7 @@ fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
         ..limits
     };
     let mut send = route;
-    let over_entries = super::fetch_fixed(&mut send, URL, &rev_hex, true, &pin, tight, drv)
+    let over_entries = super::fetch_fixed(&mut send, URL, &rev_hex, true, Some(&pin), tight, drv)
         .err()
         .unwrap();
     assert!(
@@ -1299,7 +1327,7 @@ fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
         URL,
         &hex::encode(bad_commit),
         true,
-        &pin,
+        Some(&pin),
         limits,
         drv,
     )
@@ -1495,7 +1523,8 @@ fn fetch_fixed_applies_gitattributes_eol_crlf_and_isolates_submodules() {
 
     let rev_hex = hex::encode(root_commit);
     let pin = sri(&expected_nar);
-    let archive = super::fetch_fixed(&mut send, URL, &rev_hex, true, &pin, limits, drv).unwrap();
+    let archive =
+        super::fetch_fixed(&mut send, URL, &rev_hex, true, Some(&pin), limits, drv).unwrap();
     assert_eq!(archive.nar().unwrap(), expected_nar);
 
     // Non-fetchgit `tree::nar` (flake `fetchTree { type = "git"; }`) leaves raw

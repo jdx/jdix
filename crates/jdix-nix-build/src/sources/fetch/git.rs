@@ -546,17 +546,23 @@ fn serialize_tree_with_submodules<R: Read>(
 /// `nar_hash`. When `fetch_submodules` is true, each `160000` gitlink is
 /// resolved recursively through `.gitmodules` and checked out at its pinned
 /// commit SHA; missing mappings or non-HTTPS submodule URLs fail closed.
+/// Without a `nar_hash`, `rev` must be a commit ID, which pins the tree.
 pub(crate) fn fetch_fixed<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
     fetch_submodules: bool,
-    nar_hash: &str,
+    nar_hash: Option<&str>,
     limits: TarballLimits,
     drv: &str,
 ) -> Result<PinnedArchive, BuildError> {
     let fail = |err| fixed_failure(drv, err);
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
+    if nar_hash.is_none() && tree::hex_id(rev.as_bytes()).is_none() {
+        return Err(fail(invalid(
+            "git revision without a hash is not a commit ID",
+        )));
+    }
     let mut budget = FetchBudget::new(limits, fetch_submodules);
     budget.pack.objects = budget.pack.objects.saturating_add(8);
     let (objects, root_tree) = fetch_commit_tree(send, url, rev, &mut budget, &fail)?;
@@ -580,6 +586,14 @@ pub(crate) fn fetch_fixed<R: Read>(
         serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?
     };
     drop(objects);
+    let computed;
+    let nar_hash = match nar_hash {
+        Some(hash) => hash,
+        None => {
+            computed = jdix_store::source::nar_hash(&nar);
+            &computed
+        }
+    };
     limits.verify_nar(nar, nar_hash).map_err(fail)
 }
 
