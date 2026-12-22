@@ -14,6 +14,8 @@ use zip::{
 
 /// Longest target of a symbolic link.
 const MAX_LINK: u64 = 4096;
+/// Nested directories, which is also the limit for an output.
+const MAX_DEPTH: usize = 256;
 /// The end record without a comment.
 const END: usize = 22;
 
@@ -93,12 +95,39 @@ fn directory(
     Ok((entries, start))
 }
 
-/// Unpack `archive` as the new directory `dest`, and return the size of its
-/// files, which is an error above `limit`. If a single directory holds
-/// everything, its contents are unpacked instead.
+/// The number of files and directories that `names` make, or an error if one has
+/// too many parents.
+fn count_entries(names: &[String]) -> io::Result<usize> {
+    let mut paths: Vec<_> = names.iter().map(|name| name.split('/')).collect();
+    if paths.iter().any(|path| path.clone().count() > MAX_DEPTH) {
+        return Err(invalid(format!("more than {MAX_DEPTH} nested directories")));
+    }
+    // Next to each other in this order are the paths with the most parents in
+    // common, so only the rest of a path is new.
+    paths.sort_unstable_by(|a, b| a.clone().cmp(b.clone()));
+    let mut count = 0;
+    let mut last = "".split('/');
+    for path in paths {
+        let known = path.clone().zip(last).take_while(|(a, b)| a == b).count();
+        count += path.clone().count() - known;
+        last = path;
+    }
+    Ok(count)
+}
+
+/// Unpack `archive` as the new directory `dest`, and subtract the size of its
+/// files from `bytes` and their number from `entries`, which is an error if
+/// these are too small. Directories count as entries, also those that only the
+/// path of a file names. If a single directory holds everything, its contents
+/// are unpacked instead.
 ///
 /// Links are created after everything else, so no path leads through one.
-pub(super) fn unpack(archive: &Path, dest: &Path, limit: u64) -> io::Result<u64> {
+pub(super) fn unpack(
+    archive: &Path,
+    dest: &Path,
+    bytes: &mut u64,
+    entries: &mut usize,
+) -> io::Result<()> {
     let reader = BufReader::new(fs::File::open(archive)?);
     let mut archive = open(reader, usize::from(u16::MAX), true)?;
     let mut names = Vec::with_capacity(archive.len());
@@ -121,6 +150,10 @@ pub(super) fn unpack(archive: &Path, dest: &Path, limit: u64) -> io::Result<u64>
         names.push(name);
     }
     let strip = tops.len() == 1 && !files_on_top;
+    // Before anything is created.
+    *entries = entries
+        .checked_sub(count_entries(&names)?)
+        .ok_or_else(|| invalid("too many files and directories in the ZIP archives"))?;
 
     // Two entries of one name, or a file where a directory has to be.
     let conflict = |err: io::Error| match err.kind() {
@@ -131,7 +164,6 @@ pub(super) fn unpack(archive: &Path, dest: &Path, limit: u64) -> io::Result<u64>
     };
     fs::create_dir(dest)?;
     let mut links = Vec::new();
-    let mut unpacked = 0;
     for (index, name) in names.iter().enumerate() {
         let name = if strip {
             match name.split_once('/') {
@@ -158,10 +190,9 @@ pub(super) fn unpack(archive: &Path, dest: &Path, limit: u64) -> io::Result<u64>
             fs::create_dir_all(parent).map_err(conflict)?;
         }
         let size = entry.size();
-        if size > limit - unpacked {
-            return Err(invalid("ZIP archive exceeds the unpacked size limit"));
-        }
-        unpacked += size;
+        *bytes = bytes
+            .checked_sub(size)
+            .ok_or_else(|| invalid("ZIP archive exceeds the unpacked size limit"))?;
         let copied = match mode & 0o170_000 {
             0 | 0o100_000 => {
                 let mut file = fs::File::create_new(&path).map_err(conflict)?;
@@ -189,5 +220,38 @@ pub(super) fn unpack(archive: &Path, dest: &Path, limit: u64) -> io::Result<u64>
         }
         std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), path).map_err(conflict)?;
     }
-    Ok(unpacked)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn archives_share_their_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let mut zip = ZipWriter::new(fs::File::create(path("zip")).unwrap());
+        for name in ["top/a/b/one", "top/a/b/two", "top/a/three", "top/c"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"text").unwrap();
+        }
+        zip.add_directory("top/a", SimpleFileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+
+        // Four files, and the directories `top`, `a` and `b`.
+        let (mut bytes, mut entries) = (39, 20);
+        unpack(&path("zip"), &path("1"), &mut bytes, &mut entries).unwrap();
+        assert_eq!((bytes, entries), (23, 13));
+        unpack(&path("zip"), &path("2"), &mut bytes, &mut entries).unwrap();
+        assert_eq!((bytes, entries), (7, 6));
+        let error = unpack(&path("zip"), &path("3"), &mut bytes, &mut entries).unwrap_err();
+        assert!(error.to_string().contains("too many files"), "{error}");
+        assert!(!path("3").exists());
+        let error = unpack(&path("zip"), &path("3"), &mut bytes, &mut 7).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
+    }
 }

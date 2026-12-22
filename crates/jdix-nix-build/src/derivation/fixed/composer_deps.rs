@@ -35,6 +35,9 @@ const MAX_ARCHIVE: u64 = 256 << 20;
 /// All downloaded and all unpacked archives, which are streamed through the disk.
 const MAX_DOWNLOADS: u64 = 4 << 30;
 const MAX_UNPACKED: u64 = 16 << 30;
+/// Their files and directories, as many as one store object may have that is
+/// imported. A Drupal project with 152 packages has 32,470.
+const MAX_ENTRIES: usize = 400_000;
 
 /// What `composerRepositoryHook` reads.
 #[derive(Debug)]
@@ -325,6 +328,7 @@ pub(super) fn realize(
     let mut left = Left {
         downloads: MAX_DOWNLOADS,
         unpacked: MAX_UNPACKED,
+        entries: MAX_ENTRIES,
     };
     for package in &packages {
         let path = out_path.join(&package.name);
@@ -351,10 +355,11 @@ pub(super) fn realize(
     Ok(())
 }
 
-/// The bytes that may still be written.
+/// What may still be written.
 struct Left {
     downloads: u64,
     unpacked: u64,
+    entries: usize,
 }
 
 /// Unpack a package's archive as the new directory `path`.
@@ -383,7 +388,7 @@ fn download(
     {
         return Err(invalid("does not match its shasum").into());
     }
-    left.unpacked -= unpack(scratch, path, left.unpacked)?;
+    unpack(scratch, path, &mut left.unpacked, &mut left.entries)?;
     fs::remove_file(scratch)?;
     Ok(())
 }
@@ -391,6 +396,6 @@ fn download(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::unzip::unpack;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn unpack(_: &Path, _: &Path, _: u64) -> io::Result<u64> {
+fn unpack(_: &Path, _: &Path, _: &mut u64, _: &mut usize) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

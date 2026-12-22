@@ -432,6 +432,35 @@ fn rejects_archives_that_leave_their_directory() {
     }
 }
 
+/// Directories count like files, also those that only the path of a file names.
+#[test]
+fn bounds_the_directories_of_archives() {
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs(&lock(), None);
+    let drv = deps(repository(false));
+    for (files, depth, reason) in [
+        (1, 257, "more than 256 nested directories"),
+        (
+            10_000,
+            100,
+            "too many files and directories in the ZIP archives",
+        ),
+    ] {
+        let names: Vec<_> = (0..files)
+            .map(|file| format!("top/{file}/{}file", "d/".repeat(depth - 3)))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), 0o644, ""))
+            .collect();
+        let archive = zip(&entries);
+        let error = dirs
+            .realize(&drv, &inputs, |_| Ok(Cursor::new(archive.clone())))
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
 #[test]
 fn fails_closed_on_unsupported_derivations() {
     let dirs = Dirs::new();
