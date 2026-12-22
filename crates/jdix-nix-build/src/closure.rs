@@ -417,7 +417,7 @@ impl ClosurePlan {
         let mut bindings = BTreeMap::new();
         // The chosen derivation per fixed output path, so a source bound for
         // another build cannot change BuildGraph's choice and unused siblings
-        // never force their cargo-vendor src derivations to be planned.
+        // never force the src derivations they read to be planned.
         let mut preferred = BTreeSet::new();
         let mut chosen_outs: BTreeSet<&str> = BTreeSet::new();
         let mut inline_mirrors = InlineMirrors::new();
@@ -524,8 +524,8 @@ impl ClosurePlan {
             // Derivations with the same fixed output path are fetched once. Pick
             // the first, by .drv path and with fallbacks last, with a supported
             // fetcher and a URL it may download, after expanding mirror:// URLs
-            // with a cached mirrors list. Only the chosen sibling expands a
-            // cargo-vendor-staging `src` input derivation into `wanted`.
+            // with a cached mirrors list. Only the chosen sibling expands the
+            // `src` input derivation it reads into `wanted`.
             let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for &drv in fixed.keys() {
                 let out_path = derivations.output(drv, "out")?;
@@ -539,12 +539,12 @@ impl ClosurePlan {
             let mut added_wanted = false;
             for (out_path, mut siblings) in by_out {
                 // A fallback recipe only if no other sibling works, and prefer
-                // direct fetchers over cargo-vendor-staging siblings that need
-                // an extra `src` input.
+                // direct fetchers over siblings that read a lockfile from an extra
+                // `src` input.
                 siblings.sort_by_key(|drv| {
                     (
                         matches!(&fixed[drv], Ok(d) if d.fallback()),
-                        matches!(&fixed[drv], Ok(d) if d.cargo_vendor_src().is_some()),
+                        matches!(&fixed[drv], Ok(d) if d.src().is_some()),
                     )
                 });
                 let mut reason = None;
@@ -633,16 +633,16 @@ impl ClosurePlan {
                         }
                         Err(e) => return Err(e),
                     }
-                    // For a cargo-vendor-staging sibling whose `src` is an input
+                    // For a sibling that reads a lockfile from the `src` of an input
                     // derivation, verify that `src` is cached, supplied, fixed, or
                     // buildable before choosing it over another sibling.
-                    let cargo_src_edge = if let Some((
+                    let src_edge = if let Some((
                         Input::Output {
                             drv: src_drv,
                             output: src_out,
                         },
                         _,
-                    )) = download.cargo_vendor_src()
+                    )) = download.src()
                     {
                         let mut found_edge = None;
                         for (input_drv, names) in &derivations.edges[drv].drvs {
@@ -655,7 +655,7 @@ impl ClosurePlan {
                         }
                         let Some((full_src_drv, out_name)) = found_edge else {
                             reason.get_or_insert_with(|| {
-                                format!("{drv}: missing cargo-vendor src derivation {src_drv}")
+                                format!("{drv}: missing src derivation {src_drv}")
                             });
                             continue;
                         };
@@ -671,9 +671,7 @@ impl ClosurePlan {
                                     }));
                         if !src_usable {
                             reason.get_or_insert_with(|| {
-                                format!(
-                                    "{drv}: cargo-vendor src {full_src_drv} is neither cached nor buildable"
-                                )
+                                format!("{drv}: src {full_src_drv} is neither cached nor buildable")
                             });
                             continue;
                         }
@@ -714,7 +712,7 @@ impl ClosurePlan {
                             }
                         }
                     }
-                    if let Some((full_src_drv, out_name)) = cargo_src_edge {
+                    if let Some((full_src_drv, out_name)) = src_edge {
                         wanted.entry(full_src_drv).or_default().insert(out_name);
                         added_wanted = true;
                     }
@@ -750,11 +748,11 @@ impl ClosurePlan {
             Some(_) => &[],
             None => &derivations.edges[root].srcs,
         };
-        let fixed_cargo_srcs: Vec<&str> = fixed
+        let fixed_srcs: Vec<&str> = fixed
             .iter()
             .filter(|(drv, _)| preferred.contains(base(drv)))
             .filter_map(|(_, res)| res.as_ref().ok())
-            .filter_map(|download| match download.cargo_vendor_src() {
+            .filter_map(|download| match download.src() {
                 Some((Input::Source(src), _)) => Some(src.as_str()),
                 _ => None,
             })
@@ -771,10 +769,10 @@ impl ClosurePlan {
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
                 .map(String::as_str)
-                .chain(fixed_cargo_srcs.iter().copied()),
+                .chain(fixed_srcs.iter().copied()),
         )?;
         // Only uncached, non-fixed builds, development shells, and
-        // cargo-vendor-staging fixed outputs stage their source edges. Count a
+        // fixed outputs that read their `src` stage their source edges. Count a
         // shared Git path once, even if several builders or the shell need it.
         if let Some(trees) = git {
             let paths: BTreeSet<String> = local
@@ -783,7 +781,7 @@ impl ClosurePlan {
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
                 .map(|src| format!("{STORE}{src}"))
-                .chain(fixed_cargo_srcs.iter().map(|src| format!("{STORE}{src}")))
+                .chain(fixed_srcs.iter().map(|src| format!("{STORE}{src}")))
                 .chain(extra_sources.iter().map(|(_, path)| path.clone()))
                 .filter(|path| {
                     !supplied.contains_key(path.as_str())
@@ -881,7 +879,7 @@ impl ClosurePlan {
             if let Some(res) = fixed.get(drv) {
                 if preferred.contains(base(drv))
                     && let Ok(download) = res
-                    && let Some((src_input, _)) = download.cargo_vendor_src()
+                    && let Some((src_input, _)) = download.src()
                 {
                     match src_input {
                         Input::Source(src) => {

@@ -1,0 +1,150 @@
+//! ClosurePlan's choice among `fetchNpmDeps` siblings with the same output.
+use super::*;
+
+const NPM_SRC: &str = "/nix/store/55555555555555555555555555555555-source";
+const NPM_BUILDER: &str = "/nix/store/22222222222222222222222222222222-default-builder.sh";
+const NPM_TOOL: &str = "/nix/store/33333333333333333333333333333333-prefetch-npm-deps-0.1.0";
+const LOCK: &[u8] = br#"{"lockfileVersion":3,"packages":{}}"#;
+
+const BUILD_PHASE: &str = r#"runHook preBuild
+
+if [[ ! -e package-lock.json ]]; then
+  echo
+  echo "ERROR: The package-lock.json file does not exist!"
+  echo
+  echo "package-lock.json is required to make sure that npmDepsHash doesn't change"
+  echo "when packages are updated on npm."
+  echo
+  echo "Hint: You can copy a vendored package-lock.json file via postPatch."
+  echo
+
+  exit 1
+fi
+
+prefetch-npm-deps package-lock.json $out
+
+runHook postBuild
+"#;
+
+/// An empty npm cache, which `forceEmptyCache` allows.
+fn expected() -> Node {
+    Node::Dir(vec![
+        (
+            "_cacache",
+            Node::Dir(vec![
+                ("content-v2", Node::Dir(Vec::new())),
+                ("index-v5", Node::Dir(Vec::new())),
+            ]),
+        ),
+        ("package-lock.json", Node::File(LOCK.to_vec(), false)),
+    ])
+}
+
+fn output() -> (String, String) {
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, &expected());
+    let hash = FixedHash::Nar(Sha256::digest(&nar).into());
+    let path = FixedOutput::from_hash("app-npm-deps", hash).unwrap().path;
+    (path, hash.sri())
+}
+
+/// `fetchNpmDeps` reading its lockfile from a source, or from `src_drv`.
+fn npm_deps(src: &str, src_drv: Option<&str>) -> Value {
+    let (out, sri) = output();
+    let mut drv = derivation(
+        "app-npm-deps",
+        None,
+        json!({
+            "FORCE_EMPTY_CACHE": "1",
+            "buildPhase": BUILD_PHASE,
+            "dontInstall": "1",
+            "nativeBuildInputs": NPM_TOOL,
+            "out": out,
+            "outputHash": sri,
+            "outputHashMode": "recursive",
+            "src": src,
+        }),
+        src_drv.as_slice(),
+        &[NPM_BUILDER],
+    );
+    if src_drv.is_none() {
+        drv["inputs"]["srcs"] = json!([base(NPM_BUILDER), base(src)]);
+    }
+    drv["builder"] = json!(format!("{BUSYBOX}/bin/bash"));
+    drv["args"] = json!(["-e", NPM_BUILDER]);
+    drv["outputs"]["out"] = json!({ "hash": sri, "method": "nar" });
+    drv
+}
+
+/// The package with two sources of the same output path, in `.drv` order.
+fn siblings(first: Value, second: Value) -> FlakeClosure {
+    let mut closure = with_second_source();
+    let (out, _) = output();
+    for (drv, json) in [(SRC_DRV, first), (SRC2_DRV, second)] {
+        let entry = closure.derivations.get_mut(drv).unwrap();
+        entry.outputs.insert("out".into(), out.clone());
+        entry.json = json;
+    }
+    closure.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["src"] = json!(out);
+    closure.sources.extend([NPM_BUILDER.into(), NPM_SRC.into()]);
+    closure
+}
+
+fn cache() -> FakeCache {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV]);
+    let lock = Node::File(LOCK.to_vec(), false);
+    cache.add(NPM_SRC, Node::Dir(vec![("package-lock.json", lock)]), &[]);
+    cache
+}
+
+#[test]
+fn plans_the_first_sibling_that_can_be_fetched() {
+    let good = npm_deps(NPM_SRC, None);
+    let mut patched = good.clone();
+    patched["env"]["postPatch"] = json!("rm package-lock.json");
+    // TOOL_DRV stands in for a source that this host cannot build.
+    let from_tool = npm_deps(TOOL, Some(TOOL_DRV));
+    for (first, second, chosen) in [
+        (good.clone(), good.clone(), SRC_DRV),
+        (patched, good.clone(), SRC2_DRV),
+        (from_tool, good, SRC2_DRV),
+    ] {
+        let mut closure = siblings(first, second);
+        let tool = closure.derivations.get_mut(TOOL_DRV).unwrap();
+        tool.json["env"]["requiredSystemFeatures"] = json!("kvm");
+        // The package itself does not need the tool here.
+        let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+        root["inputs"]["drvs"]
+            .as_object_mut()
+            .unwrap()
+            .remove(base(TOOL_DRV));
+        let cache = cache();
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        assert_eq!(plan.fetches(), [chosen]);
+        assert_eq!(plan.builds(), [ROOT_DRV]);
+        assert!(cache.requested(NPM_SRC));
+    }
+}
+
+#[test]
+fn realizes_an_empty_cache_from_a_cached_source() {
+    let mut closure = siblings(npm_deps(NPM_SRC, None), npm_deps(NPM_SRC, None));
+    closure.drv_path = SRC_DRV.into();
+    let cache = cache();
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url: &str| -> io::Result<Cursor<Vec<u8>>> { panic!("unexpected download of {url}") },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(report.fetched[0].store_path, output().0);
+    assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected()));
+}

@@ -425,7 +425,7 @@ impl BuildGraph {
                 Recipe::Fixed(fixed) => {
                     // A fixed output never runs its builder, so none of its
                     // inputs are mounted or built, except a single input read
-                    // natively (a mirrors list or cargo-vendor-staging src).
+                    // natively (a mirrors list or a dependency fetcher's src).
                     // Bound inputs count as used.
                     used.extend(
                         fixed
