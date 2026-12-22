@@ -204,6 +204,25 @@ fn words_of_a_shell_script_before_a_zip_are_renamed() {
     }
 }
 
+/// Restoring a build's store directory also changes stored members, which the
+/// ZIP's checksums cover. Relocation then refuses the file.
+#[test]
+fn a_zip_that_a_restore_changed_is_refused() {
+    let store = store_dir();
+    let directory = store.path().to_str().unwrap();
+    let mut zip = Zip::new(script(&jq()[0].store_path));
+    zip.members.push(member("app/data", directory, false));
+    let built = tempfile::tempdir().unwrap();
+    let target = built.path().join("restored");
+    let source = built.path().join("app");
+    fs::write(&source, zip.build()).unwrap();
+    restore_store(&source, &target, store.path(), &[]).unwrap();
+    let restored = fs::read(&target).unwrap();
+    assert_ne!(restored, zip.build());
+    let error = binary::rewrite(&mut restored.clone(), &both()[0], &mut Report::default());
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::Unsupported);
+}
+
 #[test]
 fn a_reference_in_the_zip_is_refused() {
     let path = &jq()[0].store_path;
