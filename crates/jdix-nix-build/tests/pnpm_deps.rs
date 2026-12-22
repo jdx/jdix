@@ -602,6 +602,30 @@ fn installs_only_the_filtered_workspaces() {
     for (pnpm, settings, packages) in [
         (PNPM_9, ["node-linker = hoisted", ""], ALL),
         (PNPM_10, ["", "nodeLinker: 'hoisted'"], ALL),
+        // The workspace's setting comes first where pnpm knows it.
+        (
+            PNPM_10,
+            ["node-linker=hoisted", "nodeLinker: isolated"],
+            &ALL[..2],
+        ),
+        (
+            PNPM_10,
+            ["node-linker=isolated", "nodeLinker: hoisted"],
+            ALL,
+        ),
+        (PNPM_9, ["node-linker=hoisted", "nodeLinker: isolated"], ALL),
+        // Of the same setting in one file the last does.
+        (
+            PNPM_9,
+            ["node-linker=hoisted\nnode-linker=isolated", ""],
+            &ALL[..2],
+        ),
+        // Comments, quotes and escapes are not part of a value.
+        (PNPM_9, ["node-linker=hoisted # all", ""], ALL),
+        (PNPM_9, ["node-linker=hoisted;all", ""], ALL),
+        (PNPM_9, ["node-linker = 'hoisted'", ""], ALL),
+        (PNPM_9, ["node-linker=\"hoisted\" # all", ""], ALL),
+        (PNPM_9, ["node-linker='\"\\u0068oisted\"'", ""], ALL),
         // pnpm knows no other spellings, and older ones no settings there.
         (PNPM_9, ["nodeLinker=hoisted", ""], &ALL[..2]),
         (PNPM_9, ["", "nodeLinker: hoisted"], &ALL[..2]),
@@ -878,7 +902,26 @@ fn refuses_every_spelling_of_a_setting_that_picks_packages() {
         ("lockfile=false", "lockfile"),
         ("lockfile-dir=packages", "lockfile-dir"),
         ("store-dir=/tmp/store", "store-dir"),
+        // A comment ends a value, and quotes do not change it.
+        ("recursive-install=false # c", "recursive-install"),
+        ("production=true;c", "production"),
+        ("production='true'", "production"),
+        ("production=\"\\u0074rue\"", "production"),
+        ("production=\"true\" # c", "production"),
+        ("dev=fal\\se", "dev"),
+        ("dev='", "dev"),
+        ("node-linker=''hoisted''", "node-linker"),
+        ("node-linker='hoisted' # c", "node-linker"),
+        ("registry=https://npm.example.invalid/ # c", "registry"),
         ("filter=web", "filter"),
+        ("ignore-workspace", "ignore-workspace"),
+        ("ignore-workspace=true", "ignore-workspace"),
+        ("git-branch-lockfile=true", "git-branch-lockfile"),
+        ("use-git-branch-lockfile=true", "use-git-branch-lockfile"),
+        (
+            "enable-global-virtual-store=true",
+            "enable-global-virtual-store",
+        ),
         ("filter-prod=web", "filter-prod"),
         ("lockfile-only", "lockfile-only"),
         ("offline=true", "offline"),
@@ -893,7 +936,9 @@ fn refuses_every_spelling_of_a_setting_that_picks_packages() {
     }
     // Others may be lists or have no value, and these change nothing.
     let npmrc = "# omit\npublic-hoist-pattern[]=*types*\nshamefully-hoist\n\
-        //${HOST}/:_password=x\nlockfile = \"true\"\nrecursive-install=true\n\
+        //${HOST}/:_password=x\nlockfile = \"true\"\n\
+        recursive-install=true # keep the default\nignore-workspace=false\n\
+        registry=https://registry.npmjs.org/ ; the default\n\
         production=false\n";
     let dirs = Dirs::new();
     let inputs = dirs.source(&[("pnpm-lock.yaml", &lock()), (".npmrc", npmrc)]);
@@ -932,6 +977,16 @@ fn refuses_files_that_could_hide_a_setting() {
         ("pnpm-workspace.yaml", "dev: 'false'\n", "dev in"),
         (
             "pnpm-workspace.yaml",
+            "ignoreWorkspace: true\n",
+            "ignoreWorkspace in",
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "gitBranchLockfile: true\n",
+            "gitBranchLockfile in",
+        ),
+        (
+            "pnpm-workspace.yaml",
             "recursiveInstall: false\n",
             "recursiveInstall in",
         ),
@@ -966,4 +1021,46 @@ fn refuses_files_that_could_hide_a_setting() {
     ]);
     let drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
     dirs.realize(&drv, &inputs, get).unwrap();
+}
+
+#[test]
+fn a_wrong_store_names_the_pnpmfile_that_did_not_run() {
+    let hook = "module.exports = { hooks: { ['update' + 'Config']: (c) => c } }\n";
+    for file in [None, Some(".pnpmfile.cjs"), Some(".pnpmfile.mjs")] {
+        let dirs = Dirs::new();
+        let lock = lock();
+        let mut files = vec![("pnpm-lock.yaml", lock.as_str())];
+        files.extend(file.map(|file| (file, hook)));
+        let inputs = dirs.source(&files);
+        // The hook does not matter for the store that is pinned.
+        let drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+        dirs.realize(&drv, &inputs, get).unwrap();
+
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&files);
+        let drv = deps(&expected(3, 10, &ALL[..2]), 3, PNPM_10, "");
+        let error = dirs.realize(&drv, &inputs, get).unwrap_err().to_string();
+        assert!(error.contains("hash mismatch"), "{error}");
+        match file {
+            Some(file) => assert!(
+                error.ends_with(&format!("; {file} in src did not run")),
+                "{error}"
+            ),
+            None => assert!(!error.contains("did not run"), "{error}"),
+        }
+    }
+}
+
+#[test]
+fn nested_env_replaces_a_structured_attribute() {
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&[("pnpm-lock.yaml", &lock())]);
+    let mut drv = structured(deps(&expected(3, 10, ALL), 3, PNPM_10, ""));
+    drv["structuredAttrs"]["NODE_ENV"] = json!("");
+    drv["structuredAttrs"]["env"] = json!({ "NODE_ENV": "production" });
+    let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+    assert!(
+        error.to_string().contains("with NODE_ENV production"),
+        "{error}"
+    );
 }
