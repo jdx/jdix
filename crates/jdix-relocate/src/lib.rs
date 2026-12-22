@@ -316,9 +316,10 @@ impl Report {
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
 /// and arm64 ELF relocatable objects, and the strings in the data of units
 /// compiled by `ocamlopt`, when the whole unit reads as OCaml blocks and no
-/// relocation touches the string; in BSD archives, the C string section
-/// of unsigned arm64 Mach-O objects. These members are linker inputs and are
-/// never individually signed. Compressed sections, including GCC's LTO
+/// relocation touches the string, with the source file names in the frame
+/// table after such a unit, when the table points at them; in BSD archives,
+/// the C string section of unsigned arm64 Mach-O objects. These members are
+/// linker inputs and are never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
 /// bytecode compiles them in.
 /// A file up to 512 MiB is read whole. A larger one, up to 4 GiB, is streamed

@@ -78,6 +78,55 @@ impl Data {
     }
 }
 
+/// The offset of the first file name's word in [framed], from the table's start.
+const NAME_WORD: usize = 24;
+
+/// A unit followed by its frame table: a count, one frame with the address of
+/// its code, its size and an offset, then two records that point at file names.
+/// The later format puts the names before the records and has no `flags`.
+fn framed(name: &str, separator: &str, file: &str, flags: Option<u32>) -> Data {
+    let mut data = Data::default();
+    data.mark(&format!("caml{name}{separator}data_begin"));
+    data.string("x");
+    data.mark(&format!("caml{name}{separator}data_end"));
+    data.word(0);
+    frames(&mut data, name, separator, file, flags);
+    data
+}
+
+fn frames(data: &mut Data, name: &str, separator: &str, file: &str, flags: Option<u32>) {
+    data.mark(&format!("caml{name}{separator}frametable"));
+    data.word(1);
+    data.address();
+    data.word(17);
+    let align = |bytes: &mut Vec<u8>| bytes.resize(bytes.len().next_multiple_of(8), 0);
+    let texts = [file, "gen/par.ml"];
+    let mut starts = [0; 2];
+    let records = data.bytes.len();
+    if flags.is_some() {
+        data.bytes.extend_from_slice(&[0; 32]);
+    }
+    for (start, text) in starts.iter_mut().zip(texts) {
+        *start = data.bytes.len();
+        data.bytes.extend_from_slice(text.as_bytes());
+        data.bytes.push(0);
+        align(&mut data.bytes);
+    }
+    let records = if flags.is_some() {
+        records
+    } else {
+        let at = data.bytes.len();
+        data.bytes.extend_from_slice(&[0; 32]);
+        at
+    };
+    for (i, start) in starts.into_iter().enumerate() {
+        let at = records + 16 * i;
+        let offset = (start as i64 - at as i64) as u32;
+        put(&mut data.bytes, at, (offset | flags.unwrap_or(0)).into(), 4);
+        put(&mut data.bytes, at + 4, 33_601, 4);
+    }
+}
+
 /// A unit in the layout of OCaml 5.1 and later.
 fn unit(path: &str) -> Data {
     let mut data = Data::default();
@@ -247,6 +296,131 @@ fn ocaml_archive_changes_strings_in_unit_data() {
         data.unit("Pack__C", "__", path);
         library(&data)
     });
+}
+
+#[test]
+fn ocaml_archive_changes_file_names_in_frame_tables() {
+    let file = |path: &str| format!("{path}/lib/grammar.mly");
+    accepted("plain offsets", |path| {
+        library(&framed("Par", ".", &file(path), None))
+    });
+    for flags in [0, 0x0c00_0001, 0x9c00_0002, 0xfc00_0003] {
+        accepted(&format!("flags {flags:x}"), |path| {
+            library(&framed("Par", "__", &file(path), Some(flags)))
+        });
+    }
+    accepted("aarch64", |path| {
+        let data = framed("Par", ".", &file(path), None);
+        gnu(&[("par.o", object(&data, 183))])
+    });
+    accepted("with a string of the unit", |path| {
+        let mut data = Data::default();
+        data.unit("Par", ".", path);
+        frames(&mut data, "Par", ".", &file(path), None);
+        library(&data)
+    });
+    accepted("packed", |path| {
+        let mut data = Data::default();
+        for name in ["Pack__A", "Pack__B"] {
+            data.unit(name, "__", path);
+            frames(&mut data, name, "__", &file(path), Some(1 << 26));
+        }
+        library(&data)
+    });
+}
+
+#[test]
+fn ocaml_archive_refuses_other_references_in_frame_tables() {
+    let file = format!("{ROOT}/lib/grammar.mly");
+    let good = framed("Par", "__", &file, Some(1));
+    let table = good.symbols[2].1 as usize;
+    let word = table + NAME_WORD;
+    let text = memchr::memmem::find(&good.bytes, ROOT.as_bytes()).unwrap();
+    let offset = (text - word) as u64;
+    let change = |f: &dyn Fn(&mut Data)| {
+        let mut data = good.clone();
+        f(&mut data);
+        library(&data)
+    };
+    accepted("unchanged", |path| {
+        library(&framed(
+            "Par",
+            "__",
+            &format!("{path}/lib/grammar.mly"),
+            Some(1),
+        ))
+    });
+    for (case, bytes) in [
+        (
+            "nothing points at it",
+            change(&|d| put(&mut d.bytes, word, 0, 4)),
+        ),
+        (
+            "a word points into it",
+            change(&|d| put(&mut d.bytes, word, offset + 4, 4)),
+        ),
+        (
+            "a word points before it",
+            change(&|d| put(&mut d.bytes, word, offset - 4, 4)),
+        ),
+        (
+            "the linker fills in the word",
+            change(&|d| d.filled.push(word as u64)),
+        ),
+        (
+            "the linker fills in the name",
+            change(&|d| d.filled.push(text as u64 + 8)),
+        ),
+        (
+            "the linker fills in the end of the name",
+            change(&|d| d.filled.push((text + file.len()) as u64)),
+        ),
+        ("not text", change(&|d| d.bytes[text + file.len() - 1] = 1)),
+        (
+            "no end",
+            change(&|d| {
+                let end = text + file.len();
+                d.bytes.truncate(end);
+            }),
+        ),
+        (
+            "text before the reference",
+            library(&framed("Par", "__", &format!("-I {file}"), Some(1))),
+        ),
+        (
+            "another unit's table",
+            change(&|d| d.symbols[2].0 = "camlOther__frametable".into()),
+        ),
+        (
+            "no table",
+            change(&|d| {
+                d.symbols.pop();
+            }),
+        ),
+        (
+            "no unit",
+            change(&|d| {
+                d.symbols.drain(..2);
+            }),
+        ),
+        (
+            "after the name",
+            change(&|d| d.symbols[2].1 = text as u64 + 8),
+        ),
+        (
+            "past the section",
+            change(&|d| d.symbols[2].1 = d.bytes.len() as u64 + 8),
+        ),
+        ("past memory", change(&|d| d.symbols[2].1 = u64::MAX)),
+        (
+            "another table between",
+            change(&|d| {
+                d.symbols.push(("camlZ__frametable".into(), text as u64));
+            }),
+        ),
+    ] {
+        refused(case, bytes);
+    }
 }
 
 #[test]
