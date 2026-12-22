@@ -25,6 +25,12 @@ const SHELL: &str = r#"{
 }"#;
 
 fn stage(setup: &str) -> (Fixture, LocalFlake) {
+    stage_with(setup, &[("sh", true)])
+}
+
+/// Stage a shell whose Bash directory also holds copies of Bash at the
+/// `extra` paths, each executable or not.
+fn stage_with(setup: &str, extra: &[(&str, bool)]) -> (Fixture, LocalFlake) {
     let mut fixture = Fixture::new();
     let root = fixture.tmp.path().canonicalize().unwrap();
     let system = host_system();
@@ -52,11 +58,18 @@ fn stage(setup: &str) -> (Fixture, LocalFlake) {
     fixture.add_nar(
         boot,
         "",
-        nar_from_files([
-            ("bash", bash.as_slice(), true),
-            ("chmod", chmod.as_slice(), true),
-            ("sh", bash.as_slice(), true),
-        ])
+        nar_from_files(
+            [
+                ("bash", bash.as_slice(), true),
+                ("chmod", chmod.as_slice(), true),
+            ]
+            .into_iter()
+            .chain(
+                extra
+                    .iter()
+                    .map(|&(path, exec)| (path, bash.as_slice(), exec)),
+            ),
+        )
         .unwrap(),
     );
     let script = format!(
@@ -267,6 +280,39 @@ fn sh_is_the_shells_own_bash_after_the_setup_path() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains(':'), "{stdout}");
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
+fn a_bash_directory_without_a_usable_sh_or_with_a_colon_stays_off_path() {
+    let run = |extra: &[(&str, bool)], dir: &str| {
+        let (fixture, _) = stage_with("export PATH=@bash@\n", extra);
+        let objects = dev_shell_inputs(
+            &fixture.closure,
+            &fixture.client,
+            &fixture.store,
+            &BTreeMap::new(),
+            |key| fixture.fetch(key),
+        )
+        .unwrap();
+        let scratch = fixture.prefix.join(dir);
+        fs::create_dir(&scratch).unwrap();
+        DevShellPlan::new(&fixture.closure, &objects)
+            .unwrap()
+            .run_relocated_trusted(&scratch, &["bash", "-c", "echo \"$PATH\""])
+    };
+    // No sh, one that cannot run, and a directory of that name.
+    for extra in [&[][..], &[("sh", false)], &[("sh/tool", true)]] {
+        let output = run(extra, "a").unwrap();
+        assert!(output.status.success(), "{extra:?}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.starts_with('/') && !stdout.contains(':'),
+            "{extra:?}: {stdout}"
+        );
+    }
+    // PATH would split this directory into others.
+    let error = run(&[("sh", true)], "a:b").unwrap_err();
+    assert!(error.to_string().contains("unsafe characters"), "{error}");
 }
 
 // Every entry below a directory: its path, inode, mode and file bytes.
