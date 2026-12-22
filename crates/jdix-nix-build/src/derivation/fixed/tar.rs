@@ -84,20 +84,32 @@ impl TarMember {
     }
 }
 
-/// Visit the members of a tar archive of `len` bytes in order. A name from
-/// an extension only counts if it is `used`. With `directories` a file whose name
-/// ends with a slash is a directory, and directories have no contents. A global extension with a key in `refused` is an error, and others do not
-/// count.
+/// What package managers read differently.
+#[derive(Clone, Copy)]
+pub(super) struct TarRules<'a> {
+    /// A global extension with one of these keys is an error, and others do not
+    /// count.
+    pub(super) refused: &'a [&'a str],
+    /// A file whose name ends with a slash is a directory, and directories have no
+    /// contents.
+    pub(super) directories: bool,
+    /// An extension counts for the next member, also with other extensions
+    /// between them. Otherwise it only counts for the next header, and GNU's long
+    /// link targets are an error.
+    pub(super) keep_extensions: bool,
+}
+
+/// Visit the members of a tar archive of `len` bytes in order. A name from an
+/// extension only counts if it is `used`.
 pub(super) fn walk_tar(
     tar: &mut fs::File,
     len: u64,
-    refused: &[&str],
-    directories: bool,
+    rules: TarRules<'_>,
     used: impl Fn(&str) -> bool,
     mut visit: impl FnMut(TarMember) -> io::Result<()>,
 ) -> io::Result<()> {
+    // The last extension counts, whether it is GNU's or pax.
     let mut long_name: Option<String> = None;
-    let mut pax_name: Option<String> = None;
     let mut long_link: Option<String> = None;
     let mut pax_size = None;
     let mut at = 0;
@@ -120,14 +132,23 @@ pub(super) fn walk_tar(
         if octal(&header[148..156])? != sum {
             return Err(invalid("invalid tar header checksum"));
         }
+        let has_pax_size = pax_size.is_some();
         let mut size = match pax_size.take() {
             Some(size) => size,
             None => octal(&header[124..136])?,
         };
-        // Every header uses up a name, even another extension's.
-        let extended_name = long_name.take().or_else(|| pax_name.take());
         let mut kind = header[156];
-        if directories {
+        let is_extension = matches!(kind, b'x' | b'g' | b'L' | b'K');
+        if is_extension && rules.keep_extensions && has_pax_size {
+            // It would count for this header and for the member.
+            return Err(invalid("a tar extension follows a pax size"));
+        }
+        let extended_name = if is_extension && rules.keep_extensions {
+            None
+        } else {
+            long_name.take()
+        };
+        if rules.directories {
             let slash = match &extended_name {
                 Some(name) => name.ends_with('/'),
                 None => header[..100]
@@ -169,7 +190,7 @@ pub(super) fn walk_tar(
             b'x' => {
                 for (key, value) in pax_records(&extension()?)? {
                     match key.as_str() {
-                        "path" => pax_name = Some(value).filter(|name| used(name)),
+                        "path" => long_name = Some(value).filter(|name| used(name)),
                         "linkpath" => long_link = Some(value),
                         "size" => {
                             let size = value.parse();
@@ -183,7 +204,7 @@ pub(super) fn walk_tar(
             b'g' => {
                 if pax_records(&extension()?)?
                     .iter()
-                    .any(|(key, _)| refused.contains(&key.as_str()))
+                    .any(|(key, _)| rules.refused.contains(&key.as_str()))
                 {
                     return Err(invalid("unexpected global pax record"));
                 }
@@ -193,7 +214,7 @@ pub(super) fn walk_tar(
                 long_name = Some(first(&extension()?)).filter(|name| used(name));
                 continue;
             }
-            b'K' => {
+            b'K' if rules.keep_extensions => {
                 long_link = Some(first(&extension()?));
                 continue;
             }
