@@ -248,14 +248,25 @@ fn submodules_come_from_a_fetcher_and_never_from_a_grant() {
             src"#
         )
     };
-    // The two trees of one commit are separate requests.
-    let both = format!(
-        "builtins.seq ({}) ({})",
-        expr(false, ""),
-        expr(true, &format!(r#"narHash = "{hash}";"#))
-    );
-    evaluate(Some(&fetcher), &both).unwrap();
-    assert_eq!(fetcher.calls(), [git(false, None), git(true, Some(&hash))]);
+    // The two trees of one commit are separate requests, even when nothing
+    // but `submodules` tells them apart.
+    for (extra, nar_hash) in [
+        (String::new(), None),
+        (format!(r#"narHash = "{hash}";"#), Some(&*hash)),
+    ] {
+        let fetcher = Fetcher {
+            nar: files.nar.clone(),
+            hash: hash.clone(),
+            ..Fetcher::new()
+        };
+        let both = format!(
+            "builtins.seq ({}) ({})",
+            expr(false, ""),
+            expr(true, &extra)
+        );
+        evaluate(Some(&fetcher), &both).unwrap();
+        assert_eq!(fetcher.calls(), [git(false, None), git(true, nar_hash)]);
+    }
 
     // A grant covers the tree without its submodules only.
     let archive = LargeSource::verify(&files.nar, &hash).unwrap();
