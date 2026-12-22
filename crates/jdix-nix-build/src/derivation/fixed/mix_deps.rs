@@ -24,6 +24,7 @@ mod resolve;
 
 use super::composer_deps::Context;
 use super::npm_deps::{Attributes, normal_url, read_file, read_lock, write_file};
+use super::tar::MAX_TEXT;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, Upstream, downloadable, set_mode,
     source_input, stdenv_script,
@@ -432,10 +433,11 @@ impl Projects for Fetch<'_, '_> {
             ["rebar", "rebar.config", "rebar.config.script"].map(project),
         );
         let home = home.join("/");
-        // A name in the tree has no `..` and does not pass through a link.
+        // A name in the tree has no `..`.
         let mut found = home.is_empty();
         let mut text = None;
         let mut uses_rebar = false;
+        let mut links = Links::default();
         for (name, entry) in tree.entries() {
             let name = std::str::from_utf8(name)
                 .map_err(|_| refused(format!("has {app}, with a path that is not UTF-8")))?;
@@ -456,13 +458,17 @@ impl Projects for Fetch<'_, '_> {
                 create_parents(parent, &mut self.budget)
                     .map_err(|err| context.failed(format!("{}: {err}", source.url)))?;
             }
+            let size = match entry {
+                Entry::Regular { contents, .. } => contents.len(),
+                _ => 0,
+            };
+            spend(&mut self.budget, size, 1)?;
+            if name == mix && size as u64 > MAX_TEXT {
+                return Err(refused(format!("has {app}, whose {mix} exceeds 16 MiB")));
+            }
             match entry {
-                Entry::Directory => {
-                    spend(&mut self.budget, 0, 1)?;
-                    fs::create_dir(&to)?;
-                }
+                Entry::Directory => fs::create_dir(&to)?,
                 Entry::Regular { contents, .. } => {
-                    spend(&mut self.budget, contents.len(), 1)?;
                     let bytes = contents.bytes()?;
                     fs::File::create_new(&to)?.write_all(bytes)?;
                     set_mode(&to, 0o444)?;
@@ -471,11 +477,10 @@ impl Projects for Fetch<'_, '_> {
                     }
                 }
                 Entry::Symlink { target } => {
-                    spend(&mut self.budget, 0, 1)?;
                     let target = std::str::from_utf8(target).map_err(|_| {
                         refused(format!("has {app}, with a link that is not UTF-8"))
                     })?;
-                    hex::symlink(target, &to)?;
+                    links.0.push((to, target));
                 }
             }
             if name == mix && !matches!(entry, Entry::Regular { .. }) {
@@ -497,8 +502,23 @@ impl Projects for Fetch<'_, '_> {
         self.projects.push(project);
         fs::create_dir(path.join(".git"))?;
         write_file(&path.join(".git/HEAD"), head.as_bytes())?;
+        links.create()?;
         text.map(|text| self.parse(&format!("{MIX_EXS} of {app}"), text))
             .transpose()
+    }
+}
+
+/// The links of a checkout and their targets. They are created after everything
+/// else, so no path leads through one, also if the file system takes two names
+/// for the same one because it ignores case.
+#[derive(Default)]
+struct Links<'a>(Vec<(PathBuf, &'a str)>);
+
+impl Links<'_> {
+    fn create(self) -> io::Result<()> {
+        self.0
+            .into_iter()
+            .try_for_each(|(path, target)| hex::symlink(target, &path))
     }
 }
 
@@ -582,6 +602,30 @@ mod tests {
         create("a").unwrap();
         assert!(create("f").is_err());
         assert!(!directory.path().join("f").exists());
+    }
+
+    /// A file system that ignores case can take a directory for a link.
+    #[test]
+    fn nothing_is_written_through_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        fs::create_dir(path("outside")).unwrap();
+        let outside = path("outside");
+        let links = || Links(vec![(path("link"), outside.to_str().unwrap())]);
+
+        let conflicting = links();
+        let mut budget = Budget {
+            bytes: 0,
+            entries: 1,
+        };
+        create_parents(&path("link"), &mut budget).unwrap();
+        write_file(&path("link/file"), b"").unwrap();
+        assert!(conflicting.create().is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        fs::remove_dir_all(path("link")).unwrap();
+        links().create().unwrap();
+        assert_eq!(fs::read_link(path("link")).unwrap(), outside);
     }
 
     #[test]

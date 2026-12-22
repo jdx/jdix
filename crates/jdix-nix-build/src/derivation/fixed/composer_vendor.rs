@@ -1107,11 +1107,14 @@ fn normalize(version: &str) -> Option<String> {
         "patch" | "pl" | "p" => "-patch",
         _ => return None,
     };
-    let number = number.trim_start_matches(['.', '-']);
-    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
-    if !number.split(['.', '-']).all(digits) {
-        return None;
-    }
+    // Digits, with at most one separator before each run of them.
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let digits = |number: &str| number.split(['.', '-']).all(digits);
+    let number = match number.strip_prefix(['.', '-']) {
+        Some(number) if digits(number) => number,
+        None if number.is_empty() || digits(number) => number,
+        _ => return None,
+    };
     if !stability.is_empty() {
         normalized += stability;
         normalized += number;
@@ -1417,6 +1420,11 @@ mod tests {
             "1..0",
             "1.0-",
             "1.0-x",
+            "1.0-beta-",
+            "1.0-beta.",
+            "1.0-beta--1",
+            "1.0-beta1-",
+            "1.0-beta1.-2",
         ] {
             assert_eq!(normalize(version), None, "{version}");
         }

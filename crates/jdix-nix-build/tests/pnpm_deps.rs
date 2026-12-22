@@ -980,6 +980,10 @@ fn refuses_databases_of_pnpm_11_without_a_known_text() {
             "a dump by sqlite 3.53.3-bin",
         ),
         (
+            edit(4, "nativeBuildInputs", SQLITE, ""),
+            "a dump by sqlite of an unknown version",
+        ),
+        (
             edit(
                 4,
                 "fixupPhase",
@@ -1122,6 +1126,44 @@ fn lock_with_url(url: &str) -> String {
         .replace(TOOL_URL, url)
 }
 
+/// The lockfile when the project also gets it by the name `second`, with peers.
+fn lock_with_two_names(url: &str) -> String {
+    let sha1 = sha1(&tarball(TOOL));
+    let peer = "(@scope/right@2.0.0-rc.1)";
+    let alias = "      alias:\n";
+    let second =
+        format!("      second:\n        specifier: {url}\n        version: {url}{peer}\n{alias}");
+    let package =
+        format!("\n  second@{url}:\n    resolution: {{integrity: {sha1}, tarball: {url}}}\n");
+    lock_with_url(url).replace(alias, &second).replace(
+        "\nsnapshots:\n",
+        &format!("{package}\nsnapshots:\n\n  second@{url}{peer}: {{}}\n"),
+    )
+}
+
+#[test]
+fn stores_a_tarball_from_no_registry_once() {
+    for name in ["tool.tgz", "x(1)/a.tgz", "a(b).tgz", "a.tgz(c)"] {
+        let url = format!("https://mirror.example.invalid/{name}");
+        let by_url: Vec<_> = [&ALL[..2], &[(url.as_str(), TOOL)]].concat();
+        let drv = deps(&expected(4, 11, &by_url), 4, PNPM_11, "");
+        let dirs = Dirs::new();
+        let lock = lock_with_two_names(&url);
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock)]);
+        let get = |from: &str| get(if from == url { TOOL_URL } else { from });
+        dirs.realize(&drv, &inputs, get).unwrap();
+
+        let second = |sha1| format!("second@{url}:\n    resolution: {{integrity: {sha1}");
+        let pinned = second(sha1(&tarball(TOOL)));
+        assert!(lock.contains(&pinned));
+        let lock = lock.replace(&pinned, &second(sha1(b"other")));
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock)]);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains("has two integrities"), "{error}");
+    }
+}
+
 #[test]
 fn stores_tarballs_from_no_registry_with_pnpm_11() {
     let by_url: Vec<_> = [&ALL[..2], &[(TOOL_URL, TOOL)]].concat();
@@ -1151,6 +1193,16 @@ fn stores_tarballs_from_no_registry_with_pnpm_11() {
         ),
         (
             named("https://bitbucket.org/owner/tool/get/0123.tgz"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
+        (
+            named("https://gitlab.com:8443/api/v4/tool.tgz"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
+        (
+            named("https://codeload.github.com./owner/tool/tar.gz/0123"),
             PNPM_11,
             "tarball of a Git host for tool@3.0.0",
         ),

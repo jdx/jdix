@@ -410,7 +410,10 @@ fn parse(
         // lowercase x since 3.53.
         let sqlite = store_names(&tools).find_map(|name| name.strip_prefix("sqlite-"));
         let older = |than| sqlite.is_some_and(|version| before(version, than));
-        if older([3, 50, 0]) || !fixup.contains(UPPERCASE_BLOBS) && !older([3, 53, 0]) {
+        if sqlite.is_none()
+            || older([3, 50, 0])
+            || !fixup.contains(UPPERCASE_BLOBS) && !older([3, 53, 0])
+        {
             return Err(format!(
                 "fetchPnpmDeps with a dump by sqlite {}",
                 sqlite.unwrap_or("of an unknown version")
@@ -588,8 +591,7 @@ fn packages<E: From<LockError>>(
                 queue.extend(snapshot_key(name, version));
             }
         }
-        // The rest of the key tells the peers and the patch it is linked with.
-        let id = key.split('(').next().unwrap_or_default();
+        let id = package_id(&key, packages)?;
         if !found.contains_key(id) {
             let package = packages
                 .and_then(|packages| packages.get(id))
@@ -600,7 +602,17 @@ fn packages<E: From<LockError>>(
         }
         seen.insert(key);
     }
-    Ok(found.into_values().collect())
+    // Dependencies with several names can have the same URL.
+    let mut unique = BTreeMap::new();
+    for package in found.into_values() {
+        if let Some(other) = unique.get(&package.id)
+            && *other != package
+        {
+            return Err(BadLock(format!("{} has two integrities", package.id)).into());
+        }
+        unique.insert(package.id.clone(), package);
+    }
+    Ok(unique.into_values().collect())
 }
 
 fn section<'y>(
@@ -613,6 +625,27 @@ fn section<'y>(
             .map()
             .map(Some)
             .ok_or_else(|| BadLock(format!("{key} is not a mapping"))),
+    }
+}
+
+/// The key in `packages` of the snapshot `key`, which can go on with the peers
+/// and the patch that the package is linked with, each in parentheses. A URL can
+/// have parentheses of its own.
+fn package_id<'k>(
+    key: &'k str,
+    packages: Option<&BTreeMap<String, Yaml>>,
+) -> Result<&'k str, LockError> {
+    let ends = key.match_indices('(').map(|(at, _)| at).chain([key.len()]);
+    let mut ids = ends
+        .map(|end| &key[..end])
+        .filter(|id| packages.is_some_and(|packages| packages.contains_key(*id)));
+    match (ids.next(), ids.next()) {
+        (Some(id), None) => Ok(id),
+        (Some(_), Some(_)) => Err(BadLock(format!("two packages for {key:?}"))),
+        (None, _) => {
+            let id = key.split('(').next().unwrap_or_default();
+            Err(BadLock(format!("no package {id:?}")))
+        }
     }
 }
 
@@ -642,14 +675,11 @@ fn is_directory(id: &str, package: &Yaml) -> bool {
 }
 
 /// Whether pnpm prepares a tarball from this URL as it does a Git repository.
+/// Other spellings of these hosts are taken for them too.
 fn is_git_host(url: &str) -> bool {
-    [
-        "https://bitbucket.org/",
-        "https://codeload.github.com/",
-        "https://gitlab.com/",
-    ]
-    .iter()
-    .any(|host| url.starts_with(host))
+    let authority = url.strip_prefix("https://").unwrap_or(url);
+    let host = authority.split(['/', ':']).next().unwrap_or_default();
+    ["bitbucket.org", "codeload.github.com", "gitlab.com"].contains(&host.trim_end_matches('.'))
 }
 
 /// The URL in the `id` of a package that a project gets as a tarball from there.
