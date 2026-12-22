@@ -446,7 +446,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             return Ok(component(owner)
                 && component(repo)
                 && (direct::pin_option(forge, query).is_some()
-                    || forge == "github" && query.strip_prefix("ref=").is_some_and(revision)));
+                    || forge == "github" && revision_ref(query)));
         }
         Some((path, query)) if forge == "sourcehut" => {
             let Some(pins_ref) = sourcehut_replaced_query(query) else {
@@ -478,6 +478,17 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
                     || (forge == "sourcehut" && github_ref(reference))
             }
         })
+}
+
+// `ref=FULL_REV`, alone or with one `dir` option in either order.
+fn revision_ref(query: &str) -> bool {
+    let (name, dir) = match query.split_once('&') {
+        Some((dir, name)) if dir.starts_with("dir=") => (name, Some(dir)),
+        Some((name, dir)) => (name, Some(dir)),
+        None => (query, None),
+    };
+    name.strip_prefix("ref=").is_some_and(revision)
+        && dir.is_none_or(|dir| dir.strip_prefix("dir=").is_some_and(subdirectory))
 }
 
 // Validate a replaced `sourcehut:` query string. Returns `Some(true)` when it

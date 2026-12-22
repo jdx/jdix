@@ -57,6 +57,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original/0123456789abcdef",
         "github:sample/original?ref=0123456789abcdef",
         "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567",
+        "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library",
+        "github:sample/original?dir=flakes/library&ref=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?dir=flakes/library",
         // easy-template declares FlakeHub ranges that the root replaces.
@@ -72,6 +74,18 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
+    }
+    for query in [
+        "ref=0123456789abcdef0123456789abcdef01234567&ref=main",
+        "ref=0123456789abcdef0123456789abcdef01234567&dir=../library",
+        "ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library&dir=flakes/library",
+        "rev=0123456789abcdef0123456789abcdef01234567&ref=main",
+    ] {
+        let child = consumer.replace("sample/original", &format!("sample/original?{query}"));
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{query}"
+        );
     }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
     assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
