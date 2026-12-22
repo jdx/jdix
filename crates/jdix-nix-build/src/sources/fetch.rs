@@ -41,6 +41,7 @@ mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lock;
 mod locked;
+mod substitute;
 pub use cache::SourceCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
@@ -127,8 +128,9 @@ impl FetchedSources {
     /// restrict redirects to trusted origins. Supports `github`, `gitlab` and
     /// `sourcehut` nodes (on any host), `tarball` nodes and pinned GitHub raw JSON files.
     /// Files have a 64 MiB NAR limit and are never unpacked. Use
-    /// [Self::fetch_with] for Git or [Self::fetch_cached] for cache-only
-    /// nixpkgs store paths. Unsupported input types fail before transfer. The first
+    /// [Self::fetch_with] for Git. A nixpkgs store path is only read from a
+    /// cache: use [Self::substitute_paths], then [Self::fetch_cached] or
+    /// [Self::fetch_with]. Unsupported input types fail before transfer. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
     /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit,
@@ -213,24 +215,7 @@ impl FetchedSources {
         mut files: usize,
         mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        if lock.len() > 256 * 1024 {
-            return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-        }
-        if Sha256::digest(lock)[..] != lock_sha256 {
-            return Err(BuildError::Invalid("flake lock digest mismatch".into()));
-        }
-        let pins = locked_inputs::fetch_pins(lock).map_err(|err| match err {
-            locked_inputs::Error::AtNode { ref error, .. }
-                if matches!(**error, locked_inputs::Error::UnsupportedType(_)) =>
-            {
-                BuildError::Unsupported(format!("flake lock: {err}"))
-            }
-            locked_inputs::Error::UnsupportedSource(_)
-            | locked_inputs::Error::UnsupportedFeature { .. } => {
-                BuildError::Unsupported(format!("flake lock: {err}"))
-            }
-            _ => BuildError::Invalid(format!("flake lock: {err}")),
-        })?;
+        let pins = authenticated_pins(lock, lock_sha256)?;
         // Group labels by the exact download and expected hash.
         // Cache-only keys sort ahead of downloads. A miss or invalid
         // cache entry must fail before any transport call can populate it.
@@ -266,7 +251,7 @@ impl FetchedSources {
                 .entry((
                     download_key(label, pin)?,
                     pin.nar_hash.as_str(),
-                    matches!(pin.location, Location::File { .. }),
+                    matches!(pin.location, Location::File { .. } | Location::EmptyFile),
                 ))
                 .or_insert_with(|| (pin, Vec::new()))
                 .1
@@ -284,12 +269,8 @@ impl FetchedSources {
         // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
-            let claims = matches!(
-                &pin.location,
-                Location::Git { last_modified, rev_count, .. }
-                    if last_modified.is_some() || rev_count.is_some()
-            );
-            let absent = claims && cache::open(cache, key.1, key.2, false)?.is_none();
+            let absent = claims_metadata(&pin.location)
+                && cache::open(cache, key.1, key.2, false)?.is_none();
             groups.push((key, pin, shared, absent));
         }
         let task = Task::counted("fetching flake inputs", groups.len() as u64);
@@ -309,6 +290,13 @@ impl FetchedSources {
                 cache::verify(cached, nar_hash, limits, shared[0], file)?
             } else {
                 let input = match &pin.location {
+                    // The lock can only pin the known contents.
+                    Location::EmptyFile => limits
+                        .pin_file(b"", nar_hash)
+                        .map(|pinned| (pinned, 1))
+                        .map_err(|err| {
+                            BuildError::Invalid(format!("source node {:?}: {err}", shared[0]))
+                        })?,
                     Location::Git {
                         url,
                         rev,
@@ -364,7 +352,7 @@ impl FetchedSources {
                 let nar = input.0.nar()?;
                 with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
                 drop(nar);
-                downloads += 1;
+                downloads += usize::from(pin.location != Location::EmptyFile);
                 if files > 0 {
                     reopen(cache, nar_hash, limits, file).unwrap_or(input)
                 } else {
@@ -490,6 +478,31 @@ impl FetchedSources {
     }
 }
 
+// Check the lock's digest, then list the pin of every non-root node.
+fn authenticated_pins(
+    lock: &str,
+    lock_sha256: [u8; 32],
+) -> Result<BTreeMap<String, FetchPin>, BuildError> {
+    if lock.len() > 256 * 1024 {
+        return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
+    }
+    if Sha256::digest(lock)[..] != lock_sha256 {
+        return Err(BuildError::Invalid("flake lock digest mismatch".into()));
+    }
+    locked_inputs::fetch_pins(lock).map_err(|err| match err {
+        locked_inputs::Error::AtNode { ref error, .. }
+            if matches!(**error, locked_inputs::Error::UnsupportedType(_)) =>
+        {
+            BuildError::Unsupported(format!("flake lock: {err}"))
+        }
+        locked_inputs::Error::UnsupportedSource(_)
+        | locked_inputs::Error::UnsupportedFeature { .. } => {
+            BuildError::Unsupported(format!("flake lock: {err}"))
+        }
+        _ => BuildError::Invalid(format!("flake lock: {err}")),
+    })
+}
+
 // Cap each input to the store's per-archive bounds (LargeSource::MAX_NAR,
 // 400,000 entries) while dividing the remaining aggregate budget across labels
 // sharing the same download.
@@ -550,6 +563,15 @@ fn make_room(
         }
     }
     Ok(())
+}
+
+// Whether a download checks metadata that a cache hit takes from the lock.
+fn claims_metadata(location: &Location) -> bool {
+    matches!(
+        location,
+        Location::Git { last_modified, rev_count, .. }
+            if last_modified.is_some() || rev_count.is_some()
+    )
 }
 
 // Run a cache operation. While it fails for lack of descriptors, read a
@@ -650,10 +672,10 @@ fn download<R: Read>(
     Ok((unpacked.archive, entries))
 }
 
-/// The transport key for a pin. A cache-only input has no download URL.
+/// The transport key for a pin. A cache-only or known input has no download URL.
 fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildError> {
     let key = match &pin.location {
-        Location::CachedPath => return Ok(None),
+        Location::CachedPath | Location::EmptyFile => return Ok(None),
         Location::Forge {
             forge: Forge::Github,
             host: None,

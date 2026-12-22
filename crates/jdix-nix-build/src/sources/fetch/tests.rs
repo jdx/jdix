@@ -701,6 +701,7 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
 
 mod files;
 mod pinned;
+mod substitute;
 
 // FlakeSources::verify borrows each archive.
 pub(super) fn borrowed<'a>(

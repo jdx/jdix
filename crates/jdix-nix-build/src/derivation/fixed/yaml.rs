@@ -1,7 +1,7 @@
 //! The part of YAML that package managers write in lockfiles: block mappings and
 //! sequences, one-line flow collections and one-line scalars. Anything else, such
-//! as anchors, tags, several documents or scalars that span lines, is an error
-//! and never read as something it is not.
+//! as anchors, tags, merge keys, several documents or scalars that span lines, is
+//! an error and never read as something it is not.
 
 use std::collections::BTreeMap;
 
@@ -168,9 +168,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.value(line, rest, depth)?
             };
-            if fields.insert(key, value).is_some() {
-                return Err(line.error("duplicate key"));
-            }
+            insert(&mut fields, key, value).map_err(|e| line.error(e))?;
         }
         Ok(Yaml::Map(fields))
     }
@@ -191,6 +189,23 @@ impl<'a> Parser<'a> {
             return Err(line.error("unexpected text after a value"));
         }
         Ok(value)
+    }
+}
+
+/// Add a field to a mapping. A merge key, whose value is a mapping that adds its
+/// own fields, is refused. In quotes it would be an ordinary key, but no lockfile
+/// has one.
+fn insert(
+    fields: &mut BTreeMap<String, Yaml>,
+    key: String,
+    value: Yaml,
+) -> Result<(), &'static str> {
+    if key == "<<" {
+        return Err("unsupported merge key");
+    }
+    match fields.insert(key, value) {
+        Some(_) => Err("duplicate key"),
+        None => Ok(()),
     }
 }
 
@@ -314,9 +329,7 @@ impl Flow<'_> {
                     return Err("expected ':' in a flow mapping".into());
                 }
                 let value = self.value(true)?;
-                if fields.insert(key, value).is_some() {
-                    return Err("duplicate key".into());
-                }
+                insert(&mut fields, key, value)?;
                 self.separator('}')?;
             }
             self.depth -= 1;
@@ -504,6 +517,9 @@ packages:
             "- - a",
             "? a\n: b",
             "a: @b",
+            "a:\n  <<: {b: 1}",
+            "a: {<<: {b: 1}}",
+            "a:\n  '<<': {b: 1}",
         ] {
             assert!(Yaml::parse(lock).is_err(), "{lock:?}");
         }
