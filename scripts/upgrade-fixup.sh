@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Regenerates what `mise upgrade --pr` cannot: the separate fuzz lockfile and
+# the CLI specs and docs. Writes the changed files to $1 as GitHub's
+# FileChanges JSON, and writes nothing when they are already current. This runs
+# code from updated dependencies, so the workflow gives it no credentials.
+set -euo pipefail
+
+out=$1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+generated=(mise-pkg.usage.kdl jdix.usage.kdl docs/cli)
+git diff --quiet HEAD -- fuzz/Cargo.lock "${generated[@]}" || {
+  echo "commit or discard changes to the generated files first" >&2
+  exit 1
+}
+
+if ! cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null 2>&1; then
+  cp fuzz/Cargo.lock "$tmp/before.lock"
+  cargo update --workspace --manifest-path fuzz/Cargo.toml
+  # Cargo picks the newest release here, which may be younger than the group's
+  # minimum_release_age. Hold every version this moved to the root lockfile's.
+  # Pinning one crate can unblock another, so go around until nothing is left.
+  for _ in 1 2 3 4 5; do
+    python3 -I - "$tmp/before.lock" >"$tmp/pins" <<'PY'
+import sys, tomllib
+
+def versions(path):
+    found = {}
+    with open(path, "rb") as f:
+        for p in tomllib.load(f)["package"]:
+            if p.get("source", "").startswith("registry+"):
+                found.setdefault(p["name"], set()).add(p["version"])
+    return found
+
+def line(version):
+    parts = version.split("+")[0].split("-")[0].split(".")
+    keep = next((i for i, part in enumerate(parts) if part != "0"), 2)
+    return parts[: keep + 1]
+
+before, root = versions(sys.argv[1]), versions("Cargo.lock")
+for name, now in versions("fuzz/Cargo.lock").items():
+    for version in sorted(now - before.get(name, set()) - root.get(name, set())):
+        same = [v for v in root.get(name, ()) if line(v) == line(version)]
+        if len(same) == 1:
+            print(f"{name}@{version}", same[0])
+PY
+    [[ -s "$tmp/pins" ]] || break
+    while read -r spec version; do
+      cargo update --manifest-path fuzz/Cargo.toml -p "$spec" --precise "$version" || true
+    done <"$tmp/pins"
+  done
+  if [[ -s "$tmp/pins" ]]; then
+    echo "fuzz/Cargo.lock cannot use the root lockfile's versions:" >&2
+    cat "$tmp/pins" >&2
+    exit 1
+  fi
+fi
+
+# A breaking update may not compile. Still commit the lockfile, and leave the
+# compile error to the pull request's own checks.
+if ! mise run render; then
+  echo "::warning::could not regenerate the CLI specs and docs"
+  git checkout -q HEAD -- "${generated[@]}"
+  git clean -fdq -- docs/cli
+fi
+
+git add -A -- fuzz/Cargo.lock "${generated[@]}"
+: >"$tmp/changes"
+while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+  if [[ $status == D ]]; then
+    jq -cn --arg path "$path" '{deletions: {path: $path}}'
+  else
+    # Through a file: the generated JSON is too long for an argument.
+    base64 -w0 "$path" >"$tmp/contents"
+    jq -cn --arg path "$path" --rawfile contents "$tmp/contents" \
+      '{additions: {path: $path, contents: $contents}}'
+  fi >>"$tmp/changes"
+done < <(git diff --cached --no-renames --name-status -z HEAD -- fuzz/Cargo.lock "${generated[@]}")
+[[ -s "$tmp/changes" ]] || exit 0
+jq -s '{additions: map(.additions // empty), deletions: map(.deletions // empty)}' "$tmp/changes" >"$out"

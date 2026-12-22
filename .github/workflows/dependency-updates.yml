@@ -1,0 +1,77 @@
+# Opens the update pull requests that the [upgrade_prs] groups in mise.toml
+# describe, and redoes one whose rebase box someone ticked. For a pull request
+# with merge conflicts, run this by hand with its group instead: GitHub starts
+# no pull_request workflow for one, so its box does nothing.
+#
+# Written by `mise generate github-action --upgrade-pr --name dependency-updates
+# --token-secret RELEASE_PLZ_TOKEN --daily-group cargo-jdx`, then changed to run
+# only from main, take a group, and require a mise that supports the groups.
+name: dependency-updates
+
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Groups to run, comma-separated; every group when empty
+        required: false
+        type: string
+  schedule:
+    # Tuesday runs every group, the other days the crates jdx releases.
+    - cron: "41 13 * * 2"
+    - cron: "41 13 * * 0,1,3-6"
+  # Someone ticked the rebase box in an upgrade pull request's description.
+  pull_request:
+    types: [edited]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'schedule' }}
+  cancel-in-progress: false
+
+jobs:
+  dependency-updates:
+    # A description edit runs only when it ticked the rebase box of a pull
+    # request mise opened from this repository. mise checks the box again.
+    if: >-
+      github.repository == 'jdx/jdix' && (
+        (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') || (
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.head.ref, 'mise/upgrade-') &&
+          github.event.sender.type != 'Bot' &&
+          github.event.changes.body &&
+          contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->') &&
+          !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')))
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A rebase starts from the pull request's base branch.
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          min_version: 2026.12.15
+          cache: false
+      - run: mise install gh-actions-lock
+      - run: |
+          if [ -n "$REBASE" ]; then
+            set -- --pr-rebase "$REBASE"
+          elif [ -n "$GROUP" ]; then
+            set -- --group "$GROUP"
+          elif [ "$SCHEDULE" = "41 13 * * 0,1,3-6" ]; then
+            set -- --group cargo-jdx
+          fi
+          exec mise upgrade --pr "$@"
+        env:
+          MISE_EXPERIMENTAL: 1
+          # Pull requests opened with the workflow's own token start no CI.
+          # Updating actions also needs this token to have workflow access.
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          REBASE: ${{ github.event.pull_request.number }}
+          GROUP: ${{ inputs.group }}
+          SCHEDULE: ${{ github.event.schedule }}
