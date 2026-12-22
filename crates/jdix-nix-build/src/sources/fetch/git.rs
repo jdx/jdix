@@ -482,8 +482,13 @@ fn serialize_tree_with_submodules<R: Read>(
                 if index > 0 {
                     rel_path.push('/');
                 }
-                let part = std::str::from_utf8(part)
-                    .map_err(|_| fail(invalid("submodule path is not valid UTF-8")))?;
+                let Ok(part) = std::str::from_utf8(part) else {
+                    // `.gitmodules` is read as UTF-8, so it cannot list this path.
+                    if !ctx.submodule_update {
+                        return Ok(tree::SubmoduleCheckout::Empty);
+                    }
+                    return Err(fail(invalid("submodule path is not valid UTF-8")));
+                };
                 rel_path.push_str(part);
             }
             let map = match gitmodules_cache.entry(*req.repo_tree) {

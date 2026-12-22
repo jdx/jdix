@@ -2036,3 +2036,32 @@ fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
         assert!(!err.to_string().contains("secret-token"), "{err}");
     }
 }
+
+/// `.gitmodules` cannot list a path that is not UTF-8, so its gitlink is an
+/// empty directory too.
+#[test]
+fn leaves_gitlinks_with_names_that_are_not_utf8_empty() {
+    let limits = jdix_store::source::TarballLimits::default();
+    let mut repo = Repo::default();
+    let blob = repo.blob(b"[submodule \"dep\"]\n\tpath = dep\n\turl = ../dep.git\n");
+    let mut data = b"100644 .gitmodules\0".to_vec();
+    data.extend_from_slice(&blob);
+    data.extend_from_slice(b"160000 \xff\0");
+    data.extend_from_slice(&[7; 20]);
+    let tree = repo.add(Kind::Tree, data);
+    let rev = hex::encode(repo.commit(tree, &[], 1_700_000_000));
+    let server = Server::new(repo);
+    let mut send = |request: &Request<'_>| server.respond(request);
+
+    let (plain, plain_hash, _) =
+        super::snapshot(&mut send, URL, &rev, false, None, limits, "fetchTree").unwrap();
+    let (expanded, hash, _) =
+        super::snapshot(&mut send, URL, &rev, true, None, limits, "fetchTree").unwrap();
+    assert_eq!(expanded.nar().unwrap(), plain.nar().unwrap());
+    assert_eq!(hash, plain_hash);
+
+    let error = super::fetch_fixed(&mut send, URL, &rev, true, &plain_hash, limits, "drv")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+}
