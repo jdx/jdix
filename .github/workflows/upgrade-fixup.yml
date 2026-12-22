@@ -1,0 +1,119 @@
+name: upgrade-fixup
+
+# Adds what `mise upgrade --pr` cannot to its pull requests: fuzz/Cargo.lock,
+# the CLI specs and docs/cli. The commit carries a Mise-Upgrade-Fixup trailer,
+# so mise keeps updating the branch and replaces the commit when it does; the
+# push it makes then starts this again. If the commit job fails, re-run it: it
+# commits only while the branch is still at the head it ran for.
+
+on:
+  push:
+    branches:
+      - 'mise/upgrade-**'
+      # These touch nothing the generated files depend on.
+      - '!mise/upgrade-actions**'
+      - '!mise/upgrade-docs**'
+
+permissions: {}
+
+concurrency:
+  # A push replaces the run for the head before it. A re-run may be for an old
+  # head, so it gets its own group and cannot displace a newer run.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_attempt > 1 && github.run_id || 'push' }}
+  cancel-in-progress: true
+
+jobs:
+  generate:
+    if: github.repository == 'jdx/jdix' && !github.event.deleted
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.fixup.outputs.changed }}
+      stale: ${{ steps.fixup.outputs.stale }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          min_version: 2026.12.0
+          # The cargo wrapper needs mr-boxington.
+          install_args: mr-boxington
+          cache: false
+        env:
+          MISE_LOCKED: "1"
+      - name: Regenerate the files
+        id: fixup
+        run: |
+          status=0
+          bash scripts/upgrade-fixup.sh "$RUNNER_TEMP/changes.json" || status=$?
+          case $status in
+            0) ;;
+            3) echo "stale=true" >>"$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+          if [[ -f "$RUNNER_TEMP/changes.json" ]]; then
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.fixup.outputs.changed == 'true'
+        with:
+          name: upgrade-fixup
+          path: ${{ runner.temp }}/changes.json
+          retention-days: 1
+          if-no-files-found: error
+
+  # Separate, so the token is never in scope while updated dependencies run.
+  # This checks out nothing and accepts only the generated paths.
+  commit:
+    needs: generate
+    if: needs.generate.outputs.changed == 'true'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upgrade-fixup
+          path: ${{ runner.temp }}/fixup
+      - name: Commit to the exact head they were generated from
+        env:
+          # A commit made with the workflow's own token starts no CI.
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: |
+          jq --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" --arg head "$GITHUB_SHA" '
+            def allowed: . == "fuzz/Cargo.lock" or . == "mise-pkg.usage.kdl" or . == "jdix.usage.kdl"
+              or (startswith("docs/cli/") and (split("/") | index("..") | not));
+            if all(.additions[], .deletions[]; .path | allowed) then . else error("unexpected path") end
+            | {
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {
+                  headline: "chore: regenerate files for dependency updates",
+                  body: "Mise-Upgrade-Fixup: \($branch)"
+                },
+                fileChanges: {
+                  additions: [.additions[] | {path, contents}],
+                  deletions: [.deletions[] | {path}]
+                }
+              }}
+            }' "$RUNNER_TEMP/fixup/changes.json" >"$RUNNER_TEMP/commit.json"
+          gh api graphql --input "$RUNNER_TEMP/commit.json"
+
+  # Separate, so a failed render still lets the lockfile be committed. That
+  # commit starts this workflow again, so the new head gets this check too.
+  rendered:
+    needs: generate
+    if: needs.generate.outputs.stale == 'true'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "::error::could not regenerate the CLI specs and docs/cli; run 'mise run render' on this branch"
+          exit 1
