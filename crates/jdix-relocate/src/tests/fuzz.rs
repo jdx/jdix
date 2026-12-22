@@ -115,6 +115,11 @@ proptest! {
         let (_prefix, paths, closure) = fixture();
         let mut bytes = header.to_vec();
         bytes.extend(assemble(&pieces, &closure));
+        // A module that states another length is refused before its chunks.
+        if header.starts_with(b"FOR1") {
+            let rest = u32::try_from(bytes.len() - 8).unwrap();
+            bytes[4..8].copy_from_slice(&rest.to_be_bytes());
+        }
         let len = bytes.len();
         let _ = binary::rewrite(&mut bytes, &paths, &mut Report::default());
         prop_assert_eq!(bytes.len(), len);
