@@ -201,14 +201,26 @@ pub(super) fn unquote(literal: &str) -> Option<String> {
     String::from_utf8(value).ok()
 }
 
-/// Whether some choice of tags builds the file.
-pub(super) fn can_build(contents: &[u8]) -> bool {
-    let (build, plus) = constraints(text(contents));
+/// Whether some choice of tags builds the file. `go` is the minor version of
+/// Go 1: `//go:build` lines count since Go 1.17, see
+/// <https://go.dev/doc/go1.17#build-lines>.
+pub(super) fn can_build(contents: &[u8], go: Option<u32>) -> bool {
+    let (mut build, plus) = constraints(text(contents));
+    if go.is_some_and(|minor| minor < 17) {
+        build.clear();
+    }
     match build.as_slice() {
         [] => plus.iter().all(|line| can_meet_plus(line)),
         [line] => Expression::parse(line).is_some_and(|value| value.met),
         _ => false,
     }
+}
+
+/// Whether a file has only `//go:build` lines. Go 1.16 vendors no dependency
+/// with such a file.
+pub(super) fn only_go_build(contents: &[u8]) -> bool {
+    let (build, plus) = constraints(text(contents));
+    !build.is_empty() && plus.is_empty()
 }
 
 /// The `//go:build` lines of a file, and its `// +build` lines, without what
@@ -569,7 +581,7 @@ mod tests {
             ("// +build !!a !\n\npackage a", false),
             ("//go:build a\n// +build ignore\n\npackage a", true),
         ] {
-            assert_eq!(can_build(text.as_bytes()), can, "{text}");
+            assert_eq!(can_build(text.as_bytes(), None), can, "{text}");
         }
     }
 
@@ -594,7 +606,12 @@ mod tests {
             (build_plus(&chain("ignore", ",", 102)), true),
         ] {
             let start: String = text.chars().take(40).collect();
-            assert_eq!(can_build(text.as_bytes()), can, "{} {start}", text.len());
+            assert_eq!(
+                can_build(text.as_bytes(), None),
+                can,
+                "{} {start}",
+                text.len()
+            );
         }
     }
 

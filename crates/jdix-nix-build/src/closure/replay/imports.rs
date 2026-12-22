@@ -102,17 +102,18 @@ enum Mode<'a> {
 /// - [Self::disabled] is `allow-import-from-derivation = false`. The read
 ///   fails with Nix's error, and nothing is realized.
 ///
-/// Evaluation stays lazy: it stops at the first output a read forces,
-/// that output is realized, and evaluation restarts with it. Each attempt
-/// spends its own evaluation budget, and reads of a realized output are
-/// charged like other source reads. At most 64 outputs and 512 MiB of
+/// Evaluation stays lazy: it pauses at a read of an output, that output is
+/// realized, and the same evaluation continues with it. The graphs of the
+/// producers spend the evaluation's one budget, and reads of a realized
+/// output are charged like other source reads. The evaluator keeps its
+/// memory while a producer builds. At most 64 outputs and 512 MiB of
 /// realized archives are read per resolution. Any failure, including a
-/// signature, hash or reference check, stops evaluation. The evaluator
-/// never reads a store path it did not receive from this realizer. Only the
-/// producer's own graph, the bytes of the output and its verified references
-/// are involved. `builtins.readFile` puts the references that the file
-/// mentions into the context of its result, so a derivation that uses the
-/// text has them as input sources.
+/// signature, hash or reference check, stops evaluation, even inside
+/// `builtins.tryEval`. The evaluator never reads a store path it did not
+/// receive from this realizer. Only the producer's own graph, the bytes of
+/// the output and its verified references are involved. `builtins.readFile`
+/// puts the references that the file mentions into the context of its
+/// result, so a derivation that uses the text has them as input sources.
 pub struct DerivationImports<'a> {
     mode: Mode<'a>,
     fetches: Option<&'a dyn Fetched>,

@@ -1,6 +1,6 @@
 //! A GitHub Git tree and a github: archive can differ at the same revision.
 //! Preserve the fetcher and compare literal URLs, including any .git suffix.
-use super::source::component;
+use super::source::{component, subdirectory};
 use super::{Error, Forge, Location, Source, fetch, wire};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,9 +23,11 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
     } else {
         (Forge::Git, String::new(), url)
     };
-    if locked.contains_key("dir") || locked.contains_key("allRefs") {
+    if locked.contains_key("allRefs") {
         return Err(unsupported());
     }
+    // parse_git has checked every component of a present directory.
+    let dir = locked.get("dir").and_then(|v| v.as_str()).map(String::from);
     if rev.bytes().all(|b| b == b'0') {
         return Err(Error::InvalidSource(id.into()));
     }
@@ -36,7 +38,7 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
         repo,
         rev,
         nar_hash: pin.nar_hash,
-        dir: None,
+        dir,
         last_modified,
         rev_count,
         submodules,
@@ -56,10 +58,25 @@ pub(super) fn declaration(
         .ok_or_else(invalid)?;
     // Git can record the resolved HEAD ref even when no ref was requested.
     // Explicit options must agree with the lock. No ref is resolved here.
-    if original.iter().any(|(k, v)| locked.get(k) != Some(v))
+    if original
+        .iter()
+        .any(|(k, v)| k != "url" && locked.get(k) != Some(v))
         || original.get("shallow") != locked.get("shallow")
-        || original.get("submodules") != locked.get("submodules")
+        || (original.get("submodules") != locked.get("submodules") && !submodules_from_flake(node))
+        || original.get("dir") != locked.get("dir")
     {
+        return Err(invalid());
+    }
+    // Compare both records and the declaration in the current spelling, which
+    // gives the directory once, as an option. Either record can have the older
+    // one.
+    let dir = original.get("dir").and_then(|v| v.as_str());
+    let url = without_directory(url, dir).ok_or_else(invalid)?;
+    let pinned = locked
+        .get("url")
+        .and_then(|v| v.as_str())
+        .and_then(|pinned| without_directory(pinned, dir));
+    if pinned != Some(url) {
         return Err(invalid());
     }
     let mut result = format!("git+{url}");
@@ -75,6 +92,10 @@ pub(super) fn declaration(
                 .as_str()
                 .filter(|s| valid_ref(s))
                 .ok_or_else(unsupported)?,
+            "dir" => value
+                .as_str()
+                .filter(|dir| subdirectory(dir))
+                .ok_or_else(invalid)?,
             "shallow" | "submodules" if value.as_bool() == Some(true) => "1",
             _ => return Err(unsupported()),
         };
@@ -85,6 +106,36 @@ pub(super) fn declaration(
         result.push_str(text);
     }
     Ok(result)
+}
+
+// Older Nix releases repeat the directory in the locked URL, as in
+// `"dir": "sub", "url": "https://example.org/r?dir=sub"`. Nix 2.36 keeps such a
+// lock, reads the directory from the attribute and requests the URL without
+// this option. A URL that names another directory, or one that the attributes
+// lack, has no single meaning, so return None.
+pub(super) fn without_directory<'a>(url: &'a str, dir: Option<&str>) -> Option<&'a str> {
+    match url.split_once("?dir=") {
+        None => Some(url),
+        Some((base, named)) => (Some(named) == dir).then_some(base),
+    }
+}
+
+/// Whether the lock includes submodules that the input's URL does not ask for.
+/// Nix locks them so for a flake that sets `inputs.self.submodules = true`,
+/// which the caller must check in the fetched flake.
+pub(super) fn submodules_from_flake(node: &wire::Node) -> bool {
+    let flag = |attrs: &Option<wire::Attrs>| {
+        let attrs = attrs.as_ref()?;
+        attrs.get("submodules").and_then(|v| v.as_bool())
+    };
+    let git = |attrs: &wire::Attrs| attrs.get("type").and_then(|v| v.as_str()) == Some("git");
+    node.flake
+        && node.locked.as_ref().is_some_and(git)
+        && flag(&node.locked) == Some(true)
+        && node
+            .original
+            .as_ref()
+            .is_some_and(|original| !original.contains_key("submodules"))
 }
 
 // Compare a declared git URL against the canonical declaration URL, allowing
@@ -154,6 +205,7 @@ pub(super) fn replaced_url(url: &str) -> bool {
                 value == "1"
             }
             "ref" => valid_ref(value),
+            "dir" => subdirectory(value),
             "rev" => super::source::revision(value) && !value.bytes().all(|b| b == b'0'),
             _ => false,
         };

@@ -60,6 +60,10 @@ jdix run --deny-all .#tool -- --version
 
 In `mise`, the exact same `--deny-net`, `--deny-write`, and `--deny-all` flags apply across `mise nix dev`, `mise x --flake .`, and `mise run --flake .`.
 
+## Busy servers
+
+Shared CI addresses often hit rate limits. When a source host or binary cache answers with a temporary error (HTTP 408, 429, 500, 502, 503 or 504), `jdix` sends the request up to five times, waiting 1, 2, 4 and 8 seconds, or as long as `Retry-After` asks if that is a minute or less. If several binary caches are configured, it asks each of them once, then repeats the request only to those that gave a temporary error. Failed connections, other errors and failed verification are never retried.
+
 ## Offline workflows
 
 Once a flake's inputs, closure, and trust grants are in place, every operation works completely offline with zero network calls and without re-supplying approval flags:
