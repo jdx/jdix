@@ -490,8 +490,8 @@ fn sourcehut_replaced_query(query: &str) -> Option<bool> {
 }
 
 // The overrides of a replaced input: a non-empty set of
-// `NAME = { follows = "PATH"; }` where PATH is empty or slash-separated
-// input names.
+// `NAME = { follows = "PATH"; }` where PATH is slash-separated input
+// names, possibly with empty components.
 fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
     let overrides = nested_fields(inputs)?;
     if overrides.is_empty() {
@@ -503,7 +503,11 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
             return Ok(false);
         }
         let path = literal(fields, "follows")?;
-        if !path.is_empty() && !path.split('/').all(input_name) {
+        if !path
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .all(input_name)
+        {
             return Ok(false);
         }
     }
