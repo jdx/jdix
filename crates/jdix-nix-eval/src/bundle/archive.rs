@@ -618,7 +618,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
         (ClosureProfile::Standard.limits(), 2048, 48, 3072),
-        (ClosureProfile::Nixpkgs.limits(), 6144, 160, 7168),
+        (ClosureProfile::Nixpkgs.limits(), 8192, 256, 9216),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
@@ -688,7 +688,7 @@ fn file_capacity_does_not_allow_unbounded_directory_lookups() {
     use crate::archive::ClosureProfile;
 
     check_path_capacity(ClosureProfile::Standard, 2047, 3072);
-    check_path_capacity(ClosureProfile::Nixpkgs, 6143, 7168);
+    check_path_capacity(ClosureProfile::Nixpkgs, 8191, 9216);
 }
 
 #[cfg(test)]

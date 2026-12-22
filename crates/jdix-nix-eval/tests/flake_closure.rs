@@ -261,7 +261,8 @@ fn nixpkgs_profile_still_indexes_large_catalogs_outside_the_ordinary_byte_budget
     }; }"#;
     let mut catalog = String::from(r#"{"entries":{"x":{"name":"indexed"}}}"#);
     catalog.extend(std::iter::repeat_n(' ', (4 << 20) - catalog.len()));
-    let pad = " ".repeat(37 << 20);
+    // This leaves 3 of the 64 MiB, so the test fails if the catalog is charged.
+    let pad = " ".repeat(61 << 20);
     let plan = profiled(
         &archive(&[
             ("flake.nix", flake),
