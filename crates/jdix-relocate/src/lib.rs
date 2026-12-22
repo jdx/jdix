@@ -299,7 +299,9 @@ impl Report {
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
 /// In static archives only references in object string literals can change:
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
-/// and arm64 ELF relocatable objects; in BSD archives, the C string section
+/// and arm64 ELF relocatable objects, and the strings in the data of units
+/// compiled by `ocamlopt`, when the whole unit reads as OCaml blocks and no
+/// relocation touches the string; in BSD archives, the C string section
 /// of unsigned arm64 Mach-O objects. These members are linker inputs and are
 /// never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that

@@ -17,6 +17,7 @@ mod jimage;
 mod link;
 mod nixpkgs;
 mod ocaml;
+mod ocaml_archive;
 mod sealed;
 #[cfg(target_os = "macos")]
 mod sign;
