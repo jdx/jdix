@@ -27,6 +27,13 @@ const SUBMODULES: Error =
 // reports zero, as Nix does.
 const REV_COUNT: &str = "revCount of a builtins.fetchGit clone";
 
+// Nix gets the same repository from a URL copied with its final slash. Drop it,
+// so that one commit has one request, grant and cache entry.
+pub(super) fn repository_url(mut url: String) -> String {
+    url.truncate(url.trim_end_matches('/').len());
+    url
+}
+
 #[derive(Default)]
 struct Request {
     url: Option<String>,
@@ -76,6 +83,7 @@ impl<'a> Eval<'a> {
                 "{url}: invalid store path name '{name}' for 'fetchGit'"
             )));
         }
+        let url = repository_url(url);
         // Keep arbitrary locations out of typed requests and diagnostics.
         FetchPin::shallow_request(&url, &rev, request.nar_hash.as_deref()).ok_or(GIT)?;
         self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
