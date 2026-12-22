@@ -126,7 +126,8 @@ impl ClosurePlan {
     ///
     /// Returns an immutable snapshot checked against the original NAR
     /// hash of [Self::store_path]. The output may contain live logical
-    /// store references. No relocation, hook activation or import occurs.
+    /// store references, which [SourceSnapshot::references] lists. No
+    /// relocation, hook activation or import occurs.
     ///
     /// This is for generated sources. Even a valid store output can exceed
     /// the evaluator's source limits (256 MiB NAR, 4096-byte paths and
@@ -218,6 +219,8 @@ impl ClosurePlan {
                 self.store_path
             )));
         }
+        // A run and its replay both capture here, so evaluation learns the
+        // same references from either.
         Ok(snapshot.with_references(root.references.clone()))
     }
 
