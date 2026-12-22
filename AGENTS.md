@@ -2,7 +2,7 @@
 
 A Rust library for mise. Keep provider behavior independent of the host CLI.
 The first target is a cached jq installation in a private prefix without system Nix.
-Development is pre-1.0. Keep changes focused and testable. No external PRs.
+Keep changes focused and testable. No external PRs.
 
 ## Workspace
 

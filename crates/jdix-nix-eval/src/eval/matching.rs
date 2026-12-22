@@ -39,8 +39,17 @@ impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
         found.then_some(n).ok_or(INVALID)
     }
 
+    // As in Nix, `.*?` is an optional `.*`, not a lazy one. Stacked
+    // quantifiers reduce to the one that allows the same repetitions.
     fn quantifier(&mut self) -> Option<u8> {
-        self.bytes.next_if(|b| matches!(b, b'?' | b'*' | b'+'))
+        let mut op = None;
+        while let Some(next) = self.bytes.next_if(|b| matches!(b, b'?' | b'*' | b'+')) {
+            op = Some(match op {
+                Some(op) if op != next => b'*',
+                _ => next,
+            });
+        }
+        op
     }
 
     fn expression(&mut self, depth: usize) -> Result<Expression> {
