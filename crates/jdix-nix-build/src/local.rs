@@ -221,7 +221,10 @@ impl LocalFlake {
     /// The caller must verify HEAD and each recursive gitlink commit and tree,
     /// exclude Git metadata and untracked files, and independently authenticate
     /// the expected SHA-256 SRI of the complete expanded NAR. The snapshot
-    /// must not have replaced any gitlinks with empty directories. No Git
+    /// must not have replaced any gitlinks with empty directories. For
+    /// `inputs.self.submodules`, Nix reads every file as Git stores it, so the
+    /// snapshot must not contain line endings, `$Id$` keywords or encodings
+    /// that `.gitattributes` changed during the checkout. No Git
     /// operation or network access is performed here.
     pub fn with_git_submodules(
         mut self,

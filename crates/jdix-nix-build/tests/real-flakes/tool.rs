@@ -243,8 +243,9 @@ fn snapshot(
     let last_modified = last_modified.parse().expect("lastModified");
     let root = root.with_closure_profile(ClosureProfile::Nixpkgs);
     if gitlinks.is_empty() && root.requests_submodules().unwrap_or(false) {
-        // Git checked out the pinned commits and run.py compares this hash
-        // with the one that Nix finds for the same project.
+        // prepare.sh checked out the pinned commits without conversions, and
+        // run.py compares this hash with the one that Nix finds for the same
+        // project.
         let hash = root.nar_hash().to_owned();
         return root.with_git_submodules(rev, last_modified, None, &hash);
     }
