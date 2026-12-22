@@ -68,11 +68,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// own dependencies are inert.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
-/// A required `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs argument can omit its
-/// declaration when the original is exactly the matching indirect ID and
-/// the lock pins the root of GitHub's `numtide/flake-utils`,
-/// `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs` respectively, or the matching
-/// bare nixpkgs archive or cached path described above. No registry is consulted.
+/// A required `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
+/// argument can omit its declaration when the original is exactly the matching
+/// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
+/// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
+/// respectively, or the matching bare nixpkgs archive or cached path described above. No registry is consulted.
 /// Other implicit inputs are unsupported. The root and its shared ancestor may declare
 /// `inputs.self.submodules`, and it must be a literal boolean. This check
 /// never activates Git fetching. Evaluation requires a matching snapshot
@@ -807,6 +807,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
             return Err(Error::UnsupportedSource(id.into()));
         }
         let name = match (name, source.owner.as_str(), source.repo.as_str()) {
+            (Some("flake-parts"), "hercules-ci", "flake-parts") => "flake-parts",
             (Some("flake-utils"), "numtide", "flake-utils") => "flake-utils",
             (Some("nixpkgs"), "NixOS", "nixpkgs") => "nixpkgs",
             (Some("hydra"), "NixOS", "hydra") => "hydra",
