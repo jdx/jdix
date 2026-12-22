@@ -1020,7 +1020,6 @@ fn substitute_from(
     ask_each(
         substituters,
         |base, retry| {
-            let base = base.trim_end_matches('/');
             let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
             {
                 local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
@@ -1046,14 +1045,18 @@ fn substitute_from(
 /// The first answer `ask` gets from a cache. Every cache is asked once first,
 /// so that one with a temporary error does not delay what another one has. If
 /// none answers, only those with such an error are asked again. The others
-/// keep the answer they gave.
+/// keep the answer they gave. A cache that is listed twice is asked once.
 fn ask_each<T>(
     substituters: &[String],
     mut ask: impl FnMut(&str, &mut Retry) -> io::Result<T>,
     mut wait: impl FnMut(Duration),
 ) -> io::Result<T> {
-    let mut answers = Vec::with_capacity(substituters.len());
+    let mut answers: Vec<(&str, Retry, io::Error)> = Vec::with_capacity(substituters.len());
     for base in substituters {
+        let base = base.trim_end_matches('/');
+        if answers.iter().any(|(asked, ..)| *asked == base) {
+            continue;
+        }
         let mut retry = Retry::default();
         match ask(base, &mut retry) {
             Ok(body) => return Ok(body),
@@ -1290,11 +1293,12 @@ mod tests {
 
     /// Ask caches `a` and `b`, which answer their nth request with
     /// `answer(name, n)`: a value, or a status and its `Retry-After`. Returns
-    /// the result, and the requests and waits in order.
+    /// the result, and the requests and waits in order. The list names `a`
+    /// twice, which must not add requests.
     fn ask_two(
         answer: impl Fn(&str, usize) -> std::result::Result<u8, (u16, Option<u64>)>,
     ) -> (std::result::Result<u8, String>, String) {
-        let bases = ["a".to_owned(), "b".to_owned()];
+        let bases = ["a", "b", "a/"].map(str::to_owned);
         let log = std::cell::RefCell::new(Vec::<String>::new());
         let result = ask_each(
             &bases,
