@@ -16,7 +16,7 @@ mod verify {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    pub(super) fn index(_: &Path, _: &str) -> io::Result<(Node, usize)> {
+    pub(super) fn index(_: &Path, _: &str, _: usize) -> io::Result<(Node, usize)> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -55,11 +55,22 @@ struct Slot {
 }
 
 impl Slot {
-    fn index(&self) -> io::Result<&(Node, usize)> {
+    // An object with more than `max` entries is `QuotaExceeded`. Its index
+    // is dropped as soon as the walk finds one entry too many.
+    fn index(&self, max: usize) -> io::Result<&(Node, usize)> {
         if let Some(index) = self.index.get() {
-            return Ok(index);
+            return match index.1 <= max {
+                true => Ok(index),
+                false => Err(io::ErrorKind::QuotaExceeded.into()),
+            };
         }
-        let index = verify::index(&self.object.path, &self.object.nar_hash).map_err(removed)?;
+        let index =
+            verify::index(&self.object.path, &self.object.nar_hash, max).map_err(|error| {
+                match error.kind() {
+                    io::ErrorKind::QuotaExceeded => error,
+                    _ => removed(error),
+                }
+            })?;
         Ok(self.index.get_or_init(|| index))
     }
 }
@@ -96,6 +107,10 @@ pub enum ClosureEntry {
 
 /// Work that a [ClosureFiles] lookup reports.
 pub enum ClosureVisit<'a> {
+    /// The lookup is about to consult this object, which can build an index
+    /// of its entries and keep it. Lower the number to the most entries the
+    /// index may have. The lookup of a larger object is `QuotaExceeded`.
+    Index(&'a ClosureObject, &'a mut usize),
     /// The lookup consults this object, which matches its NAR hash and has
     /// this many entries in memory.
     Object(&'a str, &'a ClosureObject, usize),
@@ -187,7 +202,9 @@ impl ClosureFiles {
                         .0
                         .get_key_value(&format!("{STORE}{name}"))
                         .ok_or_else(outside)?;
-                    let (root, entries) = slot.index()?;
+                    let mut max = usize::MAX;
+                    visit(ClosureVisit::Index(&slot.object, &mut max))?;
+                    let (root, entries) = slot.index(max)?;
                     visit(ClosureVisit::Object(store_path, &slot.object, *entries))?;
                     at = Some(ClosureLocation {
                         store_path,
@@ -419,6 +436,37 @@ mod tests {
             _ => Ok(()),
         });
         assert_eq!(stopped.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
+    }
+
+    #[test]
+    fn an_object_with_too_many_entries_leaves_no_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = closure(dir.path());
+        let find = |allowed| {
+            let mut counted = None;
+            files
+                .resolve(LOW, "data", true, |visit| {
+                    match visit {
+                        ClosureVisit::Index(_, max) => *max = allowed,
+                        ClosureVisit::Object(_, _, entries) => counted = Some(entries),
+                        ClosureVisit::Bytes(_) => {}
+                    }
+                    Ok(())
+                })
+                .map(|_| counted.unwrap())
+                .map_err(|error| error.kind())
+        };
+        let indexed = || files.0[LOW].index.get().is_some();
+        // The root, `data`, `lib` and its three entries.
+        for allowed in [0, 1, 5] {
+            assert_eq!(find(allowed), Err(io::ErrorKind::QuotaExceeded));
+            assert!(!indexed(), "{allowed}");
+        }
+        assert_eq!(find(6), Ok(6));
+        assert!(indexed());
+        // An index that another lookup built counts the same.
+        assert_eq!(find(5), Err(io::ErrorKind::QuotaExceeded));
+        assert_eq!(find(6), Ok(6));
     }
 
     #[test]

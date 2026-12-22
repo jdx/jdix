@@ -30,15 +30,22 @@ pub(super) fn open_file(path: &Path) -> io::Result<File> {
 
 /// Index the object at `root`, a directory or a regular file, and count its
 /// entries. The index describes exactly the bytes that `nar_hash` covers, so
-/// later changes on disk cannot alter an answer that comes from it.
-pub(super) fn index(root: &Path, nar_hash: &str) -> io::Result<(Node, usize)> {
+/// later changes on disk cannot alter an answer that comes from it. Stops
+/// with `QuotaExceeded` at the first entry over `max`.
+pub(super) fn index(root: &Path, nar_hash: &str, max: usize) -> io::Result<(Node, usize)> {
+    let below_root = max.checked_sub(1).ok_or(io::ErrorKind::QuotaExceeded)?;
     if std::fs::symlink_metadata(root)?.is_symlink() {
         return Err(invalid("closure object is a symlink"));
     }
     let mut file = File::from(open(root, READ, Mode::empty())?);
+    let entries = below_root.min(MAX_NODES);
     let mut walk = Walk {
         out: Hasher(Sha256::new()),
-        entries: MAX_NODES,
+        entries,
+        over: match below_root < MAX_NODES {
+            true => || io::ErrorKind::QuotaExceeded.into(),
+            false => limit,
+        },
         names: MAX_PATH_BYTES,
     };
     write_string(&mut walk.out, MAGIC)?;
@@ -54,7 +61,7 @@ pub(super) fn index(root: &Path, nar_hash: &str) -> io::Result<(Node, usize)> {
             "the object no longer matches its NAR hash",
         ));
     }
-    Ok((node, 1 + MAX_NODES - walk.entries))
+    Ok((node, 1 + entries - walk.entries))
 }
 
 struct Hasher(Sha256);
@@ -73,6 +80,8 @@ impl Write for Hasher {
 struct Walk {
     out: Hasher,
     entries: usize,
+    // The error for one entry too many.
+    over: fn() -> io::Error,
     names: usize,
 }
 
@@ -88,7 +97,7 @@ impl Walk {
             if depth >= MAX_DEPTH {
                 return Err(limit());
             }
-            self.entries = self.entries.checked_sub(1).ok_or_else(limit)?;
+            self.entries = self.entries.checked_sub(1).ok_or_else(self.over)?;
             self.names = self.names.checked_sub(name.len()).ok_or_else(limit)?;
             names.push(name.to_vec());
         }

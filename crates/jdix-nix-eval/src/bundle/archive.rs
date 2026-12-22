@@ -241,6 +241,21 @@ impl<'a> Bundle<'a> {
         }
     }
 
+    /// The most entries that the index of a closure object can have. An
+    /// object that the evaluation already consulted costs nothing more.
+    pub(crate) fn closure_allowance(&self, object: &ClosureObject) -> usize {
+        self.archive.as_ref().map_or(0, |archives| {
+            match archives
+                .closure_objects
+                .borrow()
+                .contains(&(object as *const _))
+            {
+                true => usize::MAX,
+                false => archives.closure_entries.get(),
+            }
+        })
+    }
+
     /// Record a consulted object of an imported closure, whose index holds
     /// this many entries.
     pub(crate) fn record_closure_object(
@@ -250,10 +265,13 @@ impl<'a> Bundle<'a> {
         entries: usize,
     ) -> Result<()> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
-        if archives.closure_objects.borrow_mut().insert(object) {
+        let mut consulted = archives.closure_objects.borrow_mut();
+        if !consulted.contains(&(object as *const _)) {
             let left = archives.closure_entries.get().checked_sub(entries);
             archives.closure_entries.set(left.ok_or(Error::Limit)?);
+            consulted.insert(object);
         }
+        drop(consulted);
         self.record_output(path, &object.nar_hash)
     }
 
@@ -809,4 +827,31 @@ fn check_path_capacity(
         Err(Error::Limit)
     ));
     assert!(files.get(TreeId(0), &names[dirs], true).is_ok());
+}
+
+#[test]
+fn closure_objects_share_one_allowance_of_index_entries() {
+    use jdix_store::source::{nar_from_files, nar_hash};
+
+    let nar = nar_from_files([("a", b"1".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let limits = crate::archive::ClosureProfile::Standard.limits();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &limits).unwrap();
+    let [first, second] = ["first", "second"].map(|name| ClosureObject {
+        path: name.into(),
+        nar_hash: nar_hash(&nar),
+        references: BTreeSet::new(),
+    });
+    let left = bundle.closure_allowance(&second);
+    assert_eq!(left, MAX_CLOSURE_ENTRIES);
+    bundle.record_closure_object("1", &first, left - 4).unwrap();
+    // Only the first lookup of an object counts.
+    assert_eq!(bundle.closure_allowance(&first), usize::MAX);
+    bundle.record_closure_object("1", &first, left - 4).unwrap();
+    assert_eq!(bundle.closure_allowance(&second), 4);
+    assert_eq!(
+        bundle.record_closure_object("2", &second, 5),
+        Err(Error::Limit)
+    );
+    bundle.record_closure_object("2", &second, 4).unwrap();
 }

@@ -76,6 +76,10 @@ impl<'a> Eval<'a> {
             .files
             .resolve(&at.store_path, &at.path, follow_final, |visit| {
                 let step = match visit {
+                    ClosureVisit::Index(object, max) => {
+                        *max = bundle.closure_allowance(object);
+                        Ok(())
+                    }
                     ClosureVisit::Bytes(bytes) => self.charge(32 + bytes),
                     ClosureVisit::Object(path, object, entries) => self
                         .charge(512)
@@ -93,6 +97,7 @@ impl<'a> Eval<'a> {
             Ok(found) => Ok(Ok(found)),
             Err(error) => match error.kind() {
                 kind @ (ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(Err(kind)),
+                ErrorKind::QuotaExceeded => Err(Error::Limit),
                 ErrorKind::InvalidData => Err(Error::Unsupported(
                     "path outside the closure of an imported output",
                 )),
