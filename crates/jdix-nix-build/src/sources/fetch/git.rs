@@ -570,7 +570,8 @@ impl From<bool> for Checkout {
 /// it against `nar_hash`. When `fetch_submodules` is true, each `160000`
 /// gitlink is resolved recursively through `.gitmodules` and checked out at its
 /// pinned commit SHA; missing mappings or non-HTTPS submodule URLs fail closed.
-/// Without a `nar_hash`, `rev` must be a commit ID, which pins the tree.
+/// Without a `nar_hash`, `rev` must be the ID of a commit itself, which pins the
+/// tree, and not of a tag for one.
 pub(crate) fn fetch_fixed<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
@@ -632,14 +633,14 @@ pub(crate) fn fetch_fixed<R: Read>(
     limits.verify_nar(nar, nar_hash).map_err(fail)
 }
 
-/// Fetch `rev` and return its objects and root tree. With `bare_tree`, `rev`
-/// may name a tree itself. A tag object that leads to a tree is refused either
-/// way, as `nix-prefetch-git` does.
+/// Fetch `rev` and return its objects and root tree. With `any_object`, `rev`
+/// may also name a tag object or a tree, not only a commit. A tag object that
+/// leads to a tree is refused either way, as `nix-prefetch-git` does.
 fn fetch_rev_tree<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
-    bare_tree: bool,
+    any_object: bool,
     budget: &mut FetchBudget,
     fail: &impl Fn(io::Error) -> BuildError,
 ) -> Result<(Objects, Oid), BuildError> {
@@ -725,10 +726,10 @@ fn fetch_rev_tree<R: Read>(
                 let commit = tree::commit(data).map_err(fail)?;
                 return Ok((objects, commit.tree));
             }
-            Some((Kind::Tag, data)) => {
+            Some((Kind::Tag, data)) if any_object => {
                 current = tree::peel_tag(data).map_err(fail)?;
             }
-            Some((Kind::Tree, _)) if bare_tree && !peeled && current == want => {
+            Some((Kind::Tree, _)) if any_object && !peeled && current == want => {
                 return Ok((objects, want));
             }
             Some(_) => return Err(fail(invalid("git rev is not a commit"))),
