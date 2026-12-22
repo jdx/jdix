@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 /// Deepest nesting of collections.
 const MAX_DEPTH: usize = 32;
 
+/// Most line ends and commas in a document. Each value but the first of its
+/// collection follows one, so this bounds the memory that a document takes.
+/// Lockfiles of large projects have one in every 33 bytes, which is half of this
+/// in the largest file that is read.
+const MAX_VALUES: usize = 1 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Yaml {
     /// A scalar as written, without its quotes. Null, booleans and numbers are
@@ -21,6 +27,10 @@ pub(super) enum Yaml {
 
 impl Yaml {
     pub(super) fn parse(text: &str) -> Result<Self, String> {
+        let values = text.bytes().filter(|byte| matches!(byte, b'\n' | b','));
+        if values.count() > MAX_VALUES {
+            return Err("too many values".into());
+        }
         let mut lines = Vec::new();
         for (number, line) in text.lines().enumerate() {
             let content = line.trim_start_matches(' ');
@@ -366,6 +376,16 @@ mod tests {
 
     fn map<const N: usize>(fields: [(&str, Yaml); N]) -> Yaml {
         Yaml::Map(fields.map(|(key, value)| (key.to_owned(), value)).into())
+    }
+
+    #[test]
+    fn bounds_the_values_of_a_document() {
+        for (first, other, last) in [("a: 1", "\n", ""), ("a: [1", ",1", "]")] {
+            let document = |others: usize| format!("{first}{}{last}", other.repeat(others));
+            assert!(Yaml::parse(&document(MAX_VALUES)).is_ok(), "{first}");
+            let error = Yaml::parse(&document(MAX_VALUES + 1)).unwrap_err();
+            assert_eq!(error, "too many values");
+        }
     }
 
     #[test]

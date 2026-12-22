@@ -522,6 +522,11 @@ fn fails_closed_on_unsupported_derivations() {
             "/build/home",
             "COMPOSER_HOME is unsupported",
         ),
+        (
+            "COMPOSER_DISABLE_NETWORK",
+            "1",
+            "COMPOSER_DISABLE_NETWORK is unsupported",
+        ),
     ] {
         let mut drv = drv.clone();
         drv["env"][key] = json!(value);
@@ -618,9 +623,14 @@ fn refuses_packages_that_composer_takes_from_their_repositories() {
 /// What Composer 2.7.9 to 2.11.4 install from the source with `auto`.
 #[test]
 fn knows_the_versions_that_composer_calls_development_versions() {
-    let realize = |version: &str, preferred: &Value| {
+    let realize_as = |version: &str, normalized: Value, preferred: &Value| {
         let project = json!({ "config": { "preferred-install": preferred } }).to_string();
-        let lock = lock().replacen("dev-feature/x", version, 1);
+        let mut lock: Value = serde_json::from_str(&lock()).unwrap();
+        let package = &mut lock["packages"][2];
+        assert_eq!(package["name"], "acme/two");
+        package["version"] = json!(version);
+        package["version_normalized"] = normalized;
+        let lock = lock.to_string();
         let dirs = Dirs::new();
         let inputs = dirs.source(
             &[("composer.json", &project), ("composer.lock", &lock)],
@@ -631,6 +641,7 @@ fn knows_the_versions_that_composer_calls_development_versions() {
             .unwrap_err()
             .to_string()
     };
+    let realize = |version: &str, preferred: &Value| realize_as(version, Value::Null, preferred);
     let auto = [json!("auto"), json!({ "acme/*": "auto" })];
     for version in [
         "1.0dev",
@@ -642,6 +653,9 @@ fn knows_the_versions_that_composer_calls_development_versions() {
         "1.x-dev",
         "dev-main",
         "dev-main+x",
+        "master",
+        "trunk",
+        "default",
     ] {
         for preferred in &auto {
             let error = realize(version, preferred);
@@ -658,6 +672,16 @@ fn knows_the_versions_that_composer_calls_development_versions() {
             let error = realize(version, preferred);
             assert!(error.contains("hash mismatch"), "{version}: {error}");
         }
+    }
+    // Composer goes by the normalized version of a lockfile that has one.
+    for (normalized, reason) in [
+        (json!("dev-main"), "whose source composer.json prefers"),
+        (json!("2.0.0.0-dev"), "whose source composer.json prefers"),
+        (json!("2.0.0.0"), "hash mismatch"),
+        (json!(2), "hash mismatch"),
+    ] {
+        let error = realize_as("2.0", normalized.clone(), &auto[0]);
+        assert!(error.contains(reason), "{normalized}: {error}");
     }
 }
 
