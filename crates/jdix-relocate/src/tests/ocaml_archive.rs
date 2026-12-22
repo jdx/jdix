@@ -298,6 +298,10 @@ fn ocaml_archive_refuses_references_outside_whole_strings() {
             change(&|d| d.filled.push(last as u64)),
         ),
         ("unterminated address table", set(TABLE + 8, 1)),
+        (
+            "relocation into the table's terminator",
+            change(&|d| d.filled.push(TABLE as u64 + 7)),
+        ),
         ("relocated block", change(&|d| d.filled.push(0))),
         (
             "address table inside a block",

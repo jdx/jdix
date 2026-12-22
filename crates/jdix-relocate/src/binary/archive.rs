@@ -482,7 +482,7 @@ fn ocaml_strings(
                 while filled.binary_search(&at).is_ok() {
                     at += 8;
                 }
-                (bytes.get(at..at + 8)? == [0; 8]).then_some(())?;
+                (bytes.get(at..at + 8)? == [0; 8] && !written(at..at + 8)).then_some(())?;
                 at += 8;
                 continue;
             }
