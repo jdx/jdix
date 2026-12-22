@@ -470,7 +470,8 @@ impl CompatibilityTarget {
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// The literal `/.` equals the lexical filesystem root obtained by walking
-    /// up with `dirOf`. It grants no access to files or directories.
+    /// up with `dirOf` or with `path + "/.."`. Neither it nor any other path
+    /// above an archive grants access to files or directories.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
     /// cannot rename the root of the verified archive.

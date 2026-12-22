@@ -164,6 +164,27 @@ fn fileset_can_reconstruct_its_own_archive_from_typed_ancestors() {
 }
 
 #[test]
+fn a_parent_join_can_return_to_its_own_archive_only() {
+    let test = |expr: &str| plan(&FLAKE.replace("nested.name", &format!("({expr})")), NESTED);
+    // Nix 2.36.0 reads through the parent when the name is the source's own.
+    let name = "${baseNameOf (toString ./.)}";
+    for expr in [
+        format!(r#"import (./. + "/../{name}/dev/name.nix")"#),
+        format!(r#"import (./dev + "/../.." + "/{name}/dev/name.nix")"#),
+    ] {
+        let result = test(&expr).unwrap();
+        assert!(result.drv_path.ends_with("-flattened-root.drv"), "{expr}");
+    }
+    for expr in [
+        format!(r#"import (./. + "/../{name}-other/dev/name.nix")"#),
+        r#"builtins.seq nested.name (import (./. + "/../${baseNameOf copy}/name.nix"))"#.into(),
+        format!(r#"import (./. + "/../{name}/../../../etc/passwd")"#),
+    ] {
+        assert!(test(&expr).is_err(), "{expr}");
+    }
+}
+
+#[test]
 fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
     for invalid in [
         r#"(/. + ("/." + toString ./.))"#,
