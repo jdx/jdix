@@ -359,6 +359,21 @@ impl Pool {
         self.0.get(name)
     }
 
+    /// The objects at `paths`.
+    pub(crate) fn only<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Self, BuildError> {
+        let mut only = Self::default();
+        for path in paths {
+            let name = store_name(path)?;
+            if let Some(object) = self.0.get(name) {
+                only.0.insert(name.to_owned(), object.clone());
+            }
+        }
+        Ok(only)
+    }
+
     pub(crate) fn check_pinned(&self, pinned: &BTreeMap<String, String>) -> Result<(), BuildError> {
         for object in self.0.values() {
             if let Some(expected) = pinned.get(&object.store_path)
