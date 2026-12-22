@@ -51,6 +51,7 @@ impl Mirror {
         url: &str,
     ) -> io::Result<Cursor<Vec<u8>>> {
         self.send(namespace, key, url, &[], None, false)
+            .map(|(body, _)| body)
     }
 
     pub(crate) fn upstream(
@@ -74,7 +75,7 @@ impl Mirror {
             hasher.update(body);
         }
         let key = format!("request:{}", hex(&hasher.finalize()));
-        let response = self.send(
+        let (response, answered_by) = self.send(
             "upstream",
             &key,
             request.url,
@@ -82,12 +83,7 @@ impl Mirror {
             request.body,
             request.final_url.is_some(),
         )?;
-        if let Some(final_url) = request.final_url
-            && let Ok(url) = fs::read_to_string(answered_by(
-                &self.file("upstream", &key),
-                response.get_ref(),
-            ))
-        {
+        if let (Some(final_url), Some(url)) = (request.final_url, answered_by) {
             let _ = final_url.set(url);
         }
         Ok(response)
@@ -103,22 +99,27 @@ impl Mirror {
         // Whether the caller needs the URL that answered. Entries from before
         // the mirror kept it are fetched again online.
         wants_final_url: bool,
-    ) -> io::Result<Cursor<Vec<u8>>> {
+    ) -> io::Result<(Cursor<Vec<u8>>, Option<String>)> {
         use std::io::Write;
         use std::process::Stdio;
         self.requests += 1;
         let file = self.file(namespace, key);
         let missing = file.with_extension("404");
-        let mut incomplete = false;
-        if let Ok(bytes) = fs::read(&file) {
-            incomplete = self.online && wants_final_url && !answered_by(&file, &bytes).exists();
-            if !incomplete {
-                return Ok(Cursor::new(bytes));
-            }
+        // Runs share a mirror without a lock, so the URL that answered and its
+        // body are one record, published by one rename.
+        let answer = file.with_extension("answer");
+        if wants_final_url && let Ok(record) = fs::read(&answer) {
+            return read_answer(record);
         }
+        let body_only = fs::read(&file).ok();
         // An entry that has a body was not missing before, so ask again.
-        if missing.exists() && !incomplete {
+        if body_only.is_none() && missing.exists() {
             return Err(io::ErrorKind::NotFound.into());
+        }
+        if let Some(bytes) = body_only
+            && !(wants_final_url && self.online)
+        {
+            return Ok((Cursor::new(bytes), None));
         }
         if !self.online {
             return Err(io::Error::other(format!("offline mirror lacks {url}")));
@@ -199,21 +200,16 @@ impl Mirror {
                 )))
             }
             "200" => {
-                // Before the body, which marks the entry as complete. An
-                // earlier interrupted download may have left a stale one.
-                let sidecar = answered_by(&file, &fs::read(&tmp)?);
-                if wants_final_url || final_url != url {
-                    let part = tmp.with_extension(format!("url-part{}", std::process::id()));
-                    fs::write(&part, final_url)?;
-                    fs::rename(part, sidecar)?;
-                } else if let Err(e) = fs::remove_file(sidecar)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(e);
-                }
-                fs::rename(&tmp, &file)?;
                 self.downloads += 1;
-                Ok(Cursor::new(fs::read(&file)?))
+                if !wants_final_url {
+                    fs::rename(&tmp, &file)?;
+                    return Ok((Cursor::new(fs::read(&file)?), None));
+                }
+                let mut record = format!("{final_url}\n").into_bytes();
+                record.extend(fs::read(&tmp)?);
+                fs::write(&tmp, &record)?;
+                fs::rename(&tmp, &answer)?;
+                read_answer(record)
             }
             "404" => {
                 let _ = fs::remove_file(&tmp);
@@ -228,12 +224,17 @@ impl Mirror {
     }
 }
 
-/// Where the mirror keeps the URL that answered with `body`, if the caller
-/// asked for it or a redirect led there.
-/// Runs share a mirror without a lock, so it is named after the body: another
-/// run's answer to the same request cannot change which URL this one has.
-fn answered_by(file: &Path, body: &[u8]) -> PathBuf {
-    file.with_extension(format!("{}.url", hex(&Sha256::digest(body))))
+/// Split a mirror record into its body and the URL that answered, which is the
+/// first line.
+fn read_answer(mut record: Vec<u8>) -> io::Result<(Cursor<Vec<u8>>, Option<String>)> {
+    let end = record
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(|| io::Error::other("mirror record lacks its URL"))?;
+    let body = record.split_off(end + 1);
+    record.pop();
+    let url = String::from_utf8(record).map_err(io::Error::other)?;
+    Ok((Cursor::new(body), Some(url)))
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<PathBuf> {
@@ -552,7 +553,9 @@ pub fn realize(args: &[String]) -> Value {
         return value;
     };
     let package = (&closure, output.as_str());
-    let mut options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
+    let mut options = PlanOptions::new()
+        .with_inputs(&inputs)
+        .with_fetches(&fetches);
     if let Some(proxy) = &go_proxy {
         options = options.with_public_go_proxy(proxy);
     }
