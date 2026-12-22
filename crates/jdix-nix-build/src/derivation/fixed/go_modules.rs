@@ -16,7 +16,7 @@ use super::go_proxy::PublicGoProxy;
 use super::npm_deps::Attributes;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
-    stdenv_script,
+    source_root, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -166,16 +166,8 @@ fn parse(
     let src = attrs.get("src")?;
     let src = source_input(&src, inputs, input_outputs)
         .ok_or_else(|| format!("{HOOK} requires src among the inputs"))?;
-    let source_root = attrs.get("sourceRoot")?;
-    let source_root = if source_root.is_empty() {
-        ""
-    } else {
-        // stdenv unpacks to the store name without its hash.
-        let (_, name) = src.name.split_once('-').unwrap_or_default();
-        let rest = source_root.strip_prefix(name);
-        rest.filter(|rest| rest.is_empty() || rest.starts_with('/'))
-            .ok_or_else(|| unsupported("sourceRoot"))?
-    };
+    let root = attrs.get("sourceRoot")?;
+    let source_root = source_root(&root, &src).ok_or_else(|| unsupported("sourceRoot"))?;
     let mut dir = Vec::new();
     for part in source_root.split('/').chain(mod_root.split('/')) {
         match part {

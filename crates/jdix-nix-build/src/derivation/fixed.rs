@@ -32,6 +32,7 @@ mod nupkg;
 mod php;
 mod pnpm_deps;
 mod pypi;
+mod swiftpm_deps;
 mod tar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unzip;
@@ -50,6 +51,7 @@ use mix_deps::MixDeps;
 use npm_deps::NpmDeps;
 use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
+use swiftpm_deps::SwiftPmDeps;
 use yarn_deps::YarnDeps;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
@@ -234,6 +236,8 @@ enum Kind {
     GoModules(Box<GoModules>),
     /// The packages and repositories of nixpkgs' `fetchMixDeps`.
     MixDeps(MixDeps),
+    /// The checkouts of nixpkgs' `fetchSwiftPMDeps`.
+    SwiftPmDeps(SwiftPmDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -251,6 +255,7 @@ impl Kind {
             Kind::ComposerVendor(vendor) => vendor.sources(),
             Kind::GoModules(modules) => modules.sources(),
             Kind::MixDeps(deps) => deps.sources(),
+            Kind::SwiftPmDeps(deps) => deps.sources(),
             _ => Vec::new(),
         }
     }
@@ -927,6 +932,9 @@ impl Fixed {
                     let matches = |path: &Path| self.matches(path);
                     mix_deps::realize(&self.drv, deps, pool, &path, &matches, upstream)?;
                 }
+                Kind::SwiftPmDeps(deps) => {
+                    ignored = swiftpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
@@ -1217,7 +1225,8 @@ impl Fixed {
             | Kind::ComposerDeps(_)
             | Kind::ComposerVendor(_)
             | Kind::GoModules(_)
-            | Kind::MixDeps(_) => {
+            | Kind::MixDeps(_)
+            | Kind::SwiftPmDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -2102,6 +2111,17 @@ fn source_input(
     })
 }
 
+/// The path below `src` of a stdenv `sourceRoot`, which starts with the name that
+/// `src` is unpacked to: that of the store path without its hash.
+fn source_root<'a>(root: &'a str, src: &SourceInput) -> Option<&'a str> {
+    if root.is_empty() {
+        return Some("");
+    }
+    let (_, name) = src.name.split_once('-')?;
+    let rest = root.strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
 /// Recognize a fetcher that downloads the packages a lockfile pins.
 fn dependencies(
     json: &Json,
@@ -2118,6 +2138,7 @@ fn dependencies(
         composer_vendor::recipe,
         go_modules::recipe,
         mix_deps::recipe,
+        swiftpm_deps::recipe,
     ]
     .into_iter()
     .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))

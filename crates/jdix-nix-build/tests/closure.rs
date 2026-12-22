@@ -56,6 +56,9 @@ mod replay;
 #[cfg(target_os = "linux")]
 #[path = "closure/shallow.rs"]
 mod shallow;
+#[cfg(target_os = "linux")]
+#[path = "closure/swiftpm_deps.rs"]
+mod swiftpm_deps;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
