@@ -48,12 +48,15 @@ pub(crate) fn rewrite_file(
 ) -> io::Result<Rewritten> {
     let archive = archive_in(bytes)?;
     if archive == Some("ZIP")
-        && paths::next_reference(bytes, 0).is_some()
+        && (paths.renames_store() || paths::next_reference(bytes, 0).is_some())
         && let Some(end) = zipapp::script(bytes)
     {
-        let changed = paths.rewrite(&mut bytes[..end])?;
+        let (changed, words) = rename_text(&mut bytes[..end], paths)?;
         report.text_files_changed += usize::from(changed);
-        return Ok(Rewritten::changed(changed));
+        return Ok(Rewritten {
+            words,
+            ..Rewritten::changed(changed)
+        });
     }
     let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
@@ -415,8 +418,8 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     })
 }
 
-/// Rename the references in a file, and the words of a shell script that name
-/// the store directory. Returns whether anything changed, and whether words
+/// Rename the references in a file and, in a store rename, the words of a
+/// shell script that name the store directory. Returns whether anything changed, and whether words
 /// did.
 fn rename_text(bytes: &mut [u8], paths: &Paths) -> io::Result<(bool, bool)> {
     let changed = paths.rewrite(bytes)?;

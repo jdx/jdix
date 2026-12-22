@@ -1,13 +1,15 @@
 //! A script before a ZIP archive is outside the archive's checksums, so it is
 //! rewritten if nothing in the archive names a store path.
 
+use super::store::{TOOL, sources, store_dir};
 use super::{input, jq, private, relocate};
-use crate::{Report, binary, paths::Paths};
+use crate::{Report, binary, paths::Paths, relocate_store, restore_store};
 use flate2::{Compression, Crc, write::DeflateEncoder};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 /// A ZIP, with the parts a test may damage.
 #[derive(Default)]
@@ -159,6 +161,47 @@ fn a_relocated_script_before_a_zip_stays_executable() {
     assert_eq!(expected.len(), zip.script.len());
     expected.extend(&zip.build()[zip.script.len()..]);
     assert_eq!(fs::read(app).unwrap(), expected);
+}
+
+/// In a renamed store, a shell script before a ZIP has its words renamed as
+/// one alone in a file does, whether or not it also names a store path. The
+/// archive's own mentions of the directory stay.
+#[test]
+fn words_of_a_shell_script_before_a_zip_are_renamed() {
+    let store = store_dir();
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let bin = trees[0].1.join("bin");
+    let zips = [TOOL, ""].map(|tool| {
+        let mut zip = Zip::new(format!(
+            "#!{tool}/bin/sh\nls /nix/store\nexec unzip -p \"$0\"\n"
+        ));
+        zip.members
+            .push(member("run.sh", "#!/bin/sh\nls /nix/store\n", false));
+        zip
+    });
+    for (n, zip) in zips.iter().enumerate() {
+        fs::write(bin.join(format!("app{n}")), zip.build()).unwrap();
+    }
+    let report = relocate_store(&trees, store.path()).unwrap();
+    let copied = report.objects[0].path.join("bin");
+    let target = source.path().join("restored");
+    restore_store(&copied, &target, store.path(), &[]).unwrap();
+    let directory = store.path().to_str().unwrap();
+    for (n, zip) in zips.iter().enumerate() {
+        let name = format!("app{n}");
+        let original = zip.build();
+        let mut expected = String::from_utf8(zip.script.clone())
+            .unwrap()
+            .replace("/nix/store", directory)
+            .into_bytes();
+        expected.extend(&original[zip.script.len()..]);
+        assert_eq!(fs::read(copied.join(&name)).unwrap(), expected, "{name}");
+        let time = fs::metadata(copied.join(&name)).unwrap().modified();
+        let age = time.unwrap().duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(age.as_secs(), u64::from(binary::RENAMED_MTIME), "{name}");
+        assert_eq!(fs::read(target.join(&name)).unwrap(), original, "{name}");
+    }
 }
 
 #[test]
