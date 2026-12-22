@@ -64,112 +64,6 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
     }
-    // proj names a registry entry that its parent replaces. Each answer is that
-    // of Nix 2.36.0 for the `flake:` spelling.
-    let rev = "0123456789abcdef0123456789abcdef01234567";
-    let upper = rev.to_uppercase();
-    let long = "x".repeat(300);
-    let refs = [
-        ("nixos-23.11", true),
-        ("Main", true),
-        ("HEAD", true),
-        ("cafe", true),
-        ("2024-01-02", true),
-        ("_x", true),
-        ("_", true),
-        ("+x", true),
-        ("+", true),
-        ("@x", true),
-        ("x@", true),
-        ("x@@y", true),
-        ("x!y", true),
-        ("$x", true),
-        ("x&y", true),
-        ("x(y)", true),
-        ("x,y", true),
-        ("x;y", true),
-        ("=x", true),
-        ("x'y", true),
-        ("x`y", true),
-        ("x<y", true),
-        // An escaped backslash, so the ref has just one.
-        (r"x\\y", true),
-        ("x.locks", true),
-        ("x-", true),
-        (long.as_str(), true),
-        ("-", false),
-        ("-x", false),
-        (".x", false),
-        (".lock", false),
-        ("x.", false),
-        ("x..y", false),
-        ("..", false),
-        ("x.lock", false),
-        ("@", false),
-        ("x~y", false),
-        ("x*y", false),
-        ("x:y", false),
-        ("x#y", false),
-    ];
-    let mut names = refs
-        .map(|(name, ok)| (format!("nixpkgs/{name}"), ok))
-        .to_vec();
-    names.extend(refs.map(|(name, ok)| (format!("nixpkgs/{name}/{rev}"), ok)));
-    names.extend(
-        [
-            ("nixpkgs", true),
-            ("flake-utils", true),
-            ("a_b-", true),
-            ("A", true),
-            ("nixpkgs/", true),
-            ("nixpkgs//main", true),
-            ("nixpkgs//main//", true),
-            ("nixpkgs/REV", true),
-            ("nixpkgs/UPPER", true),
-            ("nixpkgs/main/UPPER", true),
-            ("nixpkgs/main//REV/", true),
-            ("nixpkgs/REV/REV", true),
-            ("nixpkgs/REV/main", false),
-            ("nixpkgs/main/dev", false),
-            ("nixpkgs/main/dev/REV", false),
-            ("nixpkgs/main/REV/REV", false),
-            ("nixpkgs/../outside", false),
-            ("nixpkgs#x", false),
-            ("", false),
-            ("_a", false),
-            ("-a", false),
-            ("1nixpkgs", false),
-            ("nix.pkgs", false),
-            ("a+b", false),
-            ("flake:nixpkgs", false),
-            ("//nixpkgs", false),
-            // Nix takes these. They stay refused.
-            ("/outside", false),
-            ("nixpkgs?dir=lib", false),
-            ("nixpkgs?ref=main", false),
-            ("nixpkgs/x%5fy", false),
-            ("nixpkgs/x y", false),
-            ("nixpkgs/x%5Cy", false),
-            ("nixpkgs/x^y", false),
-            ("nixpkgs/x[y", false),
-            ("nixpkgs/x{y}", false),
-            ("nixpkgs/x|y", false),
-        ]
-        .map(|(name, ok)| (name.replace("REV", rev).replace("UPPER", &upper), ok)),
-    );
-    for (name, ok) in names {
-        // Without `flake:`, a name with a colon is another kind of URL.
-        for url in [format!("flake:{name}"), name] {
-            if url == "flake:nixpkgs" {
-                continue;
-            }
-            let child = consumer.replace("github:sample/original", &url);
-            match check(&helpers, &child) {
-                Ok(plan) => assert!(ok && plan.args == ["ok"], "{url}"),
-                Err(error) => assert!(!ok && matches!(error, Error::Inputs(_)), "{url}: {error:?}"),
-            }
-        }
-    }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
     assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
     for child in [
@@ -267,7 +161,6 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "git+https://github.com/sample/original?lfs=1",
         ),
         consumer.replace("github:sample/original", "path:/outside"),
-        consumer.replace("github:sample/original", "/outside"),
         consumer.replace(
             "github:sample/original",
             "https://flakehub.com/f/NixOS/nixpkgs/0.1?dir=x",

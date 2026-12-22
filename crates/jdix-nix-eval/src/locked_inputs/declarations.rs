@@ -420,10 +420,6 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(url.len() <= 4096
             && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
-    let registry = url.strip_prefix("flake:").unwrap_or(url);
-    if !registry.contains(':') {
-        return Ok(registry_name(registry));
-    }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
@@ -854,38 +850,6 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         url.push_str(dir);
     }
     Ok(url)
-}
-
-// A registry name, `ID`, `ID/REF`, `ID/REV` or `ID/REF/REV`. Only a replaced
-// input uses this. The name is never looked up and pins nothing, so this takes
-// the refs that Nix 2.36 takes, unlike `github_ref`. Nix skips empty parts.
-fn registry_name(name: &str) -> bool {
-    let commit = |part: &str| part.len() == 40 && part.bytes().all(|b| b.is_ascii_hexdigit());
-    let mut parts = name.split('/').filter(|part| !part.is_empty());
-    !name.starts_with('/')
-        && parts.next().is_some_and(|id| {
-            id.starts_with(|c: char| c.is_ascii_alphabetic())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
-        && parts.next().is_none_or(registry_ref)
-        && parts.next().is_none_or(commit)
-        && parts.next().is_none()
-}
-
-// A branch, a tag or a commit without a slash. Nix 2.36 takes all of these in a
-// registry URL, even a backslash, which it refuses as `%5C`. It also takes
-// `^ [ ] { } | >`, spaces and percent-encoding, which no real name needs.
-fn registry_ref(name: &str) -> bool {
-    !name.starts_with(['-', '.'])
-        && !name.ends_with('.')
-        && !name.ends_with(".lock")
-        && !name.contains("..")
-        && name != "@"
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.+@!$&(),;='\"<\\`".contains(&b))
 }
 
 // Dotted numbers are literal refs, never compared as versions, and so are
