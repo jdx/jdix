@@ -21,6 +21,9 @@ pub(super) fn direct_matches(
     }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     if declaration.contains_key("url") {
+        if super::super::file::is_null_device(original) {
+            return null_device_matches(declaration, original);
+        }
         if declaration
             .keys()
             .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
@@ -39,6 +42,27 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(declared, url));
     }
     forge_fields_match(declaration, original)
+}
+
+fn null_device_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "type" | "url" | "narHash" | "flake" | "inputs"))
+    {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    let optional = |key: &str| {
+        declaration
+            .contains_key(key)
+            .then(|| literal(declaration, key))
+            .transpose()
+    };
+    Ok(super::super::file::null_device_matches(
+        optional("type")?,
+        literal(declaration, "url")?,
+        optional("narHash")?,
+        original,
+    ))
 }
 
 // direct_urls already validated the original against the resolved source.

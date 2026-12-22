@@ -1135,7 +1135,29 @@ fn locks_the_null_device_without_opening_it() {
                 "{declared}"
             );
             // The evaluator accepts what was locked.
-            jdix_nix_eval::locked_inputs::resolve(outcome.lock()).unwrap();
+            jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
+        }
+        let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+        for declared in [
+            format!(r#"url = "{url}?narHash={encoded}";"#),
+            format!(r#"type = "file"; url = "{url}"; narHash = "{hash}";"#),
+        ] {
+            let flake =
+                format!(r#"{{ inputs.n = {{ {declared} flake = false; }}; outputs = _: {{ }}; }}"#);
+            let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+            let lock = json(outcome.lock());
+            assert_eq!(lock["nodes"]["n"]["original"]["narHash"], hash);
+            jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
+        }
+        for kind in ["git", "tarball"] {
+            let flake = format!(
+                r#"{{ inputs.n = {{ type = "{kind}"; url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#
+            );
+            let err = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+            assert!(
+                err.to_string().contains("the null device as input"),
+                "{err}"
+            );
         }
     }
     let pinned = r#"{ inputs.n = { type = "file"; url = "file:///dev/null"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; flake = false; }; outputs = _: { }; }"#;

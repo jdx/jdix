@@ -272,6 +272,18 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
             )));
         }
     };
+    // An explicit type replaces the one its URL implies. The null device is
+    // never opened, so no fetcher that would read it may take it.
+    if kind != "file"
+        && attrs
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(is_null_device)
+    {
+        return Err(BuildError::Unsupported(format!(
+            "input '{name}': the null device as input type '{kind}'"
+        )));
+    }
     // A pin of another type would read as no pin at all.
     let present = attrs.contains_key("narHash").then_some("narHash");
     for key in required.iter().copied().chain(present) {

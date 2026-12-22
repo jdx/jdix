@@ -16,8 +16,11 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     let unsupported = || Error::UnsupportedSource(id.into());
     let original = node.original.as_ref().ok_or_else(unsupported)?;
     let locked = node.locked.as_ref().ok_or_else(unsupported)?;
+    // A declaration may pin the file itself. Nix then records the pin in
+    // `original` too.
+    let pin = original.get("narHash");
     if node.flake
-        || original.len() != 2
+        || original.len() != 2 + usize::from(pin.is_some())
         || locked.len() != 3
         || original.get("type") != locked.get("type")
         || original.get("url") != locked.get("url")
@@ -32,7 +35,9 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     };
     let url = text("url")?;
     if NULL_DEVICE.contains(&url) {
-        if text("narHash")? != EMPTY_FILE_NAR {
+        if text("narHash")? != EMPTY_FILE_NAR
+            || pin.is_some_and(|hash| hash.as_str() != Some(EMPTY_FILE_NAR))
+        {
             return Err(Error::InvalidSource(id.into()));
         }
         return Ok(Source {
@@ -46,6 +51,9 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
             dir: None,
             submodules: false,
         });
+    }
+    if pin.is_some() {
+        return Err(unsupported());
     }
     let (owner, repo_path) = if let Some(rest) = url.strip_prefix(GITHUB_PREFIX) {
         let mut parts = rest.splitn(5, '/');
@@ -131,6 +139,49 @@ pub(super) fn declaration(
         return Err(Error::InvalidSource(id.into()));
     }
     Ok(expected)
+}
+
+/// Whether a declaration is the null device that `original` records, in the
+/// `url = …` or the `type = "file"; url = …` form. A pin may follow the URL or
+/// stand beside it, where it wins. It must be the recorded one.
+pub(super) fn null_device_matches(
+    kind: Option<&str>,
+    url: &str,
+    pin: Option<&str>,
+    original: &wire::Attrs,
+) -> bool {
+    let url = match kind {
+        None => url.strip_prefix("file+").unwrap_or(url),
+        Some("file") => url,
+        Some(_) => return false,
+    };
+    let (base, query) = match url.split_once('?') {
+        None => (url, None),
+        Some((base, query)) => match query.strip_prefix("narHash=").and_then(percent_decoded) {
+            Some(hash) => (base, Some(hash)),
+            None => return false,
+        },
+    };
+    let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
+    is_null_device(original)
+        && recorded("url") == Some(base)
+        && recorded("narHash") == pin.or(query.as_deref())
+}
+
+pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
+    let text = |key: &str| original.get(key).and_then(|v| v.as_str());
+    text("type") == Some("file") && text("url").is_some_and(|url| NULL_DEVICE.contains(&url))
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut parts = text.split('%');
+    let mut out = parts.next()?.to_owned();
+    for part in parts {
+        let byte = u8::from_str_radix(part.get(..2)?, 16).ok()?;
+        out.push(char::from(byte));
+        out.push_str(&part[2..]);
+    }
+    Some(out)
 }
 
 fn valid_json_path(path: &str) -> bool {

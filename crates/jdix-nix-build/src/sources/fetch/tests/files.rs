@@ -267,7 +267,9 @@ fn no_other_local_file_or_null_device_pin_is_accepted() {
         ("locked", "lastModified", json!(1)),
         ("original", "url", json!("file:/dev/null")),
         ("original", "url", json!("file:///etc/hostname")),
-        ("original", "narHash", json!(EMPTY_HASH)),
+        ("original", "narHash", json!(HASH)),
+        ("original", "narHash", json!(1)),
+        ("original", "lastModified", json!(1)),
     ] {
         let mut data = valid.clone();
         data["nodes"]["child"][side][key] = value;
@@ -300,5 +302,49 @@ fn no_other_local_file_or_null_device_pin_is_accepted() {
         ("file:///dev/null", "flake = true;"),
     ] {
         assert!(reconcile(&flake(url, flag), &lock).is_err(), "{url} {flag}");
+    }
+}
+
+#[test]
+fn a_declared_null_device_pin_must_be_the_recorded_one() {
+    let url = "file:///dev/null";
+    let encoded = EMPTY_HASH.replace('+', "%2B").replace('=', "%3D");
+    let plain = null_lock(url);
+    let mut pinned = plain.clone();
+    pinned["nodes"]["child"]["original"]["narHash"] = json!(EMPTY_HASH);
+    let reconcile = |fields: &str, lock: &Value| {
+        let flake = format!(
+            "{{ inputs.file = {{ {fields} flake = false; }}; outputs = {{ self, file }}: {{ }}; }}"
+        );
+        jdix_nix_eval::locked_inputs::reconcile(&flake, &lock.to_string()).is_ok()
+    };
+    for fields in [
+        format!(r#"url = "{url}";"#),
+        format!(r#"url = "file+{url}";"#),
+        format!(r#"type = "file"; url = "{url}";"#),
+    ] {
+        assert!(reconcile(&fields, &plain), "{fields}");
+        assert!(!reconcile(&fields, &pinned), "{fields}");
+    }
+    for fields in [
+        format!(r#"url = "{url}?narHash={encoded}";"#),
+        format!(r#"url = "file+{url}?narHash={EMPTY_HASH}";"#),
+        format!(r#"url = "{url}"; narHash = "{EMPTY_HASH}";"#),
+        format!(r#"type = "file"; url = "{url}"; narHash = "{EMPTY_HASH}";"#),
+    ] {
+        assert!(reconcile(&fields, &pinned), "{fields}");
+        assert!(!reconcile(&fields, &plain), "{fields}");
+    }
+    for fields in [
+        format!(r#"url = "{url}"; narHash = "{HASH}";"#),
+        format!(r#"url = "{url}?narHash={HASH}";"#),
+        format!(r#"url = "{url}?narHash={encoded}&x=1";"#),
+        format!(r#"url = "{url}?narHash=%zz";"#),
+        format!(r#"url = "{url}?narHash=%é";"#),
+        format!(r#"type = "tarball"; url = "{url}"; narHash = "{EMPTY_HASH}";"#),
+        format!(r#"type = "git"; url = "{url}"; narHash = "{EMPTY_HASH}";"#),
+        format!(r#"url = "{url}"; narHash = "{EMPTY_HASH}"; rev = "x";"#),
+    ] {
+        assert!(!reconcile(&fields, &pinned), "{fields}");
     }
 }

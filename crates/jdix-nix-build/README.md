@@ -406,7 +406,7 @@ Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens
 
 For a raw file, the transport supplies the response body without unpacking. The 7–40 lowercase hexadecimal digits locate the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix.
 
-A `file:///dev/null` or `file:/dev/null` input with `flake = false`, as `devenv` templates and `flake-parts` projects declare, is an empty regular file. Its `narHash` must be the one of an empty file. jdix builds that NAR itself: it opens no path and makes no request. No other `file:` input on the local machine is accepted.
+A `file:///dev/null` or `file:/dev/null` input with `flake = false`, as `devenv` templates and `flake-parts` projects declare, is an empty regular file. Its `narHash` must be the one of an empty file, and so must a pin in the declaration. jdix builds that NAR itself: it opens no path and makes no request. No other `file:` input on the local machine is accepted.
 
 Every other type, including `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
 
