@@ -373,7 +373,11 @@ impl FlakeClosure {
 /// locked input. If it has inputs, its own `flake.lock` must match their
 /// declarations and pin each one to a GitHub commit, HTTPS tarball or HTTPS
 /// file by NAR hash. They are all fetched before the flake is called. Its
-/// `nixConfig` is never applied. Other references fail without I/O.
+/// `nixConfig` is never applied. It also accepts
+/// `https://HOST/PATH?narHash=HASH`, a tarball pinned by its SRI hash, under
+/// the same rules. Both forms can have a `dir` parameter. A tarball's server
+/// may report a commit and a time that are not known here, so a result that
+/// depends on them fails. Other references fail without I/O.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// with larger shared budgets of 2,048 files, 3,072 lookup paths, 12 MiB
@@ -510,11 +514,11 @@ pub fn resolve_installable_at_with_git(
 /// With [SourceOptions::fetcher], a forced `fetchTree` of a full GitHub
 /// commit or of an HTTPS tarball with a `narHash`, or a `fetchTarball`
 /// with a `sha256`, that no verified tree matches goes to the fetcher. So do
-/// the commit that `getFlake` names and the inputs its `flake.lock` pins. The
-/// evaluator requires the fetcher to report any requested hash, checks the
-/// NAR bytes against the reported hash, and mounts the tree as `source`. Up to
-/// 512 trees can be fetched. Like extra trees, they are reachable only
-/// through the values that the fetch returned.
+/// the GitHub commit or HTTPS tarball with a `narHash` that `getFlake` names
+/// and the inputs its `flake.lock` pins. The evaluator requires the fetcher to
+/// report any requested hash, checks the NAR bytes against the reported hash,
+/// and mounts the tree as `source`. Up to 512 trees can be fetched. Like extra
+/// trees, they are reachable only through the values that the fetch returned.
 ///
 /// Set [SourceOptions::profile] to [ClosureProfile::Nixpkgs] only if the
 /// caller has budgeted for a larger evaluation. The evaluator never retries

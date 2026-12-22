@@ -108,6 +108,7 @@ jdix eval --expr '1 + 2' --json
 - `path:` and local relative inputs
 - Evaluation-time fetches (`builtins.fetchTarball`, `builtins.fetchTree`, `builtins.fetchGit`) and import-from-derivation (IFD)
 - `builtins.getFlake "github:OWNER/REPO/REV"` with a full commit, optionally with `dir=` and `narHash=`. A flake that has inputs needs a `flake.lock` that pins them to GitHub commits, or to HTTPS tarballs and files that are also supported as inputs of your own flake. Other references are refused
+- `builtins.getFlake "https://HOST/PATH.tar.gz?narHash=sha256-..."`, optionally with `dir=`, under the same rules. The server may report a commit and a time for the tarball that `jdix` does not see, so a flake that reads its own `rev`, `shortRev`, `revCount`, `lastModified` or `lastModifiedDate` is refused, as is one whose result depends on whether the first three exist
 
 ## Offline & checkout guarantees
 
