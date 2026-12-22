@@ -130,6 +130,8 @@ struct Directory<'a> {
 
 impl<'a> Directory<'a> {
     // Find the end record. Its comment must reach the end of the download.
+    // Like unzip, take the last signature with room for a whole record after
+    // it, so a comment may end in one.
     fn find(archive: &'a [u8]) -> io::Result<Self> {
         const END: usize = 22;
         const LOCATOR: usize = 20;
@@ -138,8 +140,8 @@ impl<'a> Directory<'a> {
         let split = || unsupported("split ZIP archives are unsupported");
         let tail = archive.len().saturating_sub(END + usize::from(u16::MAX));
         let end = archive[tail..]
-            .windows(4)
-            .rposition(|bytes| bytes == b"PK\x05\x06")
+            .windows(END)
+            .rposition(|record| record.starts_with(b"PK\x05\x06"))
             .ok_or_else(malformed)?
             + tail;
         let mut fields = Fields::at(archive, end + 4)?;

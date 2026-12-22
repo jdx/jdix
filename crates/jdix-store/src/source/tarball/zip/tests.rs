@@ -466,6 +466,25 @@ fn checks_link_targets() {
     }
 }
 
+// Info-ZIP's unzip 6.00 unpacks the first two and misreads the third.
+#[test]
+fn comments_may_end_in_a_signature() {
+    let archive = zip(&[stored("top/f", 0o100_644, b"x")]);
+    let expected = try_unpack(&archive).unwrap();
+    let with_comment = |comment: &[u8]| {
+        let mut archive = archive[..archive.len() - 40 - 2].to_vec();
+        put(&mut archive, &[comment.len() as u16]);
+        archive.extend(comment);
+        archive
+    };
+    let short = [b"PK\x05\x06", &[b'x'; 17][..]].concat();
+    for comment in [b"see PK\x05\x06 here", &short[..]] {
+        assert_eq!(try_unpack(&with_comment(comment)).unwrap(), expected);
+    }
+    let long = [b"PK\x05\x06", &[b'x'; 18][..]].concat();
+    try_unpack(&with_comment(&long)).unwrap_err();
+}
+
 #[test]
 fn rejects_bad_end_records() {
     let archive = zip(&[stored("top/f", 0o100_644, b"x")]);
