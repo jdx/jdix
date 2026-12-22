@@ -16,6 +16,8 @@ const ENCRYPTED: u8 = 1;
 const DESCRIPTOR: u8 = 1 << 3;
 /// The bit in the second byte for UTF-8 names.
 const UTF8: u8 = 1 << 3;
+/// The extra field that holds a name in UTF-8 next to one in another encoding.
+const UNICODE_PATH: usize = 0x7075;
 
 /// Whether `script` is exactly nixpkgs' script with some `zip` 3.0.
 pub(super) fn is_unsign(script: &str) -> bool {
@@ -41,6 +43,8 @@ struct Entry<'a> {
 /// central header, and a data descriptor is dropped with its flag. Like `zip`,
 /// fail if there is no signature. An archive comment, data before the first
 /// entry, and ZIP64 sizes or encryption of an entry that stays are not supported.
+/// Neither is an entry that stays with a Unicode path field in its local header
+/// but no UTF-8 flag, because `zip` can replace its name with the one in the field.
 /// Nothing of the signature is copied, so like `zip` accept any kind of it.
 pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
     let bad = || invalid("unsupported NuGet package layout");
@@ -116,7 +120,15 @@ pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
         {
             return Err(bad());
         }
-        let data = LOCAL + entry.name.len() + word(local, 28);
+        let name = LOCAL + entry.name.len();
+        let data = name + word(local, 28);
+        let mut extra = local.get(name..data).ok_or_else(bad)?;
+        while entry.header[9] & UTF8 == 0 && extra.len() >= 4 {
+            if word(extra, 0) == UNICODE_PATH {
+                return Err(bad());
+            }
+            extra = extra.get(4 + word(extra, 2)..).unwrap_or_default();
+        }
         let end = data.checked_add(long(sums, 4)).ok_or_else(bad)?;
         let content = local.get(LOCAL..end).ok_or_else(bad)?;
 

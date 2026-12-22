@@ -84,15 +84,16 @@ impl TarMember {
     }
 }
 
-/// Visit the members of a tar archive of `len` bytes in order. `extended` maps a
-/// name from an extension, and without a result the extension does not count.
-/// A global extension with a key in `refused` is an error, and others do not
+/// Visit the members of a tar archive of `len` bytes in order. A name from
+/// an extension only counts if it is `used`. With `directories` a file whose name
+/// ends with a slash is a directory, and directories have no contents. A global extension with a key in `refused` is an error, and others do not
 /// count.
 pub(super) fn walk_tar(
     tar: &mut fs::File,
     len: u64,
     refused: &[&str],
-    extended: impl Fn(&str) -> Option<String>,
+    directories: bool,
+    used: impl Fn(&str) -> bool,
     mut visit: impl FnMut(TarMember) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut long_name: Option<String> = None;
@@ -119,10 +120,29 @@ pub(super) fn walk_tar(
         if octal(&header[148..156])? != sum {
             return Err(invalid("invalid tar header checksum"));
         }
-        let size = match pax_size.take() {
+        let mut size = match pax_size.take() {
             Some(size) => size,
             None => octal(&header[124..136])?,
         };
+        // Every header uses up a name, even another extension's.
+        let extended_name = long_name.take().or_else(|| pax_name.take());
+        let mut kind = header[156];
+        if directories {
+            let slash = match &extended_name {
+                Some(name) => name.ends_with('/'),
+                None => header[..100]
+                    .split(|&byte| byte == 0)
+                    .next()
+                    .unwrap_or_default()
+                    .ends_with(b"/"),
+            };
+            if matches!(kind, 0 | b'0') && slash {
+                kind = b'5';
+            }
+            if kind == b'5' {
+                size = 0;
+            }
+        }
         let offset = at + 512;
         if size > len - offset.min(len) {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -132,8 +152,6 @@ pub(super) fn walk_tar(
         if count > MAX_FILES {
             return Err(invalid(format!("more than {MAX_FILES} tar entries")));
         }
-        // Every header uses up a name, even another extension's.
-        let extended_name = long_name.take().or_else(|| pax_name.take());
         let mut extension = || {
             if size > MAX_TEXT {
                 return Err(invalid("tar extension exceeds 16 MiB"));
@@ -143,7 +161,7 @@ pub(super) fn walk_tar(
             Ok(text)
         };
         let first = |text: &str| text.split('\0').next().unwrap_or_default().to_owned();
-        let kind = match header[156] {
+        let kind = match kind {
             0 | b'0' => TarKind::File,
             b'1' => TarKind::HardLink,
             b'2' => TarKind::Symlink,
@@ -151,7 +169,7 @@ pub(super) fn walk_tar(
             b'x' => {
                 for (key, value) in pax_records(&extension()?)? {
                     match key.as_str() {
-                        "path" => pax_name = extended(&value),
+                        "path" => pax_name = Some(value).filter(|name| used(name)),
                         "linkpath" => long_link = Some(value),
                         "size" => {
                             let size = value.parse();
@@ -172,7 +190,7 @@ pub(super) fn walk_tar(
                 continue;
             }
             b'L' => {
-                long_name = extended(&first(&extension()?));
+                long_name = Some(first(&extension()?)).filter(|name| used(name));
                 continue;
             }
             b'K' => {

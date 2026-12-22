@@ -414,11 +414,12 @@ fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -
     let size = decompress(tarball, tar, limit)?;
     let mut tar = fs::File::open(tar)?;
     let mut entries = Entries::default();
-    let some = |name: &str| Some(name.to_owned());
     let mut buffer = [0; 1 << 16];
     let mut contents = tar.try_clone()?;
     let refused = ["path", "linkpath", "size"];
-    walk_tar(&mut tar, size, &refused, some, |member| {
+    // Yarn takes a file whose name ends with a slash for a directory.
+    let any = |_: &str| true;
+    walk_tar(&mut tar, size, &refused, true, any, |member| {
         let name = match &member.extended_name {
             Some(name) => package_path(root, name),
             None => match member.header_name()? {
@@ -670,9 +671,14 @@ mod tests {
 
     /// The size of the ZIP archive Yarn makes of a tar archive.
     fn convert_members(members: &[Raw<'_>]) -> io::Result<u64> {
+        Ok(convert_archive(&archive(members))?.len() as u64)
+    }
+
+    /// The ZIP archive Yarn makes of a tar archive.
+    fn convert_archive(tar: &[u8]) -> io::Result<Vec<u8>> {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
-        fs::write(path("tarball"), archive(members)).unwrap();
+        fs::write(path("tarball"), tar).unwrap();
         convert(
             &path("tarball"),
             &path("tar"),
@@ -680,7 +686,43 @@ mod tests {
             &path("zip"),
             MAX_UNPACKED,
         )?;
-        Ok(fs::metadata(path("zip")).unwrap().len())
+        fs::read(path("zip"))
+    }
+
+    #[test]
+    fn a_file_with_a_trailing_slash_is_a_directory_without_contents() {
+        let file: Raw<'_> = (b"package/file", b"644", b"", b'0', b"a");
+        let directory: Raw<'_> = (b"package/dir", b"755", b"", b'5', b"");
+        let expected = convert_archive(&archive(&[directory, file])).unwrap();
+        let name = pax("path", "package/dir/");
+        for members in [
+            &[(&b"package/dir/"[..], &b"644"[..], &b""[..], b'0', &b""[..])][..],
+            &[
+                (b"pax", b"644", b"", b'x', &name),
+                (b"package/x", b"644", b"", b'0', b""),
+            ],
+        ] {
+            let converted = convert_archive(&archive(&[members, &[file]].concat()));
+            assert!(converted.unwrap() == expected);
+        }
+        // The size in the header does not hide what follows.
+        let next = archive(&[file]);
+        let next = &next[..next.len() - 1024];
+        for (name, kind) in [(&b"package/dir"[..], b'5'), (b"package/dir/", b'0')] {
+            let converted = convert_archive(&archive(&[(name, b"755", b"", kind, next)]));
+            assert!(converted.unwrap() == expected);
+        }
+
+        // Neither the header's name nor a link's counts.
+        let name = pax("path", "package/dir");
+        let plain = archive(&[(b"package/dir", b"644", b"", b'0', b"b"), file]);
+        let extended = archive(&[
+            (b"pax", b"644", b"", b'x', &name),
+            (b"package/x/", b"644", b"", b'0', b"b"),
+            (b"package/link/", b"644", b"", b'1', b""),
+            file,
+        ]);
+        assert!(convert_archive(&extended).unwrap() == convert_archive(&plain).unwrap());
     }
 
     #[test]

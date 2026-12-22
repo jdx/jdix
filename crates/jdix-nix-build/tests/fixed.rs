@@ -2709,6 +2709,34 @@ fn fetch_nupkg_rejects_entries_that_share_their_data() {
 }
 
 #[test]
+fn fetch_nupkg_rejects_unicode_paths_without_the_utf8_flag() {
+    // Make the first entry's extra field a Unicode path.
+    let with_path = |entries: &[(&str, &[u8])]| {
+        let order: Vec<_> = (0..entries.len()).collect();
+        let mut archive = stored_zip(entries, Sums::Local, &order, b"");
+        let extra = 30 + ONE.0.len();
+        archive[extra..extra + 2].copy_from_slice(b"\x75\x70");
+        archive
+    };
+    let unsigned = with_path(&[ONE, TWO]);
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    let mut signed = with_path(&[ONE, TWO, SIGN]);
+    assert_eq!(
+        fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+        unsigned
+    );
+
+    // Without the flag in the central header, `zip` replaces the name.
+    let central = signed.len() - 22 - 3 * 47 - ONE.0.len() - TWO.0.len() - SIGN.0.len();
+    signed[central + 9] = 0;
+    let error = fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("unsupported NuGet package")),
+        "{error}"
+    );
+}
+
+#[test]
 fn fetch_nupkg_rejects_zip64_sizes_in_local_headers() {
     let signed = stored_zip(&[ONE, TWO, SIGN], Sums::Zip64, &[0, 1, 2], b"");
     let hash = FixedHash::Flat(sha256(&signed));
