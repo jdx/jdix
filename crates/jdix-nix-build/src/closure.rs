@@ -418,8 +418,9 @@ impl ClosurePlan {
         // another build cannot change BuildGraph's choice and unused siblings
         // never force the src derivations they read to be planned.
         let mut preferred = BTreeSet::new();
-        let mut chosen_outs: BTreeSet<&str> = BTreeSet::new();
+        let mut chosen_outs: BTreeMap<&str, &str> = BTreeMap::new();
         let mut inline_mirrors = InlineMirrors::new();
+        let mut fetchable = Siblings::new(&derivations, fixed_nars, git, public_go_proxy);
         loop {
             let mut found_paths: Vec<&str> = Vec::new();
             for &drv in derivations.order.iter().rev() {
@@ -496,31 +497,21 @@ impl ClosurePlan {
             // the first, by .drv path and with fallbacks last, with a supported
             // fetcher and a URL it may download, after expanding mirror:// URLs
             // with a cached mirrors list. Only the chosen sibling expands the
-            // `src` input derivation it reads into `wanted`.
+            // `src` input derivation it reads into `wanted`. That can reveal
+            // siblings, so an output that none can fetch yet stays open until
+            // nothing else is wanted.
             let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for &drv in fixed.keys() {
                 let out_path = derivations.output(drv, "out")?;
-                if !chosen_outs.contains(out_path) {
+                if !chosen_outs.contains_key(out_path) {
                     by_out.entry(out_path).or_default().push(drv);
                 }
             }
             if by_out.is_empty() {
                 break;
             }
-            let mut added_wanted = false;
-            let mut picked = Vec::new();
-            let mut fetchable = Siblings::new(
-                &derivations,
-                fixed_nars,
-                git,
-                public_go_proxy,
-                PlanState {
-                    supplied: &supplied,
-                    needed: &fixed,
-                    chosen: &chosen_outs,
-                    by_out: &by_out,
-                },
-            );
+            let mut refused = None;
+            fetchable.retry();
             for (&out_path, siblings) in &by_out {
                 // A fallback recipe only if no other sibling works, and prefer
                 // direct fetchers over siblings that read a lockfile from an extra
@@ -534,8 +525,14 @@ impl ClosurePlan {
                 });
                 let mut reason = None;
                 let mut chosen = None;
+                let state = PlanState {
+                    supplied: &supplied,
+                    needed: &fixed,
+                    chosen: &chosen_outs,
+                    by_out: &by_out,
+                };
                 for drv in siblings {
-                    match fetchable.check(drv, &mut sources, &mut cache)? {
+                    match fetchable.check(drv, &state, &mut sources, &mut cache)? {
                         Ok(reads) => {
                             chosen = Some((drv, reads));
                             break;
@@ -546,9 +543,8 @@ impl ClosurePlan {
                     }
                 }
                 let Some((drv, reads)) = chosen else {
-                    return Err(Unsupported(
-                        reason.expect("a fixed output has a derivation"),
-                    ));
+                    refused = refused.or(reason);
+                    continue;
                 };
                 if let Some(list) = &reads.mirrors {
                     let path = format!("{STORE}{}", list.name);
@@ -580,14 +576,15 @@ impl ClosurePlan {
                 }
                 for &(src_drv, output) in &reads.outputs {
                     wanted.entry(src_drv).or_default().insert(output);
-                    added_wanted = true;
                 }
                 preferred.insert(base(drv).to_owned());
-                picked.push(out_path);
+                chosen_outs.insert(out_path, drv);
             }
-            chosen_outs.extend(picked);
-            if !added_wanted {
-                break;
+            if wanted.is_empty() {
+                match refused {
+                    Some(reason) => return Err(Unsupported(reason)),
+                    None => break,
+                }
             }
         }
 
