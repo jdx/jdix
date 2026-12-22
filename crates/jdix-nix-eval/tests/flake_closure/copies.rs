@@ -166,6 +166,45 @@ fn text_of_a_path_coerced_without_context_names_its_copy() {
     }
 }
 
+// Stock Nix 2.36.0. The `/` that `dirOf` reaches from a source path is the
+// same path as `/.`, so issued text added to it names the text's own source.
+#[test]
+fn the_ancestor_root_plus_an_issued_string_names_its_source() {
+    let test = |expr: &str| {
+        let flake = FLAKE.replace("name = nested.name;", &format!("name = {expr};"));
+        plan(&flake, NESTED)
+    };
+    let result = test(
+        r#"let
+        up = builtins.dirOf;
+        slash = up (up (up ./.));
+        discard = builtins.unsafeDiscardStringContext;
+        dir = slash + discard copy;
+      in if slash == /. && toString dir == discard copy
+          && import (dir + "/name.nix") == "flattened-root"
+          && builtins.readDir dir == builtins.readDir copy
+          && "${dir}" == "${/. + discard copy}"
+          && "${slash + discard "${copy}/name.nix"}" == "${./dev/name.nix}"
+          && slash + toString ./. == ./.
+          && slash + toString ./dev == ./dev
+          then "joined" else throw "incorrect path""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-joined.drv"));
+    // Any other text stays inert.
+    for text in [
+        r#""/etc/hosts""#,
+        r#""/nix/store/" + baseNameOf copy"#,
+        r#"builtins.unsafeDiscardStringContext copy + "-other""#,
+        r#"builtins.unsafeDiscardStringContext copy + "/../x""#,
+    ] {
+        let expr = format!(
+            r#"let p = dirOf (dirOf (dirOf ./.)) + ({text}); in builtins.seq (builtins.readDir p) "bad""#
+        );
+        assert!(test(&expr).is_err(), "{expr}");
+    }
+}
+
 #[test]
 fn typed_ancestors_join_lexically_as_in_nix_2_36() {
     // dirOf of an archive root keeps that root as its origin here. Joins
@@ -271,6 +310,8 @@ fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
         r#"(dirOf (dirOf (dirOf ./.)) + ("/." + nested.lexical))"#,
         r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "-other/dev"))"#,
         r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "/dev/../../etc"))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + (nested.lexical + "/../dev"))"#,
+        // The text names its own source, which has no such directory.
         r#"(dirOf (dirOf (dirOf ./.)) + (nested.lexical + "/dev"))"#,
     ] {
         let flake = FLAKE.replace(
@@ -281,10 +322,14 @@ fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
         );
         let err = plan(&flake, NESTED).expect_err("forged path was readable");
         assert!(
-            matches!(
-                err.root(),
-                Error::InvalidSourcePath | Error::Unsupported("expected an archive path")
-            ),
+            match err.root() {
+                Error::MissingSource(path) =>
+                    path == "dev" && invalid.ends_with(r#"(nested.lexical + "/dev"))"#),
+                error => matches!(
+                    error,
+                    Error::InvalidSourcePath | Error::Unsupported("expected an archive path")
+                ),
+            },
             "{invalid} gave {err:?}"
         );
     }
