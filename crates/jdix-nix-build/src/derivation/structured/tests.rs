@@ -16,6 +16,37 @@ fn map(value: Value) -> Map<String, Value> {
     }
 }
 
+/// A Nix 2.36 probe: a graph replaces the attribute of its name, and Bash
+/// gets only graphs without objects.
+#[test]
+fn graphs_replace_attributes() {
+    let attrs = map(json!({
+        "exportReferencesGraph": {"full": DEP, "name": DEP, "none": [], "outputs": []},
+        "name": "probe",
+        "system": "x86_64-linux",
+        "outputs": ["out"],
+    }));
+    let outputs = BTreeMap::from([("out".to_owned(), OUT.to_owned())]);
+    let graphs =
+        map(json!({"full": [{"path": DEP}], "name": [{"path": DEP}], "none": [], "outputs": []}));
+    let (json, sh) = files(&attrs, &outputs, graphs);
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap(),
+        json!({
+            "exportReferencesGraph": {"full": DEP, "name": DEP, "none": [], "outputs": []},
+            "full": [{"path": DEP}],
+            "name": [{"path": DEP}],
+            "none": [],
+            "outputs": [],
+            "system": "x86_64-linux",
+        })
+    );
+    assert_eq!(
+        sh,
+        "declare -a none=()\ndeclare -a outputs=()\ndeclare system='x86_64-linux'\n"
+    );
+}
+
 /// Official Nix 2.36 wrote these files for probe derivations. Rebuilding
 /// them from the attributes, with `outputs` as Nix's evaluator leaves it,
 /// must give the same bytes.
@@ -52,7 +83,7 @@ fn files_match_nix() {
         let mut names: Vec<_> = outputs.keys().cloned().collect();
         names.reverse();
         attrs.insert("outputs".into(), json!(names));
-        let (written_json, written_sh) = files(&attrs, &outputs);
+        let (written_json, written_sh) = files(&attrs, &outputs, Map::new());
         assert_eq!(written_json, json);
         assert_eq!(written_sh, sh);
     }
@@ -130,6 +161,9 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         json!({"__combine": true, "__formatsOf": "pdftex"}),
         json!({"exportReferencesGraph": {}, "unsafeDiscardReferences": {}, "impureEnvVars": []}),
         json!({"name": "out", "system": "x86_64-linux", "outputs": ["out"]}),
+        json!({"exportReferencesGraph": {"graph": [DEP, [DEP2]], "outputChecks": []}}),
+        // Not a set, so Nix exports nothing.
+        json!({"exportReferencesGraph": ["graph", DEP]}),
         // Without effect under structured attributes, as in Nix.
         json!({"allowedReferences": [], "maxSize": 1, "env": {"FOO": "bar"}}),
         // A Nix 2.36 probe: no .attr-text file and no textPath, and both
@@ -139,7 +173,16 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         check(falsy.clone()).unwrap_or_else(|e| panic!("{falsy}: {e}"));
     }
     for (attrs, unsupported) in [
-        (json!({"exportReferencesGraph": {"graph": DEP}}), true),
+        (json!({"exportReferencesGraph": {"graph": 1}}), false),
+        (json!({"exportReferencesGraph": {"graph": "/etc"}}), false),
+        (
+            json!({"exportReferencesGraph": {"graph": format!("{DEP}.drv")}}),
+            true,
+        ),
+        (
+            json!({"exportReferencesGraph": {"outputChecks": DEP}, "outputChecks": {}}),
+            true,
+        ),
         (json!({"requiredSystemFeatures": ["kvm"]}), true),
         (json!({"unsafeDiscardReferences": {"out": true}}), true),
         (json!({"impureEnvVars": ["HOME"]}), true),
