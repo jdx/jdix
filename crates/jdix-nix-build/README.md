@@ -418,7 +418,7 @@ Nix fetches an input when evaluation first reads it, so a lock can hold inputs t
 
 - a locked type, URL or attribute that is not supported
 - a failed transfer, or a Git server that refuses the request
-- a source over the size or entry limits, whether downloaded, read from the cache or read from a local Git repository
+- a source over the size or entry limits, whether downloaded, read from the cache or read from a local Git repository. A cached source within the size limit must match its `narHash` even when it has too many entries
 - a node that locks a `rev` but no `narHash`. Nothing could verify its source, so it is never requested, never read from the cache, and cannot be supplied.
 
 Evaluation goes on without these inputs. If it needs one, it fails with an error that names the input and gives the reason, and `builtins.tryEval` does not catch that error. Everything else still stops the whole set: bytes that do not match their `narHash`, a malformed archive, a malformed lock or a failing cache.

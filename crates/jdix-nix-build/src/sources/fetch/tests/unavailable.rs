@@ -4,6 +4,7 @@ use crate::BuildError;
 use crate::sources::fetch::{Accept, MAX_NAR_BYTES, SourceCache};
 use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 const GONE: &str = "https://gitlab.com/api/v4/projects/demo%2Fgone/repository/archive.tar.gz?sha=0123456789abcdef0123456789abcdef01234567";
@@ -482,4 +483,141 @@ fn an_archive_below_an_unavailable_flake_is_not_indexed() {
         .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
         .unwrap_err();
     assert!(err.to_string().contains("link targets exceed"), "{err}");
+}
+
+fn pack<'a>(nar: &mut Vec<u8>, tokens: impl IntoIterator<Item = &'a str>) {
+    for token in tokens {
+        nar.extend((token.len() as u64).to_le_bytes());
+        nar.extend(token.as_bytes());
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+}
+
+const NAR_START: [&str; 4] = ["nix-archive-1", "(", "type", "directory"];
+
+fn open_directory(nar: &mut Vec<u8>, name: &str) {
+    pack(
+        nar,
+        ["entry", "(", "name", name, "node", "(", "type", "directory"],
+    );
+}
+
+// An archive of a directory with this many empty directories in it.
+fn wide(children: usize) -> Vec<u8> {
+    let mut nar = Vec::with_capacity(children * 168 + 128);
+    pack(&mut nar, NAR_START);
+    for index in 0..children {
+        open_directory(&mut nar, &format!("{index:06}"));
+        pack(&mut nar, [")", ")"]);
+    }
+    pack(&mut nar, [")"]);
+    nar
+}
+
+// An archive of directories nested this deep.
+fn nested(depth: usize) -> Vec<u8> {
+    let mut nar = Vec::new();
+    pack(&mut nar, NAR_START);
+    for _ in 0..depth {
+        open_directory(&mut nar, "d");
+    }
+    for _ in 0..depth {
+        pack(&mut nar, [")", ")"]);
+    }
+    pack(&mut nar, [")"]);
+    nar
+}
+
+// A lock in which `copies` labels use one source that is not a flake.
+fn tree_lock(hash: &str, copies: usize) -> String {
+    let mut nodes = json!({
+        "root": {"inputs": {"lib": "lib"}},
+        "lib": github(&flake_hash(LIB_FLAKE), json!({})),
+    });
+    for index in 0..copies {
+        let label = format!("tree{index}");
+        nodes["root"]["inputs"][&label] = json!(label);
+        nodes[&label] = gone_node();
+        nodes[&label]["flake"] = json!(false);
+        nodes[&label]["locked"]["narHash"] = json!(hash);
+    }
+    json!({"version": 7, "root": "root", "nodes": nodes}).to_string()
+}
+
+// Fetch with the entry read as a stream and, where supported, as a file.
+fn fetch_tree(
+    lock: &str,
+    hash: &str,
+    nar: &[u8],
+) -> Vec<Result<BTreeMap<String, String>, BuildError>> {
+    fn fetch(lock: &str, cache: &dyn SourceCache) -> Result<BTreeMap<String, String>, BuildError> {
+        let send = serve(|| panic!("the entry is cached"));
+        FetchedSources::fetch_available(lock, digest(lock), cache, send)
+            .map(|inputs| inputs.unavailable().clone())
+    }
+    let memory = MemoryCache::default();
+    memory.0.borrow_mut().insert(hash.to_owned(), nar.to_vec());
+    let mut found = vec![fetch(lock, &memory)];
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let files = super::FileCache(tempfile::tempdir().unwrap());
+        files.store(hash, nar).unwrap();
+        found.push(fetch(lock, &files));
+    }
+    found
+}
+
+#[test]
+fn a_cached_tree_over_an_entry_limit_is_unavailable() {
+    // One archive holds at most 400,000 entries. All labels together have
+    // 2,000,000, so six labels leave fewer for a source that they share.
+    let limit = 400_000;
+    for (nar, copies) in [(wide(limit), 1), (wide(limit - 1), 6)] {
+        let hash = nar_hash(&nar);
+        let lock = tree_lock(&hash, copies);
+        for found in fetch_tree(&lock, &hash, &nar) {
+            let found = found.unwrap();
+            assert_eq!(found.len(), copies, "{found:?}");
+            assert!(found["tree0"].contains("entry limit"), "{found:?}");
+        }
+    }
+    let full = wide(limit - 1);
+    let hash = nar_hash(&full);
+    for found in fetch_tree(&tree_lock(&hash, 1), &hash, &full) {
+        assert!(found.unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_cached_tree_that_is_wrong_is_not_over_a_limit() {
+    // Too many entries do not excuse other bytes than the pinned ones.
+    let wrong = sri(b"other bytes");
+    let mut cases = vec![(wide(400_000), wrong)];
+    // The depth limit and malformed data past many entries stay errors.
+    let deep = nested(65);
+    let mut trailing = wide(3);
+    trailing.push(0);
+    for nar in [deep, trailing] {
+        let hash = nar_hash(&nar);
+        cases.push((nar, hash));
+    }
+    for (nar, hash) in cases {
+        for found in fetch_tree(&tree_lock(&hash, 1), &hash, &nar) {
+            let err = found.unwrap_err();
+            assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+        }
+    }
+}
+
+#[test]
+fn a_declaration_check_reports_an_exhausted_entry_budget_as_a_limit() {
+    let nar = wide(399_999);
+    let hash = nar_hash(&nar);
+    let lib = nar_from_files([("flake.nix", LIB_FLAKE, false)]).unwrap();
+    let cache = MemoryCache::default();
+    cache.0.borrow_mut().insert(nar_hash(&lib), lib);
+    cache.0.borrow_mut().insert(hash.clone(), nar);
+    let err = FetchedSources::inspect_declarations(&tree_lock(&hash, 6), b"{ }", &cache, &[])
+        .unwrap_err();
+    over_limit(Some(err));
 }

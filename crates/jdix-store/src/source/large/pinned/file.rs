@@ -181,7 +181,17 @@ impl TarballLimits {
             };
             // The fetch budget, as for an archive in memory. Indexing for
             // evaluation applies the stricter link limit.
-            let scan = Scan::decode(&mut input, max, RootPolicy::Directory, true);
+            let scan = match Scan::decode(&mut input, max, RootPolicy::Directory, true) {
+                // Report too many entries only for the pinned archive.
+                Err(limit)
+                    if limit.kind() == io::ErrorKind::FileTooLarge
+                        && !input.failed
+                        && !input.oversized =>
+                {
+                    input.drain().map(|()| Err(limit))
+                }
+                scan => scan.map(Ok),
+            };
             let scan = match scan {
                 Ok(scan) => scan,
                 Err(_) if input.oversized => {
@@ -197,9 +207,9 @@ impl TarballLimits {
             Ok((scan, size, whole.finish()?, blocks.finish()?))
         })?;
         let digest = VerifiedSource::check_pin(digest, nar_hash).map_err(ReadNarError::Invalid)?;
+        let mut scan = scan.map_err(ReadNarError::Invalid)?;
         // Scan::decode has bounded the size by u32::MAX.
         let size = size as u32;
-        let mut scan = scan;
         let nar = FileNar {
             file,
             size,
@@ -233,6 +243,12 @@ struct Chunks<'f, 's> {
 }
 
 impl Chunks<'_, '_> {
+    // Hash the rest of the file without decoding it.
+    fn drain(&mut self) -> io::Result<()> {
+        while self.next()? {}
+        Ok(())
+    }
+
     // Load the next chunk. Return false at the end of the file.
     fn next(&mut self) -> io::Result<bool> {
         if self.eof {

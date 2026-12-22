@@ -181,8 +181,11 @@ impl<R: Read> Archive<R> {
         depth: usize,
         sink: &mut impl Sink<R>,
     ) -> io::Result<()> {
-        if depth > MAX_DEPTH || self.remaining == 0 {
-            return Err(invalid("NAR tree exceeds limits"));
+        if depth > MAX_DEPTH {
+            return Err(invalid("NAR tree is too deep"));
+        }
+        if self.remaining == 0 {
+            return Err(too_large("NAR exceeds entry limit"));
         }
         self.remaining -= 1;
         match kind {
