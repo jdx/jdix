@@ -940,11 +940,16 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
     let mut names = 0;
     // pnpm ignores an empty name from an extension.
     let extended = |name: &str| Some(strip_root(name).to_owned()).filter(|name| !name.is_empty());
-    walk_tar(tar, len, extended, |entry| {
+    // pnpm does not use the targets of links.
+    walk_tar(tar, len, &["path", "size"], extended, |entry| {
         if matches!(entry.kind, TarKind::File | TarKind::HardLink) {
+            let mode = entry.mode()?;
             let name = match entry.extended_name {
                 Some(name) => name,
-                None => header_name(&entry.prefix, &entry.name),
+                None => {
+                    let (prefix, name) = entry.header_name()?;
+                    header_name(prefix, name)
+                }
             };
             let name = file_name(name)?;
             names += name.len();
@@ -956,7 +961,7 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
                 TarEntry {
                     offset: entry.offset,
                     size: entry.size,
-                    mode: entry.mode,
+                    mode,
                 },
             );
         }
@@ -1126,6 +1131,7 @@ impl<W: Write> Archive<W> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tar::tests::{Raw, archive, pax};
     use super::*;
 
     const SRC: &str = "44444444444444444444444444444444-source";
@@ -1182,6 +1188,32 @@ mod tests {
         assert_eq!(read(&entries[..4]).unwrap().len(), 2);
         let error = read(&entries).unwrap_err();
         assert_eq!(error.to_string(), "tar entry names exceed 32 MiB");
+    }
+
+    #[test]
+    fn reads_only_the_header_fields_it_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tar");
+        let read = |members: &[Raw<'_>]| {
+            fs::write(&path, archive(members)).unwrap();
+            let len = fs::metadata(&path).unwrap().len();
+            tar_entries(&mut fs::File::open(&path).unwrap(), len)
+        };
+        // GNU tar cuts a long name in the middle of a character.
+        let name = format!("package/{}éé.txt", "a".repeat(91));
+        let files = read(&[
+            (b"pax", b"644", b"", b'g', &pax("linkpath", "other")),
+            (b"package/dir\xff", b"rwx", b"\xff", b'5', b""),
+            (b"package/link\xff", b"rwx", b"\xff", b'2', b""),
+            (b"pax", b"644", b"", b'x', &pax("path", &name)),
+            (&name.as_bytes()[..100], b"644", b"\xff", b'0', b""),
+        ])
+        .unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), [&name[8..]]);
+        for key in ["path", "size"] {
+            let error = read(&[(b"pax", b"644", b"", b'g', &pax(key, "1"))]).unwrap_err();
+            assert_eq!(error.to_string(), "unexpected global pax record");
+        }
     }
 
     #[test]
