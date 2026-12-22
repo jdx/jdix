@@ -43,12 +43,19 @@ pub enum LockedFetch {
     /// `builtins.fetchTree { type = "git"; url; rev; ref = "HEAD"; shallow = true; }`,
     /// or `builtins.fetchGit` of a full `rev`, for an HTTPS repository on
     /// GitHub.com, GitLab.com, Codeberg.org or git.sr.ht.
-    /// Fetch only `rev`, without submodules or LFS. Its commit ID
-    /// authenticates the tree. `last_modified` is the committer time.
+    /// Fetch only `rev`, without LFS. Its commit ID authenticates the tree.
+    /// `last_modified` is the committer time.
+    ///
+    /// `submodules` asks for the tree with every submodule checked out,
+    /// recursively, at the commit its parent tree names. Those commit IDs
+    /// authenticate the submodules. Their URLs come from `.gitmodules`, so
+    /// they are as untrusted as this request. Return an error rather than
+    /// a tree with a submodule left out.
     Git {
         url: String,
         rev: String,
         nar_hash: Option<String>,
+        submodules: bool,
     },
 }
 
@@ -94,7 +101,15 @@ impl fmt::Display for LockedFetch {
             Self::Tarball { url, .. } => f.write_str(url),
             Self::File { url, .. } => write!(f, "file+{url}"),
             Self::Url { url, .. } => write!(f, "url+{url}"),
-            Self::Git { url, rev, .. } => write!(f, "git+{url}?rev={rev}"),
+            Self::Git {
+                url,
+                rev,
+                submodules,
+                ..
+            } => {
+                let submodules = if *submodules { "&submodules=1" } else { "" };
+                write!(f, "git+{url}?rev={rev}{submodules}")
+            }
         }
     }
 }

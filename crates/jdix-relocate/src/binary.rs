@@ -8,11 +8,14 @@ pub(crate) mod zsh;
 use crate::{
     Report, invalid,
     paths::{self, Paths},
+    source::{Ranges, Source},
     unsupported,
 };
-use object::read::elf::{Dyn, FileHeader, ProgramHeader};
+use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
-use object::{LittleEndian, elf, macho};
+use object::{LittleEndian, elf, macho, pod};
+use std::borrow::Cow;
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -79,7 +82,7 @@ impl Rewritten {
 
 /// Rewrite references to the closure into the prefix's aliases.
 fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
-    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+    if is_archive(bytes) {
         let changed = archive::rewrite(bytes, paths)?;
         report.archives_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
@@ -168,7 +171,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         return Ok(Rewritten::UNCHANGED);
     }
     if bytes.starts_with(b"\x7fELF") {
-        check_elf(bytes)?;
+        check_elf(&*bytes)?;
         report.elf_files_changed += 1;
     } else if is_macho(bytes) {
         check_macho(bytes)?;
@@ -403,7 +406,7 @@ pub(crate) fn count_renamed(
             "store reference in a 32-bit or big-endian Mach-O image",
         ));
     }
-    if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
+    if is_archive(head) {
         report.archives_changed += 1;
     } else if python_bytecode(head) {
         report.python_bytecode_changed += 1;
@@ -698,25 +701,76 @@ fn check_ghc_pkg_db(bytes: &[u8]) -> io::Result<usize> {
 // Validate the program headers used by the loader even in stripped ELFs
 // without a section table. The equal-width rewrite also covers paths outside
 // these tables, including the loader's own compiled-in library directories.
-fn check_elf(bytes: &[u8]) -> io::Result<()> {
+// Read only the tables, never a whole segment.
+fn check_elf(file: &(impl Source + ?Sized)) -> io::Result<()> {
     let malformed = |e: object::Error| invalid(e.to_string());
-    if !bytes.starts_with(b"\x7fELF\x02\x01") {
+    let range = |offset: u64, size: u64| {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(size).ok()?)?;
+        (end <= file.size()).then_some(start..end)
+    };
+    let read = |offset, size| match size {
+        0 => Some(Cow::Borrowed(&[][..])),
+        _ => file.get(range(offset, size)?),
+    };
+    let ident = file.get(0..file.size().min(6));
+    if ident.as_deref() != Some(b"\x7fELF\x02\x01") {
         return Err(unsupported("expected a little-endian 64-bit ELF"));
     }
-    let header = elf::FileHeader64::<LittleEndian>::parse(bytes).map_err(malformed)?;
     let endian = LittleEndian;
-    let segments = header.program_headers(endian, bytes).map_err(malformed)?;
+    let header = read(0, size_of::<elf::FileHeader64<LittleEndian>>() as u64)
+        .ok_or_else(|| invalid("invalid ELF header size"))?;
+    let header = elf::FileHeader64::<LittleEndian>::parse(&*header).map_err(malformed)?;
+    let count = match header.e_phnum(endian) {
+        // Section header zero holds a count this field cannot.
+        elf::PN_XNUM => {
+            let size = size_of::<elf::SectionHeader64<LittleEndian>>();
+            let section = (header.e_shoff(endian) != 0
+                && usize::from(header.e_shentsize(endian)) == size)
+                .then(|| read(header.e_shoff(endian), size as u64))
+                .flatten()
+                .ok_or_else(|| invalid("invalid ELF section header"))?;
+            let (section, _) = pod::from_bytes::<elf::SectionHeader64<LittleEndian>>(&section)
+                .map_err(|()| invalid("invalid ELF section header"))?;
+            section.sh_info(endian)
+        }
+        count => count.into(),
+    };
+    let count = if header.e_phoff(endian) == 0 {
+        0
+    } else {
+        count
+    };
+    let size = size_of::<elf::ProgramHeader64<LittleEndian>>();
+    if count != 0 && usize::from(header.e_phentsize(endian)) != size {
+        return Err(invalid("invalid ELF program header entry size"));
+    }
+    let table = read(header.e_phoff(endian), u64::from(count) * size as u64)
+        .ok_or_else(|| invalid("invalid ELF program header range"))?;
+    let segments = pod::slice_from_all_bytes::<elf::ProgramHeader64<LittleEndian>>(&table)
+        .map_err(|()| invalid("invalid ELF program header range"))?;
     if !segments.iter().any(|p| p.p_type(endian) == elf::PT_LOAD) {
         return Err(unsupported("ELF has no loadable segments"));
     }
     for segment in segments {
-        segment
-            .data(endian, bytes)
-            .map_err(|_| invalid("invalid ELF segment range"))?;
-        segment.interpreter(endian, bytes).map_err(malformed)?;
-        let Some(dynamic) = segment.dynamic(endian, bytes).map_err(malformed)? else {
-            continue;
+        let (offset, size) = segment.file_range(endian);
+        if size != 0 && range(offset, size).is_none() {
+            return Err(invalid("invalid ELF segment range"));
+        }
+        let data = match segment.p_type(endian) {
+            elf::PT_INTERP | elf::PT_DYNAMIC => {
+                read(offset, size).ok_or_else(|| invalid("invalid ELF segment range"))?
+            }
+            _ => continue,
         };
+        if segment.p_type(endian) == elf::PT_INTERP {
+            if !data.contains(&0) {
+                return Err(invalid("invalid ELF interpreter"));
+            }
+            continue;
+        }
+        let dynamic = pod::slice_from_all_bytes::<elf::Dyn64<LittleEndian>>(&data)
+            .map_err(|()| invalid("invalid ELF dynamic table"))?;
         let end = dynamic
             .iter()
             .position(|d| d.tag(endian) == elf::DT_NULL)
@@ -737,15 +791,74 @@ fn check_elf(bytes: &[u8]) -> io::Result<()> {
         let table = segments
             .iter()
             .filter(|p| p.p_type(endian) == elf::PT_LOAD)
-            .find_map(|p| p.data_range(endian, bytes, addr, size).ok().flatten())
+            .find_map(|p| {
+                let (offset, len) = p.file_range(endian);
+                let skip = addr.checked_sub(p.p_vaddr(endian))?;
+                (skip.checked_add(size)? <= len).then_some(())?;
+                Some((offset.checked_add(skip)?, size))
+            })
+            .and_then(|(offset, size)| read(offset, size))
             .ok_or_else(|| invalid("invalid ELF string table range"))?;
         let last_nul =
-            memchr::memrchr(0, table).ok_or_else(|| invalid("unterminated ELF string table"))?;
+            memchr::memrchr(0, &table).ok_or_else(|| invalid("unterminated ELF string table"))?;
         for entry in dynamic.iter().filter(|d| d.is_string(endian)) {
             if entry.val(endian) > last_nul as u64 {
                 return Err(invalid("invalid ELF dynamic string"));
             }
         }
+    }
+    Ok(())
+}
+
+/// Before relocating a static archive too large to read whole: refuse one
+/// that [archive::rewrite] would, reading its members one at a time. `first`
+/// finds its first store reference.
+pub(crate) fn check_large_archive(
+    file: &File,
+    size: u64,
+    first: impl FnOnce() -> io::Result<Option<u64>>,
+) -> io::Result<()> {
+    let Some(first) = first()? else {
+        return Ok(());
+    };
+    let limit = crate::tree::input_limit();
+    // Members are read and freed in turn, so there is no limit on them together.
+    let ranges = Ranges::new(file, size, limit, u64::MAX)?;
+    let checked = archive::validate(&ranges, first as usize);
+    ranges.result(checked)
+}
+
+/// Whether `head` starts a static archive.
+pub(crate) fn is_archive(head: &[u8]) -> bool {
+    head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n")
+}
+
+/// After relocating a file too large to read whole into `file`, which
+/// changed it: accept an ELF whose tables are valid, text, and an archive
+/// that [check_large_archive] accepted. Every other format needs a walk of
+/// the whole file.
+pub(crate) fn check_large(file: &File, size: u64, head: &[u8], text: bool) -> io::Result<()> {
+    if is_archive(head) {
+        return Ok(());
+    }
+    let limit = crate::tree::input_limit();
+    if head.starts_with(b"\x7fELF") {
+        // [check_elf] holds the program headers, a dynamic table and its
+        // strings at once, so the limit is on all of them together.
+        let ranges = Ranges::new(file, size, limit, limit)?;
+        let checked = check_elf(&ranges);
+        return ranges.result(checked);
+    }
+    let structured = is_macho(head)
+        || head.starts_with(TYPELIB_MAGIC)
+        || is_ghc_iface(head)
+        || head.starts_with(GHC_PKG_DB_MAGIC)
+        || jimage::is_jimage(head);
+    if structured || !text {
+        return Err(unsupported(format!(
+            "store reference in a file over the {} MiB limit that is not ELF, a static archive or UTF-8 text",
+            limit >> 20
+        )));
     }
     Ok(())
 }

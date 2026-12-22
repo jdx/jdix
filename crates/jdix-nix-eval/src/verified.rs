@@ -12,14 +12,16 @@
 mod attribute;
 mod fetch_tree;
 mod fetcher;
-pub(crate) mod import;
+mod import;
 mod plan;
+mod references;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput};
 pub use plan::{EvaluationStep, plan_installable_at};
+pub(crate) use references::References;
 
 pub use crate::archive::ClosureProfile;
 use crate::archive::on_worker;
@@ -371,12 +373,12 @@ impl FlakeClosure {
 /// of source, 1,048,576 tokens and 512 times the usual work budget
 /// (capped at `usize::MAX`) across all trees on one scoped worker.
 /// Each `fromJSON` document and ordinary imported module may use up to
-/// 3 MiB. One larger module may end in a flat set of static bindings,
+/// 3 MiB. Up to two larger modules may end in a flat set of static bindings,
 /// including inside a let expression or a function argument such as
-/// `makeScope scope (self: { ... })`. It has a separate allowance of 16 MiB and
+/// `makeScope scope (self: { ... })`. Each has a separate allowance of 16 MiB and
 /// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or wrapper,
 /// 131,072 additional identifiers, 131,072 free variable references and
-/// 131,072 tokens across all forced fields are supported. Reading the file
+/// 131,072 tokens across all forced fields are supported. Reading a file
 /// as text still spends the ordinary aggregate byte budget.
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
