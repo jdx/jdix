@@ -51,6 +51,7 @@ printf '%s\n' "$NIX_STORE/${suffix-}" > "$out/share/extra"
   $bin/id -g
   $bin/hostname
   /bin/sh -c 'echo sandbox-sh'
+  if test -e "$HOME"; then echo home; else echo no-home; fi
 } > "$out/share/env"
 "#;
 
@@ -196,7 +197,7 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(
         read("share/env"),
         "/homeless-shelter\n/build\n/build\n/nix/store\n/build\n/path-not-set\n\
-         nixbld\n1000\n100\nlocalhost\nsandbox-sh\n"
+         nixbld\n1000\n100\nlocalhost\nsandbox-sh\nno-home\n"
     );
     assert_eq!(
         fs::read_link(tree.join("share/data")).unwrap(),
@@ -283,6 +284,32 @@ fn builds_at_store_paths_detects_references_and_relocates() {
         other => panic!("expected a reference error, got {other:?}"),
     }
     assert_eq!(builds.read_dir().unwrap().count(), before);
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_derivation_home_reaches_the_builder_without_access_to_it() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let (builds, home) = (root.join("builds"), root.join("home"));
+    fs::create_dir(&builds).unwrap();
+    // It exists on the host, but not in the sandbox.
+    fs::create_dir(&home).unwrap();
+    let mut job = document(None);
+    job["derivations"][DRV]["env"]["HOME"] = json!(home);
+    let json = serde_json::to_vec(&job).unwrap();
+    let outputs = BuildGraph::from_json(&json, DRV, &builds, &inputs)
+        .unwrap()
+        .execute_trusted(&mut BuildCache::default())
+        .unwrap();
+    let env = fs::read_to_string(outputs["out"].object.path.join("share/env")).unwrap();
+    assert_eq!(env.lines().next(), home.to_str());
+    assert_eq!(env.lines().last(), Some("no-home"));
 }
 
 #[test]
