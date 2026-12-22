@@ -1023,6 +1023,22 @@ fn is_rfc3339(time: &str) -> bool {
     )
 }
 
+/// Whether Composer takes this for a date: a year, one to six numbers of two
+/// digits, and up to two more of one to three, each with or without a dot before.
+fn is_date(numbers: &str) -> bool {
+    fn rest(text: &str, pairs: usize, more: usize) -> bool {
+        let part = text.strip_prefix('.').unwrap_or(text);
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        text.is_empty() && pairs > 0
+            || pairs < 6 && more == 0 && digits >= 2 && rest(&part[2..], pairs + 1, 0)
+            || pairs > 0
+                && more < 2
+                && (1..=digits.min(3)).any(|len| rest(&part[len..], pairs, more + 1))
+    }
+    let year = numbers.bytes().take_while(u8::is_ascii_digit).count();
+    year >= 4 && rest(&numbers[4..], 0, 0)
+}
+
 /// `VersionParser::normalize` for a release or prerelease. Nothing for the
 /// version of a branch.
 fn normalize(version: &str) -> Option<String> {
@@ -1049,8 +1065,7 @@ fn normalize(version: &str) -> Option<String> {
     let mut normalized = if parts[0].len() <= 5 && parts.len() <= 4 {
         parts.resize(4, "0");
         parts.join(".")
-    } else if parts[0].len() >= 6 && parts[0].len() <= 14 {
-        // A date.
+    } else if parts[0].len() >= 6 && is_date(numbers) {
         numbers.to_owned()
     } else {
         return None;
@@ -1277,6 +1292,8 @@ mod tests {
             ("2.0.0-pl3", "2.0.0.0-patch3"),
             ("1.0-stable", "1.0.0.0"),
             ("20240102", "20240102"),
+            ("20240102.1", "20240102.1"),
+            ("123456789012345", "123456789012345"),
         ] {
             assert_eq!(normalize(version).as_deref(), Some(normalized), "{version}");
         }
@@ -1291,6 +1308,8 @@ mod tests {
             "1.0-beta-",
             "1.0-beta.",
             "1.0-beta--1",
+            "1234567.1.2",
+            "20240102.1.2.3",
             "1.0-beta1-",
             "1.0-beta1.-2",
         ] {
