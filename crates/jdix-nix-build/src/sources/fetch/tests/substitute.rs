@@ -259,3 +259,27 @@ fn a_substituted_tree_never_skips_the_checks_of_a_git_input() {
     let cache = MemoryCache::default();
     assert_eq!(remote.substitute(&with_git(json!({})), &cache).unwrap(), 1);
 }
+
+#[test]
+fn a_git_conflict_is_refused_before_any_other_tree_is_downloaded() {
+    let trees = [tree(), expected_nar()];
+    for (free, disputed) in [(0, 1), (1, 0)] {
+        let mut lock = lock(&trees[free]);
+        let nodes = &mut lock["nodes"];
+        nodes["root"]["inputs"] = json!({"nixpkgs":"src","other":"other","lib":"lib"});
+        nodes["other"] = self::lock(&trees[disputed])["nodes"]["src"].take();
+        nodes["lib"] = json!({"locked":{
+            "type":"git","url":"https://example.com/r.git","lastModified":1,
+            "rev":"0123456789abcdef0123456789abcdef01234567","narHash":nar_hash(&trees[disputed])
+        }});
+        let remote = Remote::new(&trees[free], &trees[free], KEY);
+        let cache = MemoryCache::default();
+        let err = remote.substitute(&lock.to_string(), &cache).unwrap_err();
+        assert!(
+            err.to_string().contains("checks of git node \"lib\""),
+            "{err}"
+        );
+        assert!(remote.requests.borrow().is_empty());
+        assert!(cache.0.borrow().is_empty());
+    }
+}

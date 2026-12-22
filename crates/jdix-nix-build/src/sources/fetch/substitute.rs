@@ -27,7 +27,8 @@ impl FetchedSources {
     ///
     /// A missing path is refused if a `git` node of the same lock has its
     /// `narHash` and a `lastModified` or `revCount`. The stored tree would
-    /// be a cache hit for that node and skip the checks of those claims.
+    /// be a cache hit for that node and skip the checks of those claims. This
+    /// is checked for every missing path before the first request.
     ///
     /// [Self::fetch_cached] and [Self::fetch_with] never substitute. Call
     /// this first; they check the stored entry again.
@@ -46,8 +47,8 @@ impl FetchedSources {
                 paths.entry(&pin.nar_hash).or_default().push(label);
             }
         }
-        let (mut nar_bytes, mut entries) = (MAX_NAR_BYTES, MAX_ENTRIES);
-        let mut stored = 0;
+        // Refuse every conflict before the first download.
+        let mut missing = Vec::new();
         for (nar_hash, labels) in paths {
             // The fetch verifies an existing entry and refuses a damaged one.
             if cache::open(cache, nar_hash, false, false)?.is_some() {
@@ -62,6 +63,12 @@ impl FetchedSources {
                     "source node {label:?}: substituting it would skip the lastModified and revCount checks of git node {git:?}"
                 )));
             }
+            missing.push((nar_hash, labels));
+        }
+        let (mut nar_bytes, mut entries) = (MAX_NAR_BYTES, MAX_ENTRIES);
+        let mut stored = 0;
+        for (nar_hash, labels) in missing {
+            let label = labels[0];
             let invalid = |err: &dyn std::fmt::Display| {
                 BuildError::Invalid(format!("substituted source node {label:?}: {err}"))
             };
