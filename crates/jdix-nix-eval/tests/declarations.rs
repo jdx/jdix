@@ -368,7 +368,11 @@ fn github_ref_query_requires_one_matching_name_and_repository() {
 #[test]
 fn a_directory_and_a_pin_can_share_a_query_in_either_order() {
     let other = "1123456789abcdef0123456789abcdef01234567";
-    for (forge, owner) in [("github", "tools"), ("sourcehut", "~tools")] {
+    for (forge, owner) in [
+        ("github", "tools"),
+        ("gitlab", "tools"),
+        ("sourcehut", "~tools"),
+    ] {
         let base = format!("{forge}:{owner}/helpers");
         let source =
             |suffix: &str| ROOT.replace("github:tools/helpers", &format!("{base}{suffix}"));

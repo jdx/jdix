@@ -39,6 +39,9 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     };
     for url in [
         "github:sample/original?dir=lib&ref=v0.45.2",
+        "gitlab:sample/original?dir=lib&ref=v0.45.2",
+        "gitlab:sample/original?ref=v0.45.2&dir=lib",
+        "gitlab:sample/original?dir=lib&rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?ref=v0.45.2&dir=lib",
         "github:sample/original?ref=pull/1/head&dir=sub",
         "github:sample/original?dir=lib&rev=0123456789abcdef0123456789abcdef01234567",
@@ -165,6 +168,9 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "?ref=main/extra".into(),
         "?tag=main".into(),
         "?ref=main&ref=main".into(),
+        "?dir=../x&ref=main".into(),
+        "?dir=x&dir=x&ref=main".into(),
+        "/main?dir=x&ref=main".into(),
         "/main?ref=main".into(),
         "/main?ref=other".into(),
         format!("?rev={}", &rev[..12]),
