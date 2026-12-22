@@ -1,4 +1,5 @@
 mod archive;
+mod beam;
 mod clone;
 mod compact;
 mod dangling;
@@ -20,10 +21,12 @@ mod link;
 mod nixpkgs;
 mod nul_list;
 mod ocaml;
+mod phar;
 mod sealed;
 mod shell;
 #[cfg(target_os = "macos")]
 mod sign;
+mod split;
 mod stale;
 mod store;
 mod support;
