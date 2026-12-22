@@ -71,7 +71,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `ID/REF/FULL_REV`, optionally after `flake:`. Only its spelling is checked.
 /// Relative paths, queries, fragments, percent-escapes and authorities are refused.
 /// As in Nix, the child's literal follows overrides of that replaced input's
-/// own dependencies are inert.
+/// own dependencies are inert, however deep `inputs` nests them.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
 /// A required `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
@@ -399,7 +399,7 @@ fn overridden_declaration_valid(declaration: &Fields) -> Result<bool, Error> {
                 _ => return Ok(false),
             },
             "inputs" => {
-                if !replaced_overrides(expr)? {
+                if !replaced_overrides(expr, 0)? {
                     return Ok(false);
                 }
             }
@@ -429,7 +429,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     // follows paths there. They name nothing in this lock.
     let overrides = match declaration.get("inputs").map(value).transpose()? {
         None => false,
-        Some(inputs) if replaced_overrides(inputs)? => true,
+        Some(inputs) if replaced_overrides(inputs, 0)? => true,
         Some(_) => return Ok(false),
     };
     let attributes = declaration.len() - usize::from(original_flag) - usize::from(overrides);
@@ -564,15 +564,25 @@ fn sourcehut_replaced_query(query: &str) -> Option<bool> {
 
 // The overrides of a replaced input: a non-empty set of
 // `NAME = { follows = "PATH"; }` where PATH is slash-separated input
-// names, possibly with empty components.
-fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
+// names, possibly with empty components, or of `NAME = { inputs = OVERRIDES; }`
+// for the inputs of that dependency. Nix 2.36 ignores them at any depth.
+fn replaced_overrides(inputs: &Expr, depth: usize) -> Result<bool, Error> {
     let overrides = nested_fields(inputs)?;
-    if overrides.is_empty() {
+    if depth >= MAX_OVERRIDE_DEPTH || overrides.is_empty() {
         return Ok(false);
     }
     for (name, binding) in overrides {
         let fields = nested_fields(value(binding)?)?;
-        if !input_name(name) || fields.len() != 1 || !fields.contains_key("follows") {
+        if !input_name(name) || fields.len() != 1 {
+            return Ok(false);
+        }
+        if let Some(nested) = fields.get("inputs") {
+            if !replaced_overrides(value(nested)?, depth + 1)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        if !fields.contains_key("follows") {
             return Ok(false);
         }
         let path = literal(fields, "follows")?;
