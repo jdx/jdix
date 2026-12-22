@@ -533,6 +533,25 @@ impl Paths {
         Ok(last)
     }
 
+    /// Rename the store directory where the shell script `bytes` names it
+    /// alone, not as part of a reference: nixpkgs' `remove-references-to`
+    /// matches its argument against `^/nix/store/` and a pattern for the hash
+    /// part, and the arguments of a build name the renamed directory. Returns
+    /// whether anything changed. Only for a store rename, after
+    /// [Self::rewrite].
+    pub(super) fn rename_words(&self, bytes: &mut [u8]) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        crate::shell::rename(bytes, store.as_os_str().as_bytes())
+    }
+
+    /// Whether [Self::rename_words] would change a script, read in pieces.
+    pub(super) fn words(&self) -> Option<crate::shell::Words> {
+        let store = self.store.as_ref()?;
+        Some(crate::shell::Words::new(store.as_os_str().as_bytes()))
+    }
+
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
         // A relative link that climbs past `/nix/store` (such as systemd's
         // `lib/environment.d/99-environment.conf -> ../../../../../etc/environment`

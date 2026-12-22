@@ -6,11 +6,12 @@
 //! shebangs, rpaths and wrappers, and create every output at its original
 //! path. The executor maps those paths to a private build directory, scans
 //! each output for references like Nix, including references between
-//! outputs, and rejects cycles between outputs and unmappable references:
-//! a different name with an input's hash part. Like Nix, a store path whose
+//! outputs, and rejects cycles between outputs. Like Nix, a store path whose
 //! hash names no input or output is text, in the environment as in outputs.
 //! It is never mounted or added to a closure, and [StoreOutput::dangling]
-//! lists it. [StoreOutput::relocate] then copies one output and its
+//! lists it. A different name with an input's hash part references that input,
+//! as in Nix, and is listed there too, because no object has that path.
+//! [StoreOutput::relocate] then copies one output and its
 //! runtime closure into a private prefix with `jdix_relocate`, which
 //! points such text at paths that never exist. macOS
 //! has no `/nix/store` without root, so there each build runs under Seatbelt
