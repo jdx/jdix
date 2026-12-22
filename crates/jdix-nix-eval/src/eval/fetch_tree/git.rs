@@ -89,7 +89,7 @@ impl<'a> Eval<'a> {
         let url = repository_url(url);
         // Keep arbitrary locations out of typed requests and diagnostics.
         FetchPin::shallow_request(&url, &rev, request.nar_hash.as_deref()).ok_or_else(|| {
-            if FetchPin::unsupported_git_host(&url, &rev) {
+            if FetchPin::unsupported_git_host(&url, &rev, request.nar_hash.as_deref()) {
                 HOST
             } else {
                 GIT
