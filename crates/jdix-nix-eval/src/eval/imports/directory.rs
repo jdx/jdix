@@ -43,6 +43,16 @@ impl<'a> Eval<'a> {
         Ok(self.archive(tree)?.1)
     }
 
+    /// True when a copy of this tree's root keeps the root's whole store
+    /// name, as in Nix: inside a flake closure, and for any filtered copy.
+    pub(in crate::eval) fn copy_keeps_root_name(&self, tree: TreeId) -> bool {
+        self.identities.records.is_some()
+            || self
+                .imports
+                .as_ref()
+                .is_some_and(|imports| imports.bundle.filtered_copy(tree).is_some())
+    }
+
     /// The archive tree named by a logical store path string, and the
     /// relative path inside it.
     pub(in crate::eval) fn archive_tree_of<'t>(&self, text: &'t str) -> Option<(TreeId, &'t str)> {

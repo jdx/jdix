@@ -82,12 +82,14 @@ enum Frame<'a> {
     // String by a thin pointer to keep each entry to two words.
     Pattern(Box<[(&'a String, Id)]>),
     With(Id),
+    // The names a scopedImport adds between a file and the globals.
+    Import(Rc<Fields<'a>>),
 }
 
 impl<'a> Scope<'a> {
     fn binding(&self, index: usize) -> Option<Id> {
         match &self.frame {
-            Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
+            Frame::Shared(fields) | Frame::Import(fields) => fields.get(index).map(|(_, id)| *id),
             Frame::Let(fields, base) if index < fields.named.len() => Some(base + index),
             Frame::Argument(_, id) if index == 0 => Some(*id),
             Frame::Pattern(fields) => fields.get(index).map(|(_, id)| *id),
@@ -655,7 +657,7 @@ impl<'a> Eval<'a> {
     fn located(&mut self, error: Error) -> Error {
         match self.error_at.take() {
             Some(pos) if !matches!(error, Error::At { .. }) => Error::At {
-                file: pos.file.to_string(),
+                file: pos.file.name.to_string(),
                 line: pos.line,
                 column: pos.column,
                 error: Box::new(error),

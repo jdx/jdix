@@ -118,6 +118,44 @@ fn validates_unused_children_and_rejects_overrides_before_any_evaluation() {
 }
 
 #[test]
+fn only_a_locked_input_may_have_other_top_level_attributes() {
+    let lock = lock().to_string();
+    let graph = resolve(&lock).unwrap();
+    for extra in [
+        "edition = 201909;",
+        "epoch = 201909;",
+        r#"name = "helpers";"#,
+        "description = 1;",
+        r#"unused = throw "never";"#,
+    ] {
+        let with = |text: &str| root(&text.replacen('{', &format!("{{ {extra}"), 1));
+        let mut inputs = trees(&graph);
+        for (label, text) in [("node_1", HELPERS), ("node_2", LEAF)] {
+            inputs.get_mut(label).unwrap().files = with(text);
+        }
+        assert_eq!(
+            reconcile_all(&root(APP), &lock, &inputs).expect(extra),
+            graph
+        );
+        assert!(
+            matches!(
+                reconcile_all(&with(APP), &lock, &trees(&graph)),
+                Err(Error::AtNode { node, .. }) if node == "top"
+            ),
+            "{extra}"
+        );
+        // The input's own declarations must still match the lock.
+        let wrong = HELPERS.replace("sample/library", "sample/unpinned");
+        inputs.get_mut("node_1").unwrap().files = with(&wrong);
+        assert!(reconcile_all(&root(APP), &lock, &inputs).is_err());
+        let missing = LEAF.replace("outputs", "other");
+        inputs.get_mut("node_1").unwrap().files = root(HELPERS);
+        inputs.get_mut("node_2").unwrap().files = with(&missing);
+        assert!(reconcile_all(&root(APP), &lock, &inputs).is_err());
+    }
+}
+
+#[test]
 fn registry_names_need_a_replacement_or_a_matching_original() {
     let mut lock = lock();
     lock["nodes"]["node_2"]["inputs"]["dep"] = json!("node_3");

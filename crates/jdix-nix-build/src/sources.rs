@@ -8,7 +8,7 @@ mod retry;
 mod shallow;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::GitDemands;
-pub(crate) use fetch::{check_fetchgit_rev, fetch_git_fixed};
+pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(test)]
 pub(crate) use retry::MAX_IMPORTED_OUTPUTS;
@@ -153,7 +153,7 @@ impl<'a> BoundSource<'a> {
         flake: bool,
         budget: &mut IndexBudget,
     ) -> io::Result<Self> {
-        let file = pin.forge == locked_inputs::Forge::GithubFile;
+        let file = pin.forge.is_file();
         let tree = if file {
             VerifiedSource::verify_file(nar, &pin.nar_hash)?
         } else {

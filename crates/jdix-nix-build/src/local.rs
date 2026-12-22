@@ -287,6 +287,20 @@ impl LocalFlake {
         FetchedSources::fetch_with(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
     }
 
+    /// Substitute the lock's missing nixpkgs store path inputs into `cache`,
+    /// as described by [FetchedSources::substitute_paths]. Call this before
+    /// [Self::fetch_with]. As for [Self::fetch], the caller must authorize
+    /// this root first.
+    pub fn substitute_paths<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        client: &jdix_store::Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<usize, BuildError> {
+        let digest = Sha256::digest(&self.lock).into();
+        FetchedSources::substitute_paths(&self.lock, digest, cache, client, fetch)
+    }
+
     /// Check this snapshot's input declarations against its lock using only
     /// a caller-supplied offline cache. Authenticate the snapshot first.
     ///

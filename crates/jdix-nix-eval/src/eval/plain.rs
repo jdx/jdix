@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
-/// Publicly context-free. Only a lexical path from the verified closure
-/// evaluator can carry a private origin, never Nix string dependencies.
+/// Publicly context-free. Only a lexical path or a position's file name from
+/// the verified closure evaluator can carry a private origin, never Nix
+/// string dependencies.
 #[derive(Clone)]
 pub(super) struct Plain {
     pub(super) text: Rc<str>,
