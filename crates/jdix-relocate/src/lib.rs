@@ -295,7 +295,8 @@ impl Report {
 /// in the report for comparisons.
 ///
 /// This version handles UTF-8 text (and NUL-free non-UTF-8 text whose store
-/// references sit between ASCII boundaries), classic terminfo tabset paths,
+/// references sit between ASCII boundaries), lists of printable strings with a
+/// NUL after each whose store references are whole strings, classic terminfo tabset paths,
 /// strings in
 /// hash-based CPython 3.10 to 3.15 bytecode (checked files record the
 /// relocated source's hash and must match the original source; a source
