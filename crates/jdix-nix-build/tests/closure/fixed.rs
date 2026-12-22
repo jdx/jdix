@@ -742,6 +742,47 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
 }
 
 #[test]
+fn a_nuget_package_is_fetched_without_its_signature() {
+    // Only the script with nixpkgs' own `zip` call is known.
+    let nupkg = |drv: &mut Value, zip: &str| {
+        let attrs = &mut drv["structuredAttrs"];
+        attrs["downloadToTemp"] = json!(true);
+        attrs["postFetch"] = json!(format!(
+            "mv $downloadedFile file.zip\n{zip}/bin/zip -d file.zip \".signature.p7s\"\nmv file.zip $out\n"
+        ));
+    };
+    let mut closure = with_second_source();
+    nupkg(
+        &mut closure.derivations.get_mut(SRC_DRV).unwrap().json,
+        "/usr",
+    );
+    nupkg(
+        &mut closure.derivations.get_mut(SRC2_DRV).unwrap().json,
+        "/nix/store/11111111111111111111111111111111-zip-3.0",
+    );
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    let upstream = Upstream::new(SRC2_URL, b"not a package\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("NuGet package")),
+        "{error}"
+    );
+    assert_eq!(upstream.requested(), [SRC2_URL]);
+}
+
+#[test]
 fn a_local_mirrors_list_is_staged_with_the_sources() {
     // The first sibling's mirrors list is not in the cache, but it is a local
     // source, as a copy from a flake input is. Planning reads it from its NAR
