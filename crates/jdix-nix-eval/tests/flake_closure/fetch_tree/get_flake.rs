@@ -465,6 +465,9 @@ fn unlocked_and_unsupported_references_never_fetch() {
         format!("gitlab:example/plain/{REV}"),
         format!("git+https://github.com/example/plain?rev={REV}"),
         format!("path:/tmp/plain?narHash={hash}"),
+        format!("path:./plain?narHash={hash}"),
+        format!("path:///nix/store/00000000000000000000000000000000-source?narHash={hash}"),
+        format!("/nix/store/00000000000000000000000000000000-source?narHash={hash}"),
         format!("http://example.com/plain.tar.gz?narHash={hash}"),
         format!("tarball+https://example.com/plain.tar.gz?narHash={hash}"),
         format!("file+https://example.com/plain.tar.gz?narHash={hash}"),
@@ -480,7 +483,7 @@ fn unlocked_and_unsupported_references_never_fetch() {
         assert_eq!(
             root(evaluate(Some(&forge), &expr).unwrap_err()),
             Error::Unsupported(
-                "builtins.getFlake expects a pinned github:OWNER/REPO/REV or HTTPS tarball ?narHash= reference"
+                "builtins.getFlake expects a pinned github:OWNER/REPO/REV, or an HTTPS tarball or path:/nix/store/ source with ?narHash="
             ),
             "{reference}"
         );
@@ -670,4 +673,222 @@ fn unpinned_or_unsupported_inputs_are_refused() {
     let err = run(&[("flake.nix", declared), ("flake.lock", &text)]);
     assert!(matches!(err, Error::Inputs(error)
         if matches!(&*error, locked_inputs::Error::AtNode { .. })));
+}
+
+/// The root flake, whose `sub` flake loads the flake beside it from the same
+/// tree, called through one locked input or as the root itself.
+const OUTER: &str = r#"{ outputs = { self }: {
+    name = "outer";
+    text = builtins.readFile ./data.txt;
+    src = self;
+    known = builtins.attrNames self.sourceInfo;
+}; }"#;
+
+fn nested(sub: &str) -> Archive {
+    archive(&[
+        ("flake.nix", OUTER),
+        ("data.txt", "data"),
+        ("dir/flake.nix", "{ outputs = _: { name = \"dir\"; }; }"),
+        ("sub/flake.nix", sub),
+    ])
+}
+
+/// Evaluate `value` with the held tree `tree`, the `path:` reference to it
+/// without parameters `at` and its hash `hash`, all without context.
+fn evaluate_held(forge: Option<&Forge>, value: &str) -> Result<FlakeClosure, Error> {
+    let tree = nested("{ outputs = _: { }; }");
+    let mut pin = pinned("tree", &tree);
+    pin["locked"]["lastModified"] = json!(5);
+    let text = lock(json!({ "tree": pin }), json!({ "tree": "tree" }));
+    let flake = format!(
+        r#"{{ inputs.tree.url = "github:example/tree"; outputs = {{ self, tree }}: let
+            plain = builtins.unsafeDiscardStringContext;
+            get = text: builtins.getFlake (plain text);
+            at = "path:${{tree.sourceInfo}}"; hash = tree.narHash;
+        in {{ packages.x86_64-linux.default = derivation {{
+            name = "x"; builder = "/ignore"; system = "x86_64-linux";
+            value = {value};
+        }}; }}; }}"#
+    );
+    let root = archive(&[("flake.nix", &flake), ("flake.lock", &text)]);
+    let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let tree = LargeSource::verify(&tree.nar, &tree.hash).unwrap();
+    let options = SourceOptions {
+        fetcher: forge.map(|f| f as &dyn LockedFetcher),
+        ..Default::default()
+    };
+    let package = Installable::Package("default");
+    let inputs = BTreeMap::from([("tree".to_owned(), &tree)]);
+    resolve_installable_at_with_sources(&text, &root, "", &inputs, SYSTEM, package, options)
+        .map(|found| found.closure)
+}
+
+#[test]
+fn a_held_store_path_is_called_like_a_locked_flake() {
+    let expr = |result: &str| {
+        format!(
+            r#"let flake = get "${{at}}?narHash=${{hash}}"; in
+            assert builtins.attrNames flake == [
+                "_type" "inputs" "known" "name" "outPath" "outputs" "sourceInfo" "src" "text"
+            ];
+            assert flake.known == [ "outPath" ] && flake.inputs == {{ }};
+            assert flake.outPath == tree.outPath && flake.sourceInfo.outPath == tree.outPath;
+            assert flake.name + flake.text == "outerdata";
+            "${{{result}}}""#
+        )
+    };
+    let found = evaluate_held(None, &expr("flake")).unwrap();
+    assert_eq!(found.sources, [value(&found)].into());
+    // The tree keeps the input's store path and context.
+    let tree = evaluate_held(None, &expr("tree")).unwrap();
+    assert_eq!(found.drv_path, tree.drv_path);
+
+    let escaped = r#"builtins.replaceStrings [ "+" "/" "=" ] [ "%2B" "%2F" "%3D" ] hash"#;
+    for (reference, expected) in [
+        (format!(r#""${{at}}?narHash=${{{escaped}}}""#), "outer"),
+        (r#""${at}?dir=&narHash=${hash}#""#.into(), "outer"),
+        (r#""${at}?dir=dir&narHash=${hash}""#.into(), "dir"),
+    ] {
+        let found = evaluate_held(None, &format!("(get ({reference})).name")).unwrap();
+        assert_eq!(value(&found), expected, "{reference}");
+    }
+    let expr = r#"let flake = get "${at}?dir=dir&narHash=${hash}"; in
+        assert flake.outPath == "${tree}/dir"; flake.sourceInfo.outPath"#;
+    let found = evaluate_held(None, expr).unwrap();
+    assert_eq!(found.sources, [value(&found)].into());
+}
+
+#[test]
+fn a_flake_in_a_subdirectory_can_load_the_root_of_its_own_tree() {
+    let sub = r#"{ outputs = { self }: let
+        flake = builtins.getFlake (builtins.unsafeDiscardStringContext
+            "path:${self.sourceInfo}?narHash=${self.narHash}");
+    in {
+        inherit (flake) name;
+        packages.x86_64-linux.default = derivation {
+            name = flake.name + flake.text; builder = "/ignore"; system = "x86_64-linux";
+            inherit (flake) src;
+        };
+    }; }"#;
+    // The root flake's own tree.
+    let text = lock(json!({}), json!({}));
+    let own = nested(sub);
+    let source = LargeSource::verify(&own.nar, &own.hash).unwrap();
+    let inputs = BTreeMap::new();
+    let package = Installable::Package("default");
+    let options = SourceOptions::default();
+    let found = resolve_installable_at_with_sources(
+        &text, &source, "sub", &inputs, SYSTEM, package, options,
+    )
+    .unwrap()
+    .closure;
+    assert_eq!(found.sources, [source.source_path().unwrap()].into());
+
+    // A tree that the evaluation fetched.
+    let forge = Forge::new([("tree", nested(sub))]);
+    let expr = format!(r#"(get "github:example/tree/{REV}?dir=sub").name"#);
+    assert_eq!(value(&evaluate(Some(&forge), &expr).unwrap()), "outer");
+    assert_eq!(forge.calls().len(), 1);
+}
+
+#[test]
+fn a_held_flake_gets_its_locked_inputs_from_the_fetcher() {
+    let leaf = || archive(&[("flake.nix", r#"{ outputs = _: { name = "leaf"; }; }"#)]);
+    let text = lock(
+        json!({ "leaf": pinned("leaf", &leaf()) }),
+        json!({ "leaf": "leaf" }),
+    );
+    let app = |files: &[(&str, &str)]| {
+        let flake = r#"{ inputs.leaf.url = "github:example/leaf";
+            outputs = { self, leaf }: { name = "app-" + leaf.name; }; }"#;
+        archive(&[&[("flake.nix", flake)], files].concat())
+    };
+    let expr = format!(
+        r#"let
+            tree = builtins.fetchTree {{
+                type = "github"; owner = "example"; repo = "app"; rev = "{REV}";
+            }};
+        in (get (builtins.unsafeDiscardStringContext
+            "path:${{tree}}?narHash=${{tree.narHash}}")).name"#
+    );
+    let forge = Forge::new([("app", app(&[("flake.lock", &text)])), ("leaf", leaf())]);
+    assert_eq!(value(&evaluate(Some(&forge), &expr).unwrap()), "app-leaf");
+    assert_eq!(forge.calls().len(), 2);
+
+    let forge = Forge::new([("app", app(&[])), ("leaf", leaf())]);
+    assert_eq!(
+        root(evaluate(Some(&forge), &expr).unwrap_err()),
+        Error::Unsupported("builtins.getFlake of a flake with inputs but no flake.lock")
+    );
+    assert_eq!(forge.calls().len(), 1);
+}
+
+#[test]
+fn a_path_that_is_not_a_held_tree_with_its_hash_is_refused() {
+    let forge = Forge::new([]);
+    let run = |reference: &str| {
+        let expr = format!("(get ({reference})).name");
+        root(evaluate_held(Some(&forge), &expr).unwrap_err())
+    };
+    let missing = "path:/nix/store/00000000000000000000000000000000-source";
+    for reference in [
+        format!(r#""{missing}?narHash=${{hash}}""#),
+        r#""${at}/?narHash=${hash}""#.into(),
+        r#""${at}/dir?narHash=${hash}""#.into(),
+        // Copies that evaluation made, even of the whole tree.
+        r#""path:${builtins.path { path = "${tree}/dir"; name = "source"; }}?narHash=${hash}""#
+            .into(),
+        r#""path:${builtins.path { path = tree.outPath; name = "other"; }}?narHash=${hash}""#
+            .into(),
+    ] {
+        assert_eq!(
+            run(&reference),
+            Error::Unsupported(
+                "builtins.getFlake of a store path that is not the root of a source this evaluation holds"
+            ),
+            "{reference}"
+        );
+    }
+    assert_eq!(
+        run(&format!(r#""${{at}}?narHash={ZERO}""#)),
+        Error::Unsupported("builtins.getFlake narHash mismatch")
+    );
+    for hash in ["", "md5-AAAAAAAAAAAAAAAAAAAAAA==", "sha256:00"] {
+        assert_eq!(
+            run(&format!(r#""${{at}}?narHash={hash}""#)),
+            Error::Unsupported("getFlake narHash")
+        );
+    }
+    assert!(matches!(run("at"), Error::PureEval(message)
+        if message.starts_with("cannot call 'getFlake' on unlocked flake reference 'path:/nix/")));
+    assert_eq!(
+        run(r#""${at}?dir=none&narHash=${hash}""#),
+        Error::Fetch(format!(
+            "path:{}: 'none/flake.nix' is not a file in the tree",
+            LargeSource::verify(
+                &nested("{ outputs = _: { }; }").nar,
+                &nested("{ outputs = _: { }; }").hash
+            )
+            .unwrap()
+            .source_path()
+            .unwrap()
+        ))
+    );
+    for parameter in [
+        "narHash=${hash}",
+        "lastModified=5",
+        "rev=86d69d58eb7b0c5e0e9e6d2b4f3a1c2d3e4f5a6b",
+        "revCount=3",
+        "submodules=1",
+        "foo=1",
+        "dir=../up",
+        "dir=./dir",
+    ] {
+        assert!(
+            matches!(run(&format!(r#""${{at}}?narHash=${{hash}}&{parameter}""#)),
+                Error::Unsupported(message) if message.starts_with("builtins.getFlake expects")),
+            "{parameter}"
+        );
+    }
+    assert!(forge.calls().is_empty());
 }

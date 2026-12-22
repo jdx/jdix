@@ -1,6 +1,8 @@
-//! `builtins.getFlake` of a full GitHub commit or of an HTTPS tarball with a
-//! `narHash`. A commit's tree is the root lock's or comes from the caller's
-//! fetcher, exactly as for `builtins.fetchTree`. A tarball is always fetched.
+//! `builtins.getFlake` of a full GitHub commit, of an HTTPS tarball with a
+//! `narHash`, or of a source tree that the evaluation already holds, named by
+//! its store path and `narHash`. A commit's tree is the root lock's or comes
+//! from the caller's fetcher, exactly as for `builtins.fetchTree`. A tarball
+//! is always fetched, and a store path never is.
 //! The flake is then called like a locked input of the root, with its own
 //! `flake.lock` and declarations checked first.
 
@@ -15,7 +17,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 const REFERENCE: Error = Error::Unsupported(
-    "builtins.getFlake expects a pinned github:OWNER/REPO/REV or HTTPS tarball ?narHash= reference",
+    "builtins.getFlake expects a pinned github:OWNER/REPO/REV, or an HTTPS tarball or path:/nix/store/ source with ?narHash=",
+);
+const NOT_HELD: Error = Error::Unsupported(
+    "builtins.getFlake of a store path that is not the root of a source this evaluation holds",
 );
 const NAR_HASH: Error = Error::Unsupported("getFlake narHash");
 const MISMATCH: Error = Error::Unsupported("builtins.getFlake narHash mismatch");
@@ -50,6 +55,11 @@ enum Source {
         url: String,
         nar_hash: String,
     },
+    /// A tree that the evaluation already holds.
+    Path {
+        store_path: String,
+        nar_hash: String,
+    },
 }
 
 impl fmt::Display for Source {
@@ -59,6 +69,7 @@ impl fmt::Display for Source {
                 owner, repo, rev, ..
             } => write!(f, "github:{owner}/{repo}/{rev}"),
             Self::Tarball { url, .. } => f.write_str(url),
+            Self::Path { store_path, .. } => write!(f, "path:{store_path}"),
         }
     }
 }
@@ -116,6 +127,25 @@ impl<'a> Eval<'a> {
                 };
                 let (tree, _) = self.locked_fetch(request, "source")?;
                 (tree, tarball_fields(nar_hash))
+            }
+            Source::Path {
+                store_path,
+                nar_hash,
+            } => {
+                let bundle = self
+                    .imports
+                    .as_ref()
+                    .ok_or(Error::InvalidSourcePath)?
+                    .bundle;
+                let tree = bundle.held_source(store_path).ok_or(NOT_HELD)?;
+                // The result depends on the identity of the whole tree. Nix
+                // uses the store path without comparing the hash.
+                if self.archive(tree)?.0.nar_hash() != nar_hash {
+                    return Err(MISMATCH);
+                }
+                // In Nix this sourceInfo has only an outPath. Even the
+                // narHash is absent.
+                (tree, Vec::new())
             }
         };
         let file = |name: &str| match dir {
@@ -314,7 +344,8 @@ fn input_request(pin: &locked_inputs::FetchPin) -> Result<LockedFetch> {
 impl Reference {
     /// Parse `github:OWNER/REPO/REV` or `github:OWNER/REPO?rev=REV`, with
     /// optional `dir`, `narHash` and default `host` parameters, or
-    /// `https://HOST/PATH?narHash=HASH` with an optional `dir`.
+    /// `https://HOST/PATH?narHash=HASH` or `path:/nix/store/NAME?narHash=HASH`
+    /// with an optional `dir`.
     fn parse(text: &str) -> Result<Self> {
         if text.len() > 4096 {
             return Err(REFERENCE);
@@ -355,16 +386,27 @@ impl Reference {
                 Err(REFERENCE)
             }
         };
-        if path.starts_with("https://") && params.contains_key("narHash") {
-            // Nix sends any other parameter to the server or reports it as
-            // metadata. Neither is needed to name the tree.
+        let store_path = path
+            .strip_prefix("path:")
+            .filter(|path| path.starts_with("/nix/store/"));
+        if (path.starts_with("https://") || store_path.is_some()) && params.contains_key("narHash")
+        {
+            // Nix sends any other parameter to the server, or reports or
+            // ignores it as metadata. None is needed to name the tree.
             if params.keys().any(|key| !matches!(*key, "narHash" | "dir")) {
                 return Err(REFERENCE);
             }
+            let nar_hash = nar_hash?.ok_or(REFERENCE)?;
             return Ok(Self {
-                source: Source::Tarball {
-                    url: https(path.to_owned())?,
-                    nar_hash: nar_hash?.ok_or(REFERENCE)?,
+                source: match store_path {
+                    Some(path) => Source::Path {
+                        store_path: path.to_owned(),
+                        nar_hash,
+                    },
+                    None => Source::Tarball {
+                        url: https(path.to_owned())?,
+                        nar_hash,
+                    },
                 },
                 dir: directory()?,
             });

@@ -378,6 +378,27 @@ impl<'a> Bundle<'a> {
             })
     }
 
+    /// Find the complete source whose store path is exactly `root`: a
+    /// locked input, or a tree that this evaluation fetched. Extra trees that
+    /// nothing has asked for, build outputs and copies made by evaluation
+    /// are not found. The caller must also compare the archive's hash.
+    pub(crate) fn held_source(&self, root: &str) -> Option<TreeId> {
+        let archives = self.archive.as_ref()?;
+        let mut known = BTreeSet::new();
+        archives
+            .trees
+            .iter()
+            .map_while(OnceCell::get)
+            .position(|archive| {
+                // Every copy keeps its original's source ID and follows it.
+                let original = known.insert(archive.source);
+                let held = archive.source < archives.visible_sources
+                    || archive.source >= archives.first_fetched;
+                original && held && archive.root == root
+            })
+            .map(TreeId)
+    }
+
     pub(crate) fn from_archive(
         expression: &str,
         source: &'a LargeSource<'a>,
