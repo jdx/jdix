@@ -392,6 +392,104 @@ fn legacy_denylists_apply_to_every_output() {
     }
 }
 
+/// The legacy allowlist cases official Nix 2.36 was probed with, for an
+/// output `out` that refers to itself, to `DEP` or to `DEP2`, which in turn
+/// refers to `DEP`, and for a sibling `dev`.
+#[test]
+fn legacy_allowlists_match_nix() {
+    let me = format!("{STORE}{OUT}");
+    let dev = format!("{STORE}{DEV}");
+    let (me, dev) = (me.as_str(), dev.as_str());
+    let outputs = BTreeMap::from([("out", OUT), ("dev", DEV)]);
+    let (direct, recursive) = ("allowedReferences", "allowedRequisites");
+    let both = format!("\t{DEP}\n out\r");
+    for (attr, value, output, reference, rejected) in [
+        (direct, "", "out", None, None),
+        (direct, "", "out", Some(me), Some(me)),
+        (direct, "", "out", Some(DEP), Some(DEP)),
+        (direct, "out", "out", Some(me), None),
+        (direct, "out", "out", Some(DEP), Some(DEP)),
+        (direct, DEP, "out", Some(DEP), None),
+        (direct, DEP, "out", Some(me), Some(me)),
+        (direct, DEP, "out", Some(DEP2), Some(DEP2)),
+        (direct, DEP2, "out", Some(DEP2), None),
+        (direct, &both, "out", Some(DEP), None),
+        (direct, "", "dev", Some(me), Some(me)),
+        (direct, "out", "dev", Some(me), None),
+        (direct, "dev", "dev", Some(me), Some(me)),
+        (direct, "out", "dev", Some(dev), Some(dev)),
+        (recursive, "", "out", None, None),
+        (recursive, "", "out", Some(me), None),
+        (recursive, "", "out", Some(DEP), Some(DEP)),
+        (recursive, DEP, "out", Some(DEP), None),
+        (recursive, DEP2, "out", Some(DEP2), Some(DEP)),
+        (recursive, "", "dev", Some(me), Some(me)),
+        (recursive, "out", "dev", Some(me), None),
+        (recursive, "", "dev", Some(dev), None),
+    ] {
+        let env = BTreeMap::from([(attr.to_owned(), value.to_owned())]);
+        let checks = OutputChecks::parse_legacy(&env, &outputs).unwrap();
+        assert_eq!(checks.len(), 2);
+        let own = if output == "out" { me } else { dev };
+        let references: Vec<_> = reference.into_iter().collect();
+        let mut closure = vec![object(own, &references)];
+        if let Some(reference) = reference.filter(|path| *path != own) {
+            closure.push(object(reference, &[]));
+            if reference == DEP2 {
+                closure.push(object(DEP, &[]));
+            }
+        }
+        let result = checks[output].check(
+            &StoreOutput {
+                object: closure[0].clone(),
+                recipe_id: String::new(),
+                dangling: Default::default(),
+                runtime_closure: closure,
+            },
+            0,
+        );
+        let case = format!("{attr}={value:?} {output} -> {reference:?}: {result:?}");
+        match rejected {
+            None => assert!(result.is_ok(), "{case}"),
+            Some(path) => assert!(
+                matches!(&result, Err(BuildError::Disallowed { output, paths })
+                    if output == own && paths == &[path]),
+                "{case}"
+            ),
+        }
+    }
+    let sub = format!("{DEP}/sub");
+    for bad in ["bogus", "/tmp/x", &sub] {
+        for attr in [direct, recursive] {
+            let env = BTreeMap::from([(attr.to_owned(), bad.to_owned())]);
+            assert!(matches!(
+                OutputChecks::parse_legacy(&env, &outputs),
+                Err(BuildError::Invalid(_))
+            ));
+        }
+    }
+    // An allowlist and a denylist both apply, and an unset list never does.
+    let env = BTreeMap::from([
+        (direct.to_owned(), DEP.to_owned()),
+        ("disallowedReferences".to_owned(), DEP.to_owned()),
+    ]);
+    let checks = OutputChecks::parse_legacy(&env, &outputs).unwrap();
+    assert_eq!(checks["out"].allowed_requisites, None);
+    assert!(
+        checks["out"]
+            .check_paths(me, 0, &BTreeSet::from([DEP.into()]), &BTreeSet::new())
+            .is_err()
+    );
+    for attr in ["disallowedReferences", "disallowedRequisites"] {
+        let env = BTreeMap::from([(attr.to_owned(), String::new())]);
+        assert!(
+            OutputChecks::parse_legacy(&env, &outputs)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 /// The cases official Nix 2.36 was probed with: which output checks fail
 /// for an output that refers to itself, to `DEP` or to `DEP2`, which in turn
 /// refers to `DEP`.

@@ -510,7 +510,7 @@ fn equivalent_project_link_is_available_in_either_evaluation_order() {
 }
 
 #[test]
-fn unvisited_import_links_are_checked_relative_to_the_copied_root() {
+fn copies_of_an_imported_output_keep_links_that_leave_the_copied_root() {
     use super::nar::{entry, file, link, tokens};
     let expr = r#"derivation { name = "pkg"; system = "x86_64-linux";
         builder = "/never"; src = import generated.dev; }"#;
@@ -530,19 +530,97 @@ fn unvisited_import_links_are_checked_relative_to_the_copied_root() {
         with_imports(expr, &[bound])
     };
     assert!(matches!(evaluate("./."), Ok(EvaluationStep::Resolved(_))));
+    let mut sub = vec![];
+    tokens(&mut sub, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    link(&mut sub, "unvisited", b"../default.nix");
+    tokens(&mut sub, &[b")"]);
     for module in [
         "./sub",
         "builtins.path { path = ./sub; filter = _: _: true; }",
     ] {
-        let err = evaluate(module).unwrap_err();
-        assert!(
-            matches!(
-                err.root(),
-                Error::Unsupported("generated source with unconfined links")
-            ),
-            "{err}"
-        );
+        let EvaluationStep::Resolved(ResolvedInstallable { closure, .. }) =
+            evaluate(module).unwrap()
+        else {
+            panic!("{module}: expected a closure")
+        };
+        let src = closure.derivations[&closure.drv_path].json["env"]["src"]
+            .as_str()
+            .unwrap();
+        assert_eq!(closure.generated_sources[src], sub, "{module}");
     }
+}
+
+// A project's own source can hold links meant for another root, such as an
+// OS image's /etc. Filtering it with builtins.path keeps them, whether or not
+// evaluation also imported a build output.
+#[test]
+fn an_import_does_not_reject_unrelated_absolute_links() {
+    use super::nar::{file, link, tokens};
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    link(&mut nar, "localtime", b"/usr/share/zoneinfo/UTC");
+    tokens(&mut nar, &[b")"]);
+    let data = super::Archive {
+        hash: super::nar_hash(&nar),
+        nar,
+    };
+    let data_source = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let lock = super::linked_input_lock(&data);
+    let inputs = BTreeMap::from([("data".to_owned(), &data_source)]);
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "default.nix", br#""imported""#);
+    tokens(&mut nar, &[b")"]);
+    let generated = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let resolve = |import: &str| {
+        let flake = format!(
+            r#"{{
+  inputs.data = {{ url = "github:example/data"; flake = false; }};
+  outputs = {{ self, data }}: let
+    generated = derivation {{ name = "make"; system = "x86_64-linux"; builder = "/never"; }};
+  in {{ packages.x86_64-linux.default = builtins.seq ({import}) (derivation {{
+    name = "fixture";
+    system = "x86_64-linux";
+    builder = "/ignore";
+    src = builtins.path {{ path = data; name = "src"; filter = _: _: true; }};
+  }}); }};
+}}"#
+        );
+        let root = super::archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+        let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let plan = |imports: &[ImportedOutput<'_>]| {
+            plan_installable_at(
+                &lock,
+                &source,
+                "",
+                &inputs,
+                SYSTEM,
+                Installable::Package("default"),
+                jdix_nix_eval::verified::SourceOptions {
+                    imports,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let step = match plan(&[]) {
+            EvaluationStep::NeedsOutput { producer, .. } => {
+                let path = &producer.outputs()["out"];
+                plan(&[ImportedOutput::from_trusted_output(&producer, path, &generated).unwrap()])
+            }
+            resolved => resolved,
+        };
+        let EvaluationStep::Resolved(ResolvedInstallable { closure, .. }) = step else {
+            panic!("expected a closure")
+        };
+        let src = closure.derivations[&closure.drv_path].json["env"]["src"]
+            .as_str()
+            .unwrap();
+        (src.to_owned(), closure.generated_sources[src].clone())
+    };
+    let plain = resolve("null");
+    assert_eq!(plain.1, data.nar);
+    assert_eq!(resolve("import generated"), plain);
 }
 
 // The same link copied on its own from an imported build output and from a
@@ -618,11 +696,9 @@ fn an_imported_copy_of_a_filtered_input_view_link_is_returned_in_either_order() 
 }
 
 // A copy of a locked input's subtree whose link escapes it is exported, as
-// without imported outputs. Reading an unrelated imported output does not
-// reject it: a cache can supply it, and installing it locally checks the
-// link instead.
+// without imported outputs. Build stores keep the link verbatim.
 #[test]
-fn unconfined_locked_input_copies_are_left_to_the_cache() {
+fn unconfined_locked_input_copies_are_exported() {
     use super::nar::{entry, file, link, tokens};
     let mut nar = vec![];
     tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
@@ -689,14 +765,13 @@ fn unconfined_locked_input_copies_are_left_to_the_cache() {
         closure.derivations[&closure.drv_path].json["env"]["src"],
         src
     );
-    // The copy's link leaves its root, so it cannot be staged locally.
     assert!(jdix_store::source::check_local_links(&nar).is_err());
     assert!(closure.sources.contains(&src));
-    assert!(!closure.generated_sources.contains_key(&src));
+    assert_eq!(closure.generated_sources[&src], nar);
 }
 
 #[test]
-fn a_copy_an_imported_output_also_makes_is_checked_in_either_order() {
+fn a_copy_an_imported_output_also_makes_is_exported_in_either_order() {
     use super::nar::{entry, file, link, tokens};
     let mut nar = vec![];
     tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
@@ -758,13 +833,20 @@ fn a_copy_an_imported_output_also_makes_is_checked_in_either_order() {
         let imported =
             ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
                 .unwrap();
-        assert!(
-            matches!(
-                resolve(&[imported]),
-                Err(jdix_nix_eval::Error::Unsupported(
-                    "generated source with unconfined links"
-                ))
-            ),
+        let EvaluationStep::Resolved(ResolvedInstallable { closure, .. }) =
+            resolve(&[imported]).unwrap()
+        else {
+            panic!("{first} copied first: expected a closure")
+        };
+        let src = closure.derivations[&closure.drv_path].json["env"]["src"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            closure.generated_sources[src],
+            data_source
+                .copied_nar_metered("sub", |_| Ok(()))
+                .unwrap()
+                .unwrap(),
             "{first} copied first"
         );
     }

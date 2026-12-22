@@ -170,13 +170,29 @@ fn a_url_and_a_follows_declaration_are_not_interchangeable() {
     lock["nodes"]["app"]["inputs"]["alias"] = json!(["lib"]);
     let lock = lock.to_string();
     let source = flake(r#"lib.url = "github:tools/helpers"; alias.follows = "lib";"#);
-    assert!(reconcile(&source, &lock).is_ok());
+    let graph = reconcile(&source, &lock).unwrap();
+    // The holochain flake marks inputs that follow a source as `flake = false`.
+    // Nix 2.36 requires a Boolean there and otherwise ignores it.
+    for flag in ["false", "true"] {
+        let flagged = source.replace(
+            "alias.follows",
+            &format!("alias.flake = {flag}; alias.follows"),
+        );
+        assert_eq!(reconcile(&flagged, &lock).unwrap(), graph, "{flag}");
+    }
     for wrong in [
         source.replace(
             r#"alias.follows = "lib""#,
             r#"alias.url = "github:tools/helpers""#,
         ),
-        source.replace("alias.follows", "alias.flake = false; alias.follows"),
+        source.replace("alias.follows", "alias.flake = 0; alias.follows"),
+        source.replace("alias.follows", "alias.flake = \"false\"; alias.follows"),
+        source.replace("alias.follows", "alias.ref = \"main\"; alias.follows"),
+        source.replace(
+            r#"follows = "lib""#,
+            r#"follows = "app"; alias.flake = false"#,
+        ),
+        source.replace(r#"alias.follows = "lib""#, "alias.flake = false"),
         source.replace("lib.url", "lib.follows"),
     ] {
         assert!(matches!(
@@ -413,13 +429,9 @@ fn github_names_never_replace_lock_pins() {
         assert!(reconcile(&source, &invalid.to_string()).is_err());
     }
     let raw = named.to_string();
-    assert!(
-        reconcile(
-            &source.replace("github", "gitlab"),
-            &raw.replace("github", "gitlab")
-        )
-        .is_err()
-    );
+    // The declaration and the lock must name the same forge.
+    assert!(reconcile(&source.replace("github", "gitlab"), &raw).is_err());
+    assert!(reconcile(&source, &raw.replace("github", "gitlab")).is_err());
     assert!(
         reconcile(
             &source,
@@ -586,13 +598,10 @@ fn github_revision_query_requires_the_exact_original_pin() {
     for key in ["locked", "original"] {
         pin["nodes"]["helpers_2"][key]["type"] = json!("gitlab");
     }
-    assert!(
-        reconcile(
-            &source(&query.replace("github:", "gitlab:")),
-            &pin.to_string()
-        )
-        .is_err()
-    );
+    let gitlab = query.replace("github:", "gitlab:");
+    assert!(reconcile(&source(&gitlab), &pin.to_string()).is_ok());
+    assert!(reconcile(&source(&gitlab), &locked).is_err());
+    assert!(reconcile(&source(&query), &pin.to_string()).is_err());
 }
 
 #[test]
