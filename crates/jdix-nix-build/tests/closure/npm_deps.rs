@@ -148,3 +148,108 @@ fn realizes_an_empty_cache_from_a_cached_source() {
     assert_eq!(report.fetched[0].store_path, output().0);
     assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected()));
 }
+
+/// `siblings` without the package's own use of the tool, which stands in for
+/// a source here.
+fn siblings_only(first: Value, second: Value) -> FlakeClosure {
+    let mut closure = siblings(first, second);
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["inputs"]["drvs"]
+        .as_object_mut()
+        .unwrap()
+        .remove(base(TOOL_DRV));
+    closure
+}
+
+#[test]
+fn skips_a_sibling_whose_source_is_unavailable() {
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    let lock = Node::File(LOCK.to_vec(), false);
+    encode(&mut nar, &Node::Dir(vec![("package-lock.json", lock)]));
+    let local = jdix_store::identity::nar("source", Sha256::digest(&nar).into(), &[]).unwrap();
+    let other = "/nix/store/99999999999999999999999999999999-source";
+    let good = npm_deps(NPM_SRC, None);
+    let missing = npm_deps(&local, None);
+
+    let mut closure = siblings_only(missing.clone(), good);
+    closure.sources.insert(local.clone());
+    let cache = cache();
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    assert_eq!(plan.builds(), [ROOT_DRV]);
+
+    // The same source, supplied by the caller, makes the first one usable.
+    let dirs = Dirs::new();
+    let sources = BTreeMap::from([(local.clone(), nar.as_slice())]);
+    let plan = ClosurePlan::new(
+        &closure,
+        Some("out"),
+        &cache.client(),
+        dirs.build_dirs(),
+        ClosureOptions::new().with_sources(&sources),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(plan.objects().any(|object| object.store_path == local));
+
+    let mut closure = siblings_only(missing, npm_deps(other, None));
+    closure.sources.extend([local.clone(), other.into()]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m)
+            if *m == format!("source {local} of {SRC_DRV} is not in the binary cache")),
+        "{error}"
+    );
+}
+
+#[test]
+fn skips_a_sibling_whose_fixed_source_has_an_unsupported_fetcher() {
+    // TOOL_DRV is an uncached fixed output.
+    let from_tool = npm_deps(src(), Some(TOOL_DRV));
+    let with_tool = |second: Value, tool: Value| {
+        let mut closure = siblings_only(from_tool.clone(), second);
+        closure.derivations.insert(
+            TOOL_DRV.into(),
+            ClosureDerivation {
+                outputs: BTreeMap::from([("out".to_owned(), src().to_owned())]),
+                json: tool,
+            },
+        );
+        closure
+    };
+    let mut unsupported = fetchurl();
+    unsupported["structuredAttrs"]["postFetch"] = json!("custom $out");
+    let cache = cache();
+    let good = npm_deps(NPM_SRC, None);
+
+    let closure = with_tool(good.clone(), unsupported.clone());
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    assert_eq!(plan.builds(), [ROOT_DRV]);
+
+    // A source that can be fetched is planned before its reader.
+    let closure = with_tool(from_tool.clone(), fetchurl());
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [TOOL_DRV, SRC_DRV]);
+
+    let closure = with_tool(from_tool.clone(), unsupported.clone());
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m)
+            if m.starts_with(&format!("{SRC_DRV}: src {TOOL_DRV} is not in the binary cache"))),
+        "{error}"
+    );
+
+    // The cache can still supply it.
+    let mut cached = self::cache();
+    cached.add(src(), Node::File(SRC_TEXT.to_vec(), false), &[]);
+    let closure = with_tool(good, unsupported);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cached).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+}

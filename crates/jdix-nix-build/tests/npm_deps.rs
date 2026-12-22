@@ -56,6 +56,27 @@ outputHash="@hash@" prefetch-npm-deps $srcLockfile $out
 runHook postBuild
 "#;
 
+/// An older one, which only tests that the lockfile exists.
+const EXISTS_BUILD_PHASE: &str = r#"runHook preBuild
+
+if [[ ! -e package-lock.json ]]; then
+  echo
+  echo "ERROR: The package-lock.json file does not exist!"
+  echo
+  echo "package-lock.json is required to make sure that npmDepsHash doesn't change"
+  echo "when packages are updated on npm."
+  echo
+  echo "Hint: You can copy a vendored package-lock.json file via postPatch."
+  echo
+
+  exit 1
+fi
+
+prefetch-npm-deps package-lock.json $out
+
+runHook postBuild
+"#;
+
 const FETCHZIP_POST_FETCH: &str = "unpackDir=\"$TMPDIR/unpack\"\nmkdir \"$unpackDir\"\ncd \"$unpackDir\"\n\nrenamed=\"$TMPDIR/source.tar.gz\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls -A \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && ls -A)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\nchmod 755 \"$out\"\n";
 
 const LEFT_URL: &str = "https://registry.npmjs.org/left/-/left-1.0.0.tgz";
@@ -260,6 +281,7 @@ impl Dirs {
         let path = self.store.join(SRC);
         fs::create_dir(&path).unwrap();
         for (name, bytes) in files {
+            fs::create_dir_all(path.join(name).parent().unwrap()).unwrap();
             fs::write(path.join(name), bytes).unwrap();
         }
         let nar = nar_from_files(files.iter().map(|(p, b)| (*p, *b, false))).unwrap();
@@ -360,6 +382,27 @@ fn prefers_a_shrinkwrap_where_the_build_phase_does() {
         fs::read(out.object.path.join("package-lock.json")).unwrap(),
         shrinkwrap
     );
+}
+
+#[test]
+fn skips_directories_named_like_a_lockfile() {
+    let files = expected();
+    let drv = deps(&files, &format!("{STORE}{SRC}"), json!({}));
+    let shrinkwrap: (&str, &[u8]) = ("npm-shrinkwrap.json/file", b"");
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&[shrinkwrap, ("package-lock.json", &lock())]);
+    dirs.realize(&drv, &inputs, get).unwrap();
+
+    // A build phase that tests with `-e` hands the directory to its tool,
+    // which fails. So does having no lockfile left.
+    let mut exists = drv.clone();
+    exists["env"]["buildPhase"] = json!(EXISTS_BUILD_PHASE);
+    for drv in [drv, exists] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[shrinkwrap, ("package-lock.json/file", b"")]);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains("src has no "), "{error}");
+    }
 }
 
 #[test]
