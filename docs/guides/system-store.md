@@ -18,6 +18,7 @@ Nix binaries embed `/nix/store/<32-char-hash>-<name>` paths in ELF `RPATH`/inter
 - **Large files:** Files up to 512 MiB are read whole. Larger ones, up to 4 GiB, are streamed when they are ELF binaries, static archives or UTF-8 text, or have no store paths to rewrite. Other formats, including Mach-O, are refused above 512 MiB, as are CPython bytecode of any content, checked CPython bytecode of any size whose source is over 512 MiB, and archives with a member over 512 MiB.
 - **In-place Mach-O ad-hoc signing (macOS):** Rewritten Mach-O images are re-signed in-process in Rust and verified with Apple's strict `codesign --verify --strict --all-architectures` before publication.
 - **Deduplication:** Unchanged files are cloned with reflinks (`FICLONE` / `clonefile`) or hard-linked from the private store, minimizing disk usage across projects.
+- **Linked CPython caches:** A Python environment can link to the `.pyc` caches of another object, as a whole `__pycache__` directory or file by file. A link is accepted when it reaches a cache of the same name and the environment's own `.py` file for that cache is either absent or a link to that cache's source. For a linked directory, this must hold for every cache in it. A link to a single cache is also accepted when relocation leaves the environment's `.py` file unchanged.
 - **Safety:** Checksummed archives (ZIP, JAR, tar) whose checksums would be invalidated by byte rewriting are detected and refused rather than silently corrupted.
 
 ::: tip Short prefix hint
