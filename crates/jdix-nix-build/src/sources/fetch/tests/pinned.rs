@@ -78,6 +78,37 @@ fn pinned_tarballs_keep_only_the_revision_metadata_supplied_by_the_lock() {
 }
 
 #[test]
+fn gitlab_inputs_use_the_declared_host() {
+    let bytes = flake_tarball(CHILD);
+    let original = json!({"type":"gitlab","host":"gitlab.example.org","owner":"team","repo":"lib"});
+    let mut locked = original.clone();
+    locked["rev"] = json!(REV);
+    locked["narHash"] = json!(nar_hash(&child()));
+    locked["lastModified"] = json!(1727825735);
+    let lock = graph(locked, original).to_string();
+    let fetch = |bytes: &[u8]| {
+        FetchedSources::fetch(&lock, digest(&lock), |url| {
+            assert_eq!(
+                url,
+                format!(
+                    "https://gitlab.example.org/api/v4/projects/team%2Flib/repository/archive.tar.gz?sha={REV}"
+                )
+            );
+            Ok(io::Cursor::new(bytes.to_vec()))
+        })
+    };
+    check(
+        &fetch(&bytes).unwrap(),
+        r#"inputs.nixpkgs.url = "gitlab:team/lib?host=gitlab.example.org";"#,
+        "/nix/store/s91in2plg9lqq588kns8aziy6780mbn4-probe.drv",
+    );
+    let err = fetch(&flake_tarball(b"{ outputs = _: { }; }"))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+}
+
+#[test]
 fn store_paths_require_preexisting_verified_bytes_before_any_download() {
     let nar = child();
     let hash = nar_hash(&nar);
