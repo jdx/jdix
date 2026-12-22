@@ -94,14 +94,14 @@ impl<'a> Eval<'a> {
             return Ok(None);
         };
         let require_dir = requires_directory(&text);
-        if let Some(reference) = self.known_output(&text, &context)? {
+        if let Some((reference, path)) = self.output_path(&text, &context)? {
             let bundle = self
                 .imports
                 .as_ref()
                 .ok_or(Error::InvalidSourcePath)?
                 .bundle;
             if let Some((tree, rest)) =
-                bundle.imported_output(reference.drv, reference.output, &text)?
+                bundle.imported_output(reference.drv, reference.output, &path)?
             {
                 self.charge(512 + rest.len())?;
                 return Ok(Some((
