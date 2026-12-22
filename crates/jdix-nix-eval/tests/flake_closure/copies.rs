@@ -87,31 +87,122 @@ fn absolute_option_paths_are_lexical_and_cannot_open_files() {
     assert!(result.drv_path.ends_with("-lexical.drv"));
     for path in [
         r#""/etc/hosts""#,
-        "toString ./dev/name.nix",
-        "builtins.unsafeDiscardStringContext copy",
+        r#"toString ./dev/name.nix + "/../../../etc/hosts""#,
+        r#""/nix/store/" + baseNameOf copy"#,
+        r#""${copy}-other/name.nix""#,
+        r#"builtins.unsafeDiscardStringContext copy + "-other""#,
     ] {
         for action in [
             "import p",
             "builtins.readFile p",
             "builtins.readDir p",
-            "builtins.pathExists p",
             "builtins.path {path = p;}",
             r#""${p}""#,
         ] {
-            // Pure evaluation in Nix 2.36 answers false outside the store.
-            if action == "builtins.pathExists p" && path.contains("/etc") {
-                continue;
-            }
             let expr = format!(r#"let p = /. + ({path}); in builtins.seq ({action}) "bad""#);
             assert!(test(&expr).is_err(), "{expr}");
         }
     }
+    // Text issued for a verified source still names it, as in Nix 2.36.0.
+    // A copy of a root adds that root's whole name to the new hash.
+    let result = test(
+        r#"let
+        file = /. + toString ./dev/name.nix;
+        dir = /. + builtins.unsafeDiscardStringContext copy;
+      in if import file == "flattened-root" && import (dir + "/name.nix") == import file
+          && builtins.pathExists dir && (builtins.readDir dir)."name.nix" == "regular"
+          && "${file}" == "${./dev/name.nix}" && "${dir + "/name.nix"}" == "${file}"
+          && "${dir}" != copy
+          && "${dir}" == builtins.path { path = ./dev; name = baseNameOf (toString dir); }
+          then "issued" else throw "incorrect path""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-issued.drv"));
     let result = test(
         r#"let p = /. + "/etc/hosts";
       in if builtins.pathExists p then throw "exists" else "lexical""#,
     )
     .unwrap();
     assert!(result.drv_path.ends_with("-lexical.drv"));
+}
+
+// Stock Nix 2.36.0. `unsafeDiscardStringContext` copies a path to coerce it,
+// and its text still names that copy. opam-nix calls it with `./.` and then
+// copies the path the text spells.
+#[test]
+fn text_of_a_path_coerced_without_context_names_its_copy() {
+    let test = |expr: &str| {
+        let flake = FLAKE.replace("name = nested.name;", &format!("name = {expr};"));
+        plan(&flake, NESTED)
+    };
+    let result = test(
+        r#"let
+        discard = builtins.unsafeDiscardStringContext;
+        named = path: name: "${builtins.path { inherit path name; }}";
+        root = /. + discard ./.;
+        set = /. + discard { outPath = ./.; };
+        dir = /. + discard ./dev;
+      in if toString root == "${./.}" && toString dir == "${./dev}"
+          && discard ./. == "${./.}" && !(builtins.hasContext (discard ./.))
+          && "${root}" == named ./. (baseNameOf (toString root))
+          && "${set}" == "${root}"
+          && "${dir}" == named ./dev (baseNameOf (toString dir))
+          && "${root + "/dev"}" == "${./dev}"
+          && builtins.attrNames (builtins.readDir root)
+            == builtins.attrNames (builtins.readDir ./.)
+          && import (dir + "/name.nix") == "flattened-root"
+          && builtins.readFile (discard ./dev + "/name.nix")
+            == builtins.readFile ./dev/name.nix
+          && !(builtins.pathExists (root + "/missing"))
+          then "copied" else throw "incorrect path""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-copied.drv"));
+    for expr in [
+        r#""${/. + (builtins.unsafeDiscardStringContext ./. + "-other")}""#,
+        r#""${/. + (builtins.unsafeDiscardStringContext ./dev + "/../name.nix")}""#,
+    ] {
+        assert!(test(expr).is_err(), "{expr}");
+    }
+}
+
+// Stock Nix 2.36.0. The `/` that `dirOf` reaches from a source path is the
+// same path as `/.`, so issued text added to it names the text's own source.
+#[test]
+fn the_ancestor_root_plus_an_issued_string_names_its_source() {
+    let test = |expr: &str| {
+        let flake = FLAKE.replace("name = nested.name;", &format!("name = {expr};"));
+        plan(&flake, NESTED)
+    };
+    let result = test(
+        r#"let
+        up = builtins.dirOf;
+        slash = up (up (up ./.));
+        discard = builtins.unsafeDiscardStringContext;
+        dir = slash + discard copy;
+      in if slash == /. && toString dir == discard copy
+          && import (dir + "/name.nix") == "flattened-root"
+          && builtins.readDir dir == builtins.readDir copy
+          && "${dir}" == "${/. + discard copy}"
+          && "${slash + discard "${copy}/name.nix"}" == "${./dev/name.nix}"
+          && slash + toString ./. == ./.
+          && slash + toString ./dev == ./dev
+          then "joined" else throw "incorrect path""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-joined.drv"));
+    // Any other text stays inert.
+    for text in [
+        r#""/etc/hosts""#,
+        r#""/nix/store/" + baseNameOf copy"#,
+        r#"builtins.unsafeDiscardStringContext copy + "-other""#,
+        r#"builtins.unsafeDiscardStringContext copy + "/../x""#,
+    ] {
+        let expr = format!(
+            r#"let p = dirOf (dirOf (dirOf ./.)) + ({text}); in builtins.seq (builtins.readDir p) "bad""#
+        );
+        assert!(test(&expr).is_err(), "{expr}");
+    }
 }
 
 #[test]
@@ -219,6 +310,8 @@ fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
         r#"(dirOf (dirOf (dirOf ./.)) + ("/." + nested.lexical))"#,
         r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "-other/dev"))"#,
         r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "/dev/../../etc"))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + (nested.lexical + "/../dev"))"#,
+        // The text names its own source, which has no such directory.
         r#"(dirOf (dirOf (dirOf ./.)) + (nested.lexical + "/dev"))"#,
     ] {
         let flake = FLAKE.replace(
@@ -229,10 +322,14 @@ fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
         );
         let err = plan(&flake, NESTED).expect_err("forged path was readable");
         assert!(
-            matches!(
-                err.root(),
-                Error::InvalidSourcePath | Error::Unsupported("expected an archive path")
-            ),
+            match err.root() {
+                Error::MissingSource(path) =>
+                    path == "dev" && invalid.ends_with(r#"(nested.lexical + "/dev"))"#),
+                error => matches!(
+                    error,
+                    Error::InvalidSourcePath | Error::Unsupported("expected an archive path")
+                ),
+            },
             "{invalid} gave {err:?}"
         );
     }

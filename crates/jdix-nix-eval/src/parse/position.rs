@@ -1,8 +1,17 @@
 use std::rc::Rc;
 
+/// The file that a parsed module's positions name.
+pub(crate) struct File {
+    pub name: Rc<str>,
+    /// The module itself, in the verified tree it was loaded from. Reads
+    /// through the name go back to this tree, never to one found by text.
+    #[cfg(feature = "verified-sources")]
+    pub issued: Option<Rc<crate::bundle::SourcePath>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Position {
-    pub file: Rc<str>,
+    pub file: Rc<File>,
     pub line: u32,
     pub column: u32,
 }
@@ -16,12 +25,23 @@ pub(super) struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    pub(super) fn new(file: &str, source: &'a str) -> Self {
+    pub(super) fn new(
+        name: &str,
+        source: &'a str,
+        origin: Option<&Rc<crate::bundle::Origin>>,
+    ) -> Self {
+        #[cfg(not(feature = "verified-sources"))]
+        let _ = origin;
         Self {
             source: source.as_bytes(),
             offset: 0,
             position: Position {
-                file: file.into(),
+                file: Rc::new(File {
+                    name: name.into(),
+                    #[cfg(feature = "verified-sources")]
+                    issued: origin
+                        .map(|origin| Rc::new(crate::bundle::SourcePath::module(origin.clone()))),
+                }),
                 line: 1,
                 column: 1,
             },
