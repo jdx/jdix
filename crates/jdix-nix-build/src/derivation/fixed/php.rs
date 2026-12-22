@@ -217,32 +217,43 @@ pub(super) fn export_string(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// The order of `sort($list, SORT_NATURAL)` for versions: runs of digits
-/// compare as numbers.
+/// PHP's `strnatcmp`, the order of `sort($list, SORT_NATURAL)`: runs of digits
+/// compare as numbers. Strings that differ can be equal, such as `1.2` and `01.2`.
 pub(super) fn natural_order(left: &str, right: &str) -> Ordering {
-    let (mut left, mut right) = (left, right);
-    loop {
-        let (Some(a), Some(b)) = (left.chars().next(), right.chars().next()) else {
-            return left.len().cmp(&right.len());
-        };
-        if a.is_ascii_digit() && b.is_ascii_digit() {
-            let number = |text: &str| {
-                text.find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(text.len())
-            };
-            let (a, rest_a) = left.split_at(number(left));
-            let (b, rest_b) = right.split_at(number(right));
-            let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
-            match a.len().cmp(&b.len()).then_with(|| a.cmp(b)) {
-                Ordering::Equal => (left, right) = (rest_a, rest_b),
-                order => return order,
-            }
-        } else if a == b {
-            (left, right) = (&left[a.len_utf8()..], &right[b.len_utf8()..]);
+    fn digits(text: &[u8]) -> usize {
+        text.iter().take_while(|b| b.is_ascii_digit()).count()
+    }
+    /// Without zeros in front of the first digit, but the last digit stays.
+    fn trim(text: &str) -> &[u8] {
+        let text = text.as_bytes();
+        let zeros = text.iter().take_while(|b| **b == b'0').count();
+        &text[zeros.min(digits(text).saturating_sub(1))..]
+    }
+
+    let (mut left, mut right) = (trim(left), trim(right));
+    while let (Some(a), Some(b)) = (left.first(), right.first()) {
+        let run_a = &left[..digits(left)];
+        let run_b = &right[..digits(right)];
+        let order = if run_a.is_empty() || run_b.is_empty() {
+            left = &left[1..];
+            right = &right[1..];
+            a.cmp(b)
         } else {
-            return a.cmp(&b);
+            left = &left[run_a.len()..];
+            right = &right[run_b.len()..];
+            // Digits after a zero are like a fraction.
+            let length = if *a == b'0' || *b == b'0' {
+                Ordering::Equal
+            } else {
+                run_a.len().cmp(&run_b.len())
+            };
+            length.then_with(|| run_a.cmp(run_b))
+        };
+        if order.is_ne() {
+            return order;
         }
     }
+    left.len().cmp(&right.len())
 }
 
 impl<'de> Deserialize<'de> for Value {
@@ -379,5 +390,22 @@ mod tests {
         let mut versions = ["1.10", "1.9", "v1.0", "1.9.1", "1.0|2.0", "1.0"];
         versions.sort_by(|a, b| natural_order(a, b));
         assert_eq!(versions, ["1.0", "1.0|2.0", "1.9", "1.9.1", "1.10", "v1.0"]);
+        // Digits after a zero are like a fraction.
+        for (left, right, order) in [
+            ("1.09", "1.1", Ordering::Less),
+            ("1.010", "1.9", Ordering::Less),
+            ("1.01", "1.010", Ordering::Less),
+            ("1.2.03", "1.2.3", Ordering::Less),
+            ("1.10", "1.9", Ordering::Greater),
+            ("01.2", "1.2", Ordering::Equal),
+            ("0", "0.1", Ordering::Less),
+        ] {
+            assert_eq!(natural_order(left, right), order, "{left} {right}");
+            assert_eq!(
+                natural_order(right, left),
+                order.reverse(),
+                "{right} {left}"
+            );
+        }
     }
 }

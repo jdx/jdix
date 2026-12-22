@@ -403,7 +403,15 @@ impl Projects for Fetch<'_, '_> {
             .index()
             .map_err(|err| context.failed(err.to_string()))?;
 
+        let spend = |budget: &mut Budget, bytes: usize, entries: usize| {
+            let spent = budget.spend(bytes as u64, entries);
+            spent.map_err(|err| context.failed(format!("{}: {err}", source.url)))
+        };
         let path = self.out_path.join(app);
+        let head = format!("{rev}\n");
+        // The directory itself, .git with HEAD, and the file that older versions
+        // of Elixir add.
+        spend(&mut self.budget, head.len(), 4)?;
         fs::create_dir(&path)?;
         // Where the project is.
         let home = ["sparse", "subdir"].map(|key| source.options.get(key));
@@ -436,19 +444,16 @@ impl Projects for Fetch<'_, '_> {
             if selected.is_some()
                 && let Some(parent) = to.parent()
             {
-                fs::create_dir_all(parent)?;
+                create_parents(parent, &mut self.budget)
+                    .map_err(|err| context.failed(format!("{}: {err}", source.url)))?;
             }
-            let spend = |budget: &mut Budget, bytes: usize| {
-                let spent = budget.spend(bytes as u64, 1);
-                spent.map_err(|err| context.failed(format!("{}: {err}", source.url)))
-            };
             match entry {
                 Entry::Directory => {
-                    spend(&mut self.budget, 0)?;
+                    spend(&mut self.budget, 0, 1)?;
                     fs::create_dir(&to)?;
                 }
                 Entry::Regular { contents, .. } => {
-                    spend(&mut self.budget, contents.len())?;
+                    spend(&mut self.budget, contents.len(), 1)?;
                     let bytes = contents.bytes()?;
                     fs::File::create_new(&to)?.write_all(bytes)?;
                     set_mode(&to, 0o444)?;
@@ -457,7 +462,7 @@ impl Projects for Fetch<'_, '_> {
                     }
                 }
                 Entry::Symlink { target } => {
-                    spend(&mut self.budget, 0)?;
+                    spend(&mut self.budget, 0, 1)?;
                     let target = std::str::from_utf8(target).map_err(|_| {
                         refused(format!("has {app}, with a link that is not UTF-8"))
                     })?;
@@ -482,7 +487,7 @@ impl Projects for Fetch<'_, '_> {
         }
         self.projects.push(project);
         fs::create_dir(path.join(".git"))?;
-        write_file(&path.join(".git/HEAD"), format!("{rev}\n").as_bytes())?;
+        write_file(&path.join(".git/HEAD"), head.as_bytes())?;
         text.map(|text| self.parse(&format!("{MIX_EXS} of {app}"), text))
             .transpose()
     }
@@ -525,9 +530,34 @@ impl<'a> Sparse<'a> {
     }
 }
 
+/// Create `path` with its parents, which all count.
+fn create_parents(path: &Path, budget: &mut Budget) -> io::Result<()> {
+    let new = path.ancestors().take_while(|path| !path.exists());
+    budget.spend(0, new.count())?;
+    fs::create_dir_all(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_parents_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut budget = Budget {
+            bytes: 0,
+            entries: 4,
+        };
+        let mut create = |path: &str| create_parents(&directory.path().join(path), &mut budget);
+        create("a/b").unwrap();
+        create("a/b").unwrap();
+        create("a/c").unwrap();
+        assert!(create("d/e").is_err());
+        create("d").unwrap();
+        create("a").unwrap();
+        assert!(create("f").is_err());
+        assert!(!directory.path().join("f").exists());
+    }
 
     #[test]
     fn sparse_patterns() {

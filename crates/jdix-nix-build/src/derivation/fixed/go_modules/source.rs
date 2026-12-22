@@ -156,25 +156,27 @@ pub(super) fn unquote(literal: &str) -> Option<String> {
     }
     let mut rest = literal.strip_prefix('"')?.strip_suffix('"')?;
     let mut value = Vec::with_capacity(rest.len());
-    let mut push = |c: char| value.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+    let push = |value: &mut Vec<u8>, c: char| {
+        value.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+    };
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
         if matches!(c, '"' | '\n') {
             return None;
         }
         if c != '\\' {
-            push(c);
+            push(&mut value, c);
             continue;
         }
         let kind = rest.chars().next()?;
         if let Some(at) = "abtnvfr".find(kind) {
-            push(char::from(b"\x07\x08\t\n\x0b\x0c\r"[at]));
+            push(&mut value, char::from(b"\x07\x08\t\n\x0b\x0c\r"[at]));
             rest = &rest[1..];
             continue;
         }
         let (skip, count, radix) = match kind {
             '\\' | '"' => {
-                push(kind);
+                push(&mut value, kind);
                 rest = &rest[1..];
                 continue;
             }
@@ -189,10 +191,10 @@ pub(super) fn unquote(literal: &str) -> Option<String> {
             return None;
         }
         let number = u32::from_str_radix(digits, radix).ok()?;
-        // The others are bytes, which only a path that is not UTF-8 needs.
-        match char::from_u32(number)? {
-            c if matches!(kind, 'u' | 'U') || c.is_ascii() => push(c),
-            _ => return None,
+        if matches!(kind, 'u' | 'U') {
+            push(&mut value, char::from_u32(number)?);
+        } else {
+            value.push(u8::try_from(number).ok()?);
         }
         rest = &rest[skip + count..];
     }
@@ -204,7 +206,7 @@ pub(super) fn can_build(contents: &[u8]) -> bool {
     let (build, plus) = constraints(text(contents));
     match build.as_slice() {
         [] => plus.iter().all(|line| can_meet_plus(line)),
-        [line] => Expression::parse(line).is_some_and(|e| e.can_be(true)),
+        [line] => Expression::parse(line).is_some_and(|value| value.met),
         _ => false,
     }
 }
@@ -271,6 +273,12 @@ fn tag_can_be(tag: &str, value: bool) -> bool {
 }
 
 fn can_meet_plus(line: &str) -> bool {
+    /// Go passes over a line with more than 100 operators.
+    const MAX_TERMS: usize = 101;
+    let terms = line.split_whitespace().flat_map(|clause| clause.split(','));
+    if terms.take(MAX_TERMS + 1).count() > MAX_TERMS {
+        return true;
+    }
     line.split_whitespace().any(|clause| {
         clause.split(',').all(|term| match term.strip_prefix('!') {
             Some("") => false,
@@ -281,82 +289,96 @@ fn can_meet_plus(line: &str) -> bool {
     })
 }
 
-/// Go looks at each tag on its own: `a && !a` can be met.
-enum Expression {
-    Tag(String),
-    Not(Box<Expression>),
-    And(Box<Expression>, Box<Expression>),
-    Or(Box<Expression>, Box<Expression>),
+/// What some choice of tags can make of an expression. Go looks at each tag on
+/// its own: `a && !a` can be met.
+#[derive(Clone, Copy)]
+struct Possible {
+    met: bool,
+    unmet: bool,
 }
 
-impl Expression {
-    fn parse(line: &str) -> Option<Self> {
-        /// More than any real constraint nests.
-        const MAX_DEPTH: usize = 100;
-        let mut rest = line;
-        let expression = Self::or(&mut rest, MAX_DEPTH)?;
-        rest.is_empty().then_some(expression)
+/// Parses the expression after `//go:build` and evaluates it on the way, so a
+/// long chain of operators takes no memory.
+struct Expression<'a> {
+    rest: &'a str,
+    /// How many more operands it may have.
+    left: usize,
+}
+
+impl<'a> Expression<'a> {
+    fn parse(line: &'a str) -> Option<Possible> {
+        /// Go's own limit, which also counts what is in front of a parenthesis.
+        const MAX_OPERANDS: usize = 1000;
+        let mut parser = Self {
+            rest: line,
+            left: MAX_OPERANDS,
+        };
+        let value = parser.or()?;
+        parser.rest.is_empty().then_some(value)
     }
 
-    fn take(rest: &mut &str, word: &str) -> bool {
-        match rest.strip_prefix(word) {
+    fn take(&mut self, word: &str) -> bool {
+        match self.rest.strip_prefix(word) {
             Some(after) => {
-                *rest = after.trim_start_matches([' ', '\t']);
+                self.rest = after.trim_start_matches([' ', '\t']);
                 true
             }
             None => false,
         }
     }
 
-    fn or(rest: &mut &str, depth: usize) -> Option<Self> {
-        let mut left = Self::and(rest, depth)?;
-        while Self::take(rest, "||") {
-            left = Self::Or(Box::new(left), Box::new(Self::and(rest, depth)?));
+    fn or(&mut self) -> Option<Possible> {
+        let mut value = self.and()?;
+        while self.take("||") {
+            let right = self.and()?;
+            value.met |= right.met;
+            value.unmet &= right.unmet;
         }
-        Some(left)
+        Some(value)
     }
 
-    fn and(rest: &mut &str, depth: usize) -> Option<Self> {
-        let mut left = Self::not(rest, depth)?;
-        while Self::take(rest, "&&") {
-            left = Self::And(Box::new(left), Box::new(Self::not(rest, depth)?));
+    fn and(&mut self) -> Option<Possible> {
+        let mut value = self.not()?;
+        while self.take("&&") {
+            let right = self.not()?;
+            value.met &= right.met;
+            value.unmet |= right.unmet;
         }
-        Some(left)
+        Some(value)
     }
 
-    fn not(rest: &mut &str, depth: usize) -> Option<Self> {
-        if Self::take(rest, "!") {
-            // Go does not allow `!!`.
-            if rest.starts_with('!') {
-                return None;
-            }
-            return Some(Self::Not(Box::new(Self::atom(rest, depth)?)));
+    fn not(&mut self) -> Option<Possible> {
+        self.left = self.left.checked_sub(1)?;
+        if !self.take("!") {
+            return self.atom();
         }
-        Self::atom(rest, depth)
+        // Go does not allow `!!`.
+        if self.rest.starts_with('!') {
+            return None;
+        }
+        let Possible { met, unmet } = self.atom()?;
+        Some(Possible {
+            met: unmet,
+            unmet: met,
+        })
     }
 
-    fn atom(rest: &mut &str, depth: usize) -> Option<Self> {
-        if Self::take(rest, "(") {
-            let inner = Self::or(rest, depth.checked_sub(1)?)?;
-            return Self::take(rest, ")").then_some(inner);
+    fn atom(&mut self) -> Option<Possible> {
+        if self.take("(") {
+            let inner = self.or()?;
+            return self.take(")").then_some(inner);
         }
-        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'));
-        let (tag, _) = rest.split_at(end.unwrap_or(rest.len()));
-        let tag = (!tag.is_empty()).then(|| tag.to_owned())?;
-        Self::take(rest, &tag);
-        Some(Self::Tag(tag))
-    }
-
-    fn can_be(&self, value: bool) -> bool {
-        match self {
-            Self::Tag(tag) => tag_can_be(tag, value),
-            Self::Not(inner) => inner.can_be(!value),
-            // Both sides are asked with the same preference, and then joined.
-            Self::And(a, b) if value => a.can_be(true) && b.can_be(true),
-            Self::And(a, b) => a.can_be(false) || b.can_be(false),
-            Self::Or(a, b) if value => a.can_be(true) || b.can_be(true),
-            Self::Or(a, b) => a.can_be(false) && b.can_be(false),
+        let in_tag = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        let end = self.rest.find(|c| !in_tag(c)).unwrap_or(self.rest.len());
+        let tag = &self.rest[..end];
+        if tag.is_empty() {
+            return None;
         }
+        self.take(tag);
+        Some(Possible {
+            met: tag_can_be(tag, true),
+            unmet: tag_can_be(tag, false),
+        })
     }
 }
 
@@ -497,12 +519,20 @@ mod tests {
             "a\tb\\\"AA\u{e9}\u{1f600}"
         );
         assert_eq!(unquote("`a\\n`").unwrap(), "a\\n");
+        // The bytes of one character.
+        assert_eq!(
+            unquote(r#""d/\xc3\xa9\303\251""#).unwrap(),
+            "d/\u{e9}\u{e9}"
+        );
         for bad in [
             "\"a",
             "a",
             "\"\\'\"",
             "\"\\x4\"",
             "\"\\x+1\"",
+            "\"\\xc3\"",
+            "\"\\400\"",
+            "\"\\ud800\"",
             "`a`b`",
             "\"a\"b\"",
             "\"",
@@ -541,6 +571,35 @@ mod tests {
         ] {
             assert_eq!(can_build(text.as_bytes()), can, "{text}");
         }
+    }
+
+    #[test]
+    fn a_long_constraint_has_the_limits_of_go() {
+        let build = |expression: String| format!("//go:build {expression}\n\npackage a");
+        let chain = |word: &str, operator: &str, n: usize| vec![word; n].join(operator);
+        let nested = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        for (text, can) in [
+            (build(chain("a", " && ", 1000)), true),
+            (build(chain("a", " && ", 1001)), false),
+            (build(chain("a", "||", 1000)), true),
+            (build(chain("a", "||", 1001)), false),
+            (build(chain("a", " && ", 300_000)), false),
+            (build(nested(999)), true),
+            (build(nested(1000)), false),
+            (build(nested(300_000)), false),
+            // Go passes over the longer line instead.
+            (build_plus(&chain("ignore", " ", 101)), false),
+            (build_plus(&chain("ignore", " ", 102)), true),
+            (build_plus(&chain("ignore", ",", 101)), false),
+            (build_plus(&chain("ignore", ",", 102)), true),
+        ] {
+            let start: String = text.chars().take(40).collect();
+            assert_eq!(can_build(text.as_bytes()), can, "{} {start}", text.len());
+        }
+    }
+
+    fn build_plus(line: &str) -> String {
+        format!("// +build {line}\n\npackage a")
     }
 
     #[test]

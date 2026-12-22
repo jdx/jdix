@@ -88,6 +88,8 @@ enum Token {
     Key(String),
     Literal(Term),
     Name(String),
+    /// `@` or `;`, which cannot go on with a value.
+    Start,
     Other,
 }
 
@@ -293,6 +295,7 @@ impl<'a> Lexer<'a> {
             '}' => Token::Close(Bracket::Tuple),
             ',' => Token::Comma,
             '.' => Token::Dot,
+            '@' | ';' => Token::Start,
             '"' => self.quoted("\"")?,
             '\'' => self.quoted("'")?,
             // A character, like `?"`.
@@ -505,6 +508,35 @@ impl Source {
         Term::Tuple(items)
     }
 
+    /// Where the value at `start` ends, if it consists of lists and calls
+    /// without arguments, joined by `++`, and nothing goes on with it.
+    fn end(&self, start: usize) -> Option<usize> {
+        let mut at = start;
+        loop {
+            let open = match self.tokens.get(at)? {
+                Token::Open(Bracket::List) => at,
+                Token::Name(_)
+                    if self.tokens.get(at + 1) == Some(&Token::Open(Bracket::Paren))
+                        && self.close[at + 1] == at + 2 =>
+                {
+                    at + 1
+                }
+                _ => return None,
+            };
+            at = self.close[open] + 1;
+            match self.tokens.get(at) {
+                Some(Token::Concat) => at += 1,
+                None | Some(Token::Close(_) | Token::Start) => return Some(at),
+                Some(Token::Name(name))
+                    if !matches!(name.as_str(), "and" | "in" | "not" | "or" | "when") =>
+                {
+                    return Some(at);
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// The body of the only function `name` without parameters.
     fn body(&self, name: &str) -> Result<Range<usize>, String> {
         let mut found = None;
@@ -525,11 +557,8 @@ impl Source {
                 (Some(Token::Open(Bracket::Block)), _) => at + 1..self.close[at],
                 (Some(Token::Comma), Some(Token::Key(key))) if key == "do" => {
                     let start = at + 2;
-                    // The body is one value, so it ends with its bracket.
-                    match self.tokens.get(start) {
-                        Some(Token::Open(_)) => start..self.close[start] + 1,
-                        _ => return Err(format!("computes {name}")),
-                    }
+                    let end = self.end(start);
+                    start..end.ok_or_else(|| format!("computes {name}"))?
                 }
                 _ => return Err(format!("computes {name}")),
             });
@@ -753,5 +782,46 @@ mod tests {
         assert_eq!(project.list("x"), Err("computes x".into()));
         let source = Source::new("def project do x = 1 [] end").unwrap();
         assert!(source.keywords("project").is_err());
+    }
+
+    #[test]
+    fn a_body_on_one_line_is_read_to_its_end() {
+        let deps = |body: &str| {
+            let text = format!(
+                "defmodule M do def project, do: [deps: deps()]
+                defp deps, do: {body}
+                defp more, do: [:m] end"
+            );
+            let source = Source::new(&text).unwrap();
+            source.keywords("project").unwrap().list("deps")
+        };
+        for (body, expected) in [
+            ("[:a]", &["a"][..]),
+            ("[:a] ++ [:b]", &["a", "b"]),
+            ("[:a] ++\n [:b] ++ more() ++ [:c]", &["a", "b", "m", "c"]),
+            ("more() ++ [:a] # ++ [:b]", &["m", "a"]),
+            ("more()", &["m"]),
+            ("[:a]\n@doc false", &["a"]),
+            ("[:a]; @x 1", &["a"]),
+        ] {
+            let expected = expected.iter().map(|name| atom(name)).collect();
+            assert_eq!(deps(body), Ok(expected), "{body}");
+        }
+        for body in [
+            "[:a] -- [:b]",
+            "[:a] |> more()",
+            "[:a]\n|> more()",
+            "[:a] ++ [:b] -- [:a]",
+            "[:a] ++ more",
+            "[:a] ++ more(1)",
+            "[:a] ++ M.more()",
+            "[:a] ++ @more",
+            "[:a] in []",
+            "[:a][:b]",
+            "more().a",
+            "if(true, do: [:a])",
+        ] {
+            assert_eq!(deps(body), Err("computes deps".into()), "{body}");
+        }
     }
 }

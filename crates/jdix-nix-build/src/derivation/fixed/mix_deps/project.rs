@@ -13,7 +13,6 @@ const IGNORED: &[&str] = &[
     "app",
     "compile",
     "depth",
-    "override",
     "runtime",
     "system_env",
     "targets",
@@ -48,6 +47,8 @@ pub(super) struct Dep {
     pub(super) only: Option<BTreeSet<String>>,
     /// Its parent works without it.
     pub(super) optional: bool,
+    /// It counts instead of what others declare.
+    pub(super) overrides: bool,
     /// The environment for its own dependencies.
     pub(super) env: String,
 }
@@ -166,6 +167,7 @@ impl Dep {
                 "manager",
                 "only",
                 "optional",
+                "override",
                 "path",
                 "repo",
                 "submodules",
@@ -234,6 +236,7 @@ impl Dep {
             from,
             only,
             optional: flag("optional")?,
+            overrides: flag("override")?,
             env: env.to_owned(),
             app,
         })
@@ -363,6 +366,7 @@ mod tests {
             from: From::Hex(app.into()),
             only: None,
             optional: false,
+            overrides: false,
             env: "prod".into(),
         }
     }
@@ -393,10 +397,11 @@ mod tests {
                 with("a", From::Hex("b".into())),
             ),
             (
-                r#"{:a, "1.0", only: [:dev, :test], optional: true, env: :dev}"#,
+                r#"{:a, "1.0", only: [:dev, :test], optional: true, env: :dev, override: true}"#,
                 Dep {
                     only: only(&["dev", "test"]),
                     optional: true,
+                    overrides: true,
                     env: "dev".into(),
                     ..hex("a")
                 },
