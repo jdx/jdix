@@ -18,6 +18,7 @@ pub struct LocalFlake {
     snapshot: SourceSnapshot,
     lock: String,
     overridden_inputs: Vec<String>,
+    lock_override: bool,
     flake_dir: String,
     git: Option<LocalGitRevision>,
     last_modified: Option<u64>,
@@ -111,6 +112,7 @@ impl LocalFlake {
             snapshot,
             lock,
             overridden_inputs: Vec::new(),
+            lock_override: false,
             flake_dir: flake_dir.to_owned(),
             git: None,
             last_modified: None,
@@ -149,6 +151,15 @@ impl LocalFlake {
         self.git.as_ref()
     }
 
+    // The time evaluated code sees for a tree without Git metadata.
+    pub(crate) fn last_modified(&self) -> Option<u64> {
+        self.last_modified.filter(|_| self.git.is_none())
+    }
+
+    pub(crate) fn has_overrides(&self) -> bool {
+        self.lock_override
+    }
+
     pub(crate) fn profile(&self) -> ClosureProfile {
         self.profile
     }
@@ -159,9 +170,12 @@ impl LocalFlake {
 
     /// Replace the lock used to fetch and evaluate inputs in memory without
     /// modifying the flake's source snapshot or writing `flake.lock` on disk.
+    /// Do not look up an [activation](crate::activation::ActivationCache)
+    /// for such a flake: entries describe the lock file on disk.
     pub fn set_lock_override(&mut self, lock: String, overridden_inputs: Vec<String>) {
         self.lock = lock;
         self.overridden_inputs = overridden_inputs;
+        self.lock_override = true;
     }
 
     fn source_options(&self) -> SourceOptions<'_> {
@@ -285,6 +299,20 @@ impl LocalFlake {
         send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
     ) -> Result<FetchedSources, BuildError> {
         FetchedSources::fetch_with(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
+    }
+
+    /// Substitute the lock's missing nixpkgs store path inputs into `cache`,
+    /// as described by [FetchedSources::substitute_paths]. Call this before
+    /// [Self::fetch_with]. As for [Self::fetch], the caller must authorize
+    /// this root first.
+    pub fn substitute_paths<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        client: &jdix_store::Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<usize, BuildError> {
+        let digest = Sha256::digest(&self.lock).into();
+        FetchedSources::substitute_paths(&self.lock, digest, cache, client, fetch)
     }
 
     /// Check this snapshot's input declarations against its lock using only
@@ -468,9 +496,11 @@ impl LocalFlake {
                 flake_dir: self.flake_dir.clone(),
                 profile: self.profile,
                 git: self.git.clone(),
+                last_modified: self.last_modified(),
                 system: system.to_owned(),
                 installable: format!("{installable:?}"),
             },
+            overridden: self.has_overrides(),
             fetched: counted.is_some_and(|fetcher| fetcher.used.into_inner()),
         })
     }
@@ -492,6 +522,7 @@ pub struct TracedResolution {
     resolved: ResolvedInstallable,
     reads: SourceReads,
     context: TracedContext,
+    overridden: bool,
     fetched: bool,
 }
 
@@ -503,6 +534,7 @@ pub(crate) struct TracedContext {
     pub(crate) flake_dir: String,
     pub(crate) profile: ClosureProfile,
     pub(crate) git: Option<LocalGitRevision>,
+    pub(crate) last_modified: Option<u64>,
     pub(crate) system: String,
     pub(crate) installable: String,
 }
@@ -526,6 +558,11 @@ impl TracedResolution {
     // What the evaluation was of, besides the reads.
     pub(crate) fn context(&self) -> &TracedContext {
         &self.context
+    }
+
+    // Whether the lock was replaced in memory, which no read shows.
+    pub(crate) fn overridden(&self) -> bool {
+        self.overridden
     }
 
     // Whether evaluated code fetched a locked source, whose metadata

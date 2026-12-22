@@ -1,6 +1,7 @@
 //! Builds that see verified, unrelocated inputs at their original store paths.
 
 use super::OutputChecks;
+use super::references::{self, Graphs};
 use super::structured;
 use super::{Derivation, Document, STORE, check_name, name_byte};
 use crate::{BuildError, Input, check_sandbox};
@@ -89,10 +90,18 @@ pub struct StorePlan {
     /// Every output name and its store base name.
     pub(crate) outputs: BTreeMap<String, String>,
     pub(crate) builder: String,
+    /// The derivation is for i686-linux: like Nix, run its builder with the
+    /// 32-bit personality, under which `uname -m` prints `i686`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) linux32: bool,
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
-    /// Structured attributes or ordinary `passAsFile` values, relative to /build.
+    /// Structured attributes or ordinary `passAsFile` values and reference
+    /// graphs, relative to /build.
     pub(crate) build_files: Vec<(String, String)>,
+    /// Structured attributes whose files [Self::render_graphs] still has to
+    /// add, since it reads every object of their reference graphs.
+    pub(crate) graphs: Option<StructuredGraphs>,
     /// Variables that jdix itself set to `/build` or a path below it, never
     /// one the derivation sets. macOS moves the build directory and rewrites
     /// only these.
@@ -115,6 +124,15 @@ pub struct StorePlan {
     /// the builder environment, which `passAsFile` can move it out of.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) configd: bool,
+}
+
+/// Structured attributes with an `exportReferencesGraph`.
+#[derive(Debug)]
+pub(crate) struct StructuredGraphs {
+    attrs: serde_json::Map<String, serde_json::Value>,
+    graphs: Graphs,
+    /// Mounted outputs known to be input-addressed, by base name.
+    input_addressed: BTreeSet<String>,
 }
 
 /// One output of a successful build, still at its original store path
@@ -217,7 +235,12 @@ pub(crate) fn check_nar_hash(hash: &str) -> bool {
 
 /// Nix base32 of a digest, most significant digit first.
 pub(crate) fn nix32(bytes: &[u8; 32]) -> String {
-    let mut result = String::from("sha256:");
+    format!("sha256:{}", nix32_digits(bytes))
+}
+
+/// [nix32] of a digest of any length, without the algorithm.
+pub(crate) fn nix32_digits(bytes: &[u8]) -> String {
+    let mut result = String::new();
     for bit in (0..bytes.len() * 8).step_by(5).rev() {
         let byte = bit / 8;
         let pair = u16::from_le_bytes([bytes[byte], bytes.get(byte + 1).copied().unwrap_or(0)]);
@@ -316,7 +339,12 @@ pub(super) fn check_references(
 
 /// A validated set of objects keyed by base name.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Pool(BTreeMap<String, LocalObject>);
+pub(crate) struct Pool {
+    objects: BTreeMap<String, LocalObject>,
+    /// Base names of outputs whose derivations are known to be
+    /// input-addressed, whether or not the pool holds them.
+    input_addressed: BTreeSet<String>,
+}
 
 impl Pool {
     pub(crate) fn new(objects: &[LocalObject]) -> Result<Self, BuildError> {
@@ -325,6 +353,11 @@ impl Pool {
             pool.insert(object.clone())?;
         }
         Ok(pool)
+    }
+
+    /// Record outputs of input-addressed derivations.
+    pub(crate) fn add_input_addressed(&mut self, names: impl IntoIterator<Item = String>) {
+        self.input_addressed.extend(names);
     }
 
     pub(crate) fn insert(&mut self, object: LocalObject) -> Result<(), BuildError> {
@@ -338,24 +371,24 @@ impl Pool {
         for reference in &object.references {
             store_name(reference)?;
         }
-        match self.0.get(&name) {
+        match self.objects.get(&name) {
             Some(old) if old != &object => Err(Invalid(format!(
                 "conflicting objects for {}",
                 object.store_path
             ))),
             _ => {
-                self.0.insert(name, object);
+                self.objects.insert(name, object);
                 Ok(())
             }
         }
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.objects.contains_key(name)
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&LocalObject> {
-        self.0.get(name)
+        self.objects.get(name)
     }
 
     /// The objects at `paths`.
@@ -366,15 +399,18 @@ impl Pool {
         let mut only = Self::default();
         for path in paths {
             let name = store_name(path)?;
-            if let Some(object) = self.0.get(name) {
-                only.0.insert(name.to_owned(), object.clone());
+            if let Some(object) = self.objects.get(name) {
+                only.objects.insert(name.to_owned(), object.clone());
+            }
+            if self.input_addressed.contains(name) {
+                only.input_addressed.insert(name.to_owned());
             }
         }
         Ok(only)
     }
 
     pub(crate) fn check_pinned(&self, pinned: &BTreeMap<String, String>) -> Result<(), BuildError> {
-        for object in self.0.values() {
+        for object in self.objects.values() {
             if let Some(expected) = pinned.get(&object.store_path)
                 && &object.nar_hash != expected
             {
@@ -400,7 +436,7 @@ impl Pool {
                 continue;
             }
             let object = self
-                .0
+                .objects
                 .get(&name)
                 .ok_or_else(|| Invalid(format!("missing closure object {STORE}{name}")))?;
             // Check private trees only for objects a build will mount.
@@ -534,14 +570,15 @@ impl StorePlan {
                 None => "binding for an undeclared input".into(),
             }));
         }
-        let mut roots = Vec::new();
+        let mut inputs = Vec::new();
         for (input, path) in bindings {
             let name = store_name(path)?;
             if matches!(input, Input::Source(src) if src != name) {
                 return Err(Invalid(format!("invalid binding for {input:?}")));
             }
-            roots.push(name);
+            inputs.push(name);
         }
+        let mut roots = inputs.clone();
         for source in context.sandbox_paths.values() {
             roots.push(mounts::split_source(source)?.0);
         }
@@ -610,10 +647,33 @@ impl StorePlan {
         let placeholders = Placeholders::new(&owned);
         let Variables {
             env: own,
-            files: build_files,
+            files: mut build_files,
             mut build_paths,
         } = Variables::new(drv, &owned, &placeholders, built)?;
         env.extend(own);
+        let mut structured_graphs = None;
+        if let Some(attrs) = &drv.structured_attrs {
+            let graphs = references::parse_structured(attrs)?;
+            if !graphs.is_empty() {
+                references::check(&graphs, &closure, inputs)?;
+                let known = &context.pool.input_addressed;
+                structured_graphs = Some(StructuredGraphs {
+                    attrs: attrs.clone(),
+                    graphs,
+                    input_addressed: closure
+                        .keys()
+                        .filter(|name| known.contains(*name))
+                        .cloned()
+                        .collect(),
+                });
+                // Written with the graphs by `render_graphs`.
+                build_files.clear();
+            }
+        } else if let Some(value) = drv.env.get(references::ATTRIBUTE) {
+            let graphs = references::parse(value)?;
+            references::check(&graphs, &closure, inputs)?;
+            build_files.splice(0..0, references::files(&graphs, &closure)?);
+        }
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
             env.insert(name.into(), "/build".into());
             build_paths.insert(name.into());
@@ -627,6 +687,7 @@ impl StorePlan {
             outputs: owned,
             // Nix resolves placeholders everywhere but in the program it runs.
             builder: drv.builder.clone(),
+            linux32: drv.system == crate::derivation::LINUX32,
             args: drv
                 .args
                 .iter()
@@ -634,6 +695,7 @@ impl StorePlan {
                 .collect(),
             env,
             build_files,
+            graphs: structured_graphs,
             build_paths,
             checks,
             closure,
@@ -645,6 +707,27 @@ impl StorePlan {
                 .get("__sandboxProfile")
                 .is_some_and(|profile| crate::derivation::configd_profile(profile)),
         })
+    }
+
+    /// Hand the builder these structured attributes instead.
+    pub(super) fn replace_attributes(&mut self, attrs: serde_json::Map<String, serde_json::Value>) {
+        match &mut self.graphs {
+            Some(pending) => pending.attrs = attrs,
+            None => {
+                self.build_files = attribute_files(&attrs, &self.outputs, serde_json::Map::new());
+            }
+        }
+    }
+
+    /// Write the files of structured attributes that export reference graphs.
+    /// This reads every exported object, so a reused build never does it.
+    pub(super) fn render_graphs(&mut self) -> Result<(), BuildError> {
+        if let Some(pending) = self.graphs.take() {
+            let values =
+                references::values(&pending.graphs, &self.closure, &pending.input_addressed)?;
+            self.build_files = attribute_files(&pending.attrs, &self.outputs, values);
+        }
+        Ok(())
     }
 
     /// Keep these already valid outputs, which `pool` holds along with
@@ -731,15 +814,19 @@ impl StorePlan {
         Ok(self.execute_built()?.outputs)
     }
 
-    pub(crate) fn execute_built(self) -> Result<Built, BuildError> {
+    pub(crate) fn execute_built(mut self) -> Result<Built, BuildError> {
         check_sandbox()?;
+        #[cfg(target_os = "linux")]
+        if self.linux32 {
+            crate::sandbox::check_linux32()?;
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
             }
             result => result?,
         }
-        let result = self.run();
+        let result = self.render_graphs().and_then(|()| self.run());
         if result.is_err() {
             // Only clean a reservation this invocation created. A cleanup
             // failure leaves the directory occupied, never a cache hit.
@@ -832,7 +919,14 @@ impl StorePlan {
         }
         for output in &outputs {
             let path = self.directory.join(output);
-            fs::rename(store.join(output), &path).map_err(|_| BuildError::Output(path.clone()))?;
+            let built = store.join(output);
+            if !crate::output::exists(&built)? {
+                return Err(BuildError::Output(path));
+            }
+            // The sandbox and everything in it are gone.
+            #[cfg(unix)]
+            crate::output::open_up(&built, 0)?;
+            fs::rename(&built, &path)?;
             crate::output::canonicalize(&path, 0)?;
         }
         fs::remove_dir(&store)?;

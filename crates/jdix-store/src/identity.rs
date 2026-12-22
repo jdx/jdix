@@ -45,11 +45,16 @@ pub fn nar(name: &str, nar_sha256: [u8; 32], references: &[&str]) -> Result<Stri
 
 /// Text object, including any referenced paths from the string context.
 pub fn text(name: &str, contents: &[u8], references: &[&str]) -> Result<String, Error> {
-    finish(
-        referenced("text", references)?,
-        name,
-        Sha256::digest(contents).into(),
-    )
+    text_digest(name, Sha256::digest(contents).into(), references)
+}
+
+/// [text], from the SHA-256 of the contents.
+pub fn text_digest(
+    name: &str,
+    contents_sha256: [u8; 32],
+    references: &[&str],
+) -> Result<String, Error> {
+    finish(referenced("text", references)?, name, contents_sha256)
 }
 
 /// Flat fixed output. Pass the SHA-256 of the file bytes, without NAR framing.
@@ -347,6 +352,11 @@ mod tests {
         let contents = format!("{b}:{a}:{b}");
         assert_eq!(
             text("joined", contents.as_bytes(), &[&b, &a, &b]).unwrap(),
+            "/nix/store/0cv47b0p6lj8s1lixzlp2d0vllpgmjsi-joined"
+        );
+        let hash = Sha256::digest(&contents).into();
+        assert_eq!(
+            text_digest("joined", hash, &[&a, &b]).unwrap(),
             "/nix/store/0cv47b0p6lj8s1lixzlp2d0vllpgmjsi-joined"
         );
     }

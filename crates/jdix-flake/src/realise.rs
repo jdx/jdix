@@ -106,6 +106,12 @@ impl Session {
         let http = self.http.clone();
         let tokens = parse_access_tokens(&self.settings.access_tokens);
         Box::new(move |request: &Request<'_>| {
+            let answered = |body: jdix_http::Body| {
+                if let Some(slot) = request.final_url {
+                    let _ = slot.set(body.url().to_owned());
+                }
+                body
+            };
             if let Some(token) = matching_access_token(&tokens, request.url)
                 && !has_auth_header(request.headers)
             {
@@ -113,9 +119,10 @@ impl Session {
                 let mut headers = Vec::with_capacity(request.headers.len() + 1);
                 headers.extend_from_slice(request.headers);
                 headers.push((name, value.as_str()));
-                return http.send(request.url, &headers, request.body);
+                return http.send(request.url, &headers, request.body).map(answered);
             }
             http.send(request.url, request.headers, request.body)
+                .map(answered)
         })
     }
 
@@ -155,6 +162,11 @@ impl Session {
                 .snapshot
                 .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
         }
+        flake
+            .snapshot
+            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
+                self.substitute(key)
+            })?;
         let inputs = flake
             .snapshot
             .fetch_with(&self.cache, |request| send(request))?;

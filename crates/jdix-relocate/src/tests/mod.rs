@@ -18,6 +18,7 @@ mod large;
 #[cfg(target_os = "linux")]
 mod link;
 mod nixpkgs;
+mod ocaml;
 mod sealed;
 #[cfg(target_os = "macos")]
 mod sign;
