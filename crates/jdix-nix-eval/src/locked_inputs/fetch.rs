@@ -129,8 +129,8 @@ impl FetchPin {
 /// or absolute `file://` URL. `file` nodes need an identical original HTTPS URL and `flake = false`.
 /// So does the null device, `file:///dev/null` or `file:/dev/null`, which returns
 /// [Location::EmptyFile]. No other local file is accepted.
-/// With `verified-sources`, an indirect nixpkgs lock pointing to the
-/// exact content-addressed store path can return [Location::CachedPath].
+/// With `verified-sources`, an indirect lock of `nixpkgs`, `nixpkgs-unstable`,
+/// `nixos-unstable` or `nixos-unstable-small` pointing to the exact content-addressed store path can return [Location::CachedPath].
 /// This never grants filesystem access. Other input types
 /// fail with [Error::UnsupportedType]. It does not resolve or check edges.
 ///
