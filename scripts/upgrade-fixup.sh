@@ -84,6 +84,11 @@ while IFS= read -r -d '' change && IFS= read -r -d '' path; do
   if [[ $change == D ]]; then
     jq -cn --arg path "$path" '{deletions: {path: $path}}'
   else
+    # Reading a symlink would commit the contents of whatever it points to.
+    [[ -f $path && ! -L $path ]] || {
+      echo "$path is not a regular file" >&2
+      exit 1
+    }
     # Through a file: the generated JSON is too long for an argument.
     base64 <"$path" | tr -d '\n' >"$tmp/contents"
     jq -cn --arg path "$path" --rawfile contents "$tmp/contents" \

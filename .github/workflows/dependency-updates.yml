@@ -51,8 +51,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A rebase starts from the pull request's base branch.
-          ref: ${{ github.event.pull_request.base.ref }}
+          # Named here because the comparisons above ignore case, so they would
+          # also accept a branch called Main.
+          ref: main
           persist-credentials: false
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:

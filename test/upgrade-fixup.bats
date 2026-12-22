@@ -76,6 +76,15 @@ stale_fuzz_lock() {
   [ ! -e "$out" ]
 }
 
+@test "upgrade fixup refuses symlinks in the generated paths" {
+  echo private > "$BATS_TEST_TMPDIR/private"
+  export RENDER='ln -s ../../../private docs/cli/new.md'
+  run bash "$script" "$out"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"docs/cli/new.md is not a regular file"* ]]
+  [ ! -e "$out" ]
+}
+
 # Serves the given versions of the crate `dep` in place of crates.io.
 vendor_dep() {
   local registry="$BATS_TEST_TMPDIR/registry" version crate
