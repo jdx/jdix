@@ -1,21 +1,11 @@
 use super::context::{Context, contextual};
 use super::{Env, Eval, Fields, Frame, Head, Id, Thunk, validate};
 use crate::bundle::{Bundle, TreeId};
+use crate::parse::OPERATOR_NAMES;
 use crate::{Error, Result};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-
-// Nix resolves these through the lexical scope when a file uses `-`, `<`, `*`,
-// `/` or `<name>`. This evaluator does not, so a scope must not define them.
-const SYNTAX_NAMES: [&str; 6] = [
-    "__div",
-    "__findFile",
-    "__lessThan",
-    "__mul",
-    "__nixPath",
-    "__sub",
-];
 
 pub(super) struct Imports<'a> {
     pub(super) bundle: &'a Bundle<'a>,
@@ -84,11 +74,12 @@ impl<'a> Eval<'a> {
         // Nix demands the set, even for a file that never uses it. Its fields
         // stay lazy.
         let fields = self.ordinary_fields(scope, depth)?;
-        for name in SYNTAX_NAMES {
+        // The names of a scope appear in no source, so note here those that
+        // replace an operator or `<name>`.
+        for name in OPERATOR_NAMES {
             if self.lookup(&fields, name)?.is_some() {
-                return Err(Error::Unsupported(
-                    "scopedImport scope that redefines operators or search paths",
-                ));
+                self.order.redefine_operators();
+                break;
             }
         }
         let imports = self.imports.as_ref().ok_or(Error::Unsupported("import"))?;

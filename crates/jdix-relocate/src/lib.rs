@@ -187,6 +187,10 @@ pub struct Report {
     /// `.cma`), and bytecode programs and `runtime-launch-info` files except
     /// when only the store directory is renamed.
     pub ocaml_files_changed: usize,
+    /// Compiled Erlang modules (`.beam`).
+    pub beam_files_changed: usize,
+    /// PHP archives (`.phar`), with their checksums and valid signatures.
+    pub phar_files_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
@@ -261,7 +265,8 @@ impl Report {
 /// whose syntax allows only ASCII at that point, such as Python bytes
 /// literals. Relocation cannot tell source languages apart and still
 /// succeeds, but such a file no longer parses. Use an ASCII prefix for
-/// closures that may contain one.
+/// closures that may contain one. A compiled Erlang module with a reference
+/// in a list of characters is refused with any other prefix.
 ///
 /// Only verbatim references are rewritten. A value a compiler derived from a
 /// path keeps its original form, such as a C character or a CPython constant
@@ -297,13 +302,20 @@ impl Report {
 /// that relocates may be reached through one relative link to a file of its
 /// object, but not through other links, a linked cache or a linked
 /// `__pycache__`),
+/// the stub and uncompressed text files of PHP archives without a signature
+/// or signed with SHA-1, SHA-256 or SHA-512, whose checksums and signature are
+/// recorded again (a signature that did not match before is kept, so PHP
+/// still refuses the archive; one with a reference anywhere else, GZIP files
+/// included, or with bytes the format does not explain is refused),
 /// little-endian ELF64, little-endian ELF32 for x86 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
 /// In static archives only references in object string literals can change:
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
-/// and arm64 ELF relocatable objects; in BSD archives, the C string section
+/// and arm64 ELF relocatable objects, and the strings in the data of units
+/// compiled by `ocamlopt`, when the whole unit reads as OCaml blocks and no
+/// relocation touches the string; in BSD archives, the C string section
 /// of unsigned arm64 Mach-O objects. These members are linker inputs and are
 /// never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
@@ -318,6 +330,10 @@ impl Report {
 /// 1,048,576 members, and an ELF member with references as many sections. A
 /// signed Mach-O image may grow to 528 MiB. Verification streams files of up to
 /// 4 GiB.
+/// A ZIP or tar archive whose bytes would change is refused, as its checksums
+/// cover them. A script before a ZIP, as in an Erlang escript or a Python
+/// zipapp, is rewritten if the store paths are only in the script, which no
+/// checksum covers: members are inflated to look for others.
 /// Unrecognized binaries without store references are copied unchanged.
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with
