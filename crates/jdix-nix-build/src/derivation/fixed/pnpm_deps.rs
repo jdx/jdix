@@ -371,7 +371,7 @@ fn parse(
             pnpm,
             filters,
             whole: before(version, 9, 5),
-            workspace_settings: pnpm == Pnpm::V10 && !before(version, 10, 5),
+            workspace_settings: pnpm == Pnpm::V10 && !before(version, 10, 6),
         }),
         fallback: false,
     })
