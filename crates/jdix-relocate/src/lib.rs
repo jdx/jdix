@@ -189,6 +189,8 @@ pub struct Report {
     pub ocaml_files_changed: usize,
     /// Compiled Erlang modules (`.beam`).
     pub beam_files_changed: usize,
+    /// PHP archives (`.phar`), with their checksums and valid signatures.
+    pub phar_files_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
@@ -300,6 +302,11 @@ impl Report {
 /// that relocates may be reached through one relative link to a file of its
 /// object, but not through other links, a linked cache or a linked
 /// `__pycache__`),
+/// the stub and uncompressed text files of PHP archives without a signature
+/// or signed with SHA-1, SHA-256 or SHA-512, whose checksums and signature are
+/// recorded again (a signature that did not match before is kept, so PHP
+/// still refuses the archive; one with a reference anywhere else, GZIP files
+/// included, or with bytes the format does not explain is refused),
 /// little-endian ELF64, little-endian ELF32 for x86 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
