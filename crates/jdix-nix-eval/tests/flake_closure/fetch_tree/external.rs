@@ -205,6 +205,32 @@ fn extras_cannot_replace_or_shadow_a_lock_node_or_exceed_the_shared_limit() {
         evaluate(&[extra(), extra()], &request),
         Err(Error::InvalidPackage("duplicate GitHub fetchTree pin"))
     ));
+    // Requests ignore ASCII case in GitHub names, so another spelling of the
+    // locked repository or of an extra tree overlaps it as well.
+    let mut respelled = [pin.clone(), pin.clone()];
+    respelled[0].owner = "Example".into();
+    respelled[1].repo = "Grammars".into();
+    for pin in &respelled {
+        let other = || FetchTree::from_trusted_pin(pin, &archive_data).unwrap();
+        for result in [
+            resolve(&inputs, &[other()]).map(drop),
+            evaluate(&[extra(), other()], &request).map(drop),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidPackage("duplicate GitHub fetchTree pin"))
+            ));
+        }
+    }
+    // Another revision of the same repository is a tree of its own.
+    let mut other_rev = respelled[0].clone();
+    other_rev.rev = "1".repeat(40);
+    let other = || FetchTree::from_trusted_pin(&other_rev, &archive_data).unwrap();
+    resolve(&inputs, &[other()]).unwrap();
+    // The request gets its own revision, also when the other one comes first.
+    let closure = evaluate(&[other(), extra()], &request).unwrap();
+    let derivation = &closure.derivations[&closure.drv_path].json;
+    assert_eq!(derivation["env"]["commit"], REV);
     let many: Vec<_> = (0..512).map(|_| extra()).collect();
     assert!(matches!(evaluate(&many, &request), Err(Error::Limit)));
 }
