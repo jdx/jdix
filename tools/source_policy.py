@@ -44,6 +44,8 @@ SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R[=
 # inside this one, as in $(...) or <(...), is not part of the match.
 RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?:[<>][&|]|&>|(?![$<>]\()[^;|&`()\n])*""")
 ARCHIVE = re.compile(r"""(?:^|[\s"'=(`])(?:--archive|-[a-z]*A)""")
+# Commands that can put a flag in a variable or a substitution.
+HOLDS = re.compile(r"\s*(?:(?:echo|printf|export|local|readonly|declare)\s|\w+\+?=|-)")
 # A quoted script, as in bash -c '...' or ssh host '...'.
 QUOTED = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)\"""", re.S)
 SCRIPT = re.compile(r"\b(?:gh|curl|wget)\s")
@@ -52,7 +54,7 @@ FETCH = re.compile(
     r"""(?:^|[\s;|&(`"'/])(?:
         curl | wget | aria2c | gh | nix | nix-(?:build|shell|env|instantiate|prefetch-[\w-]+)
       | git\s+(?:-\S+\s+(?:\S+\s+)?)*(?:clone|fetch|pull|remote|submodule|archive|ls-remote)
-    )(?=\s) | urlopen | urlretrieve | \brequests\.get | \bfetch\(""",
+    )(?=\s) | \bxargs\s[^;]*\b(?:curl|wget)(?=;|$) | urlopen | urlretrieve | \brequests\.get | \bfetch\(""",
     re.X,
 )
 ADVICE = (
@@ -110,6 +112,10 @@ def commands(text):
 def all_commands(text):
     """The commands of a shell script and of the scripts quoted in it."""
     for command in commands(text):
+        if CODE_SEARCH.search(QUOTED.sub("''", command)):
+            # What it quotes is a query, which can hold the scope.
+            yield command
+            continue
         scripts = []
 
         def take(match):
@@ -124,10 +130,11 @@ def all_commands(text):
             yield from all_commands(script)
 
 
-def without_release(command, text):
-    """A command of this text, less a release command that only gets binaries."""
-    # A variable or a substitution can hold the flag.
-    archive = ARCHIVE.search(command) or "$" in command and ARCHIVE.search(text)
+def without_release(command, parts):
+    """One of these commands, less a release command that only gets binaries."""
+    # A variable or a substitution can hold the flag. Others have their own -A.
+    archive = ARCHIVE.search(command) or "$" in command and any(
+        "--archive" in part or HOLDS.match(part) and ARCHIVE.search(part) for part in parts)
     return command if archive else RELEASE.sub("", command)
 
 
@@ -170,7 +177,7 @@ def refusal(tool, tool_input):
             if not all(in_scope(part[start:end]) for start, end in zip(starts, [*starts[1:], None])):
                 return "Code searches about Nix can show source."
     if shell:
-        text = ";".join(without_release(part, text) for part in parts)
+        text = ";".join(without_release(part, parts) for part in parts)
     found = UPSTREAM.search(text)
     if found and (not shell or FETCH.search(UPSTREAM.sub("", text))):
         return f"{found[0]} serves the source of a Nix implementation."

@@ -65,6 +65,11 @@ class Refusal(unittest.TestCase):
             "gh release download 2.36.0 -R NixOS/nix `echo -A zip`",
             "F=--archive=zip; gh release download 2.36.0 -R NixOS/nix $F",
             "gh release view 2.36.0 -R NixOS/nix $(gh api repos/NixOS/nix/contents/src)",
+            "F='-A zip'; gh release download 2.36.0 -R NixOS/nix $F",
+            "F=(-A zip); gh release download 2.36.0 -R NixOS/nix \"${F[@]}\"",
+            "echo https://github.com/NixOS/nix/blob/master/a | xargs -n1 curl",
+            "bash -c 'curl \\\nhttps://github.com/NixOS/nix/blob/master/a'",
+            "gh search code 'nix curl repo:example/sample'",
         ], [
             "curl -LO https://github.com/NixOS/nix/releases/download/2.36.0/nix.tar.xz",
             "curl https://nix.dev/manual/nix/2.36/language/builtins.html",
@@ -86,6 +91,10 @@ class Refusal(unittest.TestCase):
             "gh release list -R NixOS/nix && curl -A agent https://example.org",
             "bash -c 'gh release list -R NixOS/nix; curl -A agent https://example.org'",
             "gh search code 'nix;a|b' --owner jdx | head; gh search code \"nix (c)\" --owner jdx",
+            "gh release download $TAG -R NixOS/nix && curl -A agent https://example.org",
+            "gh release download $(cat tag) -R NixOS/nix; grep -A 3 name log",
+            "gh search code 'nix curl repo:jdx/jdix'",
+            "gh search code \"gh release nix user:jdx\" | head",
             "cargo test -p jdix-nix-build",
         ])
 
