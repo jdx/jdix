@@ -101,6 +101,7 @@ pub(super) fn download<R: Read>(
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
     let mut budget = FetchBudget::new(limits, pin.submodules);
+    budget.charge_transfer(remote.advertised);
     let tree_fetch = Fetch {
         deepen: remote.caps.shallow,
         filter_trees: false,
@@ -115,31 +116,10 @@ pub(super) fn download<R: Read>(
     drop(response);
     budget.charge(response_len, &objects);
     let (archive, entries, _) = if pin.submodules {
-        let commit = match objects.get(&rev) {
-            Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
-            Some(_) => return Err(fail(invalid("git rev is not a commit"))),
-            None => return Err(fail(invalid("git pack does not contain the locked rev"))),
-        };
-        if pin.last_modified.is_some_and(|time| time != commit.time) {
-            return Err(BuildError::Invalid(format!(
-                "source node {label:?}: lastModified mismatch: locked {}, commit has {}",
-                pin.last_modified.unwrap_or_default(),
-                commit.time
-            )));
-        }
-        let mut ctx = SubmoduleContext {
-            url: pin.url,
-            limits,
-            budget: &mut budget,
-            apply_gitattributes: false,
-            honor_update_none: false,
-        };
+        let commit = locked_commit(&objects, rev, pin.last_modified, label)?;
         let (nar, entries) =
-            serialize_tree_with_submodules(send, &objects, &commit.tree, &mut ctx, &fail)?;
-        let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
-            BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
-        })?;
-        let entries = archive.entries().max(entries);
+            expand_submodules(send, &objects, &commit, pin.url, limits, &mut budget, label)?;
+        let (archive, entries) = pin_nar(nar, entries, Some(nar_hash), limits, label)?;
         (archive, entries, commit.time)
     } else {
         verify_tree(
@@ -449,10 +429,17 @@ impl FetchBudget {
         Self { transfer, pack }
     }
 
+    fn charge_transfer(&mut self, bytes: usize) {
+        self.transfer = self.transfer.saturating_sub(bytes);
+    }
+
+    // Charge an upload response and what parsing its pack consumed, which
+    // can be far more than the distinct objects it left.
     fn charge(&mut self, transfer_bytes: usize, objects: &Objects) {
-        self.transfer = self.transfer.saturating_sub(transfer_bytes);
-        self.pack.objects = self.pack.objects.saturating_sub(objects.len());
-        self.pack.inflated = self.pack.inflated.saturating_sub(objects.inflated_bytes());
+        self.charge_transfer(transfer_bytes);
+        let consumed = objects.consumed();
+        self.pack.objects = self.pack.objects.saturating_sub(consumed.entries);
+        self.pack.inflated = self.pack.inflated.saturating_sub(consumed.inflated);
     }
 }
 
@@ -461,7 +448,11 @@ struct SubmoduleContext<'a> {
     limits: TarballLimits,
     budget: &'a mut FetchBudget,
     apply_gitattributes: bool,
-    honor_update_none: bool,
+    /// Follow `git submodule update`, as `fetchgit` does: skip submodules with
+    /// `update = none`, and refuse a gitlink that `.gitmodules` does not list.
+    /// Nix's own git fetcher ignores `update` and leaves an unlisted gitlink as
+    /// an empty directory.
+    submodule_update: bool,
 }
 
 fn serialize_tree_with_submodules<R: Read>(
@@ -491,8 +482,13 @@ fn serialize_tree_with_submodules<R: Read>(
                 if index > 0 {
                     rel_path.push('/');
                 }
-                let part = std::str::from_utf8(part)
-                    .map_err(|_| fail(invalid("submodule path is not valid UTF-8")))?;
+                let Ok(part) = std::str::from_utf8(part) else {
+                    // `.gitmodules` is read as UTF-8, so it cannot list this path.
+                    if !ctx.submodule_update {
+                        return Ok(tree::SubmoduleCheckout::Empty);
+                    }
+                    return Err(fail(invalid("submodule path is not valid UTF-8")));
+                };
                 rel_path.push_str(part);
             }
             let map = match gitmodules_cache.entry(*req.repo_tree) {
@@ -513,20 +509,28 @@ fn serialize_tree_with_submodules<R: Read>(
                 }
             };
             let Some(entry) = map.get(&rel_path) else {
+                if !ctx.submodule_update {
+                    return Ok(tree::SubmoduleCheckout::Empty);
+                }
                 return Err(fail(unsupported(
                     "git submodules: missing .gitmodules entry",
                 )));
             };
-            if ctx.honor_update_none && entry.update_none {
+            if ctx.submodule_update && entry.update_none {
                 return Ok(tree::SubmoduleCheckout::Empty);
             }
+            let Some(raw_url) = &entry.url else {
+                return Err(fail(unsupported(
+                    "git submodules: .gitmodules entry has no url",
+                )));
+            };
             if req.sub_depth >= MAX_SUBMODULE_DEPTH {
                 return Err(fail(invalid("git submodule nesting exceeds limit")));
             }
             if fetched_submodules >= MAX_SUBMODULES {
                 return Err(fail(invalid("git submodule count exceeds limit")));
             }
-            let sub_url = submodules::resolve_url(req.repo_url, &entry.url).map_err(fail)?;
+            let sub_url = submodules::resolve_url(req.repo_url, raw_url).map_err(fail)?;
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
             let (sub_objects, sub_tree) =
@@ -575,7 +579,7 @@ pub(crate) fn fetch_fixed<R: Read>(
             limits,
             budget: &mut budget,
             apply_gitattributes: true,
-            honor_update_none: true,
+            submodule_update: true,
         };
         serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?
     };
@@ -599,9 +603,10 @@ fn fetch_commit_tree<R: Read>(
             headers: &[("Git-Protocol", "version=2")],
             body: None,
         },
-        MAX_ADVERTISEMENT,
+        MAX_ADVERTISEMENT.min(budget.transfer),
     )?
     .map_err(fail)?;
+    budget.charge_transfer(advertisement.len());
     let caps = capabilities(&advertisement).map_err(fail)?;
     let upload_url = format!("{base}/git-upload-pack");
 
@@ -634,9 +639,10 @@ fn fetch_commit_tree<R: Read>(
                 headers: &UPLOAD_PACK_HEADERS,
                 body: Some(&body),
             },
-            MAX_REF_LISTING,
+            MAX_REF_LISTING.min(budget.transfer),
         )?
         .map_err(fail)?;
+        budget.charge_transfer(listing.len());
         let entry = parse_ref_listing(&listing)
             .map_err(fail)?
             .into_iter()
@@ -695,6 +701,8 @@ struct Remote<'a> {
     label: &'a str,
     caps: Capabilities,
     upload_url: String,
+    // Size of the capability advertisement.
+    advertised: usize,
 }
 
 impl<'a> Remote<'a> {
@@ -721,6 +729,7 @@ impl<'a> Remote<'a> {
             label,
             caps,
             upload_url,
+            advertised: advertisement.len(),
         })
     }
 
@@ -749,11 +758,14 @@ impl<'a> Remote<'a> {
 /// Fetch one shallow snapshot of `rev`, as Nix's git fetcher does for
 /// `fetchTree { type = "git"; shallow = true; }`. The commit ID authenticates
 /// the tree. Without `nar_hash`, return the hash computed from that tree.
-/// Also returns the commit's committer time.
+/// Also returns the commit's committer time. With `submodules`, the tree
+/// holds each submodule at the commit its parent tree names, recursively,
+/// as for `fetchGit { submodules = true; }`.
 pub(super) fn snapshot<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
+    submodules: bool,
     nar_hash: Option<&str>,
     limits: TarballLimits,
     label: &str,
@@ -766,16 +778,30 @@ pub(super) fn snapshot<R: Read>(
             "Git server does not support shallow fetch".into(),
         ));
     }
-    let fetch = Fetch::snapshot(
-        true,
-        limits,
-        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
-    );
+    let mut budget = FetchBudget::new(limits, submodules);
+    budget.charge_transfer(remote.advertised);
+    let fetch = Fetch {
+        deepen: true,
+        filter_trees: false,
+        max_transfer: budget.transfer,
+        limits: budget.pack,
+    };
     let response = remote.upload(send, rev, fetch)?;
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, fetch.limits))
         .map_err(|e| failure(label, e))?;
-    let (archive, _, time) = verify_tree(&objects, rev, None, nar_hash, limits, label)?;
+    budget.charge(response.len(), &objects);
+    drop(response);
+    let (archive, time) = if submodules {
+        let commit = locked_commit(&objects, rev, None, label)?;
+        let (nar, entries) =
+            expand_submodules(send, &objects, &commit, url, limits, &mut budget, label)?;
+        let (archive, _) = pin_nar(nar, entries, nar_hash, limits, label)?;
+        (archive, commit.time)
+    } else {
+        let (archive, _, time) = verify_tree(&objects, rev, None, nar_hash, limits, label)?;
+        (archive, time)
+    };
     let hash = match nar_hash {
         Some(hash) => hash.to_owned(),
         None => jdix_store::source::nar_hash(&archive.nar()?),
@@ -791,6 +817,27 @@ fn verify_tree(
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, usize, u64), BuildError> {
+    let commit = locked_commit(objects, rev, last_modified, label)?;
+    let (nar, entries) = tree::nar(
+        objects,
+        &commit.tree,
+        tree::Limits {
+            bytes: limits.nar_bytes,
+            entries: limits.entries,
+        },
+    )
+    .map_err(|e| failure(label, e))?;
+    let (archive, entries) = pin_nar(nar, entries, nar_hash, limits, label)?;
+    Ok((archive, entries, commit.time))
+}
+
+// The commit `rev` names. A locked `lastModified` must be its time.
+fn locked_commit(
+    objects: &Objects,
+    rev: Oid,
+    last_modified: Option<u64>,
+    label: &str,
+) -> Result<tree::Commit, BuildError> {
     let fail = |e| failure(label, e);
     let commit = match objects.get(&rev) {
         Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
@@ -804,15 +851,40 @@ fn verify_tree(
             commit.time
         )));
     }
-    let (nar, entries) = tree::nar(
-        objects,
-        &commit.tree,
-        tree::Limits {
-            bytes: limits.nar_bytes,
-            entries: limits.entries,
-        },
-    )
-    .map_err(fail)?;
+    Ok(commit)
+}
+
+// Serialize the commit's tree with its submodules checked out as Nix's own
+// git fetcher does: blobs as committed, `update = none` ignored, and gitlinks
+// missing from `.gitmodules` left as empty directories.
+fn expand_submodules<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    objects: &Objects,
+    commit: &tree::Commit,
+    url: &str,
+    limits: TarballLimits,
+    budget: &mut FetchBudget,
+    label: &str,
+) -> Result<(Vec<u8>, usize), BuildError> {
+    let mut ctx = SubmoduleContext {
+        url,
+        limits,
+        budget,
+        apply_gitattributes: false,
+        submodule_update: false,
+    };
+    serialize_tree_with_submodules(send, objects, &commit.tree, &mut ctx, &|e| {
+        failure(label, e)
+    })
+}
+
+fn pin_nar(
+    nar: Vec<u8>,
+    entries: usize,
+    nar_hash: Option<&str>,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
     // Git object IDs already authenticate an unpinned tree.
     let computed;
     let nar_hash = match nar_hash {
@@ -826,7 +898,7 @@ fn verify_tree(
         BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
     })?;
     let entries = archive.entries().max(entries);
-    Ok((archive, entries, commit.time))
+    Ok((archive, entries))
 }
 
 // Read one response with a byte limit.

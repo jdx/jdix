@@ -418,6 +418,7 @@ impl<'a> Eval<'a> {
                     url,
                     rev: rev.clone(),
                     nar_hash: hash,
+                    submodules: false,
                 };
                 let (tree, modified) = self.locked_fetch(request, "source")?;
                 let source = self.archive_source(tree)?;
