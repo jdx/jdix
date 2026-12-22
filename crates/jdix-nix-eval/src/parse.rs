@@ -222,9 +222,26 @@ pub(crate) struct Lambda {
     /// Where the function starts, when its file records positions.
     #[cfg(feature = "verified-sources")]
     pub pos: Option<Position>,
-    /// The attribute or let binding that directly holds this function.
+    /// The attribute or let binding that directly holds this function, or
+    /// the function that directly returns it.
     #[cfg(feature = "verified-sources")]
-    pub name: Option<Box<str>>,
+    pub name: Option<Rc<str>>,
+}
+
+#[cfg(feature = "verified-sources")]
+impl Lambda {
+    /// Name a function after its binding. As in Nix, `f = x: y: x` gives the
+    /// inner function the same name, which they share.
+    fn set_name(&mut self, name: &Rc<str>) {
+        let mut lambda = self;
+        while lambda.name.is_none() {
+            lambda.name = Some(name.clone());
+            let Expr::Lambda(inner) = &mut lambda.body else {
+                break;
+            };
+            lambda = inner;
+        }
+    }
 }
 
 pub(crate) enum Expr {
@@ -932,15 +949,12 @@ impl Bindings {
     fn insert(&mut self, name: String, binding: Binding, pos: Option<Position>) -> Result<()> {
         let named = self.named.building();
         let Some((existing, _)) = named.get_mut(&name) else {
-            // Nix names a function after the binding that defines it.
             #[cfg(feature = "verified-sources")]
-            let binding = match binding {
-                Binding::Value(Expr::Lambda(mut lambda)) => {
-                    lambda.name.get_or_insert_with(|| name.as_str().into());
-                    Binding::Value(Expr::Lambda(lambda))
-                }
-                other => other,
-            };
+            let mut binding = binding;
+            #[cfg(feature = "verified-sources")]
+            if let Binding::Value(Expr::Lambda(lambda)) = &mut binding {
+                lambda.set_name(&name.as_str().into());
+            }
             named.insert(name, (binding, pos));
             return Ok(());
         };

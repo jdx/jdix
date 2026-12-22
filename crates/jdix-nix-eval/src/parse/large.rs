@@ -41,10 +41,18 @@ impl Sets<'_> {
     }
 }
 
+// What a field's binding needs to know about its value.
+enum Kind {
+    Set,
+    // The field's name, which printing shows.
+    Function(Rc<str>),
+    Other,
+}
+
 pub(crate) struct Part {
     pub(super) free: Vec<String>,
     source: Box<str>,
-    is_set: bool,
+    kind: Kind,
     tokens: usize,
     origin: Rc<Origin>,
     pos: Position,
@@ -254,7 +262,11 @@ pub(super) fn set(parser: &mut Parser<'_>, depth: usize) -> Result<Expr> {
         let part = Part {
             free,
             source: sets.source[start..end].into(),
-            is_set: matches!(value, Expr::Set { .. }),
+            kind: match value {
+                Expr::Set { .. } => Kind::Set,
+                Expr::Lambda(_) => Kind::Function(key.as_str().into()),
+                _ => Kind::Other,
+            },
             tokens: count - parser.tokens.len(),
             origin: origin.clone(),
             pos: part_pos,
@@ -282,7 +294,7 @@ pub(super) fn set(parser: &mut Parser<'_>, depth: usize) -> Result<Expr> {
 /// Whether a value is a set, which another binding of its name can extend.
 pub(super) fn is_set(expr: &Expr) -> bool {
     match expr {
-        Expr::Compact(part) => part.is_set,
+        Expr::Compact(part) => matches!(part.kind, Kind::Set),
         expr => matches!(expr, Expr::Set { .. }),
     }
 }
@@ -332,8 +344,11 @@ impl Part {
             origin: Some(self.origin.clone()),
             tokens: &tokens,
         };
-        let expr = parser.expression(0)?;
+        let mut expr = parser.expression(0)?;
         parser.expect("", "end of expression")?;
+        if let (Expr::Lambda(lambda), Kind::Function(name)) = (&mut expr, &self.kind) {
+            lambda.set_name(name);
+        }
         Ok(expr)
     }
 }

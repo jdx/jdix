@@ -704,3 +704,51 @@ fn merged_fields_spend_the_forced_token_budget() {
         );
     }
 }
+
+#[test]
+fn function_fields_print_the_name_of_their_binding() {
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest, SourceOptions, evaluate_attribute};
+    let module = generated(
+        r#"f = x: (y: { a }: x); "a b" = { a }: a; g = (x: x) (y: y);"#,
+        r#"shared = { inherit (sources) f "a b" g; inner = sources.f 1; };
+           h = x: y: x;"#,
+    );
+    let flake = r#"{ outputs = {self}: { lib = let
+        large = import ./large.nix { prefix = ""; };
+    in large.shared // { inherit (large) h; last = large.shared.inner 2; other = large.h 1; }; }; }"#;
+    // Nix 2.36.0 prints the same names for a set of any size.
+    for source in [module.clone(), padded(&module)] {
+        let files = [("flake.nix", flake), ("large.nix", &source)];
+        let nar = nar_from_files(files.map(|(path, text)| (path, text.as_bytes(), false))).unwrap();
+        let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        let printed = evaluate_attribute(
+            LOCK,
+            &root,
+            "",
+            &BTreeMap::new(),
+            "x86_64-linux",
+            AttributeRequest::new(Attribute::Fragment("lib")),
+            SourceOptions::default(),
+        )
+        .unwrap()
+        .value
+        .to_string();
+        let names: Vec<_> = printed
+            .split('»')
+            .filter_map(|part| Some(part.split_once("«")?.1.split_once(" @ ")?.0))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                r#"lambda "a b""#,
+                "lambda f",
+                "lambda",
+                "lambda h",
+                "lambda f",
+                "lambda f",
+                "lambda h"
+            ],
+            "{printed}"
+        );
+    }
+}
