@@ -260,6 +260,10 @@ fn rejects_unsupported_derivations_during_planning() {
         ("/structuredAttrs", json!({})),
         ("/env/out", json!("/tmp/elsewhere")),
         ("/env/passAsFile", json!("attr")),
+        (
+            "/env/exportReferencesGraph",
+            json!(format!("graph /nix/store/{TOOL}")),
+        ),
         ("/env/allowedReferences", json!("")),
         ("/env/allowedRequisites", json!("")),
         ("/env/disallowedReferences", json!("out")),

@@ -175,6 +175,153 @@ fn pass_as_file_matches_nix_and_keeps_literal_paths() {
     assert!(matches!(prepare(&drv), Err(Invalid(s)) if s.contains("builder outside")));
 }
 
+fn plan_seed(
+    root: &Path,
+    pool: &Pool,
+    inputs: &StoreInputs,
+    edit: impl FnOnce(&mut Value),
+) -> Result<StorePlan, BuildError> {
+    let mut doc = document();
+    let drv = &mut doc["derivations"][SEED];
+    edit(drv);
+    let drv: Derivation = serde_json::from_value(drv.take()).unwrap();
+    drv.validate_store_build(SEED)?;
+    let context = Context {
+        builds: root,
+        pool,
+        sandbox_paths: &inputs.sandbox_paths,
+        sandboxed: true,
+        cores: None,
+    };
+    StorePlan::prepare(&drv, b"fixture", &context, &inputs.bindings)
+}
+
+#[test]
+fn reference_graphs_are_files_in_the_build_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    // Only the sandbox uses this object.
+    let shell = "/nix/store/cccccccccccccccccccccccccccccccc-shell";
+    inputs.objects.push(LocalObject {
+        store_path: shell.into(),
+        ..inputs.objects[0].clone()
+    });
+    inputs.sandbox_paths = BTreeMap::from([("/bin/sh".into(), format!("{shell}/bin/sh"))]);
+    let pool = Pool::new(&inputs.objects).unwrap();
+    let plan = |value: &str, pass_as_file: &str| {
+        plan_seed(&builds, &pool, &inputs, |drv| {
+            drv["env"]["exportReferencesGraph"] = json!(value);
+            drv["env"]["passAsFile"] = json!(pass_as_file);
+        })
+    };
+    let value = format!("graph {TOOL}/bin env-vars {TOOL}");
+    let graph = format!("{TOOL}\n\n0\n");
+    let expected = [
+        ("env-vars".to_owned(), graph.clone()),
+        ("graph".to_owned(), graph),
+    ];
+    let planned = plan(&value, "").unwrap();
+    assert_eq!(planned.env["exportReferencesGraph"], value);
+    assert_eq!(planned.build_files, expected);
+    // The variable can itself become a file. The graphs stay.
+    let planned = plan(&value, "exportReferencesGraph").unwrap();
+    assert!(!planned.env.contains_key("exportReferencesGraph"));
+    assert_eq!(planned.build_files[..2], expected);
+    assert!(planned.build_files[2].0.starts_with(".attr-"));
+    assert_eq!(planned.build_files[2].1, value);
+    assert!(plan(" ", "").unwrap().build_files.is_empty());
+
+    for (value, reason) in [
+        (format!("graph {shell}"), "not in the input closure"),
+        (format!("graph {TOOL}-other"), "not in the input closure"),
+        (format!(".attrs.json {TOOL}"), "file name"),
+        (format!("graph {TOOL} graph"), "odd number"),
+    ] {
+        let error = plan(&value, "").unwrap_err().to_string();
+        assert!(error.contains(reason), "{value}: {error}");
+    }
+}
+
+#[test]
+fn structured_reference_graphs_are_rendered_before_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let tool = &mut inputs.objects[0];
+    let digest = crate::output::nar_digest::<Sha256>(&tool.path).unwrap();
+    tool.nar_hash = nix32(&digest.into());
+    let (nar_hash, path) = (tool.nar_hash.clone(), tool.path.clone());
+    let size = crate::output::nar_size(&path).unwrap();
+    let mut pool = Pool::new(&inputs.objects).unwrap();
+    let plan = |pool: &Pool, graphs: Value| {
+        plan_seed(&builds, pool, &inputs, |drv| {
+            let mut attrs = drv["env"].take();
+            attrs.as_object_mut().unwrap().remove("out");
+            attrs["outputs"] = json!(["out"]);
+            attrs["prefix"] = json!(placeholder("out"));
+            attrs["exportReferencesGraph"] = graphs;
+            drv["structuredAttrs"] = attrs;
+            drv["env"] = json!({"out": "/nix/store/55555555555555555555555555555555-seed"});
+        })
+    };
+    let entry = json!({
+        "closureSize": size,
+        "narHash": nar_hash,
+        "narSize": size,
+        "path": TOOL,
+        "references": [],
+        "valid": true,
+    });
+
+    // Nothing says whether the tool is content-addressed.
+    let graphs = json!({"graph": [TOOL, [TOOL]], "name": TOOL, "outputs": [], ".attrs.json": []});
+    let mut undecided = plan(&pool, graphs.clone()).unwrap();
+    let error = undecided.render_graphs().unwrap_err().to_string();
+    assert!(error.contains("content-addressed"), "{error}");
+
+    pool.add_input_addressed([TOOL[STORE.len()..].to_owned()]);
+    let mut planned = plan(&pool, graphs.clone()).unwrap();
+    // Planning reads no object, so a reused build does not either.
+    assert!(planned.build_files.is_empty());
+    planned.render_graphs().unwrap();
+    let files: BTreeMap<_, _> = planned.build_files.iter().cloned().collect();
+    // A graph called like a file of the build directory is only a key.
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        [".attrs.json", ".attrs.sh"]
+    );
+    let json: Value = serde_json::from_str(&files[".attrs.json"]).unwrap();
+    assert_eq!(json["graph"], json!([entry]));
+    assert_eq!(json["name"], json!([entry]));
+    assert_eq!(json["outputs"], json!([]));
+    assert_eq!(json[".attrs.json"], json!([]));
+    assert_eq!(json["exportReferencesGraph"], graphs);
+    assert_eq!(
+        json["prefix"],
+        "/nix/store/55555555555555555555555555555555-seed"
+    );
+    let sh = &files[".attrs.sh"];
+    assert!(sh.contains("declare -a outputs=()\n"), "{sh}");
+    assert!(!sh.contains("graph=") && !sh.contains("name="), "{sh}");
+
+    // The object changed after planning.
+    let mut planned = plan(&pool, graphs).unwrap();
+    fs::write(path.join("bin/sh"), "NOT executed").unwrap();
+    let error = planned.render_graphs().unwrap_err().to_string();
+    assert!(error.contains("does not have its NAR hash"), "{error}");
+    assert!(planned.build_files.is_empty());
+
+    for (graphs, reason) in [
+        (
+            json!({"graph": format!("{TOOL}-other")}),
+            "not in the input closure",
+        ),
+        (json!({"graph": null}), "not a path"),
+    ] {
+        let error = plan(&pool, graphs).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 #[test]
 fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
     let tmp = tempfile::tempdir().unwrap();

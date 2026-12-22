@@ -937,6 +937,7 @@ mod tests {
             args: vec!["-c".into(), "two words".into()],
             env: [("LD_PRELOAD".to_owned(), "inside".to_owned())].into(),
             build_files: Vec::new(),
+            graphs: None,
             build_paths: Default::default(),
             checks: Default::default(),
             closure: [(

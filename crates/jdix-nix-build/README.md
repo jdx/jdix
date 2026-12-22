@@ -81,7 +81,27 @@ The checks in `outputChecks.<name>` apply to output `<name>` after the reference
 - Each list holds store paths, or output names such as `"out"` or `"dev"` for those outputs of the derivation. A self-reference fails `allowedReferences` unless the list contains the output's own name. A name the derivation lacks is invalid.
 - `maxSize` limits the output's NAR size in bytes.
 
-A failed check returns `BuildError::Disallowed` or `BuildError::TooLarge`, naming the output, and removes the build directory. As in Nix 2.36, `ignoreSelfRefs`, unknown keys and checks for outputs the derivation lacks have no effect, and the top-level `allowedReferences` and similar attributes are ignored. `maxClosureSize` returns `BuildError::Unsupported`, because cached objects carry no NAR sizes. So do non-empty `exportReferencesGraph`, `passAsFile`, `requiredSystemFeatures`, `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes. The `outputs` list must name each output of the derivation once. Every string in the attributes, keys included, must be a literal store reference the build can see.
+A failed check returns `BuildError::Disallowed` or `BuildError::TooLarge`, naming the output, and removes the build directory. As in Nix 2.36, `ignoreSelfRefs`, unknown keys and checks for outputs the derivation lacks have no effect, and the top-level `allowedReferences` and similar attributes are ignored. `maxClosureSize` returns `BuildError::Unsupported`, because cached objects carry no NAR sizes. So do non-empty `passAsFile`, `requiredSystemFeatures`, `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes. The `outputs` list must name each output of the derivation once. Every string in the attributes, keys included, must be a literal store reference the build can see.
+
+### Reference graphs
+
+`exportReferencesGraph` gives a builder the closures of some of its inputs. nixpkgs uses it in `closureInfo` and `writeClosure`. Store-path builds and Linux development commands support both forms as Nix 2.36 does. The references come only from the verified closure of the bound objects and the local builds, never from a scan or the network.
+
+- As a variable, `name path name path …` writes a file `<name>`, mode 0644, to `/build`. For each object in the path's closure, sorted by path, it has the path, an empty line, the number of references, and one line for each reference. The variable itself stays as written.
+- With structured attributes, `exportReferencesGraph.<name>` is a path or a nested list of paths. `.attrs.json` gets a top-level `<name>`, in place of any attribute of that name: a list of the closure's objects, sorted by path, each with `closureSize`, `narHash`, `narSize`, `path`, `references`, `valid` and, for a content-addressed object, `ca`. `.attrs.sh` declares only a graph without objects, as an empty array. A value that is not a set has no effect, as in Nix.
+
+A path inside a store object exports the whole object. The structured form reads each exported object once more, when the build is about to start. Its NAR must still have the recorded hash, and the same pass gives `narSize`. `ca` is not taken from a cache's metadata. It is present exactly when the object's contents, name and references give its store path as text or as a fixed output. Nix can leave it out for an object that it substituted without that field.
+
+These are refused, and the error names the attribute:
+
+- in a variable, an odd number of words, or a file name other than a letter or underscore followed by letters, digits and `_.-`, up to 255 bytes. That rules out `.attrs.json`, `.attrs.sh` and the `passAsFile` files, whose names start with a dot;
+- a path outside the store, or an object that is not in the build's input closure;
+- a `.drv` file, or an object whose closure has one, for which Nix would also export the derivation's outputs;
+- a structured graph named `outputChecks` on a derivation that has that attribute;
+- a structured graph with an object that has another hash than recorded, or for which jdix cannot tell whether it is content-addressed. An object is known to be input-addressed only if the evaluated closure or the graph has the derivation that builds it. `BuildGraph::from_json` alone knows just its own derivations;
+- more than 256 graphs, 10,000 objects in one graph, or 64 MiB for all graphs of a build;
+- in a development shell, a structured graph named like something the shell sets or reads (`shellHook`, `HOME`, `env`, `stdenv`, `outputs`, `PATH` and the other reserved variables), or a graph file named like an output directory (`out`). On macOS, every graph given as a variable;
+- any graph in a pre-relocated build, whose store paths are not the original ones.
 
 ### Reference constraints
 

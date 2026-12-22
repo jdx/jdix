@@ -537,8 +537,12 @@ impl BuildGraph {
             ));
         }
         let mut nodes = Vec::new();
+        let mut pool = pool;
         for name in order {
             let recipe = drvs.remove(&name).unwrap();
+            if let Recipe::Build(drv) = &recipe {
+                pool.add_input_addressed(drv.outputs.values().map(|o| o.path.clone()));
+            }
             let edges = match &recipe {
                 Recipe::Build(drv) => drv.inputs.required()?,
                 Recipe::Fixed(fixed) => fixed
@@ -581,6 +585,15 @@ impl BuildGraph {
         self.pool.check_pinned(&pinned_outputs)?;
         self.pinned_outputs = pinned_outputs;
         Ok(self)
+    }
+
+    /// Record outputs of input-addressed derivations outside the graph, by
+    /// base name. An exported reference graph with structured attributes
+    /// tells them apart from content-addressed objects.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_input_addressed(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.pool.add_input_addressed(names);
+        self
     }
 
     /// Each local .drv key appears once, with the requested root last.
