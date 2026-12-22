@@ -129,15 +129,28 @@ fn unused_fields_still_report_errors() {
 }
 
 #[test]
-fn large_import_is_scoped_to_one_verified_closure_module() {
+fn large_imports_are_scoped_to_two_verified_closure_modules() {
     let data = padded(r#"{x="x";}"#);
-    let files = [("a", data.as_bytes()), ("b", data.as_bytes())];
+    let files = ["a", "b", "c"].map(|path| (path, data.as_bytes()));
     assert_eq!(
-        plan("(import ./a).x + (import ./a).x", &files),
-        Ok("xx".into())
+        plan("(import ./a).x + (import ./b).x + (import ./a).x", &files),
+        Ok("xxx".into())
     );
     assert_eq!(
-        plan("(import ./a).x + (import ./b).x", &files)
+        plan("(import ./a).x + (import ./b).x + (import ./c).x", &files)
+            .unwrap_err()
+            .root(),
+        &Error::Limit
+    );
+    // Reading a file as text first does not avoid the count.
+    let text = "builtins.substring 0 6 (builtins.readFile ./c)";
+    let two = "(import ./a).x + (import ./b).x";
+    assert_eq!(
+        plan(&format!("{text} + {two}"), &files),
+        Ok(r#"{x="x"xx"#.into())
+    );
+    assert_eq!(
+        plan(&format!("{text} + {two} + (import ./c).x"), &files)
             .unwrap_err()
             .root(),
         &Error::Limit
@@ -215,6 +228,25 @@ fn reading_an_imported_file_still_pays_for_all_text() {
     assert_eq!(
         plan("(import ./x).x + builtins.readFile ./x", &files)
             .map(|contents| contents.len())
+            .unwrap_err()
+            .root(),
+        &Error::Limit
+    );
+}
+
+#[test]
+fn each_large_import_pays_for_its_own_text() {
+    // Twelve MiB of ordinary source fit one of the two files as text, not both.
+    let large = format!(r#"{{ x = "ok"; }}{}"#, " ".repeat(7 << 20));
+    let files = ["x", "y"].map(|path| (path, large.as_bytes()));
+    let import = "(import ./x).x + (import ./y).x";
+    let read = |path| format!("builtins.substring 0 1 (builtins.readFile ./{path})");
+    assert_eq!(
+        plan(&format!("{import} + {}", read("y")), &files),
+        Ok("okok{".into())
+    );
+    assert_eq!(
+        plan(&format!("{import} + {} + {}", read("y"), read("x")), &files)
             .unwrap_err()
             .root(),
         &Error::Limit

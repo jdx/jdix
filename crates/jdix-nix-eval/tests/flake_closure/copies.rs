@@ -164,6 +164,55 @@ fn fileset_can_reconstruct_its_own_archive_from_typed_ancestors() {
 }
 
 #[test]
+fn a_parent_join_can_return_to_its_own_archive_only() {
+    let test = |expr: &str| plan(&FLAKE.replace("nested.name", &format!("({expr})")), NESTED);
+    // Nix 2.36.0 reads through the parent when the name is the source's own.
+    let name = "${baseNameOf (toString ./.)}";
+    for expr in [
+        format!(r#"import (./. + "/../{name}/dev/name.nix")"#),
+        format!(r#"import (./dev + "/../.." + "/{name}/dev/name.nix")"#),
+    ] {
+        let result = test(&expr).unwrap();
+        assert!(result.drv_path.ends_with("-flattened-root.drv"), "{expr}");
+    }
+    // The path limit counts only the part below the root, so a join through
+    // the parent can still read the longest path.
+    let long = format!("{0}/{0}/name.nix", "a".repeat(240));
+    let flake = FLAKE.replace(
+        "nested.name",
+        &format!(r#"(import (./. + ("/../{name}" + "/{long}")))"#),
+    );
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", &flake),
+        ("flake.lock", &lock),
+        ("dev/flake.nix", NESTED),
+        ("dev/name.nix", "\"unrelated\"\n"),
+        (&long, "\"long\"\n"),
+    ]);
+    let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &source, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    assert!(result.drv_path.ends_with("-long.drv"));
+    for expr in [
+        format!(r#"import (./. + "/../{name}-other/dev/name.nix")"#),
+        r#"builtins.seq nested.name (import (./. + "/../${baseNameOf (builtins.unsafeDiscardStringContext copy)}/name.nix"))"#.into(),
+        format!(r#"import (./. + "/../{name}/../../../etc/passwd")"#),
+    ] {
+        let err = test(&expr).expect_err("forged path was readable");
+        assert!(
+            matches!(
+                err.root(),
+                Error::InvalidSourcePath
+                    | Error::Unsupported(
+                        "expected an archive path" | "import requires a relative path value"
+                    )
+            ),
+            "{expr} gave {err:?}"
+        );
+    }
+}
+
+#[test]
 fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
     for invalid in [
         r#"(/. + ("/." + toString ./.))"#,

@@ -35,6 +35,9 @@ mod linked;
 #[path = "closure/multi.rs"]
 mod multi;
 #[cfg(target_os = "linux")]
+#[path = "closure/npm_deps.rs"]
+mod npm_deps;
+#[cfg(target_os = "linux")]
 #[path = "closure/program.rs"]
 mod program;
 #[path = "closure/replay.rs"]
