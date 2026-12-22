@@ -313,6 +313,10 @@ fn tar_header(header: &[u8; 512]) -> bool {
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Mach-O signatures and the checksums of
 /// ZIP and tar archives cover the bytes.
+///
+/// A script may also match store paths by the directory alone, so its
+/// mentions of the directory are renamed too. In any other file they stay:
+/// nothing tells a path from data there.
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
@@ -342,7 +346,11 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     {
         return Ok(rewritten);
     }
-    if !paths.rewrite(bytes)? && !walked {
+    let mut changed = paths.rewrite(bytes)? || walked;
+    if is_script(bytes) {
+        changed |= paths.rename_mentions(bytes);
+    }
+    if !changed {
         return Ok(Rewritten::UNCHANGED);
     }
     if is_macho(bytes) {
@@ -358,6 +366,11 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         report,
     )?;
     Ok(Rewritten::changed(true))
+}
+
+/// Whether `bytes` is text that starts with an interpreter line.
+fn is_script(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"#!") && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
 }
 
 /// Rewrite a zsh wordcode dump, or `None` if the file is not one, to be

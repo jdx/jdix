@@ -470,6 +470,41 @@ impl Paths {
         Ok(changed)
     }
 
+    /// Rename the store directory where a script names it alone, not as part
+    /// of a reference: nixpkgs' `remove-references-to` matches its argument
+    /// against `^/nix/store/` followed by a pattern for the hash part, and
+    /// the arguments of a build name the renamed directory. Returns whether
+    /// anything changed. Only for a store rename, after [Self::rewrite].
+    ///
+    /// `$out/nix/store`, `${root}/nix/store` and `/nix/store-backup` name
+    /// other directories. The letter of an escape such as Perl's `\Q` is not
+    /// part of a path.
+    pub(super) fn rename_mentions(&self, bytes: &mut [u8]) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let directory = &STORE.as_bytes()[..STORE.len() - 1];
+        let store = store.as_os_str().as_bytes();
+        let mut changed = false;
+        let mut offset = 0;
+        while let Some(pos) = memmem::find(&bytes[offset..], directory) {
+            let start = offset + pos;
+            let end = start + directory.len();
+            offset = end;
+            let continues = match bytes[..start] {
+                [.., b'\\', _] => false,
+                [.., before] => before.is_ascii_alphanumeric() || b"+-._})".contains(&before),
+                [] => false,
+            };
+            if continues || bytes.get(end).is_some_and(|&b| name_byte(b)) {
+                continue;
+            }
+            bytes[start..end].copy_from_slice(store);
+            changed = true;
+        }
+        changed
+    }
+
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
         // A relative link that climbs past `/nix/store` (such as systemd's
         // `lib/environment.d/99-environment.conf -> ../../../../../etc/environment`
