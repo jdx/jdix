@@ -87,25 +87,37 @@ fn absolute_option_paths_are_lexical_and_cannot_open_files() {
     assert!(result.drv_path.ends_with("-lexical.drv"));
     for path in [
         r#""/etc/hosts""#,
-        "toString ./dev/name.nix",
-        "builtins.unsafeDiscardStringContext copy",
+        r#"toString ./dev/name.nix + "/../../../etc/hosts""#,
+        r#""/nix/store/" + baseNameOf copy"#,
+        r#""${copy}-other/name.nix""#,
+        r#"builtins.unsafeDiscardStringContext copy + "-other""#,
     ] {
         for action in [
             "import p",
             "builtins.readFile p",
             "builtins.readDir p",
-            "builtins.pathExists p",
             "builtins.path {path = p;}",
             r#""${p}""#,
         ] {
-            // Pure evaluation in Nix 2.36 answers false outside the store.
-            if action == "builtins.pathExists p" && path.contains("/etc") {
-                continue;
-            }
             let expr = format!(r#"let p = /. + ({path}); in builtins.seq ({action}) "bad""#);
             assert!(test(&expr).is_err(), "{expr}");
         }
     }
+    // Text issued for a verified source still names it, as in Nix 2.36.0.
+    // A copy of a root adds that root's whole name to the new hash.
+    let result = test(
+        r#"let
+        file = /. + toString ./dev/name.nix;
+        dir = /. + builtins.unsafeDiscardStringContext copy;
+      in if import file == "flattened-root" && import (dir + "/name.nix") == import file
+          && builtins.pathExists dir && (builtins.readDir dir)."name.nix" == "regular"
+          && "${file}" == "${./dev/name.nix}" && "${dir + "/name.nix"}" == "${file}"
+          && "${dir}" != copy
+          && "${dir}" == builtins.path { path = ./dev; name = baseNameOf (toString dir); }
+          then "issued" else throw "incorrect path""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-issued.drv"));
     let result = test(
         r#"let p = /. + "/etc/hosts";
       in if builtins.pathExists p then throw "exists" else "lexical""#,

@@ -138,6 +138,26 @@ impl<'a> Eval<'a> {
                     self.append_to_path(base, &suffix)?
                 }
             }
+            #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::LexicalPath(base, None), Head::String(text))
+                if self.path_mode() && base.as_ref() == "/" && text.origin.is_some() =>
+            {
+                // The text still names the verified tree it was issued for,
+                // so the path does too. opam-nix copies directories of a
+                // built output with `/. + unsafeDiscardStringContext dir`.
+                // Text that no longer names an entry of that tree is inert.
+                // So is a root outside a flake closure, where a copy may
+                // lack the root hash that Nix keeps in its name.
+                let copies_roots = self.identities.records.is_some();
+                match self.lexical_source_path(&text) {
+                    Ok(path) if copies_roots || path.target_len() != 0 => Head::Path(path),
+                    Err(Error::Limit) => return Err(Error::Limit),
+                    _ => {
+                        self.charge(128 + text.len())?;
+                        Head::LexicalPath(lexical_join(&text)?.into(), None)
+                    }
+                }
+            }
             // An absolute literal or an archive root's ancestor on the left
             // joins lexically, as in Nix: /nix + "pkgs" is /nixpkgs and
             // /a + /b is /a/b. Module types inspect option strings with

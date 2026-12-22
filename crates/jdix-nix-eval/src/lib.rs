@@ -20,7 +20,10 @@
 //! When planning a verified flake closure, `/. + text` can construct a
 //! lexical path from a plain absolute string of up to 512 bytes. This
 //! supports option validation with `dirOf`, `baseNameOf`, `isPath` and
-//! `toString`. The path cannot authorize imports, copies or reads.
+//! `toString`. The path cannot authorize imports, copies or reads. The
+//! exception is text that `toString` or `unsafeDiscardStringContext` returned
+//! for a verified source, or for a build output this evaluation has read.
+//! `/. + text` then names that source entry, and interpolation copies it.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
