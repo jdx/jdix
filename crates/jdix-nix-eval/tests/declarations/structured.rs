@@ -34,7 +34,6 @@ fn structured_forge_inputs_keep_flags_and_child_overrides() {
         source.replace("ref =", "rev ="),
         source.replace(REV, &"a".repeat(40)),
         source.replace("pkgs/tools", "other"),
-        source.replace("flake = false;", ""),
         source.replace("follows = \"systems\"", "follows = \"lib\""),
     ] {
         assert!(
@@ -42,6 +41,9 @@ fn structured_forge_inputs_keep_flags_and_child_overrides() {
             "{wrong}"
         );
     }
+    // The lock's flag wins over the declared one.
+    let graph = reconcile(&source.replace("flake = false;", ""), &lock).unwrap();
+    assert!(!graph.nodes["systems"].flake);
 }
 
 #[test]

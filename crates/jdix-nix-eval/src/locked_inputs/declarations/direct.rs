@@ -1,6 +1,6 @@
 use super::{
-    Error, Expr, Fields, Forge, github_archive_ref, github_ref, gitlab_ref, literal, revision,
-    unsupported, value, wire,
+    Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, gitlab_ref, literal,
+    revision, unsupported, value, wire,
 };
 
 pub(super) fn direct_matches(
@@ -11,16 +11,22 @@ pub(super) fn direct_matches(
     if declaration.contains_key("follows") {
         return Ok(false);
     }
+    // Nix keeps a node locked under the other flag, and the lock's flag then
+    // decides how the input is evaluated. The declared flag only matters
+    // where it selects the source type of a plain URL, below.
     let declared_flake = match declaration.get("flake").map(value).transpose()? {
         None => true,
         Some(Expr::Var(v, _)) if v == "true" || v == "false" => v == "true",
         _ => return Err(unsupported("non-boolean input flake flag")),
     };
-    if declared_flake != node.flake {
-        return Ok(false);
-    }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    if original.contains_key("host") && declaration.contains_key("url") {
+        return hosted_url_matches(declaration, original);
+    }
     if declaration.contains_key("url") {
+        if declaration.contains_key("type") {
+            return typed_url_matches(declaration, original);
+        }
         if declaration
             .keys()
             .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
@@ -28,18 +34,49 @@ pub(super) fn direct_matches(
             return Err(unsupported("unsupported direct input option"));
         }
         let declared = literal(declaration, "url")?;
+        // Read an equal FlakeHub range in the lock's own spelling.
+        let same_range = super::super::archives::same_range(declared, url);
+        let declared = if same_range { url } else { declared };
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
-            return Ok(declared == url || declared.strip_prefix("file+") == Some(url));
+            return Ok(declared.strip_prefix("file+") == Some(url)
+                || (declared == url && !declared_flake && !names_archive(url)));
+        }
+        if original.get("type").and_then(|v| v.as_str()) == Some("tarball") {
+            return Ok(declared == url && (declared_flake || names_archive(url)));
         }
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));
         }
+        let declared = match declared.split_once(':') {
+            Some((forge, locator)) => format!("{forge}:{}", forge_locator(forge, locator)),
+            None => declared.to_owned(),
+        };
         return Ok(declared == url
-            || forge_pin_query(declared, url)
-            || github_ref_directory(declared, url)
-            || sourcehut_pin_query(declared, url));
+            || forge_pin_query(&declared, url)
+            || github_ref_directory(&declared, url)
+            || sourcehut_pin_query(&declared, url));
     }
     forge_fields_match(declaration, original)
+}
+
+// Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL
+// alone, whose scheme and extension choose the type. So compare both with the
+// original as they are, without a `file+` or `tarball+` prefix.
+fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "type" | "url" | "flake" | "inputs"))
+        || !matches!(literal(declaration, "type")?, "file" | "tarball")
+    {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    for key in ["type", "url"] {
+        let recorded = original.get(key).and_then(|v| v.as_str());
+        if recorded != Some(literal(declaration, key)?) {
+            return Ok(false);
+        }
+    }
+    Ok(original.len() == 2)
 }
 
 // direct_urls already validated the original against the resolved source.
@@ -58,7 +95,7 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     for (key, binding) in declaration {
         match key.as_str() {
             "flake" | "inputs" => continue,
-            "type" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
+            "type" | "host" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
             _ => return Err(unsupported("unsupported direct input option")),
         }
         let Expr::String(text) = value(binding)? else {
@@ -115,6 +152,60 @@ fn github_ref_directory(declared: &str, canonical: &str) -> bool {
     (base, name, dir) == (path, first, second)
 }
 
+// Compare each field of a GitLab URL with a `host` option with the original,
+// which direct_urls validated.
+fn hosted_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
+    {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    let Some(fields) = hosted_fields(literal(declaration, "url")?) else {
+        return Ok(false);
+    };
+    Ok(fields.len() == original.len()
+        && fields
+            .iter()
+            .all(|(key, text)| original.get(*key).and_then(|v| v.as_str()) == Some(*text)))
+}
+
+// Split a GitLab URL with a `host` option into its fields. Nix accepts the
+// options in any order. Escapes, repeated options and a second pin are not
+// accepted. The caller validates each value.
+pub(super) fn hosted_fields(url: &str) -> Option<Vec<(&str, &str)>> {
+    let (path, query) = url.strip_prefix("gitlab:")?.split_once('?')?;
+    let mut parts = path.split('/');
+    let mut fields = vec![
+        ("type", "gitlab"),
+        ("owner", parts.next()?),
+        ("repo", parts.next()?),
+    ];
+    if let Some(pin) = parts.next() {
+        fields.push((if revision(pin) { "rev" } else { "ref" }, pin));
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    for option in query.split('&') {
+        let (key, text) = option.split_once('=')?;
+        let conflicts: &[&str] = match key {
+            "host" => &["host"],
+            "dir" => &["dir"],
+            "ref" | "rev" => &["ref", "rev"],
+            _ => return None,
+        };
+        if fields.iter().any(|(known, _)| conflicts.contains(known)) {
+            return None;
+        }
+        fields.push((key, text));
+    }
+    fields
+        .iter()
+        .any(|(key, _)| *key == "host")
+        .then_some(fields)
+}
+
 // The one query option that can pin a GitHub or GitLab URL. A URL that a parent
 // replaces has no lock record to compare with, but must have the same form.
 pub(super) fn pin_option<'a>(forge: &str, query: &'a str) -> Option<&'a str> {
@@ -148,4 +239,59 @@ fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
+}
+
+// Nix reads a plain URL as a tarball if its path names an archive. The
+// declared flag decides for any other path: a tarball for a flake, else a file.
+// A query or fragment is not part of the path. These are all the extensions Nix
+// 2.36 knows, in lower case only. It also decodes escapes such as `.tar%2Egz`,
+// but no supported original has an escaped extension.
+pub(super) fn names_archive(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    [
+        ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+    ]
+    .iter()
+    .any(|extension| path.ends_with(extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_archive;
+
+    #[test]
+    fn only_the_url_path_names_an_archive() {
+        for name in [
+            "x.zip",
+            "x.tar",
+            "x.tgz",
+            "x.tar.gz",
+            "x.tar.xz",
+            "x.tar.bz2",
+            "x.tar.zst",
+        ] {
+            for suffix in ["", "?dir=sub", "?a=b.json", "#part"] {
+                let url = format!("https://example.org/{name}{suffix}");
+                assert!(names_archive(&url), "{url}");
+            }
+        }
+        for name in [
+            "",
+            "x",
+            "x.json",
+            "x.gz",
+            "x.txz",
+            "x.tbz2",
+            "x.tar.lz4",
+            "x.TAR.GZ",
+            "tar.gz",
+            "x.tar.gz/",
+            "x.tar.gz/file",
+        ] {
+            for suffix in ["", "?dir=a.zip", "?a=b.tar.gz", "#part.tar.gz"] {
+                let url = format!("https://example.org/{name}{suffix}");
+                assert!(!names_archive(&url), "{url}");
+            }
+        }
+    }
 }

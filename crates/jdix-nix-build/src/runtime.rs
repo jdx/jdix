@@ -38,11 +38,10 @@ impl BuildPlan {
     /// direct edge. No code runs during this step. On execution, Bubblewrap
     /// (Linux) or Seatbelt (macOS) denies network access and provides only the
     /// staged inputs, private work/output area and virtual devices. On macOS
-    /// dyld, its shared cache and the two system version files also stay
-    /// readable. The builder must be
-    /// self-contained (no host shell, even one a Darwin derivation lists in
-    /// `__impureHostDeps`). Unsupported hosts and missing isolation fail
-    /// without a direct fallback.
+    /// dyld, its shared cache and `SystemVersion.plist`, which holds the macOS
+    /// version, also stay readable. The builder must be self-contained (no
+    /// host shell, even one a Darwin derivation lists in `__impureHostDeps`).
+    /// Unsupported hosts and missing isolation fail without a direct fallback.
     pub fn from_runtime(
         plan: &DerivationPlan,
         store: &Path,

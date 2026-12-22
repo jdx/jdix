@@ -65,16 +65,29 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original?dir=flakes/library&ref=0123456789abcdef",
         "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?dir=flakes/library",
+        "github://github.com/sample/original/release-26.05",
+        "gitlab://gitlab.com/sample/original?ref=main",
+        "sourcehut://git.sr.ht/~sample/original?ref=main",
         // easy-template declares FlakeHub ranges that the root replaces.
         "https://flakehub.com/f/NixOS/nixpkgs/0.1",
         "https://flakehub.com/f/ipetkov/crane/*",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
+        "nixpkgs",
+        "nixpkgs/some-branch",
+        "flake:nixpkgs/some-branch/0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original/nixos-26.05",
         "gitlab:sample/original?ref=nixos-26.05",
         "gitlab:sample/original/deadbeef",
         "gitlab:sample/original?ref=deadbeef",
         "gitlab:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original?dir=flakes/library",
+        "gitlab:sample/original?host=gitlab.example.org",
+        "gitlab:sample/original/main?host=gitlab.example.org",
+        "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?host=gitlab.example.org",
+        "gitlab:sample/original?host=gitlab.example.org&dir=flakes/library",
+        "gitlab:sample/original?dir=flakes/library&host=gitlab.example.org",
+        "gitlab:sample/original?ref=main&host=gitlab.example.org",
+        "gitlab:sample/original/main?host=gitlab.example.org&dir=flakes/library",
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
@@ -131,6 +144,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs";"#,
         r#"inputs.dep.inputs = { nixpkgs.follows = ""; lib.follows = "a/b-c.d_e"; };"#,
         r#"inputs.dep = { inputs.nixpkgs.follows = "nixpkgs"; flake = false; };"#,
+        r#"inputs.dep.inputs = { nixpkgs.follows = "/"; lib.follows = "//lib"; };"#,
+        r#"inputs.dep.inputs = { nixpkgs.follows = "nixpkgs/"; lib.follows = "a//b"; };"#,
     ];
     for overrides in nested {
         let child = consumer.replace("outputs =", &format!("{overrides} outputs ="));
@@ -149,8 +164,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs.nixpkgs = { follows = "nixpkgs"; flake = false; };"#,
         r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = "lib";"#,
         r#"inputs.dep.inputs.nixpkgs.follows = "../nixpkgs";"#,
-        r#"inputs.dep.inputs.nixpkgs.follows = "a//b";"#,
-        r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs/";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "a//..";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "/1x";"#,
         r#"inputs.dep.inputs."1x".follows = "nixpkgs";"#,
         r#"inputs.dep.inputs."bad..name".follows = "nixpkgs";"#,
         r#"inputs.dep.inputs."trailing.".follows = "nixpkgs";"#,
@@ -198,6 +213,21 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         format!("/main?rev={rev}"),
         format!("/{rev}?rev={rev}"),
         format!("/{rev}?ref=main"),
+        "?host=".into(),
+        "?host=bad host".into(),
+        "?host=user@example.org".into(),
+        "?host=example.org/path".into(),
+        "?host=example.org&host=example.org".into(),
+        "?host=example.org&dir=".into(),
+        "?host=example.org&dir=../x".into(),
+        "?host=example.org&token=x".into(),
+        "?host=example.org&".into(),
+        "?host=example.org&ref=HEAD".into(),
+        "?host=example.org&rev=main".into(),
+        "/main?host=example.org&ref=main".into(),
+        "/main/extra?host=example.org".into(),
+        format!("?host=example.org&ref=main&rev={rev}"),
+        format!("/{rev}?host=example.org&ref=main"),
     ] {
         let url = format!("gitlab:sample/original{suffix}");
         let child = consumer.replace("github:sample/original", &url);
@@ -228,6 +258,25 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "git+https://github.com/sample/original?lfs=1",
         ),
         consumer.replace("github:sample/original", "path:/outside"),
+        consumer.replace("github:sample/original", "nixpkgs/a..b"),
+        consumer.replace("github:sample/original", "nixpkgs//some-branch"),
+        consumer.replace("github:sample/original", "flake:nixpkgs?dir=lib"),
+        consumer.replace(
+            "github:sample/original",
+            "github://example.org/sample/original",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github://github.com:443/sample/original",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "gitlab://github.com/sample/original",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "sourcehut://git.sr.ht//~sample/original",
+        ),
         consumer.replace(
             "github:sample/original",
             "https://flakehub.com/f/NixOS/nixpkgs/0.1?dir=x",

@@ -12,7 +12,7 @@ pub struct SourceSnapshot {
     nar: Vec<u8>,
     digest: [u8; 32],
     hash: String,
-    references: BTreeSet<String>,
+    references: Option<BTreeSet<String>>,
 }
 
 impl SourceSnapshot {
@@ -46,7 +46,7 @@ impl SourceSnapshot {
             nar,
             digest,
             hash,
-            references: BTreeSet::new(),
+            references: None,
         })
     }
 
@@ -57,22 +57,25 @@ impl SourceSnapshot {
             nar,
             digest,
             hash,
-            references: BTreeSet::new(),
+            references: None,
         }
     }
 
-    /// Attach the authenticated store-path references of a realized output.
-    /// Evaluation uses these to attach `Opaque` string context when
-    /// `builtins.readFile` reads files from this output.
+    /// Attach the store paths that the captured output references, including
+    /// itself if it does. Take them from the authenticated record of the
+    /// output, such as its signed narinfo or the audit of its build, and
+    /// never from the text of its files. An empty set says that the output
+    /// has no references, which differs from not attaching any.
     #[must_use]
     pub fn with_references(mut self, references: BTreeSet<String>) -> Self {
-        self.references = references;
+        self.references = Some(references);
         self
     }
 
-    /// Authenticated store-path references recorded for this output, if any.
-    pub fn references(&self) -> &BTreeSet<String> {
-        &self.references
+    /// The references from [Self::with_references]. `None` if they are
+    /// unknown, as for every fresh capture.
+    pub fn references(&self) -> Option<&BTreeSet<String>> {
+        self.references.as_ref()
     }
 
     /// The exact canonical archive, independent of subsequent filesystem edits.
