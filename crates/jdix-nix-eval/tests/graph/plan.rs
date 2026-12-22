@@ -189,6 +189,13 @@ fn declarations_are_checked_eagerly_but_outputs_are_demanded_lazily() {
 }
 
 #[test]
+fn other_attributes_of_an_input_are_neither_forced_nor_visible() {
+    let old = LEAF.replacen('{', r#"{ edition = throw "edition"; "#, 1);
+    let args = r#"inputs.direct.value (inputs.direct.edition or "absent")"#;
+    assert_eq!(plan(args, &old).unwrap().args, ["ok", "absent"]);
+}
+
+#[test]
 fn aliases_share_thunks_and_do_not_reset_the_work_budget() {
     let costly = format!(
         r#"let s = "{}"; sum = {}s; in if sum == sum then "yes" else "no""#,
