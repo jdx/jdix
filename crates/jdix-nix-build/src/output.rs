@@ -475,6 +475,15 @@ fn normalize_mtime(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether there is anything at `path`. A link is not followed.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn exists(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result.map(|_| true),
+    }
+}
+
 /// Give this user access to everything in the tree at `path`: search, read
 /// and write on directories, read on files. A builder may leave neither, as
 /// `cp -r` of a store path does, but moving a directory needs write access to
@@ -738,6 +747,21 @@ mod tests {
         canonicalize(&tmp.path().join("out"), 0).unwrap();
         let mode = fs::metadata(dir.join("tool")).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o555);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_missing_output_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        assert!(!exists(&file).unwrap());
+        fs::write(&file, "").unwrap();
+        assert!(exists(&file).unwrap());
+        let link = tmp.path().join("link");
+        symlink("missing", &link).unwrap();
+        assert!(exists(&link).unwrap());
+        // It can't be looked up, which does not say that it is missing.
+        exists(&file.join("out")).unwrap_err();
     }
 
     #[cfg(unix)]

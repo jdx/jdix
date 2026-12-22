@@ -864,7 +864,7 @@ impl StorePlan {
         for output in &outputs {
             let path = self.directory.join(output);
             let built = store.join(output);
-            if built.symlink_metadata().is_err() {
+            if !crate::output::exists(&built)? {
                 return Err(BuildError::Output(path));
             }
             // The sandbox and everything in it are gone.
