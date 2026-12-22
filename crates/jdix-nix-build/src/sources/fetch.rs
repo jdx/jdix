@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::sync::OnceLock;
 
 // Room for several nixpkgs-sized inputs next to ordinary ones (matching
 // LockedFetchPolicy::default). Each archive is further limited by
@@ -45,7 +46,7 @@ pub use cache::SourceCache;
 pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
-pub(crate) use git::{check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
+pub(crate) use git::{Checkout, check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use lock::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
@@ -108,6 +109,12 @@ pub struct Request<'a> {
     pub headers: &'a [(&'a str, &'a str)],
     /// The body of a POST, or `None` for a GET.
     pub body: Option<&'a [u8]>,
+    /// Where a transport that follows redirects stores the URL that answered.
+    /// Git sends the requests after `info/refs` to the repository that
+    /// answered it, as `git` does, so without this a server that redirects
+    /// one repository path to another refuses them. A transport that leaves
+    /// it empty has not been redirected.
+    pub final_url: Option<&'a OnceLock<String>>,
 }
 
 impl FetchedSources {
@@ -259,7 +266,7 @@ impl FetchedSources {
                 .entry((
                     download_key(label, pin)?,
                     pin.nar_hash.as_str(),
-                    matches!(pin.location, Location::File { .. }),
+                    matches!(pin.location, Location::File { .. } | Location::EmptyFile),
                 ))
                 .or_insert_with(|| (pin, Vec::new()))
                 .1
@@ -302,6 +309,13 @@ impl FetchedSources {
                 cache::verify(cached, nar_hash, limits, shared[0], file)?
             } else {
                 let input = match &pin.location {
+                    // The lock can only pin the known contents.
+                    Location::EmptyFile => limits
+                        .pin_file(b"", nar_hash)
+                        .map(|pinned| (pinned, 1))
+                        .map_err(|err| {
+                            BuildError::Invalid(format!("source node {:?}: {err}", shared[0]))
+                        })?,
                     Location::Git {
                         url,
                         rev,
@@ -357,7 +371,7 @@ impl FetchedSources {
                 let nar = input.0.nar()?;
                 with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
                 drop(nar);
-                downloads += 1;
+                downloads += usize::from(pin.location != Location::EmptyFile);
                 if files > 0 {
                     reopen(cache, nar_hash, limits, file).unwrap_or(input)
                 } else {
@@ -613,6 +627,7 @@ fn download<R: Read>(
         url,
         headers: &[],
         body: None,
+        final_url: None,
     })
     .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
     .map_err(|source| BuildError::Fetch {
@@ -642,10 +657,10 @@ fn download<R: Read>(
     Ok((unpacked.archive, entries))
 }
 
-/// The transport key for a pin. A cache-only input has no download URL.
+/// The transport key for a pin. A cache-only or known input has no download URL.
 fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildError> {
     let key = match &pin.location {
-        Location::CachedPath => return Ok(None),
+        Location::CachedPath | Location::EmptyFile => return Ok(None),
         Location::Forge {
             forge: Forge::Github,
             host: None,
