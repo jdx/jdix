@@ -38,6 +38,9 @@ mod multi;
 #[path = "closure/npm_deps.rs"]
 mod npm_deps;
 #[cfg(target_os = "linux")]
+#[path = "closure/pnpm_deps.rs"]
+mod pnpm_deps;
+#[cfg(target_os = "linux")]
 #[path = "closure/program.rs"]
 mod program;
 #[path = "closure/replay.rs"]

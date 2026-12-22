@@ -24,7 +24,9 @@ mod cargo_vendor;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
+mod pnpm_deps;
 mod pypi;
+mod yaml;
 use cargo_vendor::CargoVendorStaging;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
@@ -32,6 +34,7 @@ pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits};
 use npm_deps::NpmDeps;
+use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
@@ -199,6 +202,8 @@ enum Kind {
     CargoVendorStaging(CargoVendorStaging),
     /// nixpkgs `fetchNpmDeps` npm cache directory.
     NpmDeps(NpmDeps),
+    /// nixpkgs `fetchPnpmDeps` pnpm store.
+    PnpmDeps(PnpmDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -209,6 +214,7 @@ impl Kind {
         match self {
             Kind::CargoVendorStaging(staging) => Some(&staging.src),
             Kind::NpmDeps(deps) => Some(&deps.src),
+            Kind::PnpmDeps(deps) => Some(&deps.src),
             _ => None,
         }
     }
@@ -402,7 +408,7 @@ impl Download {
     }
 
     /// Declared input and store base name of the `src` a dependency fetcher
-    /// (`fetchCargoVendor`, `fetchNpmDeps`) reads its lockfile from, if any.
+    /// (such as `fetchNpmDeps`) reads its lockfile from, if any.
     pub(crate) fn src(&self) -> Option<(&Input, &str)> {
         let src = self.recipe.kind.src()?;
         Some((&src.input, src.name.as_str()))
@@ -601,6 +607,15 @@ impl Fixed {
                         cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
                         npm_deps::recipe(&json, Some(attrs), method, &inputs, input_outputs)
+                            .or_else(|| {
+                                pnpm_deps::recipe(
+                                    &json,
+                                    Some(attrs),
+                                    method,
+                                    &inputs,
+                                    input_outputs,
+                                )
+                            })
                             .unwrap_or_else(|| {
                                 Err("unsupported fetcher without fetchurl's urls".into())
                             })
@@ -628,6 +643,7 @@ impl Fixed {
                         })
                         .or_else(|| inline_shell_file(&json, method, &inputs))
                         .or_else(|| npm_deps::recipe(&json, None, method, &inputs, input_outputs))
+                        .or_else(|| pnpm_deps::recipe(&json, None, method, &inputs, input_outputs))
                         .unwrap_or_else(|| {
                             Err("unsupported fetcher without structured fetchurl attributes".into())
                         })
@@ -845,6 +861,9 @@ impl Fixed {
                 }
                 Kind::NpmDeps(deps) => {
                     npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                Kind::PnpmDeps(deps) => {
+                    pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
                 _ => unreachable!("only dependency fetchers have a src"),
             }
@@ -1103,7 +1122,7 @@ impl Fixed {
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
-            Kind::CargoVendorStaging(_) | Kind::NpmDeps(_) => {
+            Kind::CargoVendorStaging(_) | Kind::NpmDeps(_) | Kind::PnpmDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
