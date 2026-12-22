@@ -179,6 +179,112 @@ fn references_can_name_the_commit_hash_and_directory_in_other_ways() {
     );
 }
 
+const URL: &str = "https://example.com/archive/plain.tar.gz";
+
+#[test]
+fn a_tarball_pinned_by_its_hash_is_called_like_a_locked_flake() {
+    let files = archive(&[
+        ("flake.nix", PLAIN),
+        ("data.txt", "data"),
+        (
+            "sub/flake.nix",
+            "{ outputs = { self }: { up = builtins.readFile ../data.txt; }; }",
+        ),
+    ]);
+    let hash = files.hash.clone();
+    let escaped = hash
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D");
+    let forge = Forge::new([(URL, files)]);
+    for pin in [&hash, &escaped] {
+        let expr = format!(
+            r#"let
+                flake = get "{URL}?narHash={pin}";
+                sub = get "{URL}?dir=sub&narHash={pin}";
+                tree = builtins.fetchTree {{
+                    type = "tarball"; url = "{URL}"; narHash = "{hash}";
+                }};
+            in
+            assert flake._type == "flake" && flake.narHash == "{hash}";
+            assert flake.outPath == tree.outPath && flake.sourceInfo.outPath == tree.outPath;
+            assert flake.inputs == {{}} && flake.outputs.rev == "own";
+            assert flake ? lastModified && !(flake ? other);
+            assert sub.up == "data" && sub.outPath == "${{tree}}/sub";
+            flake.name + flake.text"#
+        );
+        let found = evaluate(Some(&forge), &expr).unwrap();
+        assert_eq!(value(&found), "plaindata");
+        // The parameters are not sent, and both flakes share one download.
+        assert_eq!(forge.calls(), [URL]);
+    }
+
+    let expr = format!(r#"(get "{URL}?narHash={ZERO}").name"#);
+    let err = root(evaluate(Some(&forge), &expr).unwrap_err());
+    assert!(matches!(err, Error::Fetch(message) if message.contains("NAR hash mismatch")));
+    let expr = format!(r#"(get "{URL}?dir=none&narHash={hash}").name"#);
+    assert_eq!(
+        root(evaluate(Some(&forge), &expr).unwrap_err()),
+        Error::Fetch(format!("{URL}: 'none/flake.nix' is not a file in the tree"))
+    );
+}
+
+// Nix takes these fields from a `Link` header when the server sends one.
+#[test]
+fn metadata_that_a_tarball_server_may_set_is_refused() {
+    let hash = plain().hash;
+    let forge = Forge::new([(URL, plain())]);
+    let commit = "rev or revCount of a builtins.getFlake tarball";
+    let time = "lastModified of a builtins.getFlake tarball";
+    for (expr, expected) in [
+        (r#"flake.rev or "dirty""#, commit),
+        (r#"flake.sourceInfo.shortRev or "dirty""#, commit),
+        (r#"if flake ? rev then "a" else "b""#, commit),
+        (
+            r#"if builtins.hasAttr "revCount" flake then "a" else "b""#,
+            commit,
+        ),
+        ("toString (builtins.attrNames flake)", commit),
+        ("toString (builtins.attrNames flake.sourceInfo)", commit),
+        (
+            "toString (builtins.length (builtins.attrValues flake))",
+            commit,
+        ),
+        (
+            r#"toString (builtins.length (builtins.catAttrs "rev" [ flake ]))"#,
+            commit,
+        ),
+        (
+            "toString (builtins.attrNames (builtins.mapAttrs (n: v: n) flake))",
+            commit,
+        ),
+        (
+            "toString (builtins.attrNames (builtins.zipAttrsWith (n: v: n) [ flake ]))",
+            commit,
+        ),
+        (
+            r#"toString (builtins.attrNames (builtins.intersectAttrs flake { rev = 1; }))"#,
+            commit,
+        ),
+        ("toString flake.lastModified", time),
+        ("flake.sourceInfo.lastModifiedDate", time),
+    ] {
+        let expr = format!(r#"let flake = get "{URL}?narHash={hash}"; in {expr}"#);
+        assert_eq!(
+            root(evaluate(Some(&forge), &expr).unwrap_err()),
+            Error::Unsupported(expected),
+            "{expr}"
+        );
+    }
+    // A value that replaces the field or removes it is certain.
+    let expr = format!(
+        r#"let flake = get "{URL}?narHash={hash}"; in
+        assert !(removeAttrs flake [ "rev" ] ? rev);
+        (flake // {{ rev = "mine"; }}).rev"#
+    );
+    assert_eq!(value(&evaluate(Some(&forge), &expr).unwrap()), "mine");
+}
+
 #[test]
 fn unlocked_and_unsupported_references_never_fetch() {
     let forge = Forge::new([("plain", plain())]);
@@ -220,13 +326,22 @@ fn unlocked_and_unsupported_references_never_fetch() {
         format!("gitlab:example/plain/{REV}"),
         format!("git+https://github.com/example/plain?rev={REV}"),
         format!("path:/tmp/plain?narHash={hash}"),
-        format!("https://example.com/plain.tar.gz?narHash={hash}"),
+        format!("http://example.com/plain.tar.gz?narHash={hash}"),
+        format!("tarball+https://example.com/plain.tar.gz?narHash={hash}"),
+        format!("file+https://example.com/plain.tar.gz?narHash={hash}"),
+        format!("https://example.com/plain.tar.gz?narHash={hash}&narHash={hash}"),
+        format!("https://example.com/plain.tar.gz?narHash={hash}&rev={REV}"),
+        format!("https://example.com/plain.tar.gz?narHash={hash}&lastModified=5"),
+        format!("https://example.com/plain.tar.gz?narHash={hash}&token=a"),
+        format!("https://example.com/plain.tar.gz?narHash={hash}&dir=../up"),
+        format!("https://example.com/plain.tar.gz?narHash={hash}#name"),
+        format!("https://example.com/plain.tar.gz?rev={REV}"),
     ] {
         let expr = format!(r#"(get "{reference}").name"#);
         assert_eq!(
             root(evaluate(Some(&forge), &expr).unwrap_err()),
             Error::Unsupported(
-                "builtins.getFlake expects a pinned github:OWNER/REPO/REV reference"
+                "builtins.getFlake expects a pinned github:OWNER/REPO/REV or HTTPS tarball ?narHash= reference"
             ),
             "{reference}"
         );
@@ -240,6 +355,15 @@ fn unlocked_and_unsupported_references_never_fetch() {
         ),
         (
             r#""${plain}?narHash=md5""#,
+            Error::Unsupported("getFlake narHash"),
+        ),
+        (
+            // Nix refuses a hash that is not SRI.
+            r#""${plain}?narHash=0000000000000000000000000000000000000000000000000000000000000000""#,
+            Error::Unsupported("getFlake narHash"),
+        ),
+        (
+            r#""https://example.com/plain.tar.gz?narHash=""#,
             Error::Unsupported("getFlake narHash"),
         ),
     ] {

@@ -30,6 +30,8 @@ pub enum LockedFetch {
     /// `builtins.fetchTarball { url; sha256; }` or
     /// `builtins.fetchTree { type = "tarball"; url; narHash; }`. The URL is
     /// HTTPS and the hash a SHA-256 SRI of the unpacked tree's NAR.
+    /// `builtins.getFlake` of an HTTPS URL with a `narHash` parameter makes
+    /// the same request without its `narHash` and `dir` parameters.
     Tarball { url: String, nar_hash: String },
     /// `builtins.fetchTree { type = "file"; url; narHash; }`. The URL is
     /// HTTPS and the hash a SHA-256 SRI of a NAR holding the downloaded

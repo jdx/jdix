@@ -63,6 +63,9 @@ type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
+// The value of a field that Nix has only if a tarball's server named a
+// commit, which fetchers do not report. Even its presence is unknown.
+const MAYBE_ABSENT: &str = "rev or revCount of a builtins.getFlake tarball";
 type Env<'a> = Rc<Scope<'a>>;
 
 struct Scope<'a> {

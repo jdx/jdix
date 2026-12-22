@@ -8,7 +8,11 @@ impl<'a> Eval<'a> {
         let fields = self.ordinary_fields(set, depth)?;
         // Fields already have the same key order as attrNames.
         self.charge(fields.len() * size_of::<(super::FieldName, super::Id)>())?;
-        let values = fields.iter().map(|(_, value)| *value).collect();
+        let mut values = Vec::with_capacity(fields.len());
+        for (_, value) in fields.iter() {
+            self.certain(*value)?;
+            values.push(*value);
+        }
         Ok(self.list(values))
     }
 
@@ -29,6 +33,7 @@ impl<'a> Eval<'a> {
             self.charge(32)?;
             let fields = self.ordinary_fields(item, depth)?;
             if let Some(value) = self.lookup(&fields, &name)? {
+                self.certain(value)?;
                 values.push(value);
             }
         }
@@ -52,6 +57,7 @@ impl<'a> Eval<'a> {
             let fields = self.ordinary_fields(item, depth)?;
             for (name, value) in fields.iter() {
                 self.charge_insert(name, groups.len())?;
+                self.certain(*value)?;
                 groups
                     .entry(name.clone())
                     .or_insert_with(Vec::new)

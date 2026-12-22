@@ -1,36 +1,66 @@
-//! `builtins.getFlake` of a full GitHub commit. The tree is the root lock's
-//! or comes from the caller's fetcher, exactly as for `builtins.fetchTree`.
+//! `builtins.getFlake` of a full GitHub commit or of an HTTPS tarball with a
+//! `narHash`. A commit's tree is the root lock's or comes from the caller's
+//! fetcher, exactly as for `builtins.fetchTree`. A tarball is always fetched.
 //! The flake is then called like a locked input of the root, with its own
 //! `flake.lock` and declarations checked first.
 
 use super::closure::{LockedNode, Meta};
 use super::fetch_tree::{full_rev, https, sri, valid_name};
-use super::{Eval, Head, Id};
+use super::{Eval, Head, Id, MAYBE_ABSENT};
 use crate::bundle::TreeId;
 use crate::locked_inputs::{self, Forge, Location};
 use crate::verified::LockedFetch;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
+use std::fmt;
 
-const REFERENCE: Error =
-    Error::Unsupported("builtins.getFlake expects a pinned github:OWNER/REPO/REV reference");
+const REFERENCE: Error = Error::Unsupported(
+    "builtins.getFlake expects a pinned github:OWNER/REPO/REV or HTTPS tarball ?narHash= reference",
+);
+const NAR_HASH: Error = Error::Unsupported("getFlake narHash");
 const MISMATCH: Error = Error::Unsupported("builtins.getFlake narHash mismatch");
 const UNLOCKED_INPUTS: Error =
     Error::Unsupported("builtins.getFlake of a flake with inputs but no flake.lock");
 const INPUT: Error = Error::Unsupported(
     "builtins.getFlake of a flake with locked inputs other than GitHub commits and HTTPS files",
 );
+// A tarball's server can name a commit and a time in a `Link` header, which
+// Nix reports in place of what the archive says. Fetchers do not pass that
+// header on, so code that reads one of these fields must fail.
+const LINK_TIME: &str = "lastModified of a builtins.getFlake tarball";
 const NO_INPUTS: &str = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
 
 /// A flake reference that names one immutable tree.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Reference {
-    owner: String,
-    repo: String,
-    rev: String,
-    nar_hash: Option<String>,
+    source: Source,
     /// The flake's directory inside the tree, or empty.
     dir: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Source {
+    GitHub {
+        owner: String,
+        repo: String,
+        rev: String,
+        nar_hash: Option<String>,
+    },
+    Tarball {
+        url: String,
+        nar_hash: String,
+    },
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GitHub {
+                owner, repo, rev, ..
+            } => write!(f, "github:{owner}/{repo}/{rev}"),
+            Self::Tarball { url, .. } => f.write_str(url),
+        }
+    }
 }
 
 type Info = Vec<(&'static str, Meta)>;
@@ -68,13 +98,26 @@ impl<'a> Eval<'a> {
     fn pinned_flake(&mut self, reference: &Reference) -> Result<Id> {
         let invalid = |err| Error::Inputs(Box::new(err));
         let dir = reference.dir.as_str();
-        let (tree, info, _) = self.github_source(
-            &reference.owner,
-            &reference.repo,
-            &reference.rev,
-            reference.nar_hash.clone(),
-            MISMATCH,
-        )?;
+        let (tree, info) = match &reference.source {
+            Source::GitHub {
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            } => {
+                let (tree, info, _) =
+                    self.github_source(owner, repo, rev, nar_hash.clone(), MISMATCH)?;
+                (tree, info)
+            }
+            Source::Tarball { url, nar_hash } => {
+                let request = LockedFetch::Tarball {
+                    url: url.clone(),
+                    nar_hash: nar_hash.clone(),
+                };
+                let (tree, _) = self.locked_fetch(request, "source")?;
+                (tree, tarball_fields(nar_hash))
+            }
+        };
         let file = |name: &str| match dir {
             "" => name.to_owned(),
             dir => format!("{dir}/{name}"),
@@ -84,8 +127,8 @@ impl<'a> Eval<'a> {
         if source.file(&entry).is_err() || source.resolve(dir).ok().is_none_or(|(at, _)| at != dir)
         {
             return Err(Error::Fetch(format!(
-                "github:{}/{}/{}: '{entry}' is not a file in the tree",
-                reference.owner, reference.repo, reference.rev
+                "{}: '{entry}' is not a file in the tree",
+                reference.source
             )));
         }
         let text = match source.file(&file("flake.lock")) {
@@ -216,6 +259,17 @@ impl<'a> Eval<'a> {
     }
 }
 
+fn tarball_fields(nar_hash: &str) -> Info {
+    vec![
+        ("narHash", Meta::Text(nar_hash.to_owned())),
+        ("rev", Meta::Unknown(MAYBE_ABSENT)),
+        ("shortRev", Meta::Unknown(MAYBE_ABSENT)),
+        ("revCount", Meta::Unknown(MAYBE_ABSENT)),
+        ("lastModified", Meta::Unknown(LINK_TIME)),
+        ("lastModifiedDate", Meta::Unknown(LINK_TIME)),
+    ]
+}
+
 // The request for one locked input. Only requests that fetchTree also
 // accepts are made.
 fn input_request(pin: &locked_inputs::FetchPin) -> Result<LockedFetch> {
@@ -247,7 +301,8 @@ fn input_request(pin: &locked_inputs::FetchPin) -> Result<LockedFetch> {
 
 impl Reference {
     /// Parse `github:OWNER/REPO/REV` or `github:OWNER/REPO?rev=REV`, with
-    /// optional `dir`, `narHash` and default `host` parameters.
+    /// optional `dir`, `narHash` and default `host` parameters, or
+    /// `https://HOST/PATH?narHash=HASH` with an optional `dir`.
     fn parse(text: &str) -> Result<Self> {
         if text.len() > 4096 {
             return Err(REFERENCE);
@@ -269,6 +324,39 @@ impl Reference {
                 "cannot call 'getFlake' on unlocked flake reference '{text}'"
             ))
         };
+        // Unlike fetchTree, a reference takes only the SRI form.
+        let nar_hash = params
+            .get("narHash")
+            .map(|hash| {
+                let hash = decoded(hash).ok_or(REFERENCE)?;
+                if !hash.starts_with("sha256-") {
+                    return Err(NAR_HASH);
+                }
+                sri(&hash, "getFlake narHash")
+            })
+            .transpose();
+        let dir = params.get("dir").copied().unwrap_or_default();
+        let directory = || {
+            if dir.is_empty() || dir.split('/').all(valid_name) {
+                Ok(dir.to_owned())
+            } else {
+                Err(REFERENCE)
+            }
+        };
+        if path.starts_with("https://") && params.contains_key("narHash") {
+            // Nix sends any other parameter to the server or reports it as
+            // metadata. Neither is needed to name the tree.
+            if params.keys().any(|key| !matches!(*key, "narHash" | "dir")) {
+                return Err(REFERENCE);
+            }
+            return Ok(Self {
+                source: Source::Tarball {
+                    url: https(path.to_owned())?,
+                    nar_hash: nar_hash?.ok_or(REFERENCE)?,
+                },
+                dir: directory()?,
+            });
+        }
         let commit = |rev: &str| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit());
         let Some(path) = path.strip_prefix("github:") else {
             // Other pinned references are only unsupported.
@@ -304,20 +392,14 @@ impl Reference {
             (_, None, _) => return Err(unlocked()),
             _ => return Err(REFERENCE),
         };
-        let nar_hash = params
-            .get("narHash")
-            .map(|hash| sri(&decoded(hash).ok_or(REFERENCE)?, "getFlake narHash"))
-            .transpose()?;
-        let dir = params.get("dir").copied().unwrap_or_default();
-        if !dir.is_empty() && !dir.split('/').all(valid_name) {
-            return Err(REFERENCE);
-        }
         Ok(Self {
-            owner: owner.into(),
-            repo: repo.into(),
-            rev: rev.to_ascii_lowercase(),
-            nar_hash,
-            dir: dir.into(),
+            source: Source::GitHub {
+                owner: owner.into(),
+                repo: repo.into(),
+                rev: rev.to_ascii_lowercase(),
+                nar_hash: nar_hash?,
+            },
+            dir: directory()?,
         })
     }
 }

@@ -20,6 +20,16 @@ impl<'a> Eval<'a> {
         }
     }
 
+    /// Refuse to reveal whether a field exists when Nix may omit it.
+    pub(super) fn certain(&self, id: Id) -> Result<()> {
+        match self.heap[id] {
+            Thunk::Unsupported(feature) if feature == super::MAYBE_ABSENT => {
+                Err(Error::Unsupported(feature))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn map_attrs(&mut self, function: Id, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
         self.charge(32 * fields.len())?;
@@ -27,6 +37,7 @@ impl<'a> Eval<'a> {
         for (name, value) in fields.iter() {
             // mapAttrs defers even the callback type check until selection.
             self.charge(name.len())?;
+            self.certain(*value)?;
             let result = self.mapped_field(function, name, *value)?;
             mapped.push((name.clone(), result));
         }
@@ -95,6 +106,8 @@ impl<'a> Eval<'a> {
             self.charge(32)?;
             if let Some(other) = self.lookup(large, name)? {
                 self.charge(64 + name.len())?;
+                // The left-hand set decides which names survive.
+                self.certain(if scan_left { *id } else { other })?;
                 result.push((name.clone(), if scan_left { other } else { *id }));
             }
         }
@@ -104,8 +117,9 @@ impl<'a> Eval<'a> {
     pub(super) fn attr_names(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(arg, depth)?;
         let mut names = Vec::new();
-        for (name, _) in fields.iter() {
+        for (name, value) in fields.iter() {
             self.charge(128 + name.len())?;
+            self.certain(*value)?;
             names.push(self.push(Thunk::Done(name.to_head())));
         }
         Ok(self.list(names))

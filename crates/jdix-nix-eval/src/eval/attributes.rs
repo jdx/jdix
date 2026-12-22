@@ -64,7 +64,11 @@ impl<'a> Eval<'a> {
         }
         if let Head::Set(fields) = set {
             self.charge(1 + key.len())?;
-            return Ok(self.lookup(fields, key)?.is_some());
+            let found = self.lookup(fields, key)?;
+            if let Some(id) = found {
+                self.certain(id)?;
+            }
+            return Ok(found.is_some());
         }
         #[cfg(feature = "verified-sources")]
         if matches!(set, Head::Builtins) && self.builtin_namespace() {

@@ -27,6 +27,8 @@ pub(crate) enum Meta {
     Bool(bool),
     Int(i64),
     Text(String),
+    /// A field jdix cannot establish. Reading it fails.
+    Unknown(&'static str),
 }
 
 /// One lock node bound to an archive tree.
@@ -315,6 +317,11 @@ impl<'a> Eval<'a> {
         let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
         for (key, value) in metadata {
             let value = match value {
+                Meta::Unknown(feature) => {
+                    let id = self.push(Thunk::Unsupported(feature));
+                    info.insert(FieldName::from(*key), id);
+                    continue;
+                }
                 Meta::Bool(b) => Head::Bool(*b),
                 Meta::Int(n) => Head::Int(*n),
                 Meta::Text(text) => {
