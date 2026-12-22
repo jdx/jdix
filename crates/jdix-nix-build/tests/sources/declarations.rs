@@ -138,7 +138,7 @@ fn file_and_text_limits_are_shared_by_the_root_and_selected_trees() {
 }
 
 #[test]
-fn rejects_mismatched_root_declarations_and_source_only_flags() {
+fn rejects_mismatched_root_declarations_and_follows_the_locked_flag() {
     let nar = archive(&library());
     let mut lock = lock(PIN);
     let raw = lock.to_string();
@@ -148,9 +148,11 @@ fn rejects_mismatched_root_declarations_and_source_only_flags() {
     assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
     lock["nodes"]["child"]["flake"] = json!(false);
     let raw = lock.to_string();
+    assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
+    // Nix keeps a source-only pin even if the root declares a flake.
     root.insert("flake.nix".into(), ROOT.into());
     let pin = LockedFlakeBundle::digest(&root).unwrap();
-    assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
+    bind(&raw, &nar).check_declarations(&root, pin).unwrap();
 }
 
 #[test]
