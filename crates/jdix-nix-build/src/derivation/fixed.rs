@@ -682,6 +682,13 @@ impl Fixed {
         self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
     }
 
+    /// Whether it reads a lockfile from a `src` before it can download.
+    pub(super) fn reads_src(&self) -> bool {
+        self.recipe
+            .as_ref()
+            .is_ok_and(|recipe| !recipe.kind.sources().is_empty())
+    }
+
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
     /// it has a URL to download once its bound mirrors list is expanded.
     /// `has_local_output` reports whether an `Input::Output` producer exists in

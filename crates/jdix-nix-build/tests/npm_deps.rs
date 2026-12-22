@@ -680,3 +680,96 @@ fn graph_skips_a_sibling_whose_src_is_missing() {
         .unwrap();
     assert_eq!(outputs["out"].object.store_path, output(&files));
 }
+
+#[test]
+fn graph_prefers_a_direct_fetcher_to_a_lockfile_reader() {
+    let files = expected();
+    let npm = "00000000000000000000000000000000-app-npm-deps.drv";
+    let mut archive = deps(&files, &format!("{STORE}{SRC}"), json!({}));
+    archive["env"] = json!({ "out": output(&files) });
+    archive["structuredAttrs"] = json!({
+        "urls": ["https://example.invalid/cache.tar.gz"],
+        "downloadToTemp": true,
+        "postFetch": FETCHZIP_POST_FETCH,
+        "outputHashMode": "recursive",
+    });
+    let doc = serde_json::to_vec(&json!({
+        "version": 4,
+        "derivations": {
+            npm: deps(&files, &format!("{STORE}{SRC}"), json!({})),
+            DEPS_DRV: archive,
+        },
+    }))
+    .unwrap();
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&[("package-lock.json", &lock())]);
+    let graph = BuildGraph::from_json(&doc, npm, &dirs.builds, &inputs).unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [DEPS_DRV]);
+}
+
+#[test]
+fn the_binary_cache_does_not_need_the_src() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let files = expected();
+    let out = output(&files);
+    let nar = nar_from_files(files.iter().map(|(p, b)| (p.as_str(), b.as_slice(), false))).unwrap();
+    let hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
+    let size = nar.len();
+    let signer = SigningKey::from_bytes(&[9; 32]);
+    let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
+    let sig = signer.sign(format!("1;{out};{hash};{size};").as_bytes());
+    let narinfo = format!(
+        "StorePath: {out}\nURL: nar/{}.nar\nCompression: none\nFileHash: {hash}\n\
+         FileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: test-1:{}\n",
+        &hash[7..],
+        BASE64_STANDARD.encode(sig.to_bytes())
+    );
+    let client = Client::new(&format!("test-1:{public}")).unwrap();
+
+    // Neither the source, nor a derivation that would make it, is staged.
+    let missing = "99999999999999999999999999999999-missing.drv";
+    let edge = json!({ missing: { "outputs": ["out"], "dynamicOutputs": {} } });
+    let source = format!("{STORE}{SRC}");
+    let output = "/nix/store/99999999999999999999999999999999-missing";
+    for (src, drvs, reason) in [
+        (
+            &*source,
+            json!({}),
+            format!("missing npm-deps src {source}"),
+        ),
+        (output, edge, "requires src among the inputs".to_owned()),
+    ] {
+        let drv = deps(&files, src, drvs);
+        let doc = json!({ "version": 4, "derivations": { DEPS_DRV: drv } });
+        let dirs = Dirs::new();
+        let graph = BuildGraph::from_json(
+            &serde_json::to_vec(&doc).unwrap(),
+            DEPS_DRV,
+            &dirs.builds,
+            &StoreInputs::default(),
+        )
+        .unwrap();
+        let error = graph
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(no_download)
+                    .with_binary_cache(&client, |_: &str| -> io::Result<&'static [u8]> {
+                        Err(io::ErrorKind::NotFound.into())
+                    }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(&reason), "{error}");
+        let outputs = graph
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(no_download).with_binary_cache(&client, |key: &str| {
+                    Ok(Cursor::new(match key.ends_with(".narinfo") {
+                        true => narinfo.clone().into_bytes(),
+                        false => nar.clone(),
+                    }))
+                }),
+            )
+            .unwrap();
+        assert_eq!(outputs["out"].object.store_path, out);
+    }
+}
