@@ -1274,3 +1274,27 @@ fn fetchzip_counts_and_keeps_only_the_entries_it_lists() {
         assert!(error.to_string().contains("exactly one top-level entry"));
     }
 }
+
+#[test]
+fn old_fetchzip_scripts_refuse_names_that_echo_takes_as_options() {
+    for (name, option) in [
+        ("-n", true),
+        ("-neE", true),
+        ("-", false),
+        ("-nx", false),
+        ("n", false),
+    ] {
+        let archive = gzip(|t| raw(t, &format!("{name}/f"), EntryType::Regular, 0o644, b"x"));
+        let (_, hash) = nar_from_unpinned_tarball(&archive, TarballLimits::default()).unwrap();
+        for skip_hidden in [false, true] {
+            let zip = false;
+            let result =
+                Fetchzip { zip, skip_hidden }.unpack(&archive, &hash, TarballLimits::default());
+            if option && skip_hidden {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}

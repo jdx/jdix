@@ -107,7 +107,12 @@ pub struct Fetchzip {
     pub zip: bool,
     /// Leave out top-level entries whose name starts with a dot. Before
     /// December 2022, `fetchzip` listed the archive with `ls` and `echo *`,
-    /// which do not show them.
+    /// which do not show them. They still count toward [TarballLimits], which
+    /// bounds the work of reading an archive.
+    ///
+    /// A lone entry whose name `echo` takes as an option, such as `-n`, is
+    /// refused as [io::ErrorKind::Unsupported]. The script then moves the
+    /// whole directory instead of that entry.
     pub skip_hidden: bool,
 }
 
@@ -131,6 +136,12 @@ impl Fetchzip {
         if tree.root.len() != 1 {
             return Err(invalid("fetchzip requires exactly one top-level entry"));
         }
+        if self.skip_hidden && tree.root.keys().any(|name| is_echo_option(name)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the fetchzip script reads the top-level name as an option of echo",
+            ));
+        }
         let (nar, top_level, last_modified) = tree.finish()?;
         Ok(TarballNar {
             archive: limits.verify_nar(nar, nar_hash)?,
@@ -138,6 +149,12 @@ impl Fetchzip {
             last_modified,
         })
     }
+}
+
+/// Whether bash's `echo` takes a word as options instead of printing it.
+fn is_echo_option(word: &[u8]) -> bool {
+    word.strip_prefix(b"-")
+        .is_some_and(|flags| !flags.is_empty() && flags.iter().all(|flag| b"neE".contains(flag)))
 }
 
 fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, u64)> {
