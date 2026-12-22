@@ -90,6 +90,10 @@ pub struct StorePlan {
     /// Every output name and its store base name.
     pub(crate) outputs: BTreeMap<String, String>,
     pub(crate) builder: String,
+    /// The derivation is for i686-linux: like Nix, run its builder with the
+    /// 32-bit personality, under which `uname -m` prints `i686`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) linux32: bool,
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
     /// Structured attributes or ordinary `passAsFile` values and reference
@@ -683,6 +687,7 @@ impl StorePlan {
             outputs: owned,
             // Nix resolves placeholders everywhere but in the program it runs.
             builder: drv.builder.clone(),
+            linux32: drv.system == crate::derivation::LINUX32,
             args: drv
                 .args
                 .iter()
@@ -811,6 +816,10 @@ impl StorePlan {
 
     pub(crate) fn execute_built(mut self) -> Result<Built, BuildError> {
         check_sandbox()?;
+        #[cfg(target_os = "linux")]
+        if self.linux32 {
+            crate::sandbox::check_linux32()?;
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
