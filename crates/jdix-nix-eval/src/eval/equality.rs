@@ -1,5 +1,6 @@
 use super::{Eval, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
+use std::rc::Rc;
 
 fn comparable_by_identity(value: &Head<'_>) -> bool {
     !matches!(
@@ -91,7 +92,62 @@ impl<'a> Eval<'a> {
                 }
                 Ok(a.len() < b.len())
             }
+            (Head::Path(a), Head::Path(b)) => self.path_less(&a, &b),
+            #[cfg(feature = "verified-sources")]
+            (left @ (Head::LexicalPath(..) | Head::Path(_)), Head::LexicalPath(b, _)) => {
+                let left = self.path_text(&left)?;
+                self.charge(left.len().min(b.len()))?;
+                Ok(left.as_bytes() < b.as_bytes())
+            }
+            #[cfg(feature = "verified-sources")]
+            (Head::LexicalPath(a, _), right @ Head::Path(_)) => {
+                let right = self.path_text(&right)?;
+                self.charge(a.len().min(right.len()))?;
+                Ok(a.as_bytes() < right.as_bytes())
+            }
             _ => Err(Error::Type("orderable operands of compatible types")),
+        }
+    }
+
+    // Nix orders paths by the bytes of their absolute text, not one component
+    // at a time: ./a-b sorts before ./a/b. Two paths in one tree share its
+    // root, so their relative names decide without exposing its identity.
+    fn path_less(
+        &mut self,
+        left: &Rc<crate::bundle::SourcePath>,
+        right: &Rc<crate::bundle::SourcePath>,
+    ) -> Result<bool> {
+        self.charge(128 + left.target_len() + right.target_len())?;
+        let (left_tree, a) = left.target();
+        let (right_tree, b) = right.target();
+        if left_tree == right_tree {
+            return Ok(a < b);
+        }
+        #[cfg(feature = "verified-sources")]
+        if self.path_mode() {
+            let a = self.path_text(&Head::Path(left.clone()))?;
+            let b = self.path_text(&Head::Path(right.clone()))?;
+            return Ok(a < b);
+        }
+        Err(Error::Unsupported("cross-tree path ordering"))
+    }
+
+    /// The absolute text of a path, as `toString` gives it.
+    #[cfg(feature = "verified-sources")]
+    fn path_text(&mut self, path: &Head<'a>) -> Result<Rc<str>> {
+        match path {
+            Head::LexicalPath(text, _) => Ok(text.clone()),
+            Head::Path(path) => {
+                let (tree, relative) = path.target();
+                let root = self.source_root(tree)?;
+                self.charge(128 + root.len() + relative.len())?;
+                Ok(if relative.is_empty() {
+                    root.into()
+                } else {
+                    format!("{root}/{relative}").into()
+                })
+            }
+            _ => Err(Error::Type("path")),
         }
     }
 
@@ -148,7 +204,7 @@ impl<'a> Eval<'a> {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
-                if std::rc::Rc::ptr_eq(&a, &b) && self.cached_fields_equal(&a)? {
+                if Rc::ptr_eq(&a, &b) && self.cached_fields_equal(&a)? {
                     return Ok(true);
                 }
                 let left = self.identifier_order(&a)?;
@@ -193,7 +249,14 @@ impl<'a> Eval<'a> {
                 let (left_tree, left) = a.target();
                 let (right_tree, right) = b.target();
                 // Distinct bundle slots can represent the same Nix store path.
+                // Verified sources know theirs, so the text decides.
                 if left_tree != right_tree {
+                    #[cfg(feature = "verified-sources")]
+                    if self.path_mode() {
+                        let left = self.path_text(&Head::Path(a))?;
+                        let right = self.path_text(&Head::Path(b))?;
+                        return Ok(left == right);
+                    }
                     return Err(Error::Unsupported("cross-tree path comparison"));
                 }
                 Ok(left == right)
