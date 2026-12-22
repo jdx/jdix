@@ -363,7 +363,8 @@ that the link still exists and still points into the store.
 | `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
 | `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. A `narHash` query parameter is the pin. |
 | `nixpkgs` and other registry names | Only `nixpkgs`, built in as `github:NixOS/nixpkgs/nixpkgs-unstable`. jdix does not download the global registry. Any other name fails with `error: jdix does not support flake registry lookups yet: '<name>'`. |
-| `gitlab:`, `sourcehut:`, `hg+`, `file+`, `flake:` with a custom registry | Refused with the `does not support` error. |
+| `file:///dev/null`, `file:/dev/null`, with or without `file+` | A lock input that is always one empty file. Nothing opens the path. |
+| `gitlab:`, `sourcehut:`, `hg+`, any other local `file+` URL, `flake:` with a custom registry | Refused with the `does not support` error. |
 | `<ref>#<attr>`, `<ref>#<attr>^<outputs>` | Attribute paths with `^out,dev` and `^*` selectors. |
 | `/nix/store/<hash>-<name>` (an installable that is a store path) | Accepted by `build`, `path-info`, `shell` and `run` when the object is in jdix's store. |
 

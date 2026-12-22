@@ -12,6 +12,15 @@ const ARCHIVE_EXTENSIONS: [&str; 7] = [
     ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
 ];
 
+/// The null device as a file input: the two spellings Nix 2.36 keeps as they
+/// are. Match them literally. The input is always one empty file, so nothing
+/// opens the path.
+const NULL_DEVICE: [&str; 2] = ["file:///dev/null", "file:/dev/null"];
+
+pub(super) fn is_null_device(url: &str) -> bool {
+    NULL_DEVICE.contains(&url)
+}
+
 fn invalid(reference: &str, reason: &str) -> BuildError {
     BuildError::Invalid(format!(
         "flake reference '{}': {reason}",
@@ -152,6 +161,16 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
                 _ => return Err(unsupported(reference, &format!("parameter '{key}'"))),
             };
             insert_once(reference, &mut attrs, key, value)?;
+        }
+        return Ok(attrs);
+    }
+    if is_null_device(base.strip_prefix("file+").unwrap_or(base)) {
+        let url = reference.strip_prefix("file+").unwrap_or(reference);
+        attrs.insert("type".into(), "file".into());
+        pinned_url(reference, url, &mut attrs)?;
+        // Only the pin may follow the path.
+        if !attrs["url"].as_str().is_some_and(is_null_device) {
+            return Err(unsupported(reference, "null device parameters"));
         }
         return Ok(attrs);
     }
@@ -546,6 +565,39 @@ mod tests {
             assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{url}");
         }
         assert!(parse("https://example.com/a.tar.gz?narHash=x&narHash=y").is_err());
+    }
+
+    #[test]
+    fn the_null_device_is_the_only_local_file() {
+        for url in ["file:///dev/null", "file:/dev/null"] {
+            for (query, expected) in [
+                ("", json!({"type": "file", "url": url})),
+                (
+                    "?narHash=sha256-AAAA%2BA%3D%3D",
+                    json!({"narHash": "sha256-AAAA+A==", "type": "file", "url": url}),
+                ),
+            ] {
+                for prefix in ["", "file+"] {
+                    let reference = format!("{prefix}{url}{query}");
+                    let parsed = parse(&reference).unwrap();
+                    assert_eq!(parsed, attrs(expected.clone()), "{reference}");
+                    assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{reference}");
+                }
+            }
+        }
+        for url in [
+            "file:///dev/null?x=1",
+            "file:///dev/null/",
+            "file:///dev/./null",
+            "file://localhost/dev/null",
+            "file:///etc/hostname",
+            "file:dev/null",
+            "tarball+file:///dev/null",
+        ] {
+            for prefix in ["", "file+"] {
+                assert!(parse(&format!("{prefix}{url}")).is_err(), "{prefix}{url}");
+            }
+        }
     }
 
     #[test]
