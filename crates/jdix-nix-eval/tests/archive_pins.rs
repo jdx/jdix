@@ -166,6 +166,128 @@ fn flakehub_releases_match_their_declared_version_range() {
     ));
 }
 
+// Nix 2.36.0 reads a plain URL as a tarball if its path names an archive.
+// For any other path the declared flag chooses a tarball or a file, so
+// changing it there selects another source and needs a new lock.
+#[test]
+fn the_declared_flake_flag_selects_the_type_of_a_plain_url() {
+    let raw = format!("https://raw.githubusercontent.com/demo/repo/{REV}/data.json");
+    let range = "https://flakehub.com/f/ipetkov/crane/0";
+    let crane = "https://api.flakehub.com/f/pinned/ipetkov/crane/0.24.0/01a024fa-8efd-7f73-ab14-d020d0f08bde/source.tar.gz";
+    let release = json!({"type":"tarball","url":crane,"narHash":HASH,"lastModified":0,"rev":REV,"revCount":69});
+    let tarball =
+        |url: &str, locked: Value| json!({"original":{"type":"tarball","url":url},"locked":locked});
+    let archive = tarball(URL, json!({"type":"tarball","url":URL,"narHash":HASH}));
+    let named = format!("{range}.tar.gz");
+    let file = json!({"flake":false,"original":{"type":"file","url":raw},"locked":{"type":"file","url":raw,"narHash":HASH}});
+    let accepts = |mut node: Value, url: &str, declared: &str, locked: bool| {
+        if !locked {
+            node["flake"] = json!(false);
+        }
+        let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"data":"src"}},"src":node}});
+        let flake = format!(
+            r#"{{ inputs.data = {{ url = "{url}"; {declared} }}; outputs = {{ self, data }}: {{}}; }}"#
+        );
+        reconcile(&flake, &lock.to_string()).is_ok()
+    };
+    for (declared, is_flake) in [
+        ("", true),
+        ("flake = true;", true),
+        ("flake = false;", false),
+    ] {
+        for locked in [true, false] {
+            assert!(accepts(archive.clone(), URL, declared, locked));
+            let node = tarball(&named, release.clone());
+            assert!(accepts(node, &named, declared, locked));
+            let node = tarball(range, release.clone());
+            assert_eq!(accepts(node, range, declared, locked), is_flake);
+        }
+        assert_eq!(accepts(file.clone(), &raw, declared, false), !is_flake);
+        // An explicit scheme leaves the flag nothing to choose.
+        let explicit = format!("file+{raw}");
+        assert!(accepts(file.clone(), &explicit, declared, false));
+        // A query is not part of the path. The lock would have to record it,
+        // and neither type may stand in for the other.
+        for query in ["?dir=sub", "?a=b.tar.gz", "?a=b.json"] {
+            for locked in [true, false] {
+                let queried = format!("{URL}{query}");
+                assert!(!accepts(archive.clone(), &queried, declared, locked));
+                let mut node = file.clone();
+                node["original"]["url"] = json!(queried);
+                node["locked"]["url"] = json!(queried);
+                // The fixture is locked with `flake = false`. Cover a file
+                // locked as a flake too, with the flag omitted or spelled out.
+                assert!(!accepts(node.clone(), &queried, declared, locked));
+                for flag in [None, Some(true)] {
+                    match flag {
+                        Some(flag) => node["flake"] = json!(flag),
+                        None => drop(node.as_object_mut().unwrap().remove("flake")),
+                    }
+                    assert!(!accepts(node.clone(), &queried, declared, true));
+                }
+            }
+            let queried = format!("{raw}{query}");
+            assert!(!accepts(file.clone(), &queried, declared, false));
+        }
+    }
+}
+
+#[test]
+fn flakehub_ranges_compare_decoded_operators() {
+    // Nix locks keep the spelling of the declaration that created them, and
+    // Nix reads `*` and `%2A` as the same declaration.
+    let pinned = format!(
+        "https://api.flakehub.com/f/pinned/org/lib/0.1.16%2Brev-{REV}/019550c8-7792-7766-8dd2-80fad5595f70/source.tar.gz"
+    );
+    let matches = |declared: &str, original: &str| {
+        let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"lib":"src"}},"src":{
+            "original":{"type":"tarball","url":format!("https://flakehub.com/f/{original}")},
+            "locked":{"type":"tarball","url":pinned,"narHash":HASH,"lastModified":0,"rev":REV,"revCount":69}}}});
+        let flake = format!(
+            r#"{{ inputs.lib.url = "https://flakehub.com/f/{declared}"; outputs = {{ self, lib }}: {{}}; }}"#
+        );
+        reconcile(&flake, &lock.to_string()).is_ok()
+    };
+    for (declared, original) in [
+        ("org/lib/*", "org/lib/%2A"),
+        ("org/lib/%2A", "org/lib/%2A"),
+        ("org/lib/%2a", "org/lib/*"),
+        ("org/lib/0.1.*.tar.gz", "org/lib/0.1.%2A.tar.gz"),
+        ("org/lib/~0.1", "org/lib/%7E0.1"),
+        ("org/lib/=0.1.16", "org/lib/%3D0.1.16"),
+        ("org/lib/0.1.16+x", "org/lib/0.1.16%2Bx"),
+        ("org/lib/%5E0.1", "org/lib/%5e0.1"),
+    ] {
+        assert!(matches(declared, original), "{declared} {original}");
+    }
+    for (declared, original) in [
+        // Another range, project or organization.
+        ("org/lib/0.1", "org/lib/%2A"),
+        ("org/lib/0.1.*", "org/lib/%2A"),
+        ("org/lib/*", "org/lib/%2A.tar.gz"),
+        ("org/lib/%7E0.1", "org/lib/%3D0.1"),
+        ("org/other/*", "org/lib/%2A"),
+        ("other/lib/*", "org/lib/%2A"),
+        ("org/other/%2A", "org/other/%2A"),
+        ("other/lib/%2A", "other/lib/%2A"),
+        // Nix does not read a literal caret as an encoded one.
+        ("org/lib/^0.1", "org/lib/%5E0.1"),
+        ("org/lib/%5E0.1", "org/lib/^0.1"),
+        // Encoded separators, dots, escapes and incomplete escapes.
+        ("org/lib/0%2F1", "org/lib/0%2F1"),
+        ("org/lib/%2E%2E", "org/lib/%2E%2E"),
+        ("org/lib/0%3Fx", "org/lib/0%3Fx"),
+        ("org/lib/%252A", "org/lib/%252A"),
+        ("org/lib/%2", "org/lib/%2"),
+        ("org/lib/%", "org/lib/%"),
+        ("org/lib/%é", "org/lib/%é"),
+        ("org/lib%2A", "org/lib%2A"),
+        ("org%2Flib/*", "org/lib/*"),
+    ] {
+        assert!(!matches(declared, original), "{declared} {original}");
+    }
+}
+
 #[test]
 fn github_archives_allow_omitted_last_modified() {
     let original = json!({"type":"tarball","url":URL});
@@ -541,4 +663,53 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
     let mut as_flake = lock(URL);
     as_flake["nodes"]["src"]["flake"] = json!(true);
     assert!(reconcile(&flake(URL, ""), &as_flake.to_string()).is_err());
+}
+
+#[test]
+fn a_declared_type_and_url_must_both_equal_the_original() {
+    let file = format!("https://raw.githubusercontent.com/demo/repo/{REV}/nested/data.json");
+    for (kind, url, other_kind) in [("file", file.as_str(), "tarball"), ("tarball", URL, "file")] {
+        let text = json!({
+            "version": 7,
+            "root": "root",
+            "nodes": {
+                "root": { "inputs": { "data": "src" } },
+                "src": {
+                    "flake": false,
+                    "original": { "type": kind, "url": url },
+                    "locked": { "type": kind, "url": url, "narHash": HASH }
+                }
+            }
+        })
+        .to_string();
+        let check = |fields: &str| {
+            reconcile(
+                &format!("{{ inputs.data = {{ {fields} }}; outputs = {{ self, data }}: {{ }}; }}"),
+                &text,
+            )
+        };
+        let expected = check(&format!(r#"url = "{url}"; flake = false;"#)).unwrap();
+        for fields in [
+            format!(r#"type = "{kind}"; url = "{url}"; flake = false;"#),
+            format!(r#"flake = false; url = "{url}"; type = "{kind}";"#),
+        ] {
+            assert_eq!(check(&fields).unwrap(), expected, "{fields}");
+        }
+        for fields in [
+            format!(r#"type = "{other_kind}"; url = "{url}"; flake = false;"#),
+            format!(r#"type = "git"; url = "{url}"; flake = false;"#),
+            format!(r#"type = "path"; url = "{url}"; flake = false;"#),
+            format!(r#"type = ""; url = "{url}"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{kind}+{url}"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}?x=1"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "file:///etc/passwd"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}"; narHash = "{HASH}"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}"; name = "data"; flake = false;"#),
+            format!(r#"type = "{kind}"; url = "{url}"; follows = "data"; flake = false;"#),
+            format!(r#"type = throw "x"; url = "{url}"; flake = false;"#),
+            format!(r#"type = "{kind}"; flake = false;"#),
+        ] {
+            assert!(check(&fields).is_err(), "{fields}");
+        }
+    }
 }

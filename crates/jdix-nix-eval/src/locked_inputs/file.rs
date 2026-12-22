@@ -39,6 +39,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     }
     Ok(Source {
         forge,
+        host: None,
         owner: owner.into(),
         repo: repo_path.into(),
         rev: String::new(),
