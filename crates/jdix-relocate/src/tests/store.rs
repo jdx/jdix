@@ -60,11 +60,16 @@ fn scripts_know_the_renamed_store_directory() {
         "perl -pe 's|\\Q/nix/store\\E/x|/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-|' \n",
         "NIX_STORE=/nix/store\n",
         "case $1 in /nix/store) ;; esac\n",
+        "grep \"^/nix/store\" '/nix/store' file:///nix/store\n",
+        "echo \"to \\\"/nix/store\\\"\" '\"/nix/store\"'\n",
+        "re.compile(r\"/nix/store/x\") + b'/nix/store'\n",
     );
     // Other directories, each on its own line.
     let others = concat!(
         "$out/nix/store/x ${root}/nix/store $(pwd)/nix/store ./nix/store\n",
         "/nix/store-backup /nix/store.old /nix/stores\n",
+        "\"$out\"/nix/store/x '/mnt'/nix/store \"${out}\"/nix/store\n",
+        "r\"$out\"/nix/store ~/nix/store @out@/nix/store\n",
     );
     let write = |name: &str, text: &[u8]| fs::write(bin.join(name), text).unwrap();
     write("script", format!("{script}{others}").as_bytes());

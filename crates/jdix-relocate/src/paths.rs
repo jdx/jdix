@@ -113,6 +113,24 @@ pub(crate) fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
 }
 
+/// Whether a path that follows `b` in a script continues the word before it.
+fn continues_path(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"+-._})~@".contains(&b)
+}
+
+/// Whether a `quote` after `before` ends a string that started on its line.
+fn closes_quote(before: &[u8], quote: u8) -> bool {
+    let mut open = false;
+    let mut escaped = false;
+    for &b in before.rsplit(|&b| b == b'\n').next().unwrap_or_default() {
+        if b == quote && !escaped {
+            open = !open;
+        }
+        escaped = b == b'\\' && !escaped;
+    }
+    open
+}
+
 fn is_store_object_name(name: &str) -> bool {
     let Some((hash, rest)) = name.split_once('-') else {
         return false;
@@ -476,9 +494,10 @@ impl Paths {
     /// the arguments of a build name the renamed directory. Returns whether
     /// anything changed. Only for a store rename, after [Self::rewrite].
     ///
-    /// `$out/nix/store`, `${root}/nix/store` and `/nix/store-backup` name
-    /// other directories. The letter of an escape such as Perl's `\Q` is not
-    /// part of a path.
+    /// `$out/nix/store`, `"$out"/nix/store`, `${root}/nix/store` and
+    /// `/nix/store-backup` name other directories. The letter of an escape
+    /// such as Perl's `\Q` is not part of a path, nor is the prefix of a
+    /// Python string such as `r"/nix/store"`.
     pub(super) fn rename_mentions(&self, bytes: &mut [u8]) -> bool {
         let Some(store) = &self.store else {
             return false;
@@ -493,7 +512,10 @@ impl Paths {
             offset = end;
             let continues = match bytes[..start] {
                 [.., b'\\', _] => false,
-                [.., before] => before.is_ascii_alphanumeric() || b"+-._})".contains(&before),
+                [.., last, quote @ (b'"' | b'\'')] => {
+                    continues_path(last) && closes_quote(&bytes[..start - 1], quote)
+                }
+                [.., last] => continues_path(last),
                 [] => false,
             };
             if continues || bytes.get(end).is_some_and(|&b| name_byte(b)) {
