@@ -10,7 +10,7 @@
 
 use super::{STORE, check_name};
 
-/// Largest patch buffered in memory for normalization.
+/// Largest patch buffered in memory, both as downloaded and as normalized.
 pub(super) const MAX_PATCH: u64 = 64 << 20;
 
 /// One piece of a `fetchpatch` script: fixed text, or a value that nixpkgs
@@ -555,6 +555,17 @@ impl FetchPatch {
                 continue;
             }
 
+            // `extraPrefix` is repeated in every header, so the result can be
+            // much larger than the download.
+            let hunks: usize = sec
+                .hunks
+                .iter()
+                .map(|hunk| hunk.header.len() + hunk.lines.iter().map(|l| l.len()).sum::<usize>())
+                .sum();
+            let section = old_path.len() + new_path.len() + "--- \n+++ \n".len() + hunks;
+            if (out.len() + section) as u64 > MAX_PATCH {
+                return Err("normalized patch exceeds 64 MiB".into());
+            }
             out.extend_from_slice(b"--- ");
             out.extend_from_slice(&old_path);
             out.push(b'\n');
@@ -1391,6 +1402,26 @@ mod tests {
         for argument in ["a b/", "$(id)/", "'a'/", "a;b/", "*/"] {
             assert_eq!(prefix(argument), None, "{argument}");
         }
+    }
+
+    #[test]
+    fn a_long_prefix_cannot_grow_the_patch_past_the_limit() {
+        let raw = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n".repeat(33);
+        let normalize = |prefix: usize| {
+            FetchPatch {
+                relative: None,
+                strip_len: 1,
+                extra_prefix: Some("p".repeat(prefix)),
+                excludes: Vec::new(),
+                includes: Vec::new(),
+            }
+            .normalize(raw.as_bytes())
+        };
+        assert!(normalize(1 << 10).is_ok());
+        assert_eq!(
+            normalize(1 << 20).unwrap_err(),
+            "normalized patch exceeds 64 MiB"
+        );
     }
 
     #[test]
