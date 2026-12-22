@@ -126,6 +126,46 @@ fn absolute_option_paths_are_lexical_and_cannot_open_files() {
     assert!(result.drv_path.ends_with("-lexical.drv"));
 }
 
+// Stock Nix 2.36.0. `unsafeDiscardStringContext` copies a path to coerce it,
+// and its text still names that copy. opam-nix calls it with `./.` and then
+// copies the path the text spells.
+#[test]
+fn text_of_a_path_coerced_without_context_names_its_copy() {
+    let test = |expr: &str| {
+        let flake = FLAKE.replace("name = nested.name;", &format!("name = {expr};"));
+        plan(&flake, NESTED)
+    };
+    let result = test(
+        r#"let
+        discard = builtins.unsafeDiscardStringContext;
+        named = path: name: "${builtins.path { inherit path name; }}";
+        root = /. + discard ./.;
+        set = /. + discard { outPath = ./.; };
+        dir = /. + discard ./dev;
+      in if toString root == "${./.}" && toString dir == "${./dev}"
+          && discard ./. == "${./.}" && !(builtins.hasContext (discard ./.))
+          && "${root}" == named ./. (baseNameOf (toString root))
+          && "${set}" == "${root}"
+          && "${dir}" == named ./dev (baseNameOf (toString dir))
+          && "${root + "/dev"}" == "${./dev}"
+          && builtins.attrNames (builtins.readDir root)
+            == builtins.attrNames (builtins.readDir ./.)
+          && import (dir + "/name.nix") == "flattened-root"
+          && builtins.readFile (discard ./dev + "/name.nix")
+            == builtins.readFile ./dev/name.nix
+          && !(builtins.pathExists (root + "/missing"))
+          then "copied" else throw "incorrect path""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-copied.drv"));
+    for expr in [
+        r#""${/. + (builtins.unsafeDiscardStringContext ./. + "-other")}""#,
+        r#""${/. + (builtins.unsafeDiscardStringContext ./dev + "/../name.nix")}""#,
+    ] {
+        assert!(test(expr).is_err(), "{expr}");
+    }
+}
+
 #[test]
 fn typed_ancestors_join_lexically_as_in_nix_2_36() {
     // dirOf of an archive root keeps that root as its origin here. Joins
