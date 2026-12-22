@@ -270,8 +270,9 @@ pub(super) struct Audit {
     pub nar_sha256: [u8; 32],
     pub nar_size: u64,
     pub references: BTreeSet<String>,
-    /// Store paths in the output that name no input or output. Like Nix,
-    /// these are text, never references, so they never enter a closure.
+    /// Store paths in the output that name no input or output, so they never
+    /// enter a closure. One with a candidate's hash part still puts that
+    /// candidate in [Self::references], as in Nix.
     pub dangling: BTreeSet<String>,
 }
 
@@ -475,6 +476,46 @@ fn normalize_mtime(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether there is anything at `path`. A link is not followed.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn exists(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result.map(|_| true),
+    }
+}
+
+/// Give this user access to everything in the tree at `path`: search, read
+/// and write on directories, read on files. A builder may leave neither, as
+/// `cp -r` of a store path does, but moving a directory needs write access to
+/// it, and the audit reads every file. Links are never followed. Nothing else
+/// may change the tree meanwhile: its builder must be gone or locked out.
+#[cfg(unix)]
+pub(crate) fn open_up(path: &Path, depth: usize) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if depth > 256 {
+        return Err(std::io::Error::other("output nested too deeply to open up"));
+    }
+    let meta = path.symlink_metadata()?;
+    let mode = meta.permissions().mode();
+    if meta.is_dir() {
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))?;
+        }
+        // Close each listing before descending, so a deep tree doesn't hold
+        // a descriptor per level.
+        let paths = fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for path in paths {
+            open_up(&path, depth + 1)?;
+        }
+    } else if meta.is_file() && mode & 0o400 == 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o400) & 0o7777))?;
+    }
+    Ok(())
+}
+
 /// Make regular files read-only, executable for everyone exactly when the
 /// owner could execute them, and reset modification times of files,
 /// directories and symlinks to one second after the Unix epoch, as Nix does
@@ -540,11 +581,45 @@ pub(crate) fn nar_size(root: &Path) -> Result<u64, BuildError> {
 }
 
 pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<(), BuildError> {
-    fn string<W: std::io::Write>(hash: &mut W, bytes: &[u8]) -> std::io::Result<()> {
-        hash.write_all(&(bytes.len() as u64).to_le_bytes())?;
-        hash.write_all(bytes)?;
-        hash.write_all(&[0; 8][..(8 - bytes.len() % 8) % 8])
+    struct Plain<'a, W>(&'a mut W);
+    impl<W: std::io::Write> std::io::Write for Plain<'_, W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
     }
+    impl<W: std::io::Write> NarSink for Plain<'_, W> {}
+    nar_walk(root, &mut Plain(hash))
+}
+
+/// Receives a NAR in order, and can see which bytes are a link's target or
+/// a file's contents.
+pub(crate) trait NarSink: std::io::Write + Sized {
+    /// The target of a symlink `depth` components below the root.
+    fn link(&mut self, target: &[u8], _depth: usize) -> std::io::Result<()> {
+        nar_string(self, target)
+    }
+
+    /// The contents of a regular file, without their length and padding.
+    /// Returns the number of bytes copied.
+    fn contents(&mut self, file: &mut File) -> std::io::Result<u64> {
+        std::io::copy(file, self)
+    }
+}
+
+/// A length-prefixed, zero-padded NAR string.
+pub(crate) fn nar_string<W: std::io::Write>(hash: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    hash.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    hash.write_all(bytes)?;
+    hash.write_all(&[0; 8][..(8 - bytes.len() % 8) % 8])
+}
+
+/// Serialize an object as a NAR, under the same rules as [nar_digest].
+pub(crate) fn nar_walk<W: NarSink>(root: &Path, hash: &mut W) -> Result<(), BuildError> {
+    use nar_string as string;
     string(hash, b"nix-archive-1")?;
     // Directory entries are closed after their children.
     enum Step {
@@ -604,7 +679,7 @@ pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<
             }
             string(hash, b"contents")?;
             hash.write_all(&meta.len().to_le_bytes())?;
-            let copied = std::io::copy(&mut File::open(&path)?, hash)?;
+            let copied = hash.contents(&mut File::open(&path)?)?;
             if copied != meta.len() {
                 return Err(invalid());
             }
@@ -612,7 +687,7 @@ pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<
         } else if meta.is_symlink() {
             string(hash, b"symlink")?;
             string(hash, b"target")?;
-            string(hash, fs::read_link(&path)?.as_os_str().as_encoded_bytes())?;
+            hash.link(fs::read_link(&path)?.as_os_str().as_encoded_bytes(), depth)?;
         } else {
             return Err(invalid());
         }
@@ -641,8 +716,8 @@ impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
 /// Serialize an unrelocated output as a NAR. Returns its SHA-256 and the
 /// candidate store paths whose hash parts occur in it. The root must be a
 /// regular file, directory or symlink and every file mode canonical. Special files,
-/// links leaving the output or the candidates and complete store references
-/// that do not name a candidate exactly are rejected.
+/// links leaving the output or the candidates and too many dangling store
+/// paths are rejected.
 pub(super) fn audit_store(
     root: &Path,
     candidates: &BTreeMap<[u8; 32], String>,
@@ -707,6 +782,53 @@ mod tests {
         canonicalize(&tmp.path().join("out"), 0).unwrap();
         let mode = fs::metadata(dir.join("tool")).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o555);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_missing_output_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        assert!(!exists(&file).unwrap());
+        fs::write(&file, "").unwrap();
+        assert!(exists(&file).unwrap());
+        let link = tmp.path().join("link");
+        symlink("missing", &link).unwrap();
+        assert!(exists(&link).unwrap());
+        // It can't be looked up, which does not say that it is missing.
+        exists(&file.join("out")).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_up_outputs_can_be_moved_and_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, "").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let root = tmp.path().join("store/out");
+        fs::create_dir_all(root.join("closed")).unwrap();
+        fs::write(root.join("closed/tool"), "x").unwrap();
+        fs::write(root.join("data"), "x").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        chmod(&outside, 0o000);
+        chmod(&root.join("closed/tool"), 0o111);
+        chmod(&root.join("data"), 0o444);
+        chmod(&root.join("closed"), 0o000);
+        chmod(&root, 0o555);
+
+        open_up(&root, 0).unwrap();
+        let moved = tmp.path().join("out");
+        fs::rename(&root, &moved).unwrap();
+        assert_eq!(mode(&moved), 0o755);
+        assert_eq!(mode(&moved.join("closed")), 0o700);
+        // Still executable, and nothing else changes.
+        assert_eq!(mode(&moved.join("closed/tool")), 0o511);
+        assert_eq!(mode(&moved.join("data")), 0o444);
+        assert_eq!(mode(&outside), 0o000);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

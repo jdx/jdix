@@ -1282,3 +1282,113 @@ fn rejects_cargo_vendor_staging_with_unlisted_or_non_stdenv_wrapper() {
         );
     }
 }
+
+/// Stage from `src_suffix` below an object holding `files`, where
+/// `link` is a symlink to `native`. The object is a plain source, or the
+/// bound output of another derivation if `from_output`.
+fn stage_below(
+    src_suffix: &str,
+    files: &[(&str, &[u8])],
+    lock: &str,
+    extra_attrs: &[(&str, Value)],
+    from_output: bool,
+) -> Result<Vec<u8>, BuildError> {
+    let tmp = temp_dir();
+    let builds = private_dir(&tmp, "builds");
+    let store = private_dir(&tmp, "store");
+    let (out_path, sri, _) = fixed_nar_out(
+        "cargo-deps-vendor-staging",
+        &[("Cargo.lock", lock.as_bytes())],
+    );
+    let src_obj = stage_dir_object(&store, SRC_NAME, files);
+    std::os::unix::fs::symlink("native", src_obj.path.join("link")).unwrap();
+
+    let src_drv = "99999999999999999999999999999999-my-crate-src.drv";
+    let (srcs, drvs, binding) = match from_output {
+        false => (
+            vec![DEFAULT_BUILDER, SRC_NAME],
+            json!({}),
+            Input::Source(SRC_NAME.into()),
+        ),
+        true => (
+            vec![DEFAULT_BUILDER],
+            json!({ src_drv: { "dynamicOutputs": {}, "outputs": ["out"] } }),
+            Input::Output {
+                drv: src_drv.into(),
+                output: "out".into(),
+            },
+        ),
+    };
+    let drv = staging_drv_json(
+        &out_path,
+        &sri,
+        &format!("{STORE}{SRC_NAME}{src_suffix}"),
+        srcs,
+        drvs,
+        extra_attrs,
+    );
+    // The derivation of an output that is already bound is not listed.
+    let doc =
+        serde_json::to_vec(&json!({ "version": 4, "derivations": { STAGING_DRV: drv } })).unwrap();
+    let inputs = StoreInputs {
+        objects: vec![src_obj],
+        bindings: BTreeMap::from([(binding, format!("{STORE}{SRC_NAME}"))]),
+        sandbox_paths: BTreeMap::new(),
+        cores: Some(1),
+    };
+    let graph = BuildGraph::from_json(&doc, STAGING_DRV, &builds, &inputs)?;
+    let mut fetcher = Fetcher::new(|url| -> io::Result<Cursor<Vec<u8>>> {
+        panic!("unexpected download: {url}");
+    });
+    let outputs = graph.execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)?;
+    Ok(fs::read(outputs["out"].object.path.join("Cargo.lock")).unwrap())
+}
+
+const LOCAL_LOCK: &str = "version = 3\n\n[[package]]\nname = \"local-only\"\nversion = \"0.1.0\"\n";
+const OTHER_LOCK: &str = "version = 3\n\n[[package]]\nname = \"other\"\nversion = \"0.1.0\"\n";
+
+#[test]
+fn realizes_cargo_vendor_staging_from_a_directory_inside_src() {
+    // Only the Cargo.lock of the directory that `src` names may be read.
+    let files: &[(&str, &[u8])] = &[
+        ("Cargo.lock", OTHER_LOCK.as_bytes()),
+        ("native/Cargo.lock", OTHER_LOCK.as_bytes()),
+        ("native/nif/Cargo.lock", LOCAL_LOCK.as_bytes()),
+    ];
+    for from_output in [false, true] {
+        for (suffix, attrs) in [
+            ("/native/nif", vec![]),
+            ("/native", vec![("cargoRoot", json!("nif"))]),
+        ] {
+            let lock = stage_below(suffix, files, LOCAL_LOCK, &attrs, from_output)
+                .unwrap_or_else(|err| panic!("{suffix} {from_output}: {err}"));
+            assert_eq!(lock, LOCAL_LOCK.as_bytes(), "{suffix} {from_output}");
+        }
+    }
+}
+
+#[test]
+fn refuses_unclear_directories_inside_src() {
+    let files: &[(&str, &[u8])] = &[
+        ("Cargo.lock", LOCAL_LOCK.as_bytes()),
+        ("native/Cargo.lock", LOCAL_LOCK.as_bytes()),
+    ];
+    for (suffix, expected) in [
+        ("/", "unsupported cargo-vendor-staging src"),
+        ("/native/", "unsupported cargo-vendor-staging src"),
+        ("//native", "unsupported cargo-vendor-staging src"),
+        ("/./native", "unsupported cargo-vendor-staging src"),
+        ("/native/..", "unsupported cargo-vendor-staging src"),
+        ("/../native", "unsupported cargo-vendor-staging src"),
+        ("/native\\x", "unsupported cargo-vendor-staging src"),
+        ("-other/native", "requires src among the inputs"),
+        ("/link", "src directory link is not a directory"),
+        ("/Cargo.lock", "src directory Cargo.lock is not a directory"),
+        ("/missing", "missing src directory missing"),
+    ] {
+        let err = stage_below(suffix, files, LOCAL_LOCK, &[], false)
+            .expect_err(suffix)
+            .to_string();
+        assert!(err.contains(expected), "{suffix}: {err}");
+    }
+}

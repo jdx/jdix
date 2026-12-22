@@ -6,9 +6,13 @@ use std::rc::Rc;
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn attr_values(&mut self, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
+        self.all_certain(&fields)?;
         // Fields already have the same key order as attrNames.
         self.charge(fields.len() * size_of::<(super::FieldName, super::Id)>())?;
-        let values = fields.iter().map(|(_, value)| *value).collect();
+        let mut values = Vec::with_capacity(fields.len());
+        for (_, value) in fields.iter() {
+            values.push(*value);
+        }
         Ok(self.list(values))
     }
 
@@ -62,6 +66,11 @@ impl<'a> Eval<'a> {
         let mut result = Vec::with_capacity(groups.len());
         for (name, values) in groups {
             self.charge(128)?;
+            // Not even the number of values for this name is known.
+            if let Some(&unknown) = values.iter().find(|id| self.is_optional(**id)) {
+                result.push((name, unknown));
+                continue;
+            }
             let list = self.push(Thunk::Done(self.list(values)));
             let value = self.mapped_field(function, &name, list)?;
             result.push((name, value));

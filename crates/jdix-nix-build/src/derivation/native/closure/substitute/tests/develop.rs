@@ -25,6 +25,12 @@ const SHELL: &str = r#"{
 }"#;
 
 fn stage(setup: &str) -> (Fixture, LocalFlake) {
+    stage_with(setup, &[("sh", true)])
+}
+
+/// Stage a shell whose Bash directory also holds copies of Bash at the
+/// `extra` paths, each executable or not.
+fn stage_with(setup: &str, extra: &[(&str, bool)]) -> (Fixture, LocalFlake) {
     let mut fixture = Fixture::new();
     let root = fixture.tmp.path().canonicalize().unwrap();
     let system = host_system();
@@ -52,10 +58,18 @@ fn stage(setup: &str) -> (Fixture, LocalFlake) {
     fixture.add_nar(
         boot,
         "",
-        nar_from_files([
-            ("bash", bash.as_slice(), true),
-            ("chmod", chmod.as_slice(), true),
-        ])
+        nar_from_files(
+            [
+                ("bash", bash.as_slice(), true),
+                ("chmod", chmod.as_slice(), true),
+            ]
+            .into_iter()
+            .chain(
+                extra
+                    .iter()
+                    .map(|&(path, exec)| (path, bash.as_slice(), exec)),
+            ),
+        )
         .unwrap(),
     );
     let script = format!(
@@ -198,6 +212,107 @@ fn rejects_bad_command_and_setup_cannot_exit_early_with_success() {
         .unwrap();
     assert_eq!(output.status.code(), Some(125), "{output:?}");
     assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn sh_is_the_shells_own_bash_after_the_setup_path() {
+    let run = |setup: &str, argv: &[&str]| {
+        let (fixture, _) = stage(setup);
+        let objects = dev_shell_inputs(
+            &fixture.closure,
+            &fixture.client,
+            &fixture.store,
+            &BTreeMap::new(),
+            |key| fixture.fetch(key),
+        )
+        .unwrap();
+        DevShellPlan::new(&fixture.closure, &objects)
+            .unwrap()
+            .run_relocated_trusted(&fixture.prefix, argv)
+            .unwrap()
+    };
+    // A shell without a stdenv can leave PATH empty or unusable.
+    for path in ["", "/path-not-set"] {
+        let output = run(
+            &format!("export PATH='{path}'\n"),
+            &["sh", "-c", "[[ ! -r /bin/sh ]] && echo \"$PATH\""],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let own = stdout.strip_prefix(path).unwrap().trim_end();
+        // An empty PATH gets no separator: an empty entry means the
+        // working directory.
+        let own = if path.is_empty() {
+            own
+        } else {
+            own.strip_prefix(':').unwrap()
+        };
+        assert!(own.starts_with('/') && !own.contains(':'), "{stdout}");
+        assert!(!own.starts_with("/bin"), "{stdout}");
+    }
+    // Setup can also remove it, make unset variables an error, and unset or
+    // change what Bash says about itself.
+    for setup in [
+        "set -u\nunset PATH\n",
+        "unset BASH PATH\nset -u\n",
+        "BASH=/elsewhere/bash\nunset PATH\n",
+        "BASH=\nunset PATH\nset -u\n",
+    ] {
+        let output = run(setup, &["sh", "-c", "echo \"$PATH\""]);
+        assert!(output.status.success(), "{setup}: {output:?}");
+        let own = String::from_utf8(output.stdout).unwrap();
+        assert!(own.starts_with('/') && !own.contains(':'), "{setup}: {own}");
+    }
+    // A program of the shell with that name comes first.
+    let output = run(
+        "printf '#!%s\\necho setup\\n' \"$BASH\" > \"$PWD/sh\"\n\
+         @bash@/chmod 0755 \"$PWD/sh\"\nexport PATH=\"$PWD\"\n",
+        &["sh"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"setup\n");
+    // A readonly PATH stays as it is, and its programs still run.
+    let output = run(
+        "export PATH=@bash@\nreadonly PATH\n",
+        &["sh", "-c", "echo \"$PATH\""],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains(':'), "{stdout}");
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
+fn a_bash_directory_without_a_usable_sh_or_with_a_colon_stays_off_path() {
+    let run = |extra: &[(&str, bool)], dir: &str| {
+        let (fixture, _) = stage_with("export PATH=@bash@\n", extra);
+        let objects = dev_shell_inputs(
+            &fixture.closure,
+            &fixture.client,
+            &fixture.store,
+            &BTreeMap::new(),
+            |key| fixture.fetch(key),
+        )
+        .unwrap();
+        let scratch = fixture.prefix.join(dir);
+        fs::create_dir(&scratch).unwrap();
+        DevShellPlan::new(&fixture.closure, &objects)
+            .unwrap()
+            .run_relocated_trusted(&scratch, &["bash", "-c", "echo \"$PATH\""])
+    };
+    // No sh, one that cannot run, and a directory of that name.
+    for extra in [&[][..], &[("sh", false)], &[("sh/tool", true)]] {
+        let output = run(extra, "a").unwrap();
+        assert!(output.status.success(), "{extra:?}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.starts_with('/') && !stdout.contains(':'),
+            "{extra:?}: {stdout}"
+        );
+    }
+    // PATH would split this directory into others.
+    let error = run(&[("sh", true)], "a:b").unwrap_err();
+    assert!(error.to_string().contains("unsafe characters"), "{error}");
 }
 
 // Every entry below a directory: its path, inode, mode and file bytes.

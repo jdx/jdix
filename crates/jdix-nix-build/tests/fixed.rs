@@ -7,8 +7,10 @@
 
 use base64::prelude::*;
 use jdix_nix_build::{
-    BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs,
+    BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Input,
+    LocalObject, StoreInputs, StoreOutput,
 };
+use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
@@ -18,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const HELLO: &str = include_str!("fixtures/fixed/hello-src.json");
@@ -313,60 +315,7 @@ fn recursive_hashes_cover_single_files_and_unpacked_archives() {
 
     // fetchFromGitHub: a tarball whose lone top-level directory is stripped.
     let archive = tarball();
-    let tree = nar(&[
-        b"(",
-        b"type",
-        b"directory",
-        b"entry",
-        b"(",
-        b"name",
-        b"README",
-        b"node",
-        b"(",
-        b"type",
-        b"regular",
-        b"contents",
-        b"hi\n",
-        b")",
-        b")",
-        b"entry",
-        b"(",
-        b"name",
-        b"bin",
-        b"node",
-        b"(",
-        b"type",
-        b"directory",
-        b"entry",
-        b"(",
-        b"name",
-        b"run",
-        b"node",
-        b"(",
-        b"type",
-        b"regular",
-        b"executable",
-        b"",
-        b"contents",
-        b"#!/bin/sh\n",
-        b")",
-        b")",
-        b")",
-        b")",
-        b"entry",
-        b"(",
-        b"name",
-        b"link",
-        b"node",
-        b"(",
-        b"type",
-        b"symlink",
-        b"target",
-        b"README",
-        b")",
-        b")",
-        b")",
-    ]);
+    let tree = jq_tree();
     let tree_hash = sha256(&tree);
     let mut doc: Value = serde_json::from_str(GITHUB).unwrap();
     let path = pin(&mut doc, GITHUB_DRV, FixedHash::Nar(tree_hash));
@@ -475,6 +424,64 @@ fn unpacked_names_keep_their_raw_bytes() {
     let file = output.object.path.join(std::ffi::OsStr::from_bytes(name));
     assert_eq!(fs::read(file).unwrap(), b"x");
     assert_eq!(output.object.nar_hash, nix32(&sha256(&tree)));
+}
+
+/// The tree in [tarball] and [zipped].
+fn jq_tree() -> Vec<u8> {
+    nar(&[
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"README",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"hi\n",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"bin",
+        b"node",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"run",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"executable",
+        b"",
+        b"contents",
+        b"#!/bin/sh\n",
+        b")",
+        b")",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"link",
+        b"node",
+        b"(",
+        b"type",
+        b"symlink",
+        b"target",
+        b"README",
+        b")",
+        b")",
+        b")",
+    ])
 }
 
 /// `jq-1.7.1/{README, bin/run, link -> README}` as GitHub would serve it.
@@ -672,6 +679,83 @@ fn a_hash_mismatch_fails_closed_before_any_consumer() {
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 }
 
+/// The same tree as [tarball], as a ZIP archive.
+fn zipped() -> Vec<u8> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let mode = |mode| SimpleFileOptions::default().unix_permissions(mode);
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    zip.add_directory("jq-1.7.1/", mode(0o755)).unwrap();
+    zip.start_file("jq-1.7.1/README", mode(0o644)).unwrap();
+    zip.write_all(b"hi\n").unwrap();
+    zip.start_file("jq-1.7.1/bin/run", mode(0o755)).unwrap();
+    zip.write_all(b"#!/bin/sh\n").unwrap();
+    zip.add_symlink("jq-1.7.1/link", "README", mode(0o777))
+        .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+/// A fetchzip whose temporary file is called `name`, served `archive`.
+fn fetchzip(
+    s: &Scratch,
+    name: &str,
+    hash: FixedHash,
+    archive: &[u8],
+) -> Result<StoreOutput, BuildError> {
+    let mut doc: Value = serde_json::from_str(GITHUB).unwrap();
+    pin(&mut doc, GITHUB_DRV, hash);
+    let url = format!("https://github.com/jqlang/jq/archive/{name}");
+    let attrs = &mut doc["derivations"][GITHUB_DRV]["structuredAttrs"];
+    attrs["urls"] = json!([url]);
+    let script = attrs["postFetch"].as_str().unwrap();
+    attrs["postFetch"] = json!(script.replace("download.tar.gz", name));
+    let server = Server::new(&[(&url, archive)]);
+    plan(&doc, GITHUB_DRV, s, &StoreInputs::default())?
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .map(|mut outputs| outputs.remove("out").unwrap())
+}
+
+#[test]
+fn fetchzip_unpacks_zip_archives() {
+    let s = scratch();
+    let hash = sha256(&jq_tree());
+    let output = fetchzip(&s, "download.zip", FixedHash::Nar(hash), &zipped()).unwrap();
+    let root = &output.object.path;
+    assert_eq!(output.object.nar_hash, nix32(&hash));
+    assert_eq!(fs::read(root.join("README")).unwrap(), b"hi\n");
+    assert_eq!(mode(&root.join("README")), 0o444);
+    assert_eq!(mode(&root.join("bin/run")), 0o555);
+    assert_eq!(
+        fs::read_link(root.join("link")).unwrap(),
+        Path::new("README")
+    );
+}
+
+#[test]
+fn fetchzip_selects_the_format_by_name() {
+    // unpackFile runs `tar` or `unzip` by the file's suffix alone, so the
+    // other format fails even though its tree would match the pinned hash.
+    let hash = FixedHash::Nar(sha256(&jq_tree()));
+    for (name, archive) in [
+        ("download.zip", tarball()),
+        ("download.tar.gz", zipped()),
+        ("download.ZIP", zipped()),
+    ] {
+        let s = scratch();
+        fetchzip(&s, name, hash, &archive).unwrap_err();
+        assert_eq!(s.builds.read_dir().unwrap().count(), 0, "{name}");
+    }
+    // The pinned hash still decides.
+    let s = scratch();
+    let wrong = FixedHash::Nar(sha256(b"other"));
+    let error = fetchzip(&s, "download.zip", wrong, &zipped()).unwrap_err();
+    assert!(matches!(error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+}
+
 #[test]
 fn fetchzip_requires_one_top_level_entry() {
     // Two top-level files hash to a valid tree, but fetchzip's script
@@ -712,6 +796,174 @@ fn fetchzip_requires_one_top_level_entry() {
         "{error}"
     );
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+}
+
+/// fetchzip's `postFetch` in nixpkgs before December 2022, which ends in `end`.
+fn old_fetchzip(name: &str, writable: bool, end: &str) -> String {
+    let writable = if writable {
+        "chmod -R +w \"$unpackDir\"\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"unpackDir="$TMPDIR/unpack"
+mkdir "$unpackDir"
+cd "$unpackDir"
+
+renamed="$TMPDIR/{name}"
+mv "$downloadedFile" "$renamed"
+unpackFile "$renamed"
+{writable}if [ $(ls "$unpackDir" | wc -l) != 1 ]; then
+  echo "error: zip file must contain a single file or directory."
+  echo "hint: Pass stripRoot=false; to fetchzip to assume flat list of files."
+  exit 1
+fi
+fn=$(cd "$unpackDir" && echo *)
+if [ -f "$unpackDir/$fn" ]; then
+  mkdir $out
+fi
+mv "$unpackDir/$fn" "$out"
+{end}"#
+    )
+}
+
+/// The form in nixpkgs from December 2020 to February 2021.
+const OLD_FETCHZIP_END: &str = "chmod -R a-w \"$out\"\nchmod u+w \"$out\"\n";
+
+/// Build an unstructured fetchzip with this `postFetch`.
+fn run_fetchzip(
+    s: &Scratch,
+    script: &str,
+    hash: FixedHash,
+    archive: &[u8],
+) -> Result<StoreOutput, BuildError> {
+    let url = "https://up.invalid/a";
+    let env = [
+        ("urls", url),
+        ("downloadToTemp", "1"),
+        ("outputHashMode", "recursive"),
+        ("postFetch", script),
+    ];
+    let (doc, _) = unstructured(&env, hash);
+    let server = Server::new(&[(url, archive)]);
+    plan(&doc, HELLO_DRV, s, &StoreInputs::default())?
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .map(|mut outputs| outputs.remove("out").unwrap())
+}
+
+/// A plain tar archive of these files, one byte each.
+fn tar_of(names: &[&str]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for name in names {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// A directory that holds the one file `name`, as [tar_of] writes it.
+fn tree_of(name: &str) -> FixedHash {
+    let mut tokens: Vec<&[u8]> = vec![b"(", b"type", b"directory", b"entry", b"("];
+    tokens.extend([b"name".as_slice(), name.as_bytes(), b"node", b"(", b"type"]);
+    tokens.extend([b"regular".as_slice(), b"contents", b"x", b")", b")", b")"]);
+    FixedHash::Nar(sha256(&nar(&tokens)))
+}
+
+#[test]
+fn older_fetchzip_scripts_unpack_their_archives() {
+    let comment = "\n
+# Remove write permissions for files unpacked with write bits set
+# Fixes https://github.com/NixOS/nixpkgs/issues/38649
+#
+# However, we should (for the moment) retain write permission on the directory
+# itself, to avoid tickling https://github.com/NixOS/nix/issues/4295 in
+# single-user Nix installations. This is because in sandbox mode we'll try to
+# move the path, and if we don't have write permissions on the directory,
+# then we can't update the \"..\" entry.
+";
+    let hash = sha256(&jq_tree());
+    for (writable, end) in [
+        (false, String::new()),
+        (false, "chmod -R a-w \"$out\"\n".into()),
+        (false, OLD_FETCHZIP_END.into()),
+        (false, format!("{comment}{OLD_FETCHZIP_END}")),
+        (false, "\nchmod 755 \"$out\"\n".into()),
+        (true, "\nchmod 755 \"$out\"\n".into()),
+        (true, "\n\nchmod 755 \"$out\"\n".into()),
+    ] {
+        for (name, archive) in [("a.tar.gz", tarball()), ("a.zip", zipped())] {
+            let script = old_fetchzip(name, writable, &end);
+            let s = scratch();
+            let output = run_fetchzip(&s, &script, FixedHash::Nar(hash), &archive).unwrap();
+            assert_eq!(output.object.nar_hash, nix32(&hash));
+            assert_eq!(mode(&output.object.path.join("bin/run")), 0o555);
+        }
+
+        // Anything added to a script, or another way to strip the root, is
+        // not one of the known texts.
+        let script = old_fetchzip("a.tar.gz", writable, &end);
+        let root = script.find("if [ $(ls").unwrap();
+        let kept = script.find(&end).filter(|_| !end.is_empty());
+        let kept = &script[kept.unwrap_or(script.len())..];
+        for changed in [
+            format!("{script}rm -r $out/bin\n"),
+            script.replace(
+                "mv \"$unpackDir/$fn\" \"$out\"\n",
+                "mv \"$unpackDir/$fn\" \"$out\"\nrm $out/link\n",
+            ),
+            format!("{}mv \"$unpackDir\" \"$out\"\n{kept}", &script[..root]),
+            script.replace("a.tar.gz", "a\"; id; \""),
+        ] {
+            let s = scratch();
+            let error = run_fetchzip(&s, &changed, FixedHash::Nar(hash), &tarball()).unwrap_err();
+            assert!(
+                matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+                "{changed}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn older_fetchzip_scripts_do_not_see_hidden_entries() {
+    let old = old_fetchzip("a.tar", false, OLD_FETCHZIP_END);
+    let github: Value = serde_json::from_str(GITHUB).unwrap();
+    let current = github["derivations"][GITHUB_DRV]["structuredAttrs"]["postFetch"]
+        .as_str()
+        .unwrap()
+        .replace("download.tar.gz", "a.tar");
+    let mixed = tar_of(&[".hidden", "root/f"]);
+    // `ls` and `echo *` list only `root`. `ls -A` lists both.
+    let s = scratch();
+    let output = run_fetchzip(&s, &old, tree_of("f"), &mixed).unwrap();
+    assert_eq!(fs::read(output.object.path.join("f")).unwrap(), b"x");
+    assert_eq!(fs::read_dir(&output.object.path).unwrap().count(), 1);
+    // A lone hidden root is the reverse.
+    let hidden = tar_of(&[".root/f"]);
+    let s = scratch();
+    run_fetchzip(&s, &current, tree_of("f"), &hidden).unwrap();
+    for (script, archive) in [
+        (&current, &mixed),
+        (&old, &hidden),
+        (&old, &tar_of(&["a/f", "b/f"])),
+    ] {
+        let s = scratch();
+        let error = run_fetchzip(&s, script, tree_of("f"), archive).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("exactly one top-level")),
+            "{error}"
+        );
+        assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+    }
+    // Hidden names below the root stay.
+    let s = scratch();
+    run_fetchzip(&s, &old, tree_of(".f"), &tar_of(&["root/.f"])).unwrap();
 }
 
 #[test]
@@ -1397,6 +1649,49 @@ const ZIG2NIX_ZIG_SCRIPT: &str = "/nix/store/09pncg31a52zh34vb6kl13yjpbf5n1f9-fe
 const ZIG2NIX_ZLS_SCRIPT: &str = "/nix/store/0x5m23rzagc9px28ks917lyzpxilam4y-fetch_builder.sh";
 const ZIG2NIX_MIRRORS_DRV: &str = "gggggggggggggggggggggggggggggggg-community-mirrors.txt.drv";
 const ZLS_FILE: &str = "zls-x86_64-linux-0.15.0.tar.xz";
+
+/// Revision 0af0f496 of the script, before it read `NIX_CURL_FLAGS`.
+const ZIG2NIX_OLD_ZIG_SCRIPT: &str = "/nix/store/2a03kh6gz1fxa1hhnk9ipn0pag6iv94c-fetch_builder.sh";
+
+#[test]
+fn older_zig2nix_script_downloads_verify_hashes() {
+    let data = b"synthetic older zig2nix tarball";
+    let hash = FixedHash::Flat(sha256(data));
+    let (mut doc, path) = zig(hash);
+    let node = &mut doc["derivations"][HELLO_DRV];
+    node["args"][2] = json!(ZIG2NIX_OLD_ZIG_SCRIPT);
+    node["inputs"]["srcs"][0] = json!(&ZIG2NIX_OLD_ZIG_SCRIPT[11..]);
+    node["env"]["urlQuery"] = json!("?source=zig2nix");
+    node["env"].as_object_mut().unwrap().remove("mirrorUrl");
+
+    let first = format!("https://a.invalid/zig/{ZIG_FILE}?source=zig2nix");
+    let good = format!("https://b.invalid/{ZIG_FILE}?source=zig2nix");
+    let run = |s: &Scratch, server: &Server| {
+        let inputs = zig_mirrors(s, "https://a.invalid/zig\nhttps://b.invalid\n");
+        plan(&doc, HELLO_DRV, s, &inputs)
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+    };
+    let s = scratch();
+    let server = Server::new(&[(&good, data)]);
+    let output = run(&s, &server).unwrap().remove("out").unwrap();
+    assert_eq!(server.requests(), [first.clone(), good.clone()]);
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // Other bytes fail closed.
+    let s = scratch();
+    let server = Server::new(&[(&good, b"tampered")]);
+    let error = run(&s, &server).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), [first, good]);
+}
 
 #[test]
 fn zig2nix_zig_and_zls_downloads_verify_hashes() {
@@ -2491,6 +2786,501 @@ fi
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
         .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+        "{error}"
+    );
+}
+
+/// How the writer of a ZIP archive stores the checksum and sizes of an entry.
+#[derive(Clone, Copy)]
+enum Sums {
+    /// In the local header.
+    Local,
+    /// In a data descriptor after the content.
+    Descriptor,
+    /// In a data descriptor that has no signature.
+    BareDescriptor,
+    /// In the local header, with the sizes in a ZIP64 extra field.
+    Zip64,
+}
+
+/// A ZIP archive of stored entries with extra fields and entry comments, whose
+/// central headers are in the order of the indices `order`. The checksums are
+/// made up.
+fn stored_zip(entries: &[(&str, &[u8])], sums: Sums, order: &[usize], comment: &[u8]) -> Vec<u8> {
+    let (mut out, mut headers) = (Vec::new(), Vec::new());
+    for (name, body) in entries {
+        let offset = out.len() as u32;
+        let len = (body.len() as u32).to_le_bytes();
+        let known = [&[5, 6, 7, 8][..], &len, &len].concat();
+        let descriptor = matches!(sums, Sums::Descriptor | Sums::BareDescriptor);
+        // The version needed, the flags (UTF-8 names), the method and the time.
+        let fields = [20, 0, if descriptor { 8 } else { 0 }, 8, 0, 0, 1, 2, 3, 4];
+        let name_len = (name.len() as u16).to_le_bytes();
+        let mut extra = b"\xfe\xca\0\0".to_vec();
+        out.extend(b"PK\x03\x04");
+        out.extend(fields);
+        match sums {
+            Sums::Local => out.extend(&known),
+            Sums::Descriptor | Sums::BareDescriptor => out.extend([0; 12]),
+            Sums::Zip64 => {
+                out.extend(&known[..4]);
+                out.extend([0xff; 8]);
+                extra.extend([1, 0, 16, 0]);
+                for _ in 0..2 {
+                    extra.extend((body.len() as u64).to_le_bytes());
+                }
+            }
+        }
+        out.extend(name_len);
+        out.extend((extra.len() as u16).to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(extra);
+        out.extend(*body);
+        if matches!(sums, Sums::Descriptor) {
+            out.extend(b"PK\x07\x08");
+        }
+        if descriptor {
+            out.extend(&known);
+        }
+        let mut header = b"PK\x01\x02\x2d\x03".to_vec();
+        header.extend(fields);
+        header.extend(known);
+        header.extend(name_len);
+        // No extra field, a comment, and the external attributes.
+        header.extend([0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xa4, 0x81]);
+        header.extend(offset.to_le_bytes());
+        header.extend(name.as_bytes());
+        header.extend(b"!");
+        headers.push(header);
+    }
+    let central: Vec<u8> = order.iter().flat_map(|&i| headers[i].clone()).collect();
+    let count = (order.len() as u16).to_le_bytes();
+    let start = out.len() as u32;
+    let size = central.len() as u32;
+    out.extend(central);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend(count);
+    out.extend(count);
+    out.extend(size.to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend((comment.len() as u16).to_le_bytes());
+    out.extend(comment);
+    out
+}
+
+const NUPKG_SCRIPT: &str = "mv $downloadedFile file.zip\n/nix/store/11111111111111111111111111111111-zip-3.0/bin/zip -d file.zip \".signature.p7s\"\nmv file.zip $out\n";
+const SIGN: (&str, &[u8]) = (".signature.p7s", b"signature");
+const ONE: (&str, &[u8]) = ("Demo.nuspec", b"<package/>");
+const TWO: (&str, &[u8]) = ("lib/Demo.dll", b"PK\x03\x04 is not a header here");
+
+/// What `fetchNupkg` with this `postFetch` makes of the downloaded `body`.
+fn fetch_nupkg(
+    body: &[u8],
+    script: &str,
+    hash: FixedHash,
+    temp: bool,
+) -> Result<Vec<u8>, BuildError> {
+    const URL: &str = "https://nuget.invalid/api/v2/package/Demo/1.0.0";
+    let (mut doc, path) = hello(&[URL], hash);
+    let attrs = &mut doc["derivations"][HELLO_DRV]["structuredAttrs"];
+    attrs["postFetch"] = json!(script);
+    attrs["downloadToTemp"] = json!(temp);
+    attrs["outputHashMode"] = json!(match hash {
+        FixedHash::Flat(_) => "flat",
+        _ => "recursive",
+    });
+    let s = scratch();
+    let server = Server::new(&[(URL, body)]);
+    let result = plan(&doc, HELLO_DRV, &s, &StoreInputs::default()).and_then(|graph| {
+        graph.execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+    });
+    match result {
+        Ok(mut outputs) => {
+            let output = outputs.remove("out").unwrap();
+            assert_eq!(output.object.store_path, path);
+            assert_eq!(mode(&output.object.path), 0o444);
+            Ok(fs::read(&output.object.path).unwrap())
+        }
+        Err(error) => {
+            assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
+            Err(error)
+        }
+    }
+}
+
+#[test]
+fn fetch_nupkg_removes_only_the_signature() {
+    let zip = |entries: &[(&str, &[u8])], comment: &[u8]| {
+        let order: Vec<_> = (0..entries.len()).collect();
+        stored_zip(entries, Sums::Local, &order, comment)
+    };
+    let unsigned = zip(&[ONE, TWO], b"");
+    let hash = FixedHash::Flat(sha256(&unsigned));
+
+    // The position of the signature does not matter.
+    for entries in [[ONE, TWO, SIGN], [SIGN, ONE, TWO], [ONE, SIGN, TWO]] {
+        let signed = zip(&entries, b"");
+        assert_eq!(
+            fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
+    }
+
+    // `zip -d` fails when it has nothing to remove. Archives that it could
+    // rewrite in another way, and damaged ones, fail before the hash check.
+    let signed = zip(&[ONE, TWO, SIGN], b"");
+    let mut wrong_count = signed.clone();
+    let at = wrong_count.len() - 14;
+    wrong_count[at] = 2;
+    wrong_count[at + 2] = 2;
+    let mut wrong_offset = signed.clone();
+    let at = wrong_offset.len() - 22 - (47 + SIGN.0.len()) + 42;
+    wrong_offset[at] ^= 1;
+    let mut wrong_name = signed.clone();
+    wrong_name[30] ^= 1;
+    let mut encrypted = signed.clone();
+    encrypted[6] |= 1;
+    let start = signed.len() - 22 - 3 * 47 - ONE.0.len() - TWO.0.len() - SIGN.0.len();
+    let mut too_long = signed.clone();
+    too_long[start + 21] = 1;
+    for (body, reason) in [
+        (unsigned.clone(), "no signature"),
+        (zip(&[SIGN], b""), "unsupported NuGet package"),
+        (zip(&[SIGN, ONE, SIGN], b""), "unsupported NuGet package"),
+        (zip(&[ONE, SIGN], b"note"), "unsupported NuGet package"),
+        (
+            signed[..signed.len() - 1].to_vec(),
+            "unsupported NuGet package",
+        ),
+        (
+            [b"x", signed.as_slice()].concat(),
+            "unsupported NuGet package",
+        ),
+        (wrong_count, "unsupported NuGet package"),
+        (wrong_offset, "unsupported NuGet package"),
+        (wrong_name, "unsupported NuGet package"),
+        (encrypted, "unsupported NuGet package"),
+        (too_long, "unsupported NuGet package"),
+        (b"PK".to_vec(), "unsupported NuGet package"),
+        (zip(&[ONE, SIGN], b""), "hash mismatch"),
+    ] {
+        let error = fetch_nupkg(&body, NUPKG_SCRIPT, hash, true).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Fixed { reason: found, .. } if found.contains(reason)),
+            "{reason}: {error}"
+        );
+    }
+
+    // Any other script, and nixpkgs' script in another setting, is rejected.
+    let recursive = FixedHash::Nar(sha256(&file_nar(&unsigned, false)));
+    for (script, hash, temp) in [
+        (format!("{NUPKG_SCRIPT}rm $out\n"), hash, true),
+        (NUPKG_SCRIPT.replace(".signature.p7s", "lib/*"), hash, true),
+        (NUPKG_SCRIPT.replace("/nix/store/", "/tmp/"), hash, true),
+        (NUPKG_SCRIPT.into(), hash, false),
+        (NUPKG_SCRIPT.into(), recursive, true),
+    ] {
+        let error = fetch_nupkg(&signed, &script, hash, temp).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn fetch_nupkg_moves_data_descriptors_to_local_headers() {
+    let order = [0, 1, 2];
+    let unsigned = stored_zip(&[ONE, TWO], Sums::Local, &[0, 1], b"");
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    for sums in [Sums::Descriptor, Sums::BareDescriptor] {
+        let signed = stored_zip(&[ONE, TWO, SIGN], sums, &order, b"");
+        assert_eq!(
+            fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
+    }
+}
+
+#[test]
+fn fetch_nupkg_writes_entries_in_central_directory_order() {
+    let unsigned = stored_zip(&[ONE, TWO], Sums::Local, &[0, 1], b"");
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    for (entries, order) in [([TWO, ONE, SIGN], [2, 1, 0]), ([TWO, SIGN, ONE], [2, 0, 1])] {
+        let signed = stored_zip(&entries, Sums::Local, &order, b"");
+        assert_eq!(
+            fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
+    }
+}
+
+#[test]
+fn fetch_nupkg_rejects_entries_that_share_their_data() {
+    // Each one alone is valid, but the output would have the data twice.
+    let unsigned = stored_zip(&[ONE, ONE], Sums::Local, &[0, 1], b"");
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    let signed = stored_zip(&[ONE, SIGN], Sums::Local, &[0, 0, 1], b"");
+    let error = fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("unsupported NuGet package")),
+        "{error}"
+    );
+}
+
+#[test]
+fn fetch_nupkg_rejects_unicode_paths_without_the_utf8_flag() {
+    // Make the first entry's extra field a Unicode path.
+    let with_path = |entries: &[(&str, &[u8])]| {
+        let order: Vec<_> = (0..entries.len()).collect();
+        let mut archive = stored_zip(entries, Sums::Local, &order, b"");
+        let extra = 30 + ONE.0.len();
+        archive[extra..extra + 2].copy_from_slice(b"\x75\x70");
+        archive
+    };
+    let unsigned = with_path(&[ONE, TWO]);
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    let mut signed = with_path(&[ONE, TWO, SIGN]);
+    assert_eq!(
+        fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap(),
+        unsigned
+    );
+
+    // Without the flag in the central header, `zip` replaces the name.
+    let central = signed.len() - 22 - 3 * 47 - ONE.0.len() - TWO.0.len() - SIGN.0.len();
+    signed[central + 9] = 0;
+    let error = fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("unsupported NuGet package")),
+        "{error}"
+    );
+}
+
+#[test]
+fn fetch_nupkg_rejects_zip64_sizes_in_local_headers() {
+    let signed = stored_zip(&[ONE, TWO, SIGN], Sums::Zip64, &[0, 1, 2], b"");
+    let hash = FixedHash::Flat(sha256(&signed));
+    let error = fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("unsupported NuGet package")),
+        "{error}"
+    );
+}
+
+#[test]
+fn fetch_nupkg_takes_the_utf8_flag_from_the_central_header() {
+    let (local, central) = (7, 9);
+    let signed = stored_zip(&[ONE, TWO, SIGN], Sums::Local, &[0, 1, 2], b"");
+    let unsigned = stored_zip(&[ONE, TWO], Sums::Local, &[0, 1], b"");
+    let start = |zip: &[u8]| zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    // Only the local header of the first entry has another flag.
+    let mut other = signed.clone();
+    other[local] = 0;
+    assert_eq!(
+        fetch_nupkg(
+            &other,
+            NUPKG_SCRIPT,
+            FixedHash::Flat(sha256(&unsigned)),
+            true
+        )
+        .unwrap(),
+        unsigned
+    );
+    // Only its central header has. The local one keeps its other flags.
+    let (mut other, mut expected) = (signed, unsigned);
+    other[local] |= 0x10;
+    let at = start(&other) + central;
+    other[at] = 0;
+    expected[local] = 0x10;
+    let at = start(&expected) + central;
+    expected[at] = 0;
+    assert_eq!(
+        fetch_nupkg(
+            &other,
+            NUPKG_SCRIPT,
+            FixedHash::Flat(sha256(&expected)),
+            true
+        )
+        .unwrap(),
+        expected
+    );
+}
+
+/// `zip -d` copies nothing of the entry that it removes, and accepts these.
+#[test]
+fn fetch_nupkg_accepts_an_encrypted_or_zip64_signature() {
+    let signed = stored_zip(&[ONE, SIGN], Sums::Local, &[0, 1], b"");
+    let unsigned = stored_zip(&[ONE], Sums::Local, &[0], b"");
+    let header = |magic| signed.windows(4).rposition(|w| w == magic).unwrap();
+    let (local, central) = (header(b"PK\x03\x04"), header(b"PK\x01\x02"));
+    let mut encrypted = signed.clone();
+    encrypted[local + 6] |= 1;
+    encrypted[central + 8] |= 1;
+    let mut zip64 = signed.clone();
+    zip64[local + 18..local + 26].fill(0xff);
+    zip64[central + 20..central + 28].fill(0xff);
+    for body in [encrypted, zip64] {
+        let hash = FixedHash::Flat(sha256(&unsigned));
+        assert_eq!(
+            fetch_nupkg(&body, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
+    }
+}
+
+/// The `postFetch` that nixpkgs 01e352ac449d's `fetchpatch`, which passes its
+/// settings in the environment, gives `includes = [ "src/z.txt" ]`.
+const FETCHPATCH_2020: &str = r#"tmpfile="$TMPDIR/@HASH@"
+if [ ! -s "$out" ]; then
+  echo "error: Fetched patch file '$out' is empty!" 1>&2
+  exit 1
+fi
+"/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/lsdiff" "$out" \
+  | sort -u | sed -e 's/[*?]/\\&/g' \
+  | xargs -I{} \
+    "/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/filterdiff" \
+    --include={} \
+    --strip=0 \
+     \
+    --clean "$out" > "$tmpfile"
+if [ ! -s "$tmpfile" ]; then
+  echo "error: Normalized patch '$tmpfile' is empty (while the fetched file was not)!" 1>&2
+  echo "Did you maybe fetch a HTML representation of a patch instead of a raw patch?" 1>&2
+  echo "Fetched file was:" 1>&2
+  cat "$out" 1>&2
+  exit 1
+fi
+/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/filterdiff \
+  -p1 \
+   \
+  -i 'src/z.txt' \
+  "$tmpfile" > "$out"
+
+if [ ! -s "$out" ]; then
+  echo "error: Filtered patch '$out$' is empty (while the original patch file was not)!" 1>&2
+  echo "Check your includes and excludes." 1>&2
+  echo "Normalizd patch file was:" 1>&2
+  cat "$tmpfile" 1>&2
+  exit 1
+fi
+"#;
+
+#[test]
+fn realizes_older_fetchpatch_in_graphs_and_closures() {
+    const URL: &str = "https://up.invalid/fix.patch";
+    let raw = b"\
+diff --git a/src/z.txt b/src/z.txt
+index 1111111..2222222 100644
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@ fn zeta()
+ keep
+-old_z
++new_z
+diff --git a/src/a.txt b/src/a.txt
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -1 +1 @@
+-old_a
++new_a
+";
+    let expected = b"\
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@
+ keep
+-old_z
++new_z
+";
+    let hash = FixedHash::Flat(sha256(expected));
+    let declared = nix32(&sha256(expected)).replace("sha256:", "");
+    let script = FETCHPATCH_2020.replace("@HASH@", &declared);
+    let env = |script: &str| {
+        let (mut doc, path) = unstructured(
+            &[
+                ("urls", URL),
+                ("outputHash", &declared),
+                ("postFetch", script),
+            ],
+            hash,
+        );
+        // Neither `curl` nor patchutils is run, so neither has to be there.
+        doc["derivations"][HELLO_DRV]["inputs"]["drvs"] = json!({});
+        (doc, path)
+    };
+
+    let (doc, path) = env(&script);
+    let s = scratch();
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| Server::new(&[(URL, raw)]).get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), expected);
+
+    let closure = |doc: &Value, path: &str| {
+        let drv = format!("/nix/store/{HELLO_DRV}");
+        FlakeClosure {
+            attribute: "packages.x86_64-linux.default".into(),
+            drv_path: drv.clone(),
+            output_name: Some("out".into()),
+            sources: doc["derivations"][HELLO_DRV]["inputs"]["srcs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|src| format!("/nix/store/{}", src.as_str().unwrap()))
+                .collect(),
+            generated_sources: BTreeMap::new(),
+            generated_texts: BTreeMap::new(),
+            generated_text_references: BTreeMap::new(),
+            source_derivations: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+            derivations: BTreeMap::from([(
+                drv,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), path.to_owned())]),
+                    json: doc["derivations"][HELLO_DRV].clone(),
+                },
+            )]),
+        }
+    };
+    let run = |doc: &Value, path: &str| {
+        let s = scratch();
+        let (store, prefix) = (s.root.join("store"), s.root.join("p"));
+        for dir in [&store, &prefix] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let report = ClosurePlan::new(
+            &closure(doc, path),
+            None,
+            &Client::default(),
+            BuildDirs::new(&store, &s.builds),
+            ClosureOptions::new(),
+            |_| -> io::Result<Cursor<Vec<u8>>> { Err(io::ErrorKind::NotFound.into()) },
+        )?
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| Server::new(&[(URL, raw)]).get(url),
+            &prefix,
+            &prefix,
+        )?;
+        Ok::<_, BuildError>(report.fetched[0].store_path.clone())
+    };
+    assert_eq!(run(&doc, &path).unwrap(), path);
+
+    // `revert = true` and a caller's own `postFetch` append commands.
+    let (doc, path) = env(&format!("{script}sed -i 's/a/b/' \"$out\"\n"));
+    let error = run(&doc, &path).unwrap_err();
     assert!(
         matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
         "{error}"

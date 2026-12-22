@@ -1,9 +1,13 @@
 mod archive;
+mod archive_arrays;
+mod beam;
 mod clone;
 mod compact;
 mod dangling;
 mod deep;
+mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod elf_segments;
 mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fingerprint;
@@ -16,10 +20,17 @@ mod jimage;
 mod large;
 #[cfg(target_os = "linux")]
 mod link;
+mod loose_object;
 mod nixpkgs;
+mod nul_list;
+mod ocaml;
+mod ocaml_archive;
+mod phar;
 mod sealed;
+mod shell;
 #[cfg(target_os = "macos")]
 mod sign;
+mod split;
 mod stale;
 mod store;
 mod support;
@@ -27,6 +38,7 @@ mod sync;
 mod terminfo;
 mod typelib;
 mod universal;
+mod zipapp;
 mod zsh;
 
 use crate::{

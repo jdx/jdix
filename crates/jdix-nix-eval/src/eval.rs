@@ -21,12 +21,15 @@ mod fetch_url;
 mod field_name;
 mod fields;
 mod flakes;
+#[cfg(feature = "verified-sources")]
+mod get_flake;
 mod globals;
 mod imports;
 mod inspect;
 pub(crate) mod json;
 mod lists;
 mod matching;
+mod operators;
 mod plain;
 mod position;
 #[cfg(feature = "verified-sources")]
@@ -62,6 +65,12 @@ type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
+// The value of a field that Nix has only if a tarball's server named a
+// commit, which fetchers do not report. Even its presence is unknown. See
+// `sets::optional` for the rules that every operation on sets follows.
+const MAYBE_ABSENT: &str = "rev or revCount of a builtins.getFlake tarball";
+/// The only names that such a field can have, in any set.
+const MAYBE_ABSENT_FIELDS: [&str; 3] = ["rev", "revCount", "shortRev"];
 type Env<'a> = Rc<Scope<'a>>;
 
 struct Scope<'a> {
@@ -82,12 +91,14 @@ enum Frame<'a> {
     // String by a thin pointer to keep each entry to two words.
     Pattern(Box<[(&'a String, Id)]>),
     With(Id),
+    // The names a scopedImport adds between a file and the globals.
+    Import(Rc<Fields<'a>>),
 }
 
 impl<'a> Scope<'a> {
     fn binding(&self, index: usize) -> Option<Id> {
         match &self.frame {
-            Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
+            Frame::Shared(fields) | Frame::Import(fields) => fields.get(index).map(|(_, id)| *id),
             Frame::Let(fields, base) if index < fields.named.len() => Some(base + index),
             Frame::Argument(_, id) if index == 0 => Some(*id),
             Frame::Pattern(fields) => fields.get(index).map(|(_, id)| *id),
@@ -106,6 +117,9 @@ impl<'a> Scope<'a> {
 #[derive(Clone)]
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
+    // An arithmetic run up to this many operators, the unevaluated left
+    // operand of a replaced operator further along the same run.
+    Infix(&'a Expr, usize, Env<'a>),
     #[cfg(feature = "verified-sources")]
     JsonRecord(&'a str),
     Inherited(Id, &'a str),
@@ -202,11 +216,14 @@ struct Eval<'a> {
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     #[cfg(feature = "verified-sources")]
-    github_trees: Vec<(crate::locked_inputs::Source, Id)>,
+    github_trees: Vec<(crate::locked_inputs::Source, crate::bundle::TreeId, Id)>,
     #[cfg(feature = "verified-sources")]
     git_trees: Vec<fetch_tree::GitTree>,
     #[cfg(feature = "verified-sources")]
     fetched: fetch_tree::Fetched<'a>,
+    // Realizes the outputs that evaluation reads, if the caller allows it.
+    #[cfg(feature = "verified-sources")]
+    realize: Option<crate::verified::Realize<'a>>,
     #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
     // `builtins` is the whole pure set without recording derivations.
@@ -218,6 +235,9 @@ struct Eval<'a> {
     // them. Pure evaluation never consults the process environment.
     environment: Option<&'a BTreeMap<String, String>>,
     imports: Option<Imports<'a>>,
+    // Whether any set has a field that Nix might omit. Most evaluations
+    // have none, and then skip every check for one.
+    optional_fields: bool,
     // Open builtins.tryEval calls. While any is open, the undo log holds
     // the previous contents of each thunk marked Busy.
     catching: usize,
@@ -375,6 +395,8 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             fetched: Default::default(),
             #[cfg(feature = "verified-sources")]
+            realize: None,
+            #[cfg(feature = "verified-sources")]
             builtin_fields: None,
             #[cfg(feature = "verified-sources")]
             namespace: false,
@@ -382,6 +404,7 @@ impl<'a> Eval<'a> {
             target: None,
             environment: None,
             imports: None,
+            optional_fields: false,
             catching: 0,
             unwind: Vec::new(),
             error_at: None,
@@ -655,7 +678,7 @@ impl<'a> Eval<'a> {
     fn located(&mut self, error: Error) -> Error {
         match self.error_at.take() {
             Some(pos) if !matches!(error, Error::At { .. }) => Error::At {
-                file: pos.file.to_string(),
+                file: pos.file.name.to_string(),
                 line: pos.line,
                 column: pos.column,
                 error: Box::new(error),
@@ -734,6 +757,14 @@ impl<'a> Eval<'a> {
             Thunk::Pending(expr, env) => {
                 self.busy(id);
                 self.evaluate(expr, &env, depth + 1)?
+            }
+            Thunk::Infix(run, count, env) => {
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.charge(128)?;
+                self.busy(id);
+                self.infix(run, count, &env, depth + 1)?
             }
             #[cfg(feature = "verified-sources")]
             Thunk::Output { fields, name, path } => self.output_metadata(&fields, name, path)?,

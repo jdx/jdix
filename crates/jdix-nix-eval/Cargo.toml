@@ -23,6 +23,7 @@ toml_parser = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true
