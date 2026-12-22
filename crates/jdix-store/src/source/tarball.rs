@@ -138,8 +138,8 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
     // The parser stops at the end blocks, but bzip2 checks a block only after
     // its last byte. As in Nix, a damaged or cut stream fails. What is left is
     // padding, which the parser does not count for the other formats.
-    if archive.starts_with(b"BZh") {
-        rest.remaining = rest.remaining.max(MAX_PADDING);
+    if is_bzip2(archive) {
+        rest.remaining = MAX_PADDING;
         io::copy(&mut rest, &mut io::sink())?;
     }
     drop(rest);
@@ -240,9 +240,9 @@ pub fn nar_from_files<'a>(
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     Ok(match archive {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
-        // Level 1 to 9. The decoder needs at most a few MiB. Parallel
-        // compressors write several streams one after another.
-        [b'B', b'Z', b'h', b'1'..=b'9', ..] => Box::new(MultiBzDecoder::new(archive)),
+        // The decoder needs at most a few MiB. Parallel compressors write
+        // several streams one after another.
+        _ if is_bzip2(archive) => Box::new(MultiBzDecoder::new(archive)),
         // A zstd stream can start with one or more skippable frames.
         // Let the same bounded decoder consume their lengths and payloads.
         [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
@@ -268,6 +268,11 @@ fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
             ));
         }
     })
+}
+
+// Level 1 to 9. A plain tar can start with a file name such as `BZh-1.0/a`.
+fn is_bzip2(archive: &[u8]) -> bool {
+    matches!(archive, [b'B', b'Z', b'h', b'1'..=b'9', ..])
 }
 
 // Accept POSIX and GNU headers, checksum-valid V7 headers and an archive
