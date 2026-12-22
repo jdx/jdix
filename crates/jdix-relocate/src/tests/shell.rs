@@ -154,6 +154,10 @@ fn patterns_that_no_program_runs_stay() {
             "$out/bin/gsed 's|^@/||'",
             "find . -exec perl -pi -e 's|^@/||' {} +",
             "find . -name echo -execdir sed -i 's|^@/||' {} +",
+            "gfind . -exec echo {} \\; -exec sed -i 's|^@/||' {} +",
+            // Unless something prints that command.
+            "echo find . -exec sed -i 's|^/nix/store/||' {} +",
+            "printf '%s\\n' -execdir perl 's|^/nix/store/||'",
             // However it is run, and whatever its other words are.
             "env -i x=1 sed 's|^@/||'; xargs -0 sed -i 's|^@/||'",
             "sed -n -f echo -e 's|^@/||'",

@@ -141,17 +141,12 @@ impl Word {
         name_len: 0,
     };
 
-    /// What the words after this one are, if it tells.
-    fn operands(&self) -> Option<Operands> {
+    /// The last part of the word, if it can name a program or option.
+    fn program(&self) -> Option<&[u8]> {
         if self.target || self.equals {
             return None;
         }
-        match self.name.get(..self.name_len)? {
-            b"sed" | b"gsed" | b"perl" => Some(Operands::Patterns),
-            b"echo" | b"print" | b"printf" => Some(Operands::Text),
-            b"-exec" | b"-execdir" => Some(Operands::Unknown),
-            _ => None,
-        }
+        self.name.get(..self.name_len)
     }
 
     fn is(&self, text: &[u8]) -> bool {
@@ -218,6 +213,34 @@ impl Word {
     }
 }
 
+/// What the words of a command so far say about the rest.
+#[derive(Clone, Copy, PartialEq)]
+struct Command {
+    operands: Operands,
+    /// `find` can run other programs.
+    find: bool,
+}
+
+impl Command {
+    const NEW: Self = Self {
+        operands: Operands::Unknown,
+        find: false,
+    };
+
+    fn read(&mut self, program: &[u8]) {
+        match (program, self.operands) {
+            // What `find` tests before can be the name of a program too.
+            (b"-exec" | b"-execdir", _) if self.find => self.operands = Operands::Unknown,
+            // Later words are what an earlier one works on.
+            (_, Operands::Patterns | Operands::Text) => {}
+            (b"sed" | b"gsed" | b"perl", _) => self.operands = Operands::Patterns,
+            (b"echo" | b"print" | b"printf", _) => self.operands = Operands::Text,
+            (b"find" | b"gfind", _) => self.find = true,
+            _ => {}
+        }
+    }
+}
+
 /// What a command does with its words.
 #[derive(Clone, Copy, PartialEq)]
 enum Operands {
@@ -263,7 +286,7 @@ enum Pending {
     Output,
     /// `&` after a command with or without `sed` or `perl`, which a `>` can
     /// turn into the redirection `&>`.
-    Background(Operands),
+    Background(Command),
     /// A `(` after a word, which only a function definition allows.
     Function,
     Comment,
@@ -277,11 +300,11 @@ struct Scanner {
     bash: bool,
     /// The script itself and what is open in it.
     stack: Vec<Context>,
-    /// The words that hold the open substitutions, with `operands`.
-    outer: Vec<(Word, Operands)>,
+    /// The words that hold the open substitutions, with `command`.
+    outer: Vec<(Word, Command)>,
     word: Word,
-    /// Whether a word before this one in the command is `sed` or `perl`.
-    operands: Operands,
+    /// The words before this one in the command.
+    command: Command,
     pending: Pending,
 }
 
@@ -294,7 +317,7 @@ impl Scanner {
             stack: vec![Context::Commands(0)],
             outer: Vec::new(),
             word: Word::NEW,
-            operands: Operands::Unknown,
+            command: Command::NEW,
             pending: Pending::None,
         }
     }
@@ -340,8 +363,8 @@ impl Scanner {
             Pending::None | Pending::Comment => {}
             // Other shells run the command in the background, and what
             // follows is another one.
-            Pending::Background(operands) if byte == b'>' && self.bash => {
-                self.operands = operands;
+            Pending::Background(command) if byte == b'>' && self.bash => {
+                self.command = command;
             }
             Pending::Background(_) => {}
             // An escaped newline can hide the rest of an operator.
@@ -455,9 +478,9 @@ impl Scanner {
             b'\n' | b';' | b'&' | b'|' => {
                 let found = self.end_word();
                 if byte == b'&' {
-                    self.pending = Pending::Background(self.operands);
+                    self.pending = Pending::Background(self.command);
                 }
-                self.operands = Operands::Unknown;
+                self.command = Command::NEW;
                 return found;
             }
             b'<' | b'>' => {
@@ -475,15 +498,15 @@ impl Scanner {
             }
             b'(' => {
                 self.word = Word::NEW;
-                self.operands = Operands::Unknown;
+                self.command = Command::NEW;
                 self.replace(Context::Commands(open + 1));
             }
             b')' => {
                 let found = self.end_word()?;
-                self.operands = Operands::Unknown;
+                self.command = Command::NEW;
                 if nested && open == 0 {
                     self.leave();
-                    (self.word, self.operands) = self.outer.pop().ok_or(Unsure)?;
+                    (self.word, self.command) = self.outer.pop().ok_or(Unsure)?;
                 } else {
                     // The script's own can also end a pattern of `case`.
                     self.replace(Context::Commands(open.saturating_sub(1)));
@@ -541,13 +564,9 @@ impl Scanner {
             return Err(Unsure);
         }
         // Elsewhere the same string is data, such as an operand of a test.
-        let edits = self.operands == Operands::Patterns && !word.target;
-        match word.operands() {
-            // These words are what an earlier one works on.
-            Some(Operands::Patterns) if self.operands == Operands::Text => {}
-            Some(Operands::Text) if self.operands == Operands::Patterns => {}
-            Some(operands) => self.operands = operands,
-            None => {}
+        let edits = self.command.operands == Operands::Patterns && !word.target;
+        if let Some(program) = word.program() {
+            self.command.read(program);
         }
         // Blanks can come before the target of a redirection.
         self.word.target = word.target && !word.started;
@@ -579,9 +598,9 @@ impl Scanner {
 
     /// Read the commands of a substitution, which is part of the word.
     fn substitution(&mut self) -> Result<(), Unsure> {
-        self.outer.push((self.word, self.operands));
+        self.outer.push((self.word, self.command));
         self.word = Word::NEW;
-        self.operands = Operands::Unknown;
+        self.command = Command::NEW;
         self.enter(Context::Commands(0))
     }
 
