@@ -221,7 +221,6 @@ impl Derivation {
                 | "__propagatedImpureHostDeps"
                 | "disallowedReferences"
                 | "disallowedRequisites"
-                | "requiredSystemFeatures"
                     if value.is_empty() => {}
                 "disallowedReferences" | "disallowedRequisites" if purpose != Purpose::Build => {}
                 // These only constrain outputs, which a shell never builds.
@@ -229,6 +228,13 @@ impl Derivation {
                 // Development shells ignore a derivation's HOME and always run
                 // stdenv/setup with HOME=/homeless-shelter.
                 "HOME" if purpose == Purpose::DevRoot => {}
+                "requiredSystemFeatures" => {
+                    check_system_features(
+                        value
+                            .split([' ', '\t', '\n', '\r'])
+                            .filter(|feature| !feature.is_empty()),
+                    )?;
+                }
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -241,8 +247,7 @@ impl Derivation {
                     if purpose == Purpose::StoreBuild
                         && self.system.ends_with("-darwin")
                         && configd_profile(value) => {}
-                "requiredSystemFeatures"
-                | "exportReferencesGraph"
+                "exportReferencesGraph"
                 | "allowedReferences"
                 | "allowedRequisites"
                 | "disallowedReferences"
@@ -338,6 +343,25 @@ impl Derivation {
         }
         Ok(out)
     }
+}
+
+/// The system features official Nix 2.36 grants by default on x86_64-linux,
+/// aarch64-linux and aarch64-darwin alike. They only choose a builder and ask
+/// nothing of the sandbox. Linux Nix also lists `uid-range`, and `kvm` where
+/// the device exists, but this sandbox provides neither.
+const SYSTEM_FEATURES: [&str; 3] = ["benchmark", "big-parallel", "nixos-test"];
+
+/// Refuse a derivation that requires any other feature, as Nix does when the
+/// machine lacks it.
+fn check_system_features<'a>(
+    required: impl IntoIterator<Item = &'a str>,
+) -> Result<(), BuildError> {
+    for feature in required {
+        if !SYSTEM_FEATURES.contains(&feature) {
+            return Err(Unsupported(format!("requiredSystemFeatures {feature:?}")));
+        }
+    }
+    Ok(())
 }
 
 /// An output name Nix accepts that cannot also name a variable the build

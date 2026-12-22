@@ -46,8 +46,8 @@ mod shallow;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
 use jdix_nix_build::{
-    BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Origin,
-    PlanOptions, StoreInputs,
+    BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Input,
+    Origin, PlanOptions, StoreInputs,
 };
 use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use jdix_store::Client;
@@ -854,6 +854,95 @@ fn dynamic_outputs_matter_only_for_local_builds() {
         matches!(&error, BuildError::Unsupported(m) if m.contains("dynamic outputs") && m.contains(TOOL_DRV)),
         "{error}"
     );
+}
+
+/// The closure plan and the graph it builds decide alike which system
+/// features a local build may require.
+#[test]
+fn system_features_matter_only_for_local_builds() {
+    let requiring = |features: &Value| {
+        let mut closure = closure();
+        let tool = &mut closure.derivations.get_mut(TOOL_DRV).unwrap().json;
+        if features.is_string() {
+            tool["env"]["requiredSystemFeatures"] = features.clone();
+        } else {
+            let mut attrs = tool["env"].clone();
+            attrs.as_object_mut().unwrap().remove("out");
+            attrs["outputs"] = json!(["out"]);
+            attrs["requiredSystemFeatures"] = features.clone();
+            tool["structuredAttrs"] = attrs;
+            tool["env"] = json!({ "out": TOOL });
+        }
+        closure
+    };
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, src()]);
+    let dirs = Dirs::new();
+    let inputs = {
+        let plan = dirs.plan(&cache).unwrap();
+        let output = |drv: &str| Input::Output {
+            drv: base(drv).into(),
+            output: "out".into(),
+        };
+        StoreInputs {
+            objects: plan.objects().cloned().collect(),
+            bindings: BTreeMap::from([
+                (Input::Source(base(BUILDER).into()), BUILDER.into()),
+                (output(BUSYBOX_DRV), BUSYBOX.into()),
+            ]),
+            ..Default::default()
+        }
+    };
+    let graph = |closure: &FlakeClosure| {
+        let tool = &closure.derivations[TOOL_DRV].json;
+        let document = json!({ "version": 4, "derivations": { base(TOOL_DRV): tool } });
+        let json = serde_json::to_vec(&document).unwrap();
+        BuildGraph::from_json(&json, base(TOOL_DRV), &dirs.builds, &inputs).map(drop)
+    };
+    for accepted in [
+        json!(""),
+        json!("big-parallel"),
+        json!(" benchmark\tbig-parallel\nnixos-test "),
+        json!([]),
+        json!(["big-parallel"]),
+        json!(["benchmark", "big-parallel", "nixos-test"]),
+    ] {
+        let closure = requiring(&accepted);
+        let plan = dirs.plan_closure(&closure, &cache);
+        let plan = plan.unwrap_or_else(|error| panic!("{accepted}: {error}"));
+        assert_eq!(plan.builds(), [TOOL_DRV, ROOT_DRV], "{accepted}");
+        graph(&closure).unwrap_or_else(|error| panic!("{accepted}: {error}"));
+    }
+    for (refused, feature) in [
+        (json!("kvm"), "kvm"),
+        (json!("big-parallel kvm"), "kvm"),
+        (json!("uid-range"), "uid-range"),
+        (json!("recursive-nix"), "recursive-nix"),
+        (json!("benchmark,big-parallel"), "benchmark,big-parallel"),
+        (json!("other"), "other"),
+        (json!(["kvm"]), "kvm"),
+        (json!(["big-parallel", "kvm"]), "kvm"),
+        (json!(["uid-range"]), "uid-range"),
+        (json!(["recursive-nix"]), "recursive-nix"),
+        (json!(["benchmark big-parallel"]), "benchmark big-parallel"),
+        (json!(["other"]), "other"),
+    ] {
+        let closure = requiring(&refused);
+        let expected = format!("requiredSystemFeatures {feature:?}");
+        for error in [
+            dirs.plan_closure(&closure, &cache).map(drop),
+            graph(&closure),
+        ] {
+            assert!(
+                matches!(&error, Err(BuildError::Unsupported(m)) if m.contains(&expected)),
+                "{refused}: {error:?}"
+            );
+        }
+    }
+    // The tool is cached, so what building it requires never matters.
+    populate(&mut cache, b"", &[TOOL]);
+    let plan = dirs.plan_closure(&requiring(&json!("kvm")), &cache);
+    assert_eq!(plan.unwrap().builds(), [ROOT_DRV]);
 }
 
 #[test]
