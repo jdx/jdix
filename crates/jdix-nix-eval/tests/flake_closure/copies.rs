@@ -166,6 +166,59 @@ fn text_of_a_path_coerced_without_context_names_its_copy() {
     }
 }
 
+// Stock Nix 2.36.0, also when the store directory has entries with these
+// names. A store hash covers the name, so no store object has a copy's hash
+// under another name. zig2nix looks for `"${./build.zig.zon}2json-lock"`.
+#[test]
+fn path_exists_reports_a_renamed_copy_as_missing() {
+    let test = |expr: &str| {
+        let flake = FLAKE.replace("name = nested.name;", &format!("name = {expr};"));
+        plan(&flake, NESTED)
+    };
+    let result = test(
+        r#"let
+        file = "${./name.nix}";
+        dir = "${./dev}";
+        empty = builtins.substring 0 0;
+        renamed = builtins.replaceStrings [ "name.nix" ] [ "other.nix" ] file;
+      in if builtins.any builtins.pathExists [
+          "${file}2json-lock" "${file}2json-lock/sub" "${file}2json-lock/"
+          "${dir}-x" "${dir}-x/name.nix" "${./.}-x" "${self}-x" (self.outPath + "-x/name.nix")
+          "${file}/../${baseNameOf file}-x" "${file}-x${empty dir}" renamed
+        ] then throw "exists" else "missing""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-missing.drv"));
+    // Other names with a store hash stay refused: this evaluation has not
+    // shown whether such a path exists.
+    for path in [
+        r#""/nix/store/00000000000000000000000000000000-x""#,
+        r#""/nix/store/00000000000000000000000000000000-x" + builtins.substring 0 0 copy"#,
+        r#"builtins.unsafeDiscardStringContext "${./name.nix}" + "-x""#,
+        r#"builtins.appendContext (builtins.unsafeDiscardStringContext copy)
+          (builtins.getContext copy) + "-x""#,
+        r#""${builtins.toFile "name.nix" "x"}-x""#,
+    ] {
+        let error = test(&format!(
+            r#"if builtins.pathExists ({path}) then "a" else "b""#
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.root(),
+            &Error::Unsupported("pathExists on a store path string"),
+            "{path}"
+        );
+    }
+    // Only pathExists has an answer for a missing entry.
+    for op in ["import", "builtins.readFile", "builtins.readDir"] {
+        assert!(
+            test(&format!(r#"{op} "${{./name.nix}}-x""#)).is_err(),
+            "{op}"
+        );
+    }
+}
+
 // Stock Nix 2.36.0. The `/` that `dirOf` reaches from a source path is the
 // same path as `/.`, so issued text added to it names the text's own source.
 #[test]
