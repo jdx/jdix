@@ -167,6 +167,62 @@ fn flakehub_releases_match_their_declared_version_range() {
 }
 
 #[test]
+fn flakehub_ranges_compare_decoded_operators() {
+    // Nix locks keep the spelling of the declaration that created them, and
+    // Nix reads `*` and `%2A` as the same declaration.
+    let pinned = format!(
+        "https://api.flakehub.com/f/pinned/org/lib/0.1.16%2Brev-{REV}/019550c8-7792-7766-8dd2-80fad5595f70/source.tar.gz"
+    );
+    let matches = |declared: &str, original: &str| {
+        let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"lib":"src"}},"src":{
+            "original":{"type":"tarball","url":format!("https://flakehub.com/f/{original}")},
+            "locked":{"type":"tarball","url":pinned,"narHash":HASH,"lastModified":0,"rev":REV,"revCount":69}}}});
+        let flake = format!(
+            r#"{{ inputs.lib.url = "https://flakehub.com/f/{declared}"; outputs = {{ self, lib }}: {{}}; }}"#
+        );
+        reconcile(&flake, &lock.to_string()).is_ok()
+    };
+    for (declared, original) in [
+        ("org/lib/*", "org/lib/%2A"),
+        ("org/lib/%2A", "org/lib/%2A"),
+        ("org/lib/%2a", "org/lib/*"),
+        ("org/lib/0.1.*.tar.gz", "org/lib/0.1.%2A.tar.gz"),
+        ("org/lib/~0.1", "org/lib/%7E0.1"),
+        ("org/lib/=0.1.16", "org/lib/%3D0.1.16"),
+        ("org/lib/0.1.16+x", "org/lib/0.1.16%2Bx"),
+        ("org/lib/%5E0.1", "org/lib/%5e0.1"),
+    ] {
+        assert!(matches(declared, original), "{declared} {original}");
+    }
+    for (declared, original) in [
+        // Another range, project or organization.
+        ("org/lib/0.1", "org/lib/%2A"),
+        ("org/lib/0.1.*", "org/lib/%2A"),
+        ("org/lib/*", "org/lib/%2A.tar.gz"),
+        ("org/lib/%7E0.1", "org/lib/%3D0.1"),
+        ("org/other/*", "org/lib/%2A"),
+        ("other/lib/*", "org/lib/%2A"),
+        ("org/other/%2A", "org/other/%2A"),
+        ("other/lib/%2A", "other/lib/%2A"),
+        // Nix does not read a literal caret as an encoded one.
+        ("org/lib/^0.1", "org/lib/%5E0.1"),
+        ("org/lib/%5E0.1", "org/lib/^0.1"),
+        // Encoded separators, dots, escapes and incomplete escapes.
+        ("org/lib/0%2F1", "org/lib/0%2F1"),
+        ("org/lib/%2E%2E", "org/lib/%2E%2E"),
+        ("org/lib/0%3Fx", "org/lib/0%3Fx"),
+        ("org/lib/%252A", "org/lib/%252A"),
+        ("org/lib/%2", "org/lib/%2"),
+        ("org/lib/%", "org/lib/%"),
+        ("org/lib/%é", "org/lib/%é"),
+        ("org/lib%2A", "org/lib%2A"),
+        ("org%2Flib/*", "org/lib/*"),
+    ] {
+        assert!(!matches(declared, original), "{declared} {original}");
+    }
+}
+
+#[test]
 fn github_archives_allow_omitted_last_modified() {
     let original = json!({"type":"tarball","url":URL});
     let locked = json!({"type":"tarball","url":URL,"narHash":HASH});

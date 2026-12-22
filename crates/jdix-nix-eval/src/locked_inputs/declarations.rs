@@ -31,6 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// byte for byte. The bare `nixpkgs` shorthand can also use a pinned
 /// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
 /// whose logical store path matches its SHA-256 NAR identity.
+/// A FlakeHub release URL must match the original organization, project and
+/// version range, with range operators literal or percent-encoded.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref or matching full revision, locked to GitHub's `NixOS/nixpkgs` root.
 /// Only GitHub URLs accept a named component in place of FULL_REV.
