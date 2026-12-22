@@ -330,6 +330,10 @@ impl Report {
 /// 1,048,576 members, and an ELF member with references as many sections. A
 /// signed Mach-O image may grow to 528 MiB. Verification streams files of up to
 /// 4 GiB.
+/// A ZIP or tar archive whose bytes would change is refused, as its checksums
+/// cover them. A script before a ZIP, as in an Erlang escript or a Python
+/// zipapp, is rewritten if the store paths are only in the script, which no
+/// checksum covers: members are inflated to look for others.
 /// Unrecognized binaries without store references are copied unchanged.
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with

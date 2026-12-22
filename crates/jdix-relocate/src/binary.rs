@@ -7,6 +7,7 @@ mod ocaml;
 pub(crate) mod phar;
 pub(crate) mod python;
 mod split;
+mod zipapp;
 pub(crate) mod zsh;
 
 use crate::{
@@ -37,7 +38,8 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
 /// file that is also one is refused if anything changed, whatever its
 /// leading bytes made of it. The kind comes from the original bytes, which
-/// a rewrite could make look like an archive.
+/// a rewrite could make look like an archive. Only a script before a ZIP is
+/// outside its checksums ([zipapp::script]).
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
@@ -45,6 +47,17 @@ pub(crate) fn rewrite_file(
     python_source: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<Rewritten> {
     let archive = archive_in(bytes)?;
+    if archive == Some("ZIP")
+        && (paths.renames_store() || paths::next_reference(bytes, 0).is_some())
+        && let Some(end) = zipapp::script(bytes)
+    {
+        let (changed, words) = rename_text(&mut bytes[..end], paths)?;
+        report.text_files_changed += usize::from(changed);
+        return Ok(Rewritten {
+            words,
+            ..Rewritten::changed(changed)
+        });
+    }
     let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
     } else {
@@ -405,9 +418,9 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     })
 }
 
-/// Rename the references in a file, and the words of a shell script that name
-/// the store directory. Returns whether anything changed, and whether words
-/// did.
+/// Rename the references in a file and, in a store rename, the words of a
+/// shell script that name the store directory. Returns whether anything
+/// changed, and whether words did.
 fn rename_text(bytes: &mut [u8], paths: &Paths) -> io::Result<(bool, bool)> {
     let changed = paths.rewrite(bytes)?;
     let words = rename_script(bytes, paths);
@@ -927,12 +940,28 @@ fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
         };
         let addr = get(elf::DT_STRTAB)?;
         let size = get(elf::DT_STRSZ)?;
+        // `patchelf` can grow the table across the end of a segment into the
+        // next one. That is still one range if the next segment goes on right
+        // there, in the file and in memory. `joined` is such a range so far:
+        // its file offset, address and length, and whether it can go on.
+        let mut joined = (0_u64, 0_u64, 0_u64, false);
         let table = segments
             .iter()
             .filter(|p| p.p_type(endian) == elf::PT_LOAD)
             .find_map(|p| {
-                let (offset, len) = p.file_range(endian);
-                let skip = addr.checked_sub(p.p_vaddr(endian).into())?;
+                let (next, file) = p.file_range(endian);
+                let next_addr: u64 = p.p_vaddr(endian).into();
+                let memory: u64 = p.p_memsz(endian).into();
+                let (mut offset, mut vaddr, mut len, whole) = joined;
+                let follows = whole
+                    && offset.checked_add(len) == Some(next)
+                    && vaddr.checked_add(len) == Some(next_addr);
+                if !follows {
+                    (offset, vaddr, len) = (next, next_addr, 0);
+                }
+                len = len.saturating_add(file.min(memory));
+                joined = (offset, vaddr, len, file == memory);
+                let skip = addr.checked_sub(vaddr)?;
                 (skip.checked_add(size)? <= len).then_some(())?;
                 Some((offset.checked_add(skip)?, size))
             })
