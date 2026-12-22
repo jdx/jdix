@@ -588,7 +588,12 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         "refs/tags/a//b",
         "refs/tags/v1.lock",
         "refs/tags/refs/tags/v1",
-        "refs/pull/1/head",
+        "refs/pull/0/head",
+        "refs/pull/01/head",
+        "refs/pull/1/other",
+        "refs/pull/1",
+        "refs/refs/pull/1/head",
+        "refs/heads/refs/pull/1/head",
         "refs/notes/main",
         &format!("refs/tags/{REV}"),
         &format!("refs/heads/{}", &REV[..12]),
@@ -954,7 +959,14 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
 
 #[test]
 fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
-    for name in ["pull/41/head", "pull/41/merge", &REV[..12], &REV[..39]] {
+    for name in [
+        "pull/41/head",
+        "pull/41/merge",
+        "refs/pull/41/head",
+        "refs/pull/41/merge",
+        &REV[..12],
+        &REV[..39],
+    ] {
         let mut graph = lock();
         graph["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
         let source = ROOT.replace("helpers", &format!("helpers/{name}"));
@@ -971,6 +983,23 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
         for rev in [name, &"0".repeat(40)] {
             graph["nodes"]["helpers_2"]["locked"]["rev"] = json!(rev);
             assert!(reconcile(&source, &graph.to_string()).is_err());
+        }
+    }
+    // Nix keeps the full and the short name of a pull request apart.
+    for (locked, declared) in [
+        ("refs/pull/41/head", "pull/41/head"),
+        ("pull/41/head", "refs/pull/41/head"),
+        ("refs/pull/41/head", "refs/pull/41/merge"),
+    ] {
+        let mut graph = lock();
+        graph["nodes"]["helpers_2"]["original"]["ref"] = json!(locked);
+        for form in ["/", "?ref="] {
+            let source = ROOT.replace("helpers", &format!("helpers{form}{declared}"));
+            assert_eq!(
+                reconcile(&source, &graph.to_string()),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{form}{declared}"
+            );
         }
     }
     for name in [

@@ -52,6 +52,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original/release-26.05?dir=flakes/library",
         "github:sample/original/pull/41/merge?dir=flakes/library",
         "github:sample/original?ref=pull/41/head",
+        "github:sample/original/refs/pull/41/head",
+        "github:sample/original?ref=refs/pull/41/merge",
         "github:sample/original/user/topic?dir=flakes/library",
         "github:sample/original?ref=user/topic",
         "github:sample/original/0123456789abcdef",

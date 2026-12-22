@@ -752,7 +752,10 @@ fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
     if name.len() >= 12 && abbreviated_commit(name) {
         return rev.is_none_or(|full| full.starts_with(name));
     }
-    let Some((number, kind)) = name.strip_prefix("pull/").and_then(|s| s.split_once('/')) else {
+    // `refs/pull/1/head` and `pull/1/head` are two names of one ref to GitHub.
+    // To Nix they are different refs, so the lock must have the declared one.
+    let pull = name.strip_prefix("refs/").unwrap_or(name);
+    let Some((number, kind)) = pull.strip_prefix("pull/").and_then(|s| s.split_once('/')) else {
         return false;
     };
     matches!(kind, "head" | "merge")
