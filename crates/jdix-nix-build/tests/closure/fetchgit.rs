@@ -395,6 +395,126 @@ fn realizes_and_replays_fetchgit_tag_and_commit_fixed_outputs() {
     assert_eq!(dirs4.builds.read_dir().unwrap().count(), 0);
 }
 
+/// The derivation nixpkgs 24.05 writes: no structured attributes, every
+/// setting a string in the environment.
+fn unstructured_fetchgit_closure(
+    nar_sha256: [u8; 32],
+    rev: &str,
+    builder: &str,
+    mutate: impl FnOnce(&mut Value),
+) -> (FlakeClosure, String) {
+    fetchgit_closure(nar_sha256, rev, |drv| {
+        let hash = drv["structuredAttrs"]["outputHash"].clone();
+        let out = drv["env"]["out"].clone();
+        drv.as_object_mut().unwrap().remove("structuredAttrs");
+        drv["args"] = json!(["-e", format!("/nix/store/{builder}")]);
+        drv["inputs"]["srcs"] = json!([builder, PREFETCH_GIT]);
+        drv["env"] = json!({
+            "GIT_SSL_CAINFO": "/etc/ssl/certs/ca-bundle.crt",
+            "allowedRequisites": "",
+            "branchName": "",
+            "builder": format!("{BUSYBOX}/bin/bash"),
+            "deepClone": "",
+            "fetchLFS": "",
+            "fetchSubmodules": "1",
+            "fetcher": format!("/nix/store/{PREFETCH_GIT}"),
+            "impureEnvVars": "http_proxy https_proxy GIT_PROXY_COMMAND SOCKS_SERVER",
+            "leaveDotGit": "",
+            "name": "tree-sitter-json",
+            "nonConeMode": "",
+            "out": out,
+            "outputHash": hash,
+            "outputHashAlgo": "sha256",
+            "outputHashMode": "recursive",
+            "postFetch": "",
+            "postHook": "",
+            "preferLocalBuild": "1",
+            "rev": rev,
+            "sparseCheckout": "",
+            "system": format!("{}-{}", std::env::consts::ARCH, OS),
+            "url": REPO_URL,
+        });
+        mutate(drv);
+    })
+}
+
+#[test]
+fn realizes_fetchgit_from_nixpkgs_without_structured_attributes() {
+    let (git, commit, expected_nar) = repo_fixture(false);
+    let digest: [u8; 32] = Sha256::digest(&expected_nar).into();
+    let cache = FakeCache::new();
+    for builder in [
+        "qkmrvp7kijcp8ky6isxkmxxbbsljhxmg-builder.sh",
+        "v7wqh83pzn39kjx6pdfixwyqlbmsqid3-builder.sh",
+        "q6s7g5chcr4pybil3qxxhmm4mrr70995-builder.sh",
+        "f16y4iaj8w3pnpbggcq7yc9bjq16rqpq-builder.sh",
+        "8jila4w19nb5sflkkzgh9qpva1d7wyhd-builder.sh",
+        "ydhgjgfz4g9absksiz11k9rlxclgilcn-builder.sh",
+    ] {
+        git.log.borrow_mut().clear();
+        let (closure, path) =
+            unstructured_fetchgit_closure(digest, &hex::encode(commit), builder, |_| {});
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        assert_eq!(plan.fetches(), [SRC_DRV]);
+        let built = plan
+            .execute_trusted_with_requests(
+                &mut BuildCache::default(),
+                |req| git.respond(req),
+                &dirs.prefix,
+                &dirs.prefix,
+            )
+            .unwrap();
+        assert_eq!(*git.log.borrow(), ["info/refs", "fetch"]);
+        assert_eq!(built.origins[&path], Origin::Fetched);
+        let installed = &built.relocation.objects[0].path;
+        assert_eq!(fs::read(installed.join("grammar.js")).unwrap(), GRAMMAR);
+    }
+}
+
+#[test]
+fn rejects_unsupported_unstructured_fetchgit_options_while_planning() {
+    let cache = FakeCache::new();
+    for (expected, key, value) in [
+        ("leaveDotGit", "leaveDotGit", "1"),
+        ("leaveDotGit", "NIX_PREFETCH_GIT_LEAVE_DOT_GIT", "1"),
+        ("deepClone", "deepClone", "1"),
+        ("fetchLFS", "fetchLFS", "1"),
+        ("fetchLFS is not a boolean", "fetchLFS", "yes"),
+        ("nonConeMode", "nonConeMode", "1"),
+        ("sparseCheckout", "sparseCheckout", "src"),
+        ("branchName", "branchName", "main"),
+        ("postFetch", "postFetch", "rm -rf $out/tests"),
+        ("netrcPhase", "postHook", "mv netrc .netrc"),
+        ("custom fetchgit env", "GIT_SSL_NO_VERIFY", "1"),
+        ("custom fetchgit env", "env", "1"),
+        ("passAsFile", "passAsFile", "postFetch"),
+        ("HEAD", "rev", "HEAD"),
+        ("no HTTPS URL", "url", "http://git.example.invalid/repo.git"),
+        (
+            "unsupported fetcher",
+            "fetcher",
+            "/nix/store/99999999999999999999999999999999-nix-prefetch-git",
+        ),
+    ] {
+        let (closure, _) = unstructured_fetchgit_closure(
+            [5; 32],
+            "v0.24.8",
+            "qkmrvp7kijcp8ky6isxkmxxbbsljhxmg-builder.sh",
+            |drv| drv["env"][key] = json!(value),
+        );
+        let dirs = Dirs::new();
+        let err = match dirs.plan_closure(&closure, &cache) {
+            Ok(_) => panic!("expected {key} to fail planning"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, BuildError::Unsupported(m) if m.contains(base(SRC_DRV)) && m.contains(expected)),
+            "expected {expected:?}, got {err}"
+        );
+    }
+}
+
 #[test]
 fn realizes_fetchgit_fixed_output_with_submodules() {
     const SUB_URL: &str = "https://git.example.invalid/tree-sitter/vendor-lib.git";
