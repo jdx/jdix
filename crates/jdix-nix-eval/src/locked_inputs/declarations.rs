@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// GitHub and GitLab inputs may instead spell out literal `type`, `owner`,
 /// `repo` and any `ref`, `rev` and `dir` fields exactly as in the original.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
-/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
+/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query, and
+/// `dir=SUBDIR` when the original and locked records both name that directory.
 /// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
 /// can pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect

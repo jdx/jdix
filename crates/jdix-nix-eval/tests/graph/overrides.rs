@@ -45,6 +45,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "git+https://github.com/sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "git+https://github.com/sample/original?shallow=1&ref=main",
         "git+https://github.com/sample/original?ref=main&submodules=1",
+        "git+https://github.com/sample/original?dir=sub/deep&submodules=1",
         "git+https://example.org/sample/original",
         "git+https://example.org/sample/original?ref=refs/heads/main",
         "git+https://example.org/sample/original?ref=nixos-unstable&shallow=1",
@@ -197,6 +198,14 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         consumer.replace(
             "github:sample/original",
             "git+https://github.com/sample/original?lfs=1",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "git+https://github.com/sample/original?dir=../sub",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "git+https://github.com/sample/original?dir=sub&dir=sub",
         ),
         consumer.replace("github:sample/original", "path:/outside"),
         consumer.replace(

@@ -1,6 +1,6 @@
 //! A GitHub Git tree and a github: archive can differ at the same revision.
 //! Preserve the fetcher and compare literal URLs, including any .git suffix.
-use super::source::component;
+use super::source::{component, subdirectory};
 use super::{Error, Forge, Location, Source, fetch, wire};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,9 +23,11 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
     } else {
         (Forge::Git, String::new(), url)
     };
-    if locked.contains_key("dir") || locked.contains_key("allRefs") {
+    if locked.contains_key("allRefs") {
         return Err(unsupported());
     }
+    // parse_git has checked every component of a present directory.
+    let dir = locked.get("dir").and_then(|v| v.as_str()).map(String::from);
     if rev.bytes().all(|b| b == b'0') {
         return Err(Error::InvalidSource(id.into()));
     }
@@ -35,7 +37,7 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
         repo,
         rev,
         nar_hash: pin.nar_hash,
-        dir: None,
+        dir,
         last_modified,
         rev_count,
         submodules,
@@ -58,9 +60,14 @@ pub(super) fn declaration(
     if original.iter().any(|(k, v)| locked.get(k) != Some(v))
         || original.get("shallow") != locked.get("shallow")
         || original.get("submodules") != locked.get("submodules")
+        || original.get("dir") != locked.get("dir")
     {
         return Err(invalid());
     }
+    // Compare the declaration against the current spelling, which gives the
+    // directory once, as an option.
+    let dir = original.get("dir").and_then(|v| v.as_str());
+    let url = without_directory(url, dir).ok_or_else(invalid)?;
     let mut result = format!("git+{url}");
     let mut first = true;
     let unsupported = || Error::UnsupportedSource(id.into());
@@ -74,6 +81,10 @@ pub(super) fn declaration(
                 .as_str()
                 .filter(|s| valid_ref(s))
                 .ok_or_else(unsupported)?,
+            "dir" => value
+                .as_str()
+                .filter(|dir| subdirectory(dir))
+                .ok_or_else(invalid)?,
             "shallow" | "submodules" if value.as_bool() == Some(true) => "1",
             _ => return Err(unsupported()),
         };
@@ -84,6 +95,18 @@ pub(super) fn declaration(
         result.push_str(text);
     }
     Ok(result)
+}
+
+// Older Nix releases repeat the directory in the locked URL, as in
+// `"dir": "sub", "url": "https://example.org/r?dir=sub"`. Nix 2.36 keeps such a
+// lock, reads the directory from the attribute and requests the URL without
+// this option. A URL that names another directory, or one that the attributes
+// lack, has no single meaning, so return None.
+pub(super) fn without_directory<'a>(url: &'a str, dir: Option<&str>) -> Option<&'a str> {
+    match url.split_once("?dir=") {
+        None => Some(url),
+        Some((base, named)) => (Some(named) == dir).then_some(base),
+    }
 }
 
 // Compare a declared git URL against the canonical declaration URL, allowing
@@ -153,6 +176,7 @@ pub(super) fn replaced_url(url: &str) -> bool {
                 value == "1"
             }
             "ref" => valid_ref(value),
+            "dir" => subdirectory(value),
             "rev" => super::source::revision(value) && !value.bytes().all(|b| b == b'0'),
             _ => false,
         };

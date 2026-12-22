@@ -66,7 +66,8 @@ pub struct Source {
     /// organization, without the query Nix may add. For a cached
     /// store path, the logical store identity. Never open this path.
     /// For raw GitHub files, the exact URL path after the owner.
-    /// For [Forge::Git], the literal repository URL from the lock.
+    /// For [Forge::Git], the repository URL from the lock, without a `?dir=`
+    /// that repeats `dir`.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
     /// for raw files, cached paths and release tarballs without a revision.

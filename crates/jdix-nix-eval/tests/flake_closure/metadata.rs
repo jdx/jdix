@@ -342,6 +342,50 @@ fn locked_generic_git_inputs_evaluate_with_source_info() {
 }
 
 #[test]
+fn a_locked_git_directory_selects_the_flake_and_keeps_the_whole_tree() {
+    let flake = |label: &str| {
+        format!(
+            "{{ outputs = {{ self }}: {{ label = \"{label}\"; shared = import ../shared.nix; }}; }}\n"
+        )
+    };
+    let dep = archive(&[
+        ("flake.nix", &flake("root")),
+        ("shared.nix", "\"shared\"\n"),
+        ("sub/flake.nix", &flake("sub")),
+    ]);
+    let url = "https://example.org/team/dep/";
+    let root = format!(
+        r#"{{
+  inputs.dep.url = "git+{url}?dir=sub";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "${{dep.label}}-${{dep.shared}}-${{
+        if dep.outPath == dep.sourceInfo.outPath + "/sub" then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+    );
+    for recorded in [url.to_owned(), format!("{url}?dir=sub")] {
+        let lock = lock(
+            json!({"dep":{
+                "original":{"type":"git","url":recorded,"dir":"sub"},
+                "locked":{"type":"git","url":recorded,"dir":"sub","ref":"refs/heads/main",
+                          "rev":super::REV,"narHash":dep.hash,
+                          "lastModified":1700000000,"revCount":5}
+            }}),
+            json!({"dep":"dep"}),
+        );
+        let result = closure(&root, &lock, &[("dep", &dep)], "default").unwrap();
+        let name = result.derivations[&result.drv_path].json["env"]["name"]
+            .as_str()
+            .unwrap();
+        assert_eq!(name, "sub-shared-yes", "{recorded}");
+    }
+}
+
+#[test]
 fn locked_git_submodules_and_multi_option_queries() {
     let dep = archive(&[(
         "flake.nix",
