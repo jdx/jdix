@@ -95,7 +95,7 @@ impl StorePlan {
     /// [Self::execute_unsandboxed] in the store `open` returns, opened again
     /// to check it after the build.
     pub(super) fn execute_unsandboxed_in(
-        self,
+        mut self,
         open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
         if self.linux32 {
@@ -107,6 +107,7 @@ impl StorePlan {
                 "an unsandboxed build cannot recreate an output that is already valid".into(),
             ));
         }
+        self.render_graphs()?;
         warn(&self);
         // The build directory comes first: another build of this plan in the
         // same builds directory stops here, before it can claim anything.

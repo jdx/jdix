@@ -4,10 +4,12 @@ use jdix_nix_build::activation::{
 };
 use jdix_nix_build::{
     ClosureProfile, FetchedArchive, Installable, LocalFlake, LocalGitRevision, LockedFetch,
-    LockedFetcher, ResolvedInstallable, TracedResolution,
+    LockedFetcher, ResolvedInstallable, SourceCache, TracedResolution,
 };
+use jdix_store::source::{nar_from_files, nar_hash};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 const SYSTEM: &str = "x86_64-linux";
@@ -48,6 +50,11 @@ const FLAKE: &str = r#"{
       system = "x86_64-linux";
       builder = "/bin/sh";
     };
+    packages.x86_64-linux.time = builtins.derivation {
+      name = "time-${toString (self.lastModified or "none")}";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
     packages.x86_64-linux.whole = builtins.derivation {
       name = "whole";
       system = "x86_64-linux";
@@ -68,6 +75,7 @@ struct Project {
     gitlinks: BTreeSet<PathBuf>,
     git: Option<LocalGitRevision>,
     archive: bool,
+    last_modified: Option<u64>,
 }
 
 impl Project {
@@ -96,6 +104,7 @@ impl Project {
             gitlinks: BTreeSet::new(),
             git: None,
             archive: false,
+            last_modified: None,
         }
     }
 
@@ -134,6 +143,10 @@ impl Project {
         } else {
             flake
         };
+        let flake = match self.last_modified {
+            Some(time) => flake.with_last_modified(time),
+            None => flake,
+        };
         match &self.git {
             Some(git) if git.is_dirty() => flake
                 .with_dirty_git_revision(git.revision(), git.last_modified())
@@ -165,6 +178,7 @@ impl Project {
                 gitlinks: &self.gitlinks,
                 git: self.git.as_ref(),
                 archive: self.archive,
+                last_modified: self.last_modified,
             },
         )
     }
@@ -339,6 +353,121 @@ fn git_metadata_matters_only_as_far_as_the_evaluation_can_see_it() {
     assert!(dirty.closure.drv_path.ends_with("-rev-dirty.drv"));
     project.git = Some(LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap());
     assert_eq!(project.miss(rev), Miss::Git);
+}
+
+#[test]
+fn the_time_of_a_tree_without_git_matters_as_far_as_the_evaluation_can_see_it() {
+    let mut project = Project::new();
+    let time = Installable::Package("time");
+    let without = project.evaluate(time, SYSTEM);
+    assert!(without.closure.drv_path.ends_with("-time-none.drv"));
+    // The field now exists, so the fallback is no longer selected.
+    project.last_modified = Some(1);
+    assert_eq!(project.miss(time), Miss::LastModified);
+    let first = project.evaluate(time, SYSTEM);
+    assert!(first.closure.drv_path.ends_with("-time-1.drv"));
+    assert_eq!(project.hit(time), first);
+    project.last_modified = Some(2);
+    assert_eq!(project.miss(time), Miss::LastModified);
+    let second = project.evaluate(time, SYSTEM);
+    assert!(second.closure.drv_path.ends_with("-time-2.drv"));
+    project.last_modified = None;
+    assert_eq!(project.miss(time), Miss::LastModified);
+
+    // The default package never forces the time, only its presence.
+    project.last_modified = Some(1);
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    project.last_modified = Some(2);
+    assert_eq!(project.hit(DEFAULT), resolved);
+    project.last_modified = None;
+    assert_eq!(project.miss(DEFAULT), Miss::LastModified);
+
+    // Git metadata replaces the time.
+    project.git = Some(LocalGitRevision::clean(REV, 3, None).unwrap());
+    let git = project.evaluate(time, SYSTEM);
+    assert!(git.closure.drv_path.ends_with("-time-3.drv"));
+    project.last_modified = Some(4);
+    assert_eq!(project.hit(time), git);
+}
+
+#[test]
+fn evaluations_with_overridden_inputs_are_not_cached() {
+    // Holds the sources of both locks, by NAR hash.
+    struct Sources(Vec<(String, Vec<u8>)>);
+    impl SourceCache for Sources {
+        fn open(&self, nar_hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+            let nar = self.0.iter().find(|(hash, _)| hash == nar_hash);
+            Ok(nar.map(|(_, nar)| Box::new(nar.as_slice()) as Box<dyn io::Read>))
+        }
+        fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            panic!("every source is cached")
+        }
+    }
+    let sources = Sources(
+        ["locked", "overridden"]
+            .map(|text| nar_from_files([("name", text.as_bytes(), false)]).unwrap())
+            .map(|nar| (nar_hash(&nar), nar))
+            .into(),
+    );
+    let lock = |index: usize| {
+        let hash = &sources.0[index].0;
+        format!(
+            r#"{{"version":7,"root":"root","nodes":{{"root":{{"inputs":{{"dep":"dep"}}}},
+  "dep":{{"flake":false,"original":{{"type":"github","owner":"o","repo":"r"}},
+    "locked":{{"type":"github","owner":"o","repo":"r","rev":"{REV}","narHash":"{hash}"}}}}}}}}"#
+        )
+    };
+    let project = Project::new();
+    project.write("flake.lock", &lock(0));
+    project.write(
+        "flake.nix",
+        r#"{
+  inputs.dep = { url = "github:o/r"; flake = false; };
+  outputs = { self, dep }: {
+    packages.x86_64-linux.default = builtins.derivation {
+      name = builtins.readFile "${dep}/name";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}
+"#,
+    );
+    let evaluate = |flake: &LocalFlake| {
+        let inputs = flake
+            .fetch_with(&sources, |request| no_network(request.url))
+            .unwrap();
+        flake
+            .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, None)
+            .unwrap()
+    };
+    let plain = project.snapshot();
+    let mut overridden = project.snapshot();
+    overridden.set_lock_override(lock(1), vec!["dep".into()]);
+    let plain_result = evaluate(&plain);
+    let overridden_result = evaluate(&overridden);
+    let drv = |traced: &TracedResolution| traced.resolved().closure.drv_path.clone();
+    assert!(drv(&plain_result).ends_with("-locked.drv"));
+    assert!(drv(&overridden_result).ends_with("-overridden.drv"));
+
+    // Both have the same files on the host, so an entry for the override
+    // would answer for the lock file.
+    let cache = project.cache();
+    let store = |flake: &LocalFlake, traced: &TracedResolution| {
+        cache
+            .store(&project.key(DEFAULT, SYSTEM), flake, traced, b"payload")
+            .unwrap()
+    };
+    for (flake, traced) in [
+        (&overridden, &overridden_result),
+        (&plain, &overridden_result),
+        (&overridden, &plain_result),
+    ] {
+        assert_eq!(store(flake, traced), Err(Skipped::Overrides));
+        assert_eq!(project.miss(DEFAULT), Miss::Absent);
+    }
+    store(&plain, &plain_result).unwrap();
+    assert_eq!(project.hit(DEFAULT), plain_result.into_resolved());
 }
 
 #[test]
@@ -697,6 +826,7 @@ fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
                 gitlinks: &p.gitlinks,
                 git: None,
                 archive: false,
+                last_modified: None,
             },
         )
     };
@@ -996,7 +1126,19 @@ fn the_evaluation_must_match_the_key_and_flake_it_is_stored_for() {
             .unwrap(),
         Err(Skipped::Key)
     );
-    // The same bytes at another revision can evaluate differently.
+    // The same bytes with another time or revision can evaluate differently.
+    project.last_modified = Some(1);
+    assert_eq!(
+        cache
+            .store(
+                &project.key(DEFAULT, SYSTEM),
+                &project.snapshot(),
+                &resolved,
+                b""
+            )
+            .unwrap(),
+        Err(Skipped::Key)
+    );
     project.git = Some(LocalGitRevision::clean(REV, 1, None).unwrap());
     let revised = project.snapshot();
     assert_eq!(

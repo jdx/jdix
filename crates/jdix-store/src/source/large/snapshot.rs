@@ -1,5 +1,5 @@
 use super::{LargeSource, MAX_LINK_BYTES, VerifiedSource};
-use crate::source::{RootPolicy, nar_from_directory_with_empty_dirs};
+use crate::source::{ClosureFiles, RootPolicy, nar_from_directory_with_empty_dirs};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -13,6 +13,7 @@ pub struct SourceSnapshot {
     digest: [u8; 32],
     hash: String,
     references: Option<BTreeSet<String>>,
+    closure: Option<ClosureFiles>,
 }
 
 impl SourceSnapshot {
@@ -47,6 +48,7 @@ impl SourceSnapshot {
             digest,
             hash,
             references: None,
+            closure: None,
         })
     }
 
@@ -58,6 +60,7 @@ impl SourceSnapshot {
             digest,
             hash,
             references: None,
+            closure: None,
         }
     }
 
@@ -76,6 +79,20 @@ impl SourceSnapshot {
     /// unknown, as for every fresh capture.
     pub fn references(&self) -> Option<&BTreeSet<String>> {
         self.references.as_ref()
+    }
+
+    /// Attach the verified runtime closure of a realized output, including
+    /// the output itself. Evaluation can then read the other objects, which
+    /// must stay in place until it finishes.
+    #[must_use]
+    pub fn with_closure(mut self, closure: ClosureFiles) -> Self {
+        self.closure = Some(closure);
+        self
+    }
+
+    /// The verified runtime closure recorded for this output, if any.
+    pub fn closure(&self) -> Option<&ClosureFiles> {
+        self.closure.as_ref()
     }
 
     /// The exact canonical archive, independent of subsequent filesystem edits.

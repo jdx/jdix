@@ -1161,6 +1161,78 @@ fn a_nar_hash_pin_must_be_a_string() {
 }
 
 #[test]
+fn locks_the_null_device_without_opening_it() {
+    // The hash Nix 2.36.0 locks for an empty file.
+    let hash = "sha256-d6xi4mKdjkX2JFicDIv5niSzpyI0m/Hnm8GGAIU04kY=";
+    for url in ["file:///dev/null", "file:/dev/null"] {
+        for declared in [
+            format!(r#"url = "file+{url}";"#),
+            format!(r#"url = "{url}";"#),
+            format!(r#"type = "file"; url = "{url}";"#),
+        ] {
+            let flake =
+                format!(r#"{{ inputs.n = {{ {declared} flake = false; }}; outputs = _: {{ }}; }}"#);
+            let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+            let lock = json(outcome.lock());
+            assert_eq!(
+                lock["nodes"]["n"],
+                serde_json::json!({
+                    "flake": false,
+                    "locked": {"narHash": hash, "type": "file", "url": url},
+                    "original": {"type": "file", "url": url},
+                }),
+                "{declared}"
+            );
+            // The evaluator accepts what was locked.
+            jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
+        }
+        let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+        for declared in [
+            format!(r#"url = "{url}?narHash={encoded}";"#),
+            format!(r#"type = "file"; url = "{url}"; narHash = "{hash}";"#),
+        ] {
+            let flake =
+                format!(r#"{{ inputs.n = {{ {declared} flake = false; }}; outputs = _: {{ }}; }}"#);
+            let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+            let lock = json(outcome.lock());
+            assert_eq!(lock["nodes"]["n"]["original"]["narHash"], hash);
+            jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
+        }
+        for kind in ["git", "tarball"] {
+            let flake = format!(
+                r#"{{ inputs.n = {{ type = "{kind}"; url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#
+            );
+            let err = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+            assert!(
+                err.to_string().contains("the null device as input"),
+                "{err}"
+            );
+        }
+    }
+    // Nix 2.36.0 refuses each of these, or keeps the parameter in the URL.
+    let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+    for declared in [
+        r#"type = "file"; url = "file+file:///dev/null";"#.to_owned(),
+        r#"type = "file"; url = "file+file:/dev/null";"#.to_owned(),
+        format!(r#"type = "file"; url = "file:///dev/null?narHash={encoded}";"#),
+        format!(r#"url = "file:///dev/null"; narHash = "{hash}";"#),
+        format!(r#"url = "file:///dev/null?narHash=x"; narHash = "{hash}";"#),
+        format!(r#"url = "file:///dev/null?narHash=x&x=1"; narHash = "{hash}";"#),
+        r#"url = "file:///dev/null"; dir = "x";"#.to_owned(),
+    ] {
+        let flake =
+            format!(r#"{{ inputs.n = {{ {declared} flake = false; }}; outputs = _: {{ }}; }}"#);
+        assert!(
+            FlakeLocker::new(&flake, None).resolve(offline).is_err(),
+            "{declared}"
+        );
+    }
+    let pinned = r#"{ inputs.n = { type = "file"; url = "file:///dev/null"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; flake = false; }; outputs = _: { }; }"#;
+    let err = FlakeLocker::new(pinned, None).resolve(offline).unwrap_err();
+    assert!(err.to_string().contains("NAR hash mismatch"), "{err}");
+}
+
+#[test]
 fn a_url_nar_hash_pins_a_tarball() {
     let mut fake = Fake::default();
     fake.bodies.insert(

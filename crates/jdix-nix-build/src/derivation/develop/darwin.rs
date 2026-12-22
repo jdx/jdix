@@ -19,6 +19,24 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// Before a command, end `PATH` with the directory of the shell's own Bash
+/// when it holds an `sh` program, as nixpkgs' Bash does, so `sh` is found in
+/// a shell without a stdenv. The directory is an input the sandbox already
+/// allows. The host's `/bin/sh` stays out of reach. A `PATH` that setup made
+/// readonly stays as it is. The directory cannot contain a colon, which
+/// `PATH` would split, because relocation refuses such a prefix.
+const OWN_SH: &str = r#"
+if [[ -f $mise_dev_shell/sh && -x $mise_dev_shell/sh ]] && (PATH=${PATH-}) 2>/dev/null; then
+    export PATH="${PATH:+$PATH:}$mise_dev_shell" || exit 125
+fi
+"#;
+
+/// The directory for [OWN_SH], kept before setup runs. Setup can unset or
+/// change `BASH`, but not a readonly variable.
+const KEEP_SHELL: &str = r#"
+readonly mise_dev_shell="${BASH%/*}"
+"#;
+
 impl DevShellPlan {
     /// Relocate the verified inputs into a fresh short directory under
     /// `scratch` and run an explicit command under macOS Seatbelt. Pass a
@@ -244,7 +262,8 @@ impl DevShellPlan {
         }
         match argv {
             Some(argv) => {
-                self.launch_relocated(("", super::EXEC), false, scratch, argv, snapshot, source)
+                let tail = format!("{OWN_SH}{}", super::EXEC);
+                self.launch_relocated((KEEP_SHELL, &tail), false, scratch, argv, snapshot, source)
             }
             None => self.launch_relocated(
                 (environment::KEEP_STDOUT, environment::CAPTURE),
@@ -492,8 +511,9 @@ fn remove_until_gone(
             result => result?,
         }
         match fs::symlink_metadata(directory) {
+            Ok(_) => {}
             Err(e) if e.kind() == NotFound => return Ok(()),
-            result => drop(result?),
+            Err(e) => return Err(e),
         }
     }
     Err(DirectoryNotEmpty.into())

@@ -21,7 +21,10 @@
 //! When planning a verified flake closure, `/. + text` can construct a
 //! lexical path from a plain absolute string of up to 512 bytes. This
 //! supports option validation with `dirOf`, `baseNameOf`, `isPath` and
-//! `toString`. The path cannot authorize imports, copies or reads.
+//! `toString`. The path cannot authorize imports, copies or reads. The
+//! exception is text that `toString` or `unsafeDiscardStringContext` returned
+//! for a verified source, or for a build output this evaluation has read.
+//! `/. + text` then names that source entry, and interpolation copies it.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -498,6 +501,11 @@ impl CompatibilityTarget {
     /// no store hash. The string can have a context of plain paths, such as
     /// `"${dirOf (builtins.toFile "a" "")}/url"`, but not of derivation
     /// outputs. Strings for other store paths fail.
+    /// `builtins.scopedImport` takes the same archive paths as `import`, but not
+    /// `<nix/fetchurl.nix>`. Its set adds names over the globals for that file
+    /// alone, and each call evaluates the file again. A set that defines `__sub`,
+    /// `__mul`, `__div`, `__lessThan`, `__findFile` or `__nixPath` is refused,
+    /// because Nix would use them for operators and `<name>` in the file.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.
@@ -515,6 +523,9 @@ impl CompatibilityTarget {
     /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
     /// and one-based line and byte column. Expression-only bindings and fields
     /// without positions yield null. Internal derivation positions are unsupported.
+    /// The filename is plain text and cannot be opened here. In a flake
+    /// closure, the filename and strings that extend it or its `dirOf` can be
+    /// read within the source tree they name, like those from `toString ./x`.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
     ///

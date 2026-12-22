@@ -214,3 +214,22 @@ fn rewrites_only_complete_selected_references() {
         "/private/ABY"
     );
 }
+
+/// A reference graph keeps the hash of the store object, not of the copy.
+#[test]
+fn a_reference_graph_names_the_copy_and_keeps_the_store_objects_hash() {
+    let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+    let names = BTreeMap::from([(name, "/private/tool")]);
+    let graph = |path: &str| {
+        let hash = format!("sha256:{}", "b".repeat(52));
+        serde_json::json!({"graph": [{
+            "closureSize": 120, "narHash": hash, "narSize": 120,
+            "path": path, "references": [path], "valid": true,
+        }]})
+        .to_string()
+    };
+    assert_eq!(
+        environment_value(&graph(&format!("{STORE}{name}")), &names).unwrap(),
+        graph("/private/tool")
+    );
+}

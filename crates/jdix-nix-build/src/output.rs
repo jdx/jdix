@@ -270,8 +270,9 @@ pub(super) struct Audit {
     pub nar_sha256: [u8; 32],
     pub nar_size: u64,
     pub references: BTreeSet<String>,
-    /// Store paths in the output that name no input or output. Like Nix,
-    /// these are text, never references, so they never enter a closure.
+    /// Store paths in the output that name no input or output, so they never
+    /// enter a closure. One with a candidate's hash part still puts that
+    /// candidate in [Self::references], as in Nix.
     pub dangling: BTreeSet<String>,
 }
 
@@ -580,11 +581,45 @@ pub(crate) fn nar_size(root: &Path) -> Result<u64, BuildError> {
 }
 
 pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<(), BuildError> {
-    fn string<W: std::io::Write>(hash: &mut W, bytes: &[u8]) -> std::io::Result<()> {
-        hash.write_all(&(bytes.len() as u64).to_le_bytes())?;
-        hash.write_all(bytes)?;
-        hash.write_all(&[0; 8][..(8 - bytes.len() % 8) % 8])
+    struct Plain<'a, W>(&'a mut W);
+    impl<W: std::io::Write> std::io::Write for Plain<'_, W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
     }
+    impl<W: std::io::Write> NarSink for Plain<'_, W> {}
+    nar_walk(root, &mut Plain(hash))
+}
+
+/// Receives a NAR in order, and can see which bytes are a link's target or
+/// a file's contents.
+pub(crate) trait NarSink: std::io::Write + Sized {
+    /// The target of a symlink `depth` components below the root.
+    fn link(&mut self, target: &[u8], _depth: usize) -> std::io::Result<()> {
+        nar_string(self, target)
+    }
+
+    /// The contents of a regular file, without their length and padding.
+    /// Returns the number of bytes copied.
+    fn contents(&mut self, file: &mut File) -> std::io::Result<u64> {
+        std::io::copy(file, self)
+    }
+}
+
+/// A length-prefixed, zero-padded NAR string.
+pub(crate) fn nar_string<W: std::io::Write>(hash: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    hash.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    hash.write_all(bytes)?;
+    hash.write_all(&[0; 8][..(8 - bytes.len() % 8) % 8])
+}
+
+/// Serialize an object as a NAR, under the same rules as [nar_digest].
+pub(crate) fn nar_walk<W: NarSink>(root: &Path, hash: &mut W) -> Result<(), BuildError> {
+    use nar_string as string;
     string(hash, b"nix-archive-1")?;
     // Directory entries are closed after their children.
     enum Step {
@@ -644,7 +679,7 @@ pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<
             }
             string(hash, b"contents")?;
             hash.write_all(&meta.len().to_le_bytes())?;
-            let copied = std::io::copy(&mut File::open(&path)?, hash)?;
+            let copied = hash.contents(&mut File::open(&path)?)?;
             if copied != meta.len() {
                 return Err(invalid());
             }
@@ -652,7 +687,7 @@ pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<
         } else if meta.is_symlink() {
             string(hash, b"symlink")?;
             string(hash, b"target")?;
-            string(hash, fs::read_link(&path)?.as_os_str().as_encoded_bytes())?;
+            hash.link(fs::read_link(&path)?.as_os_str().as_encoded_bytes(), depth)?;
         } else {
             return Err(invalid());
         }
@@ -681,8 +716,8 @@ impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
 /// Serialize an unrelocated output as a NAR. Returns its SHA-256 and the
 /// candidate store paths whose hash parts occur in it. The root must be a
 /// regular file, directory or symlink and every file mode canonical. Special files,
-/// links leaving the output or the candidates and complete store references
-/// that do not name a candidate exactly are rejected.
+/// links leaving the output or the candidates and too many dangling store
+/// paths are rejected.
 pub(super) fn audit_store(
     root: &Path,
     candidates: &BTreeMap<[u8; 32], String>,

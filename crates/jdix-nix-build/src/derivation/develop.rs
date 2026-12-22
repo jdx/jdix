@@ -1,9 +1,7 @@
 //! Explicit development commands over already realised, unrelocated inputs.
 
-use super::store::{
-    Context, LocalObject, Placeholders, Pool, StorePlan, attribute_files, check_sandbox_paths,
-};
-use super::{Derivation, STORE};
+use super::store::{Context, LocalObject, Placeholders, Pool, StorePlan, check_sandbox_paths};
+use super::{Derivation, STORE, references};
 use crate::{BuildError, Input};
 #[cfg(target_os = "linux")]
 use crate::{SandboxError, check_sandbox, sandbox::Workspace};
@@ -181,7 +179,8 @@ impl DevShellPlan {
             outputs,
             bindings,
         } = Self::checked(closure)?;
-        let pool = Pool::new(objects)?;
+        let mut pool = Pool::new(objects)?;
+        pool.add_input_addressed(crate::closure::input_addressed_outputs(closure));
         let sandbox_paths = BTreeMap::from([("/bin/sh".into(), shell.clone())]);
         check_sandbox_paths(&sandbox_paths, &pool)?;
         let context = Context {
@@ -229,8 +228,9 @@ impl DevShellPlan {
                         env_map.remove("shellHook");
                         env_map.remove("HOME");
                     }
-                    plan.build_files = attribute_files(&filtered, &plan.outputs);
+                    plan.replace_attributes(filtered);
                 }
+                plan.render_graphs()?;
                 let placeholders = Placeholders::new(&plan.outputs);
                 let command_hook = hook.as_ref().map(|text| placeholders.resolve(text));
                 (hook, command_hook)
@@ -337,8 +337,10 @@ impl DevShellPlan {
         drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
         {
-            if drv.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
-                return Err(Unsupported("passAsFile".into()));
+            for name in ["passAsFile", references::ATTRIBUTE] {
+                if drv.env.get(name).is_some_and(|v| !v.is_empty()) {
+                    return Err(Unsupported(name.into()));
+                }
             }
             if drv.structured_attrs.is_some() {
                 return Err(Unsupported(
@@ -362,6 +364,19 @@ impl DevShellPlan {
             Some(attrs) => {
                 for key in attrs.keys() {
                     check_structured_shell_key(key)?;
+                }
+                // A graph would replace what the shell reads or withholds.
+                for name in references::parse_structured(attrs)?.keys() {
+                    check_structured_shell_key(name)?;
+                    if matches!(
+                        name.as_str(),
+                        "shellHook" | "HOME" | "env" | "stdenv" | "outputs"
+                    ) {
+                        return Err(Unsupported(format!(
+                            "{} named {name}",
+                            references::ATTRIBUTE
+                        )));
+                    }
                 }
                 if let Some(env_value) = attrs.get("env") {
                     if let Some(env_map) = env_value.as_object() {
@@ -398,6 +413,17 @@ impl DevShellPlan {
             None => {
                 for key in drv.env.keys() {
                     check_shell_key(key)?;
+                }
+                // Outputs are directories next to the graphs.
+                let graphs = drv.env.get(references::ATTRIBUTE);
+                let graphs = references::parse(graphs.map_or("", String::as_str))?;
+                for slot in output_slots(outputs.keys().cloned()).values() {
+                    if graphs.contains_key(slot) {
+                        return Err(Unsupported(format!(
+                            "{} named {slot}",
+                            references::ATTRIBUTE
+                        )));
+                    }
                 }
                 // Never let passAsFile turn the withheld hook into a readable
                 // shellHookPath, or replace a required setup binding by a file.
