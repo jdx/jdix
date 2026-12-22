@@ -587,6 +587,11 @@ fn fails_closed_on_unsupported_vendor_derivations() {
         ("buildPhase", "composer install", "buildPhase"),
         ("nativeBuildInputs", &composer1, "requires a release of"),
         ("version", "dev-main", "has version \"dev-main\""),
+        (
+            "COMPOSER_DISABLE_NETWORK",
+            "1",
+            "composerVendorHook COMPOSER_DISABLE_NETWORK",
+        ),
     ] {
         let mut drv = drv.clone();
         drv["env"][key] = json!(value);

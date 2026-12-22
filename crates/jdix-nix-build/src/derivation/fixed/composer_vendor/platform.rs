@@ -166,7 +166,19 @@ impl Bound {
 
     /// The bound at a release or prerelease.
     fn at(version: &str) -> Option<Self> {
-        let bound = Self::parse(version)?;
+        let mut bound = Self::parse(version)?;
+        // Whether build metadata and other spellings of `-stable` change the order
+        // depends on the operator.
+        let lowercase = version.to_ascii_lowercase();
+        let stable = lowercase.contains("stable");
+        if version.contains('+') || (stable && !lowercase.ends_with("-stable")) {
+            return None;
+        }
+        // Composer only knows the lowercase suffix. Another one is before all
+        // prereleases, as the version is without a suffix in `>=`.
+        if stable && !version.ends_with("-stable") {
+            bound.stability = DEV;
+        }
         // Composer's message has the numbers as the constraint spells them, so
         // refuse a leading zero rather than leave it out.
         let normalized = normalize(version)?;
@@ -218,7 +230,7 @@ impl Bound {
     /// The bound before all prereleases of a release, or at a prerelease.
     fn before(version: &str) -> Option<Self> {
         let mut bound = Self::at(version)?;
-        if bound.stability == STABLE && !version.to_ascii_lowercase().contains("stable") {
+        if bound.stability == STABLE && !version.ends_with("-stable") {
             bound.stability = DEV;
         }
         Some(bound)
@@ -297,6 +309,48 @@ mod tests {
     use super::super::{Links, php::Value};
     use super::*;
 
+    /// The checks that Composer 2.7.7 and 2.8.11 write for these constraints.
+    #[test]
+    fn checks_the_version_like_composer() {
+        for (constraint, expected) in [
+            (">=8.1 >8.1-beta", "> 80100"),
+            (">=8.1-stable", ">= 80100"),
+            (">=8.1-STABLE", ">= 80100"),
+            (">=8.1-stable >8.1-beta", ">= 80100"),
+            (">=8.1-STABLE >8.1-beta", "> 80100"),
+            ("^8.1-stable >8.1-beta", ">= 80100"),
+            ("^8.1-STABLE >8.1-beta", "> 80100"),
+            ("~8.1-Stable >8.1-beta", "> 80100"),
+            ("8.1-stable >8.1-beta", ">= 80100"),
+            ("8.1-STABLE >8.1-beta", "> 80100"),
+            ("8.1-stable - 8.3 >8.1-beta", ">= 80100"),
+            ("8.1-STABLE - 8.3 >8.1-beta", "> 80100"),
+            (">8.1-STABLE >=8.1-stable", ">= 80100"),
+            (">=8.1-stable || >8.1-beta", "> 80100"),
+            (">=8.0, <08.1", ">= 80000"),
+            (">=8.0, <=08.1", ">= 80000"),
+            (">=8.0, !=08.1", ">= 80000"),
+            (">=8.0 <>08.1", ">= 80000"),
+            (">=8.0, <8.1+STABLE", ">= 80000"),
+        ] {
+            let bound = lower_bound(constraint).expect(constraint);
+            let operator = if bound.exclusive { ">" } else { ">=" };
+            let [major, minor, patch, _] = bound.numbers;
+            let id = major * 10000 + minor * 100 + patch;
+            assert_eq!(format!("{operator} {id}"), expected, "{constraint}");
+        }
+        // It writes `> 80100` for the first and `>= 80100` for the second.
+        for constraint in [
+            ">=8.1+STABLE >8.1-beta",
+            "^8.1+STABLE >8.1-beta",
+            "8.1+build",
+            ">=8.1stable",
+            "^8.1-stable+build",
+        ] {
+            assert_eq!(lower_bound(constraint), None, "{constraint}");
+        }
+    }
+
     #[test]
     fn leaves_out_the_extensions_that_packages_provide() {
         let json: Value = serde_json::from_str("{}").expect("an object");
@@ -341,10 +395,6 @@ mod tests {
             ("~7.2.5 || ^8.0", [7, 2, 5, 0], false),
             ("^8.0|^7.1.3", [7, 1, 3, 0], false),
             (">= 5.6, <9", [5, 6, 0, 0], false),
-            (">=8.0, <08.1", [8, 0, 0, 0], false),
-            (">=8.0, <=08.1", [8, 0, 0, 0], false),
-            (">=8.0, !=08.1", [8, 0, 0, 0], false),
-            (">=8.0 <>08.1", [8, 0, 0, 0], false),
             (">7.0 <8.0", [7, 0, 0, 0], true),
             ("7.*", [7, 0, 0, 0], false),
             ("7.3 - 8.1", [7, 3, 0, 0], false),
@@ -381,9 +431,8 @@ mod tests {
         assert!(compare("8.0.0RC2", "8.0").is_lt());
         assert!(compare("8.0", "8.0.0-p1").is_lt());
         assert!(compare("8.0", ">8.0").is_lt());
-        // Unless it names the release, in any case.
-        for stable in [">=8.1-stable", ">=8.1-STABLE"] {
-            assert!(compare(stable, "8.1").is_eq(), "{stable}");
-        }
+        // Unless it names the release, in lowercase.
+        assert!(compare(">=8.1-stable", "8.1").is_eq());
+        assert!(compare(">=8.1-STABLE", ">=8.1").is_eq());
     }
 }

@@ -167,7 +167,7 @@ pub(super) fn parse(
     }
     let offline = attrs.exported("COMPOSER_DISABLE_NETWORK")?;
     if !matches!(offline.as_str(), "" | "0") {
-        return Err("composerRepositoryHook COMPOSER_DISABLE_NETWORK is unsupported".into());
+        return Err(format!("{hook} COMPOSER_DISABLE_NETWORK is unsupported"));
     }
     let input = |key: &str| {
         let path = attrs.get(key)?;
