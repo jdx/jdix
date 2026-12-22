@@ -1,6 +1,6 @@
 use super::{
-    Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, literal, revision,
-    take_dir, unsupported, value, wire,
+    Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, gitlab_ref, literal,
+    revision, take_dir, unsupported, value, wire,
 };
 
 pub(super) fn direct_matches(
@@ -57,6 +57,7 @@ pub(super) fn direct_matches(
         };
         return Ok(declared == url
             || forge_pin_query(&declared, url)
+            || github_ref_directory(&declared, url)
             || sourcehut_pin_query(&declared, url));
     }
     fields_match(declaration, original)
@@ -139,6 +140,22 @@ fn forge_pin_query(declared: &str, canonical: &str) -> bool {
             == Some(pin)
 }
 
+// The canonical URL of a ref that spells a full revision keeps it in the
+// query. With a directory, the two options can be in either order.
+fn github_ref_directory(declared: &str, canonical: &str) -> bool {
+    let options = |url: &str| {
+        let (base, query) = url.strip_prefix("github:")?.split_once('?')?;
+        let (first, second) = query.split_once('&')?;
+        Some([base, first, second].map(str::to_owned))
+    };
+    let (Some([base, dir, name]), Some([path, first, second])) =
+        (options(declared), options(canonical))
+    else {
+        return false;
+    };
+    (base, name, dir) == (path, first, second)
+}
+
 // Split a declared URL into its base and pin option. A `dir` option beside the
 // pin must equal the canonical URL's, and is removed from both. Without one,
 // the caller compares the canonical URL's `?dir=` as part of the pin, so a
@@ -213,7 +230,7 @@ pub(super) fn pin_option<'a>(forge: &str, query: &'a str) -> Option<&'a str> {
     match query.split_once('=')? {
         ("rev", rev) if revision(rev) => Some(rev),
         ("ref", name) if forge == "github" && github_archive_ref(name, None) => Some(name),
-        ("ref", name) if forge == "gitlab" && github_ref(name) => Some(name),
+        ("ref", name) if forge == "gitlab" && gitlab_ref(name, None) => Some(name),
         _ => None,
     }
 }
