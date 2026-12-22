@@ -40,7 +40,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
                 "node_4".into(),
                 FlakeInput {
                     source: library.source.as_ref().unwrap(),
-                    files: root(LEAF),
+                    // Unlike every other leaf, so a test can tell it apart.
+                    files: root(&LEAF.replace("ok", "library")),
                 },
             );
         }
@@ -62,7 +63,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             )
             .replace("{ self, dep }", "{ self, lib, dep }")
     };
-    assert_eq!(plan(&own, &kept, &follows("lib")).unwrap().args, ["ok"]);
+    assert_eq!(
+        plan(&own, &kept, &follows("lib")).unwrap().args,
+        ["library"]
+    );
     for url in [
         "github:sample/original?dir=lib&ref=v0.45.2",
         "gitlab:sample/original?dir=lib&ref=v0.45.2",
