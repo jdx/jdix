@@ -57,6 +57,10 @@ pub(super) fn github_owner(owner: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub forge: Forge,
+    /// The literal GitLab host from the lock, or `None` when the lock has none.
+    /// Always `None` for other sources. As in Nix, an explicit `gitlab.com`
+    /// is not the same declaration as an omitted host.
+    pub host: Option<String>,
     /// GitLab subgroup separators stay percent-encoded as supplied by the lock.
     /// For NixOS releases, the channel. For FlakeHub, the organization.
     /// For a cached store path, the indirect registry ID.
@@ -85,6 +89,7 @@ impl Source {
     #[cfg(feature = "verified-sources")]
     pub(crate) fn is_github_tree(&self) -> bool {
         self.forge == Forge::Github
+            && self.host.is_none()
             && github_owner(&self.owner)
             && self.repo.len() <= 100
             && component(&self.repo)
@@ -129,11 +134,14 @@ impl Source {
             _ => return Err(unsupported()),
         };
         // Do not discard fetcher options that can change the source tree.
-        if attrs.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "type" | "owner" | "repo" | "rev" | "narHash" | "dir" | "lastModified" | "revCount"
-            )
+        // Only GitLab pins carry their host. A GitHub or SourceHut pin is
+        // identified by its owner, repository and revision on the default host.
+        if attrs.keys().any(|key| match key.as_str() {
+            "type" | "owner" | "repo" | "rev" | "narHash" | "dir" | "lastModified" | "revCount" => {
+                false
+            }
+            "host" => forge != Forge::Gitlab,
+            _ => true,
         }) {
             return Err(unsupported());
         }
@@ -145,16 +153,19 @@ impl Source {
         let rev = text("rev")?;
         let nar_hash = text("narHash")?;
         let dir = attrs.get("dir").map(|_| text("dir")).transpose()?;
+        let host = attrs.get("host").map(|_| text("host")).transpose()?;
         if !forge.valid_owner(owner)
             || !component(repo)
             || !revision(rev)
             || !sha256_sri(nar_hash)
             || dir.is_some_and(|path| !subdirectory(path))
+            || host.is_some_and(|host| !super::fetch::hostname(host))
         {
             return Err(invalid());
         }
         Ok(Self {
             forge,
+            host: host.map(String::from),
             owner: owner.into(),
             repo: repo.into(),
             rev: rev.into(),
