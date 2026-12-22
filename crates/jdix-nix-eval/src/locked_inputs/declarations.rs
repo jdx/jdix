@@ -44,7 +44,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// GitHub original refs also accept `release/NAME` where NAME starts with a
 /// digit, `pull/N/head`, `pull/N/merge`, `refs/heads/NAME` or `refs/tags/NAME`
 /// with one of the names above, or
-/// a 12–39 digit hex prefix matching the full locked commit.
+/// a 12–39 digit hex prefix matching the full locked commit. The full locked
+/// commit is accepted only as `?ref=FULL_REV` or a structured `ref`, which Nix
+/// keeps apart from a revision.
 /// Other pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
 /// must authenticate the lock, including the full revision and archive hash.
@@ -438,7 +440,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
                 && component(repo)
                 && (query
                     .strip_prefix("ref=")
-                    .is_some_and(|reference| github_archive_ref(reference, None))
+                    .is_some_and(|name| github_archive_ref(name, None) || revision(name))
                     || query.strip_prefix("rev=").is_some_and(revision)));
         }
         Some((path, query)) if forge == "sourcehut" => {
@@ -766,7 +768,7 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
             if source.forge == Forge::Github
                 && original.get("type").and_then(|v| v.as_str()) == Some("github")
             {
-                github_archive_ref(name, Some(&source.rev))
+                github_archive_ref(name, Some(&source.rev)) || **name == source.rev
             } else {
                 github_ref(name)
             }
@@ -847,7 +849,16 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
             return Err(Error::UnsupportedSource(id.into()));
         }
         let name = named_ref(id, source, original)?;
-        url.push('/');
+        // Nix reads `/FULL_REV` as a revision, so only `?ref=FULL_REV` is
+        // the declaration of a ref that spells the locked commit.
+        if revision(name) {
+            if source.dir.is_some() {
+                return Err(Error::UnsupportedSource(id.into()));
+            }
+            url.push_str("?ref=");
+        } else {
+            url.push('/');
+        }
         url.push_str(name);
     } else if original.contains_key("rev") {
         url.push('/');

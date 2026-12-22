@@ -329,6 +329,73 @@ fn github_names_match_exactly_without_changing_the_pin() {
     }
 }
 
+// Nix 2.36.0 stores `?ref=FULL_REV` as `original.ref`, and `/FULL_REV` and
+// `?rev=FULL_REV` as `original.rev`. It relocks when the two differ.
+#[test]
+fn a_github_ref_that_spells_the_locked_revision_stays_distinct_from_a_revision() {
+    let graph = resolve(&lock().to_string()).unwrap();
+    let fields = |key: &str, value: &str| {
+        ROOT.replace(
+            r#"inputs.lib.url = "github:tools/helpers";"#,
+            &format!(
+                r#"inputs.lib = {{ type = "github"; owner = "tools"; repo = "helpers"; {key} = "{value}"; }};"#
+            ),
+        )
+    };
+    let url = |suffix: String| ROOT.replace("helpers", &format!("helpers{suffix}"));
+    let as_ref = [url(format!("?ref={REV}")), fields("ref", REV)];
+    let as_rev = [
+        url(format!("/{REV}")),
+        url(format!("?rev={REV}")),
+        fields("rev", REV),
+    ];
+    let pinned = |key: &str, value: &str| {
+        let mut lock = lock();
+        lock["nodes"]["helpers_2"]["original"][key] = json!(value);
+        lock
+    };
+    for (key, right, wrong) in [
+        ("ref", &as_ref[..], &as_rev[..]),
+        ("rev", &as_rev[..], &as_ref[..]),
+    ] {
+        let raw = pinned(key, REV).to_string();
+        for source in right {
+            assert_eq!(reconcile(source, &raw).unwrap(), graph, "{source}");
+        }
+        for source in wrong.iter().chain([
+            &ROOT.to_string(),
+            &url(format!("?ref={}", &REV[..12])),
+            &url(format!("?ref={REV}&dir=sub")),
+            &url(format!("?ref=refs/heads/{REV}")),
+        ]) {
+            assert_eq!(
+                reconcile(source, &raw),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{source}"
+            );
+        }
+    }
+
+    // The ref must be the very commit that the lock pins.
+    let other = REV.chars().rev().collect::<String>();
+    assert_ne!(other, REV);
+    for name in [&other, &REV.to_uppercase(), &format!("{REV}0")] {
+        assert!(
+            reconcile(
+                &url(format!("?ref={name}")),
+                &pinned("ref", name).to_string()
+            )
+            .is_err()
+        );
+    }
+    let mut both = pinned("ref", REV);
+    both["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    assert!(reconcile(&as_ref[0], &both.to_string()).is_err());
+    let mut null = pinned("ref", &"0".repeat(40));
+    null["nodes"]["helpers_2"]["locked"]["rev"] = json!("0".repeat(40));
+    assert!(reconcile(&url(format!("?ref={}", "0".repeat(40))), &null.to_string()).is_err());
+}
+
 #[test]
 fn github_ref_query_requires_one_matching_name_and_repository() {
     let mut named = lock();
@@ -364,7 +431,6 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         "",
         "HEAD",
         "deadbeef",
-        REV,
         ".hidden",
         "1234567",
         "1deadbeef-cafe",
