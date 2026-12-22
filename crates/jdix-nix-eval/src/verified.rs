@@ -15,11 +15,14 @@ mod fetcher;
 mod import;
 mod plan;
 mod references;
+mod relative;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
-pub use import::{ImportRequest, ImportedOutput};
+pub use import::{ImportRequest, ImportedOutput, OutputRealizer};
+pub(crate) use import::{Realize, on_worker_realizing};
+pub(crate) use plan::producer;
 pub use plan::{EvaluationStep, plan_installable_at};
 pub(crate) use references::References;
 
@@ -127,10 +130,13 @@ impl LocalGitRevision {
         self.expanded_hash.is_some()
     }
 
-    fn source_fields(&self) -> Vec<(&'static str, Meta)> {
+    // Nix describes submodules only for a tree that it fetched with Git.
+    fn source_fields(&self, archive: bool) -> Vec<(&'static str, Meta)> {
         let short = &self.revision[..7];
         let mut info = Vec::from(modified_fields(self.last_modified));
-        info.push(("submodules", Meta::Bool(self.has_submodules())));
+        if !archive {
+            info.push(("submodules", Meta::Bool(self.has_submodules())));
+        }
         if self.dirty {
             info.push(("dirtyRev", Meta::Text(format!("{}-dirty", self.revision))));
             info.push(("dirtyShortRev", Meta::Text(format!("{short}-dirty"))));
@@ -288,8 +294,9 @@ pub struct FlakeClosure {
     /// their recursive input `.drv` files, keyed by full `.drv` store path.
     /// Empty when no derivation references a `.drv` recipe among its sources.
     pub source_derivations: BTreeMap<String, String>,
-    /// Logical output store paths read during evaluation, mapped to the
-    /// `sha256:<base32>` NAR digest of the verified archive the evaluator read.
+    /// Logical output store paths read during evaluation, and the objects of
+    /// their closures that it consulted, mapped to the `sha256:<base32>` NAR
+    /// digest of the verified contents.
     /// Any build, substitution or runtime closure that requires one of these
     /// paths must match its evaluated digest. This is evaluation evidence,
     /// never part of a derivation hash.
@@ -361,6 +368,20 @@ impl FlakeClosure {
 /// evaluation error. [resolve_installable_at_with_sources] can supply a
 /// [LockedFetcher] for the locked ones.
 ///
+/// `builtins.getFlake` accepts `github:OWNER/REPO/REV` with a full commit
+/// and finds its tree as `fetchTree` does. The flake is called like a
+/// locked input. If it has inputs, its own `flake.lock` must match their
+/// declarations and pin each one to a GitHub commit, HTTPS tarball or HTTPS
+/// file by NAR hash. They are all fetched before the flake is called. Its
+/// `nixConfig` is never applied. It also accepts
+/// `https://HOST/PATH?narHash=HASH`, a tarball pinned by its SRI hash, under
+/// the same rules. A tarball's server may report a commit and a time that are
+/// not known here, so a result that depends on them fails. The last form is
+/// `path:STORE_PATH?narHash=HASH`. It must name the root of a locked input or
+/// of a tree fetched during this evaluation, and the hash must be that tree's.
+/// As in Nix, its `sourceInfo` has only an `outPath`. All forms can have a
+/// `dir` parameter. Other references fail without I/O.
+///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// with larger shared budgets of 2,048 files, 3,072 lookup paths, 12 MiB
 /// of source, 1,048,576 tokens and 512 times the usual work budget
@@ -368,11 +389,18 @@ impl FlakeClosure {
 /// Each `fromJSON` document and ordinary imported module may use up to
 /// 3 MiB. Up to two larger modules may end in a flat set of static bindings,
 /// including inside a let expression or a function argument such as
-/// `makeScope scope (self: { ... })`. Each has a separate allowance of 16 MiB and
-/// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or wrapper,
-/// 131,072 additional identifiers, 131,072 free variable references and
-/// 131,072 tokens across all forced fields are supported. Reading a file
-/// as text still spends the ordinary aggregate byte budget.
+/// `makeScope scope (self: { ... })`. A let around it may bind further large
+/// flat sets, as node2nix does for shared sources. They don't count as wrapper.
+/// One of these sets has to be flat, and any other set must fit in the wrapper.
+/// A dotted binding may extend a field of a flat set, which forces that field.
+/// Each module has a separate allowance of 16 MiB and 2,097,152 tokens. Up to
+/// 32,768 fields, 8,192 tokens per field or wrapper, 131,072 additional
+/// identifiers, 131,072 free variable references and 131,072 tokens across all
+/// forced fields are supported, shared by all flat sets of a module.
+/// Files with the same bytes, as in two inputs that lock one nixpkgs revision,
+/// share all of these and count as one module. When the allowances run out,
+/// each further copy spends the ordinary aggregate byte budget, and so does
+/// reading a file as text.
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
 /// three subsequent catalogs of 64 KiB to 3 MiB each, up to 8 MiB combined
@@ -476,18 +504,25 @@ pub fn resolve_installable_at_with_git(
 /// existing pin for the same fetcher, or be selected by a plain store path. The root,
 /// locked nodes, additional trees and imported outputs together may number
 /// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
-/// evaluator to read that output for an exact derivation reference.
-/// Every output actually read is recorded in [FlakeClosure::imported_outputs]
+/// evaluator to read that output for an exact derivation reference. With
+/// [ImportedOutput::with_closure], an evaluation that has read the output can
+/// also use `readFile`, `readDir`, `readFileType`, `pathExists` and `hashFile`
+/// on the other objects of its runtime closure, through links or by their
+/// store path. It can't import code by such a path.
+/// An object costs work for each byte of its NAR when an evaluation first uses it.
+/// Every output and closure object actually read is recorded in [FlakeClosure::imported_outputs]
 /// with its verified NAR digest so realization can bind any reused output to
 /// the exact bytes evaluation read.
 ///
 /// With [SourceOptions::fetcher], a forced `fetchTree` of a full GitHub
 /// commit or of an HTTPS tarball with a `narHash`, or a `fetchTarball`
-/// with a `sha256`, that no verified tree matches goes to the fetcher. The
-/// evaluator requires the fetcher to report any requested hash, checks the
-/// NAR bytes against the reported hash, and mounts the tree as `source`. Up to
-/// 512 trees can be fetched. Like extra trees, they are reachable only
-/// through the values that the fetch returned.
+/// with a `sha256`, that no verified tree matches goes to the fetcher. So do
+/// the GitHub commit or HTTPS tarball with a `narHash` that `getFlake` names
+/// and the inputs its `flake.lock` pins. The evaluator requires the fetcher to
+/// report any requested hash, checks the NAR bytes against the reported hash,
+/// and mounts the tree as `source`. Up to 512 trees can be fetched. Like extra
+/// trees, they are reachable only through the values that the fetch returned,
+/// or by `getFlake` with both their store path and hash.
 ///
 /// Set [SourceOptions::profile] to [ClosureProfile::Nixpkgs] only if the
 /// caller has budgeted for a larger evaluation. The evaluator never retries
@@ -596,13 +631,15 @@ fn run_locked(
     };
     let invalid = |err| Error::Inputs(Box::new(err));
     let expanded = options.git.and_then(|git| git.expanded_hash.as_deref());
+    if options.archive && expanded.is_some() {
+        return Err(Error::InvalidPackage("an archive has no Git submodules"));
+    }
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
     let none = BTreeMap::new();
     let unavailable = options.unavailable.unwrap_or(&none);
-    let (graph, alias) =
-        locked_inputs::in_snapshot(lock, root_dir, unavailable).map_err(invalid)?;
+    let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
     let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
     let locks = |label: &String| graph.nodes.get(label).is_some_and(|n| n.source.is_some());
     // An archive below an unavailable input may be left out, no other.
@@ -638,17 +675,11 @@ fn run_locked(
         if unavailable.contains_key(label) {
             continue;
         }
-        let unused = withheld.contains_key(label);
-        let Some(pin) = &node.source else {
-            if label != &graph.root {
-                trees.insert(label.clone(), (TreeId::archive(0), "flake.nix".into()));
-            }
-            continue;
-        };
+        let Some(pin) = &node.source else { continue };
         let Some(archive) = inputs.get(label) else {
             continue;
         };
-        let file = pin.forge == locked_inputs::Forge::GithubFile;
+        let file = pin.forge.is_file();
         if archive.nar_hash() != pin.nar_hash
             || !matches!(
                 (file, archive.resolve("").map(|(_, entry)| entry)),
@@ -665,33 +696,52 @@ fn run_locked(
         }
         // Mounting a tree lets any expression reach it by its store path,
         // so one whose pin was never compared with a declaration stays out.
-        if unused {
+        if withheld.contains_key(label) {
             continue;
         }
-        let path = match &pin.dir {
-            Some(dir) => format!("{dir}/flake.nix"),
-            None => "flake.nix".into(),
+        let path = match pin.directory() {
+            dir if dir.is_empty() => "flake.nix".into(),
+            dir => format!("{dir}/flake.nix"),
         };
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
+    let relative =
+        relative::bind(&graph, root_dir, &sources, &withheld, &mut trees).map_err(invalid)?;
     let limits = options.profile.limits();
     let task = jdix_core::progress::Task::start(job.label());
-    let result = on_worker(&limits, || {
-        let (mut bundle, expr) = Bundle::from_archives_with_extras(
+    // Each output counts like a caller-supplied source, as in the check above.
+    let realizable = match options.realizer {
+        Some(_) => options.sources_left(&graph),
+        None => 0,
+    };
+    let result = on_worker_realizing(&limits, options.realizer, |realize| {
+        // Narrow each output's lifetime to that of the bundle.
+        let realize = realize.map(|ask| {
+            move |producer: FlakeClosure| {
+                let output: ImportedOutput<'_> = ask(producer)?;
+                Some(output)
+            }
+        });
+        let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
             options.imports,
             &limits,
-            options.fetcher.is_some(),
+            (options.fetcher.is_some(), realizable),
         )?;
-        bundle.ancestor_alias = alias;
-        let ignored = locked_inputs::check_archives(
+        let checked = locked_inputs::check_archives(
             lock,
             &bundle,
             &trees,
-            expanded.is_some(),
+            if options.archive {
+                locked_inputs::RootTree::Archive
+            } else {
+                locked_inputs::RootTree::Git {
+                    submodules: expanded.is_some(),
+                }
+            },
             options.overridden_inputs,
             unavailable,
         )
@@ -702,27 +752,29 @@ fn run_locked(
                 continue;
             }
             let (tree, _) = trees[label];
-            let (dir, info) = match &node.source {
-                Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
+            // Nix gives a relative input the sourceInfo of its whole tree.
+            let place = relative.get(label);
+            let source = &graph.nodes[place.map_or(label, |place| &place.source)].source;
+            let (dir, info) = match source {
+                Some(pin) => (pin.directory(), source_info(pin)),
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
                     if let Some(git) = options.git {
-                        info.extend(git.source_fields());
+                        info.extend(git.source_fields(options.archive));
                     } else if let Some(time) = options.last_modified {
                         info.extend(modified_fields(time));
                     }
-                    (if label == &graph.root { root_dir } else { "" }, info)
+                    (root_dir.to_owned(), info)
                 }
             };
+            let dir = place.map_or(dir, |place| place.dir.clone());
+            let display = relative::display(&graph, label, &relative, root_dir, &checked.spellings)
+                .map_err(invalid)?;
             nodes.insert(
                 label.clone(),
                 LockedNode {
                     tree,
-                    display: if label != &graph.root && node.source.is_none() {
-                        bundle.ancestor_alias.as_deref()
-                    } else {
-                        None
-                    },
+                    display,
                     pin: node.source.as_ref(),
                     flake: node.flake,
                     dir,
@@ -738,6 +790,7 @@ fn run_locked(
             archives: sources.len(),
             extras: options.fetch_trees,
             fetcher: options.fetcher,
+            realize: realize.as_ref().map(|realize| realize as Realize<'_>),
             environment: options.environment,
         };
         let (installable, plan_imports) = match job {
@@ -759,7 +812,7 @@ fn run_locked(
                 };
                 let (attribute, value) =
                     closure::print(&bundle, &expr, closure_inputs, system, printing, &limits)?;
-                return Ok((Outcome::Printed(attribute, value), ignored));
+                return Ok((Outcome::Printed(attribute, value), checked.ignored));
             }
         };
         let result = closure::evaluate(
@@ -774,7 +827,7 @@ fn run_locked(
         let imported_outputs = bundle.take_read_outputs()?;
         Ok((
             Outcome::Closure(Box::new(result), imported_outputs),
-            ignored,
+            checked.ignored,
         ))
     });
     if result.is_ok() {
@@ -855,7 +908,7 @@ fn with_graph<T>(
 ) -> Result<T> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
-    if archives.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+    if archives.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     let mut budget = Budget {
@@ -883,11 +936,7 @@ fn with_graph<T>(
             .checked_sub(archive.nar_size())
             .ok_or(Error::Limit)?;
         let files = budget
-            .collect(
-                archive,
-                pin.dir.as_deref().unwrap_or_default(),
-                pin.forge == locked_inputs::Forge::GithubFile,
-            )
+            .collect(archive, &pin.directory(), pin.forge.is_file())
             .map_err(|reason| {
                 invalid(locked_inputs::at_node(
                     label,

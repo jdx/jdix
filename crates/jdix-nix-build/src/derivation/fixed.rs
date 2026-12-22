@@ -11,7 +11,7 @@ use base64::prelude::*;
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
-use jdix_store::source::{LargeSource, TarballLimits, nar_from_tarball};
+use jdix_store::source::{Fetchzip, LargeSource, TarballLimits};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
@@ -21,22 +21,38 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod cargo_vendor;
+mod composer_deps;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
+mod nupkg;
+mod pnpm_deps;
 mod pypi;
+mod tar;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unzip;
+mod yaml;
+mod yarn_classic;
+mod yarn_deps;
 use cargo_vendor::CargoVendorStaging;
+use composer_deps::ComposerDeps;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits};
 use npm_deps::NpmDeps;
+use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
+use yarn_classic::YarnClassic;
+use yarn_deps::YarnDeps;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
 const MAX_FILE: u64 = 1 << 30;
+/// Largest NuGet package, which is rewritten in memory. nuget.org accepts
+/// packages of up to 250 MB.
+const MAX_NUPKG: u64 = 256 << 20;
 /// Largest mirrors list read from a bound object.
 pub(crate) const MAX_MIRRORS: u64 = 1 << 20;
 
@@ -61,6 +77,7 @@ impl<'a> Upstream<'a> {
                 url,
                 headers: &[],
                 body: None,
+                final_url: None,
             }),
         }
     }
@@ -82,7 +99,9 @@ pub struct Fetcher<'a> {
 impl<'a> Fetcher<'a> {
     /// `upstream` receives an HTTPS URL from the derivation and returns the
     /// response body. Return an error for any unsuccessful response. Set
-    /// timeouts, send no credentials and restrict redirects.
+    /// timeouts and restrict redirects. The URL can come from a lockfile in the
+    /// source, so send a credential only to the exact host and port that it is
+    /// configured for, and never on a redirect.
     pub fn new<R: Read + 'a>(upstream: impl FnMut(&str) -> io::Result<R> + 'a) -> Self {
         Self {
             upstream: Upstream::Get(boxed(upstream)),
@@ -178,15 +197,18 @@ impl Hash {
 
 struct GitCheckout {
     rev: String,
-    fetch_submodules: bool,
+    checkout: crate::sources::Checkout,
 }
 
 /// What the fetcher's builder would do with the download.
 enum Kind {
     /// The download is the output, a regular file.
     File { executable: bool },
-    /// fetchzip: unpack a tarball and strip its lone top-level directory.
-    Unpack,
+    /// fetchzip: unpack a tarball, or a ZIP archive if its temporary name
+    /// ends in `.zip`, and strip its lone top-level directory.
+    Unpack(Fetchzip),
+    /// fetchNupkg: remove the signature from a NuGet package.
+    Unsign,
     /// fetchpatch: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
@@ -199,23 +221,36 @@ enum Kind {
     CargoVendorStaging(CargoVendorStaging),
     /// nixpkgs `fetchNpmDeps` npm cache directory.
     NpmDeps(NpmDeps),
+    /// nixpkgs `fetchPnpmDeps` pnpm store.
+    PnpmDeps(PnpmDeps),
+    /// nixpkgs `fetchYarnDeps` offline cache of Yarn 1.
+    YarnClassic(YarnClassic),
+    /// nixpkgs `fetchYarnBerryDeps` offline cache.
+    YarnDeps(YarnDeps),
+    /// nixpkgs `mkComposerRepository` package repository.
+    ComposerDeps(ComposerDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
 
 impl Kind {
-    /// The `src` a fetcher reads a lockfile from, if any.
-    fn src(&self) -> Option<&SourceInput> {
+    /// The inputs a dependency fetcher reads, such as the `src` with its
+    /// lockfile. Other fetchers have none.
+    fn sources(&self) -> Vec<&SourceInput> {
         match self {
-            Kind::CargoVendorStaging(staging) => Some(&staging.src),
-            Kind::NpmDeps(deps) => Some(&deps.src),
-            _ => None,
+            Kind::CargoVendorStaging(staging) => vec![&staging.src],
+            Kind::NpmDeps(deps) => vec![&deps.src],
+            Kind::PnpmDeps(deps) => vec![&deps.src],
+            Kind::YarnClassic(deps) => vec![&deps.src],
+            Kind::YarnDeps(deps) => deps.sources(),
+            Kind::ComposerDeps(deps) => deps.sources(),
+            _ => Vec::new(),
         }
     }
 }
 
-/// A declared input (`Input::Source` or `Input::Output`) read natively as the
-/// `src` of a fetcher, with its store base name (`<hash>-<name>`).
+/// A declared input (`Input::Source` or `Input::Output`) that a dependency
+/// fetcher reads natively, with its store base name (`<hash>-<name>`).
 #[derive(Clone, Debug)]
 struct SourceInput {
     input: Input,
@@ -401,11 +436,10 @@ impl Download {
         }
     }
 
-    /// Declared input and store base name of the `src` a dependency fetcher
-    /// (`fetchCargoVendor`, `fetchNpmDeps`) reads its lockfile from, if any.
-    pub(crate) fn src(&self) -> Option<(&Input, &str)> {
-        let src = self.recipe.kind.src()?;
-        Some((&src.input, src.name.as_str()))
+    /// The declared inputs a dependency fetcher (such as `fetchNpmDeps`) reads,
+    /// such as the `src` with its lockfile.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &Input> {
+        self.recipe.kind.sources().into_iter().map(|src| &src.input)
     }
 
     /// Whether it has a URL the transport may be asked for, once `mirror://`
@@ -466,7 +500,7 @@ impl Recipe {
     /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`,
     /// or the recipe produces its output locally without downloading.
     fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
-        if self.kind.src().is_some() || matches!(self.kind, Kind::Inline(_) | Kind::Pypi(_)) {
+        if !self.kind.sources().is_empty() || matches!(self.kind, Kind::Inline(_) | Kind::Pypi(_)) {
             return Ok(true);
         }
         let mirrors = match (&self.mirrors, list) {
@@ -595,12 +629,20 @@ impl Fixed {
                 Some(Attrs(attrs)) => {
                     if attrs.contains_key("urls") {
                         recipe(attrs, method, hash, &inputs, input_outputs, inline_mirrors)
-                    } else if is_fetchgit_builder(&json, attrs, &inputs) {
-                        fetchgit_recipe(&json, attrs, method, hash)
+                    } else if is_fetchgit_builder(
+                        &json,
+                        attrs.get("fetcher").and_then(Value::as_str),
+                        &inputs,
+                    ) {
+                        if json.env.len() == 1 {
+                            fetchgit_recipe(attrs, method, hash)
+                        } else {
+                            Err("custom fetchgit env is unsupported".into())
+                        }
                     } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
                         cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
-                        npm_deps::recipe(&json, Some(attrs), method, &inputs, input_outputs)
+                        dependencies(&json, Some(attrs), method, &inputs, input_outputs)
                             .unwrap_or_else(|| {
                                 Err("unsupported fetcher without fetchurl's urls".into())
                             })
@@ -616,6 +658,8 @@ impl Fixed {
                             zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
                         })
                         .or_else(|| pypi::recipe(&json, method, &inputs))
+                        // Before `fetchurl`, which takes any builder with `urls`.
+                        .or_else(|| unstructured_fetchgit(&json, method, hash, &inputs))
                         .or_else(|| {
                             unstructured_fetchurl(
                                 &json,
@@ -627,7 +671,7 @@ impl Fixed {
                             )
                         })
                         .or_else(|| inline_shell_file(&json, method, &inputs))
-                        .or_else(|| npm_deps::recipe(&json, None, method, &inputs, input_outputs))
+                        .or_else(|| dependencies(&json, None, method, &inputs, input_outputs))
                         .unwrap_or_else(|| {
                             Err("unsupported fetcher without structured fetchurl attributes".into())
                         })
@@ -644,18 +688,24 @@ impl Fixed {
         })
     }
 
-    /// The input and expected store base name this realization reads, if any
-    /// (either a mirrors list or the `src` of a dependency fetcher).
-    pub(super) fn required_input(&self) -> Option<(&Input, &str)> {
-        let recipe = self.recipe.as_ref().ok()?;
-        if let Some(list) = recipe.mirrors.as_ref() {
-            if let MirrorSource::Input(input) = &list.source {
-                return Some((input, list.name.as_str()));
-            }
-            return None;
+    /// The inputs and expected store base names this realization reads (either
+    /// a mirrors list or the sources of a dependency fetcher).
+    pub(super) fn required_inputs(&self) -> Vec<(&Input, &str)> {
+        let Ok(recipe) = &self.recipe else {
+            return Vec::new();
+        };
+        match &recipe.mirrors {
+            Some(list) => match &list.source {
+                MirrorSource::Input(input) => vec![(input, list.name.as_str())],
+                MirrorSource::Inline(_) => Vec::new(),
+            },
+            None => recipe
+                .kind
+                .sources()
+                .into_iter()
+                .map(|src| (&src.input, src.name.as_str()))
+                .collect(),
         }
-        let src = recipe.kind.src()?;
-        Some((&src.input, src.name.as_str()))
     }
 
     /// Whether another ready recipe for the same output should be used
@@ -668,7 +718,7 @@ impl Fixed {
     pub(super) fn reads_src(&self) -> bool {
         self.recipe
             .as_ref()
-            .is_ok_and(|recipe| recipe.kind.src().is_some())
+            .is_ok_and(|recipe| !recipe.kind.sources().is_empty())
     }
 
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
@@ -687,15 +737,16 @@ impl Fixed {
             // The closure planner can explicitly prefer an authorized recipe.
             return false;
         }
-        if let Some(src) = recipe.kind.src() {
-            let expected = format!("{STORE}{}", src.name);
-            if inputs.bindings.get(&src.input).map(String::as_str) == Some(expected.as_str()) {
-                return true;
-            }
-            return matches!(
-                &src.input,
-                Input::Output { drv, output } if has_local_output(drv, output, &src.name)
-            );
+        let sources = recipe.kind.sources();
+        if !sources.is_empty() {
+            return sources.into_iter().all(|src| {
+                let expected = format!("{STORE}{}", src.name);
+                inputs.bindings.get(&src.input) == Some(&expected)
+                    || matches!(
+                        &src.input,
+                        Input::Output { drv, output } if has_local_output(drv, output, &src.name)
+                    )
+            });
         }
         let list = match &recipe.mirrors {
             None => None,
@@ -843,9 +894,10 @@ impl Fixed {
             let object = self.write_inline(bytes, directory)?;
             return Ok((object, FixedSource::Download));
         }
-        if recipe.kind.src().is_some() {
+        if !recipe.kind.sources().is_empty() {
             let path = directory.join(&self.out);
             let upstream = &mut fetcher.upstream;
+            let mut ignored = None;
             match &recipe.kind {
                 Kind::CargoVendorStaging(staging) => {
                     cargo_vendor::realize(&self.drv, staging, pool, &path, upstream)?;
@@ -853,10 +905,28 @@ impl Fixed {
                 Kind::NpmDeps(deps) => {
                     npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
-                _ => unreachable!("only dependency fetchers have a src"),
+                Kind::PnpmDeps(deps) => {
+                    ignored = pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                Kind::YarnClassic(deps) => {
+                    yarn_classic::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                Kind::YarnDeps(deps) => {
+                    yarn_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                Kind::ComposerDeps(deps) => {
+                    composer_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
-            self.verify(&path)?;
+            self.verify(&path).map_err(|error| match (error, ignored) {
+                (BuildError::Fixed { drv, reason }, Some(ignored)) => BuildError::Fixed {
+                    drv,
+                    reason: format!("{reason}; {ignored}"),
+                },
+                (error, _) => error,
+            })?;
             return Ok((
                 LocalObject {
                     store_path: self.store_path(),
@@ -1049,7 +1119,7 @@ impl Fixed {
                 crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
-            Kind::Unpack => {
+            Kind::Unpack(fetchzip) => {
                 let Hash::Sha256(_) = self.hash else {
                     unreachable!("recipe requires SHA-256 for unpacked outputs")
                 };
@@ -1069,7 +1139,7 @@ impl Fixed {
                     return Err(self.failed("download exceeds the archive limit"));
                 }
                 let sri = self.hash.sri();
-                let unpacked = nar_from_tarball(&archive, &sri, limits).map_err(|err| {
+                let unpacked = fetchzip.unpack(&archive, &sri, limits).map_err(|err| {
                     if err.kind() == io::ErrorKind::Unsupported {
                         Unsupported(format!("fixed-output derivation {}: {err}", self.drv))
                     } else {
@@ -1077,11 +1147,6 @@ impl Fixed {
                     }
                 })?;
                 drop(archive);
-                // fetchzip's script fails unless the archive has exactly one
-                // top-level entry. The decoder keeps the root otherwise.
-                if unpacked.top_level != 1 {
-                    return Err(self.failed("fetchzip requires exactly one top-level entry"));
-                }
                 let tree = unpacked
                     .archive
                     .index()
@@ -1108,9 +1173,30 @@ impl Fixed {
                 crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
+            Kind::Unsign => {
+                let mut signed = Vec::new();
+                body.take(MAX_NUPKG + 1).read_to_end(&mut signed)?;
+                if signed.len() as u64 > MAX_NUPKG {
+                    return Err(self.failed("NuGet package exceeds 256 MiB"));
+                }
+                let mut file = fs::File::create_new(&path)?;
+                file.write_all(
+                    &nupkg::unsign(&signed).map_err(|err| self.failed(&err.to_string()))?,
+                )?;
+                file.sync_all()?;
+                drop(file);
+                set_mode(&path, 0o444)?;
+                crate::output::canonicalize(&path, 0)?;
+                self.verify(&path)?;
+            }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
-            Kind::CargoVendorStaging(_) | Kind::NpmDeps(_) => {
+            Kind::CargoVendorStaging(_)
+            | Kind::NpmDeps(_)
+            | Kind::PnpmDeps(_)
+            | Kind::YarnClassic(_)
+            | Kind::YarnDeps(_)
+            | Kind::ComposerDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -1175,7 +1261,7 @@ impl Fixed {
             &mut |request| send(request),
             url,
             &git.rev,
-            git.fetch_submodules,
+            git.checkout,
             &sri,
             limits,
             &self.drv,
@@ -1485,31 +1571,65 @@ fn parse_mirrors(
     Ok(sites)
 }
 
-/// The tail of fetchzip's `postFetch` after the temporary file name, with
-/// `stripRoot = true` and no extra `postFetch` at the pinned nixpkgs.
+/// fetchzip's `postFetch` before the temporary file name.
 const FETCHZIP_HEAD: &str =
     "unpackDir=\"$TMPDIR/unpack\"\nmkdir \"$unpackDir\"\ncd \"$unpackDir\"\n\nrenamed=\"$TMPDIR/";
+/// The rest of it with `stripRoot = true` and no extra `postFetch`, since
+/// nixpkgs 725f4bc5b (December 2022).
 const FETCHZIP_TAIL: &str = "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls -A \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && ls -A)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\nchmod 755 \"$out\"\n";
+/// The rest of it in earlier revisions of nixpkgs'
+/// `pkgs/build-support/fetchzip/default.nix`, again with `stripRoot = true`
+/// and an empty `extraPostFetch`. They list the archive without hidden names.
+/// The `chmod` calls do not change what a NAR records.
+const FETCHZIP_OLD_TAILS: &[&str] = &[
+    // NixOS 18.09 to 20.09.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n",
+    // 4a5c49363 (November 2020).
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\nchmod -R a-w \"$out\"\n",
+    // 1f6d75009 (December 2020).
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\nchmod -R a-w \"$out\"\nchmod u+w \"$out\"\n",
+    // dcb6103bf (February 2021).
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\n# Remove write permissions for files unpacked with write bits set\n# Fixes https://github.com/NixOS/nixpkgs/issues/38649\n#\n# However, we should (for the moment) retain write permission on the directory\n# itself, to avoid tickling https://github.com/NixOS/nix/issues/4295 in\n# single-user Nix installations. This is because in sandbox mode we'll try to\n# move the path, and if we don't have write permissions on the directory,\n# then we can't update the \"..\" entry.\nchmod -R a-w \"$out\"\nchmod u+w \"$out\"\n",
+    // 2b94e5d93, NixOS 21.05.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\nchmod 755 \"$out\"\n",
+    // NixOS 21.11.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\nchmod 755 \"$out\"\n",
+    // NixOS 22.05 and 22.11.
+    "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && echo *)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\nchmod 755 \"$out\"\n",
+];
 
-fn is_fetchzip(script: &str) -> bool {
-    script
-        .strip_prefix(FETCHZIP_HEAD)
-        .and_then(|rest| rest.strip_suffix(FETCHZIP_TAIL))
-        .is_some_and(|name| {
-            !name.is_empty()
-                // The name is the end of the URL. GitLab archives have a query.
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%?".contains(&b))
-        })
+/// Recognize one of the exact scripts above.
+fn parse_fetchzip(script: &str) -> Option<Fetchzip> {
+    let rest = script.strip_prefix(FETCHZIP_HEAD)?;
+    let (name, skip_hidden) = match rest.strip_suffix(FETCHZIP_TAIL) {
+        Some(name) => (name, false),
+        None => {
+            let mut names = FETCHZIP_OLD_TAILS
+                .iter()
+                .filter_map(|tail| rest.strip_suffix(tail));
+            (names.next()?, true)
+        }
+    };
+    // The name is the end of the URL. GitLab archives have a query.
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%?".contains(&b));
+    // As in nixpkgs' unpackFile, the name alone selects `unzip`.
+    plain.then(|| Fetchzip {
+        zip: name.ends_with(".zip"),
+        skip_hidden,
+    })
 }
 
 /// Exact `buildCommand` written by nixpkgs' `writeTextFile` (`writeText`),
-/// with `printf` (current nixpkgs) or `echo -n` (older nixpkgs).
+/// with `printf` (current nixpkgs) or `echo -n` (older nixpkgs). NixOS 24.05
+/// to 25.11 write the destination into the command, and `''` is an empty one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const WRITE_TEXT_BUILD_COMMANDS: &[&str] = &[
     "target=$out$destination\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  printf \"%s\" \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
     "target=$out$destination\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  echo -n \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
+    "target=$out''\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  echo -n \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
 ];
 
 /// Extract the static file contents of a pure nixpkgs `writeText` derivation
@@ -1701,7 +1821,7 @@ fn recipe(
         }
         Kind::File { executable }
     } else if to_temp
-        && is_fetchzip(post_fetch)
+        && let Some(fetchzip) = parse_fetchzip(post_fetch)
         && method == Method::Nar
         && !executable
         && !matches!(attrs.get("stripRoot"), Some(Value::Bool(false)))
@@ -1709,13 +1829,15 @@ fn recipe(
         if !matches!(hash, Hash::Sha256(_)) {
             return Err("fetchzip with a non-SHA-256 hash is unsupported".into());
         }
-        Kind::Unpack
+        Kind::Unpack(fetchzip)
     } else if !to_temp
         && !executable
         && method == Method::Flat
-        && let Some(patch) = FetchPatch::parse(post_fetch)
+        && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?)
     {
         Kind::Patch(patch)
+    } else if to_temp && !executable && method == Method::Flat && nupkg::is_unsign(post_fetch) {
+        Kind::Unsign
     } else {
         return Err("postFetch is unsupported".into());
     };
@@ -1748,6 +1870,13 @@ fn recipe(
     })
 }
 
+/// The `preFetch` of zon2nix. Git then reads attributes from its built-in empty
+/// tree instead of any `.gitattributes`, which leaves every file as committed.
+const FETCHGIT_WITHOUT_ATTRIBUTES: &str = "\
+export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+";
+
 /// Reviewed `pkgs/build-support/fetchgit/builder.sh` scripts of nixpkgs, by
 /// their store base names, which fix their contents.
 const FETCHGIT_BUILDERS: &[&str] = &[
@@ -1761,18 +1890,20 @@ const FETCHGIT_BUILDERS: &[&str] = &[
     "g9q326ika8akabxzml778da630a9vd2a-builder.sh",
     "qkmrvp7kijcp8ky6isxkmxxbbsljhxmg-builder.sh",
     "v7wqh83pzn39kjx6pdfixwyqlbmsqid3-builder.sh",
+    "q6s7g5chcr4pybil3qxxhmm4mrr70995-builder.sh",
+    "f16y4iaj8w3pnpbggcq7yc9bjq16rqpq-builder.sh",
+    "8jila4w19nb5sflkkzgh9qpva1d7wyhd-builder.sh",
+    "ydhgjgfz4g9absksiz11k9rlxclgilcn-builder.sh",
 ];
 
-fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSet<Input>) -> bool {
+fn is_fetchgit_builder(json: &Json, fetcher: Option<&str>, inputs: &BTreeSet<Input>) -> bool {
     let Some(script) = stdenv_script(json, "-builder.sh", inputs) else {
         return false;
     };
     if !FETCHGIT_BUILDERS.contains(&script) {
         return false;
     }
-    attrs
-        .get("fetcher")
-        .and_then(Value::as_str)
+    fetcher
         .and_then(|fetcher| fetcher.strip_prefix(STORE))
         .is_some_and(|name| {
             name.ends_with("-nix-prefetch-git")
@@ -1781,10 +1912,52 @@ fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSe
         })
 }
 
-/// Recognize nixpkgs' structured `fetchgit` derivations. Anything that would
-/// alter the tree or depend on unpinned repository state fails closed.
-fn fetchgit_recipe(
+/// Recognize nixpkgs' `fetchgit` before it used structured attributes, from
+/// its environment. A flag is `1` or empty, and an unset option is empty.
+fn unstructured_fetchgit(
     json: &Json,
+    method: Method,
+    hash: Hash,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    let env = &json.env;
+    if !is_fetchgit_builder(json, env.get("fetcher").map(String::as_str), inputs) {
+        return None;
+    }
+    Some((|| {
+        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
+            return Err("passAsFile is unsupported".into());
+        }
+        // Git reads its own settings from the environment. nixpkgs sets only
+        // the certificate file.
+        if env
+            .keys()
+            .any(|key| key.starts_with("GIT_") && key != "GIT_SSL_CAINFO")
+        {
+            return Err("custom fetchgit env is unsupported".into());
+        }
+        let mut attrs = Map::new();
+        for (key, value) in env {
+            let value = match key.as_str() {
+                "leaveDotGit" | "deepClone" | "fetchLFS" | "fetchTags" | "nonConeMode"
+                | "fetchSubmodules" => Value::Bool(match value.as_str() {
+                    "" => false,
+                    "1" => true,
+                    _ => return Err(format!("{key} is not a boolean")),
+                }),
+                // The structured form's own variables, not a setting here.
+                "env" => return Err("custom fetchgit env is unsupported".into()),
+                _ => Value::from(value.as_str()),
+            };
+            attrs.insert(key.clone(), value);
+        }
+        fetchgit_recipe(&attrs, method, hash)
+    })())
+}
+
+/// Read the settings of nixpkgs' `fetchgit`. Anything that would alter the
+/// tree or depend on unpinned repository state fails closed.
+fn fetchgit_recipe(
     attrs: &Map<String, Value>,
     method: Method,
     hash: Hash,
@@ -1861,9 +2034,11 @@ fn fetchgit_recipe(
     if !string("branchName")?.is_empty() || !string("NIX_PREFETCH_GIT_BRANCH_NAME")?.is_empty() {
         return Err("branchName is unsupported".into());
     }
-    if !string("preFetch")?.is_empty() {
-        return Err("preFetch is unsupported".into());
-    }
+    let attributes = match string("preFetch")? {
+        "" => true,
+        FETCHGIT_WITHOUT_ATTRIBUTES if !fetch_submodules => false,
+        _ => return Err("preFetch is unsupported".into()),
+    };
     if !string("postFetch")?.is_empty() {
         return Err("postFetch is unsupported".into());
     }
@@ -1892,15 +2067,15 @@ fn fetchgit_recipe(
         }
         Some(_) => return Err("env is not an attribute set".into()),
     }
-    if json.env.len() != 1 {
-        return Err("custom fetchgit env is unsupported".into());
-    }
     Ok(Recipe {
         urls: vec![url.to_owned()],
         mirrors: None,
         kind: Kind::Git(GitCheckout {
             rev: rev.to_owned(),
-            fetch_submodules,
+            checkout: crate::sources::Checkout {
+                submodules: fetch_submodules,
+                attributes,
+            },
         }),
         fallback: false,
     })
@@ -1994,6 +2169,25 @@ fn source_input(
     })
 }
 
+/// Recognize a fetcher that downloads the packages a lockfile pins.
+fn dependencies(
+    json: &Json,
+    structured: Option<&Map<String, Value>>,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Option<Result<Recipe, String>> {
+    [
+        npm_deps::recipe,
+        pnpm_deps::recipe,
+        yarn_classic::recipe,
+        yarn_deps::recipe,
+        composer_deps::recipe,
+    ]
+    .into_iter()
+    .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))
+}
+
 /// Recognize nixpkgs' `fetchurl` before it used structured attributes, from
 /// its environment. Its `builder.sh` reads the same settings as the
 /// structured one, as strings: `urls` is split on blanks and a flag is `1`
@@ -2044,6 +2238,7 @@ fn unstructured_fetchurl(
             "curlOpts",
             "netrcPhase",
             "postFetch",
+            "outputHash",
             "outputHashMode",
             "mirrorsListFile",
             "mirrorsFile",
@@ -2060,10 +2255,11 @@ fn unstructured_fetchurl(
 /// from a line-per-mirror `mirrorFile`, by their store base names, which fix
 /// their contents:
 /// - silversquirl/zig-flake `fetch_builder.sh`
-/// - Cloudef/zig2nix `src/zig/fetch_builder.sh`
+/// - Cloudef/zig2nix `src/zig/fetch_builder.sh`, since 2b6074b9 and before it
 const ZIG_MIRROR_FETCH_SCRIPTS: &[&str] = &[
     "b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh",
     "09pncg31a52zh34vb6kl13yjpbf5n1f9-fetch_builder.sh",
+    "2a03kh6gz1fxa1hhnk9ipn0pag6iv94c-fetch_builder.sh",
 ];
 
 /// The reviewed `src/zls/fetch_builder.sh` of Cloudef/zig2nix, by its store
@@ -2256,15 +2452,22 @@ mod tests {
     #[test]
     fn fetchzip_script_matches_the_pinned_nixpkgs() {
         // postFetch of fetchFromGitHub at nixpkgs dd3cfcafd3168dacca0c76edcb40f60247041ade.
-        let script = format!("{FETCHZIP_HEAD}download.tar.gz{FETCHZIP_TAIL}");
-        assert!(is_fetchzip(&script));
-        assert!(!is_fetchzip(&format!("{FETCHZIP_HEAD}{FETCHZIP_TAIL}")));
-        assert!(!is_fetchzip(&format!(
-            "{FETCHZIP_HEAD}x\"; curl evil; \"{FETCHZIP_TAIL}"
-        )));
-        assert!(!is_fetchzip(&format!(
-            "{FETCHZIP_HEAD}download.tar.gz{FETCHZIP_TAIL}rm -r $out\n"
-        )));
+        let tails = FETCHZIP_OLD_TAILS.iter().map(|tail| (*tail, true));
+        for (tail, skip_hidden) in [(FETCHZIP_TAIL, false)].into_iter().chain(tails) {
+            for (name, zip) in [("download.tar.gz", false), ("v1.zip", true)] {
+                assert_eq!(
+                    parse_fetchzip(&format!("{FETCHZIP_HEAD}{name}{tail}")),
+                    Some(Fetchzip { zip, skip_hidden })
+                );
+            }
+            for script in [
+                format!("{FETCHZIP_HEAD}{tail}"),
+                format!("{FETCHZIP_HEAD}x\"; curl evil; \"{tail}"),
+                format!("{FETCHZIP_HEAD}download.tar.gz{tail}rm -r $out\n"),
+            ] {
+                assert_eq!(parse_fetchzip(&script), None);
+            }
+        }
     }
 
     #[test]

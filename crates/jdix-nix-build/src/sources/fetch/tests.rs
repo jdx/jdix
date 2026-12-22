@@ -632,6 +632,7 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
     for reference in [
         Some("pull/41/merge"),
         Some("pull/41/head"),
+        Some(&REV[..7]),
         Some(&REV[..39]),
         None,
     ] {
@@ -701,6 +702,7 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
 
 mod files;
 mod pinned;
+mod substitute;
 mod unavailable;
 
 // FlakeSources::verify borrows each archive.

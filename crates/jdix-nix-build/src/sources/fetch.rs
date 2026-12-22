@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::sync::OnceLock;
 
 // Room for several nixpkgs-sized inputs next to ordinary ones (matching
 // LockedFetchPolicy::default). Each archive is further limited by
@@ -41,12 +42,13 @@ mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lock;
 mod locked;
+mod substitute;
 pub use cache::SourceCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
-pub(crate) use git::{check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
+pub(crate) use git::{Checkout, check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use lock::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
@@ -111,6 +113,12 @@ pub struct Request<'a> {
     pub headers: &'a [(&'a str, &'a str)],
     /// The body of a POST, or `None` for a GET.
     pub body: Option<&'a [u8]>,
+    /// Where a transport that follows redirects stores the URL that answered.
+    /// Git sends the requests after `info/refs` to the repository that
+    /// answered it, as `git` does, so without this a server that redirects
+    /// one repository path to another refuses them. A transport that leaves
+    /// it empty has not been redirected.
+    pub final_url: Option<&'a OnceLock<String>>,
 }
 
 impl FetchedSources {
@@ -123,8 +131,9 @@ impl FetchedSources {
     /// restrict redirects to trusted origins. Supports `github`, `gitlab` and
     /// `sourcehut` nodes (on any host), `tarball` nodes and pinned GitHub raw JSON files.
     /// Files have a 64 MiB NAR limit and are never unpacked. Use
-    /// [Self::fetch_with] for Git or [Self::fetch_cached] for cache-only
-    /// nixpkgs store paths. Unsupported input types fail before transfer. The first
+    /// [Self::fetch_with] for Git. A nixpkgs store path is only read from a
+    /// cache: use [Self::substitute_paths], then [Self::fetch_cached] or
+    /// [Self::fetch_with]. Unsupported input types fail before transfer. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
     /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit,
@@ -252,22 +261,7 @@ impl FetchedSources {
         mut files: usize,
         mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        if lock.len() > 256 * 1024 {
-            return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-        }
-        if Sha256::digest(lock)[..] != lock_sha256 {
-            return Err(BuildError::Invalid("flake lock digest mismatch".into()));
-        }
-        let mut unavailable = BTreeMap::new();
-        let pins = if accept.unavailable {
-            let found = locked_inputs::fetch_available_pins(lock).map_err(lock_error)?;
-            for (label, err) in found.unavailable {
-                unavailable.insert(label, err.to_string());
-            }
-            found.pins
-        } else {
-            locked_inputs::fetch_pins(lock).map_err(lock_error)?
-        };
+        let (pins, mut unavailable) = authenticated_pins(lock, lock_sha256, accept.unavailable)?;
         // Group labels by the exact download and expected hash.
         // Cache-only keys sort ahead of downloads. A miss or invalid
         // cache entry must fail before any transport call can populate it.
@@ -303,7 +297,7 @@ impl FetchedSources {
                 .entry((
                     download_key(label, pin)?,
                     pin.nar_hash.as_str(),
-                    matches!(pin.location, Location::File { .. }),
+                    matches!(pin.location, Location::File { .. } | Location::EmptyFile),
                 ))
                 .or_insert_with(|| (pin, Vec::new()))
                 .1
@@ -321,12 +315,8 @@ impl FetchedSources {
         // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
-            let claims = matches!(
-                &pin.location,
-                Location::Git { last_modified, rev_count, .. }
-                    if last_modified.is_some() || rev_count.is_some()
-            );
-            let absent = claims && cache::open(cache, key.1, key.2, false)?.is_none();
+            let absent = claims_metadata(&pin.location)
+                && cache::open(cache, key.1, key.2, false)?.is_none();
             groups.push((key, pin, shared, absent));
         }
         // Bytes of the current group's responses.
@@ -356,6 +346,13 @@ impl FetchedSources {
                 cache::verify(cached, nar_hash, limits, shared[0], file)
             } else {
                 match &pin.location {
+                    // The lock can only pin the known contents.
+                    Location::EmptyFile => limits
+                        .pin_file(b"", nar_hash)
+                        .map(|pinned| (pinned, 1))
+                        .map_err(|err| {
+                            BuildError::Invalid(format!("source node {:?}: {err}", shared[0]))
+                        }),
                     Location::Git {
                         url,
                         rev,
@@ -442,7 +439,7 @@ impl FetchedSources {
                 let nar = input.0.nar()?;
                 with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
                 drop(nar);
-                downloads += 1;
+                downloads += usize::from(pin.location != Location::EmptyFile);
                 if files > 0 {
                     reopen(cache, nar_hash, limits, file).unwrap_or(input)
                 } else {
@@ -590,6 +587,31 @@ impl FetchedSources {
     }
 }
 
+type Pins = BTreeMap<String, FetchPin>;
+
+// Check the lock's digest, then list the pin of every non-root node. With
+// `set_aside`, also list why each unsupported node has none. Else it is an error.
+fn authenticated_pins(
+    lock: &str,
+    lock_sha256: [u8; 32],
+    set_aside: bool,
+) -> Result<(Pins, BTreeMap<String, String>), BuildError> {
+    if lock.len() > 256 * 1024 {
+        return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
+    }
+    if Sha256::digest(lock)[..] != lock_sha256 {
+        return Err(BuildError::Invalid("flake lock digest mismatch".into()));
+    }
+    if !set_aside {
+        let pins = locked_inputs::fetch_pins(lock).map_err(lock_error)?;
+        return Ok((pins, BTreeMap::new()));
+    }
+    let found = locked_inputs::fetch_available_pins(lock).map_err(lock_error)?;
+    let reasons = found.unavailable.into_iter();
+    let reasons = reasons.map(|(label, err)| (label, err.to_string()));
+    Ok((found.pins, reasons.collect()))
+}
+
 // A response that adds the bytes read from it to `bytes`.
 struct Received<'a, R> {
     inner: R,
@@ -718,6 +740,15 @@ fn make_room(
     Ok(())
 }
 
+// Whether a download checks metadata that a cache hit takes from the lock.
+fn claims_metadata(location: &Location) -> bool {
+    matches!(
+        location,
+        Location::Git { last_modified, rev_count, .. }
+            if last_modified.is_some() || rev_count.is_some()
+    )
+}
+
 // Run a cache operation. While it fails for lack of descriptors, read a
 // retained archive into memory, close its file and stop retaining more.
 fn with_room<T>(
@@ -796,6 +827,7 @@ fn download<R: Read>(
         url,
         headers: &[],
         body: None,
+        final_url: None,
     })
     .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
     .map_err(|source| BuildError::Fetch {
@@ -820,10 +852,10 @@ fn download<R: Read>(
     Ok((unpacked.archive, entries))
 }
 
-/// The transport key for a pin. A cache-only input has no download URL.
+/// The transport key for a pin. A cache-only or known input has no download URL.
 fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildError> {
     let key = match &pin.location {
-        Location::CachedPath => return Ok(None),
+        Location::CachedPath | Location::EmptyFile => return Ok(None),
         Location::Forge {
             forge: Forge::Github,
             host: None,

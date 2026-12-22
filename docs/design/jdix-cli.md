@@ -362,7 +362,8 @@ that the link still exists and still points into the store.
 | `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
 | `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. A `narHash` query parameter is the pin. |
 | `nixpkgs` and other registry names | Only `nixpkgs`, built in as `github:NixOS/nixpkgs/nixpkgs-unstable`. jdix does not download the global registry. Any other name fails with `error: jdix does not support flake registry lookups yet: '<name>'`. |
-| `gitlab:`, `sourcehut:`, `hg+`, `file+`, `flake:` with a custom registry | Refused with the `does not support` error. |
+| `file:///dev/null`, `file:/dev/null`, with or without `file+` | A lock input declared with `flake = false`. It is always one empty file, and nothing opens the path. |
+| `gitlab:`, `sourcehut:`, `hg+`, any other local `file+` URL, `flake:` with a custom registry | Refused with the `does not support` error. |
 | `<ref>#<attr>`, `<ref>#<attr>^<outputs>` | Attribute paths with `^out,dev` and `^*` selectors. |
 | `/nix/store/<hash>-<name>` (an installable that is a store path) | Accepted by `build`, `path-info`, `shell` and `run` when the object is in jdix's store. |
 
@@ -419,7 +420,8 @@ Mapping, all inside `jdix-flake` (jdix only formats the result):
 1. Flake reference → snapshot: `LocalFlake::snapshot_at_with_gitlinks`, then
    `with_git_revision` or `with_dirty_git_revision`, with revision metadata read through
    gix as mise does.
-2. Inputs: `LocalFlake::fetch_with(cache, transport)`, with jdix's `SourceCache`.
+2. Inputs: `LocalFlake::substitute_paths` for locked nixpkgs store paths, then
+   `LocalFlake::fetch_with(cache, transport)`, both with jdix's `SourceCache`.
 3. Evaluation: `LocalFlake::resolve_installable_with_fetches(.., Installable::Package, ..)`,
    returning a `FlakeClosure`.
 4. Substitution: `ClosurePlan::substitute_recorded` against the configured substituters.
@@ -962,7 +964,7 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
-| `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `jdix-flake` uses the entry whose host equals the request URL's host exactly and whose path is the longest whole-segment prefix of the request's repository path, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. Phase 1 sends tokens only to these forges' fetchers, never to a plain `https` tarball URL. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
+| `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `jdix-flake` uses the first host entry whose host equals the request URL's host exactly, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. The token goes to its configured host and port even when the lockfile chose the URL, so a locked plain `https` file or tarball on that host gets it too. The same holds for a URL that evaluated code chose, as with `builtins.fetchTarball`, so an untrusted flake can make requests to that host with the token. Hosts on a private network are not blocked. Path scopes are not implemented yet, and an entry whose scope has a path is ignored. Once they are, the entry whose path is the longest whole-segment prefix of the request's repository path is to win. Never sent to another host or port, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
 | `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at

@@ -16,16 +16,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "flake_closure/copies.rs"]
 mod copies;
+#[path = "flake_closure/directory.rs"]
+mod directory;
 #[path = "flake_closure/fetch_tree.rs"]
 mod fetch_tree;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 #[path = "support/nar.rs"]
 mod nar;
+#[path = "flake_closure/positions.rs"]
+mod positions;
 #[path = "flake_closure/recipes.rs"]
 mod recipes;
 #[path = "flake_closure/references.rs"]
 mod references;
+#[path = "flake_closure/relative.rs"]
+mod relative;
 #[path = "flake_closure/tails.rs"]
 mod tails;
 #[path = "flake_closure/unavailable.rs"]
@@ -249,6 +255,37 @@ fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
             .root(),
         &Error::Limit
     );
+}
+
+#[test]
+fn nixpkgs_profile_decodes_large_toml_catalogs_with_a_token_bound() {
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = (builtins.fromTOML (builtins.readFile ./catalog.toml)).name;
+            system = "x86_64-linux";
+            builder = "/never";
+        };
+    }; }"#;
+    let evaluate = |text: &str, profile| {
+        profiled(
+            &archive(&[("flake.nix", flake), ("catalog.toml", text)]),
+            profile,
+        )
+    };
+    // The first line has six tokens. A comment is one token, and so is
+    // each newline.
+    let head = "name = \"example\"\n";
+    let long = format!("{head}#{}", "x".repeat((2 << 20) - head.len() - 1));
+    let dense = format!("{head}{}", "\n".repeat((512 << 10) - 6));
+    for (mut text, last) in [(long, 'x'), (dense, '\n')] {
+        let standard = evaluate(&text, ClosureProfile::Standard).unwrap_err();
+        assert_eq!(standard.root(), &Error::Limit);
+        let plan = evaluate(&text, ClosureProfile::Nixpkgs).unwrap();
+        assert_eq!(names(&plan), ["example"]);
+        text.push(last);
+        let over = evaluate(&text, ClosureProfile::Nixpkgs).unwrap_err();
+        assert_eq!(over.root(), &Error::Limit);
+    }
 }
 
 #[test]
@@ -1121,6 +1158,41 @@ fn linked_src(closure: &FlakeClosure) -> String {
     src
 }
 
+// Nix orders two paths by their absolute text wherever they come from, so
+// store paths decide between paths of different sources.
+#[test]
+fn paths_of_different_inputs_order_by_their_store_paths() {
+    let data = archive(&[("default.nix", "{ path = ./z; }")]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(
+        json!({ "data": node, "same": node }),
+        json!({ "data": "data", "same": "same" }),
+    );
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      inputs.same = { url = "github:example/data"; flake = false; };
+      outputs = { self, data, same }: let
+        other = (import data).path;
+        twin = (import same).path;
+        ordered = a: b: (a < b) == (toString a < toString b)
+          && ([ a ] < [ b ]) == (toString a < toString b);
+      in assert ordered other ./a && ordered ./a other;
+         assert (other < ./a) != (./a < other) && other != ./a;
+         assert other == twin && !(other < twin) && [ other 1 ] < [ twin 2 ];
+      {
+        packages.x86_64-linux.default = derivation {
+          name = "ordered";
+          system = "x86_64-linux";
+          builder = "/ignore";
+        };
+      };
+    }"#;
+    let inputs = [("data", &data), ("same", &data)];
+    let closure = closure(flake, &lock, &inputs, "default").unwrap();
+    assert_eq!(names(&closure), ["ordered"]);
+}
+
 // A retained link copied on its own from a filtered view of a locked input
 // has no archive to export. The closure still names it as a source, so a
 // cache can supply the outputs that need it and a local build that must
@@ -1592,6 +1664,37 @@ fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
     }
 }
 
+// Nix 2.36.0 produced this derivation from the same lock, whose halves
+// spell one GitHub repository differently.
+#[test]
+fn github_name_case_in_a_lock_matches_nix_2_36() {
+    let data = archive(&[
+        ("flake.nix", "{ outputs = { self }: { v = \"flake\"; }; }\n"),
+        ("file", "hello\n"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["original"] = json!({ "type": "github", "owner": "Example", "repo": "Data" });
+    let flake = r#"{
+      inputs.d.url = "github:Example/Data";
+      outputs = { self, d }: {
+        packages.x86_64-linux.default = derivation {
+          name = "flag";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          attrs = builtins.attrNames d;
+          value = d.v or "none";
+          src = d.outPath;
+        };
+      };
+    }"#;
+    let lock = lock(json!({ "d": node }), json!({ "d": "d" }));
+    let result = closure(flake, &lock, &[("d", &data)], "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/cgr3q694a6xdhnys9jm43qmszc5y2gvw-flag.drv"
+    );
+}
+
 #[test]
 fn rejects_mismatched_archives_locks_and_declarations() {
     let pkgs = nixpkgs();
@@ -1731,14 +1834,20 @@ fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
         drv.outputs["out"],
         "/nix/store/lyjr1s2x9ycq3d6j99pjmn7w2ky5dzwf-hash-probe"
     );
-    for invalid in [
+    // Nix 2.36.0 gives each of these the same output path too.
+    for loose in [
         padded.replace("8==", "9=="), // nonzero trailing bits
-        padded.replace("8==", "=="),  // short digest
         padded.replace("8==", "8=A"),
         format!("{padded}="),
     ] {
-        assert!(plan(&invalid).is_err(), "{invalid}");
+        let result = plan(&loose).unwrap();
+        let actual = &result.derivations[&result.drv_path];
+        assert_eq!(actual.json["env"]["outputHash"], loose);
+        assert_eq!(actual.json["outputs"]["out"]["hash"], canonical);
+        assert_eq!(actual.outputs["out"], drv.outputs["out"]);
     }
+    let short = padded.replace("8==", "==");
+    assert!(plan(&short).is_err(), "{short}");
 }
 
 #[test]
@@ -1774,12 +1883,14 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
         drv.outputs["out"],
         "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
     );
-    // Padded SRI accepts trailing ASCII whitespace (space, tab, CRLF, LF LF, FF).
+    // Nix ignores whatever follows the padding.
     for (suffix_expr, suffix_raw) in [
         (format!("\"{canonical} \""), " "),
         (format!("\"{canonical}\\t\""), "\t"),
         (format!("\"{canonical}\\r\\n\""), "\r\n"),
         (format!("\"{canonical}\\n\\n\""), "\n\n"),
+        // nixpkgs' azure-mgmt-devtestlabs 4.0.0 ends in a stray letter.
+        (format!("\"{canonical}r\""), "r"),
         (
             format!("builtins.fromJSON \"\\\"{canonical}\\\\u000c\\\"\""),
             "\x0c",
@@ -2078,8 +2189,36 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
         "/nix/store/1shk7s64x1f8bn0hdihss3cmvj1i6j1l-plain-pkgs"
     );
 
+    // The child may have renamed or dropped the input the parent overrides.
+    let renamed = root.replace("nixpkgs.follows", "pkgs.follows");
+    assert_eq!(run(&renamed, child).unwrap().drv_path, result.drv_path);
+    // A Boolean flake flag beside follows has no effect, as on a live override.
+    for flag in ["false", "true"] {
+        let flagged = renamed.replace(
+            "outputs = { self, nixpkgs, crane }",
+            &format!(
+                "inputs.crane.inputs.pkgs.flake = {flag}; outputs = {{ self, nixpkgs, crane }}"
+            ),
+        );
+        assert_eq!(run(&flagged, child).unwrap().drv_path, result.drv_path);
+        for bad in ["0", "\"false\"", "null"] {
+            let bad = flagged.replace(&format!("flake = {flag}"), &format!("flake = {bad}"));
+            assert!(run(&bad, child).is_err(), "{bad}");
+        }
+    }
+    let undeclared = child.replace("nixpkgs", "pkgs");
+    assert_eq!(
+        run(&renamed, &undeclared).unwrap().drv_path,
+        result.drv_path
+    );
     for bad in [
-        root.replace("nixpkgs.follows", "unknown.follows"),
+        root.replace("nixpkgs.follows", "\"1bad\".follows"),
+        // Nix 2.36: 'self' input attribute not allowed
+        root.replace("nixpkgs.follows", "self.follows"),
+        root.replace("nixpkgs.follows", "self.inputs.x.follows"),
+        root.replace("follows = \"nixpkgs\"", "follows = \"missing\""),
+        root.replace("follows = \"nixpkgs\"", "follows = \"\""),
+        root.replace("follows = \"nixpkgs\"", "follows = \"nixpkgs/x\""),
         root.replace("follows = \"nixpkgs\"", "follows = \"crane\""),
         root.replace("follows = \"nixpkgs\"", "follows = throw \"ignored\""),
         root.replace("nixpkgs.follows", "nixpkgs.url"),
@@ -2091,6 +2230,103 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
         r#"inputs.nixpkgs.url = "github:example/pkgs"; outputs ="#,
     );
     assert!(run(root, &missing).is_err());
+    // A child that does declare or require the input still needs an edge.
+    let renamed_missing = missing.replace("inputs.nixpkgs.url", "inputs.pkgs.url");
+    assert!(run(&renamed, &renamed_missing).is_err());
+    let required = child.replace("{ self, ... }@inputs", "{ self, pkgs, ... }@inputs");
+    assert!(run(&renamed, &required).is_err());
+}
+
+// Checked against Nix 2.36.0: a stale override is ignored even if the sibling
+// it names is itself a follows, in the root or because the root replaced it.
+#[test]
+fn stale_follows_can_name_a_sibling_that_follows_another_input() {
+    let pkgs = archive(&[(
+        "flake.nix",
+        r#"{ outputs = { self }: { label = "pkgs"; }; }"#,
+    )]);
+    let shell = archive(&[(
+        "flake.nix",
+        r#"{ outputs = { self, ... }@inputs: {
+            label = if inputs ? utils then "injected-" else "plain-";
+        }; }"#,
+    )]);
+    let middle = archive(&[(
+        "flake.nix",
+        r#"{
+          inputs.nixpkgs.url = "github:example/pkgs";
+          inputs.shell.url = "github:example/shell";
+          inputs.shell.inputs.utils.follows = "nixpkgs";
+          outputs = { self, nixpkgs, shell }: { label = shell.label + nixpkgs.label; };
+        }"#,
+    )]);
+    let body = |inputs: &str, arguments: &str, name: &str| {
+        format!(
+            r#"{{
+              inputs = {{ middle.url = "github:example/middle"; {inputs} }};
+              outputs = {{ self, middle, {arguments} }}: {{
+                packages.x86_64-linux.default = derivation {{
+                  name = {name}; builder = "/never"; system = "x86_64-linux";
+                }};
+              }};
+            }}"#
+        )
+    };
+    let nodes = |middle_pkgs| {
+        json!({
+            "pkgs": github("pkgs", &pkgs.hash),
+            "shell": github("shell", &shell.hash),
+            "middle": {
+                "inputs": {"nixpkgs": middle_pkgs, "shell": "shell"},
+                "locked": github("middle", &middle.hash)["locked"],
+                "original": github("middle", &middle.hash)["original"],
+            },
+        })
+    };
+    let sources = [("pkgs", &pkgs), ("shell", &shell), ("middle", &middle)];
+    let replaced = |target: &str| {
+        let root = body(
+            r#"nixpkgs.url = "github:example/pkgs"; middle.inputs.nixpkgs.follows = "nixpkgs";"#,
+            "nixpkgs",
+            "middle.label",
+        );
+        let lock = lock(
+            nodes(json!([target])),
+            json!({"nixpkgs": "pkgs", "middle": "middle"}),
+        );
+        closure(&root, &lock, &sources, "default")
+    };
+    let result = replaced("nixpkgs").unwrap();
+    assert!(result.drv_path.ends_with("-plain-pkgs.drv"));
+    assert!(replaced("middle").is_err());
+
+    let mut nodes = nodes(json!("pkgs"));
+    nodes["shell_2"] = github("shell", &shell.hash);
+    let lock = lock(
+        nodes,
+        json!({"nixpkgs": ["middle", "nixpkgs"], "middle": "middle", "shell": "shell_2"}),
+    );
+    let sources = [
+        ("pkgs", &pkgs),
+        ("shell", &shell),
+        ("shell_2", &shell),
+        ("middle", &middle),
+    ];
+    let own = |target: &str| {
+        let root = body(
+            &format!(
+                r#"nixpkgs.follows = "middle/nixpkgs"; shell.url = "github:example/shell";
+                shell.inputs.utils.follows = "{target}";"#
+            ),
+            "nixpkgs, shell",
+            "shell.label + nixpkgs.label",
+        );
+        closure(&root, &lock, &sources, "default")
+    };
+    assert_eq!(own("nixpkgs").unwrap().drv_path, result.drv_path);
+    for target in ["missing", "shell", "", "middle/nixpkgs"] {
+        assert!(own(target).is_err(), "{target}");
+    }
 }
 
 #[test]
@@ -2137,15 +2373,32 @@ fn stale_nested_sibling_follows_adds_no_child_input() {
         result.drv_path
     );
 
+    let renamed = root.replace("systems.follows", "unknown.follows");
+    assert_eq!(run(&renamed).unwrap().drv_path, result.drv_path);
+    for name in ["flake-utils", "flake-utils.inputs.systems"] {
+        let flagged = |flag: &str| {
+            root.replace(
+                "outputs = { self, systems",
+                &format!(
+                    "inputs.devshell.inputs.{name}.flake = {flag}; outputs = {{ self, systems"
+                ),
+            )
+        };
+        assert_eq!(run(&flagged("false")).unwrap().drv_path, result.drv_path);
+        assert_eq!(run(&flagged("true")).unwrap().drv_path, result.drv_path);
+        assert!(run(&flagged("0")).is_err(), "{name}");
+    }
     for bad in [
         root.replace(r#"follows = "systems""#, r#"follows = throw "ignored""#),
-        root.replace("systems.follows", "unknown.follows"),
+        root.replace(r#"follows = "systems""#, r#"follows = "missing""#),
         root.replace(r#"follows = "systems""#, r#"follows = "devshell""#),
         root.replace(
             r#"systems.follows = "systems""#,
             r#"devshell.follows = "devshell""#,
         ),
         root.replace("flake-utils", r#""1bad""#),
+        root.replace("flake-utils", "self"),
+        root.replace("systems.follows", "self.follows"),
         root.replace(r#"inputs.systems.follows = "systems";"#, "inputs = { };"),
         root.replace(
             r#"systems.follows = "systems""#,

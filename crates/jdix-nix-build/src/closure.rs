@@ -514,13 +514,13 @@ impl ClosurePlan {
             fetchable.retry();
             for (&out_path, siblings) in &by_out {
                 // A fallback recipe only if no other sibling works, and prefer
-                // direct fetchers over siblings that read a lockfile from an extra
-                // `src` input.
+                // direct fetchers over siblings that read a lockfile from
+                // extra inputs.
                 let mut siblings = siblings.clone();
                 siblings.sort_by_key(|drv| {
                     (
                         matches!(&fixed[drv], Ok(d) if d.fallback()),
-                        matches!(&fixed[drv], Ok(d) if d.src().is_some()),
+                        matches!(&fixed[drv], Ok(d) if d.sources().next().is_some()),
                     )
                 });
                 let mut reason = None;
@@ -608,9 +608,10 @@ impl ClosurePlan {
             .iter()
             .filter(|(drv, _)| preferred.contains(base(drv)))
             .filter_map(|(_, res)| res.as_ref().ok())
-            .filter_map(|download| match download.src() {
-                Some((Input::Source(src), _)) => Some(src.as_str()),
-                _ => None,
+            .flat_map(|download| download.sources())
+            .filter_map(|input| match input {
+                Input::Source(src) => Some(src.as_str()),
+                Input::Output { .. } => None,
             })
             .collect();
         let SourceTexts {
@@ -735,35 +736,36 @@ impl ClosurePlan {
             if let Some(res) = fixed.get(drv) {
                 if preferred.contains(base(drv))
                     && let Ok(download) = res
-                    && let Some((src_input, _)) = download.src()
                 {
-                    match src_input {
-                        Input::Source(src) => {
-                            let path = format!("{STORE}{src}");
-                            if !closure.derivations.contains_key(&path)
-                                && !closure.generated_texts.contains_key(&path)
-                                && !supplied.contains_key(path.as_str())
-                            {
-                                cache.source(
-                                    &path,
-                                    drv,
-                                    sources,
-                                    &mut required_sources,
-                                    &mut cached_sources,
-                                )?;
+                    for src_input in download.sources() {
+                        match src_input {
+                            Input::Source(src) => {
+                                let path = format!("{STORE}{src}");
+                                if !closure.derivations.contains_key(&path)
+                                    && !closure.generated_texts.contains_key(&path)
+                                    && !supplied.contains_key(path.as_str())
+                                {
+                                    cache.source(
+                                        &path,
+                                        drv,
+                                        sources,
+                                        &mut required_sources,
+                                        &mut cached_sources,
+                                    )?;
+                                }
+                                bindings.insert(Input::Source(src.clone()), path);
                             }
-                            bindings.insert(Input::Source(src.clone()), path);
-                        }
-                        Input::Output {
-                            drv: src_drv,
-                            output: src_out,
-                        } => {
-                            let full_src_drv = format!("{STORE}{src_drv}");
-                            if !building.contains(full_src_drv.as_str()) {
-                                bindings.insert(
-                                    src_input.clone(),
-                                    derivations.output(&full_src_drv, src_out)?.to_owned(),
-                                );
+                            Input::Output {
+                                drv: src_drv,
+                                output: src_out,
+                            } => {
+                                let full_src_drv = format!("{STORE}{src_drv}");
+                                if !building.contains(full_src_drv.as_str()) {
+                                    bindings.insert(
+                                        src_input.clone(),
+                                        derivations.output(&full_src_drv, src_out)?.to_owned(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -884,7 +886,8 @@ impl ClosurePlan {
             &preferred,
             &inline_mirrors,
         )?
-        .with_pinned_outputs(closure.imported_outputs.clone())?;
+        .with_pinned_outputs(closure.imported_outputs.clone())?
+        .with_input_addressed(input_addressed_outputs(closure));
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
@@ -1110,6 +1113,25 @@ fn local_file(mut nar: &[u8]) -> Option<&[u8]> {
     (key == b"contents").then_some(())?;
     let contents = token(&mut nar)?;
     (token(&mut nar)? == b")" && nar.is_empty()).then_some(contents)
+}
+
+/// Base names of the outputs of input-addressed derivations. The others carry
+/// a hash of their contents instead of only a path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn input_addressed_outputs(closure: &FlakeClosure) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for node in closure.derivations.values() {
+        let Some(outputs) = node.json["outputs"].as_object() else {
+            continue;
+        };
+        for (name, path) in &node.outputs {
+            let only_path = outputs.get(name).and_then(Value::as_object);
+            if only_path.is_some_and(|o| o.len() == 1 && o.contains_key("path")) {
+                names.insert(base(path).to_owned());
+            }
+        }
+    }
+    names
 }
 
 fn base(path: &str) -> &str {

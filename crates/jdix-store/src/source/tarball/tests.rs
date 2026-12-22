@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use tar::EntryType;
 
-const ANY_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+pub(super) const ANY_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 // Write raw header fields so tests can describe entries a well-behaved
 // builder would refuse, such as traversal and absolute paths.
@@ -42,7 +42,7 @@ fn gzip(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-fn sri(bytes: &[u8]) -> String {
+pub(super) fn sri(bytes: &[u8]) -> String {
     format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(bytes)))
 }
 
@@ -95,7 +95,7 @@ fn github_style() -> Vec<u8> {
 
 // Assembled token by token from the published NAR grammar, independently of
 // the encoder under test.
-fn nar(tokens: &[&[u8]]) -> Vec<u8> {
+pub(super) fn nar(tokens: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for token in tokens {
         out.extend_from_slice(&(token.len() as u64).to_le_bytes());
@@ -105,7 +105,7 @@ fn nar(tokens: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn expected_nar() -> Vec<u8> {
+pub(super) fn expected_nar() -> Vec<u8> {
     nar(&[
         b"nix-archive-1",
         b"(",
@@ -540,6 +540,93 @@ fn xz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
     let mut writer = XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap();
     writer.write_all(&tar.into_inner().unwrap()).unwrap();
     writer.finish().unwrap()
+}
+
+fn bzip2(data: &[u8]) -> Vec<u8> {
+    let mut writer = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+    writer.write_all(data).unwrap();
+    writer.finish().unwrap()
+}
+
+#[test]
+fn bzip2_archives_match_and_are_bounded() {
+    let mut tar = Vec::new();
+    decompress(&github_style())
+        .unwrap()
+        .read_to_end(&mut tar)
+        .unwrap();
+    let expected = expected_nar();
+    let hash = sri(&expected);
+    let unpack = |archive: &[u8]| nar_from_tarball(archive, &hash, TarballLimits::default());
+    let whole = bzip2(&tar);
+    assert_eq!(unpack(&whole).unwrap().archive.nar().unwrap(), expected);
+
+    // Parallel compressors write concatenated streams, some of them empty.
+    let (head, tail) = tar.split_at(700);
+    let streams = [bzip2(head), bzip2(b""), bzip2(tail)].concat();
+    assert_eq!(unpack(&streams).unwrap().archive.nar().unwrap(), expected);
+
+    // A missing stream, a cut stream, a wrong block checksum, other data.
+    let mut damaged = whole.clone();
+    damaged[10] ^= 1;
+    for archive in [
+        &bzip2(head)[..],
+        &whole[..whole.len() / 2],
+        &whole[..whole.len() - 1],
+        &damaged,
+        &[&whole[..], b"junk"].concat(),
+    ] {
+        unpack(archive).unwrap_err();
+    }
+    // Only levels 1 to 9 exist.
+    let mut level = whole;
+    level[3] = b'0';
+    assert_eq!(
+        unpack(&level).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    // Padding does not count against the contents, but has its own limit.
+    let limits = TarballLimits {
+        nar_bytes: expected.len(),
+        entries: 20,
+    };
+    let mut padded = tar.clone();
+    padded.resize(tar.len() + (1 << 20), 0);
+    let archive = nar_from_tarball(&bzip2(&padded), &hash, limits).unwrap();
+    assert_eq!(archive.archive.nar().unwrap(), expected);
+    padded.resize(tar.len() + (5 << 20), 0);
+    for limits in [limits, TarballLimits::default()] {
+        let err = nar_from_tarball(&bzip2(&padded), &hash, limits).unwrap_err();
+        assert!(err.to_string().contains("exceeds limit"), "{err}");
+    }
+
+    // A plain tar whose first name looks similar keeps its own rules.
+    for name in ["BZh-1.0/a", "BZh1.0/a", "BZh9/a"] {
+        let mut plain = tar::Builder::new(Vec::new());
+        raw(&mut plain, name, EntryType::Regular, 0o644, b"a");
+        let mut plain = plain.into_inner().unwrap();
+        let (nar, ..) = super::unpack(&plain, TarballLimits::default()).unwrap();
+        plain.resize(plain.len() + (5 << 20), 0);
+        let small = TarballLimits {
+            nar_bytes: 1024,
+            entries: 20,
+        };
+        let archive = nar_from_tarball(&plain, &sri(&nar), small).unwrap();
+        assert_eq!(archive.archive.nar().unwrap(), nar);
+    }
+
+    // Highly compressed contents still count in full.
+    let mut tar = tar::Builder::new(Vec::new());
+    raw(&mut tar, "top/a", EntryType::Regular, 0o644, &[0; 1 << 20]);
+    let bomb = bzip2(&tar.into_inner().unwrap());
+    assert!(bomb.len() < 1 << 10);
+    let limits = TarballLimits {
+        nar_bytes: 1 << 19,
+        entries: 10,
+    };
+    let err = nar_from_tarball(&bomb, ANY_HASH, limits).unwrap_err();
+    assert!(err.to_string().contains("size limit"), "{err}");
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -1166,4 +1253,51 @@ fn file_data_spools_to_tempfile_past_threshold_and_preserves_nar_encoding() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
     assert!(matches!(mem, FileData::Memory(_)));
+}
+
+#[test]
+fn fetchzip_counts_and_keeps_only_the_entries_it_lists() {
+    let archive = gzip(|t| {
+        raw(t, ".hidden", EntryType::Regular, 0o644, b"x");
+        raw(t, "root/a", EntryType::Regular, 0o644, b"x");
+    });
+    let root = gzip(|t| raw(t, "root/a", EntryType::Regular, 0o644, b"x"));
+    let (_, hash) = nar_from_unpinned_tarball(&root, TarballLimits::default()).unwrap();
+    let run = |archive: &[u8], skip_hidden| {
+        let zip = false;
+        Fetchzip { zip, skip_hidden }.unpack(archive, &hash, TarballLimits::default())
+    };
+    assert_eq!(run(&root, false).unwrap().top_level, 1);
+    assert_eq!(run(&archive, true).unwrap().archive.entries(), 2);
+    let hidden = gzip(|t| raw(t, ".root/a", EntryType::Regular, 0o644, b"x"));
+    run(&hidden, false).unwrap();
+    for (archive, skip_hidden) in [(&archive, false), (&hidden, true)] {
+        let error = run(archive, skip_hidden).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exactly one top-level entry"));
+    }
+}
+
+#[test]
+fn old_fetchzip_scripts_refuse_names_that_echo_takes_as_options() {
+    for (name, option) in [
+        ("-n", true),
+        ("-neE", true),
+        ("-", false),
+        ("-nx", false),
+        ("n", false),
+    ] {
+        let archive = gzip(|t| raw(t, &format!("{name}/f"), EntryType::Regular, 0o644, b"x"));
+        let (_, hash) = nar_from_unpinned_tarball(&archive, TarballLimits::default()).unwrap();
+        for skip_hidden in [false, true] {
+            let zip = false;
+            let result =
+                Fetchzip { zip, skip_hidden }.unpack(&archive, &hash, TarballLimits::default());
+            if option && skip_hidden {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }

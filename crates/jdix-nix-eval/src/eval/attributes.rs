@@ -287,8 +287,13 @@ impl<'a> Eval<'a> {
                 "readFileType" if self.archive_mode() => Primitive::ReadFileType,
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,
+                "scopedImport" if self.imports.is_some() => Primitive::ScopedImport(None),
                 "derivation" if self.derivations => Primitive::Derivation,
                 "fetchurl" => Primitive::SourceFetcher("fetchurl"),
+                #[cfg(feature = "verified-sources")]
+                "getFlake" if self.identities.records.is_some() => {
+                    Primitive::SourceFetcher("getFlake")
+                }
                 _ => match super::GLOBAL_FETCHERS.into_iter().find(|&key| key == name) {
                     Some(key) => Primitive::SourceFetcher(key),
                     #[cfg(feature = "verified-sources")]

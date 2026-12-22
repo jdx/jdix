@@ -9,7 +9,23 @@ fn frames<'s, 'a>(env: &'s Env<'a>) -> impl Iterator<Item = &'s Scope<'a>> {
 }
 
 impl<'a> Eval<'a> {
+    /// Find a field by name. This tells the caller whether it exists, so a
+    /// field that Nix might omit is refused.
     pub(super) fn lookup(
+        &mut self,
+        fields: &Fields<'a>,
+        name: impl AsRef<[u8]>,
+    ) -> Result<Option<Id>> {
+        let found = self.find(fields, name)?;
+        if let Some(id) = found {
+            self.certain(id)?;
+        }
+        Ok(found)
+    }
+
+    /// Like `lookup`, but also finds a field that Nix might omit. The
+    /// caller must not let its result depend on whether the field exists.
+    pub(super) fn find(
         &mut self,
         fields: &Fields<'a>,
         name: impl AsRef<[u8]>,
@@ -70,29 +86,44 @@ impl<'a> Eval<'a> {
     ) -> Result<Option<Id>> {
         if let Some(slot) = cache.get() {
             self.charge(1 + slot.parents as usize)?;
-            let id = frames(env)
+            let scope = frames(env)
                 .nth(slot.parents as usize)
-                .and_then(|scope| scope.binding(slot.index as usize))
                 .ok_or_else(|| Error::Undefined(name.to_owned()))?;
-            return Ok(Some(id));
+            // An ordinary import of the same file cached a global here. This
+            // scopedImport can shadow it, so search again.
+            if !matches!(scope.frame, Frame::Import(_)) {
+                let id = scope
+                    .binding(slot.index as usize)
+                    .ok_or_else(|| Error::Undefined(name.to_owned()))?;
+                return Ok(Some(id));
+            }
         }
         let result = self.lexical(name, env)?;
         // Keep the standalone evaluator's comparison budget unchanged.
         // Only cache a lexical hit. A dynamic with scope can expose different
-        // keys on the next call.
+        // keys on the next call. All imports of a file share its syntax, so
+        // never cache an address in or beyond the scope of a scopedImport.
         #[cfg(feature = "verified-sources")]
-        if self.archive_mode() {
-            cache.set(result.map(|(slot, _)| slot));
+        if self.archive_mode()
+            && let Some((slot, ..)) = result
+            && !frames(env)
+                .take(slot.parents as usize + 1)
+                .any(|scope| matches!(scope.frame, Frame::Import(_)))
+        {
+            cache.set(Some(slot));
         }
-        Ok(result.map(|(_, id)| id))
+        Ok(result.map(|(_, id, _)| id))
     }
 
-    pub(super) fn lexical(
+    /// The innermost lexical binding of a name, with its scope. Every scope
+    /// passed on the way costs work, even one that cannot bind the name.
+    pub(super) fn lexical<'s>(
         &mut self,
         name: &str,
-        env: &Env<'a>,
-    ) -> Result<Option<(LexicalSlot, Id)>> {
+        env: &'s Env<'a>,
+    ) -> Result<Option<(LexicalSlot, Id, &'s Scope<'a>)>> {
         for (parents, scope) in frames(env).enumerate() {
+            self.charge(1)?;
             let (index, id) = match &scope.frame {
                 Frame::With(_) => continue,
                 Frame::Argument(key, id) => {
@@ -115,7 +146,7 @@ impl<'a> Eval<'a> {
                     };
                     (index, bindings[index].1)
                 }
-                Frame::Shared(fields) => {
+                Frame::Shared(fields) | Frame::Import(fields) => {
                     let (index, true) = fields.index_from(self, 0, name)? else {
                         continue;
                     };
@@ -128,6 +159,7 @@ impl<'a> Eval<'a> {
                     index: index.try_into().map_err(|_| Error::Limit)?,
                 },
                 id,
+                scope,
             )));
         }
         Ok(None)
@@ -187,7 +219,7 @@ fn an_argument_costs_the_same_to_search_as_one_shared_field() {
         let between = eval.budget;
         let field = eval.lexical(name, &shared).unwrap();
         assert_eq!(before - between, between - eval.budget);
-        let address = |(slot, id): (LexicalSlot, Id)| (slot.parents, slot.index, id);
+        let address = |(slot, id, _): (LexicalSlot, Id, &Scope)| (slot.parents, slot.index, id);
         assert_eq!(arg.map(address), field.map(address));
     }
 }
@@ -213,10 +245,29 @@ fn pattern_bindings_preserve_lexical_addresses_and_charges() {
         let between = eval.budget;
         let field = eval.lexical(name, &shared).unwrap();
         assert_eq!(before - between, between - eval.budget);
-        let address = |(slot, id): (LexicalSlot, Id)| (slot.parents, slot.index, id);
+        let address = |(slot, id, _): (LexicalSlot, Id, &Scope)| (slot.parents, slot.index, id);
         assert_eq!(binding.map(address), field.map(address));
         if let Some((0, index, id)) = binding.map(address) {
             assert_eq!(pattern.binding(index as usize), Some(id));
+        }
+    }
+}
+
+#[test]
+fn looking_for_a_replaced_operator_charges_every_scope() {
+    // The binding makes the evaluator look for replacements at all.
+    let (expr, order) = crate::parse::parse("let __sub = 1; in 1").unwrap();
+    let (mut eval, globals) = Eval::new(&expr, &order, false, None).unwrap();
+    let bound = globals.extend(Frame::Argument("__sub", 7));
+    for (outer, found) in [(&globals, None), (&bound, Some(7))] {
+        for frame in [|| Frame::With(0), || Frame::Pattern(Box::new([]))] {
+            let mut cost = |scopes: usize| {
+                let env = (0..scopes).fold(outer.clone(), |env, _| env.extend(frame()));
+                let before = eval.budget;
+                assert_eq!(eval.redefined("__sub", &env), Ok(found));
+                before - eval.budget
+            };
+            assert_eq!(cost(1000) - cost(0), 1000);
         }
     }
 }

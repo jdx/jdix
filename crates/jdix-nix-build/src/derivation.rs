@@ -19,6 +19,7 @@ mod fixed;
 mod graph;
 mod native;
 mod output_checks;
+mod references;
 mod relocated;
 pub(crate) mod store;
 mod structured;
@@ -41,6 +42,12 @@ pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 const STORE: &str = "/nix/store/";
+
+/// Attributes that start with `__` but that only nixpkgs' own builder scripts
+/// read, here TeX Live's `build-tex-env.sh`. Nix gives them no meaning and
+/// passes them on like any other. Nix's special attributes start the same
+/// way, so every other such name stays refused.
+const NIXPKGS_ATTRS: [&str; 2] = ["__combine", "__formatsOf"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +124,15 @@ pub(crate) fn host_system() -> String {
     format!("{}-{os}", std::env::consts::ARCH)
 }
 
+/// The 32-bit system an x86_64-linux machine also builds for, as Nix does by
+/// default (see `extra-platforms` in its manual).
+pub(crate) const LINUX32: &str = "i686-linux";
+
+/// Whether a machine of system `host` runs builders for `system` itself.
+fn builds_on(host: &str, system: &str) -> bool {
+    system == host || (host == "x86_64-linux" && system == LINUX32)
+}
+
 impl Derivation {
     /// Parse one derivation, naming content-addressed and other outputs
     /// without a store path instead of failing on their extra fields.
@@ -176,7 +192,21 @@ impl Derivation {
         if !valid_builder {
             return Err(Unsupported(format!("builder {}", self.builder)));
         }
-        if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
+        // A relocated build and a shell run with the host's own personality,
+        // so they are only for the host's system.
+        let host = host_system();
+        let buildable = match purpose {
+            Purpose::Build => self.system == host,
+            Purpose::StoreBuild => builds_on(&host, &self.system),
+            Purpose::DevRoot if self.system != host => {
+                return Err(Unsupported(format!(
+                    "development shell for system {} on {host}",
+                    self.system
+                )));
+            }
+            Purpose::DevRoot => true,
+        };
+        if !buildable || !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(format!("system {}", self.system)));
         }
         let outputs = self.output_paths()?;
@@ -228,11 +258,20 @@ impl Derivation {
                 | "__propagatedImpureHostDeps"
                 | "disallowedReferences"
                 | "disallowedRequisites"
-                | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                // Development shells ignore a derivation's HOME and always run
-                // stdenv/setup with HOME=/homeless-shelter.
-                "HOME" if purpose == Purpose::DevRoot => {}
+                // As in Nix, a derivation's HOME replaces /homeless-shelter for
+                // its builder. The sandbox grants nothing for it. Development
+                // shells ignore it and always run stdenv/setup with
+                // HOME=/homeless-shelter, and a build with relocated inputs
+                // sets its own.
+                "HOME" if purpose != Purpose::Build => {}
+                "requiredSystemFeatures" => {
+                    check_system_features(
+                        value
+                            .split([' ', '\t', '\n', '\r'])
+                            .filter(|feature| !feature.is_empty()),
+                    )?;
+                }
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -245,6 +284,9 @@ impl Derivation {
                     if purpose == Purpose::StoreBuild
                         && self.system.ends_with("-darwin")
                         && configd_profile(value) => {}
+                references::ATTRIBUTE if value.is_empty() || purpose != Purpose::Build => {
+                    references::parse(value)?;
+                }
                 // Store-path builds parse these below and check the outputs.
                 // A development shell's root has no outputs to check.
                 "allowedReferences"
@@ -252,8 +294,7 @@ impl Derivation {
                 | "disallowedReferences"
                 | "disallowedRequisites"
                     if purpose != Purpose::Build => {}
-                "requiredSystemFeatures"
-                | "exportReferencesGraph"
+                references::ATTRIBUTE
                 | "allowedReferences"
                 | "allowedRequisites"
                 | "disallowedReferences"
@@ -276,6 +317,7 @@ impl Derivation {
                 | "TMP"
                 | "TEMP"
                 | "TEMPDIR" => return Err(Unsupported(key.clone())),
+                key if NIXPKGS_ATTRS.contains(&key) => (),
                 _ if key.starts_with("__") => return Err(Unsupported(key.clone())),
                 _ => (),
             }
@@ -356,6 +398,13 @@ impl Derivation {
         if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
             return Err(Unsupported("passAsFile".into()));
         }
+        if self
+            .env
+            .get(references::ATTRIBUTE)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(Unsupported(references::ATTRIBUTE.into()));
+        }
         if self.structured_attrs.is_some() {
             return Err(Unsupported(
                 "structured attributes need original store paths; use BuildGraph".into(),
@@ -363,6 +412,25 @@ impl Derivation {
         }
         Ok(out)
     }
+}
+
+/// The system features official Nix 2.36 grants by default on x86_64-linux,
+/// aarch64-linux and aarch64-darwin alike. They only choose a builder and ask
+/// nothing of the sandbox. Linux Nix also lists `uid-range`, and `kvm` where
+/// the device exists, but this sandbox provides neither.
+const SYSTEM_FEATURES: [&str; 3] = ["benchmark", "big-parallel", "nixos-test"];
+
+/// Refuse a derivation that requires any other feature, as Nix does when the
+/// machine lacks it.
+fn check_system_features<'a>(
+    required: impl IntoIterator<Item = &'a str>,
+) -> Result<(), BuildError> {
+    for feature in required {
+        if !SYSTEM_FEATURES.contains(&feature) {
+            return Err(Unsupported(format!("requiredSystemFeatures {feature:?}")));
+        }
+    }
+    Ok(())
 }
 
 /// An output name Nix accepts that cannot also name a variable the build

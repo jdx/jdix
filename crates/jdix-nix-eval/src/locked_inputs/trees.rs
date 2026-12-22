@@ -1,4 +1,4 @@
-use super::declarations::{check_inputs, direct_urls};
+use super::declarations::{Declaring, check_inputs, direct_urls};
 use super::{Error, Graph, Source, Unavailable, at_node, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,7 +77,7 @@ impl<'a> Prepared<'a> {
     ) -> Result<Self, Error> {
         let raw = wire::parse(lock)?;
         let graph = resolve_lock(&raw)?;
-        if inputs.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+        if inputs.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(Error::SourceSet);
         }
         let urls = direct_urls(&raw, &graph, &Unavailable::new())?;
@@ -104,7 +104,7 @@ impl<'a> Prepared<'a> {
             &raw,
             &urls,
             &Unavailable::new(),
-            false,
+            RootTree::Git { submodules: false },
             overridden_inputs,
             |id| {
                 prepared
@@ -117,9 +117,20 @@ impl<'a> Prepared<'a> {
     }
 }
 
+/// How the root's source was made, which decides what `inputs.self` options
+/// of the root flake mean.
+#[derive(Clone, Copy)]
+pub(crate) enum RootTree {
+    /// A Git tree, with or without the files of its submodules.
+    Git { submodules: bool },
+    /// An archive or a plain directory. Nix ignores the options there.
+    #[cfg(feature = "verified-sources")]
+    Archive,
+}
+
 /// Check each flake's declarations against a lock whose nodes are bound to
 /// archive trees. `trees` maps every lock label to its tree and the path
-/// of its `flake.nix` inside that tree. Report each ignored setting once.
+/// of its `flake.nix` inside that tree.
 ///
 /// An `unavailable` label has no tree. Its own declarations cannot be read,
 /// and they may override any input locked below it, so neither its edges nor
@@ -130,50 +141,60 @@ pub(crate) fn check_archives(
     lock: &str,
     bundle: &Bundle<'_>,
     trees: &BTreeMap<String, (TreeId, String)>,
-    submodules: bool,
+    tree: RootTree,
     overridden_inputs: &[String],
     unavailable: &Unavailable,
-) -> Result<Vec<&'static str>, Error> {
+) -> Result<Checked, Error> {
     let raw = wire::parse(lock)?;
     let graph = super::resolve_available(&raw, unavailable)?;
     let urls = direct_urls(&raw, &graph, unavailable)?;
-    check_declarations(
-        &raw,
-        &urls,
-        unavailable,
-        submodules,
-        overridden_inputs,
-        |id| {
-            let (tree, path) = &trees[id];
-            bundle.load(*tree, path).map(|(_, expr)| expr)
-        },
-    )
+    check_declarations(&raw, &urls, unavailable, tree, overridden_inputs, |id| {
+        let (tree, path) = trees.get(id).ok_or(crate::Error::InvalidSourcePath)?;
+        bundle.load(*tree, path).map(|(_, expr)| expr)
+    })
 }
 
 /// The labels evaluation must not use, each with the reason: the
 /// `unavailable` ones, and every node locked below one, as no declaration
-/// that leads to it could be compared with the lock. A label that is not in
-/// the lock is an error.
+/// that leads to it could be compared with the lock. A relative input inside a
+/// withheld flake has no source either. A label that is not in the lock is an
+/// error.
 #[cfg(feature = "verified-sources")]
 pub fn withheld(
     lock: &str,
     unavailable: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, Error> {
     let raw = wire::parse(lock)?;
+    // A relative input is part of its parent's tree. An untrusted lock can
+    // name a parent that is not the flake it is locked below.
+    let mut inside: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for (label, node) in &raw.nodes {
+        if let Some(relative) = super::relative_path(&raw, label, node)? {
+            inside.entry(relative.parent).or_default().push(label);
+        }
+    }
     let mut found = unavailable.clone();
     for (top, reason) in unavailable {
-        let mut pending = vec![top];
-        while let Some(label) = pending.pop() {
+        // Each label with whether its source is part of the top's.
+        let mut pending = vec![(top, true)];
+        while let Some((label, part)) = pending.pop() {
             let node = raw.nodes.get(label);
             let node = node.ok_or_else(|| Error::MissingNode(label.clone()))?;
-            for edge in node.inputs.values() {
-                if let wire::Input::Direct(child) = edge
-                    && !found.contains_key(child)
-                {
-                    let reason =
-                        format!("it is locked below {top:?}, which is unavailable: {reason}");
+            let parts = inside.get(label).into_iter().flatten().copied();
+            let locked = node.inputs.values().filter_map(|edge| match edge {
+                wire::Input::Direct(child) => Some(child),
+                wire::Input::Follows(_) => None,
+            });
+            // The parts come first, so that they get the closer reason.
+            for (child, part) in parts
+                .map(|child| (child, part))
+                .chain(locked.map(|child| (child, false)))
+            {
+                if !found.contains_key(child) {
+                    let how = if part { "part of" } else { "locked below" };
+                    let reason = format!("it is {how} {top:?}, which is unavailable: {reason}");
                     found.insert(child.clone(), reason);
-                    pending.push(child);
+                    pending.push((child, part));
                 }
             }
         }
@@ -181,17 +202,105 @@ pub fn withheld(
     Ok(found)
 }
 
+/// What the declarations of all flakes say beyond the lock.
+#[derive(Default)]
+pub(crate) struct Checked {
+    /// The names of the ignored settings, each once.
+    #[cfg(feature = "verified-sources")]
+    pub ignored: Vec<&'static str>,
+    /// How the `outPath` of each lock label spells its directory.
+    #[cfg(feature = "verified-sources")]
+    pub spellings: BTreeMap<String, Spelling>,
+}
+
+/// How Nix 2.36 spells the directory of an input in its `outPath`. No manual
+/// describes this. The rules are the results of black-box runs, each with an
+/// empty cache:
+///
+/// - An input keeps the text of the lock.
+/// - It gets a normalized directory if its own `flake.nix` has an input with
+///   `follows` that no other flake or option replaces, and if every flake on
+///   the way there from the root has one too. The root needs none.
+/// - A flake from `--override-input` is normalized, as are the relative
+///   inputs inside its tree. For its other inputs it matters whether they
+///   come from its own lock file, which the caller's lock does not say.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spelling {
+    Locked,
+    Normalized,
+    /// Refuse an input whose directory has more than one spelling.
+    Unsettled,
+}
+
+#[derive(Clone, Copy)]
+struct Spelled {
+    spelling: Spelling,
+    /// Every flake from the root to here has its own `follows`.
+    follows: bool,
+    /// At or below an input from the command line.
+    overridden: bool,
+}
+
+impl Spelled {
+    const ROOT: Self = Self {
+        spelling: Spelling::Normalized,
+        follows: true,
+        overridden: false,
+    };
+
+    fn input(self, node: &wire::Node, overridden: bool, follows: bool) -> Self {
+        let follows = self.follows && follows;
+        let relative = node.parent.is_some();
+        let spelling = if overridden && node.flake {
+            Spelling::Normalized
+        } else if self.overridden && relative {
+            self.spelling
+        } else if (overridden || self.overridden) && !(node.flake && follows) {
+            Spelling::Unsettled
+        } else if follows {
+            Spelling::Normalized
+        } else {
+            Spelling::Locked
+        };
+        Self {
+            spelling,
+            follows,
+            overridden: overridden || self.overridden,
+        }
+    }
+}
+
+// A command-line override has no declaring flake, and Nix makes its path
+// absolute. A relative node there would skip the check against flake.nix.
+fn check_overridden_paths(raw: &wire::Lock, overridden_inputs: &[String]) -> Result<(), Error> {
+    for spec in overridden_inputs {
+        let mut label = &raw.root;
+        let mut names = spec.split('/').peekable();
+        while let Some(name) = names.next() {
+            let Some(wire::Input::Direct(next)) = raw.nodes[label].inputs.get(name) else {
+                break;
+            };
+            if names.peek().is_none() && raw.nodes[next].parent.is_some() {
+                return Err(Error::DeclarationMismatch(spec.clone()));
+            }
+            label = next;
+        }
+    }
+    Ok(())
+}
+
 fn check_declarations<'e>(
     raw: &wire::Lock,
     urls: &BTreeMap<&str, String>,
     unavailable: &Unavailable,
-    submodules: bool,
+    tree: RootTree,
     overridden_inputs: &[String],
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
-) -> Result<Vec<&'static str>, Error> {
+) -> Result<Checked, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
     // along its unique declaration path, never along an alias. Carry
     // input names, not labels, to compare root-relative lock paths.
+    check_overridden_paths(raw, overridden_inputs)?;
     let root_overridden: BTreeSet<String> = overridden_inputs
         .iter()
         .filter(|path| !path.contains('/'))
@@ -201,11 +310,26 @@ fn check_declarations<'e>(
     if !root_overridden.is_empty() {
         overridden_by_node.insert(raw.root.clone(), root_overridden);
     }
-    let mut pending = vec![(&raw.root, Vec::new(), true)];
+    let mut pending = vec![(&raw.root, Vec::new(), Spelled::ROOT, true)];
+    let mut spellings = BTreeMap::new();
     let mut visited = 0;
     let mut ignored = BTreeSet::new();
-    while let Some((id, prefix, checked)) = pending.pop() {
+    while let Some((id, prefix, parent, checked)) = pending.pop() {
         visited += 1;
+        let spelled = if id == &raw.root {
+            parent
+        } else {
+            let replaced = overridden_by_node.get(id);
+            let follows = raw.nodes[id].inputs.iter().any(|(name, edge)| {
+                matches!(edge, wire::Input::Follows(_))
+                    && !replaced.is_some_and(|names| names.contains(name))
+            });
+            let overridden = overridden_inputs
+                .iter()
+                .any(|spec| spec.split('/').eq(prefix.iter().copied()));
+            parent.input(&raw.nodes[id], overridden, follows)
+        };
+        spellings.insert(id.clone(), spelled.spelling);
         // The wire parser requires source-only nodes to be leaves.
         if !raw.nodes[id].flake {
             continue;
@@ -215,7 +339,7 @@ fn check_declarations<'e>(
         if !checked || unavailable.contains_key(id) {
             for edge in edges.values() {
                 if let wire::Input::Direct(child) = edge {
-                    pending.push((child, Vec::new(), false));
+                    pending.push((child, Vec::new(), spelled, false));
                 }
             }
             continue;
@@ -225,17 +349,28 @@ fn check_declarations<'e>(
             expr,
             raw,
             urls,
-            id,
-            &prefix,
+            Declaring {
+                id,
+                prefix: &prefix,
+            },
             &overridden_by_node,
             &mut ignored,
         )
         .map_err(|e| at_node(id, e))?;
-        if checked
-            .submodules
-            .is_some_and(|requested| requested != submodules)
-        {
-            return Err(Error::DeclarationMismatch("self.submodules".into()));
+        if let RootTree::Git { submodules } = tree {
+            let options = checked.root_options;
+            if options.lfs == Some(true) {
+                return Err(Error::Flake(crate::Error::Unsupported(
+                    "inputs.self.lfs = true, which needs files from Git LFS",
+                )));
+            }
+            match options.submodules {
+                Some(true) if !submodules => return Err(Error::MissingSubmodules),
+                Some(false) if submodules => {
+                    return Err(Error::DeclarationMismatch("self.submodules".into()));
+                }
+                _ => {}
+            }
         }
         for (target_id, deps) in checked.overrides {
             overridden_by_node
@@ -258,12 +393,19 @@ fn check_declarations<'e>(
                             .insert(rest.to_owned());
                     }
                 }
-                pending.push((child, path, true));
+                pending.push((child, path, spelled, true));
             }
         }
     }
     if visited != raw.nodes.len() {
         return Err(Error::Unreachable);
     }
-    Ok(ignored.into_iter().collect())
+    #[cfg(not(feature = "verified-sources"))]
+    drop((ignored, spellings));
+    Ok(Checked {
+        #[cfg(feature = "verified-sources")]
+        ignored: ignored.into_iter().collect(),
+        #[cfg(feature = "verified-sources")]
+        spellings,
+    })
 }

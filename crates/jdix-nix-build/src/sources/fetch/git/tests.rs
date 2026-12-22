@@ -2220,6 +2220,112 @@ fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
     }
 }
 
+const MOVED: &str = "https://git.example.com/group/moved.git";
+
+/// `server` behind a transport that followed a redirect of the `info/refs`
+/// request to `answered`. Every other request must go to `base`.
+fn redirecting(
+    server: &Server,
+    base: &str,
+    answered: &str,
+    request: &Request<'_>,
+) -> io::Result<io::Cursor<Vec<u8>>> {
+    match request.final_url {
+        Some(final_url) => {
+            final_url.set(answered.to_owned()).unwrap();
+            server.respond(request)
+        }
+        None => server.respond_at(base, request),
+    }
+}
+
+#[test]
+fn posts_go_to_the_repository_that_answered() {
+    let fixture = fixture();
+    let rev = fixture.rev;
+    let lock = lock(deep(&fixture));
+    let mut server = Server::new(fixture.repo);
+    let answered = format!("{MOVED}/info/refs?service=git-upload-pack");
+    let fetched = FetchedSources::fetch_with(
+        &lock,
+        digest(&lock),
+        &super::super::cache::Disabled,
+        |request| redirecting(&server, MOVED, &answered, request),
+    )
+    .unwrap();
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
+    // The GET, the tree and the history.
+    assert_eq!(server.log.borrow().len(), 3);
+
+    // fetchgit resolves a tag with one more POST.
+    server.refs.insert("refs/tags/v1".into(), (rev, None));
+    server.log.borrow_mut().clear();
+    let limits = super::TarballLimits {
+        nar_bytes: 1 << 20,
+        entries: 100,
+    };
+    let pin = sri(&expected_nar());
+    super::fetch_fixed(
+        &mut |request: &Request<'_>| redirecting(&server, MOVED, &answered, request),
+        URL,
+        "v1",
+        false,
+        &pin,
+        limits,
+        "source.drv",
+    )
+    .unwrap();
+    assert_eq!(server.log.borrow().len(), 3);
+}
+
+#[test]
+fn other_redirects_do_not_move_the_posts() {
+    let fixture = fixture();
+    let lock = lock(shallow(&fixture));
+    let server = Server::new(fixture.repo);
+    for answered in [
+        "https://evil.example.com/team/lib.git/info/refs?service=git-upload-pack",
+        "https://git.example.com:8443/team/lib.git/info/refs?service=git-upload-pack",
+        "https://git.example.com.evil.org/team/lib.git/info/refs?service=git-upload-pack",
+        "http://git.example.com/group/moved.git/info/refs?service=git-upload-pack",
+        "https://u:p@git.example.com/group/moved.git/info/refs?service=git-upload-pack",
+        "https://git.example.com@evil.example.com/lib.git/info/refs?service=git-upload-pack",
+        "https://git.example.com/group/moved.git?x=/info/refs?service=git-upload-pack",
+        "https://git.example.com/group/moved.git#/info/refs?service=git-upload-pack",
+        "https://git.example.com/group/moved.git/info/refs?service=git-upload-pack&x=1",
+        "https://git.example.com/login",
+        "",
+    ] {
+        let fetched = FetchedSources::fetch_with(
+            &lock,
+            digest(&lock),
+            &super::super::cache::Disabled,
+            |request| redirecting(&server, URL, answered, request),
+        )
+        .unwrap_or_else(|err| panic!("{answered}: {err}"));
+        assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
+    }
+}
+
+#[test]
+fn a_redirected_repository_is_still_checked() {
+    let fixture = fixture();
+    let mut locked = shallow(&fixture);
+    locked["narHash"] = json!(sri(b"another tree"));
+    let lock = lock(locked);
+    let server = Server::new(fixture.repo);
+    let answered = format!("{MOVED}/info/refs?service=git-upload-pack");
+    let err = FetchedSources::fetch_with(
+        &lock,
+        digest(&lock),
+        &super::super::cache::Disabled,
+        |request| redirecting(&server, MOVED, &answered, request),
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+}
+
 /// `.gitmodules` cannot list a path that is not UTF-8, so its gitlink is an
 /// empty directory too.
 #[test]

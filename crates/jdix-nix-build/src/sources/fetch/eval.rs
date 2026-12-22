@@ -79,13 +79,13 @@ impl FetchedSources {
         self.resolve_installable_at(&root, "", system, installable, SourceOptions::default())
     }
 
-    pub(crate) fn resolve_installable_at(
-        &self,
+    pub(crate) fn resolve_installable_at<'a>(
+        &'a self,
         root: &LargeSource<'_>,
         root_dir: &str,
         system: &str,
         installable: Installable<'_>,
-        options: SourceOptions<'_>,
+        options: SourceOptions<'a>,
     ) -> Result<ResolvedInstallable, BuildError> {
         let options = SourceOptions {
             unavailable: Some(&self.unavailable),
@@ -105,13 +105,13 @@ impl FetchedSources {
         })
     }
 
-    pub(crate) fn evaluate_attribute_at(
-        &self,
+    pub(crate) fn evaluate_attribute_at<'a>(
+        &'a self,
         root: &LargeSource<'_>,
         root_dir: &str,
         system: &str,
         request: verified::AttributeRequest<'_>,
-        options: SourceOptions<'_>,
+        options: SourceOptions<'a>,
     ) -> Result<verified::EvaluatedAttribute, BuildError> {
         let options = SourceOptions {
             unavailable: Some(&self.unavailable),
