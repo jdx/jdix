@@ -190,10 +190,11 @@ pub(super) fn replaced_url(url: &str) -> bool {
 
 // Accept ordinary Git ref names including slashes, while rejecting malformed
 // names and URL query/fragment delimiters.
-fn valid_ref(name: &str) -> bool {
+pub(super) fn valid_ref(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name != "@"
+        && !name.starts_with('-')
         && !name.ends_with('.')
         && !name.contains("..")
         && !name.contains("@{")
@@ -227,6 +228,8 @@ mod tests {
         for name in [
             "",
             "@",
+            "-",
+            "-main",
             "/main",
             "main/",
             "refs//heads/main",
