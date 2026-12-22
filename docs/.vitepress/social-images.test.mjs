@@ -5,7 +5,7 @@ import { socialCard, wrapTitle } from "./social-images.mjs";
 describe("social-images", () => {
   it("wraps long titles within the card width", () => {
     const lines = wrapTitle(
-      "A ground-up, clean-room MIT reimplementation of Nix in Rust",
+      "An MIT-licensed reimplementation of Nix in Rust for developer machines",
     );
     assert.ok(lines.length >= 2 && lines.length <= 4);
   });
