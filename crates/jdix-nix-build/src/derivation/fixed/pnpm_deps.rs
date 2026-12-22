@@ -38,6 +38,10 @@ const REGISTRY: &str = "https://registry.npmjs.org/";
 const MAX_PACKAGES: usize = 10_000;
 /// Files of one package.
 const MAX_FILES: usize = 100_000;
+/// Their names, which are held in memory.
+const MAX_NAMES: usize = 32 << 20;
+/// Files of all packages, as many as a flake's fetched inputs may have.
+const MAX_ALL_FILES: usize = 2_000_000;
 /// One downloaded tarball.
 const MAX_TARBALL: u64 = 256 << 20;
 /// All downloaded tarballs. Tarballs and unpacked files are streamed through
@@ -759,6 +763,8 @@ struct Store<'a> {
     /// The directory of the store's own version.
     root: PathBuf,
     scratch: &'a Path,
+    /// How many more files packages may have.
+    files_left: usize,
 }
 
 /// A package's index. The fields are in the order of `jq --sort-keys`.
@@ -799,6 +805,7 @@ impl<'a> Store<'a> {
             pnpm,
             root,
             scratch,
+            files_left: MAX_ALL_FILES,
         })
     }
 
@@ -809,6 +816,10 @@ impl<'a> Store<'a> {
         let size = decompress(tarball, &path, limit)?;
         let mut tar = fs::File::open(&path)?;
         let entries = tar_entries(&mut tar, size)?;
+        self.files_left = self
+            .files_left
+            .checked_sub(entries.len())
+            .ok_or_else(|| invalid("exceeds the limit for the files of all packages"))?;
         let mut files = BTreeMap::new();
         let mut manifest = Value::Null;
         for (name, entry) in &entries {
@@ -964,6 +975,7 @@ struct TarEntry {
 /// pnpm takes for files. Of files with the same name the last one counts.
 fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarEntry>> {
     let mut files = BTreeMap::new();
+    let mut names = 0;
     let mut long_name: Option<String> = None;
     let mut pax_name: Option<String> = None;
     let mut pax_size = None;
@@ -1016,7 +1028,12 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
             0 | b'0' | b'1' => {
                 let mode = u32::try_from(octal(&header[100..108])?)
                     .map_err(|_| invalid("invalid tar mode"))?;
-                files.insert(file_name(name)?, TarEntry { offset, size, mode });
+                let name = file_name(name)?;
+                names += name.len();
+                if names > MAX_NAMES {
+                    return Err(invalid("tar entry names exceed 32 MiB"));
+                }
+                files.insert(name, TarEntry { offset, size, mode });
             }
             b'2' | b'5' => {}
             b'x' => {
@@ -1280,6 +1297,70 @@ mod tests {
         };
         let inputs = BTreeSet::from([Input::Source(SRC.into())]);
         parse(&attrs, version, "", Method::Nar, &inputs, &BTreeMap::new())
+    }
+
+    fn tar(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut tar = Archive::new(Vec::new());
+        for (name, kind, contents) in entries {
+            tar.block(name, 0o644, *kind, contents.len() as u64)
+                .unwrap();
+            tar.write(contents).unwrap();
+            tar.pad(512).unwrap();
+        }
+        tar.finish().unwrap()
+    }
+
+    #[test]
+    fn bounds_the_names_of_a_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tar");
+        let long = |byte: u8| [b"package/", vec![byte; 15 << 20].as_slice()].concat();
+        let (a, b, c) = (long(b'a'), long(b'b'), long(b'c'));
+        let mut entries: Vec<(&str, u8, &[u8])> = Vec::new();
+        for name in [&a, &b, &c] {
+            entries.push(("././@LongLink", b'L', name));
+            entries.push(("package/file", b'0', b""));
+        }
+        let read = |entries: &[(&str, u8, &[u8])]| {
+            fs::write(&path, tar(entries)).unwrap();
+            let len = fs::metadata(&path).unwrap().len();
+            tar_entries(&mut fs::File::open(&path).unwrap(), len)
+        };
+        assert_eq!(read(&entries[..4]).unwrap().len(), 2);
+        let error = read(&entries).unwrap_err();
+        assert_eq!(error.to_string(), "tar entry names exceed 32 MiB");
+    }
+
+    #[test]
+    fn bounds_the_files_of_all_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path(), dir.path(), Pnpm::V9).unwrap();
+        assert_eq!(store.files_left, MAX_ALL_FILES);
+        store.files_left = 3;
+        let tarball = dir.path().join("tarball");
+        fs::write(
+            &tarball,
+            tar(&[
+                ("package/package.json", b'0', b"{}"),
+                ("package/a", b'0', b"a"),
+            ]),
+        )
+        .unwrap();
+        let mut add = |byte| {
+            let package = Package {
+                id: "a@1.0.0".into(),
+                url: String::new(),
+                integrity: Integrity::Sha512([byte; 64]),
+            };
+            store.add(&package, &tarball, MAX_UNPACKED)
+        };
+        add(1).unwrap();
+        // The limit is not one for each package.
+        let error = add(2).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "exceeds the limit for the files of all packages"
+        );
     }
 
     #[test]
