@@ -1,0 +1,127 @@
+//! Renaming directories sealed against their owner.
+//!
+//! Published store objects have mode 0555. macOS 15 refuses, with EACCES, to
+//! rename a directory that its owner cannot write, even within one parent.
+//! macOS 26 and Linux allow it. Where a rename is refused for that reason, the
+//! owner gets write access for the length of the rename, under an exclusive
+//! lock on the directory that [wait_until_sealed] waits on.
+
+use rustix::fd::{AsFd, BorrowedFd};
+use rustix::fs::{
+    CWD, FlockOperation, Mode, OFlags, RenameFlags, fchmod, flock, fstat, openat, renameat_with,
+};
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+/// Rename `from` to `to` unless something is there already, which is
+/// AlreadyExists. A sealed directory keeps its mode at the new name.
+pub fn rename_noreplace(
+    from_dir: impl AsFd,
+    from: &Path,
+    to_dir: impl AsFd,
+    to: &Path,
+) -> io::Result<()> {
+    let (from_dir, to_dir) = (from_dir.as_fd(), to_dir.as_fd());
+    let rename = || {
+        renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    };
+    match rename() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            unsealed(from_dir, from, rename).unwrap_or(Err(error))
+        }
+        result => result,
+    }
+}
+
+/// [rename_noreplace] for two paths.
+pub fn rename_path_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    rename_noreplace(CWD, from, CWD, to)
+}
+
+/// Run `rename` with the sealed directory `name` opened up to its owner, and
+/// seal it again wherever it ends up. None if it is not a sealed directory, so
+/// opening it up cannot help.
+fn unsealed(
+    dir: BorrowedFd<'_>,
+    name: &Path,
+    rename: impl FnOnce() -> io::Result<()>,
+) -> Option<io::Result<()>> {
+    // The descriptor follows the directory through the rename.
+    let opened = openat(dir, name, directory_flags(), Mode::empty()).ok()?;
+    let mode = mode_of(&opened)?;
+    if mode.contains(Mode::WUSR) {
+        return None;
+    }
+    // Whoever else holds the lock keeps waiters out just as well.
+    let _ = flock(&opened, FlockOperation::NonBlockingLockExclusive);
+    fchmod(&opened, mode | Mode::WUSR).ok()?;
+    let renamed = rename();
+    let sealed = fchmod(&opened, mode).map_err(io::Error::from);
+    Some(renamed.and(sealed))
+}
+
+/// Before reading the mode of a published directory, wait out a
+/// [rename_noreplace] that may have it opened up. Returns at once unless the
+/// directory is writable by its owner, and after a second in any case.
+pub fn wait_until_sealed(path: &Path) {
+    let Ok(opened) = openat(CWD, path, directory_flags(), Mode::empty()) else {
+        return;
+    };
+    if !mode_of(&opened).is_some_and(|mode| mode.contains(Mode::WUSR)) {
+        return;
+    }
+    for _ in 0..100 {
+        match flock(&opened, FlockOperation::NonBlockingLockShared) {
+            Err(rustix::io::Errno::WOULDBLOCK) => std::thread::sleep(Duration::from_millis(10)),
+            _ => return,
+        }
+    }
+}
+
+fn directory_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn mode_of(file: impl AsFd) -> Option<Mode> {
+    let stat = fstat(file).ok()?;
+    Some(Mode::from_raw_mode(stat.st_mode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn sealed(path: &Path) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    #[test]
+    fn a_sealed_directory_is_renamed_and_stays_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        sealed(&from);
+        rename_path_noreplace(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(mode(&to), 0o555);
+        wait_until_sealed(&to);
+    }
+
+    #[test]
+    fn an_occupied_name_leaves_both_directories_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        sealed(&from);
+        sealed(&to);
+        let error = rename_path_noreplace(&from, &to).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!((mode(&from), mode(&to)), (0o555, 0o555));
+    }
+}
