@@ -93,6 +93,7 @@ pub struct Object {
 pub enum Compression {
     Zstd,
     Xz,
+    Bzip2,
     None,
 }
 

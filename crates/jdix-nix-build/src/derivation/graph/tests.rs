@@ -423,6 +423,51 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
 }
 
 #[test]
+fn a_derivation_sets_the_home_of_its_store_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let pool = Pool::new(&inputs.objects).unwrap();
+    let context = Context {
+        builds: &builds,
+        pool: &pool,
+        sandbox_paths: &inputs.sandbox_paths,
+        sandboxed: true,
+        cores: None,
+    };
+    let drv = |extra: &[(&str, &str)]| -> Derivation {
+        let mut doc = document();
+        for (key, value) in extra {
+            doc["derivations"][SEED]["env"][*key] = json!(value);
+        }
+        serde_json::from_value(doc["derivations"][SEED].clone()).unwrap()
+    };
+    let plan = |drv: &Derivation| {
+        drv.validate_store_build(SEED).unwrap();
+        StorePlan::prepare(drv, b"fixture", &context, &inputs.bindings).unwrap()
+    };
+    assert_eq!(plan(&drv(&[])).env["HOME"], "/homeless-shelter");
+    // The value reaches the builder as written, even one that looks like the
+    // build directory or a variable.
+    for home in ["/tmp/x", ".", "", "/build", "$TMPDIR", "/root"] {
+        let drv = drv(&[("HOME", home)]);
+        assert_eq!(plan(&drv).env["HOME"], home);
+        // A build with relocated inputs sets HOME itself.
+        assert!(matches!(drv.validate(SEED), Err(Unsupported(s)) if s == "HOME"));
+    }
+    // A HOME passed as a file leaves the variable alone.
+    let file = plan(&drv(&[("HOME", "/tmp/x"), ("passAsFile", "HOME")]));
+    assert_eq!(file.env["HOME"], "/homeless-shelter");
+    assert!(file.env["HOMEPath"].starts_with("/build/.attr-"));
+    // The other variables a build sets stay reserved.
+    for key in ["PATH", "NIX_STORE", "NIX_BUILD_TOP", "TMPDIR", "PWD"] {
+        assert!(matches!(
+            drv(&[(key, "/tmp/x")]).validate_store_build(SEED),
+            Err(Unsupported(s)) if s == key
+        ));
+    }
+}
+
+#[test]
 fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");

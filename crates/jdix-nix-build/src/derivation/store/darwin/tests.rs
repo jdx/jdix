@@ -83,6 +83,9 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
                }}\n\
                if (argc == 4 && !strcmp(argv[1], \"-ln\")) return symlink(argv[2], argv[3]) != 0;\n\
+               if (argc == 3 && !strcmp(argv[1], \"-mkdir\")) return mkdir(argv[2], 0755) != 0;\n\
+               if (argc == 4 && !strcmp(argv[1], \"-chmod\"))\n\
+                 return chmod(argv[3], strtol(argv[2], NULL, 8)) != 0;\n\
                if (argc == 2)\n\
                  return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
                if (argc == 3) {{\n\
@@ -1298,6 +1301,42 @@ fn builder_output_is_reported_line_by_line() {
         })
         .collect();
     assert_eq!(lines, ["one", "two", "three"]);
+}
+
+/// `cp -r` of a store path leaves an output its owner can't write to, and
+/// moving a directory needs write access to it. Nix accepts any mode.
+#[test]
+fn outputs_may_be_unwritable_or_unreadable() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let mut doc = document("");
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    doc["derivations"][MULTI]["args"][2] = json!(
+        r#"
+        run="$probe/bin/probe"
+        "$run" -mkdir "$out"
+        "$run" -mkdir "$out/closed"
+        echo data > "$out/closed/data"
+        "$run" -chmod 000 "$out/closed/data"
+        "$run" -chmod 000 "$out/closed"
+        "$run" -chmod 555 "$out"
+        "$run" -mkdir "$dev"
+        "$run" -chmod 000 "$dev"
+        "#
+    );
+    let json = serde_json::to_vec(&doc).unwrap();
+    let outputs = BuildGraph::from_json(&json, MULTI, &builds, &inputs)
+        .unwrap()
+        .execute_trusted(&mut BuildCache::default())
+        .unwrap();
+    let out = &outputs["out"].object.path;
+    assert_eq!(
+        fs::read_to_string(out.join("closed/data")).unwrap(),
+        "data\n"
+    );
+    assert_eq!(outputs["dev"].object.path.read_dir().unwrap().count(), 0);
 }
 
 #[test]
