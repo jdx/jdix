@@ -26,8 +26,8 @@ mod proxy;
 mod templates;
 
 use super::composer_deps::{
-    Archives, COMPOSER_JSON, COMPOSER_LOCK, ComposerDeps, Context, LockError, Package, bind,
-    has_hook, parse,
+    Archives, COMPOSER_JSON, COMPOSER_LOCK, ComposerDeps, Context, LockError, MAX_VERSION, Package,
+    bind, has_hook, parse,
 };
 use super::npm_deps::{Attributes, read_file, write_file};
 use super::php::{self, Object, Value, export_string, natural_order};
@@ -443,6 +443,11 @@ impl Root {
         let text = |key: &str| json.get(key).and_then(Value::as_str);
         let name = text("name").unwrap_or("__root__").to_lowercase();
         let pretty_version = text("version").unwrap_or(&vendor.version).to_owned();
+        if pretty_version.len() > MAX_VERSION {
+            return Err(UnsupportedLock(format!(
+                "has a version with more than {MAX_VERSION} bytes"
+            )));
+        }
         Ok(Self {
             version: normalize(&pretty_version)
                 .ok_or_else(|| UnsupportedLock(format!("has version {pretty_version:?}")))?,

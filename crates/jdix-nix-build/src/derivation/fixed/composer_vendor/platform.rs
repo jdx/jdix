@@ -6,7 +6,7 @@ use super::templates::{
 };
 use super::{export_string, normalize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Composer's `platform-check` setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,12 +25,16 @@ pub(super) fn check(
     if check == Check::Off {
         return Ok(None);
     }
-    let provided: BTreeSet<_> = packages
+    // Each provided extension, and whether a package provides any version of it.
+    let mut provided = BTreeMap::new();
+    for (target, version) in packages
         .iter()
         .flat_map(|package| [&package.links.replace, &package.links.provide])
         .flatten()
         .filter(|(target, _)| target.starts_with("ext-"))
-        .collect();
+    {
+        *provided.entry(target).or_insert(false) |= version == "*";
+    }
     let mut lowest = Bound::zero();
     let mut php_64_bit = false;
     let mut extensions = BTreeMap::new();
@@ -52,12 +56,8 @@ pub(super) fn check(
             if check != Check::PhpAndExtensions {
                 continue;
             }
-            let mut providers = provided
-                .iter()
-                .filter(|(provided, _)| *provided == target)
-                .peekable();
-            if providers.peek().is_some() {
-                if version == "*" || providers.any(|(_, provided)| *provided == "*") {
+            if let Some(any_version) = provided.get(target) {
+                if version == "*" || *any_version {
                     continue;
                 }
                 return Err(format!(
@@ -281,7 +281,44 @@ fn single(text: &str) -> Option<Bound> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Links, php::Value};
     use super::*;
+
+    #[test]
+    fn leaves_out_the_extensions_that_packages_provide() {
+        let json: Value = serde_json::from_str("{}").expect("an object");
+        let json = json.as_object().expect("an object");
+        let links = |links: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let links = links.iter();
+            links.map(|(a, b)| ((*a).into(), (*b).into())).collect()
+        };
+        let one = Links {
+            provide: links(&[("ext-a", "1.0"), ("ext-b", "1.0")]),
+            ..Links::default()
+        };
+        let two = Links {
+            replace: links(&[("ext-a", "*")]),
+            ..Links::default()
+        };
+        let check = |requires: &[(&str, &str)]| {
+            let package = |name, links, requires| {
+                Package::new(name, None, json, links, requires, false, false).expect("a package")
+            };
+            let packages = [
+                package("a/one", &one, links(requires)),
+                package("a/two", &two, BTreeMap::new()),
+            ];
+            check(&packages, Check::PhpAndExtensions, [2, 8, 11])
+        };
+        let provided = [("ext-a", "^1"), ("ext-b", "*")];
+        assert_eq!(check(&provided), Ok(None));
+        let file = check(&[("ext-a", "^1"), ("ext-c", "*")]).expect("a file");
+        let file = file.expect("a file");
+        assert!(file.contains("extension_loaded('c')"), "{file}");
+        assert!(!file.contains("extension_loaded('a')"), "{file}");
+        let error = check(&[("ext-b", "^1")]).unwrap_err();
+        assert!(error.contains("on the provided ext-b"), "{error}");
+    }
 
     #[test]
     fn finds_the_lowest_version() {

@@ -722,6 +722,16 @@ fn stops_where_go_or_the_builder_would() {
         assert!(stop.starts_with(reason), "{name}: {stop}");
     }
 
+    // Both a main module's file and that of a replacement have a limit.
+    for name in ["go.mod", "local/go.mod"] {
+        let mut case = Case::new(&go_1_22());
+        let mut file = fs::OpenOptions::new();
+        let file = file.write(true).open(case.source().join(name)).unwrap();
+        file.set_len((16 << 20) + 1).unwrap();
+        let stop = case.vendor().unwrap_err();
+        assert!(stop.contains("go.mod exceeds 16 MiB"), "{name}: {stop}");
+    }
+
     let mut case = Case::new(&go_1_22());
     let expected = case.vendor().unwrap();
     case.modules.delete_vendor = true;

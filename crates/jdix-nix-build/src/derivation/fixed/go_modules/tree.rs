@@ -1,5 +1,6 @@
 //! The files of a module, in a directory of the source or in a module's ZIP.
 
+use super::super::go_proxy::MAX_MOD_BYTES;
 use super::super::tar::invalid;
 use super::Stop;
 use rustix::io::Errno;
@@ -12,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use zip::ZipArchive;
 
-/// A file that is read into memory. Only Go files and `go.mod` files are.
+/// A file that is read into memory. Only Go files, `go.sum` and `go.mod` files
+/// are, and a `go.mod` file has the limit of one from the proxy.
 const MAX_TEXT: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,11 +53,15 @@ impl Tree {
 
     /// The contents of a regular file, or of the one a link leads to.
     pub(super) fn read(&self, path: &str) -> Result<Vec<u8>, Stop> {
+        let limit = match path {
+            "go.mod" => MAX_MOD_BYTES as u64,
+            _ => MAX_TEXT,
+        };
         self.open(path, |file| {
             let mut text = Vec::new();
-            file.take(MAX_TEXT + 1).read_to_end(&mut text)?;
-            if text.len() as u64 > MAX_TEXT {
-                return Err(invalid(format!("{path} exceeds {} MiB", MAX_TEXT >> 20)));
+            file.take(limit + 1).read_to_end(&mut text)?;
+            if text.len() as u64 > limit {
+                return Err(invalid(format!("{path} exceeds {} MiB", limit >> 20)));
             }
             Ok(text)
         })

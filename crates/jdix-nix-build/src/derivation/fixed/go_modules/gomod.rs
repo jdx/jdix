@@ -6,7 +6,7 @@
 
 use super::source::unquote;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A module at a version, or a directory if the version is empty.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +29,8 @@ pub(super) struct GoMod {
     pub(super) go: Option<String>,
     pub(super) require: Vec<Version>,
     pub(super) replace: Vec<Replace>,
+    /// Where in `replace` the first directive for each module is.
+    replaced: BTreeMap<Version, usize>,
     pub(super) exclude: BTreeSet<Version>,
     pub(super) tool: Vec<String>,
     pub(super) ignore: Vec<String>,
@@ -113,12 +115,14 @@ impl GoMod {
                 if !new.version.is_empty() && is_directory(&new.path) {
                     return Err(format!("the directory {} has a version", new.path));
                 }
-                match self.replace.iter().find(|known| known.old == old) {
-                    Some(known) if known.new != new => {
+                match self.replaced.get(&old) {
+                    Some(known) if self.replace[*known].new != new => {
                         return Err(format!("another replacement of {}", old.path));
                     }
-                    _ => self.replace.push(Replace { old, new }),
+                    Some(_) => {}
+                    None => _ = self.replaced.insert(old.clone(), self.replace.len()),
                 }
+                self.replace.push(Replace { old, new });
             }
             ("tool", &[path]) => self.tool.push(string(path)?),
             ("ignore", &[path]) => self.ignore.push(string(path)?),
@@ -131,13 +135,13 @@ impl GoMod {
 
     /// What `replace` directives put in the place of `module`.
     pub(super) fn replacement(&self, module: &Version) -> Option<&Version> {
-        let of = |version: &str| {
-            self.replace
-                .iter()
-                .find(|known| known.old.path == module.path && known.old.version == version)
-                .map(|known| &known.new)
+        let any = || Version {
+            path: module.path.clone(),
+            version: String::new(),
         };
-        of(&module.version).or_else(|| of(""))
+        let known = self.replaced.get(module);
+        let known = known.or_else(|| self.replaced.get(&any()))?;
+        Some(&self.replace[*known].new)
     }
 
     /// Whether the main module's `go` directive is for at least Go 1.`minor`.
@@ -416,6 +420,34 @@ ignore ./static
         ] {
             assert!(GoMod::parse(text.as_bytes()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn finds_the_replacement_of_a_version_first() {
+        let repeated = "replace example.org/a => ../any\n";
+        let text = format!(
+            "{repeated}replace example.org/a v1.0.0 => ../one\n\
+             replace example.org/b v1.0.0 => ../b\n{repeated}"
+        );
+        let file = GoMod::parse(text.as_bytes()).unwrap();
+        for (path, number, new) in [
+            ("example.org/a", "v1.0.0", Some("../one")),
+            ("example.org/a", "v1.1.0", Some("../any")),
+            ("example.org/a", "", Some("../any")),
+            ("example.org/b", "v1.0.0", Some("../b")),
+            ("example.org/b", "v1.1.0", None),
+            ("example.org", "v1.0.0", None),
+        ] {
+            let found = file.replacement(&version(path, number));
+            assert_eq!(found, new.map(|new| version(new, "")).as_ref());
+        }
+        // A repeated directive stays in the list.
+        assert_eq!(file.replace.len(), 4);
+        assert_eq!(file.replace[3], file.replace[0]);
+
+        let text = format!("{text}replace example.org/a v1.0.0 => ../two\n");
+        let err = GoMod::parse(text.as_bytes()).unwrap_err();
+        assert_eq!(err, "line 5: another replacement of example.org/a");
     }
 
     #[test]
