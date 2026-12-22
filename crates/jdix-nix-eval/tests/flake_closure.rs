@@ -16,16 +16,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "flake_closure/copies.rs"]
 mod copies;
+#[path = "flake_closure/directory.rs"]
+mod directory;
 #[path = "flake_closure/fetch_tree.rs"]
 mod fetch_tree;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 #[path = "support/nar.rs"]
 mod nar;
+#[path = "flake_closure/positions.rs"]
+mod positions;
 #[path = "flake_closure/recipes.rs"]
 mod recipes;
 #[path = "flake_closure/references.rs"]
 mod references;
+#[path = "flake_closure/relative.rs"]
+mod relative;
 #[path = "flake_closure/tails.rs"]
 mod tails;
 #[path = "flake_closure/unrealized.rs"]

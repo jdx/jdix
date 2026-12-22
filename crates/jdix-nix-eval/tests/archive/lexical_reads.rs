@@ -447,3 +447,57 @@ fn lexical_path_exists_with_trailing_dot_requires_a_directory() {
     let env = &result.derivations[&result.drv_path].json["env"];
     assert_eq!(env["value"], "[true,true,true,false,false,false,true]");
 }
+
+// Stock Nix 2.36.0. `/. + text` names the same entry as the text, so
+// interpolating it copies that entry under its own name. The copy's context
+// is its own path, not the source of the text. A copied root keeps its whole
+// store name after the new hash.
+#[test]
+fn the_root_plus_an_issued_string_names_the_same_source_path() {
+    let values = r#"value = let
+          discard = builtins.unsafeDiscardStringContext;
+          copy = builtins.path { name = "copy"; path = ./.; };
+          at = suffix: /. + discard "${copy}${suffix}";
+        in builtins.toJSON [
+          ("${at "/sub"}" == "${./sub}")
+          (builtins.getContext "${at "/sub"}" == builtins.getContext "${./sub}")
+          ("${at "/sub/n"}" == "${./sub/n}")
+          ("${at "/sub/"}" == "${./sub}")
+          ("${at "/ok/../sub"}" == "${./sub}")
+          ("${at "/su" + "b"}" == "${./sub}")
+          ("${/. + toString ./sub}" == "${./sub}")
+          (toString (at "/sub") == discard "${copy}/sub")
+          ("${at ""}" == builtins.path { path = ./.; name = baseNameOf (discard copy); })
+          ("${/. + toString ./.}" == "${./.}")
+          (builtins.typeOf (at "/sub"))
+          (builtins.readDir (at "/sub"))
+          (import (at "/ok"))
+          (builtins.pathExists (at "/missing"))
+          (at "/sub" == at "/sub")
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        concat!(
+            "[true,true,true,true,true,true,true,true,true,true,",
+            r#""path",{"n":"regular"},42,false,true]"#
+        )
+    );
+    // Text that leaves the copy, or that was only spelled out, stays inert.
+    for expr in [
+        r#""${at "/missing"}""#,
+        r#""${at "-other"}""#,
+        r#""${at "/../x"}""#,
+        r#""${/. + "/etc/passwd"}""#,
+        r#""${/. + "/nix" + builtins.substring 4 999 (discard "${copy}/sub")}""#,
+        r#"/. + "${copy}/sub""#,
+    ] {
+        let broken = flake.replace(r#"(builtins.typeOf (at "/sub"))"#, &format!("({expr})"));
+        assert!(evaluate(&broken).is_err(), "{expr}");
+    }
+}

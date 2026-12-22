@@ -152,6 +152,69 @@ fn requests_nix_would_answer_differently_fail_closed_without_fetching() {
 }
 
 #[test]
+fn an_unsupported_host_is_named_as_the_reason() {
+    let fetcher = Fetcher::new();
+    let reason_with = |call: &str, url: &str, rev: &str, extra: &str| {
+        let args = format!(r#"url = "{url}"; rev = "{rev}"; {extra}"#);
+        let expr = match call {
+            "fetchGit" => format!("builtins.fetchGit {{ {args} }}"),
+            _ => format!(
+                r#"builtins.fetchTree {{ type = "git"; ref = "HEAD"; shallow = true; {args} }}"#
+            ),
+        };
+        evaluate(Some(&fetcher), &expr)
+            .unwrap_err()
+            .root()
+            .to_string()
+    };
+    let reason = |call: &str, url: &str, rev: &str| reason_with(call, url, rev, "");
+    for (call, other) in [
+        (
+            "fetchGit",
+            "builtins.fetchGit expects an HTTPS URL and a full revision",
+        ),
+        (
+            "fetchTree",
+            "builtins.fetchTree expects a pinned GitHub or shallow Git request",
+        ),
+    ] {
+        let url = "https://example.com/example/grammars";
+        let err = reason_with(call, url, REV, r#"narHash = "wrong";"#);
+        assert!(err.contains(other), "{err}");
+        for url in [
+            "https://example.com/example/grammars",
+            "https://example.com/grammars.git",
+            "https://github.com.example.com/example/grammars",
+            "https://example.com:8443/example/grammars",
+            "https://example.com?example/grammars",
+        ] {
+            let err = reason(call, url, REV);
+            assert!(err.contains("from a host other than github.com"), "{err}");
+            // The URL can hold private locations, so it is not repeated.
+            assert!(!err.contains("example"), "{err}");
+        }
+        // These are refused for another reason than their host.
+        for (url, rev) in [
+            (URL, &REV[..7]),
+            ("https://github.com/example", REV),
+            ("https://example.com/example/grammars", &REV[..7]),
+            ("https://example.com/example/grammars", &"0".repeat(40)),
+            ("https://user@github.com/example/grammars", REV),
+            ("https://user:a/b@github.com/example/grammars", REV),
+            ("https://github.com:8443/example/grammars", REV),
+            ("https://github.com?example/grammars", REV),
+            ("https://github.com#example/grammars", REV),
+            ("https://GitHub.com/example/grammars", REV),
+            ("http://example.com/example/grammars", REV),
+        ] {
+            let err = reason(call, url, rev);
+            assert!(err.contains(other), "{url}: {err}");
+        }
+    }
+    assert!(fetcher.calls().is_empty());
+}
+
+#[test]
 fn export_ignore_attributes_fail_closed() {
     // Nix 2.36.0 drops export-ignore paths unless submodules are fetched
     // and never applies export-subst.

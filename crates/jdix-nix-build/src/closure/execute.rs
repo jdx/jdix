@@ -2,7 +2,7 @@
 use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, STORE};
 use crate::derivation::{FixedSource, store::nix32};
 use crate::{BuildCache, BuildError, Fetcher, LocalObject, Request, StoreOutput};
-use jdix_store::source::SourceSnapshot;
+use jdix_store::source::{ClosureFiles, ClosureObject, SourceSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
@@ -130,8 +130,8 @@ impl ClosurePlan {
     /// relocation, hook activation or import occurs.
     ///
     /// This is for generated sources. Even a valid store output can exceed
-    /// the evaluator's source limits (256 MiB NAR, 4096-byte paths and
-    /// separate 8 MiB budgets for paths and link targets). Use
+    /// the evaluator's source limits (1 GiB of NAR on 64-bit hosts, which
+    /// includes link targets, and 4096-byte paths, 32 MiB in total). Use
     /// [Self::execute_trusted] for installing packages without these bounds.
     /// Keep the private store and build roots stable throughout capture.
     pub fn execute_source_trusted<R: Read>(
@@ -219,9 +219,22 @@ impl ClosurePlan {
                 self.store_path
             )));
         }
+        let files = closure
+            .iter()
+            .map(|object| {
+                let file = ClosureObject {
+                    path: object.path.clone(),
+                    nar_hash: object.nar_hash.clone(),
+                    references: object.references.clone(),
+                };
+                (object.store_path.clone(), file)
+            })
+            .collect();
         // A run and its replay both capture here, so evaluation learns the
         // same references from either.
-        Ok(snapshot.with_references(root.references.clone()))
+        Ok(snapshot
+            .with_references(root.references.clone())
+            .with_closure(ClosureFiles::new(files)))
     }
 
     pub(super) fn realize<R: Read>(

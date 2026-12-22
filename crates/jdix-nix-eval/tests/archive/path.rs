@@ -206,6 +206,49 @@ fn modules_in_filtered_copies_read_through_their_own_root() {
     );
 }
 
+// Stock Nix 2.36.0. `/. + text` names the root of a filtered copy when the
+// text was issued for it. Interpolating that root keeps its whole name.
+#[test]
+fn the_text_of_a_filtered_copy_names_its_root() {
+    let nar = filtered_fixture();
+    let source = LargeSource::verify(&nar, &jdix_store::source::nar_hash(&nar)).unwrap();
+    let eval = |expr: &str| {
+        let expr = format!(
+            r#"
+              let
+                view = builtins.path {{
+                  path = ./.;
+                  name = "filtered";
+                  filter = p: t: baseNameOf p != "drop";
+                }};
+                text = builtins.unsafeDiscardStringContext view;
+                root = /. + text;
+              in {expr}
+            "#
+        );
+        Nix2_36.evaluate_archive(&expr, &source)
+    };
+    assert_eq!(
+        eval(
+            r#"builtins.isPath root && toString root == text
+              && builtins.readFile (root + "/keep") == "one"
+              && builtins.readDir root == builtins.readDir view
+              && !(builtins.pathExists (root + "/drop"))
+              && "${root}" == builtins.path { path = root; name = baseNameOf text; }"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    for expr in [
+        r#"builtins.readFile (root + "/drop")"#,
+        r#"builtins.readFile (root + "/../keep")"#,
+        r#"builtins.readDir (/. + (text + "-other"))"#,
+        // An archive root's copy can lack the hash that Nix keeps in its name.
+        r#""${/. + toString ./.}""#,
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
+}
+
 #[test]
 fn only_imported_nixpkgs_modules_can_use_two_mib() {
     let mut nar = Vec::new();

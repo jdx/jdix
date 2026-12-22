@@ -4,9 +4,9 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
-const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
-const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
+pub(super) const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
+pub(super) const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
+pub(super) const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
 
 fn object(store_path: &str) -> StoreObject {
     StoreObject {
@@ -16,7 +16,7 @@ fn object(store_path: &str) -> StoreObject {
 }
 
 /// A fresh directory exactly as long as `/nix/store`, like the builder uses.
-fn store_dir() -> super::Temp {
+pub(super) fn store_dir() -> super::Temp {
     tempfile::Builder::new()
         .prefix("")
         .rand_bytes(5)
@@ -26,7 +26,7 @@ fn store_dir() -> super::Temp {
         .into()
 }
 
-fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
+pub(super) fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
     let tool = root.join("tool");
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::write(
@@ -45,6 +45,19 @@ fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
     fs::create_dir_all(lib.join("lib")).unwrap();
     fs::write(lib.join("lib/data"), "plain\n").unwrap();
     vec![(object(TOOL), tool), (object(LIB), lib)]
+}
+
+/// Relocate a closure with this file into `store`, and return its copy.
+pub(super) fn relocate_file(
+    store: &super::Temp,
+    bytes: &[u8],
+) -> std::io::Result<(Vec<u8>, crate::Report)> {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[1].1.join("file"), bytes).unwrap();
+    let report = relocate_store(&trees, store.path())?;
+    let copy = store.path().join(&LIB["/nix/store/".len()..]).join("file");
+    Ok((fs::read(copy).unwrap(), report))
 }
 
 #[test]
@@ -496,6 +509,72 @@ fn prefix_relocation_refuses_mismatched_linked_python_caches() {
         let report = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
         report.verify_at(prefix.path()).unwrap();
     }
+}
+
+/// An environment that merges a package directory of several objects has a
+/// real `__pycache__` with one link per cache, as nixpkgs' `buildEnv` makes
+/// for a module at the top of `site-packages`.
+#[test]
+fn prefix_relocation_keeps_caches_linked_one_by_one() {
+    const X: &str = "x.cpython-312.opt-1.pyc";
+    let setup = |cache: &str, sibling: Option<&str>| {
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let py = trees[1].1.join("lib/py");
+        let env = trees[0].1.join("env");
+        let text = format!("PATH = '{LIB}'\n");
+        fs::create_dir_all(py.join("__pycache__")).unwrap();
+        fs::create_dir_all(env.join("__pycache__")).unwrap();
+        for stem in ["x", "y"] {
+            fs::write(py.join(format!("{stem}.py")), &text).unwrap();
+            let name = format!("__pycache__/{stem}.cpython-312.opt-1.pyc");
+            fs::write(py.join(name), super::checked_pyc(text.as_bytes())).unwrap();
+        }
+        let next = |target: &str| target.replace("LIB", LIB);
+        symlink(next(cache), env.join("__pycache__").join(X)).unwrap();
+        if let Some(sibling) = sibling {
+            symlink(next(sibling), env.join("x.py")).unwrap();
+        }
+        (source, trees)
+    };
+    let cache = format!("LIB/lib/py/__pycache__/{X}");
+    for sibling in [Some("LIB/lib/py/x.py"), None] {
+        let (_source, trees) = setup(&cache, sibling);
+        let prefix = super::private_prefix(20);
+        let report = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
+        report.verify_at(prefix.path()).unwrap();
+        assert_eq!(report.python_source_hashes_changed, 2);
+        let env = report.objects[0].path.join("env");
+        let read = |path: &Path| fs::read(path).unwrap();
+        let text = format!("PATH = '{}'\n", report.objects[1].path.display());
+        assert_eq!(
+            read(&env.join("__pycache__").join(X)),
+            super::checked_pyc(text.as_bytes())
+        );
+        if sibling.is_some() {
+            assert_eq!(read(&env.join("x.py")), text.as_bytes());
+        }
+    }
+
+    // A cache or source of another module, and a source of its own.
+    let other = "LIB/lib/py/__pycache__/y.cpython-312.opt-1.pyc";
+    for (cache, sibling) in [
+        (cache.as_str(), Some("LIB/lib/py/y.py")),
+        (other, Some("LIB/lib/py/x.py")),
+        ("LIB/lib/py/x.py", Some("LIB/lib/py/x.py")),
+        ("LIB/lib/py/missing.pyc", Some("LIB/lib/py/x.py")),
+    ] {
+        let (_source, trees) = setup(cache, sibling);
+        let prefix = super::private_prefix(20);
+        let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{cache}: {error}");
+        assert!(error.to_string().contains("CPython"), "{cache}: {error}");
+    }
+    let (_source, trees) = setup(&cache, None);
+    fs::write(trees[0].1.join("env/x.py"), format!("PATH = '{LIB}'\n")).unwrap();
+    let prefix = super::private_prefix(20);
+    let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
 }
 
 /// Hand out a few bytes at a time, as a pipe or a network file might.

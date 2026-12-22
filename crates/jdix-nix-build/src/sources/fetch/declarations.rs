@@ -1,7 +1,7 @@
 //! Cache-only declaration check. This never constructs an evaluable source.
 use super::{MAX_ENTRIES, MAX_NAR_BYTES, SourceCache};
 use crate::{BuildError, FetchedSources};
-use jdix_nix_eval::locked_inputs::{self, FlakeInput, Forge};
+use jdix_nix_eval::locked_inputs::{self, FlakeInput};
 use jdix_store::source::TarballLimits;
 use std::collections::BTreeMap;
 
@@ -41,9 +41,9 @@ impl FetchedSources {
                 .ok_or_else(|| invalid(format!("node {id:?} lacks an independent pin")))?;
             let key = (
                 &pin.nar_hash,
-                pin.dir.as_deref(),
+                pin.directory(),
                 node.flake,
-                pin.forge == Forge::GithubFile,
+                pin.forge.is_file(),
             );
             groups.entry(key).or_insert_with(Vec::new).push((id, pin));
         }
@@ -75,8 +75,11 @@ impl FetchedSources {
                 remaining.nar_bytes -= archive.nar_size() * copies;
                 remaining.entries -= count * copies;
             } else {
-                let name =
-                    dir.map_or_else(|| MANIFEST.to_owned(), |dir| format!("{dir}/{MANIFEST}"));
+                let name = if dir.is_empty() {
+                    MANIFEST.to_owned()
+                } else {
+                    format!("{dir}/{MANIFEST}")
+                };
                 let index = limits
                     .inspect_nar(
                         reader,
@@ -86,7 +89,7 @@ impl FetchedSources {
                     .map_err(|e| super::cache::source_error(id, e))?;
                 remaining.nar_bytes -= index.nar_size() * copies;
                 remaining.entries -= index.entries() * copies;
-                if dir.is_some_and(|dir| !index.is_directory(dir)) {
+                if !dir.is_empty() && !index.is_directory(&dir) {
                     return Err(invalid(format!("node {id:?}: missing source directory")));
                 }
                 if flake {
