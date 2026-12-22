@@ -332,7 +332,7 @@ impl ActivationCache {
         // A lookup cannot tell an archive from a Git tree. They differ only
         // when the flake asks for its submodules, or has Git metadata.
         let archive = flake.is_archive()
-            && (flake.git().is_some() || !matches!(flake.requests_submodules(), Ok(false)));
+            && (flake.git().is_some() || !matches!(flake.declares_submodules(), Ok(false)));
         if archive || flake.git().is_some_and(LocalGitRevision::has_submodules) {
             return Ok(Err(Skipped::Submodules));
         }

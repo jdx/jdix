@@ -121,12 +121,22 @@ impl LocalFlake {
         })
     }
 
-    /// Read the selected manifest's literal `inputs.self.submodules` flag.
-    /// Absent or false returns false. Unsupported self options and nonliteral
-    /// values fail. Nix honors the flag only for a flake in a Git tree. This
-    /// reads only the captured NAR, never evaluates outputs and does not
-    /// authorize a checkout, network request or build.
+    /// Whether this Git tree needs the files of its submodules: the selected
+    /// manifest's literal `inputs.self.submodules` flag. Absent or false
+    /// returns false. Unsupported self options and nonliteral values fail.
+    /// Nix ignores the flag outside a Git tree, so this returns false after
+    /// [with_archive_source](Self::with_archive_source). It reads only the
+    /// captured NAR, never evaluates outputs and does not authorize a checkout,
+    /// network request or build.
     pub fn requests_submodules(&self) -> Result<bool, BuildError> {
+        if self.archive {
+            return Ok(false);
+        }
+        self.declares_submodules()
+    }
+
+    /// The literal flag, also for an archive, which ignores it.
+    pub(crate) fn declares_submodules(&self) -> Result<bool, BuildError> {
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
             .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
     }

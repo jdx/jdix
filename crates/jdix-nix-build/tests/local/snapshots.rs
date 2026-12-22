@@ -202,6 +202,7 @@ fn an_archive_ignores_the_self_options() {
         };
         let revision = snapshot().with_git_revision(REV, TIME, None).unwrap();
         for source in [snapshot(), revision] {
+            assert!(!source.requests_submodules().unwrap(), "{options}");
             let drv = selected(&source).unwrap();
             assert!(drv.ends_with("-archive.drv"), "{options}: {drv}");
         }
@@ -323,14 +324,35 @@ fn query_rejects_unsupported_self_options_and_nonliteral_values() {
     }
 }
 
+// Nix 2.36.0 gives the same path for this tree as a `path:` flake, as a Git
+// flake, and as a Git flake whose URL has `submodules=1`.
 #[test]
 fn only_the_root_flake_sets_the_options_of_its_tree() {
-    for option in ["submodules = false", "submodules = true", "lfs = true"] {
+    for (option, expected) in [
+        (
+            "submodules = false",
+            "/nix/store/pb9ws4z7fhp1plapjggciq2zfvbrfad8-probe.drv",
+        ),
+        (
+            "submodules = true",
+            "/nix/store/57pjbwc366y4sbjc86lb68123851bppq-probe.drv",
+        ),
+        (
+            "lfs = true",
+            "/nix/store/6p6rmlvamvlykdal9d0h5l7j8hmr1zcj-probe.drv",
+        ),
+    ] {
         let parent =
             format!("{{ inputs.self.{option}; outputs = {{self}}: {{ name = self.outPath; }}; }}");
         let snapshot = with_ancestor(LOCK, NESTED, &parent);
         assert!(!snapshot.requests_submodules().unwrap());
-        assert!(selected(&snapshot).is_ok(), "{option}");
+        assert_eq!(selected(&snapshot).unwrap(), expected, "{option}");
+        let hash = snapshot.nar_hash().to_owned();
+        let expanded = snapshot
+            .with_git_submodules(REV, TIME, Some(1), &hash)
+            .unwrap();
+        assert!(!expanded.requests_submodules().unwrap());
+        assert_eq!(selected(&expanded).unwrap(), expected, "{option}");
     }
 }
 
