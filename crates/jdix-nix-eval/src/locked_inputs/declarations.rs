@@ -526,7 +526,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if declaration.contains_key("follows") {
         return Ok(follows_path(literal(declaration, "follows")?));
     }
-    let url = literal(declaration, "url")?;
+    let url = &*direct::without_trailing_slashes(literal(declaration, "url")?);
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
     }

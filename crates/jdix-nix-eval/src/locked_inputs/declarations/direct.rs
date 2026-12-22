@@ -2,6 +2,7 @@ use super::{
     Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, gitlab_ref, literal,
     revision, take_dir, unsupported, value, wire,
 };
+use std::borrow::Cow;
 
 pub(super) fn direct_matches(
     declaration: &Fields,
@@ -41,7 +42,7 @@ pub(super) fn direct_matches(
         {
             return Err(unsupported("unsupported direct input option"));
         }
-        let declared = literal(declaration, "url")?;
+        let declared = &*without_trailing_slashes(literal(declaration, "url")?);
         // Read an equal FlakeHub range in the lock's own spelling.
         let same_range = super::super::archives::same_range(declared, url);
         let declared = if same_range { url } else { declared };
@@ -137,6 +138,17 @@ fn null_device_matches(
         optional("narHash")?,
         original,
     ))
+}
+
+// Nix ignores empty components of a GitHub path, so `github:OWNER/REPO/?dir=sub`
+// names the same source without the slash. Drop only those at the path's end.
+pub(super) fn without_trailing_slashes(url: &str) -> Cow<'_, str> {
+    let (path, query) = url.split_at(url.find('?').unwrap_or(url.len()));
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.len() == path.len() || !path.starts_with("github:") {
+        return url.into();
+    }
+    format!("{trimmed}{query}").into()
 }
 
 // Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL

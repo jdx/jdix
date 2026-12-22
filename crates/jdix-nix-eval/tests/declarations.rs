@@ -614,6 +614,66 @@ fn github_ref_query_requires_one_matching_name_and_repository() {
 }
 
 #[test]
+fn slashes_after_a_github_path_change_nothing_else_about_the_declaration() {
+    let source = |url: &str| ROOT.replace("github:tools/helpers", url);
+    let locked = |fields: &[(&str, &str, &str)]| {
+        let mut lock = lock();
+        for (kind, key, text) in fields {
+            lock["nodes"]["helpers_2"][kind][key] = json!(text);
+        }
+        lock.to_string()
+    };
+    let dir = [("original", "dir", "sub"), ("locked", "dir", "sub")];
+    let bare = locked(&[]);
+    let named = locked(&[("original", "ref", "main")]);
+    let pinned = locked(&[("original", "rev", REV)]);
+    let subdir = locked(&dir);
+    let named_subdir = locked(&[dir[0], dir[1], ("original", "ref", "main")]);
+    let rev = format!("github:tools/helpers/{REV}");
+    for (lock, base, query) in [
+        (&bare, "github:tools/helpers", ""),
+        (&named, "github:tools/helpers/main", ""),
+        (&named, "github:tools/helpers", "?ref=main"),
+        (&pinned, rev.as_str(), ""),
+        (&subdir, "github:tools/helpers", "?dir=sub"),
+        (&named_subdir, "github:tools/helpers/main", "?dir=sub"),
+    ] {
+        for slashes in ["/", "//"] {
+            let url = format!("{base}{slashes}{query}");
+            assert_eq!(
+                reconcile(&source(&url), lock).unwrap(),
+                resolve(lock).unwrap(),
+                "{url}"
+            );
+        }
+    }
+    // The rest of the URL must still match the lock entry.
+    for (lock, url) in [
+        (&bare, "github:tools/helpers/?dir=sub"),
+        (&bare, "github:tools/helpers/main/"),
+        (&bare, "github:tools/other/"),
+        (&bare, "github:tools/"),
+        (&bare, "github:tools/helpers/%2F"),
+        (&bare, "github:tools/helpers/#"),
+        (&bare, "gitlab:tools/helpers/"),
+        (&subdir, "github:tools/helpers/"),
+        (&subdir, "github:tools/helpers/?dir=other"),
+        (&subdir, "github:tools/helpers/?dir=sub/"),
+        (&named, "github:tools/helpers/"),
+        (&named, "github:tools/helpers/other/"),
+        (&named, "github:tools/helpers/main/?dir=sub"),
+        (&pinned, "github:tools/helpers/"),
+        (&pinned, "github:tools/helpers/a0324d87021b/"),
+    ] {
+        assert_eq!(
+            reconcile(&source(url), lock),
+            Err(Error::DeclarationMismatch("lib".into())),
+            "{url}"
+        );
+    }
+}
+
+#[test]
 fn a_github_ref_with_slashes_never_stands_for_another_source_part() {
     let source = |url: &str| ROOT.replace("github:tools/helpers", url);
     let named = |name: &str, dir: Option<&str>| {
