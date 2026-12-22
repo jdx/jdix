@@ -79,14 +79,23 @@ impl<'a> Eval<'a> {
         // Keep arbitrary locations out of typed requests and diagnostics.
         FetchPin::shallow_request(&url, &rev, request.nar_hash.as_deref()).ok_or(GIT)?;
         self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
-        // A grant holds the tree without its submodules, under another
-        // hash. Leave a request for them to the fetcher when there is one.
-        let expand = request.submodules && self.fetched.fetcher.is_some();
-        let granted = self
+        let mut granted = self
             .git_trees
             .iter()
-            .find(|t| !expand && t.url == url && t.rev == rev)
+            .find(|t| t.url == url && t.rev == rev)
             .map(|t| (t.tree, t.modified, t.hash.clone()));
+        // A grant holds the tree without its submodules. If it may have
+        // some, the tree with them has another hash and only a fetcher can
+        // supply it. Otherwise both trees are the same.
+        if request.submodules
+            && let Some((tree, _, _)) = &granted
+            && self.may_have_submodules(*tree)?
+        {
+            if self.fetched.fetcher.is_none() {
+                return Err(SUBMODULES);
+            }
+            granted = None;
+        }
         // A grant already knows the tree's hash, so a conflicting request
         // fails here under any name, before a fetcher is asked.
         if let Some((_, _, hash)) = &granted
@@ -122,7 +131,7 @@ impl<'a> Eval<'a> {
                 )));
             }
         };
-        self.check_git_tree(tree, export_ignore, request.submodules && !expand)?;
+        self.check_git_tree(tree, export_ignore)?;
         let source = self.archive_source(tree)?;
         let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
         info.push(("submodules", Meta::Bool(request.submodules)));
@@ -176,21 +185,23 @@ impl<'a> Eval<'a> {
         Ok(request)
     }
 
-    // Each `.gitattributes` could exclude files. With `unexpanded`, the
-    // request wants submodules but the tree came without them, and
-    // `.gitmodules` says there may be some. Refuse rather than guess.
-    fn check_git_tree(
-        &mut self,
-        tree: TreeId,
-        export_ignore: bool,
-        unexpanded: bool,
-    ) -> Result<()> {
+    // Git records submodules in a `.gitmodules` file at the root.
+    fn may_have_submodules(&mut self, tree: TreeId) -> Result<bool> {
+        let source = self.archive_source(tree)?;
+        for (path, _) in source.entries() {
+            self.charge(64 + path.len())?;
+            if path == b".gitmodules" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Each `.gitattributes` could exclude files. Refuse rather than guess.
+    fn check_git_tree(&mut self, tree: TreeId, export_ignore: bool) -> Result<()> {
         let source = self.archive_source(tree)?;
         for (path, entry) in source.entries() {
             self.charge(64 + path.len())?;
-            if unexpanded && path == b".gitmodules" {
-                return Err(SUBMODULES);
-            }
             let name = path.rsplit(|b| *b == b'/').next().unwrap_or(path);
             if !export_ignore || name != b".gitattributes" {
                 continue;

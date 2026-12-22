@@ -265,6 +265,32 @@ fn submodules_come_from_a_fetcher_and_never_from_a_grant() {
     external::evaluate(&[tree()], &expr(false, "")).unwrap();
     let err = external::evaluate(&[tree()], &expr(true, "")).unwrap_err();
     assert!(err.to_string().contains("submodules"), "{err}");
+    let fetcher = Fetcher {
+        calls: Default::default(),
+        ..fetcher
+    };
+    external::evaluate_with(&[tree()], Some(&fetcher), &expr(true, "")).unwrap();
+    assert_eq!(fetcher.calls(), [git(true, None)]);
+}
+
+#[test]
+fn a_grant_without_submodules_serves_a_request_for_them_despite_a_fetcher() {
+    let files = grammar();
+    let archive = LargeSource::verify(&files.nar, HASH).unwrap();
+    let pin = pin(URL);
+    let tree = || FetchTree::from_trusted_shallow_git(&pin, &archive).unwrap();
+    let args = format!(r#"url = "{URL}"; rev = "{REV}"; allRefs = true; submodules = true;"#);
+    let offline = Fetcher {
+        fail: true,
+        ..Fetcher::new()
+    };
+    let expr = expect(&args, true);
+    let found = external::evaluate_with(&[tree()], Some(&offline), &expr).unwrap();
+    assert_eq!(found.drv_path, DRV);
+    assert_eq!(offline.calls(), []);
+    // Without the grant, the same request needs the fetcher.
+    external::evaluate_with(&[], Some(&offline), &expr).unwrap_err();
+    assert_eq!(offline.calls(), [git(true, None)]);
 }
 
 #[test]
