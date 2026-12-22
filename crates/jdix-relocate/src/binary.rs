@@ -2,6 +2,7 @@
 pub(crate) mod adhoc;
 mod archive;
 mod jimage;
+mod ocaml;
 pub(crate) mod python;
 pub(crate) mod zsh;
 
@@ -162,6 +163,11 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
+    }
+    if let Some(format) = ocaml::format(bytes) {
+        let changed = ocaml::rewrite(bytes, format, |string| paths.rewrite(string))?;
+        report.ocaml_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
     }
     let text = !bytes.starts_with(b"\x7fELF") && !is_macho(bytes) && is_relocatable_text(bytes);
     if !paths.rewrite(bytes)? {
@@ -423,6 +429,12 @@ pub(crate) fn count_renamed(
         report.ghc_pkg_db_files_changed += 1;
     } else if jimage::is_jimage(head) {
         report.jimage_files_changed += 1;
+    } else if ocaml::is_object(head) {
+        if text() {
+            report.text_files_changed += 1;
+        } else {
+            report.ocaml_files_changed += 1;
+        }
     } else if text() {
         report.text_files_changed += 1;
     }
