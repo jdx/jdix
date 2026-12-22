@@ -60,6 +60,13 @@ struct LargeModule<'a> {
 }
 
 impl LargeImports<'_> {
+    /// Whether a file of this size can still be imported. Once every module is
+    /// taken, only a copy of one can, and that has the module's size.
+    fn has_room(&self, len: usize) -> bool {
+        let modules = self.modules.borrow();
+        modules.len() < parse::large::MAX_MODULES || modules.iter().any(|m| m.bytes.len() == len)
+    }
+
     /// Each module has one allowance, for one unread file. Allowances that no
     /// module needs go to the largest copies. The other copies pay for their
     /// text like ordinary modules, which bounds what they keep for themselves.
@@ -615,8 +622,8 @@ impl<'a> Archives<'a> {
             .large
             .as_ref()
             .filter(|large| import && contents.len() > large.module_bytes);
-        let debit = if overflow.is_some() {
-            if contents.len() > parse::large::MAX_BYTES {
+        let debit = if let Some(large) = overflow {
+            if contents.len() > parse::large::MAX_BYTES || !large.has_room(contents.len()) {
                 return Err(Error::Limit);
             }
             0

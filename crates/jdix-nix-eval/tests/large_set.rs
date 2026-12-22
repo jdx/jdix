@@ -4,7 +4,7 @@
 mod manifest;
 
 use jdix_nix_eval::{ArchiveProfile, CompatibilityTarget::Nix2_36, Error, verified::flake_closure};
-use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+use jdix_store::source::{LargeSource, TarballLimits, nar_from_files, nar_hash};
 use std::collections::BTreeMap;
 
 const LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
@@ -14,7 +14,7 @@ fn padded(source: &str) -> String {
     format!("{source}{}", " ".repeat(MODULE))
 }
 
-fn plan(expression: &str, files: &[(&str, &[u8])]) -> Result<String, Error> {
+fn flake_nar(expression: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
     let flake = format!(
         r#"{{ outputs = {{self}}: {{ packages.x86_64-linux.default = derivation {{
             name = "large"; system = "x86_64-linux"; builder = "/ignore";
@@ -25,15 +25,22 @@ fn plan(expression: &str, files: &[(&str, &[u8])]) -> Result<String, Error> {
         ("flake.nix", flake.as_bytes()),
         ("flake.lock", LOCK.as_bytes()),
     ];
-    let nar = nar_from_files(
+    nar_from_files(
         entries
             .iter()
             .chain(files)
             .map(|&(path, bytes)| (path, bytes, false)),
     )
-    .unwrap();
-    let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
-    let graph = flake_closure(LOCK, &root, &BTreeMap::new(), "x86_64-linux", "default")?;
+    .unwrap()
+}
+
+fn plan(expression: &str, files: &[(&str, &[u8])]) -> Result<String, Error> {
+    let nar = flake_nar(expression, files);
+    plan_source(&LargeSource::verify(&nar, &nar_hash(&nar)).unwrap())
+}
+
+fn plan_source(root: &LargeSource<'_>) -> Result<String, Error> {
+    let graph = flake_closure(LOCK, root, &BTreeMap::new(), "x86_64-linux", "default")?;
     Ok(graph.derivations[&graph.drv_path].json["env"]["result"]
         .as_str()
         .unwrap()
@@ -522,4 +529,47 @@ fn wrapped_set_budgets_the_whole_wrapper_and_each_field() {
     ] {
         assert!(run(bad, select).is_err());
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_third_large_module_is_refused_before_it_is_read() {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+
+    let [a, b, c] = ["a", "bb", "ccc"].map(|x| padded(&format!(r#"{{x="{x}";}}"#)));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nar");
+    // A body that changed on disk since its archive was verified fails when
+    // it is read, and only then.
+    let plan = |expression: &str, third: &str| {
+        let files = [("a", &a), ("b", &b), ("c", &c), ("same", &a)]
+            .map(|(path, data)| (path, data.as_bytes()));
+        let nar = flake_nar(expression, &files);
+        std::fs::write(&path, &nar).unwrap();
+        let archive = TarballLimits::default()
+            .read_nar_file(File::open(&path).unwrap(), &nar_hash(&nar))
+            .unwrap();
+        let name = [
+            b"name\0\0\0\0",
+            &(third.len() as u64).to_le_bytes()[..],
+            third.as_bytes(),
+        ];
+        let name = name.concat();
+        let entry = nar.windows(name.len()).position(|at| at == name).unwrap();
+        // The middle of the padding after the module's text.
+        let file = File::options().write(true).open(&path).unwrap();
+        file.write_all_at(b"x", (entry + MODULE / 2) as u64)
+            .unwrap();
+        let error = plan_source(&archive.index().unwrap()).unwrap_err();
+        error.root().clone()
+    };
+    let two = "(import ./a).x + (import ./b).x";
+    let three = format!("{two} + (import ./c).x");
+    assert_eq!(plan(&three, "c"), Error::Limit);
+    // Within the count, or as a possible copy, the module has to be read.
+    let one = "(import ./a).x + (import ./c).x";
+    assert!(matches!(plan(one, "c"), Error::SourceRead(_)));
+    let copy = format!("{two} + (import ./same).x");
+    assert!(matches!(plan(&copy, "same"), Error::SourceRead(_)));
 }
