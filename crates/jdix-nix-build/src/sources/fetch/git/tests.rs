@@ -487,14 +487,24 @@ impl Server {
             if !matches!(self.mode, Mode::OmitRev) || target != want {
                 tag_ids.push(target);
             }
-            target = super::tree::peel_tag(data).unwrap();
+            match super::tree::peel_tag(data) {
+                Ok(object) => target = object,
+                Err(_) => break,
+            }
         }
-        let commits = if deepen {
-            vec![target]
-        } else {
-            self.repo.history(target)
-        };
         let mut ids = tag_ids;
+        let commits = match self.repo.get(&target).0 {
+            Kind::Commit if deepen => vec![target],
+            Kind::Commit => self.repo.history(target),
+            Kind::Tree => {
+                self.repo.tree_objects(target, &mut ids);
+                Vec::new()
+            }
+            _ => {
+                ids.push(target);
+                Vec::new()
+            }
+        };
         for commit in commits {
             if matches!(self.mode, Mode::OmitRev) && commit == target {
                 continue;
@@ -1105,6 +1115,110 @@ fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
         matches!(&mismatch, BuildError::Fixed { drv: d, reason } if d == drv && reason.contains("mismatch")),
         "{mismatch}"
     );
+}
+
+/// `nix-prefetch-git` checks out a tree ID as if a commit held it. nixpkgs
+/// pins Julia packages that way.
+#[test]
+fn fetch_fixed_accepts_a_rev_that_names_a_tree() {
+    let limits = jdix_store::source::TarballLimits::default();
+    let drv = "00000000000000000000000000000000-source.drv";
+    let mut repo = Repo::default();
+    let file = repo.blob(b"module Leaf end\n");
+    let src = repo.tree(&[("100644", "Leaf.jl", file)]);
+    let root = repo.tree(&[("40000", "src", src)]);
+    let commit = repo.commit(root, &[], 1_700_000_000);
+    let tag_of_tree = repo.tag(root, "tree", "annotated");
+    let tag_of_blob = repo.tag(file, "blob", "blob");
+    let nar = |name: &str| {
+        jdix_store::source::nar_from_files([(name, b"module Leaf end\n".as_slice(), false)])
+            .unwrap()
+    };
+    let (whole, sub) = (nar("src/Leaf.jl"), nar("Leaf.jl"));
+    let mut server = Server::new(repo);
+    for (name, target) in [
+        ("refs/tags/light", (root, None)),
+        ("refs/trees/sub", (src, None)),
+        ("refs/tags/file", (file, None)),
+        ("refs/tags/annotated", (tag_of_tree, Some(root))),
+        ("refs/tags/blob", (tag_of_blob, Some(file))),
+    ] {
+        server.refs.insert(name.into(), target);
+    }
+    let fetch = |rev: &str, submodules, nar: &[u8]| {
+        let mut send = |request: &Request<'_>| server.respond(request);
+        super::fetch_fixed(&mut send, URL, rev, submodules, &sri(nar), limits, drv)
+    };
+
+    for (rev, expected) in [
+        (hex::encode(commit), &whole),
+        (hex::encode(root), &whole),
+        ("light".into(), &whole),
+        (hex::encode(src), &sub),
+        ("refs/trees/sub".into(), &sub),
+    ] {
+        for submodules in [false, true] {
+            let archive = fetch(&rev, submodules, expected).unwrap();
+            assert_eq!(archive.nar().unwrap(), *expected, "{rev}");
+        }
+    }
+
+    // The tree ID does not replace the output hash.
+    let err = fetch(&hex::encode(root), false, &sub).err().unwrap();
+    assert!(err.to_string().contains("mismatch"), "{err}");
+
+    // `nix-prefetch-git` refuses these too.
+    for rev in [
+        hex::encode(file),
+        hex::encode(tag_of_tree),
+        hex::encode(tag_of_blob),
+        "file".into(),
+        "annotated".into(),
+        "blob".into(),
+    ] {
+        let err = fetch(&rev, false, &whole).err().unwrap();
+        assert!(
+            matches!(&err, BuildError::Fixed { reason, .. } if reason.contains("not a commit") || reason.contains("not point to a commit")),
+            "{rev}: {err}"
+        );
+    }
+}
+
+/// A gitlink always names a commit, so a tree ID there stays refused.
+#[test]
+fn fetch_fixed_refuses_a_submodule_pinned_to_a_tree() {
+    let sub_url = "https://git.example.com/other/sub.git";
+    let mut sub = Repo::default();
+    let file = sub.blob(b"leaf\n");
+    let sub_tree = sub.tree(&[("100644", "leaf", file)]);
+    let mut repo = Repo::default();
+    let modules =
+        repo.blob(format!("[submodule \"sub\"]\n\tpath = sub\n\turl = {sub_url}\n").as_bytes());
+    let root = repo.tree(&[
+        ("100644", ".gitmodules", modules),
+        ("160000", "sub", sub_tree),
+    ]);
+    let commit = repo.commit(root, &[], 1_700_000_000);
+    let (server, sub_server) = (Server::new(repo), Server::new(sub));
+    let mut send = |request: &Request<'_>| {
+        if request.url.starts_with(sub_url) {
+            sub_server.respond_at(sub_url, request)
+        } else {
+            server.respond(request)
+        }
+    };
+    let err = super::fetch_fixed(
+        &mut send,
+        URL,
+        &hex::encode(commit),
+        true,
+        &sri(b""),
+        jdix_store::source::TarballLimits::default(),
+        "00000000000000000000000000000000-source.drv",
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("not a commit"), "{err}");
 }
 
 #[test]

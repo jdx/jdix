@@ -534,7 +534,7 @@ fn serialize_tree_with_submodules<R: Read>(
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
             let (sub_objects, sub_tree) =
-                fetch_commit_tree(send, &sub_url, &sub_rev, ctx.budget, fail)?;
+                fetch_rev_tree(send, &sub_url, &sub_rev, false, ctx.budget, fail)?;
             Ok(tree::SubmoduleCheckout::Tree {
                 objects: sub_objects,
                 tree: sub_tree,
@@ -545,11 +545,11 @@ fn serialize_tree_with_submodules<R: Read>(
 }
 
 /// Fetch one `fetchgit` fixed-output checkout (`rev` as a 40-digit SHA-1
-/// commit/tag ID, `refs/...`, or tag name resolved as `refs/tags/<rev>`),
-/// serialize its tree as a NAR without `.git`, and verify it against
-/// `nar_hash`. When `fetch_submodules` is true, each `160000` gitlink is
-/// resolved recursively through `.gitmodules` and checked out at its pinned
-/// commit SHA; missing mappings or non-HTTPS submodule URLs fail closed.
+/// commit, tag or tree ID, `refs/...`, or tag name resolved as
+/// `refs/tags/<rev>`), serialize its tree as a NAR without `.git`, and verify
+/// it against `nar_hash`. When `fetch_submodules` is true, each `160000`
+/// gitlink is resolved recursively through `.gitmodules` and checked out at its
+/// pinned commit SHA; missing mappings or non-HTTPS submodule URLs fail closed.
 pub(crate) fn fetch_fixed<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
@@ -563,7 +563,7 @@ pub(crate) fn fetch_fixed<R: Read>(
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
     let mut budget = FetchBudget::new(limits, fetch_submodules);
     budget.pack.objects = budget.pack.objects.saturating_add(8);
-    let (objects, root_tree) = fetch_commit_tree(send, url, rev, &mut budget, &fail)?;
+    let (objects, root_tree) = fetch_rev_tree(send, url, rev, true, &mut budget, &fail)?;
 
     let (nar, _) = if !fetch_submodules {
         let tree_limits = tree::Limits {
@@ -587,10 +587,14 @@ pub(crate) fn fetch_fixed<R: Read>(
     limits.verify_nar(nar, nar_hash).map_err(fail)
 }
 
-fn fetch_commit_tree<R: Read>(
+/// Fetch `rev` and return its objects and root tree. With `bare_tree`, `rev`
+/// may name a tree itself. A tag object that leads to a tree is refused either
+/// way, as `nix-prefetch-git` does.
+fn fetch_rev_tree<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
+    bare_tree: bool,
     budget: &mut FetchBudget,
     fail: &impl Fn(io::Error) -> BuildError,
 ) -> Result<(Objects, Oid), BuildError> {
@@ -610,8 +614,8 @@ fn fetch_commit_tree<R: Read>(
     let caps = capabilities(&advertisement).map_err(fail)?;
     let upload_url = format!("{base}/git-upload-pack");
 
-    let want = if let Some(oid) = tree::hex_id(rev.as_bytes()) {
-        oid
+    let (want, peeled) = if let Some(oid) = tree::hex_id(rev.as_bytes()) {
+        (oid, false)
     } else {
         if !caps.ls_refs {
             return Err(fail(unsupported(
@@ -649,7 +653,9 @@ fn fetch_commit_tree<R: Read>(
             .find(|entry| entry.name == target_ref && !entry.id.is_empty())
             .ok_or_else(|| fail(invalid("git remote does not have the requested ref")))?;
         let hex = entry.peeled.as_deref().unwrap_or(&entry.id);
-        tree::hex_id(hex.as_bytes()).ok_or_else(|| fail(invalid("invalid git ref listing")))?
+        let oid =
+            tree::hex_id(hex.as_bytes()).ok_or_else(|| fail(invalid("invalid git ref listing")))?;
+        (oid, entry.peeled.is_some())
     };
 
     let tree_fetch = Fetch {
@@ -677,24 +683,23 @@ fn fetch_commit_tree<R: Read>(
     budget.charge(response_len, &objects);
 
     let mut current = want;
-    let mut commit = None;
     for _ in 0..=8 {
         match objects.get(&current) {
             Some((Kind::Commit, data)) => {
-                commit = Some(tree::commit(data).map_err(fail)?);
-                break;
+                let commit = tree::commit(data).map_err(fail)?;
+                return Ok((objects, commit.tree));
             }
             Some((Kind::Tag, data)) => {
                 current = tree::peel_tag(data).map_err(fail)?;
+            }
+            Some((Kind::Tree, _)) if bare_tree && !peeled && current == want => {
+                return Ok((objects, want));
             }
             Some(_) => return Err(fail(invalid("git rev is not a commit"))),
             None => return Err(fail(invalid("git pack does not contain the locked rev"))),
         }
     }
-    let Some(commit) = commit else {
-        return Err(fail(invalid("git tag chain is too deep")));
-    };
-    Ok((objects, commit.tree))
+    Err(fail(invalid("git tag chain is too deep")))
 }
 
 struct Remote<'a> {
