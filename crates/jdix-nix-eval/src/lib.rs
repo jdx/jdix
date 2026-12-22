@@ -6,6 +6,8 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
+//! An `or` that directly follows a simple expression without an attribute
+//! path is an argument, the variable of that name: `f g or x` is `f (g or) x`.
 //! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings, paths and lists.
 //! `builtins.lessThan` is the curried form of `<`.
 //! Paths compare by the bytes of their absolute text, and never with strings.

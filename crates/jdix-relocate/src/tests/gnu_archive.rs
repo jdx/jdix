@@ -233,6 +233,162 @@ fn gnu_archive_accepts_aarch64_and_sym64_and_ignores_unreferenced_archives() {
     assert_eq!((bytes, report.archives_changed), (original, 0));
 }
 
+// An i386 ET_REL with the same sections as [elf].
+pub(super) fn elf32(path: &str) -> Vec<u8> {
+    let literals = format!("before\0{path}/lib\0{path}\0");
+    let strings = 52 + 8;
+    let names = strings + literals.len();
+    let table = (names + SHSTRTAB.len()).next_multiple_of(4);
+    let mut data = vec![0; table + 4 * 40];
+    data[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    put(&mut data, 16, 1, 2); // ET_REL
+    put(&mut data, 18, 3, 2); // EM_386
+    put(&mut data, 20, 1, 4);
+    put(&mut data, 32, table as u64, 4);
+    put(&mut data, 40, 52, 2);
+    put(&mut data, 46, 40, 2);
+    put(&mut data, 48, 4, 2);
+    put(&mut data, 50, 3, 2);
+    data[strings..names].copy_from_slice(literals.as_bytes());
+    data[names..names + SHSTRTAB.len()].copy_from_slice(SHSTRTAB);
+    for (index, fields) in [
+        // Name, type, flags, address, offset, size, link, info, align, entsize.
+        (1, [1, 1, 0x6, 0, 52, 8, 0, 0, 1, 0]),
+        (2, [7, 1, 0x32, 0, strings, literals.len(), 0, 0, 4, 1]),
+        (3, [22, 3, 0, 0, names, SHSTRTAB.len(), 0, 0, 1, 0]),
+    ] {
+        for (field, value) in fields.into_iter().enumerate() {
+            put(&mut data, table + 40 * index + 4 * field, value as u64, 4);
+        }
+    }
+    data
+}
+
+#[test]
+fn gnu_archive_accepts_i386_and_no_other_32_bit_machine() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let relocated = paths.by_source[ROOT].to_str().unwrap();
+    let library = |path| gnu(&[("getpath.o", elf32(path))]);
+    let mut bytes = library(ROOT);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(bytes, library(relocated));
+
+    let table = elf32(ROOT).len() - 4 * 40;
+    let (text, strings) = (table + 40, table + 80);
+    for (at, value, width) in [
+        (5, 2, 1),              // big-endian
+        (4, 2, 1),              // 64-bit
+        (16, 2, 2),             // ET_EXEC
+        (18, 62, 2),            // EM_X86_64, as in the x32 ABI
+        (18, 40, 2),            // EM_ARM
+        (18, 8, 2),             // EM_MIPS
+        (18, 243, 2),           // EM_RISCV
+        (44, 1, 2),             // program headers
+        (strings + 8, 0x33, 4), // SHF_WRITE
+        (strings + 8, 0x36, 4), // SHF_EXECINSTR
+        (strings + 8, 0x2, 4),  // not strings
+        (strings + 36, 4, 4),   // entry size
+    ] {
+        let mut data = elf32(ROOT);
+        put(&mut data, at, value, width);
+        refused((at, value), gnu(&[("bad.o", data)]));
+    }
+    // SHT_REL that writes into the strings.
+    let mut data = elf32(ROOT);
+    put(&mut data, text + 4, 9, 4);
+    put(&mut data, text + 28, STRINGS as u64, 4);
+    refused("relocated", gnu(&[("bad.o", data)]));
+}
+
+#[test]
+fn gnu_archive_accepts_string_sections_without_string_flags() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let relocated = paths.by_source[ROOT].to_str().unwrap();
+    // As DMD writes them: only SHF_ALLOC, and no entry size.
+    let unmarked = |path: &str| {
+        let mut data = elf(path, &[0; 8]);
+        for (field, value) in [(FLAGS, 0x2), (ENTSIZE, 0)] {
+            let at = sh(&data, STRINGS, field);
+            put(&mut data, at, value, 8);
+        }
+        data
+    };
+    let library = |path: &str| gnu(&[("timezone.o", unmarked(path))]);
+    let mut bytes = library(ROOT);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(bytes, library(relocated));
+
+    let object = |data| gnu(&[("bad.o", data)]);
+    // Another name with the same flags: constants of any type, or a single
+    // object that the compiler may split.
+    for name in [
+        &b".rodata.cst16.\0"[..],
+        b".rodata..L_a.b\0",
+        b".rodata.str4.4\0",
+    ] {
+        let data = patched(unmarked(ROOT), b".rodata.str1.1\0", name);
+        refused(String::from_utf8_lossy(name), object(data));
+    }
+    // Content that is not text, or a last string without an end.
+    for text in [&b"bef\x01re"[..], b"bef\xffre", b"bef\x7fre"] {
+        refused(text, object(patched(unmarked(ROOT), b"before", text)));
+    }
+    let mut data = unmarked(ROOT);
+    let at = sh(&data, STRINGS, SIZE);
+    let size = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    put(&mut data, at, size - 1, 8);
+    refused("unterminated", object(data));
+    // A relocation section that writes into the strings.
+    let mut data = unmarked(ROOT);
+    for (field, value) in [(TYPE, 4), (INFO, STRINGS as u64)] {
+        let at = sh(&data, TEXT, field);
+        put(&mut data, at, value, 4);
+    }
+    refused("relocated", object(data));
+}
+
+#[test]
+fn gnu_archive_reads_shared_unmarked_strings_once() {
+    let text = format!("{ROOT}/lib\0{}\0", "x".repeat(4 << 20));
+    // `count` string sections over the same text, or one part of it each.
+    let library = |count: usize, shared: bool| {
+        let mut data = elf(ROOT, &[0; 8]);
+        let start = data.len();
+        let [old_table, first] = [0, STRINGS].map(|index| sh(&data, index, 0));
+        let old = data[old_table..].to_vec();
+        for _ in 0..if shared { 1 } else { count } {
+            data.extend_from_slice(text.as_bytes());
+        }
+        data.resize(data.len().next_multiple_of(8), 0);
+        let table = data.len();
+        put(&mut data, 40, table as u64, 8);
+        put(&mut data, 60, 4 + count as u64, 2);
+        data.extend_from_slice(&old);
+        let header = old[first - old_table..][..64].to_vec();
+        for i in 0..count {
+            data.extend_from_slice(&header);
+            let offset = start + if shared { 0 } else { i * text.len() };
+            for (field, value) in [
+                (FLAGS, 0x2),
+                (ENTSIZE, 0),
+                (OFFSET, offset as u64),
+                (SIZE, text.len() as u64),
+            ] {
+                let at = sh(&data, 4 + i, field);
+                put(&mut data, at, value, 8);
+            }
+        }
+        gnu(&[("many.o", data)])
+    };
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    binary::rewrite(&mut library(2, false), &paths, &mut Report::default()).unwrap();
+    // Reading the text once per section would take over 100 GB of reads.
+    refused("shared", library(30_000, true));
+}
+
 /// Replace the first occurrence of `from` with `to`, which has the same length.
 fn patched(mut bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());

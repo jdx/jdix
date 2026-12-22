@@ -7,8 +7,10 @@
 
 use base64::prelude::*;
 use jdix_nix_build::{
-    BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
+    BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Input,
+    LocalObject, StoreInputs, StoreOutput,
 };
+use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
@@ -18,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const HELLO: &str = include_str!("fixtures/fixed/hello-src.json");
@@ -796,6 +798,174 @@ fn fetchzip_requires_one_top_level_entry() {
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 }
 
+/// fetchzip's `postFetch` in nixpkgs before December 2022, which ends in `end`.
+fn old_fetchzip(name: &str, writable: bool, end: &str) -> String {
+    let writable = if writable {
+        "chmod -R +w \"$unpackDir\"\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"unpackDir="$TMPDIR/unpack"
+mkdir "$unpackDir"
+cd "$unpackDir"
+
+renamed="$TMPDIR/{name}"
+mv "$downloadedFile" "$renamed"
+unpackFile "$renamed"
+{writable}if [ $(ls "$unpackDir" | wc -l) != 1 ]; then
+  echo "error: zip file must contain a single file or directory."
+  echo "hint: Pass stripRoot=false; to fetchzip to assume flat list of files."
+  exit 1
+fi
+fn=$(cd "$unpackDir" && echo *)
+if [ -f "$unpackDir/$fn" ]; then
+  mkdir $out
+fi
+mv "$unpackDir/$fn" "$out"
+{end}"#
+    )
+}
+
+/// The form in nixpkgs from December 2020 to February 2021.
+const OLD_FETCHZIP_END: &str = "chmod -R a-w \"$out\"\nchmod u+w \"$out\"\n";
+
+/// Build an unstructured fetchzip with this `postFetch`.
+fn run_fetchzip(
+    s: &Scratch,
+    script: &str,
+    hash: FixedHash,
+    archive: &[u8],
+) -> Result<StoreOutput, BuildError> {
+    let url = "https://up.invalid/a";
+    let env = [
+        ("urls", url),
+        ("downloadToTemp", "1"),
+        ("outputHashMode", "recursive"),
+        ("postFetch", script),
+    ];
+    let (doc, _) = unstructured(&env, hash);
+    let server = Server::new(&[(url, archive)]);
+    plan(&doc, HELLO_DRV, s, &StoreInputs::default())?
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .map(|mut outputs| outputs.remove("out").unwrap())
+}
+
+/// A plain tar archive of these files, one byte each.
+fn tar_of(names: &[&str]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for name in names {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// A directory that holds the one file `name`, as [tar_of] writes it.
+fn tree_of(name: &str) -> FixedHash {
+    let mut tokens: Vec<&[u8]> = vec![b"(", b"type", b"directory", b"entry", b"("];
+    tokens.extend([b"name".as_slice(), name.as_bytes(), b"node", b"(", b"type"]);
+    tokens.extend([b"regular".as_slice(), b"contents", b"x", b")", b")", b")"]);
+    FixedHash::Nar(sha256(&nar(&tokens)))
+}
+
+#[test]
+fn older_fetchzip_scripts_unpack_their_archives() {
+    let comment = "\n
+# Remove write permissions for files unpacked with write bits set
+# Fixes https://github.com/NixOS/nixpkgs/issues/38649
+#
+# However, we should (for the moment) retain write permission on the directory
+# itself, to avoid tickling https://github.com/NixOS/nix/issues/4295 in
+# single-user Nix installations. This is because in sandbox mode we'll try to
+# move the path, and if we don't have write permissions on the directory,
+# then we can't update the \"..\" entry.
+";
+    let hash = sha256(&jq_tree());
+    for (writable, end) in [
+        (false, String::new()),
+        (false, "chmod -R a-w \"$out\"\n".into()),
+        (false, OLD_FETCHZIP_END.into()),
+        (false, format!("{comment}{OLD_FETCHZIP_END}")),
+        (false, "\nchmod 755 \"$out\"\n".into()),
+        (true, "\nchmod 755 \"$out\"\n".into()),
+        (true, "\n\nchmod 755 \"$out\"\n".into()),
+    ] {
+        for (name, archive) in [("a.tar.gz", tarball()), ("a.zip", zipped())] {
+            let script = old_fetchzip(name, writable, &end);
+            let s = scratch();
+            let output = run_fetchzip(&s, &script, FixedHash::Nar(hash), &archive).unwrap();
+            assert_eq!(output.object.nar_hash, nix32(&hash));
+            assert_eq!(mode(&output.object.path.join("bin/run")), 0o555);
+        }
+
+        // Anything added to a script, or another way to strip the root, is
+        // not one of the known texts.
+        let script = old_fetchzip("a.tar.gz", writable, &end);
+        let root = script.find("if [ $(ls").unwrap();
+        let kept = script.find(&end).filter(|_| !end.is_empty());
+        let kept = &script[kept.unwrap_or(script.len())..];
+        for changed in [
+            format!("{script}rm -r $out/bin\n"),
+            script.replace(
+                "mv \"$unpackDir/$fn\" \"$out\"\n",
+                "mv \"$unpackDir/$fn\" \"$out\"\nrm $out/link\n",
+            ),
+            format!("{}mv \"$unpackDir\" \"$out\"\n{kept}", &script[..root]),
+            script.replace("a.tar.gz", "a\"; id; \""),
+        ] {
+            let s = scratch();
+            let error = run_fetchzip(&s, &changed, FixedHash::Nar(hash), &tarball()).unwrap_err();
+            assert!(
+                matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+                "{changed}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn older_fetchzip_scripts_do_not_see_hidden_entries() {
+    let old = old_fetchzip("a.tar", false, OLD_FETCHZIP_END);
+    let github: Value = serde_json::from_str(GITHUB).unwrap();
+    let current = github["derivations"][GITHUB_DRV]["structuredAttrs"]["postFetch"]
+        .as_str()
+        .unwrap()
+        .replace("download.tar.gz", "a.tar");
+    let mixed = tar_of(&[".hidden", "root/f"]);
+    // `ls` and `echo *` list only `root`. `ls -A` lists both.
+    let s = scratch();
+    let output = run_fetchzip(&s, &old, tree_of("f"), &mixed).unwrap();
+    assert_eq!(fs::read(output.object.path.join("f")).unwrap(), b"x");
+    assert_eq!(fs::read_dir(&output.object.path).unwrap().count(), 1);
+    // A lone hidden root is the reverse.
+    let hidden = tar_of(&[".root/f"]);
+    let s = scratch();
+    run_fetchzip(&s, &current, tree_of("f"), &hidden).unwrap();
+    for (script, archive) in [
+        (&current, &mixed),
+        (&old, &hidden),
+        (&old, &tar_of(&["a/f", "b/f"])),
+    ] {
+        let s = scratch();
+        let error = run_fetchzip(&s, script, tree_of("f"), archive).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("exactly one top-level")),
+            "{error}"
+        );
+        assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+    }
+    // Hidden names below the root stay.
+    let s = scratch();
+    run_fetchzip(&s, &old, tree_of(".f"), &tar_of(&["root/.f"])).unwrap();
+}
+
 #[test]
 fn repeated_fields_are_rejected() {
     let s = scratch();
@@ -1479,6 +1649,49 @@ const ZIG2NIX_ZIG_SCRIPT: &str = "/nix/store/09pncg31a52zh34vb6kl13yjpbf5n1f9-fe
 const ZIG2NIX_ZLS_SCRIPT: &str = "/nix/store/0x5m23rzagc9px28ks917lyzpxilam4y-fetch_builder.sh";
 const ZIG2NIX_MIRRORS_DRV: &str = "gggggggggggggggggggggggggggggggg-community-mirrors.txt.drv";
 const ZLS_FILE: &str = "zls-x86_64-linux-0.15.0.tar.xz";
+
+/// Revision 0af0f496 of the script, before it read `NIX_CURL_FLAGS`.
+const ZIG2NIX_OLD_ZIG_SCRIPT: &str = "/nix/store/2a03kh6gz1fxa1hhnk9ipn0pag6iv94c-fetch_builder.sh";
+
+#[test]
+fn older_zig2nix_script_downloads_verify_hashes() {
+    let data = b"synthetic older zig2nix tarball";
+    let hash = FixedHash::Flat(sha256(data));
+    let (mut doc, path) = zig(hash);
+    let node = &mut doc["derivations"][HELLO_DRV];
+    node["args"][2] = json!(ZIG2NIX_OLD_ZIG_SCRIPT);
+    node["inputs"]["srcs"][0] = json!(&ZIG2NIX_OLD_ZIG_SCRIPT[11..]);
+    node["env"]["urlQuery"] = json!("?source=zig2nix");
+    node["env"].as_object_mut().unwrap().remove("mirrorUrl");
+
+    let first = format!("https://a.invalid/zig/{ZIG_FILE}?source=zig2nix");
+    let good = format!("https://b.invalid/{ZIG_FILE}?source=zig2nix");
+    let run = |s: &Scratch, server: &Server| {
+        let inputs = zig_mirrors(s, "https://a.invalid/zig\nhttps://b.invalid\n");
+        plan(&doc, HELLO_DRV, s, &inputs)
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+    };
+    let s = scratch();
+    let server = Server::new(&[(&good, data)]);
+    let output = run(&s, &server).unwrap().remove("out").unwrap();
+    assert_eq!(server.requests(), [first.clone(), good.clone()]);
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // Other bytes fail closed.
+    let s = scratch();
+    let server = Server::new(&[(&good, b"tampered")]);
+    let error = run(&s, &server).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), [first, good]);
+}
 
 #[test]
 fn zig2nix_zig_and_zls_downloads_verify_hashes() {
@@ -2573,6 +2786,160 @@ fi
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
         .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+        "{error}"
+    );
+}
+
+/// The `postFetch` that nixpkgs 01e352ac449d's `fetchpatch`, which passes its
+/// settings in the environment, gives `includes = [ "src/z.txt" ]`.
+const FETCHPATCH_2020: &str = r#"tmpfile="$TMPDIR/@HASH@"
+if [ ! -s "$out" ]; then
+  echo "error: Fetched patch file '$out' is empty!" 1>&2
+  exit 1
+fi
+"/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/lsdiff" "$out" \
+  | sort -u | sed -e 's/[*?]/\\&/g' \
+  | xargs -I{} \
+    "/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/filterdiff" \
+    --include={} \
+    --strip=0 \
+     \
+    --clean "$out" > "$tmpfile"
+if [ ! -s "$tmpfile" ]; then
+  echo "error: Normalized patch '$tmpfile' is empty (while the fetched file was not)!" 1>&2
+  echo "Did you maybe fetch a HTML representation of a patch instead of a raw patch?" 1>&2
+  echo "Fetched file was:" 1>&2
+  cat "$out" 1>&2
+  exit 1
+fi
+/nix/store/00000000000000000000000000000000-patchutils-0.3.3/bin/filterdiff \
+  -p1 \
+   \
+  -i 'src/z.txt' \
+  "$tmpfile" > "$out"
+
+if [ ! -s "$out" ]; then
+  echo "error: Filtered patch '$out$' is empty (while the original patch file was not)!" 1>&2
+  echo "Check your includes and excludes." 1>&2
+  echo "Normalizd patch file was:" 1>&2
+  cat "$tmpfile" 1>&2
+  exit 1
+fi
+"#;
+
+#[test]
+fn realizes_older_fetchpatch_in_graphs_and_closures() {
+    const URL: &str = "https://up.invalid/fix.patch";
+    let raw = b"\
+diff --git a/src/z.txt b/src/z.txt
+index 1111111..2222222 100644
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@ fn zeta()
+ keep
+-old_z
++new_z
+diff --git a/src/a.txt b/src/a.txt
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -1 +1 @@
+-old_a
++new_a
+";
+    let expected = b"\
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@
+ keep
+-old_z
++new_z
+";
+    let hash = FixedHash::Flat(sha256(expected));
+    let declared = nix32(&sha256(expected)).replace("sha256:", "");
+    let script = FETCHPATCH_2020.replace("@HASH@", &declared);
+    let env = |script: &str| {
+        let (mut doc, path) = unstructured(
+            &[
+                ("urls", URL),
+                ("outputHash", &declared),
+                ("postFetch", script),
+            ],
+            hash,
+        );
+        // Neither `curl` nor patchutils is run, so neither has to be there.
+        doc["derivations"][HELLO_DRV]["inputs"]["drvs"] = json!({});
+        (doc, path)
+    };
+
+    let (doc, path) = env(&script);
+    let s = scratch();
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| Server::new(&[(URL, raw)]).get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), expected);
+
+    let closure = |doc: &Value, path: &str| {
+        let drv = format!("/nix/store/{HELLO_DRV}");
+        FlakeClosure {
+            attribute: "packages.x86_64-linux.default".into(),
+            drv_path: drv.clone(),
+            output_name: Some("out".into()),
+            sources: doc["derivations"][HELLO_DRV]["inputs"]["srcs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|src| format!("/nix/store/{}", src.as_str().unwrap()))
+                .collect(),
+            generated_sources: BTreeMap::new(),
+            generated_texts: BTreeMap::new(),
+            generated_text_references: BTreeMap::new(),
+            source_derivations: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+            derivations: BTreeMap::from([(
+                drv,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), path.to_owned())]),
+                    json: doc["derivations"][HELLO_DRV].clone(),
+                },
+            )]),
+        }
+    };
+    let run = |doc: &Value, path: &str| {
+        let s = scratch();
+        let (store, prefix) = (s.root.join("store"), s.root.join("p"));
+        for dir in [&store, &prefix] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let report = ClosurePlan::new(
+            &closure(doc, path),
+            None,
+            &Client::default(),
+            BuildDirs::new(&store, &s.builds),
+            ClosureOptions::new(),
+            |_| -> io::Result<Cursor<Vec<u8>>> { Err(io::ErrorKind::NotFound.into()) },
+        )?
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| Server::new(&[(URL, raw)]).get(url),
+            &prefix,
+            &prefix,
+        )?;
+        Ok::<_, BuildError>(report.fetched[0].store_path.clone())
+    };
+    assert_eq!(run(&doc, &path).unwrap(), path);
+
+    // `revert = true` and a caller's own `postFetch` append commands.
+    let (doc, path) = env(&format!("{script}sed -i 's/a/b/' \"$out\"\n"));
+    let error = run(&doc, &path).unwrap_err();
     assert!(
         matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
         "{error}"

@@ -40,6 +40,10 @@ pub fn nar_from_zip(
 }
 
 fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, u64)> {
+    read(archive, limits)?.finish()
+}
+
+pub(super) fn read(archive: &[u8], limits: TarballLimits) -> io::Result<Tree> {
     let mut tree = Tree::new(limits);
     let Directory {
         contents,
@@ -66,7 +70,7 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
     if used.windows(2).any(|pair| pair[0].1 > pair[1].0) {
         return Err(invalid("overlapping ZIP entries"));
     }
-    tree.finish()
+    Ok(tree)
 }
 
 fn malformed() -> io::Error {

@@ -295,7 +295,8 @@ impl Report {
 /// in the report for comparisons.
 ///
 /// This version handles UTF-8 text (and NUL-free non-UTF-8 text whose store
-/// references sit between ASCII boundaries), classic terminfo tabset paths,
+/// references sit between ASCII boundaries), lists of printable strings with a
+/// NUL after each whose store references are whole strings, classic terminfo tabset paths,
 /// strings in
 /// hash-based CPython 3.10 to 3.15 bytecode (checked files record the
 /// relocated source's hash and must match the original source; a source
@@ -319,11 +320,12 @@ impl Report {
 /// of unsigned arm64 Mach-O objects. These members are linker inputs and are
 /// never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
-/// bytecode compiles them in.
+/// bytecode compiles them in. An ELF relocatable object outside an archive
+/// follows the same rules, and is refused if it is a signed kernel module.
 /// A file up to 512 MiB is read whole. A larger one, up to 4 GiB, is streamed
-/// if it is an ELF image, a static archive with no member over 512 MiB or
-/// UTF-8 text, or in any format but CPython bytecode if it has no store
-/// reference. Any other is refused, including a Mach-O image that needs
+/// if it is an ELF image with segments, a static archive with no member over
+/// 512 MiB or UTF-8 text, or in any format but CPython bytecode if it has no
+/// store reference. Any other is refused, including a Mach-O image that needs
 /// signing again. So is a checked CPython file of any size whose source is over
 /// 512 MiB, because its source hash needs the whole source; renaming the store
 /// directory instead keeps the hash. A streamed archive may have up to

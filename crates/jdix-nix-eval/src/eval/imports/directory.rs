@@ -1,7 +1,7 @@
 use super::{Eval, Head, Id, Thunk};
 use crate::bundle::{SourcePath, TreeId};
 use crate::eval::Primitive;
-use crate::eval::context::ArchiveCopy;
+use crate::eval::context::{ArchiveCopy, Context};
 use crate::{Error, Result};
 use jdix_store::source::{Entry, LargeSource};
 use std::io::ErrorKind;
@@ -126,9 +126,12 @@ impl<'a> Eval<'a> {
                 .as_ref()
                 .ok_or(Error::InvalidSourcePath)?
                 .bundle;
-            if let Some((tree, rest)) =
-                bundle.imported_output(reference.drv, reference.output, &path)?
-            {
+            let (drv, output) = (reference.drv, reference.output);
+            let mut found = bundle.imported_output(drv, output, &path)?;
+            if found.is_none() && self.realize_output(drv, output)? {
+                found = bundle.imported_output(drv, output, &path)?;
+            }
+            if let Some((tree, rest)) = found {
                 self.charge(512 + rest.len())?;
                 return Ok(Some((
                     Rc::new(SourcePath::archive_entry(tree, rest)?),
@@ -308,20 +311,10 @@ impl<'a> Eval<'a> {
                                 },
                             ));
                         }
-                        return self.unissued_path(op, &text);
-                    }
-                    // opam-nix looks for `"${dirOf opamFile}/url"` beside a
-                    // `toFile` result.
-                    Head::ContextString(text, context)
-                        if matches!(op, Primitive::PathExists) && text.starts_with('/') =>
-                    {
-                        self.charge(32 * context.len())?;
-                        if !context.names_only_paths() {
-                            return Err(Error::Unsupported(
-                                "pathExists on a string that depends on a derivation",
-                            ));
+                        if matches!(op, Primitive::PathExists) && renames_copy(&text, &context) {
+                            return Ok(Head::Bool(false));
                         }
-                        return self.absent_outside_store(&text);
+                        return self.unissued_path(op, &text);
                     }
                     _ => return Err(Error::Unsupported("expected an archive path")),
                 },
@@ -442,6 +435,25 @@ pub(super) fn lexical_parts(text: &str) -> Vec<&str> {
 // directory, following a final symlink just as POSIX stat does.
 fn requires_directory(text: &str) -> bool {
     text.ends_with('/') || text.ends_with("/.")
+}
+
+// Whether a path string has the store hash of a copy in its context but
+// another name, as in zig2nix's `"${./build.zig.zon}2json-lock"`. A store
+// hash covers the name, so no store object can have both, and Nix 2.36
+// reports the path as missing even if the store directory has such an entry.
+// Only a copy this evaluation issued proves the hash: appendContext can name
+// any store path.
+fn renames_copy(text: &str, context: &Context) -> bool {
+    let parts = lexical_parts(text);
+    let ["nix", "store", name, ..] = parts.as_slice() else {
+        return false;
+    };
+    store_hash_prefix(name)
+        && context.iter().any(|(root, deps)| {
+            deps.archive_copy.is_some()
+                && matches!(lexical_parts(root).as_slice(), ["nix", "store", copy]
+                    if store_hash_prefix(copy) && copy[..32] == name[..32] && copy != name)
+        })
 }
 
 // The 32 nix-base32 characters and dash that begin a store path name.

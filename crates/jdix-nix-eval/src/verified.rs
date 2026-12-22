@@ -20,7 +20,9 @@ pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_at
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
-pub use import::{ImportRequest, ImportedOutput};
+pub use import::{ImportRequest, ImportedOutput, OutputRealizer};
+pub(crate) use import::{Realize, on_worker_realizing};
+pub(crate) use plan::producer;
 pub use plan::{EvaluationStep, plan_installable_at};
 pub(crate) use references::References;
 
@@ -660,9 +662,9 @@ fn run_locked(
         {
             return Err(invalid(locked_inputs::Error::InvalidSource(label.clone())));
         }
-        let path = match &pin.dir {
-            Some(dir) => format!("{dir}/flake.nix"),
-            None => "flake.nix".into(),
+        let path = match pin.directory() {
+            dir if dir.is_empty() => "flake.nix".into(),
+            dir => format!("{dir}/flake.nix"),
         };
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
@@ -670,16 +672,28 @@ fn run_locked(
     let relative = relative::bind(&graph, root_dir, &sources, &mut trees).map_err(invalid)?;
     let limits = options.profile.limits();
     let task = jdix_core::progress::Task::start(job.label());
-    let result = on_worker(&limits, || {
+    // Each output counts like a caller-supplied source, as in the check above.
+    let realizable = match options.realizer {
+        Some(_) => options.sources_left(&graph),
+        None => 0,
+    };
+    let result = on_worker_realizing(&limits, options.realizer, |realize| {
+        // Narrow each output's lifetime to that of the bundle.
+        let realize = realize.map(|ask| {
+            move |producer: FlakeClosure| {
+                let output: ImportedOutput<'_> = ask(producer)?;
+                Some(output)
+            }
+        });
         let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
             options.imports,
             &limits,
-            options.fetcher.is_some(),
+            (options.fetcher.is_some(), realizable),
         )?;
-        let ignored = locked_inputs::check_archives(
+        let checked = locked_inputs::check_archives(
             lock,
             &bundle,
             &trees,
@@ -700,7 +714,7 @@ fn run_locked(
             let place = relative.get(label);
             let source = &graph.nodes[place.map_or(label, |place| &place.source)].source;
             let (dir, info) = match source {
-                Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
+                Some(pin) => (pin.directory(), source_info(pin)),
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
                     if let Some(git) = options.git {
@@ -708,10 +722,12 @@ fn run_locked(
                     } else if let Some(time) = options.last_modified {
                         info.extend(modified_fields(time));
                     }
-                    (root_dir, info)
+                    (root_dir.to_owned(), info)
                 }
             };
-            let (dir, display) = place.map_or((dir, dir), |place| (&place.dir, &place.display));
+            let dir = place.map_or(dir, |place| place.dir.clone());
+            let display = relative::display(&graph, label, &relative, root_dir, &checked.spellings)
+                .map_err(invalid)?;
             nodes.insert(
                 label.clone(),
                 LockedNode {
@@ -731,6 +747,7 @@ fn run_locked(
             root: &graph.root,
             extras: options.fetch_trees,
             fetcher: options.fetcher,
+            realize: realize.as_ref().map(|realize| realize as Realize<'_>),
             environment: options.environment,
         };
         let (installable, plan_imports) = match job {
@@ -752,7 +769,7 @@ fn run_locked(
                 };
                 let (attribute, value) =
                     closure::print(&bundle, &expr, closure_inputs, system, printing, &limits)?;
-                return Ok((Outcome::Printed(attribute, value), ignored));
+                return Ok((Outcome::Printed(attribute, value), checked.ignored));
             }
         };
         let result = closure::evaluate(
@@ -767,7 +784,7 @@ fn run_locked(
         let imported_outputs = bundle.take_read_outputs()?;
         Ok((
             Outcome::Closure(Box::new(result), imported_outputs),
-            ignored,
+            checked.ignored,
         ))
     });
     if result.is_ok() {
@@ -876,11 +893,7 @@ fn with_graph<T>(
             .checked_sub(archive.nar_size())
             .ok_or(Error::Limit)?;
         let files = budget
-            .collect(
-                archive,
-                pin.dir.as_deref().unwrap_or_default(),
-                pin.forge.is_file(),
-            )
+            .collect(archive, &pin.directory(), pin.forge.is_file())
             .map_err(|reason| {
                 invalid(locked_inputs::at_node(
                     label,

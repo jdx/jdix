@@ -1605,6 +1605,11 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         &format!("ref={head}&dir=sub"),
         &format!("dir=top/deep&rev={rev}"),
         "shallow=1&dir=sub",
+        // Nix 2.36 locks these as written.
+        "dir=./sub",
+        "dir=/sub",
+        "dir=sub/",
+        "dir=//top//deep/.",
     ] {
         check(query).unwrap_or_else(|err| panic!("{query}: {err}"));
     }
@@ -1639,10 +1644,9 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         );
     };
     for query in [
-        "dir=./sub",
-        "dir=sub/",
-        "dir=top//deep",
         "dir=../sub",
+        "dir=/../sub",
+        "dir=top/../sub",
         "dir=a b",
         // Decoded, these name directories that exist.
         "dir=top%2Fdeep",
@@ -1667,7 +1671,7 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         }
     }
     // Nor does an old entry with the same malformed directory.
-    for dir in ["./sub", "sub/", ""] {
+    for dir in ["../sub", "top/../sub", ""] {
         let mut old = json(&olds[1]);
         for record in ["original", "locked"] {
             old["nodes"]["d"][record]["dir"] = dir.into();
@@ -1679,6 +1683,18 @@ fn locks_only_git_options_that_the_evaluator_reads() {
             &old.to_string(),
         );
     }
+    // The lock keeps each spelling, and another one is another declaration.
+    let rooted = lock("dir=/sub").unwrap();
+    for record in ["original", "locked"] {
+        assert_eq!(json(rooted.lock())["nodes"]["d"][record]["dir"], "/sub");
+    }
+    let again = FlakeLocker::new(&flake("dir=/sub"), Some(&olds[1]));
+    assert_eq!(
+        json(again.resolve(offline).unwrap().lock()),
+        json(rooted.lock())
+    );
+    assert!(evaluate(&flake("dir=/sub"), &olds[1]).is_err());
+    assert!(evaluate(&flake("dir=sub"), rooted.lock()).is_err());
     // Evaluation does not compare a declaration that an override replaces, nor
     // the override itself.
     let encoded = flake("dir=top%2Fdeep");
@@ -1716,4 +1732,72 @@ fn fetches_a_locked_git_url_without_the_repeated_directory() {
     );
     let err = fetch("top").unwrap_err().to_string();
     assert!(err.contains("names a directory other than 'dir'"), "{err}");
+}
+
+// The locker does not read a server's immutable link, so an update replaces
+// one with the declared URL. The evaluator must read that lock too.
+#[test]
+fn updating_an_immutable_link_writes_a_lock_that_evaluates() {
+    use crate::LocalFlake;
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+    const DECLARED: &str = "https://forge.example.org/demo/lib/archive/main.tar.gz";
+    let link = format!("https://forge.example.org/api/demo/lib/archive/{REV_A}.tar.gz");
+    let mut fake = Fake::default();
+    fake.bodies.insert(
+        link.clone(),
+        github_tarball(REV_A, &[("value", b"old")], TIME),
+    );
+    fake.bodies.insert(
+        DECLARED.into(),
+        github_tarball(REV_B, &[("value", b"new")], TIME + 1),
+    );
+    let flake = format!(
+        r#"{{ inputs.lib = {{ url = "{DECLARED}"; flake = false; }};
+          outputs = {{ self, lib }}: {{ v = builtins.readFile "${{lib}}/value"; }}; }}"#
+    );
+    let evaluate = |text: &str| {
+        let digest: [u8; 32] = Sha256::digest(text).into();
+        let fetched =
+            FetchedSources::fetch_with(text, digest, &Disabled, |request| fake.send(request))?;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("flake.nix"), &flake).unwrap();
+        std::fs::write(dir.path().join("flake.lock"), text).unwrap();
+        LocalFlake::snapshot(dir.path(), |_| true)?
+            .evaluate_attribute(
+                &fetched,
+                "x86_64-linux",
+                AttributeRequest::new(Attribute::Fragment("v")),
+                None,
+            )
+            .map(|result| result.value.to_json().unwrap())
+    };
+    let old = serde_json::json!({"version":7,"root":"root","nodes":{
+        "root":{"inputs":{"lib":"lib"}},
+        "lib":{"flake":false,
+            "original":{"type":"tarball","url":DECLARED},
+            "locked":{"type":"tarball","url":link,"rev":REV_A,"lastModified":TIME,
+                "narHash":sri(&flat_nar(&[("value", b"old")]))}}}})
+    .to_string();
+    assert_eq!(evaluate(&old).unwrap(), r#""old""#);
+
+    let updated = FlakeLocker::new(&flake, Some(&old))
+        .update_inputs(["lib"])
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let mut lock = json(updated.lock());
+    let hash = sri(&flat_nar(&[("value", b"new")]));
+    assert_eq!(
+        lock["nodes"]["lib"]["locked"],
+        serde_json::json!({"type":"tarball","url":DECLARED,"narHash":hash,"lastModified":TIME + 1})
+    );
+    assert_eq!(evaluate(updated.lock()).unwrap(), r#""new""#);
+
+    // The hash stays mandatory, and other contents stop the evaluation.
+    lock["nodes"]["lib"]["locked"]["narHash"] = sri(&flat_nar(&[("value", b"old")])).into();
+    let error = evaluate(&lock.to_string()).unwrap_err().to_string();
+    assert!(error.contains("mismatch"), "{error}");
+    let locked = lock["nodes"]["lib"]["locked"].as_object_mut().unwrap();
+    locked.remove("narHash");
+    evaluate(&lock.to_string()).unwrap_err();
 }

@@ -6,15 +6,20 @@
 //! OCaml's native compiler puts string literals in the writable data section;
 //! those count when the unit's data, delimited by its own symbols, reads as a
 //! whole. That layout comes from comparing the archives of released compilers.
+//! C compilers put a named character array in the read-only data section, next
+//! to numbers; one counts when its symbol delimits nothing but text. A
+//! compiler can also copy parts of a string or array into instructions. Those
+//! parts are not found and keep the original bytes, as in linked programs.
 //! Validate the entire archive against the original bytes before mapping a
 //! single path.
 use crate::paths::{Paths, SHORTEST_REFERENCE, next_reference};
 use crate::source::Source;
 use crate::unsupported;
-use object::read::elf::{FileHeader, SectionHeader, SectionTable, Sym};
+use object::read::elf::{FileHeader, Rel, Rela, SectionHeader, SectionTable, Sym};
 use object::read::macho::MachHeader;
 use object::{LittleEndian as LE, SectionIndex, elf, macho, pod};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 
@@ -33,6 +38,30 @@ pub(super) fn validate(archive: &(impl Source + ?Sized), first: usize) -> io::Re
     check(archive, first).ok_or_else(|| {
         unsupported("unsupported static archive or store reference outside object strings")
     })
+}
+
+/// Whether `bytes` is an ELF relocatable object, which has no segments for the
+/// loader and is only an input of the linker.
+pub(super) fn is_object(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF") && bytes.get(16..18) == Some(&elf::ET_REL.0.to_le_bytes())
+}
+
+/// Rewrite an object outside an archive under the rules for a member of one.
+/// A Linux kernel module can also carry a signature over its bytes, which ends
+/// in a fixed line, so a signed one is refused.
+pub(super) fn rewrite_object(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
+    let Some(first) = next_reference(bytes, 0) else {
+        return Ok(false);
+    };
+    if bytes.ends_with(b"~Module signature appended~\n") {
+        return Err(unsupported("store reference in a signed kernel module"));
+    }
+    elf_strings(bytes, usize::MAX)
+        .and_then(|strings| within(&strings, 0, bytes, first, bytes.len()))
+        .ok_or_else(|| {
+            unsupported("unsupported ELF object or store reference outside its strings")
+        })?;
+    paths.rewrite(bytes)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -206,11 +235,11 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<()> {
             continue;
         }
         let inside = member.next - member.header;
-        let mut found = next_reference(&bytes, first.saturating_sub(member.header))
-            .filter(|reference| reference.start < inside);
-        if found.is_none() {
+        let Some(found) = next_reference(&bytes, first.saturating_sub(member.header))
+            .filter(|reference| reference.start < inside)
+        else {
             continue;
-        }
+        };
         if member.kind != Kind::Object {
             return None;
         }
@@ -218,15 +247,28 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<()> {
             Style::Gnu => elf_strings(data, S::SECTIONS)?,
             Style::Bsd => vec![cstrings(macho_object(data)?, data)?],
         };
-        // The ranges are disjoint and sorted by start, so only the last one
-        // starting at or before a reference can contain it.
-        while let Some(reference) = found {
-            let after = strings.partition_point(|s| base + s.start <= reference.start);
-            let range = &strings[after.checked_sub(1)?];
-            (reference.end <= base + range.end).then_some(())?;
-            found =
-                next_reference(&bytes, reference.end).filter(|reference| reference.start < inside);
-        }
+        within(&strings, base, &bytes, found, inside)?;
+    }
+    Some(())
+}
+
+// Check that each reference in `bytes` that starts before `end`, from `first`
+// on, is inside one of an object's strings. Those are relative to `base`,
+// disjoint and sorted by start, so only the last one that starts at or before
+// a reference can contain it.
+fn within(
+    strings: &[Range<usize>],
+    base: usize,
+    bytes: &[u8],
+    first: Range<usize>,
+    end: usize,
+) -> Option<()> {
+    let mut found = Some(first);
+    while let Some(reference) = found {
+        let after = strings.partition_point(|s| base + s.start <= reference.start);
+        let range = &strings[after.checked_sub(1)?];
+        (reference.end <= base + range.end).then_some(())?;
+        found = next_reference(bytes, reference.end).filter(|reference| reference.start < end);
     }
     Some(())
 }
@@ -266,29 +308,56 @@ fn ranlib(data: &[u8], objects: &[usize]) -> Option<()> {
     Some(())
 }
 
-fn elf_object(data: &[u8]) -> Option<&elf::FileHeader64<LE>> {
-    let header = elf::FileHeader64::<LE>::parse(data).ok()?;
-    (header.is_little_endian()
-        && header.e_type(LE) == elf::ET_REL
-        && matches!(header.e_machine(LE), elf::EM_X86_64 | elf::EM_AARCH64)
-        && header.e_phnum(LE) == 0)
-        .then_some(header)
+/// A relocatable object, whose machine also decides its word size.
+enum ElfObject<'a> {
+    Elf32(&'a elf::FileHeader32<LE>),
+    Elf64(&'a elf::FileHeader64<LE>),
+}
+
+fn elf_object(data: &[u8]) -> Option<ElfObject<'_>> {
+    fn parse<'a, H: FileHeader<Endian = LE>>(
+        data: &'a [u8],
+        machines: &[elf::Machine],
+    ) -> Option<&'a H> {
+        let header = H::parse(data).ok()?;
+        (header.is_little_endian()
+            && header.e_type(LE) == elf::ET_REL
+            && machines.contains(&header.e_machine(LE))
+            && header.e_phnum(LE) == 0)
+            .then_some(header)
+    }
+    parse(data, &[elf::EM_X86_64, elf::EM_AARCH64])
+        .map(ElfObject::Elf64)
+        .or_else(|| parse(data, &[elf::EM_386]).map(ElfObject::Elf32))
+}
+
+fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
+    match elf_object(data)? {
+        ElfObject::Elf32(header) => object_strings(header, data, most),
+        ElfObject::Elf64(header) => object_strings(header, data, most),
+    }
 }
 
 // Uncompressed, read-only, non-executable string sections that no
-// relocation writes to, and the OCaml strings in a data section. Neither kind
-// of section may share bytes with another one or the ELF headers. Compressed
+// relocation writes to, the character arrays in read-only data sections, and
+// the OCaml strings in a data section. DMD does not mark its string sections
+// as such, so those count by name and content. No
+// such section may share bytes with another one or the ELF headers. Compressed
 // sections, such as GCC's LTO bytecode, are not inspected and keep their
-// original bytes. An object with more than `most` sections, or whose OCaml
-// data has more than `most` marks, addresses or strings, is refused.
-fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
-    let header = elf_object(data)?;
+// original bytes. An object with more than `most` sections or arrays, or whose
+// OCaml data has more than `most` marks, addresses or strings, is refused.
+fn object_strings<H: FileHeader<Endian = LE>>(
+    header: &H,
+    data: &[u8],
+    most: usize,
+) -> Option<Vec<Range<usize>>> {
     let sections = header.sections(LE, data).ok()?;
     (sections.len() <= most).then_some(())?;
     // Section names are never rewritten.
     let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
     (names.ok()?.sh_type(LE) == elf::SHT_STRTAB).then_some(())?;
-    let table = usize::try_from(header.e_shoff(LE)).ok()?;
+    let names = names.ok()?.data(LE, data).ok()?;
+    let table = usize::try_from(header.e_shoff(LE).into()).ok()?;
     let mut used = vec![
         (0..size_of_val(header), Vec::new()),
         (
@@ -317,6 +386,9 @@ fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
         references.get(first).is_some_and(|&at| at < range.end)
     };
     let mut ocaml = false;
+    let mut arrays = None;
+    // Sections that share no bytes hold no more text than the object has bytes.
+    let mut unread = data.len();
     // Header zero holds extended counts rather than describing file data.
     for (index, section) in sections.iter().enumerate().skip(1) {
         let Some((offset, size)) = section.file_range(LE) else {
@@ -334,11 +406,37 @@ fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
         let string = section.sh_type(LE) == elf::SHT_PROGBITS
             && flags & strings_only == strings_only
             && flags & mutable == 0
-            && section.sh_entsize(LE) == 1
+            && section.sh_entsize(LE).into() == 1
             && bytes.last() == Some(&0)
             && !relocated[index];
-        let strings = if string {
+        // `1` is the width of a character. Other sections with these flags
+        // hold constants of any type, which may only look like text.
+        let unmarked = referenced(&range)
+            && section.sh_type(LE) == elf::SHT_PROGBITS
+            && flags == elf::SHF_ALLOC.0
+            && section.sh_entsize(LE).into() == 0
+            && names
+                .get(section.sh_name(LE) as usize..)
+                .is_some_and(|name| name.starts_with(b".rodata.str1."))
+            && !relocated[index]
+            && {
+                unread = unread.checked_sub(bytes.len())?;
+                whole_strings(bytes)
+            };
+        let strings = if string || unmarked {
             vec![range.clone()]
+        } else if referenced(&range) && is_constants(section) {
+            if arrays.is_none() {
+                arrays = Some(text_arrays(
+                    header,
+                    &sections,
+                    data,
+                    referenced,
+                    most,
+                    &mut unread,
+                )?);
+            }
+            arrays.as_mut()?.remove(&index)?
         } else if referenced(&range) {
             // The compiler writes a single data section, and reading one goes
             // through every symbol.
@@ -367,6 +465,149 @@ fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
     Some(strings)
 }
 
+/// Whether bytes are nothing but text strings that each end in NUL.
+fn whole_strings(bytes: &[u8]) -> bool {
+    bytes.last() == Some(&0) && bytes.split(|&b| b == 0).all(is_text)
+}
+
+fn is_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .is_ok_and(|text| text.chars().all(|c| c.is_whitespace() || !c.is_control()))
+}
+
+/// Whether a section holds read-only constants of any type and size.
+fn is_constants<S: SectionHeader<Endian = LE>>(section: &S) -> bool {
+    section.sh_type(LE) == elf::SHT_PROGBITS
+        && section.sh_flags(LE).0 == elf::SHF_ALLOC.0
+        && section.sh_entsize(LE).into() == 0
+}
+
+/// How many bytes a relocation in an object writes at most. The types with four
+/// are the ones in tables of numbers, such as a `switch` statement's, which can
+/// end where an array starts. No other type writes more than eight.
+fn written(machine: elf::Machine, kind: elf::RelocationType) -> usize {
+    match (machine, kind) {
+        (elf::EM_386, elf::R_386_32 | elf::R_386_PC32 | elf::R_386_GOTOFF)
+        | (
+            elf::EM_X86_64,
+            elf::R_X86_64_32 | elf::R_X86_64_32S | elf::R_X86_64_PC32 | elf::R_X86_64_PLT32,
+        )
+        | (elf::EM_AARCH64, elf::R_AARCH64_ABS32 | elf::R_AARCH64_PREL32) => 4,
+        _ => 8,
+    }
+}
+
+// The character arrays with a store reference in the sections of constants, by
+// section and sorted by start. The array is all the bytes of an object symbol:
+// text that may end in NULs, but need not. No other symbol may share some of
+// its bytes, and no relocation may write to them. The names Clang gives to the
+// first value of a local array are refused, because code only ever copies such
+// an array, often in parts that hold some of its text themselves. This reads the symbols and
+// relocations once for all sections, and takes what it reads from `unread`.
+fn text_arrays<H: FileHeader<Endian = LE>>(
+    header: &H,
+    sections: &SectionTable<'_, H>,
+    data: &[u8],
+    referenced: impl Fn(&Range<usize>) -> bool,
+    most: usize,
+    unread: &mut usize,
+) -> Option<BTreeMap<usize, Vec<Range<usize>>>> {
+    let machine = header.e_machine(LE);
+    let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
+    // The section, file range and type of a symbol that names some bytes of a
+    // section of constants, or `Some(None)` for any other symbol. A symbol
+    // whose section, or range in a section of constants, is invalid could share
+    // bytes with an array, so it refuses the object.
+    let named = |at, symbol: &H::Sym| {
+        let Some(SectionIndex(index)) = symbols.symbol_section(LE, symbol, at).ok()? else {
+            return Some(None);
+        };
+        let section = sections.section(SectionIndex(index)).ok()?;
+        let size: u64 = symbol.st_size(LE).into();
+        if size == 0 || !is_constants(section) {
+            return Some(None);
+        }
+        let (offset, len) = section.file_range(LE)?;
+        let start: u64 = symbol.st_value(LE).into();
+        let end = start.checked_add(size).filter(|&end| end <= len)?;
+        let at = |position| usize::try_from(offset.checked_add(position)?).ok();
+        let object = symbol.st_type() == elf::STT_OBJECT;
+        Some(Some((index, at(start)?..at(end)?, object)))
+    };
+    // The end of each array by section and start.
+    let mut arrays = BTreeMap::new();
+    for (at, symbol) in symbols.enumerate() {
+        if let Some((index, range, true)) = named(at, symbol)?
+            && referenced(&range)
+        {
+            let name = symbol.name(LE, symbols.strings()).ok()?;
+            *unread = unread.checked_sub(name.len())?;
+            (!name.starts_with(b".L__const.")).then_some(())?;
+            arrays.insert((index, range.start), range.end);
+            (arrays.len() <= most).then_some(())?;
+        }
+    }
+    // The last array of a section that starts before `end`, if it reaches past
+    // `start`. Arrays may not overlap, so no earlier one does either.
+    let shared = |index: usize, start: usize, end: usize| {
+        let (&(_, first), &last) = arrays.range((index, 0)..(index, end)).next_back()?;
+        (start < last).then_some(first..last)
+    };
+    // This also refuses arrays that overlap each other.
+    for (at, symbol) in symbols.enumerate() {
+        if let Some((index, range, object)) = named(at, symbol)?
+            && let Some(array) = shared(index, range.start, range.end)
+        {
+            (object && array == range).then_some(())?;
+        }
+    }
+    for section in sections.iter() {
+        let kind = section.sh_type(LE);
+        let index = section.sh_info(LE) as usize;
+        if !matches!(kind, elf::SHT_REL | elf::SHT_RELA | elf::SHT_CREL)
+            || arrays
+                .range((index, 0)..=(index, usize::MAX))
+                .next()
+                .is_none()
+        {
+            continue;
+        }
+        let size = usize::try_from(section.sh_size(LE).into()).ok()?;
+        *unread = unread.checked_sub(size)?;
+        let (base, _) = sections.section(SectionIndex(index)).ok()?.file_range(LE)?;
+        let apart = |at: u64, kind| {
+            let at = usize::try_from(base.checked_add(at)?).ok()?;
+            shared(index, at, at.checked_add(written(machine, kind))?)
+                .is_none()
+                .then_some(())
+        };
+        match kind {
+            elf::SHT_REL => {
+                let (entries, _) = section.rel(LE, data).ok()??;
+                entries
+                    .iter()
+                    .try_for_each(|e| apart(e.r_offset(LE).into(), e.r_type(LE)))?;
+            }
+            elf::SHT_RELA => {
+                let (entries, _) = section.rela(LE, data).ok()??;
+                entries
+                    .iter()
+                    .try_for_each(|e| apart(e.r_offset(LE).into(), e.r_type(LE, false)))?;
+            }
+            _ => return None,
+        }
+    }
+    let mut found: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+    for ((index, start), end) in arrays {
+        let bytes = data.get(start..end)?;
+        *unread = unread.checked_sub(bytes.len())?;
+        let last = bytes.iter().rposition(|&b| b != 0)?;
+        is_text(&bytes[..=last]).then_some(())?;
+        found.entry(index).or_default().push(start..end);
+    }
+    Some(found)
+}
+
 /// What a symbol marks in the data of an OCaml unit, in the order they occur at
 /// one address: a unit may start where another ends.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -387,9 +628,9 @@ const STRING: u64 = 252;
 // own. A string's last byte counts the zero bytes before it that pad the text
 // to a whole word. Only units with a store reference are read, and each of
 // them must read as a whole.
-fn ocaml_strings(
-    header: &elf::FileHeader64<LE>,
-    sections: &SectionTable<'_, elf::FileHeader64<LE>>,
+fn ocaml_strings<H: FileHeader<Endian = LE>>(
+    header: &H,
+    sections: &SectionTable<'_, H>,
     data: &[u8],
     index: usize,
     range: &Range<usize>,
@@ -397,7 +638,7 @@ fn ocaml_strings(
     most: usize,
 ) -> Option<Vec<Range<usize>>> {
     let section = sections.section(SectionIndex(index)).ok()?;
-    let align = section.sh_addralign(LE);
+    let align: u64 = section.sh_addralign(LE).into();
     (section.sh_type(LE) == elf::SHT_PROGBITS
         && section.sh_flags(LE).0 == elf::SHF_ALLOC.0 | elf::SHF_WRITE.0
         && align != 0
@@ -408,7 +649,8 @@ fn ocaml_strings(
     // Words the linker fills in, each eight bytes wide.
     let word = match header.e_machine(LE) {
         elf::EM_X86_64 => elf::R_X86_64_64,
-        _ => elf::R_AARCH64_ABS64,
+        elf::EM_AARCH64 => elf::R_AARCH64_ABS64,
+        _ => return None,
     };
     let mut filled = Vec::new();
     for section in sections.iter() {
@@ -420,7 +662,7 @@ fn ocaml_strings(
             elf::SHT_RELA => {
                 for entry in section.rela(LE, data).ok()??.0 {
                     (entry.r_type(LE, false) == word && filled.len() < most).then_some(())?;
-                    filled.push(usize::try_from(entry.r_offset.get(LE)).ok()?);
+                    filled.push(usize::try_from(entry.r_offset(LE).into()).ok()?);
                 }
             }
             _ => {}
@@ -458,7 +700,11 @@ fn ocaml_strings(
             && let Some(unit) = unit.strip_suffix(b"__").or(unit.strip_suffix(b"."))
         {
             (marks.len() < most).then_some(())?;
-            marks.push((usize::try_from(symbol.st_value(LE)).ok()?, mark, unit));
+            marks.push((
+                usize::try_from(symbol.st_value(LE).into()).ok()?,
+                mark,
+                unit,
+            ));
         }
     }
     marks.sort_unstable();

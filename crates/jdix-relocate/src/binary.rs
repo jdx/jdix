@@ -188,6 +188,11 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
     }
+    if archive::is_object(bytes) {
+        let changed = archive::rewrite_object(bytes, paths)?;
+        report.elf_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     if let Some(format) = ocaml::format(bytes) {
         let changed = ocaml::rewrite(bytes, format, |string| paths.rewrite(string))?;
         report.ocaml_files_changed += usize::from(changed);
@@ -202,7 +207,9 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.phar_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
-    let text = !bytes.starts_with(b"\x7fELF") && !is_macho(bytes) && is_relocatable_text(bytes);
+    let text = !bytes.starts_with(b"\x7fELF")
+        && !is_macho(bytes)
+        && (is_relocatable_text(bytes) || is_nul_list(bytes));
     let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
     if !paths.rewrite(bytes)? && !split {
         return Ok(Rewritten::UNCHANGED);
@@ -225,6 +232,25 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         ));
     }
     Ok(Rewritten::changed(true))
+}
+
+/// Whether `bytes` is a list of strings with a NUL after each, as
+/// `printf '%s\0'` and `find -print0` write, for example for bubblewrap's
+/// `--args`. Every string is non-empty UTF-8 without control characters, and a
+/// store reference is a whole string. No format with a signature, a small
+/// integer or padding fits: those have control characters or two NULs in a row.
+fn is_nul_list(bytes: &[u8]) -> bool {
+    let list = bytes
+        .strip_suffix(b"\0")
+        .and_then(|list| std::str::from_utf8(list).ok());
+    list.is_some_and(|list| {
+        list.split('\0').all(|string| {
+            !string.is_empty()
+                && !string.contains(char::is_control)
+                && paths::next_reference(string.as_bytes(), 0)
+                    .is_none_or(|found| found == (0..string.len()))
+        })
+    })
 }
 
 /// Whether `bytes` is NUL-free UTF-8 text, or NUL-free non-UTF-8 data (such as
@@ -869,6 +895,10 @@ fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
     // 32-bit x86 programs and libraries, as in nixpkgs' pkgsi686Linux.
     if !header.is_class_64() && header.e_machine(endian) != elf::EM_386 {
         return Err(unsupported("32-bit ELF for a machine other than x86"));
+    }
+    // Only [archive::rewrite_object] checks these, and it needs all the bytes.
+    if header.e_type(endian) == elf::ET_REL {
+        return Err(unsupported("unsupported ELF relocatable object"));
     }
     let count = match header.e_phnum(endian) {
         // Section header zero holds a count this field cannot.

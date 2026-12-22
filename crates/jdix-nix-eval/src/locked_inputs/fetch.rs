@@ -1,4 +1,4 @@
-use super::source::{component, sha256_sri};
+use super::source::{component, sha256_sri, subdirectory};
 use super::{Error, Forge, at_node, wire};
 use std::collections::BTreeMap;
 
@@ -96,6 +96,29 @@ impl FetchPin {
             && super::source::revision(rev)
             && !rev.bytes().all(|b| b == b'0'))
         .then_some(())
+    }
+
+    /// Whether [Self::shallow_request] refuses an HTTPS URL for its host. A
+    /// request with credentials, an invalid revision or hash or an overlong
+    /// URL has another reason. Only selects an error message.
+    pub(crate) fn unsupported_git_host(url: &str, rev: &str, hash: Option<&str>) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        if url.len() > 4096
+            || rest.contains('@')
+            || !super::source::revision(rev)
+            || rev.bytes().all(|b| b == b'0')
+            || hash.is_some_and(|h| !sha256_sri(h))
+        {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.split(':').next().unwrap_or_default();
+        !host.is_empty()
+            && !["github.com", "gitlab.com", "codeberg.org", "git.sr.ht"]
+                .iter()
+                .any(|known| host.eq_ignore_ascii_case(known))
     }
 }
 
@@ -196,7 +219,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     if !sha256_sri(nar_hash)
         || attrs
             .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+            .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory))
         || ["lastModified", "revCount"]
             .iter()
             .any(|key| attrs.get(*key).is_some_and(|v| !v.is_u64()))
@@ -293,7 +316,7 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
         || attrs.get("ref").is_some_and(|r| !r.is_string())
         || attrs
             .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+            .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory))
         // Nix rejects a shallow fetch whose result lacks a locked revCount.
         || (shallow && rev_count.is_some())
     {
