@@ -392,6 +392,51 @@ fn a_github_ref_that_spells_the_locked_revision_stays_distinct_from_a_revision()
         }
     }
 
+    // A directory is separate from the ref, in either order.
+    let sub = |key: &str| {
+        let mut lock = pinned(key, REV);
+        for kind in ["original", "locked"] {
+            lock["nodes"]["helpers_2"][kind]["dir"] = json!("sub");
+        }
+        lock.to_string()
+    };
+    let with_dir = |source: &str| source.replace(" };", r#" dir = "sub"; };"#);
+    let as_ref_dir = [
+        url(format!("?ref={REV}&dir=sub")),
+        url(format!("?dir=sub&ref={REV}")),
+        with_dir(&as_ref[1]),
+    ];
+    let as_rev_dir = [url(format!("/{REV}?dir=sub")), with_dir(&as_rev[2])];
+    for (key, right, wrong) in [
+        ("ref", &as_ref_dir[..], &as_rev_dir[..]),
+        ("rev", &as_rev_dir[..], &as_ref_dir[..]),
+    ] {
+        let raw = sub(key);
+        for source in right {
+            assert_eq!(
+                reconcile(source, &raw).unwrap(),
+                resolve(&raw).unwrap(),
+                "{source}"
+            );
+            assert!(reconcile(source, &pinned(key, REV).to_string()).is_err());
+        }
+        for source in wrong.iter().chain(&as_ref).chain(&as_rev).chain([
+            &url("?dir=sub".into()),
+            &url(format!("?ref={REV}&dir=other")),
+            &url(format!("?dir=other&ref={REV}")),
+            &url(format!("?dir=sub&ref={}", &REV[..12])),
+            &url(format!("?dir=sub&ref={REV}&dir=sub")),
+            &url(format!("?dir=sub&ref={REV}&ref={REV}")),
+            &url(format!("?dir=sub&dir=sub&ref={REV}")),
+        ]) {
+            assert_eq!(
+                reconcile(source, &raw),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{source}"
+            );
+        }
+    }
+
     // The ref must be the very commit that the lock pins.
     let other = REV.chars().rev().collect::<String>();
     assert_ne!(other, REV);

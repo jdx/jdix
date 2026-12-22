@@ -858,13 +858,15 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         // Nix reads `/FULL_REV` as a revision, so only `?ref=FULL_REV` is
         // the declaration of a ref that spells the locked commit.
         if revision(name) {
-            if source.dir.is_some() {
-                return Err(Error::UnsupportedSource(id.into()));
-            }
             url.push_str("?ref=");
-        } else {
-            url.push('/');
+            url.push_str(name);
+            if let Some(dir) = &source.dir {
+                url.push_str("&dir=");
+                url.push_str(dir);
+            }
+            return Ok(url);
         }
+        url.push('/');
         url.push_str(name);
     } else if original.contains_key("rev") {
         url.push('/');

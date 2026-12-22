@@ -43,6 +43,7 @@ pub(super) fn direct_matches(
         }
         return Ok(declared == url
             || github_pin_query(declared, url)
+            || github_ref_directory(declared, url)
             || sourcehut_pin_query(declared, url));
     }
     forge_fields_match(declaration, original)
@@ -102,6 +103,22 @@ fn github_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
+}
+
+// The canonical URL of a ref that spells a full revision keeps it in the
+// query. With a directory, the two options can be in either order.
+fn github_ref_directory(declared: &str, canonical: &str) -> bool {
+    let options = |url: &str| {
+        let (base, query) = url.strip_prefix("github:")?.split_once('?')?;
+        let (first, second) = query.split_once('&')?;
+        Some([base, first, second].map(str::to_owned))
+    };
+    let (Some([base, dir, name]), Some([path, first, second])) =
+        (options(declared), options(canonical))
+    else {
+        return false;
+    };
+    (base, name, dir) == (path, first, second)
 }
 
 fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
