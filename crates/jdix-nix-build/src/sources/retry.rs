@@ -36,9 +36,13 @@ pub(crate) fn retry<R: Read>(
                 .iter()
                 .zip(&indexed)
                 .map(|((request, snapshot), archive)| {
-                    request
+                    let output = request
                         .bind_trusted(archive)
-                        .with_references(snapshot.references())
+                        .with_references(snapshot.references())?;
+                    match snapshot.closure() {
+                        Some(closure) => output.with_closure(closure),
+                        None => Ok(output),
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| FetchedSources::selection_error(installable, err))?;

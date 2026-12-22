@@ -1,7 +1,8 @@
 //! Verify the complete source NAR before selecting a flake subdirectory.
 //! A match authenticates bytes relative to a caller-trusted pin, not the
 //! lock or repository itself. Archive verification never reads the host filesystem.
-//! Local snapshots read only the selected source tree.
+//! Local snapshots read only the selected source tree. [ClosureFiles] reads
+//! installed objects that the caller verified.
 //!
 //! ```
 //! use jdix_store::source::VerifiedSource;
@@ -15,8 +16,10 @@
 mod directory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use directory::{nar_from_directory, nar_from_directory_with_empty_dirs};
+mod closure;
 mod large;
 mod tarball;
+pub use closure::{ClosureEntry, ClosureFiles, ClosureLocation, ClosureObject, ClosureVisit};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex, SourceReads, SourceTrace};

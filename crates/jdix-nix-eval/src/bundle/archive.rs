@@ -3,7 +3,7 @@ mod copies;
 use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::archive::MAX_MANIFEST;
 use crate::{Error, Result, parse};
-use jdix_store::source::{Contents, Entry, LargeSource};
+use jdix_store::source::{ClosureFiles, Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io::ErrorKind;
@@ -75,6 +75,8 @@ struct Archive<'a> {
     // used by `builtins.readFile` to attach `Opaque` string context.
     references: Option<&'a BTreeSet<String>>,
     reference_hashes: OnceCell<HashMap<[u8; 32], &'a str>>,
+    // The verified runtime closure of an imported derivation output.
+    closure: Option<&'a ClosureFiles>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
 }
@@ -155,14 +157,11 @@ impl<'a> Bundle<'a> {
         let archives = self.archive.as_ref()?;
         let archive = archives.trees.get(tree.0)?.get()?;
         let references = archive.references.filter(|refs| !refs.is_empty())?;
-        Some(archive.reference_hashes.get_or_init(|| {
-            references
-                .iter()
-                .filter_map(|path| {
-                    crate::verified::import::store_path_hash(path).map(|hash| (hash, path.as_str()))
-                })
-                .collect()
-        }))
+        Some(
+            archive
+                .reference_hashes
+                .get_or_init(|| crate::verified::import::reference_hashes(references)),
+        )
     }
 
     /// Whether this evaluation already read the imported output through
@@ -203,23 +202,54 @@ impl<'a> Bundle<'a> {
             .ok_or(Error::InvalidPackage(
                 "incorrect import from derivation path",
             ))?;
-        let mut read = archives.read_outputs.borrow_mut();
-        let nar_hash = archive.storage.source().nix_nar_hash();
-        if let Some(existing) = read.get(root) {
-            if existing != &nar_hash {
-                return Err(Error::InvalidPackage(
-                    "conflicting import from derivation output digest",
-                ));
-            }
-        } else {
-            read.insert(root.clone(), nar_hash);
-        }
+        self.record_output(root, &archive.storage.source().nix_nar_hash())?;
         archives.read_imports.borrow_mut().insert(tree);
         Ok(Some((tree, rest)))
     }
 
-    /// Each imported output path read during evaluation, mapped to the
-    /// verified `sha256:<base32>` NAR digest of the archive evaluation read.
+    /// Record that the evaluation depends on the contents of an output.
+    pub(crate) fn record_output(&self, path: &str, nar_hash: &str) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let mut read = archives.read_outputs.borrow_mut();
+        match read.get(path) {
+            Some(existing) if existing != nar_hash => Err(Error::InvalidPackage(
+                "conflicting import from derivation output digest",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                read.insert(path.into(), nar_hash.into());
+                Ok(())
+            }
+        }
+    }
+
+    /// The closure of an imported output, with the output's store path.
+    pub(crate) fn imported_closure(&self, tree: TreeId) -> Option<(&'a ClosureFiles, &str)> {
+        let archive = self.archive.as_ref()?.trees.get(tree.0)?.get()?;
+        Some((archive.closure?, archive.root.as_str()))
+    }
+
+    /// The closure that holds this store path, of an imported output that
+    /// this evaluation already read.
+    pub(crate) fn read_closure(&self, store_path: &str) -> Option<&'a ClosureFiles> {
+        let archives = self.archive.as_ref()?;
+        archives.read_imports.borrow().iter().find_map(|tree| {
+            let files = archives.trees.get(tree.0)?.get()?.closure?;
+            files.object(store_path).map(|_| files)
+        })
+    }
+
+    /// Spend the source text budget on a file outside the archives.
+    pub(crate) fn charge_file(&self, len: usize) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let left = archives.bytes.get().checked_sub(len).ok_or(Error::Limit)?;
+        archives.bytes.set(left);
+        Ok(())
+    }
+
+    /// Each imported output path read during evaluation, and each object of
+    /// its closure that was consulted, mapped to the verified
+    /// `sha256:<base32>` NAR digest.
     pub(crate) fn take_read_outputs(&self) -> Result<BTreeMap<String, String>> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         Ok(archives.read_outputs.take())
@@ -290,6 +320,7 @@ impl<'a> Bundle<'a> {
                 filtered: None,
                 references: None,
                 reference_hashes: OnceCell::new(),
+                closure: None,
                 source: trees.len(),
                 storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
@@ -313,6 +344,7 @@ impl<'a> Bundle<'a> {
                 filtered: None,
                 references: output.references,
                 reference_hashes: OnceCell::new(),
+                closure: output.closure,
                 source: index,
                 storage: Storage::Input(output.archive),
                 root: output.path.to_owned(),

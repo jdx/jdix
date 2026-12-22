@@ -941,3 +941,213 @@ fn read_file_on_imported_output_attaches_only_verified_present_references_as_opa
     assert!(!resolved.closure.sources.contains(unused));
     assert!(!resolved.closure.sources.contains(unverified));
 }
+
+#[cfg(unix)]
+mod closure {
+    use super::*;
+    use jdix_store::source::{ClosureFiles, ClosureObject, SourceSnapshot};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    const MID: &str = "/nix/store/00000000000000000000000000000001-mid";
+    const LOW: &str = "/nix/store/00000000000000000000000000000002-low";
+    const OTHER: &str = "/nix/store/00000000000000000000000000000003-other";
+
+    // The output `top` links into `mid`, whose files mention `low`.
+    const TOP: &str = r#"let
+        top = derivation { name = "top"; system = "x86_64-linux"; builder = "/never"; };
+        read = builtins.readFile "${top}/members";
+        members = builtins.filter builtins.isString (builtins.split "\n" read);
+        mid = builtins.elemAt members 0;
+        low = builtins.elemAt members 1;
+        paths = builtins.mapAttrs (_: value: value.path or false);
+        context = value: paths (builtins.getContext value);
+      in assert EXPR;
+        derivation { name = "done"; system = "x86_64-linux"; builder = "/never"; }"#;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        top: SourceSnapshot,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let [top, mid, low] = ["top", "mid", "low"].map(|name| dir.path().join(name));
+            for path in [&top, &mid.join("lib/inner"), &low] {
+                fs::create_dir_all(path).unwrap();
+            }
+            fs::write(top.join("members"), format!("{MID}\n{LOW}\n")).unwrap();
+            fs::write(low.join("data"), "data").unwrap();
+            fs::write(low.join("ld.so"), "loader").unwrap();
+            fs::write(mid.join("loader"), format!("{LOW}/ld.so")).unwrap();
+            fs::write(mid.join("two"), format!("{MID} {LOW} {OTHER}")).unwrap();
+            for (target, link) in [
+                (format!("{MID}/loader"), top.join("loader")),
+                (format!("{MID}/lib"), top.join("lib")),
+                (format!("{MID}/tolow/data"), top.join("chain")),
+                (format!("{MID}/none"), top.join("dangling")),
+                (format!("{OTHER}/file"), top.join("other")),
+                ("/etc/hostname".into(), top.join("etc")),
+                (LOW.into(), mid.join("tolow")),
+            ] {
+                symlink(target, link).unwrap();
+            }
+            let top = SourceSnapshot::capture_output(&top).unwrap();
+            Self { dir, top }
+        }
+
+        fn files(&self, path: &str) -> ClosureFiles {
+            let archive = self.top.index().unwrap();
+            ClosureFiles::new(
+                [
+                    (path, "top", archive.nix_nar_hash(), vec![MID, LOW]),
+                    (MID, "mid", hash('1'), vec![MID, LOW]),
+                    (LOW, "low", hash('2'), vec![]),
+                ]
+                .map(|(store_path, name, nar_hash, references)| {
+                    let object = ClosureObject {
+                        path: self.dir.path().join(name),
+                        nar_hash,
+                        references: references.into_iter().map(Into::into).collect(),
+                    };
+                    (store_path.into(), object)
+                })
+                .into(),
+            )
+        }
+    }
+
+    fn hash(digit: char) -> String {
+        format!("sha256:{}", String::from(digit).repeat(52))
+    }
+
+    fn evaluate(assertion: &str) -> Result<BTreeMap<String, String>, Error> {
+        let fixture = Fixture::new();
+        let expression = TOP.replace("EXPR", assertion);
+        let EvaluationStep::NeedsOutput { producer, .. } = with_imports(&expression, &[])? else {
+            panic!("expected a demand for the output: {assertion}");
+        };
+        let path = &producer.outputs()["out"];
+        let files = fixture.files(path);
+        let references = BTreeSet::from([MID.to_owned(), LOW.to_owned()]);
+        let archive = fixture.top.index().unwrap();
+        let imported = ImportedOutput::from_trusted_output(&producer, path, &archive)
+            .unwrap()
+            .with_references(&references)
+            .unwrap()
+            .with_closure(&files)
+            .unwrap();
+        match with_imports(&expression, &[imported])? {
+            EvaluationStep::Resolved(resolved) => {
+                let mut read = resolved.closure.imported_outputs;
+                assert!(read.remove(path).is_some());
+                Ok(read)
+            }
+            EvaluationStep::NeedsOutput { .. } => panic!("repeated demand: {assertion}"),
+        }
+    }
+
+    #[test]
+    fn links_out_of_an_imported_output_read_the_object_they_name() {
+        // Black-box answers of Nix 2.36.0. The text's context comes from the
+        // object that holds the file.
+        for assertion in [
+            r#"builtins.readFile "${top}/loader" == "/nix/store/00000000000000000000000000000002-low/ld.so""#,
+            r#"context (builtins.readFile "${top}/loader") == { ${low} = true; }"#,
+            r#"builtins.readFile "${top}/chain" == "data""#,
+            r#"!builtins.hasContext (builtins.readFile "${top}/chain")"#,
+            r#"builtins.hashFile "sha256" "${top}/chain" == builtins.hashString "sha256" "data""#,
+            r#"builtins.readFileType "${top}/loader" == "symlink""#,
+            r#"builtins.readDir "${top}/lib" == { inner = "directory"; }"#,
+            r#"map (p: builtins.pathExists "${top}/${p}") [ "loader" "lib" "lib/inner" "lib/none" "dangling" ]
+                == [ true true true false true ]"#,
+        ] {
+            evaluate(assertion).unwrap_or_else(|error| panic!("{assertion}: {error}"));
+        }
+        assert_eq!(
+            evaluate(r#"builtins.readFile "${top}/chain" == "data""#).unwrap(),
+            BTreeMap::from([(MID.into(), hash('1')), (LOW.into(), hash('2'))])
+        );
+        for refused in [
+            r#"builtins.readFile "${top}/etc" == """#,
+            r#"builtins.readFile "${top}/other" == """#,
+            r#"builtins.readFile "${top}/dangling" == """#,
+            r#"builtins.readFile "${top}/lib" == """#,
+            r#"builtins.readFileType "${top}/lib/inner" == """#,
+        ] {
+            assert!(evaluate(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_read_output_makes_its_closure_readable_by_path() {
+        for assertion in [
+            // The shape of a filter over closureInfo's store-paths.
+            r#"builtins.filter (p: p != "" && builtins.pathExists (p + "/lib")
+                && builtins.readFileType (p + "/lib") == "directory") members == [ mid ]"#,
+            r#"!builtins.hasContext mid"#,
+            r#"builtins.readFile (low + "/data") == "data""#,
+            r#"builtins.readFile (mid + "/tolow/data") == "data""#,
+            r#"builtins.readFile (mid + "/none/../tolow//./data") == "data""#,
+            r#"builtins.readDir mid == { lib = "directory"; loader = "regular"; tolow = "symlink"; two = "regular"; }"#,
+            r#"context (builtins.readFile (mid + "/two")) == { ${mid} = true; ${low} = true; }"#,
+            r#"map (p: builtins.pathExists (mid + p)) [ "" "/" "/lib/" "/lib/inner" "/loader/" "/loader/x" "/none" "/tolow/" "/tolow/none" ]
+                == [ true true true true false false false true false ]"#,
+            r#"builtins.pathExists (builtins.readFile (mid + "/loader"))"#,
+        ] {
+            evaluate(assertion).unwrap_or_else(|error| panic!("{assertion}: {error}"));
+        }
+        assert_eq!(
+            evaluate(r#"builtins.pathExists (low + "/data")"#).unwrap(),
+            BTreeMap::from([(LOW.into(), hash('2'))])
+        );
+        for refused in [
+            r#"builtins.pathExists "/nix/store/00000000000000000000000000000003-other""#,
+            r#"builtins.readFile (mid + "/none") == """#,
+            r#"builtins.readFile (mid + "/lib") == """#,
+            r#"builtins.readFileType (mid + "/tolow/data") == "regular""#,
+        ] {
+            assert!(
+                evaluate(&format!(r#"mid != "" && {refused}"#)).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn closure_paths_stay_unreadable_before_their_output_is_read() {
+        // Nothing has read `top` when the literal path is checked, so the
+        // demand for it never comes.
+        let expression = TOP.replace("EXPR", &format!(r#"builtins.pathExists "{MID}""#));
+        assert_eq!(
+            with_imports(&expression, &[]).unwrap_err().root(),
+            &Error::Unsupported("pathExists on a store path string")
+        );
+    }
+
+    #[test]
+    fn a_closure_must_hold_the_output_that_was_verified() {
+        let fixture = Fixture::new();
+        let expression = TOP.replace("EXPR", r#"read != """#);
+        let EvaluationStep::NeedsOutput { producer, .. } = with_imports(&expression, &[]).unwrap()
+        else {
+            panic!("expected a demand for the output");
+        };
+        let path = &producer.outputs()["out"];
+        let archive = fixture.top.index().unwrap();
+        let bind = |files: &ClosureFiles| {
+            ImportedOutput::from_trusted_output(&producer, path, &archive)
+                .unwrap()
+                .with_closure(files)
+                .map(|_| ())
+        };
+        assert_eq!(bind(&fixture.files(path)), Ok(()));
+        let missing = Err(Error::InvalidPackage(
+            "import from derivation closure lacks its output",
+        ));
+        assert_eq!(bind(&ClosureFiles::default()), missing);
+        assert_eq!(bind(&fixture.files(OTHER)), missing);
+    }
+}

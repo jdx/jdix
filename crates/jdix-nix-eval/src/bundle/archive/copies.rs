@@ -190,6 +190,7 @@ impl<'a> Archives<'a> {
                 filtered,
                 references: None,
                 reference_hashes: OnceCell::new(),
+                closure: None,
                 paths: RefCell::default(),
             })
             .map_err(|_| Error::Capacity)

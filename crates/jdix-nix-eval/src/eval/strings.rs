@@ -451,7 +451,7 @@ impl<'a> Eval<'a> {
             "hashFile algorithm",
         )?;
         let bytes = self.source_bytes(value, depth, "hashFile requires a source path")?;
-        Ok(Head::String(digest(bytes).into()))
+        Ok(Head::String(digest(&bytes).into()))
     }
 
     #[cfg(feature = "verified-sources")]

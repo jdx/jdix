@@ -1,6 +1,7 @@
 use super::{Env, Eval, Fields, Frame, Head, Id, Thunk, validate};
 use crate::bundle::{Bundle, TreeId};
 use crate::{Error, Result};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -8,6 +9,19 @@ pub(super) struct Imports<'a> {
     pub(super) bundle: &'a Bundle<'a>,
     globals: Env<'a>,
     modules: BTreeMap<(TreeId, &'a str), Id>,
+}
+
+struct SourceFile<'b> {
+    bytes: Cow<'b, [u8]>,
+    #[cfg(feature = "verified-sources")]
+    references: References,
+}
+
+// Where to find the store paths that can become the text's string context.
+#[cfg(feature = "verified-sources")]
+enum References {
+    Tree(TreeId),
+    Object(std::collections::BTreeSet<String>),
 }
 
 impl<'a> Imports<'a> {
@@ -80,33 +94,48 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let (tree, bytes) =
-            self.source_bytes_in_tree(arg, depth, "readFile requires a source path")?;
+        let SourceFile {
+            bytes,
+            #[cfg(feature = "verified-sources")]
+            references,
+        } = self.source_file(arg, depth, "readFile requires a source path")?;
         let text =
-            std::str::from_utf8(bytes).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
+            std::str::from_utf8(&bytes).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
         if text.contains('\0') {
             return Err(Error::Unsupported("NUL in readFile"));
         }
         let text: Rc<str> = text.into();
+        drop(bytes);
         #[cfg(feature = "verified-sources")]
         {
-            let context = self.read_file_context(tree, &text)?;
+            let context = self.read_file_context(references, &text)?;
             Ok(super::context::contextual(text, context))
         }
         #[cfg(not(feature = "verified-sources"))]
-        {
-            let _ = tree;
-            Ok(Head::String(text.into()))
-        }
+        Ok(Head::String(text.into()))
     }
 
     #[cfg(feature = "verified-sources")]
-    fn read_file_context(&mut self, tree: TreeId, text: &str) -> Result<super::context::Context> {
+    fn read_file_context(
+        &mut self,
+        references: References,
+        text: &str,
+    ) -> Result<super::context::Context> {
+        let none = super::context::Context::new();
         let Some(bundle) = self.imports.as_ref().map(|imports| imports.bundle) else {
-            return Ok(super::context::Context::new());
+            return Ok(none);
         };
-        let Some(by_hash) = bundle.archive_references(tree) else {
-            return Ok(super::context::Context::new());
+        let (object, hashes);
+        let by_hash = match references {
+            References::Tree(tree) => match bundle.archive_references(tree) {
+                Some(by_hash) => by_hash,
+                None => return Ok(none),
+            },
+            References::Object(references) => {
+                object = references;
+                hashes = crate::verified::import::reference_hashes(&object);
+                &hashes
+            }
         };
         let bytes = text.as_bytes();
         self.charge(by_hash.len() * 64 + bytes.len())?;
@@ -125,7 +154,7 @@ impl<'a> Eval<'a> {
                 }
             }
         }
-        let mut context = super::context::Context::new();
+        let mut context = none;
         for path in found {
             self.charge_insert(path, context.len())?;
             context.dependencies(path.into()).path = true;
@@ -138,16 +167,16 @@ impl<'a> Eval<'a> {
         arg: Id,
         depth: usize,
         invalid: &'static str,
-    ) -> Result<&[u8]> {
-        Ok(self.source_bytes_in_tree(arg, depth, invalid)?.1)
+    ) -> Result<Cow<'_, [u8]>> {
+        Ok(self.source_file(arg, depth, invalid)?.bytes)
     }
 
-    fn source_bytes_in_tree(
+    fn source_file(
         &mut self,
         arg: Id,
         depth: usize,
         invalid: &'static str,
-    ) -> Result<(TreeId, &[u8])> {
+    ) -> Result<SourceFile<'_>> {
         let (tree, path) = match self.force(arg, depth)? {
             Head::Path(literal) => literal.target(),
             Head::RawPath(tree, path) => (tree, path.to_string()),
@@ -156,9 +185,19 @@ impl<'a> Eval<'a> {
                 self.lexical_source_path(&text)?.target()
             }
             #[cfg(feature = "verified-sources")]
-            value => match self.archive_string_path(value, depth)? {
+            value => match self.archive_string_path(value.clone(), depth)? {
                 Some(literal) => literal.target(),
-                None => return Err(Error::Unsupported(invalid)),
+                None => {
+                    let text = match &value {
+                        Head::String(text) => &**text,
+                        Head::ContextString(text, context) if context.names_only_paths() => text,
+                        _ => return Err(Error::Unsupported(invalid)),
+                    };
+                    let Some(at) = self.closure_text(text)? else {
+                        return Err(Error::Unsupported(invalid));
+                    };
+                    return self.closure_file(&at);
+                }
             },
             #[cfg(not(feature = "verified-sources"))]
             _ => return Err(Error::Unsupported(invalid)),
@@ -171,9 +210,20 @@ impl<'a> Eval<'a> {
             &path,
             #[cfg(feature = "verified-sources")]
             |source| self.index_manifest(source),
-        )?;
+        );
+        #[cfg(feature = "verified-sources")]
+        if matches!(bytes, Err(Error::InvalidSourcePath))
+            && let Some(at) = self.closure_link(tree, &path)
+        {
+            return self.closure_file(&at);
+        }
+        let bytes = bytes?;
         self.charge(bytes.len())?;
-        Ok((tree, bytes))
+        Ok(SourceFile {
+            bytes: bytes.into(),
+            #[cfg(feature = "verified-sources")]
+            references: References::Tree(tree),
+        })
     }
 
     #[cfg(feature = "verified-sources")]
@@ -217,6 +267,8 @@ impl<'a> Eval<'a> {
     }
 }
 
+#[cfg(feature = "verified-sources")]
+mod closure;
 #[cfg(feature = "verified-sources")]
 mod directory;
 #[cfg(feature = "verified-sources")]
