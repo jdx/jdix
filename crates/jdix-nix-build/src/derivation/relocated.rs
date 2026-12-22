@@ -1,4 +1,4 @@
-use super::{Derivation, Document, relocate, rewrite, validate_staged};
+use super::{Derivation, Document, relocate, relocate_env, rewrite, validate_staged};
 use crate::{BuildError, BuildPlan, BuiltOutput, Input, StagedInput, output};
 use BuildError::{Invalid, Unsupported};
 use sha2::{Digest, Sha256};
@@ -58,7 +58,7 @@ impl RelocatedBuildGraph {
             return Err(Invalid(format!("unknown graph root {root}")));
         }
         let bindings = validate_staged(store, staged)?;
-        let mut names: BTreeSet<_> = bindings.paths.into_keys().collect();
+        let mut names: BTreeSet<_> = bindings.paths.keys().copied().collect();
         let mut leaves = BTreeMap::new();
         for item in staged {
             if matches!(&item.input, Input::Output { drv, .. } if drvs.contains_key(drv))
@@ -67,8 +67,13 @@ impl RelocatedBuildGraph {
                 return Err(Invalid(format!("ambiguous binding for {:?}", item.input)));
             }
         }
+        // The private path of an output depends on digests of its inputs, so it
+        // is unknown before the build. NUL cannot occur in a name or a staged
+        // path, so this stand-in never looks like other text.
+        let mut unbuilt = BTreeMap::new();
         for (name, drv) in &drvs {
             let out = drv.validate_without_build_files(name)?;
+            unbuilt.insert(out, format!("\0{out}\0"));
             if !names.insert(out) {
                 return Err(Invalid(format!("ambiguous output {out}")));
             }
@@ -99,27 +104,30 @@ impl RelocatedBuildGraph {
             let edges = drv.inputs.required()?;
             let mut paths = BTreeMap::new();
             for input in edges.iter().rev() {
-                let object = if let Some(leaf) = leaves.get(input) {
+                let (object, path) = if let Some(leaf) = leaves.get(input) {
                     used.insert(input.clone());
-                    &leaf.store_name
+                    let object = leaf.store_name.as_str();
+                    (object, bindings.paths[object])
                 } else if let Input::Output { drv, output } = input
                     && let Some(child) = drvs.get(drv)
                     && output == "out"
                 {
                     pending.push((drv.clone(), false));
-                    &child.outputs["out"].path
+                    let object = child.outputs["out"].path.as_str();
+                    (object, unbuilt[object].as_str())
                 } else {
                     return Err(Invalid(format!("missing graph input {input:?}")));
                 };
-                paths.insert(object.as_str(), "");
+                paths.insert(object, path);
             }
             // Check even the last consumer's literal references before
-            // starting work. Actual private paths depend on child digests.
+            // starting work. Names that are equal here are equal in the build.
             rewrite(&drv.builder, &paths)?;
-            let out = &drv.outputs["out"].path;
-            paths.insert(out, "");
-            for value in drv.env.values().chain(&drv.args) {
-                relocate(value, out, &paths)?;
+            let out = drv.outputs["out"].path.as_str();
+            paths.insert(out, &unbuilt[out]);
+            relocate_env(&drv.env, out, &paths)?;
+            for arg in &drv.args {
+                relocate(arg, out, &paths)?;
             }
         }
         if order.len() != drvs.len() || used.len() != leaves.len() {

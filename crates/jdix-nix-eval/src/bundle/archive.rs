@@ -37,17 +37,33 @@ pub(super) struct Archives<'a> {
     canonical: RefCell<BTreeMap<(TreeId, Rc<str>), usize>>,
     bytes: Cell<usize>,
     // Only a verified closure can spend this allowance. The ordinary file
-    // and path counters apply even to this one oversized import.
-    large: Option<LargeImport>,
+    // and path counters apply even to these few oversized imports.
+    large: Option<LargeImports>,
     // Lookup paths cached across all trees, including directories.
     cached: Cell<usize>,
     path_limit: usize,
 }
 
-struct LargeImport {
+struct LargeImports {
     module_bytes: usize,
+    modules: [LargeImport; parse::large::MAX_MODULES],
+}
+
+#[derive(Default)]
+struct LargeImport {
     slot: OnceCell<usize>,
     charged_as_text: Cell<bool>,
+}
+
+impl LargeImports {
+    fn find(&self, slot: usize) -> Option<&LargeImport> {
+        self.modules.iter().find(|m| m.slot.get() == Some(&slot))
+    }
+
+    fn unused(&self) -> Result<&LargeImport> {
+        let mut modules = self.modules.iter();
+        modules.find(|m| m.slot.get().is_none()).ok_or(Error::Limit)
+    }
 }
 
 #[derive(Clone)]
@@ -73,7 +89,7 @@ struct Archive<'a> {
     root: String,
     copied: Cell<bool>,
     // A read-only view of a filtered copy. Ordinary copies never share
-    // its slot, since the view cannot copy its subdirectories.
+    // its slot, since the view keeps no archive bytes for its directories.
     filtered: Option<Rc<crate::eval::FilteredCopy>>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
@@ -344,10 +360,9 @@ impl<'a> Bundle<'a> {
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
-                    large: limits.large_set.then(|| LargeImport {
+                    large: limits.large_set.then(|| LargeImports {
                         module_bytes: limits.module_bytes,
-                        slot: OnceCell::new(),
-                        charged_as_text: Cell::new(false),
+                        modules: Default::default(),
                     }),
                     cached: Cell::new(0),
                     path_limit: limits.paths,
@@ -498,16 +513,17 @@ impl<'a> Archives<'a> {
         if let Some(large) = &self.large
             && file.bytes.len() > large.module_bytes
         {
+            let module = large.find(i);
             if import {
-                // A readFile may already have charged this file as ordinary text.
-                if *large.slot.get_or_init(|| {
-                    large.charged_as_text.set(true);
-                    i
-                }) != i
-                {
-                    return Err(Error::Limit);
+                if module.is_none() {
+                    // A readFile already charged this file as ordinary text.
+                    let module = large.unused()?;
+                    module.slot.set(i).map_err(|_| Error::Limit)?;
+                    module.charged_as_text.set(true);
                 }
-            } else if large.slot.get() == Some(&i) && !large.charged_as_text.get() {
+            } else if let Some(module) = module
+                && !module.charged_as_text.get()
+            {
                 // Importing first must not raise the ordinary readFile budget.
                 self.bytes.set(
                     self.bytes
@@ -515,7 +531,7 @@ impl<'a> Archives<'a> {
                         .checked_sub(file.bytes.len())
                         .ok_or(Error::Limit)?,
                 );
-                large.charged_as_text.set(true);
+                module.charged_as_text.set(true);
             }
         }
         Ok(Some((name.as_ref(), file)))
@@ -545,9 +561,11 @@ impl<'a> Archives<'a> {
         let overflow = self
             .large
             .as_ref()
-            .filter(|large| import && contents.len() > large.module_bytes);
-        let debit = if let Some(large) = overflow {
-            if contents.len() > parse::large::MAX_BYTES || large.slot.get().is_some() {
+            .filter(|large| import && contents.len() > large.module_bytes)
+            .map(LargeImports::unused)
+            .transpose()?;
+        let debit = if overflow.is_some() {
+            if contents.len() > parse::large::MAX_BYTES {
                 return Err(Error::Limit);
             }
             0
@@ -568,8 +586,8 @@ impl<'a> Archives<'a> {
             self.bytes
                 .set(self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?);
         }
-        if let Some(large) = overflow {
-            large.slot.set(i).map_err(|_| Error::Limit)?;
+        if let Some(module) = overflow {
+            module.slot.set(i).map_err(|_| Error::Limit)?;
         }
         slot.get_or_init(|| {
             (
@@ -617,7 +635,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
         (ClosureProfile::Standard.limits(), 2048, 48, 3072),
-        (ClosureProfile::Nixpkgs.limits(), 6144, 160, 7168),
+        (ClosureProfile::Nixpkgs.limits(), 8192, 256, 9216),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
@@ -687,7 +705,7 @@ fn file_capacity_does_not_allow_unbounded_directory_lookups() {
     use crate::archive::ClosureProfile;
 
     check_path_capacity(ClosureProfile::Standard, 2047, 3072);
-    check_path_capacity(ClosureProfile::Nixpkgs, 6143, 7168);
+    check_path_capacity(ClosureProfile::Nixpkgs, 8191, 9216);
 }
 
 #[cfg(test)]

@@ -94,14 +94,14 @@ impl<'a> Eval<'a> {
             return Ok(None);
         };
         let require_dir = requires_directory(&text);
-        if let Some(reference) = self.known_output(&text, &context)? {
+        if let Some((reference, path)) = self.output_path(&text, &context)? {
             let bundle = self
                 .imports
                 .as_ref()
                 .ok_or(Error::InvalidSourcePath)?
                 .bundle;
             if let Some((tree, rest)) =
-                bundle.imported_output(reference.drv, reference.output, &text)?
+                bundle.imported_output(reference.drv, reference.output, &path)?
             {
                 self.charge(512 + rest.len())?;
                 return Ok(Some((
@@ -271,6 +271,19 @@ impl<'a> Eval<'a> {
                     {
                         return self.absent_outside_store(&text);
                     }
+                    // opam-nix looks for `"${dirOf opamFile}/url"` beside a
+                    // `toFile` result.
+                    Head::ContextString(text, context)
+                        if matches!(op, Primitive::PathExists) && text.starts_with('/') =>
+                    {
+                        self.charge(32 * context.len())?;
+                        if !context.names_only_paths() {
+                            return Err(Error::Unsupported(
+                                "pathExists on a string that depends on a derivation",
+                            ));
+                        }
+                        return self.absent_outside_store(&text);
+                    }
                     _ => return Err(Error::Unsupported("expected an archive path")),
                 },
             },
@@ -335,9 +348,9 @@ impl<'a> Eval<'a> {
 
     // Pure evaluation denies access to absolute paths outside its inputs,
     // and pathExists reports a denied path as missing. Never consult the
-    // host. Answering for the store, its parents or the archive would need
-    // real lookups, so those strings stay unsupported. Plain strings only:
-    // a string with context is rejected before this point.
+    // host. Nix 2.36 gives the same answer for a string whose context names
+    // only paths. It builds a derivation output in the context first, so
+    // callers refuse those strings.
     fn absent_outside_store(&mut self, text: &str) -> Result<Head<'a>> {
         self.charge(128 + text.len())?;
         // Resolve . and .. lexically, as Nix does for a path string.
@@ -352,8 +365,10 @@ impl<'a> Eval<'a> {
             }
         }
         // Pure evaluation in Nix 2.36 reports the root and the store
-        // directory, but no other path outside the store. Whether another
-        // store path exists depends on the machine.
+        // directory, but no other path outside the store. A name without a
+        // store hash is missing even if the directory has such an entry.
+        // One with a hash exists once the evaluation has produced it, which
+        // is not tracked here.
         Ok(Head::Bool(match parts.as_slice() {
             [] | ["nix", "store"] => true,
             ["nix", "store", name, ..] if store_hash_prefix(name) => {
