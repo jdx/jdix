@@ -1,3 +1,4 @@
+use super::context::{Context, contextual};
 use super::{Env, Eval, Fields, Frame, Head, Id, Thunk, validate};
 use crate::bundle::{Bundle, TreeId};
 use crate::{Error, Result};
@@ -13,14 +14,14 @@ pub(super) struct Imports<'a> {
 
 struct SourceFile<'b> {
     bytes: Cow<'b, [u8]>,
-    #[cfg(feature = "verified-sources")]
-    references: References,
+    origin: FileOrigin,
 }
 
-// Where to find the store paths that can become the text's string context.
-#[cfg(feature = "verified-sources")]
-enum References {
+// What holds a source file, and with it the references its text can mention.
+enum FileOrigin {
     Tree(TreeId),
+    /// An object of an imported output's closure, with its references.
+    #[cfg(feature = "verified-sources")]
     Object(std::collections::BTreeSet<String>),
 }
 
@@ -50,10 +51,17 @@ impl<'a> Eval<'a> {
             && self.archive_mode()
         {
             self.charge(128)?;
-            if self.lexical("__findFile", &env)?.is_some()
-                || self.lexical("__nixPath", &env)?.is_some()
-            {
-                return Err(Error::Unsupported("shadowed search path"));
+            let globals = self
+                .imports
+                .as_ref()
+                .ok_or(Error::InvalidSourcePath)?
+                .global_fields()?
+                .clone();
+            for name in ["__findFile", "__nixPath"] {
+                let visible = self.lexical(name, &env)?.map(|(_, id)| id);
+                if visible != self.lookup(&globals, name)? {
+                    return Err(Error::Unsupported("shadowed search path"));
+                }
             }
             return Ok(Head::Primitive(super::Primitive::FetchUrl));
         }
@@ -94,11 +102,8 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let SourceFile {
-            bytes,
-            #[cfg(feature = "verified-sources")]
-            references,
-        } = self.source_file(arg, depth, "readFile requires a source path")?;
+        let SourceFile { bytes, origin } =
+            self.source_file(arg, depth, "readFile requires a source path")?;
         let text =
             std::str::from_utf8(&bytes).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
         if text.contains('\0') {
@@ -106,60 +111,42 @@ impl<'a> Eval<'a> {
         }
         let text: Rc<str> = text.into();
         drop(bytes);
-        #[cfg(feature = "verified-sources")]
-        {
-            let context = self.read_file_context(references, &text)?;
-            Ok(super::context::contextual(text, context))
-        }
-        #[cfg(not(feature = "verified-sources"))]
-        Ok(Head::String(text.into()))
+        let context = self.mentioned_references(origin, &text)?;
+        Ok(contextual(text, context))
     }
 
+    // The text of an imported output depends on the references it mentions,
+    // but not on the output itself. They come from the output's record, so
+    // no text can name a dependency that the output does not have. The tree
+    // holds the file after its links, however the path was spelled.
     #[cfg(feature = "verified-sources")]
-    fn read_file_context(
-        &mut self,
-        references: References,
-        text: &str,
-    ) -> Result<super::context::Context> {
-        let none = super::context::Context::new();
-        let Some(bundle) = self.imports.as_ref().map(|imports| imports.bundle) else {
-            return Ok(none);
-        };
-        let (object, hashes);
-        let by_hash = match references {
-            References::Tree(tree) => match bundle.archive_references(tree) {
-                Some(by_hash) => by_hash,
-                None => return Ok(none),
-            },
-            References::Object(references) => {
-                object = references;
-                hashes = crate::verified::import::reference_hashes(&object);
-                &hashes
+    fn mentioned_references(&mut self, origin: FileOrigin, text: &str) -> Result<Context> {
+        let mut context = Context::new();
+        let object;
+        let references = match origin {
+            FileOrigin::Tree(tree) => self
+                .imports
+                .as_ref()
+                .and_then(|imports| imports.bundle.import_references(tree)),
+            FileOrigin::Object(paths) => {
+                self.charge(64 * paths.len())?;
+                object = crate::verified::References::new(paths)?;
+                Some(&object)
             }
         };
-        let bytes = text.as_bytes();
-        self.charge(by_hash.len() * 64 + bytes.len())?;
-        let mut found = std::collections::BTreeSet::new();
-        let mut run = 0usize;
-        for (end, &byte) in bytes.iter().enumerate() {
-            run = if crate::verified::import::is_nix32_byte(byte) {
-                run + 1
-            } else {
-                0
-            };
-            if run >= 32 {
-                let window: [u8; 32] = bytes[end + 1 - 32..=end].try_into().unwrap();
-                if let Some(&path) = by_hash.get(&window) {
-                    found.insert(path);
-                }
+        if let Some(references) = references {
+            for path in references.mentioned(text, |cost| self.charge(cost))? {
+                self.charge_insert(path, context.len())?;
+                context.dependencies(path.into()).path = true;
             }
-        }
-        let mut context = none;
-        for path in found {
-            self.charge_insert(path, context.len())?;
-            context.dependencies(path.into()).path = true;
         }
         Ok(context)
+    }
+
+    // Imported outputs need verified archives.
+    #[cfg(not(feature = "verified-sources"))]
+    fn mentioned_references(&mut self, _: FileOrigin, _: &str) -> Result<Context> {
+        Ok(Context::new())
     }
 
     pub(super) fn source_bytes(
@@ -221,8 +208,7 @@ impl<'a> Eval<'a> {
         self.charge(bytes.len())?;
         Ok(SourceFile {
             bytes: bytes.into(),
-            #[cfg(feature = "verified-sources")]
-            references: References::Tree(tree),
+            origin: FileOrigin::Tree(tree),
         })
     }
 

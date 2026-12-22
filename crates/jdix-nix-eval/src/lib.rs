@@ -118,8 +118,12 @@
 //! features. A lookup path such as `<nixpkgs>` parses, but no search path is
 //! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
 //! unsupported because Nix resolves them from files built into the evaluator.
-//! `builtins.addErrorContext` preserves the primary error. Trace messages
+//! `builtins.addErrorContext` preserves the primary error. Error traces
 //! are not rendered, so the context expression remains unevaluated.
+//! `builtins.trace` and `__trace` evaluate the message to its outer value and
+//! return the second argument. Nix prints the message to stderr. This library
+//! prints nothing and drops it. `builtins.traceVerbose` never evaluates its
+//! message, as in Nix without `trace-verbose`.
 //! Verified archives support the value semantics of `builtins.warn` and
 //! `__warn`. They evaluate the warning string without printing it. The
 //! archive evaluator can discard context from plain strings and coercible
@@ -180,6 +184,10 @@
 //! from `flake = false` inputs. Enable `verified-sources` for the `verified`
 //! module, which additionally checks full NAR bindings and exposes the
 //! verified `narHash` on non-root inputs. File maps alone cannot supply it.
+//! Its planner can also read derivation outputs that the caller realized.
+//! `builtins.readFile` on one returns text whose context has the output's
+//! references that the file mentions, from the list the caller supplies
+//! with `ImportedOutput::with_references`.
 //! The same feature enables `CompatibilityTarget::evaluate_archive` for
 //! plain expressions with a single verified tree. [evaluate] and
 //! [plan_locked_package] reject paths. No API consults host
@@ -470,7 +478,8 @@ impl CompatibilityTarget {
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// The literal `/.` equals the lexical filesystem root obtained by walking
-    /// up with `dirOf`. It grants no access to files or directories.
+    /// up with `dirOf` or with `path + "/.."`. Neither it nor any other path
+    /// above an archive grants access to files or directories.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
     /// cannot rename the root of the verified archive.

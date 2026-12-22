@@ -21,7 +21,7 @@ fn directory_snapshot_keeps_logical_paths_and_rechecks_verbatim_bytes() {
     let closure = snapshot.closure().unwrap();
     let object = closure.object(OUT).unwrap();
     assert_eq!(object.nar_hash, snapshot.index().unwrap().nix_nar_hash());
-    assert_eq!(&object.references, snapshot.references());
+    assert_eq!(Some(&object.references), snapshot.references());
     let busybox = closure.object(BUSYBOX).unwrap();
     assert_eq!(busybox.path, dirs.store.join(base(BUSYBOX)));
     assert!(closure.object("/nix/store/unrelated").is_none());

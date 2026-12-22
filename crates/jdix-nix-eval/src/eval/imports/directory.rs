@@ -110,14 +110,14 @@ impl<'a> Eval<'a> {
             return Ok(None);
         };
         let require_dir = requires_directory(&text);
-        if let Some(reference) = self.known_output(&text, &context)? {
+        if let Some((reference, path)) = self.output_path(&text, &context)? {
             let bundle = self
                 .imports
                 .as_ref()
                 .ok_or(Error::InvalidSourcePath)?
                 .bundle;
             if let Some((tree, rest)) =
-                bundle.imported_output(reference.drv, reference.output, &text)?
+                bundle.imported_output(reference.drv, reference.output, &path)?
             {
                 self.charge(512 + rest.len())?;
                 return Ok(Some((
@@ -318,6 +318,19 @@ impl<'a> Eval<'a> {
                             ));
                         }
                         return self.unissued_path(op, &text);
+                    }
+                    // opam-nix looks for `"${dirOf opamFile}/url"` beside a
+                    // `toFile` result.
+                    Head::ContextString(text, context)
+                        if matches!(op, Primitive::PathExists) && text.starts_with('/') =>
+                    {
+                        self.charge(32 * context.len())?;
+                        if !context.names_only_paths() {
+                            return Err(Error::Unsupported(
+                                "pathExists on a string that depends on a derivation",
+                            ));
+                        }
+                        return self.absent_outside_store(&text);
                     }
                     _ => return Err(Error::Unsupported("expected an archive path")),
                 },

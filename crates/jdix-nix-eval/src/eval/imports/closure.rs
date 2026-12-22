@@ -1,6 +1,6 @@
 //! Reads of other objects in the runtime closure of an imported output.
 use super::directory::entry_kind;
-use super::{Eval, Head, References, SourceFile, Thunk};
+use super::{Eval, FileOrigin, Head, SourceFile, Thunk};
 use crate::bundle::TreeId;
 use crate::eval::Primitive;
 use crate::{Error, Result};
@@ -186,7 +186,7 @@ impl<'a> Eval<'a> {
         let bytes = bytes.map_err(|error| Error::SourceRead(error.to_string()))?;
         Ok(SourceFile {
             bytes: bytes.into(),
-            references: References::Object(found.object.references.clone()),
+            origin: FileOrigin::Object(found.object.references.clone()),
         })
     }
 }

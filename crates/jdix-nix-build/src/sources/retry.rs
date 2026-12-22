@@ -36,9 +36,7 @@ pub(crate) fn retry<R: Read>(
                 .iter()
                 .zip(&indexed)
                 .map(|((request, snapshot), archive)| {
-                    let output = request
-                        .bind_trusted(archive)
-                        .with_references(snapshot.references())?;
+                    let output = request.bind_trusted(archive);
                     match snapshot.closure() {
                         Some(closure) => output.with_closure(closure),
                         None => Ok(output),
@@ -68,7 +66,12 @@ pub(crate) fn retry<R: Read>(
             )));
         }
         let (path, snapshot) = realize(&producer, &git.sources(&producer)?)?;
+        // Without references the evaluator rejects a readFile that needs them.
         let request = ImportRequest::new(&producer, &path)
+            .and_then(|request| match snapshot.references() {
+                Some(references) => request.with_references(references),
+                None => Ok(request),
+            })
             .map_err(|err| FetchedSources::selection_error(installable, err))?;
         remaining = remaining.checked_sub(snapshot.nar().len()).ok_or_else(|| {
             BuildError::Unsupported(format!(
