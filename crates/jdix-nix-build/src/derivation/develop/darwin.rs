@@ -23,9 +23,9 @@ use std::process::{Command, Output, Stdio};
 /// when it holds an `sh`, as in every nixpkgs Bash. `nix develop` puts its
 /// Bash there too, so `sh` is found in a shell without a stdenv. The
 /// directory is an input the sandbox already allows. The host's `/bin/sh`
-/// stays out of reach.
+/// stays out of reach. A `PATH` that setup made readonly stays as it is.
 const OWN_SH: &str = r#"
-if [[ -x ${BASH%/*}/sh ]]; then
+if [[ -x ${BASH%/*}/sh ]] && (PATH=$PATH) 2>/dev/null; then
     export PATH="${PATH:+$PATH:}${BASH%/*}" || exit 125
 fi
 "#;
