@@ -36,10 +36,17 @@ impl<'a> Eval<'a> {
             && self.archive_mode()
         {
             self.charge(128)?;
-            if self.lexical("__findFile", &env)?.is_some()
-                || self.lexical("__nixPath", &env)?.is_some()
-            {
-                return Err(Error::Unsupported("shadowed search path"));
+            let globals = self
+                .imports
+                .as_ref()
+                .ok_or(Error::InvalidSourcePath)?
+                .global_fields()?
+                .clone();
+            for name in ["__findFile", "__nixPath"] {
+                let visible = self.lexical(name, &env)?.map(|(_, id)| id);
+                if visible != self.lookup(&globals, name)? {
+                    return Err(Error::Unsupported("shadowed search path"));
+                }
             }
             return Ok(Head::Primitive(super::Primitive::FetchUrl));
         }
