@@ -68,12 +68,15 @@ fn unsealed(
     if mode.contains(Mode::WUSR) {
         return None;
     }
-    // Whoever else holds the lock keeps waiters out just as well.
-    let _ = flock(&opened, FlockOperation::NonBlockingLockExclusive);
+    // A waiter holds its shared lock only for a moment. If something else
+    // keeps the lock, go ahead: it keeps waiters out just as well.
+    lock_within_a_second(&opened, FlockOperation::NonBlockingLockExclusive);
     fchmod(&opened, mode | Mode::WUSR).ok()?;
     let renamed = rename();
-    let sealed = fchmod(&opened, mode).map_err(io::Error::from);
-    Some(renamed.and(sealed))
+    // An error from here would read as a rename that never happened. A
+    // directory left opened up fails verification instead.
+    let _ = fchmod(&opened, mode).and_then(|()| fsync(&opened));
+    Some(renamed)
 }
 
 /// Before reading the mode of a published directory, wait out a
@@ -86,8 +89,13 @@ pub fn wait_until_sealed(path: &Path) {
     if !mode_of(&opened).is_some_and(|mode| mode.contains(Mode::WUSR)) {
         return;
     }
+    lock_within_a_second(&opened, FlockOperation::NonBlockingLockShared);
+}
+
+/// Take the lock `operation` asks for, giving up after a second.
+fn lock_within_a_second(file: impl AsFd, operation: FlockOperation) {
     for _ in 0..100 {
-        match flock(&opened, FlockOperation::NonBlockingLockShared) {
+        match flock(&file, operation) {
             Err(rustix::io::Errno::WOULDBLOCK) => std::thread::sleep(Duration::from_millis(10)),
             _ => return,
         }

@@ -52,6 +52,25 @@ pub(super) fn present(store: &File, name: &str) -> io::Result<bool> {
     }
 }
 
+/// Whether `name` is the directory `nodes` was captured from, with its owner
+/// given write access.
+pub(super) fn opened_up_root(store: &File, name: &str, nodes: &Nodes) -> io::Result<bool> {
+    let stat = match statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || stat.st_mode & 0o7777 != 0o755
+    {
+        return Ok(false);
+    }
+    let mut hash = node_hash(store_stamp(store)?, None, &stat);
+    hash.update(b"d");
+    let id: Stamp = hash.finalize().into();
+    Ok(nodes.contains(&id))
+}
+
 pub(super) fn capture(store: &File, name: &str, size: u64) -> io::Result<Nodes> {
     let mut scan = Walk {
         bytes: size,
