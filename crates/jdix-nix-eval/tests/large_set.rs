@@ -451,3 +451,29 @@ fn all_large_sets_of_a_module_share_one_budget() {
     assert_eq!(run(&source(16_383), ok), Ok("ok".into()));
     assert_eq!(run(&source(16_384), ok).unwrap_err().root(), &Error::Limit);
 }
+
+#[test]
+fn a_let_bound_set_of_any_size_fits_beside_the_wrapper() {
+    // The set has 14 tokens besides the zeros, and the wrapper has 10.
+    let set = |tokens: usize| {
+        let zeros = "0 ".repeat(tokens - 14);
+        format!("{{ a = [{zeros}]; b = 7; c = 0; }}")
+    };
+    let select = "toString (import ./large.nix).ok";
+    for tokens in [8181, 8182, 8183, 8184, 8191, 8192, 8193, 8194, 8195] {
+        let set = set(tokens);
+        let source = format!("let s = {set}; t = 1; in {{ ok = s.b + t; }}");
+        assert_eq!(run(&source, select), Ok("8".into()), "{tokens}");
+    }
+    // Several sets that fit alone but not together.
+    let names = ["r", "s", "t", "u"];
+    let sets = names
+        .map(|name| format!("{name} = {};", set(4000)))
+        .concat();
+    let source = format!("let {sets} in {{ ok = r.b + s.b + t.b + u.b; }}");
+    assert_eq!(run(&source, select), Ok("28".into()));
+    // A smaller set that isn't flat stays in the wrapper.
+    let sets = format!("s = {}; n = {{ x.y = 1; }};", set(8180));
+    let source = format!("let {sets} in {{ ok = s.b + n.x.y; }}");
+    assert_eq!(run(&source, select), Ok("8".into()));
+}

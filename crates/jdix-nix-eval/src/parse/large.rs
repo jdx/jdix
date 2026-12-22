@@ -88,8 +88,9 @@ pub(super) fn parse(
 
 // Let the ordinary grammar parse the wrapper, including a let expression
 // or a call like makeScope scope (self: { ... }). Keep the entire wrapper
-// within the existing header budget. A let binding whose whole value is a
-// larger set is read like the trailing set and does not count as wrapper.
+// within the existing header budget. If it is larger, read the largest sets
+// that are the whole value of a let binding like the trailing set, until the
+// rest fits.
 // The lexer includes interpolation braces in the surrounding string or path
 // segments. Return the opening braces from last to first.
 fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
@@ -104,6 +105,8 @@ fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
         return Err(Error::Limit);
     }
     let mut openings = Vec::new();
+    // Token counts and opening braces of the sets that a let binds.
+    let mut bound = Vec::new();
     let mut wrapper = tokens.len();
     let mut depth = 0_usize;
     let mut close = last;
@@ -119,14 +122,16 @@ fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
                 if trailing && token.text != "{" {
                     return Err(Error::Limit);
                 }
-                let bound = token.text == "{"
-                    && close - i > FIELD_TOKENS
+                let count = close - i + 1;
+                if trailing {
+                    openings.push(token.offset);
+                    wrapper -= count;
+                } else if token.text == "{"
                     && i > 0
                     && tokens[i - 1].text == "="
-                    && tokens[close + 1].text == ";";
-                if trailing || bound {
-                    openings.push(token.offset);
-                    wrapper -= close - i + 1;
+                    && tokens[close + 1].text == ";"
+                {
+                    bound.push((count, token.offset));
                 }
             }
         }
@@ -137,9 +142,17 @@ fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
             depth += 1;
         }
     }
-    if openings.is_empty() || wrapper > FIELD_TOKENS {
+    // Take the largest bound sets out until the rest fits.
+    bound.sort_unstable();
+    while wrapper > FIELD_TOKENS {
+        let (count, offset) = bound.pop().ok_or(Error::Limit)?;
+        openings.push(offset);
+        wrapper -= count;
+    }
+    if openings.is_empty() {
         return Err(Error::Limit);
     }
+    openings.sort_unstable_by(|a, b| b.cmp(a));
     Ok(openings)
 }
 
