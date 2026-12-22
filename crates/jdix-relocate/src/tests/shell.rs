@@ -107,6 +107,9 @@ fn anchored_patterns_name_the_renamed_store() {
             // Something comes before the path.
             "sed 's|^x/nix/store/||' 's|^./nix/store/||' \"s|^$x/nix/store/||\"",
             "sed \"s|^\\/nix/store/||\" 's|^'/nix/store/",
+            // The shell drops an escaped newline, but the file has it.
+            "sed \"s|^/n\\\nix/store/||\" \"s|^/nix/store\\\n/||\"",
+            "sed \"s|^/nix/stor\\\ne/||\" \"s|\\\n^/nix/store/||\"",
             // Another delimiter or command.
             "sed 's/^/nix/store/' 's:^/nix/store/::' 'y|^/nix/store/||'",
             // Not just the directory.
@@ -255,29 +258,46 @@ fn long_lines_are_read_once() {
     assert!(relocated(&[script]) == [format!("{HEAD}ls{words} @\n")]);
 }
 
-/// A checked cache records the hash of the source as it is after the rename.
+/// The rename of a word changes a constant of a Python file that is also a
+/// shell script, but not of its checked cache, whose strings tell nothing of
+/// words. The cache must stay stale, or CPython would load the old constant.
 #[test]
-fn renamed_words_count_in_a_source_hash() {
+fn renamed_words_leave_a_checked_cache_stale() {
     let source = tempfile::tempdir().unwrap();
     let trees = sources(source.path());
     let py = trees[1].1.join("lib/py");
     fs::create_dir_all(py.join("__pycache__")).unwrap();
-    // Both a shell script and a Python file.
-    let text = "#!/bin/sh\n'exec' python3 /dev/null /nix/store\nX = 1\n";
-    fs::write(py.join("x.py"), text).unwrap();
-    let cache = "__pycache__/x.cpython-312.pyc";
-    fs::write(py.join(cache), checked_pyc(text.as_bytes())).unwrap();
+    let head = "#!/bin/sh\n\"\"\":\"\nexec python3 \"$0\" \"$@\"\n\":\"\"\"\n";
+    let sources = [
+        ("word", format!("{head}X = '/nix/store'\n"), false),
+        (
+            "both",
+            format!("{head}X = '/nix/store'\nY = '{TOOL}'\n"),
+            false,
+        ),
+        ("path", format!("{head}Y = '{TOOL}'\n"), true),
+        ("none", format!("{head}X = '/nix/store/'\n"), true),
+    ];
+    let cache = |name| format!("__pycache__/{name}.cpython-312.pyc");
+    for (name, text, _) in &sources {
+        fs::write(py.join(format!("{name}.py")), text).unwrap();
+        fs::write(py.join(cache(name)), checked_pyc(text.as_bytes())).unwrap();
+    }
     let store = store_dir();
     let dir = store.path();
     let report = relocate_store(&trees, dir).unwrap();
     assert_eq!(report.python_source_hashes_changed, 1);
     let copied = report.objects[1].path.join("lib/py");
-    let renamed = text.replace("/nix/store", dir.to_str().unwrap());
-    assert_eq!(fs::read_to_string(copied.join("x.py")).unwrap(), renamed);
-    assert_eq!(
-        fs::read(copied.join(cache)).unwrap(),
-        checked_pyc(renamed.as_bytes())
-    );
+    for (name, text, valid) in &sources {
+        let relocated = fs::read(copied.join(format!("{name}.py"))).unwrap();
+        let word = format!("X = '{}'", dir.display());
+        let renamed = String::from_utf8_lossy(&relocated).contains(&word);
+        assert_eq!(renamed, !valid, "{name}");
+        let pyc = fs::read(copied.join(cache(name))).unwrap();
+        assert_eq!(pyc == checked_pyc(&relocated), *valid, "{name}");
+        // A stale cache keeps the hash that an output needs back.
+        assert!(*valid || pyc == checked_pyc(text.as_bytes()), "{name}");
+    }
 }
 
 /// A script too large to read whole is refused if a word would be renamed,

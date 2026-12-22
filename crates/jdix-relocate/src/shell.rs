@@ -268,8 +268,12 @@ impl Scanner {
         let context = self.context();
         let commands = matches!(context, Context::Commands(_));
         match std::mem::replace(&mut self.pending, Pending::None) {
-            // The shell drops an escaped newline.
-            Pending::Escape if byte == b'\n' => return Ok(None),
+            // The shell drops an escaped newline, but the file has it, so a
+            // pattern that it splits has no one place to rename.
+            Pending::Escape if byte == b'\n' => {
+                self.word.close_pattern();
+                return Ok(None);
+            }
             Pending::Escape => {
                 self.word.other();
                 return Ok(None);

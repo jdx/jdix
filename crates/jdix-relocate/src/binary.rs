@@ -480,13 +480,17 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
 /// as their shebangs, so cached objects hold such caches. CPython ignores
 /// them, and as in Nix's store it cannot write over them in the sealed
 /// objects.
+///
+/// A cache also becomes stale if its source is a shell script as well, with
+/// words that name the store directory: they are renamed in the source, but
+/// the cache's constants do not tell such words from other strings.
 fn python_source_hash(bytes: &mut [u8], source: &[u8], paths: &Paths) -> io::Result<bool> {
     let magic = word(bytes, 0);
     if python::source_hash(magic, source) != bytes[8..16] {
         return Ok(false);
     }
     let mut relocated = source.to_vec();
-    if !rename_text(&mut relocated, paths)? {
+    if !paths.rewrite(&mut relocated)? || is_script(source) && paths.rename_words(&mut relocated) {
         return Ok(false);
     }
     bytes[8..16].copy_from_slice(&python::source_hash(magic, &relocated));
