@@ -15,7 +15,7 @@
 //! SQLite database.
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_lock, write_file};
-use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, decompress, invalid, walk_tar};
+use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, TarRules, decompress, invalid, walk_tar};
 use super::yaml::Yaml;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
@@ -1136,14 +1136,15 @@ impl<'a> Store<'a> {
             requires_build,
             version: text("version")?,
         };
-        let mut json = serde_json::to_vec_pretty(&index)?;
-        json.push(b'\n');
+        // jq escapes this character and serde_json does not. Only strings have it.
+        let mut json = serde_json::to_string_pretty(&index)?.replace('\x7f', "\\u007f");
+        json.push('\n');
         let written = size + json.len() as u64;
         if written > limit {
             return Err(invalid("exceeds the unpacked size limit"));
         }
         if new_index {
-            write_file(&index_path, &json)?;
+            write_file(&index_path, json.as_bytes())?;
         }
         Ok(written)
     }
@@ -1248,8 +1249,12 @@ fn tar_entries(
         !name.is_empty()
     };
     // pnpm does not use the targets of links.
-    let refused = ["path", "size"];
-    walk_tar(tar, len, &refused, names.directories, used, |entry| {
+    let rules = TarRules {
+        refused: &["path", "size"],
+        directories: names.directories,
+        keep_extensions: false,
+    };
+    walk_tar(tar, len, rules, used, |entry| {
         if matches!(entry.kind, TarKind::File | TarKind::HardLink) {
             let mode = entry.mode()?;
             let name = match &entry.extended_name {
@@ -1318,7 +1323,6 @@ fn file_name(mut name: String, names: TarNames) -> io::Result<String> {
         name = parts.join("/");
     }
     let name = name.replace("//", "/");
-    // Control characters include the one that jq escapes and serde_json does not.
     if name.is_empty() || name.ends_with('/') || name.contains(|c: char| c.is_ascii_control()) {
         return Err(invalid(format!("unsupported tar entry name {name:?}")));
     }
@@ -1505,6 +1509,33 @@ mod tests {
         assert_eq!(error.to_string(), "tar entry names exceed 32 MiB");
     }
 
+    /// jq 1.7 to 1.8.1 write these characters the same way.
+    #[test]
+    fn writes_an_index_as_jq_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = "{\"name\": \"a\\u007f\\b\\f\\u001f\\/é\\u2028\", \"version\": \"1\x7f\"}";
+        let tarball = dir.path().join("tarball");
+        fs::write(
+            &tarball,
+            tar(&[("package/package.json", b'0', manifest.as_bytes())]),
+        )
+        .unwrap();
+        let root = dir.path().join("store");
+        let mut store = Store::create(&root, dir.path(), Pnpm::V10, TarNames::default()).unwrap();
+        let package = Package {
+            id: "a@1".into(),
+            url: String::new(),
+            integrity: Integrity::Sha512([0; 64]),
+        };
+        store.add(&package, &tarball, u64::MAX).unwrap();
+        let index = fs::read_to_string(store.index_path(&package).unwrap()).unwrap();
+        let (_, fields) = index.split_once("\n  },\n").unwrap();
+        assert_eq!(
+            fields,
+            "  \"name\": \"a\\u007f\\b\\f\\u001f/é\u{2028}\",\n  \"requiresBuild\": false,\n  \"version\": \"1\\u007f\"\n}\n"
+        );
+    }
+
     /// The expected names are those in the store of each of these pnpm releases
     /// after it added such a tarball.
     #[test]
@@ -1564,6 +1595,30 @@ mod tests {
             );
             assert_eq!(names(version, long), ok(&["n", "p/q", r"package\o", "r"]));
         }
+        // An extension counts for the next header, even if that is another one.
+        let pax: (&str, u8, &[u8]) = ("package/pax", b'x', b"20 path=package/pax\n");
+        let comment: (&str, u8, &[u8]) = ("package/pax", b'x', b"14 comment=hi\n");
+        let long: (&str, u8, &[u8]) = ("././@LongLink", b'L', b"package/long");
+        let target: (&str, u8, &[u8]) = ("././@LongLink", b'K', b"z");
+        let file: (&str, u8, &[u8]) = ("package/x", b'0', b"x");
+        for version in ["9.0.6", "10.0.0", "10.34.10"] {
+            for (extensions, name) in [
+                ([long, pax], "pax"),
+                ([pax, long], "long"),
+                ([long, comment], "x"),
+                ([pax, comment], "x"),
+            ] {
+                assert_eq!(
+                    names(version, &[extensions[0], extensions[1], file]),
+                    ok(&[name])
+                );
+            }
+            assert_eq!(
+                names(version, &[long, target, file]),
+                Err("unsupported tar entry type 75".into())
+            );
+        }
+
         // Until 10.34.9 the store has files with these names.
         for version in ["9.15.9", "10.34.9"] {
             assert_eq!(names(version, slash), refused("dir/"));
