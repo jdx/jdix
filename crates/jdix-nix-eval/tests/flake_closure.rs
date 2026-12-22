@@ -24,6 +24,8 @@ mod metadata;
 mod nar;
 #[path = "flake_closure/recipes.rs"]
 mod recipes;
+#[path = "flake_closure/references.rs"]
+mod references;
 #[path = "flake_closure/tails.rs"]
 mod tails;
 #[path = "flake_closure/unrealized.rs"]

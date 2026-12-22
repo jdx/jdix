@@ -2,12 +2,14 @@ mod copies;
 
 use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::archive::MAX_MANIFEST;
+use crate::verified::References;
 use crate::{Error, Result, parse};
 use jdix_store::source::{Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io::ErrorKind;
 use std::rc::Rc;
+use std::sync::Arc;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate
 // slots on demand. A regular entry always borrows the verified NAR bytes,
@@ -22,6 +24,8 @@ pub(super) struct Archives<'a> {
     first_fetched: usize,
     next_fetched: Cell<usize>,
     imports: BTreeMap<(&'a str, &'a str), TreeId>,
+    // Those of each imported output, in tree order from `first_import`.
+    references: Vec<Arc<References>>,
     read_outputs: RefCell<BTreeMap<String, String>>,
     // The outputs read through their own context. Two outputs can share a
     // logical path, so this is kept apart from `read_outputs`.
@@ -135,6 +139,14 @@ impl<'a> Bundle<'a> {
                     (archives.first_import..archives.first_fetched).contains(&archive.source)
                 })
         })
+    }
+
+    /// The references of the imported output that is `tree` itself. A copy of
+    /// an output is a store object of its own and has none here.
+    pub(crate) fn import_references(&self, tree: TreeId) -> Option<&References> {
+        let archives = self.archive.as_ref()?;
+        let index = tree.0.checked_sub(archives.first_import)?;
+        archives.references.get(index).map(Arc::as_ref)
     }
 
     /// The verified source and logical store path of an archive tree.
@@ -275,6 +287,7 @@ impl<'a> Bundle<'a> {
         }
         let first_import = trees.len();
         let mut imports = BTreeMap::new();
+        let mut references = Vec::with_capacity(outputs.len());
         for output in outputs {
             let index = trees.len();
             if imports
@@ -293,6 +306,7 @@ impl<'a> Bundle<'a> {
                 root: output.path.to_owned(),
                 paths: RefCell::default(),
             }));
+            references.push(Arc::clone(&output.references));
         }
         // One bounded arena for additional lexical roots. Each alias
         // shares its source bytes and spends the same import budgets.
@@ -325,6 +339,7 @@ impl<'a> Bundle<'a> {
                     first_fetched,
                     next_fetched: Cell::new(first_fetched),
                     imports,
+                    references,
                     read_outputs: RefCell::default(),
                     read_imports: RefCell::default(),
                     canonical: RefCell::default(),

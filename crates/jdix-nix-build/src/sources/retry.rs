@@ -59,7 +59,12 @@ pub(crate) fn retry<R: Read>(
             )));
         }
         let (path, snapshot) = realize(&producer, &git.sources(&producer)?)?;
+        // Without references the evaluator rejects a readFile that needs them.
         let request = ImportRequest::new(&producer, &path)
+            .and_then(|request| match snapshot.references() {
+                Some(references) => request.with_references(references),
+                None => Ok(request),
+            })
             .map_err(|err| FetchedSources::selection_error(installable, err))?;
         remaining = remaining.checked_sub(snapshot.nar().len()).ok_or_else(|| {
             BuildError::Unsupported(format!(

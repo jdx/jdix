@@ -1,7 +1,8 @@
 //! Read authority for a single, independently realised derivation output.
-use super::FlakeClosure;
+use super::{FlakeClosure, References};
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
+use std::sync::Arc;
 
 /// A file or directory output a caller has independently authenticated for evaluation.
 /// A bare store path, or even an identical output from a different derivation,
@@ -11,6 +12,7 @@ pub struct ImportedOutput<'a> {
     pub(crate) name: &'a str,
     pub(crate) path: &'a str,
     pub(crate) archive: &'a LargeSource<'a>,
+    pub(crate) references: Arc<References>,
 }
 
 impl<'a> ImportedOutput<'a> {
@@ -21,7 +23,8 @@ impl<'a> ImportedOutput<'a> {
     /// A digest of untrusted downloaded bytes alone is insufficient.
     ///
     /// Evaluation can read all files in the supplied output, including Nix
-    /// code. Pass the original, unrelocated bytes.
+    /// code. Pass the original, unrelocated bytes, and the output's
+    /// references with [Self::with_references].
     pub fn from_trusted_output(
         producer: &'a FlakeClosure,
         path: &'a str,
@@ -33,7 +36,27 @@ impl<'a> ImportedOutput<'a> {
             name,
             path,
             archive,
+            references: Arc::default(),
         })
+    }
+
+    /// Supply every store path the output references, including itself if it
+    /// does. `builtins.readFile` adds those that a file mentions to the
+    /// context of its text, so a derivation that uses the text gets them as
+    /// input sources. Pass an empty list for an output without references.
+    ///
+    /// Take the references from the same authenticated record as the NAR
+    /// hash, never from the text of a file. Anything but a well-formed path
+    /// directly in `/nix/store` is [Error::InvalidPackage]. Without this
+    /// call, reading a file that contains a store path is
+    /// [Error::Unsupported], since its context would be incomplete. A bare
+    /// hash is not detected then.
+    pub fn with_references<R: AsRef<str>>(
+        mut self,
+        references: impl IntoIterator<Item = R>,
+    ) -> Result<Self> {
+        self.references = Arc::new(References::new(references)?);
+        Ok(self)
     }
 }
 
@@ -43,6 +66,7 @@ pub struct ImportRequest {
     drv: String,
     name: String,
     path: String,
+    references: Arc<References>,
 }
 
 impl ImportRequest {
@@ -54,7 +78,19 @@ impl ImportRequest {
             drv: drv.into(),
             name: name.into(),
             path: path.into(),
+            references: Arc::default(),
         })
+    }
+
+    /// Supply the output's references to every later [Self::bind_trusted],
+    /// under the conditions of [ImportedOutput::with_references]. They are
+    /// checked only once.
+    pub fn with_references<R: AsRef<str>>(
+        mut self,
+        references: impl IntoIterator<Item = R>,
+    ) -> Result<Self> {
+        self.references = Arc::new(References::new(references)?);
+        Ok(self)
     }
 
     /// Supply the authenticated original output for this request. The
@@ -65,6 +101,7 @@ impl ImportRequest {
             name: &self.name,
             path: &self.path,
             archive,
+            references: Arc::clone(&self.references),
         }
     }
 }

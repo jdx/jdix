@@ -1,3 +1,4 @@
+use super::context::{Context, contextual};
 use super::{Env, Eval, Fields, Frame, Head, Id, Thunk, validate};
 use crate::bundle::{Bundle, TreeId};
 use crate::{Error, Result};
@@ -80,21 +81,49 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let bytes = self.source_bytes(arg, depth, "readFile requires a source path")?;
+        let (tree, bytes) = self.source_bytes(arg, depth, "readFile requires a source path")?;
         let text =
             std::str::from_utf8(bytes).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
         if text.contains('\0') {
             return Err(Error::Unsupported("NUL in readFile"));
         }
-        Ok(Head::String(text.into()))
+        let context = self.mentioned_references(tree, text)?;
+        Ok(contextual(text.into(), context))
     }
 
+    // The text of an imported output depends on the references it mentions,
+    // but not on the output itself. They come from the output's record, so
+    // no text can name a dependency that the output does not have. The tree
+    // holds the file after its links, however the path was spelled.
+    #[cfg(feature = "verified-sources")]
+    fn mentioned_references(&mut self, tree: TreeId, text: &str) -> Result<Context> {
+        let mut context = Context::new();
+        let references = self
+            .imports
+            .as_ref()
+            .and_then(|imports| imports.bundle.import_references(tree));
+        if let Some(references) = references {
+            for path in references.mentioned(text, |cost| self.charge(cost))? {
+                self.charge_insert(path, context.len())?;
+                context.dependencies(path.into()).path = true;
+            }
+        }
+        Ok(context)
+    }
+
+    // Imported outputs need verified archives.
+    #[cfg(not(feature = "verified-sources"))]
+    fn mentioned_references(&mut self, _: TreeId, _: &str) -> Result<Context> {
+        Ok(Context::new())
+    }
+
+    /// The bytes of a source file, and the tree that contains it.
     pub(super) fn source_bytes(
         &mut self,
         arg: Id,
         depth: usize,
         invalid: &'static str,
-    ) -> Result<&[u8]> {
+    ) -> Result<(TreeId, &'a [u8])> {
         let (tree, path) = match self.force(arg, depth)? {
             Head::Path(literal) => literal.target(),
             Head::RawPath(tree, path) => (tree, path.to_string()),
@@ -120,7 +149,7 @@ impl<'a> Eval<'a> {
             |source| self.index_manifest(source),
         )?;
         self.charge(bytes.len())?;
-        Ok(bytes)
+        Ok((tree, bytes))
     }
 
     #[cfg(feature = "verified-sources")]

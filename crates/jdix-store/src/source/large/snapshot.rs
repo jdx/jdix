@@ -12,6 +12,7 @@ pub struct SourceSnapshot {
     nar: Vec<u8>,
     digest: [u8; 32],
     hash: String,
+    references: Option<BTreeSet<String>>,
 }
 
 impl SourceSnapshot {
@@ -41,13 +42,40 @@ impl SourceSnapshot {
         let digest = archive.digest();
         let hash = archive.nar_hash();
         let nar = archive.into_nar()?;
-        Ok(Self { nar, digest, hash })
+        Ok(Self {
+            nar,
+            digest,
+            hash,
+            references: None,
+        })
     }
 
     fn from_nar(nar: Vec<u8>) -> Self {
         let digest = Sha256::digest(&nar).into();
         let hash = format!("sha256-{}", BASE64_STANDARD.encode(digest));
-        Self { nar, digest, hash }
+        Self {
+            nar,
+            digest,
+            hash,
+            references: None,
+        }
+    }
+
+    /// Attach the store paths that the captured output references, including
+    /// itself if it does. Take them from the authenticated record of the
+    /// output, such as its signed narinfo or the audit of its build, and
+    /// never from the text of its files. An empty set says that the output
+    /// has no references, which differs from not attaching any.
+    #[must_use]
+    pub fn with_references(mut self, references: BTreeSet<String>) -> Self {
+        self.references = Some(references);
+        self
+    }
+
+    /// The references from [Self::with_references]. `None` if they are
+    /// unknown, as for every fresh capture.
+    pub fn references(&self) -> Option<&BTreeSet<String>> {
+        self.references.as_ref()
     }
 
     /// The exact canonical archive, independent of subsequent filesystem edits.
