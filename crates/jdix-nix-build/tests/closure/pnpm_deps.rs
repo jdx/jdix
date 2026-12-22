@@ -229,3 +229,45 @@ fn realizes_a_store_from_a_cached_source() {
     assert_eq!(report.fetched[0].store_path, output().0);
     assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected()));
 }
+
+/// The same with pnpm 11 and the fixup phase of a fetcher version.
+fn pnpm_11(version: &str, dump: &str) -> Value {
+    let mut drv = pnpm_deps(PNPM_SRC, None);
+    let env = &mut drv["env"];
+    env["fetcherVersion"] = json!(version);
+    env["installPhase"] = json!(INSTALL_PHASE.replace("echo 2", &format!("echo {version}")));
+    env["fixupPhase"] = json!(FIXUP_PHASE.replace(
+        "runHook postFixup",
+        &format!(
+            "rm -rf $storePath/{{v3,v10,v11}}/projects
+pnpm-fixup-state-db \"$storePath/v11\";
+{dump}
+--zstd -cf $out/pnpm-store.tar.zst .
+runHook postFixup"
+        ),
+    ));
+    env["nativeBuildInputs"] = json!(format!(
+        "{} /nix/store/99999999999999999999999999999999-sqlite-3.51.2-bin",
+        PNPM.replace("9.15.9", "11.27.0")
+    ));
+    drv
+}
+
+#[test]
+fn plans_the_sibling_that_dumps_the_database_of_pnpm_11() {
+    let raw = pnpm_11("3", "");
+    let dumped = pnpm_11(
+        "4",
+        "sqlite3 \"$storePath/v11/index.db\" .dump > \"$storePath/v11/index.db.sql\"
+rm \"$storePath/v11/index.db\"",
+    );
+    for (first, second, chosen) in [
+        (raw.clone(), dumped.clone(), SRC2_DRV),
+        (dumped, raw, SRC_DRV),
+    ] {
+        let cache = cache();
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&siblings(first, second), &cache);
+        assert_eq!(plan.unwrap().fetches(), [chosen]);
+    }
+}
