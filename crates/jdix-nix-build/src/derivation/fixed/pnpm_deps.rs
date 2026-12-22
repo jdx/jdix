@@ -34,6 +34,37 @@ use std::path::{Path, PathBuf};
 
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
 const REGISTRY: &str = "https://registry.npmjs.org/";
+const WORKSPACE: &str = "pnpm-workspace.yaml";
+const NPMRC: &str = ".npmrc";
+const MANIFEST: &str = "package.json";
+const PNPMFILES: [&str; 2] = [".pnpmfile.cjs", ".pnpmfile.mjs"];
+/// Settings that change which packages are in the store, or where the store or
+/// the lockfile is, without hyphens and in lowercase.
+const REFUSED_SETTINGS: &[&str] = &[
+    "configdependencies",
+    "filter",
+    "filterprod",
+    "globalpnpmfile",
+    "include",
+    "lockfiledir",
+    "omit",
+    "only",
+    "pnpmfile",
+    "registries",
+    "storedir",
+    "workspacedir",
+];
+/// Settings that do so unless they are false.
+const FALSE_SETTINGS: &[&str] = &["dev", "lockfileonly", "offline", "prod", "production"];
+/// Settings that do so unless they are true.
+const TRUE_SETTINGS: &[&str] = &[
+    "lockfile",
+    "optional",
+    "packagelock",
+    "recursiveinstall",
+    "sharedworkspacelockfile",
+    "uselockfile",
+];
 
 /// 1980-01-01, stdenv's date for everything without one of its own.
 const SOURCE_DATE_EPOCH: u64 = 315_532_800;
@@ -186,6 +217,8 @@ pub(super) struct PnpmDeps {
     filters: BTreeSet<String>,
     /// Whether this pnpm installs the whole workspace despite the filters.
     whole: bool,
+    /// Whether this pnpm reads settings from the workspace file.
+    workspace_settings: bool,
 }
 
 /// Recognize nixpkgs' `fetchPnpmDeps`, with or without structured attributes: a
@@ -281,6 +314,11 @@ fn parse(
     }) {
         return Err(format!("fetchPnpmDeps {key} is unsupported"));
     }
+    // pnpm 9 leaves out the development dependencies then.
+    if attrs.exported_keys().any(|key| key == "NODE_ENV") && attrs.get("NODE_ENV")? == "production"
+    {
+        return Err("fetchPnpmDeps with NODE_ENV production".into());
+    }
     // The archive has this time in its headers.
     let epoch = attrs.get("SOURCE_DATE_EPOCH")?;
     if fetcher_version > 2 && !epoch.is_empty() && epoch != SOURCE_DATE_EPOCH.to_string() {
@@ -330,6 +368,7 @@ fn parse(
             pnpm,
             filters,
             whole: before(version, 9, 5),
+            workspace_settings: pnpm == Pnpm::V10 && !before(version, 10, 5),
         }),
         fallback: false,
     })
@@ -621,7 +660,7 @@ pub(super) fn realize(
     let lock = String::from_utf8(lock).map_err(|_| bad_lock("not UTF-8".into()))?;
     let lock = Yaml::parse(&lock).map_err(bad_lock)?;
     let whole = deps.whole
-        | check_settings(&src).map_err(|error| match error {
+        | check_settings(&src, deps.workspace_settings).map_err(|error| match error {
             Failure::Lock(BadLock(reason) | UnsupportedLock(reason)) => unsupported(reason),
             Failure::Build(error) => error,
         })?;
@@ -733,7 +772,7 @@ pub(super) fn realize(
 /// Refuse project settings that change which packages are in the store, or that
 /// take them from a registry which the lockfile does not name. Returns whether
 /// pnpm installs the whole workspace whatever its filters are.
-fn check_settings(src: &Path) -> Result<bool, Failure> {
+fn check_settings(src: &Path, workspace_settings: bool) -> Result<bool, Failure> {
     let mut whole = false;
     let mut check = |file: &str, key: &str, value: &str| {
         // The files spell a setting `node-linker` and `nodeLinker`.
@@ -743,16 +782,20 @@ fn check_settings(src: &Path) -> Result<bool, Failure> {
             Some(name) => (name, true),
             None => (name.as_str(), false),
         };
-        let value = value.trim_matches(['"', '\'', ' ']);
         let supported = match name {
-            "configdependencies" | "registries" | "include" | "omit" | "only" => false,
-            "dev" | "prod" | "production" => value == "false",
-            "optional" => value == "true",
+            _ if REFUSED_SETTINGS.contains(&name) => false,
+            _ if FALSE_SETTINGS.contains(&name) => value == "false",
+            _ if TRUE_SETTINGS.contains(&name) => value == "true",
             "nodelinker" => {
-                whole |= value == "hoisted";
-                matches!(value, "hoisted" | "isolated")
+                // Other spellings change nothing.
+                let known = match file {
+                    NPMRC => key == "node-linker",
+                    _ => key == "nodeLinker" && workspace_settings,
+                };
+                whole |= known && unquoted(value) == "hoisted";
+                matches!(unquoted(value), "hoisted" | "isolated")
             }
-            _ if name.ends_with("registry") => is_registry(value),
+            _ if name.ends_with("registry") => is_registry(unquoted(value)),
             // The environment decides which setting it is, except for the
             // credentials of a registry.
             _ if name.contains("${") && !name.starts_with("//") => false,
@@ -765,27 +808,117 @@ fn check_settings(src: &Path) -> Result<bool, Failure> {
             "{key} in {file} is unsupported"
         ))))
     };
-    for line in read_text(&src.join("pnpm-workspace.yaml"))?
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| !line.starts_with([' ', '#', '-']))
-    {
-        if let Some((key, value)) = line.split_once(':') {
-            let value = value.split(" #").next().unwrap_or_default();
-            check(
-                "pnpm-workspace.yaml",
-                key.trim_matches(['"', '\'', ' ']),
-                value,
-            )?;
+    for (file, settings) in [
+        (WORKSPACE, workspace_file as fn(&str) -> Settings<'_>),
+        (NPMRC, npmrc_file),
+    ] {
+        let text = read_text(&src.join(file))?.unwrap_or_default();
+        let settings = settings(&text).map_err(|line| {
+            Failure::Lock(UnsupportedLock(format!(
+                "line {line} in {file} is unsupported"
+            )))
+        })?;
+        for (key, value) in settings {
+            check(file, key, value)?;
         }
     }
-    for line in read_text(&src.join(".npmrc"))?.unwrap_or_default().lines() {
-        if !line.trim_start().starts_with(['#', ';', '[']) {
-            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
-            check(".npmrc", key.trim_matches(['"', '\'', ' ', '\t']), value)?;
+    // Of the settings in the project's manifest only this one matters.
+    if let Some(text) = read_text(&src.join(MANIFEST))? {
+        let manifest =
+            manifest(&text).map_err(|err| Failure::Lock(BadLock(format!("{MANIFEST}: {err}"))))?;
+        let settings = manifest.get("pnpm");
+        if settings.is_some_and(|settings| settings.get("configDependencies").is_some()) {
+            return Err(Failure::Lock(UnsupportedLock(format!(
+                "configDependencies in {MANIFEST} is unsupported"
+            ))));
+        }
+    }
+    for file in PNPMFILES {
+        let text = read_text(&src.join(file))?.unwrap_or_default();
+        // It can change any setting.
+        if text.contains("updateConfig") {
+            return Err(Failure::Lock(UnsupportedLock(format!(
+                "updateConfig in {file} is unsupported"
+            ))));
         }
     }
     Ok(whole)
+}
+
+/// `text` without one pair of quotes around it.
+fn unquoted(text: &str) -> &str {
+    ['"', '\'']
+        .iter()
+        .find_map(|&quote| text.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(text)
+}
+
+/// The settings of a file, or the number of a line that could hide one.
+type Settings<'a> = Result<Vec<(&'a str, &'a str)>, usize>;
+
+/// The keys of a `pnpm-workspace.yaml` with the text after them on their line.
+/// Only a plain block mapping is known, whose keys are not indented.
+fn workspace_file(text: &str) -> Settings<'_> {
+    let mut settings = Vec::new();
+    for (number, line) in (1..).zip(text.split(['\n', '\r'])) {
+        let content = line.trim_start_matches(' ');
+        // Not a key, or not one of the first level.
+        let nested = content.len() < line.len() || content == "-" || content.starts_with("- ");
+        if content.is_empty()
+            || content.starts_with('#')
+            || (settings.is_empty() && line.trim_end_matches(' ') == "---")
+            || (nested && !settings.is_empty())
+            // The end of a list or a mapping of several lines.
+            || (matches!(content.trim_end_matches([' ', ',']), "]" | "}") && !settings.is_empty())
+        {
+            continue;
+        }
+        let (key, value) = (!nested)
+            .then(|| content.split_once(':'))
+            .flatten()
+            .ok_or(number)?;
+        let key = key.trim_end_matches(' ');
+        let name = unquoted(key);
+        // Others can be an alias, a tag, a merge or a key with escapes.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
+        if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name.chars().all(plain)
+            || !(value.is_empty() || value.starts_with(' '))
+        {
+            return Err(number);
+        }
+        // A quoted boolean is text, so the quotes stay.
+        let value = value.split(" #").next().unwrap_or_default();
+        settings.push((name, value.trim_matches(' ')));
+    }
+    Ok(settings)
+}
+
+/// The settings of an `.npmrc`. One without a value is true.
+fn npmrc_file(text: &str) -> Settings<'_> {
+    let mut settings = Vec::new();
+    for (number, line) in (1..).zip(text.split(['\n', '\r'])) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+        // The parser removes the space around quotes and keeps that in them.
+        let (key, value) = (key.trim(), value.trim());
+        let name = unquoted(key);
+        // Credentials of a registry begin with two slashes. Others can be a
+        // section, or a key with escapes or a comment.
+        if !name.starts_with("//")
+            && (name.starts_with('[')
+                || name.trim() != name
+                || !name.is_ascii()
+                || name.contains(['"', '\'', '\\', '#', ';']))
+        {
+            return Err(number);
+        }
+        settings.push((name, unquoted(value)));
+    }
+    Ok(settings)
 }
 
 /// The name in the `package.json` of the project at `importer`, a path that the
@@ -804,15 +937,18 @@ fn project_name(src: &Path, importer: &str) -> Result<Option<String>, Failure> {
             }
         }
     }
-    let Some(manifest) = read_text(&path.join("package.json"))? else {
+    let Some(text) = read_text(&path.join(MANIFEST))? else {
         return Err(bad("has no package.json"));
     };
-    let manifest: Value = serde_json::from_str(manifest.trim_start_matches('\u{feff}'))
-        .map_err(|err| bad(&err.to_string()))?;
-    Ok(manifest
+    Ok(manifest(&text)
+        .map_err(|err| bad(&err.to_string()))?
         .get("name")
         .and_then(Value::as_str)
         .map(str::to_owned))
+}
+
+fn manifest(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
 }
 
 /// A regular file's text, or nothing if there is no file.
@@ -897,9 +1033,13 @@ impl<'a> Store<'a> {
         let size = decompress(tarball, &path, limit.min(MAX_TAR))?;
         let mut tar = fs::File::open(&path)?;
         let entries = tar_entries(&mut tar, size)?;
+        // With pnpm 9 packages with the same tarball share their index, which
+        // depends on nothing else.
+        let index_path = self.index_path(package)?;
+        let new_index = !index_path.try_exists()?;
         self.files_left = self
             .files_left
-            .checked_sub(entries.len())
+            .checked_sub(entries.len() + usize::from(new_index))
             .ok_or_else(|| invalid("exceeds the limit for the files of all packages"))?;
         let mut files = BTreeMap::new();
         let mut manifest = Value::Null;
@@ -945,11 +1085,8 @@ impl<'a> Store<'a> {
         if written > limit {
             return Err(invalid("exceeds the unpacked size limit"));
         }
-        // With pnpm 9 packages with the same tarball share their index, which
-        // depends on nothing else.
-        let path = self.index_path(package)?;
-        if !path.try_exists()? {
-            write_file(&path, &json)?;
+        if new_index {
+            write_file(&index_path, &json)?;
         }
         Ok(written)
     }
@@ -1466,7 +1603,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::create(dir.path(), dir.path(), Pnpm::V9).unwrap();
         assert_eq!(store.files_left, MAX_ALL_FILES);
-        store.files_left = 3;
+        // The package has two files and an index.
+        store.files_left = 5;
         let tarball = dir.path().join("tarball");
         fs::write(
             &tarball,
@@ -1484,6 +1622,8 @@ mod tests {
             };
             store.add(&package, &tarball, MAX_UNPACKED)
         };
+        add(1).unwrap();
+        // The same tarball again adds no index.
         add(1).unwrap();
         // The limit is not one for each package.
         let error = add(2).unwrap_err();
