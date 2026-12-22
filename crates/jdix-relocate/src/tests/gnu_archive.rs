@@ -36,7 +36,7 @@ fn sh(data: &[u8], index: usize, field: usize) -> usize {
 }
 
 // An x86-64 ET_REL with code, one merged string section and the section names.
-fn elf(path: &str, text: &[u8]) -> Vec<u8> {
+pub(super) fn elf(path: &str, text: &[u8]) -> Vec<u8> {
     let literals = format!("before\0{path}/lib\0{path}\0");
     let strings = 64 + text.len();
     let names = strings + literals.len();
@@ -70,7 +70,7 @@ fn elf(path: &str, text: &[u8]) -> Vec<u8> {
     data
 }
 
-fn header(bytes: &mut Vec<u8>, name: &str, size: usize) {
+pub(super) fn header(bytes: &mut Vec<u8>, name: &str, size: usize) {
     let fields = if name == "//" {
         format!("{name:<48}{size:<10}`\n")
     } else {
@@ -88,7 +88,7 @@ fn padded(bytes: &mut Vec<u8>, data: &[u8]) {
 
 // The layout GNU ar writes: a symbol table naming one symbol per object,
 // long names in the `//` member, then the objects.
-fn gnu(objects: &[(&str, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn gnu(objects: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let symbols: Vec<_> = (0..objects.len()).map(|i| format!("symbol{i}")).collect();
     gnu_with(objects, &symbols)
 }
