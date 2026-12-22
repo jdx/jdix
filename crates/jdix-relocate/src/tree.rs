@@ -584,6 +584,9 @@ pub(crate) fn flush_device(dir: &Path) -> io::Result<()> {
     {
         DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
         SEALED_UNFLUSHED.with(|n| n.set(0));
+        if SKIP_SYNC.with(|skip| skip.get()) {
+            return Ok(());
+        }
     }
     let dir = File::open(dir)?;
     Ok(rustix::io::retry_on_intr(|| {
@@ -1393,6 +1396,26 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn input_limit() -> u64 {
     TEST_INPUT_LIMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SKIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` without making its copies durable. One syncfs or device flush
+/// writes out what every other process left unwritten, so a test of hundreds
+/// of copies could otherwise take minutes on a busy host.
+#[cfg(test)]
+pub(crate) fn without_sync<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SKIP_SYNC.with(|cell| cell.set(self.0));
+        }
+    }
+    let _reset = Reset(SKIP_SYNC.with(|cell| cell.replace(true)));
+    f()
 }
 
 #[cfg(test)]

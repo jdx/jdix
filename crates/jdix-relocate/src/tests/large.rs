@@ -46,8 +46,9 @@ fn same(limit: u64, name: &str, bytes: &[u8]) -> io::Result<(Vec<u8>, Report)> {
     let dir = private();
     let trees = object_with(dir.path(), name, bytes);
     let prefix = private();
-    let whole = relocated(tree::INPUT_LIMIT, &trees, prefix.path());
-    let streamed = relocated(limit, &trees, prefix.path());
+    // Only the bytes are compared, up to hundreds of times in one test.
+    let run = |limit| tree::without_sync(|| relocated(limit, &trees, prefix.path()));
+    let (whole, streamed) = (run(tree::INPUT_LIMIT), run(limit));
     match (whole, streamed) {
         (Ok((expected, report)), Ok((bytes, streamed))) => {
             assert!(bytes == expected, "streamed bytes differ");
