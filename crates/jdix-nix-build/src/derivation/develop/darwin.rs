@@ -467,8 +467,51 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
     assert!(!directory.exists());
 }
 
+/// Remove the scratch directory of a command that has ended. What the shell
+/// left running may still add files, such as the telemetry process that `go`
+/// starts in its own session: macOS has no PID namespace to end it with the
+/// command. Give it a moment to finish.
+fn remove_after_command(directory: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match remove_tree(directory) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+    remove_tree(directory)
+}
+
+#[test]
+fn cleanup_waits_for_a_process_that_still_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("d");
+    fs::create_dir(&directory).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let directory = directory.clone();
+            std::thread::spawn(move || {
+                let mut files = 0;
+                while std::time::Instant::now() < end
+                    && fs::write(directory.join(format!("{writer}-{files}")), "").is_ok()
+                {
+                    files += 1;
+                }
+            })
+        })
+        .collect();
+    let removed = remove_after_command(&directory);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    removed.unwrap();
+    assert!(!directory.exists());
+}
+
 fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {
-    if let Err(source) = remove_tree(&directory) {
+    if let Err(source) = remove_after_command(&directory) {
         return Err(BuildError::DevShellCleanup(Box::new(
             crate::DevShellCleanup {
                 directory,
