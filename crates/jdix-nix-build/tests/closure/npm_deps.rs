@@ -366,3 +366,144 @@ fn rejects_siblings_that_only_supply_each_other() {
         "{error}"
     );
 }
+
+/// `insert`, with the package needing `drv` as well.
+fn insert_needed(closure: &mut FlakeClosure, drv: &str, out: &str, json: Value) {
+    insert(closure, drv, out, json);
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["inputs"]["drvs"][base(drv)] = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+}
+
+/// A copy of a fetcher that is not supported.
+fn patched(mut drv: Value) -> Value {
+    drv["env"]["postPatch"] = json!("rm package-lock.json");
+    drv
+}
+
+#[test]
+fn waits_for_a_sibling_that_a_later_choice_reveals() {
+    const OTHER_DRV: &str = "/nix/store/gggggggggggggggggggggggggggggggg-src.txt.drv";
+    const MORE_DRV: &str = "/nix/store/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-more-npm-deps.drv";
+    const MADE_DRV: &str = "/nix/store/iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii-made.drv";
+    const MADE: &str = "/nix/store/66666666666666666666666666666666-made";
+    let mut unsupported = fetchurl();
+    unsupported["structuredAttrs"]["postFetch"] = json!("custom $out");
+    let from_tool = npm_deps(src(), Some(TOOL_DRV));
+    let with_made = |inputs: &[&str]| {
+        let mut closure = siblings_only(from_tool.clone(), from_tool.clone());
+        insert(&mut closure, TOOL_DRV, src(), unsupported.clone());
+        insert(&mut closure, OTHER_DRV, src(), fetchurl());
+        let made = derivation("made", Some(MADE), json!({}), inputs, &[BUILDER]);
+        insert(&mut closure, MADE_DRV, MADE, made);
+        let more = named_npm_deps("more-npm-deps", MADE, Some(MADE_DRV));
+        insert_needed(&mut closure, MORE_DRV, &output_of("more-npm-deps").0, more);
+        closure
+    };
+    // Only the build that MORE_DRV reads needs the supported fetcher.
+    let closure = with_made(&[BUSYBOX_DRV, OTHER_DRV]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache()).unwrap();
+    let mut fetches = plan.fetches().to_vec();
+    fetches.sort_unstable();
+    assert_eq!(fetches, [SRC_DRV, OTHER_DRV, MORE_DRV]);
+    assert_eq!(plan.builds(), [MADE_DRV, ROOT_DRV]);
+
+    // Without it, the reason is still the unsupported fetcher.
+    let closure = with_made(&[BUSYBOX_DRV]);
+    let error = Dirs::new().plan_closure(&closure, &cache()).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m)
+            if m.starts_with(&format!("{SRC_DRV}: src {TOOL_DRV} is not in the binary cache"))),
+        "{error}"
+    );
+}
+
+#[test]
+fn never_reads_a_lockfile_from_its_own_output() {
+    const LAST_DRV: &str = "/nix/store/gggggggggggggggggggggggggggggggg-app-npm-deps.drv";
+    let out = output().0;
+    let nested_out = output_of("nested-npm-deps").0;
+    let good = npm_deps(NPM_SRC, None);
+    // SRC2_DRV reads the output that it would supply: from its unsupported
+    // sibling SRC_DRV, or from TOOL_DRV, which reads it from SRC_DRV.
+    let direct = npm_deps(&out, Some(SRC_DRV));
+    let chained = npm_deps(&nested_out, Some(TOOL_DRV));
+    let nested = named_npm_deps("nested-npm-deps", &out, Some(SRC_DRV));
+    for second in [direct, chained] {
+        let with_last = |last: Value| {
+            let mut closure = siblings_only(patched(good.clone()), second.clone());
+            insert(&mut closure, TOOL_DRV, &nested_out, nested.clone());
+            insert_needed(&mut closure, LAST_DRV, &out, last);
+            closure
+        };
+        let dirs = Dirs::new();
+        let plan = dirs
+            .plan_closure(&with_last(good.clone()), &cache())
+            .unwrap();
+        assert_eq!(plan.fetches(), [LAST_DRV]);
+        assert_eq!(plan.builds(), [ROOT_DRV]);
+
+        let closure = with_last(patched(good.clone()));
+        let error = Dirs::new().plan_closure(&closure, &cache()).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("postPatch")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn checks_what_the_build_of_a_source_reads() {
+    let missing = "/nix/store/99999999999999999999999999999999-source";
+    const PART_DRV: &str = "/nix/store/gggggggggggggggggggggggggggggggg-src.txt.drv";
+    let good = npm_deps(NPM_SRC, None);
+    let from_tool = npm_deps(TOOL, Some(TOOL_DRV));
+    let mut unsupported = fetchurl();
+    unsupported["structuredAttrs"]["postFetch"] = json!("custom $out");
+    let tool = |drvs: &[&str], srcs: &[&str]| derivation("tool", Some(TOOL), json!({}), drvs, srcs);
+    // TOOL_DRV is buildable, but a source or an input of it is unavailable.
+    for (tool, reason) in [
+        (
+            tool(&[BUSYBOX_DRV], &[BUILDER, missing]),
+            format!("{SRC_DRV}: src source {missing} of {TOOL_DRV} is not in the binary cache"),
+        ),
+        (
+            tool(&[BUSYBOX_DRV, PART_DRV], &[BUILDER]),
+            format!("{SRC_DRV}: src {TOOL_DRV}: {PART_DRV} is not in the binary cache"),
+        ),
+    ] {
+        let with_tool = |second: Value| {
+            let mut closure = siblings_only(from_tool.clone(), second);
+            closure.sources.insert(missing.into());
+            insert(&mut closure, PART_DRV, src(), unsupported.clone());
+            insert(&mut closure, TOOL_DRV, TOOL, tool.clone());
+            closure
+        };
+        let dirs = Dirs::new();
+        let plan = dirs
+            .plan_closure(&with_tool(good.clone()), &cache())
+            .unwrap();
+        assert_eq!(plan.fetches(), [SRC2_DRV]);
+        assert_eq!(plan.builds(), [ROOT_DRV]);
+
+        let closure = with_tool(from_tool.clone());
+        let error = Dirs::new().plan_closure(&closure, &cache()).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.starts_with(&reason)),
+            "{error}"
+        );
+    }
+
+    // With everything available, it is built before its reader.
+    let mut closure = siblings_only(from_tool, good);
+    insert(
+        &mut closure,
+        TOOL_DRV,
+        TOOL,
+        tool(&[BUSYBOX_DRV], &[BUILDER]),
+    );
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache()).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert_eq!(plan.builds(), [TOOL_DRV, ROOT_DRV]);
+}
