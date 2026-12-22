@@ -427,7 +427,14 @@ fn object_strings<H: FileHeader<Endian = LE>>(
             vec![range.clone()]
         } else if referenced(&range) && is_constants(section) {
             if arrays.is_none() {
-                arrays = Some(text_arrays(&sections, data, referenced, most, &mut unread)?);
+                arrays = Some(text_arrays(
+                    header,
+                    &sections,
+                    data,
+                    referenced,
+                    most,
+                    &mut unread,
+                )?);
             }
             arrays.as_mut()?.remove(&index)?
         } else if referenced(&range) {
@@ -475,6 +482,21 @@ fn is_constants<S: SectionHeader<Endian = LE>>(section: &S) -> bool {
         && section.sh_entsize(LE).into() == 0
 }
 
+/// How many bytes a relocation in an object writes at most. The types with four
+/// are the ones in tables of numbers, such as a `switch` statement's, which can
+/// end where an array starts. No other type writes more than eight.
+fn written(machine: elf::Machine, kind: elf::RelocationType) -> usize {
+    match (machine, kind) {
+        (elf::EM_386, elf::R_386_32 | elf::R_386_PC32 | elf::R_386_GOTOFF)
+        | (
+            elf::EM_X86_64,
+            elf::R_X86_64_32 | elf::R_X86_64_32S | elf::R_X86_64_PC32 | elf::R_X86_64_PLT32,
+        )
+        | (elf::EM_AARCH64, elf::R_AARCH64_ABS32 | elf::R_AARCH64_PREL32) => 4,
+        _ => 8,
+    }
+}
+
 // The character arrays with a store reference in the sections of constants, by
 // section and sorted by start. The array is all the bytes of an object symbol:
 // text that may end in NULs, but need not. No other symbol may share some of
@@ -483,17 +505,19 @@ fn is_constants<S: SectionHeader<Endian = LE>>(section: &S) -> bool {
 // an array, often in parts that hold some of its text themselves. This reads the symbols and
 // relocations once for all sections, and takes what it reads from `unread`.
 fn text_arrays<H: FileHeader<Endian = LE>>(
+    header: &H,
     sections: &SectionTable<'_, H>,
     data: &[u8],
     referenced: impl Fn(&Range<usize>) -> bool,
     most: usize,
     unread: &mut usize,
 ) -> Option<BTreeMap<usize, Vec<Range<usize>>>> {
+    let machine = header.e_machine(LE);
     let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
     // The section, file range and type of a symbol that names some bytes of a
     // section of constants, or `Some(None)` for any other symbol. A symbol
-    // whose section or range is invalid could share bytes with an array, so
-    // it refuses the object.
+    // whose section, or range in a section of constants, is invalid could share
+    // bytes with an array, so it refuses the object.
     let named = |at, symbol: &H::Sym| {
         let Some(SectionIndex(index)) = symbols.symbol_section(LE, symbol, at).ok()? else {
             return Some(None);
@@ -551,10 +575,9 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
         let size = usize::try_from(section.sh_size(LE).into()).ok()?;
         *unread = unread.checked_sub(size)?;
         let (base, _) = sections.section(SectionIndex(index)).ok()?.file_range(LE)?;
-        // No relocation in an object writes more than eight bytes.
-        let apart = |at: u64| {
+        let apart = |at: u64, kind| {
             let at = usize::try_from(base.checked_add(at)?).ok()?;
-            shared(index, at, at.checked_add(8)?)
+            shared(index, at, at.checked_add(written(machine, kind))?)
                 .is_none()
                 .then_some(())
         };
@@ -563,13 +586,13 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
                 let (entries, _) = section.rel(LE, data).ok()??;
                 entries
                     .iter()
-                    .try_for_each(|e| apart(e.r_offset(LE).into()))?;
+                    .try_for_each(|e| apart(e.r_offset(LE).into(), e.r_type(LE)))?;
             }
             elf::SHT_RELA => {
                 let (entries, _) = section.rela(LE, data).ok()??;
                 entries
                     .iter()
-                    .try_for_each(|e| apart(e.r_offset(LE).into()))?;
+                    .try_for_each(|e| apart(e.r_offset(LE).into(), e.r_type(LE, false)))?;
             }
             _ => return None,
         }

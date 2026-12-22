@@ -18,6 +18,10 @@ pub(super) struct Object {
     data: Vec<u8>,
     /// Start, size, type and section.
     pub(super) symbols: Vec<(usize, usize, u8, u16)>,
+    /// 62 for x86-64 or 183 for AArch64 if `wide`.
+    machine: u64,
+    /// The type of the relocations.
+    kind: u64,
     relocations: Vec<usize>,
     /// The name of the array with the text.
     pub(super) name: &'static [u8],
@@ -31,6 +35,8 @@ impl Object {
             flags: 2, // SHF_ALLOC
             data: Vec::new(),
             symbols: vec![(0, 0, SECTION, 1)],
+            machine: 62,
+            kind: 1, // R_X86_64_64 or R_386_32
             relocations: Vec::new(),
             name: b"tzdirslash",
         };
@@ -63,7 +69,7 @@ impl Object {
         let mut data = vec![0; header];
         data[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1 + u8::from(self.wide), 1, 1]);
         put(&mut data, 16, 1, 2); // ET_REL
-        put(&mut data, 18, if self.wide { 62 } else { 3 }, 2);
+        put(&mut data, 18, if self.wide { self.machine } else { 3 }, 2);
         put(&mut data, 20, 1, 4);
         let mut parts = vec![(data.len(), self.data.len())];
         data.extend_from_slice(&self.data);
@@ -74,7 +80,7 @@ impl Object {
         data.resize(start + entry * self.relocations.len(), 0);
         for (i, &at) in self.relocations.iter().enumerate() {
             put(&mut data, start + entry * i, at as u64, word);
-            put(&mut data, start + entry * i + word, 1, word);
+            put(&mut data, start + entry * i + word, self.kind, word);
         }
         parts.push((start, data.len() - start));
 
@@ -183,6 +189,23 @@ fn archive_arrays_are_rewritten_in_place() {
             object
         });
     }
+    // The bits, machine and types of relocations that write four bytes.
+    for (wide, machine, kinds) in [
+        (false, 3, &[1, 2, 9][..]),
+        (true, 62, &[2, 4, 10, 11]),
+        (true, 183, &[258, 261]),
+    ] {
+        for &kind in kinds {
+            let make = |path: &str, before| {
+                let mut object = Object::new(path);
+                (object.wide, object.machine, object.kind) = (wide, machine, kind);
+                object.relocations = vec![object.text().start - before];
+                object
+            };
+            accepted("a four-byte relocation right before", |path| make(path, 4));
+            refused("a four-byte relocation", make(ROOT, 3).library());
+        }
+    }
     accepted("symbols elsewhere", |path| {
         let mut object = Object::new(path);
         let text = object.text();
@@ -248,13 +271,25 @@ fn archive_arrays_with_anything_else_are_refused() {
     for byte in [0, 1, 0x7f, 0xff] {
         case("not text", &|o| o.data[text.end - 3] = byte);
     }
-    for wide in [true, false] {
-        for at in [text.start - 7, text.start, text.start + 9, text.end - 1] {
+    for (wide, before) in [(true, 7), (false, 3)] {
+        for at in [
+            text.start - before,
+            text.start,
+            text.start + 9,
+            text.end - 1,
+        ] {
             case("relocated", &|o| {
                 o.wide = wide;
                 o.relocations = vec![0, at];
             });
         }
+    }
+    // An eight-byte type, and one that is not known.
+    for kind in [1, 0xfff] {
+        case("relocated right before", &|o| {
+            o.kind = kind;
+            o.relocations = vec![text.start - 4];
+        });
     }
     for flags in [0, 3, 6, 0x12, 0x22, 0x402, 0x802] {
         case("section flags", &|o| o.flags = flags);

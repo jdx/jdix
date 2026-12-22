@@ -1,4 +1,4 @@
-use super::source::{component, sha256_sri};
+use super::source::{component, sha256_sri, subdirectory};
 use super::{Error, Forge, at_node, wire};
 use std::collections::BTreeMap;
 
@@ -196,7 +196,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     if !sha256_sri(nar_hash)
         || attrs
             .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+            .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory))
         || ["lastModified", "revCount"]
             .iter()
             .any(|key| attrs.get(*key).is_some_and(|v| !v.is_u64()))
@@ -293,7 +293,7 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
         || attrs.get("ref").is_some_and(|r| !r.is_string())
         || attrs
             .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+            .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory))
         // Nix rejects a shallow fetch whose result lacks a locked revCount.
         || (shallow && rev_count.is_some())
     {
