@@ -116,7 +116,8 @@ proptest! {
         let (_prefix, paths, closure) = fixture();
         let mut bytes = header.to_vec();
         let contents = assemble(&pieces, &closure);
-        if framed && header.starts_with(b"FOR1") {
+        let wrapped = framed && header.starts_with(b"FOR1");
+        if wrapped {
             // One chunk that holds a binary term, so that its string is read.
             let len = u32::try_from(contents.len()).unwrap();
             bytes.extend(b"Attr");
@@ -134,7 +135,13 @@ proptest! {
             bytes[4..8].copy_from_slice(&rest.to_be_bytes());
         }
         let len = bytes.len();
-        let _ = binary::rewrite(&mut bytes, &paths, &mut Report::default());
+        let result = binary::rewrite(&mut bytes, &paths, &mut Report::default());
         prop_assert_eq!(bytes.len(), len);
+        if wrapped && result.is_ok() {
+            for path in &closure {
+                let found = memchr::memmem::find(&bytes, path.as_bytes());
+                prop_assert!(found.is_none(), "{} survived", path);
+            }
+        }
     }
 }
