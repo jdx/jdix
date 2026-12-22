@@ -191,14 +191,7 @@ impl<'a> LargeSource<'a> {
         name: &str,
         mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<(String, Vec<u8>)> {
-        let mut out = Limited {
-            bytes: Vec::new(),
-            max: self.nar_size(),
-        };
-        self.write_filtered(path, &mut out, &mut include)?;
-        let path = crate::identity::nar(name, Sha256::digest(&out.bytes).into(), &[])
-            .map_err(|_| invalid("invalid copied source name"))?;
-        Ok((path, out.bytes))
+        todo!()
     }
 
     /// Like [Self::filtered_path], but hash the canonical NAR as it is
@@ -211,76 +204,7 @@ impl<'a> LargeSource<'a> {
         name: &str,
         mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<(String, [u8; 32], usize)> {
-        let mut out = Digesting {
-            hash: Sha256::new(),
-            len: 0,
-            max: self.nar_size(),
-        };
-        self.write_filtered(path, &mut out, &mut include)?;
-        let digest = out.hash.finalize().into();
-        let path = crate::identity::nar(name, digest, &[])
-            .map_err(|_| invalid("invalid copied source name"))?;
-        Ok((path, digest, out.len))
-    }
-
-    fn write_filtered(
-        &self,
-        path: &str,
-        out: &mut impl Write,
-        include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
-    ) -> io::Result<()> {
-        let (resolved, entry) = self.resolve(path)?;
-        nar::write_string(out, nar::MAGIC)?;
-        let node = self.indexed(&resolved)?;
-        if !matches!(entry, Entry::Directory) {
-            return self.write_node(node, out);
-        }
-        // Children follow their directory in archive order. Read ahead to
-        // the end of its node, or as far as needed when a filtered view
-        // kept no node for it.
-        let limit = match node.len {
-            0 => u32::MAX,
-            len => node.start + len,
-        };
-        let mut window = Window::new(self.0.backing, limit);
-        self.write_filtered_dir(resolved.as_bytes(), out, include, &mut window)
-    }
-
-    fn write_filtered_dir(
-        &self,
-        dir: &[u8],
-        out: &mut impl Write,
-        include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
-        window: &mut Window<'a>,
-    ) -> io::Result<()> {
-        for token in [b"(".as_slice(), b"type", b"directory"] {
-            nar::write_string(out, token)?;
-        }
-        let mut child_path = dir.to_vec();
-        if !dir.is_empty() {
-            child_path.push(b'/');
-        }
-        let prefix = child_path.len();
-        for (name, child) in self.children(dir) {
-            child_path.truncate(prefix);
-            child_path.extend_from_slice(name);
-            let is_dir = matches!(child.kind, RawKind::Directory);
-            let leaf_bytes = if is_dir { 0 } else { child.len as usize };
-            if !include(&child_path, &child.entry(self.0.backing), leaf_bytes)? {
-                continue;
-            }
-            for token in [b"entry".as_slice(), b"(", b"name", name, b"node"] {
-                nar::write_string(out, token)?;
-            }
-            if is_dir {
-                self.write_filtered_dir(&child_path, out, include, window)?;
-            } else {
-                self.trace(|trace| trace.entry(&child_path));
-                window.each(child.start, child.len, |bytes| out.write_all(bytes))?;
-            }
-            nar::write_string(out, b")")?;
-        }
-        nar::write_string(out, b")")
+        todo!()
     }
 
     fn copy_node(
@@ -407,30 +331,7 @@ impl<'a> LargeSource<'a> {
     }
 
     fn children(&self, dir: &[u8]) -> impl Iterator<Item = (&[u8], &Raw)> + use<'_, 'a> {
-        self.trace(|trace| trace.listing(dir));
-        let mut prefix = dir.to_vec();
-        if !dir.is_empty() {
-            prefix.push(b'/');
-        }
-        let mut range = self.0.entries_from(&prefix);
-        std::iter::from_fn(move || {
-            loop {
-                let (key, entry) = range.next()?;
-                let name = key.strip_prefix(prefix.as_slice())?;
-                if name.is_empty() {
-                    continue; // archive root
-                }
-                let Some(slash) = name.iter().position(|&byte| byte == b'/') else {
-                    return Some((name, entry));
-                };
-                // Seek only after encountering a descendant. Siblings such
-                // as foo-file and foo.z sort between foo and foo/sub. The
-                // first possible key after foo/… is foo0 (inclusive).
-                let mut next = key[..prefix.len() + slash].to_vec();
-                next.push(b'/' + 1);
-                range = self.0.entries_from(&next);
-            }
-        })
+        std::iter::from_fn(|| todo!())
     }
 }
 

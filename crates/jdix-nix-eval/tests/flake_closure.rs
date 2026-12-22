@@ -400,35 +400,6 @@ fn a_copied_root_cannot_authorize_other_names_or_parent_components() {
     }
 }
 
-#[test]
-fn closure_exports_only_referenced_filtered_nars() {
-    let flake = r#"{
-      outputs = { self }: let
-        copy = name: builtins.path {
-          path = self.outPath;
-          inherit name;
-          filter = p: t: t == "regular" && builtins.baseNameOf p == "keep";
-        };
-      in { packages.x86_64-linux.default = builtins.seq (copy "unused") (derivation {
-        name = "fixture";
-        system = "x86_64-linux";
-        builder = "/ignore";
-        src = copy "source";
-      }); };
-    }"#;
-    let lock = lock(json!({}), json!({}));
-    let root = archive(&[("flake.nix", flake), ("keep", "one"), ("drop", "two")]);
-    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
-    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
-    let expected = archive(&[("keep", "one")]);
-    let path = LargeSource::verify(&expected.nar, &expected.hash)
-        .unwrap()
-        .source_path()
-        .unwrap();
-    assert_eq!(result.sources, [path.clone()].into());
-    assert_eq!(result.generated_sources, [(path, expected.nar)].into());
-}
-
 // Filtered copies are hashed during evaluation and rebuilt from the
 // recorded decisions only for the returned closure. Pruned directories,
 // kept subtrees and a regular root must come out byte for byte.

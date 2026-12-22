@@ -10,39 +10,7 @@ use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn archive_path(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::Set(args) = self.force(arg, depth)? else {
-            return Err(Error::Type("attribute set for builtins.path"));
-        };
-        let mut name = None;
-        let mut literal = None;
-        let mut filter = None;
-        for (key, id) in args.iter() {
-            self.charge(64 + key.len())?;
-            match key.as_str() {
-                Some("name") => {
-                    let Head::String(text) = self.force(*id, depth)? else {
-                        return Err(Error::Type("plain name for builtins.path"));
-                    };
-                    if !text.is_empty() {
-                        name = Some(text);
-                    }
-                }
-                Some("path") => {
-                    let filtered = self.lookup(&args, "filter")?.is_some();
-                    literal = Some(self.source_argument(*id, depth, filtered)?);
-                }
-                Some("filter") => filter = Some(self.source_filter(*id, depth)?),
-                Some("recursive") => match self.force(*id, depth)? {
-                    Head::Bool(true) => {}
-                    Head::Bool(false) => return Err(Error::Unsupported("flat path copy")),
-                    _ => return Err(Error::Type("boolean recursive flag")),
-                },
-                Some("sha256") => return Err(Error::Unsupported("hashed path")),
-                _ => return Err(Error::Unexpected(key.to_string())),
-            }
-        }
-        let literal = literal.ok_or_else(|| Error::Missing("path".into()))?;
-        self.copy_archive_path(&literal, name.as_deref(), filter, depth)
+        todo!()
     }
 
     pub(in crate::eval) fn filter_source(
@@ -51,10 +19,7 @@ impl<'a> Eval<'a> {
         path: Id,
         depth: usize,
     ) -> Result<Head<'a>> {
-        // Nix coerces the second argument before forcing the predicate.
-        let literal = self.source_argument(path, depth, true)?;
-        let filter = self.source_filter(filter, depth)?;
-        self.copy_archive_path(&literal, None, Some(filter), depth)
+        todo!()
     }
 
     fn source_argument(&mut self, id: Id, depth: usize, filtered: bool) -> Result<Rc<SourcePath>> {
@@ -96,12 +61,7 @@ impl<'a> Eval<'a> {
     }
 
     fn source_filter(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
-        let value = self.force(id, depth)?;
-        match &value {
-            Head::Closure(..) | Head::Primitive(_) => Ok(value),
-            Head::Set(fields) if self.lookup(fields, "__functor")?.is_some() => Ok(value),
-            _ => Err(Error::Type("function for source filter")),
-        }
+        todo!()
     }
 
     fn copy_archive_path(
@@ -145,52 +105,7 @@ impl<'a> Eval<'a> {
         let mut filtered = None;
         let mut named = None;
         let copied = if let Some(filter) = filter {
-            let (resolved, entry) = source
-                .resolve_metered(&path, true, charge)
-                .map_err(source_error)?;
-            self.charge(256 + name.len())?;
-            let directory = matches!(entry, Entry::Directory);
-            if let Entry::Regular { contents, .. } = entry {
-                // A regular root is always included without a filter call.
-                self.charge(2 * contents.len())?;
-            }
-            let mut kept = BTreeSet::new();
-            // Hash the copy without keeping its NAR. The decisions recorded
-            // here rebuild it only if the final closure references it.
-            let (copied, digest, nar_size) = source
-                .filtered_digest(&resolved, name, |child, entry, leaf_bytes| {
-                    let keep = self
-                        .keep_path(&filter, (tree, root), child, entry, leaf_bytes, depth)
-                        .map_err(io::Error::other)?;
-                    if keep && directory {
-                        self.charge(64 + child.len())
-                            .map_err(|_| io::Error::from(ErrorKind::QuotaExceeded))?;
-                        kept.insert(Box::from(child));
-                    }
-                    Ok(keep)
-                })
-                .map_err(source_error)?;
-            if directory {
-                // Reading the copy needs its identity, not its bytes.
-                self.charge(nar_size)?;
-            }
-            let copy = Rc::new(FilteredCopy {
-                tree,
-                path: resolved,
-                digest,
-                nar_size,
-                kept,
-            });
-            if self.identities.records.is_some() {
-                self.identities
-                    .filtered_copies
-                    .entry(copied.clone())
-                    .or_insert_with(|| (copy.clone(), name.to_owned()));
-            }
-            if directory {
-                filtered = Some(copy);
-            }
-            copied
+            todo!()
         } else {
             let copied = source
                 .named_path_metered(&path, name, charge)
@@ -267,45 +182,6 @@ impl<'a> Eval<'a> {
         deps.archive_copy = filtered.map(ArchiveCopy::Filtered).or(named);
         output.text = copied;
         Ok(output.finish())
-    }
-
-    fn keep_path(
-        &mut self,
-        filter: &Head<'a>,
-        (tree, root): (crate::bundle::TreeId, &str),
-        child: &[u8],
-        entry: &Entry<'_>,
-        leaf_bytes: usize,
-        depth: usize,
-    ) -> Result<bool> {
-        self.charge(384 + root.len() + 2 * child.len())?;
-        let child = std::str::from_utf8(child)
-            .map_err(|_| Error::Unsupported("non-UTF-8 path filter entry"))?;
-        let kind = super::directory::entry_kind(entry);
-        let mut plain: Plain = format!("{root}/{child}").into();
-        plain.origin = SourcePath::archive_entry(tree, child).ok().map(Rc::new);
-        let path = self.push(Thunk::Done(Head::String(plain)));
-        // The filter sees the tree's store path, hash included, even when
-        // the copy itself is named or below the root. Record that only if
-        // the filter forces the path; baseNameOf of a child does not.
-        let path = if self.archive_source(tree)?.is_traced() {
-            self.push(Thunk::Observed {
-                tree,
-                value: path,
-                metadata: false,
-            })
-        } else {
-            path
-        };
-        let kind = self.push(Thunk::Done(Head::String(kind.into())));
-        let step = self.apply(filter.clone(), path, depth + 1)?;
-        let Head::Bool(keep) = self.apply(step, kind, depth + 1)? else {
-            return Err(Error::Type("boolean path filter result"));
-        };
-        if keep {
-            self.charge(2 * leaf_bytes)?;
-        }
-        Ok(keep)
     }
 }
 

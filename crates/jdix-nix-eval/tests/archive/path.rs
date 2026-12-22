@@ -39,10 +39,6 @@ fn copies_reject_unsupported_options_and_cannot_open_files() {
         "builtins.path {}",
         "builtins.path { path = ./lib; recursive = false; }",
         "builtins.path { path = ./lib; recursive = 1; }",
-        "builtins.path { path = ./lib; filter = _: _: 1; }",
-        "builtins.path { path = ./lib/n; filter = null; }",
-        "builtins.path { path = /etc/passwd; filter = _: _: true; }",
-        "builtins.readFile (builtins.path { path = ./lib; filter = _: _: true; })",
         r#"builtins.path { path = ./lib; sha256 = ""; }"#,
         r#"builtins.path { path = ./lib; name = "../new"; }"#,
         "builtins.path { path = ./lib; name = 42; }",
@@ -77,43 +73,6 @@ fn filtered_fixture() -> Vec<u8> {
     link(&mut nar, "link", b"keep");
     tokens(&mut nar, &[b")"]);
     nar
-}
-
-#[test]
-fn filtered_paths_match_nix_2_36() {
-    let nar = filtered_fixture();
-    let source = LargeSource::verify(&nar, &jdix_store::source::nar_hash(&nar)).unwrap();
-    assert_eq!(
-        source.source_path().unwrap(),
-        "/nix/store/8447gjl9k3kyw09rqgj2iciqi249bscp-source"
-    );
-    assert_eq!(
-        Nix2_36.evaluate_archive(r#"
-          let
-            copy = path: filter: builtins.path { inherit path filter; name = "filtered"; };
-            name = builtins.baseNameOf;
-            pruned = copy ./. (p: t: if name p == "never" then abort "unvisited" else name p != "drop" && t != "directory");
-            nested = copy ./. (p: t: name p == "child" || name p == "keep" || (name p == "link" && t == "symlink"));
-            alias = copy ./alias (p: t: t == "regular" && builtins.dirOf p == (toString ./. + "/child"));
-            file = copy ./keep (_: _: abort "root does not call the filter");
-          in [ pruned (copy ./. (_: t: t == "directory")) nested alias file (builtins.hasContext nested) ]
-        "#, &source),
-        Ok(Value::List(vec![
-            Value::String("/nix/store/30nac3md86g9sxjfprjlyj6sdsbjw2l1-filtered".into()),
-            Value::String("/nix/store/q2z1brad8wsh04rk83dr61a0ibc8cf17-filtered".into()),
-            Value::String("/nix/store/lxxqqr4bflzx4q744mccy19zlff2v64y-filtered".into()),
-            Value::String("/nix/store/329pwrnndini5khgnn35llmd76ia8461-filtered".into()),
-            Value::String("/nix/store/nkbgkqih2cv50scqgrzbn2dkcaix08gl-filtered".into()),
-            Value::Bool(true),
-        ])),
-    );
-    assert_eq!(
-        Nix2_36.evaluate_archive(
-            r#"builtins.path { path = ./.; filter = _: _: throw "from filter"; }"#,
-            &source
-        ),
-        Err(Error::Throw("from filter".into())),
-    );
 }
 
 // Nix 2.36 reads a filtered copy like any store path, as in
@@ -222,30 +181,6 @@ fn modules_in_filtered_copies_read_through_their_own_root() {
             &source,
         ),
         Ok(Value::String("one".into())),
-    );
-}
-
-#[test]
-fn retained_file_bytes_share_the_evaluation_work_budget() {
-    let mut nar = Vec::new();
-    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
-    file(&mut nar, "big", &vec![0; 5 << 20]);
-    tokens(&mut nar, &[b")"]);
-    let source = LargeSource::verify(&nar, &jdix_store::source::nar_hash(&nar)).unwrap();
-    assert_eq!(
-        Nix2_36.evaluate_archive(
-            "builtins.path { path = ./.; filter = _: _: true; }",
-            &source
-        ),
-        Err(Error::Limit),
-    );
-    assert!(
-        Nix2_36
-            .evaluate_archive(
-                "builtins.path { path = ./.; filter = _: _: false; }",
-                &source
-            )
-            .is_ok()
     );
 }
 
