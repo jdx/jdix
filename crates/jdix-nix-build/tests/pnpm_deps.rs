@@ -556,7 +556,7 @@ fn unlinked() -> String {
 #[test]
 fn installs_only_the_filtered_workspaces() {
     type Cases<'a> = &'a [(&'a str, &'a [(&'a str, &'a [Entry])])];
-    let filters = |pnpm: &str, npmrc: &str, lock: String, cases: Cases| {
+    let filters = |pnpm: &str, settings: [&str; 2], lock: String, cases: Cases| {
         for (filter, packages) in cases {
             let dirs = Dirs::new();
             let inputs = dirs.source(&[
@@ -564,18 +564,21 @@ fn installs_only_the_filtered_workspaces() {
                 ("packages/other/package.json", "{\"name\":\"other\"}"),
                 ("packages/web/package.json", "{\"name\":\"@app/web\"}"),
                 ("pnpm-lock.yaml", &lock),
-                (".npmrc", npmrc),
+                (".npmrc", settings[0]),
+                ("pnpm-workspace.yaml", settings[1]),
             ]);
-            let drv = deps(&expected(2, 9, packages), 2, pnpm, filter);
+            // The other versions have the empty directories of pnpm 10 too.
+            let (version, major) = if pnpm == PNPM_10 { (3, 10) } else { (2, 9) };
+            let drv = deps(&expected(version, major, packages), version, pnpm, filter);
             if let Err(error) = dirs.realize(&drv, &inputs, get) {
-                panic!("{filter}: {error}");
+                panic!("{pnpm} {settings:?} {filter}: {error}");
             }
         }
     };
     // The root project is always part of it.
     filters(
         PNPM_9,
-        "",
+        ["", ""],
         unlinked(),
         &[
             ("--filter=app", &ALL[..2]),
@@ -589,19 +592,22 @@ fn installs_only_the_filtered_workspaces() {
     // So is a project it links to.
     filters(
         PNPM_9,
-        "node-linker=isolated",
+        ["node-linker=isolated", ""],
         lock(),
         &[("--filter=app", ALL), ("'--filter=.'", ALL)],
     );
     // These install the whole workspace.
     let old = PNPM_9.replace("9.15.9", "9.4.0");
-    filters(&old, "", unlinked(), &[("--filter=app", ALL)]);
-    filters(
-        PNPM_9,
-        "node-linker = hoisted",
-        unlinked(),
-        &[("--filter=app", ALL)],
-    );
+    filters(&old, ["", ""], unlinked(), &[("--filter=app", ALL)]);
+    for (pnpm, settings, packages) in [
+        (PNPM_9, ["node-linker = hoisted", ""], ALL),
+        (PNPM_10, ["", "nodeLinker: 'hoisted'"], ALL),
+        // pnpm knows no other spellings, and older ones no settings there.
+        (PNPM_9, ["nodeLinker=hoisted", ""], &ALL[..2]),
+        (PNPM_9, ["", "nodeLinker: hoisted"], &ALL[..2]),
+    ] {
+        filters(pnpm, settings, unlinked(), &[("--filter=app", packages)]);
+    }
 }
 
 #[test]
@@ -736,6 +742,7 @@ fn fails_closed_on_unsupported_derivations() {
             "npm_config_node_linker is unsupported",
         ),
         ("SOURCE_DATE_EPOCH", "1".into(), "with SOURCE_DATE_EPOCH 1"),
+        ("NODE_ENV", "production".into(), "with NODE_ENV production"),
     ] {
         let mut drv = drv.clone();
         drv["env"][key] = json!(value);
@@ -800,6 +807,17 @@ fn fails_closed_on_unsupported_sources() {
         ),
         (
             vec![
+                (
+                    "package.json",
+                    "{\"pnpm\":{\"configDependencies\":{\"a\":\"1\"}}}".into(),
+                ),
+                ("pnpm-lock.yaml", lock.clone()),
+            ],
+            "",
+            "configDependencies in package.json",
+        ),
+        (
+            vec![
                 (".npmrc", "@x:registry=https://npm.example.invalid/".into()),
                 ("pnpm-lock.yaml", lock.clone()),
             ],
@@ -847,6 +865,23 @@ fn refuses_every_spelling_of_a_setting_that_picks_packages() {
         ("registry[]=https://registry.npmjs.org/", "registry[]"),
         // Without a value it is true.
         ("production", "production"),
+        // Every space around a key goes, also one that is not ASCII.
+        ("\u{a0}production\u{a0}=true", "production"),
+        ("\u{a0}\"production\"\u{a0}=\u{a0}true", "production"),
+        ("a=b\rproduction=true", "production"),
+        ("recursive-install=false", "recursive-install"),
+        (
+            "shared-workspace-lockfile=false",
+            "shared-workspace-lockfile",
+        ),
+        ("package-lock=false", "package-lock"),
+        ("lockfile=false", "lockfile"),
+        ("lockfile-dir=packages", "lockfile-dir"),
+        ("store-dir=/tmp/store", "store-dir"),
+        ("filter=web", "filter"),
+        ("filter-prod=web", "filter-prod"),
+        ("lockfile-only", "lockfile-only"),
+        ("offline=true", "offline"),
         ("${KEY}=dev", "${KEY}"),
     ] {
         let dirs = Dirs::new();
@@ -856,11 +891,79 @@ fn refuses_every_spelling_of_a_setting_that_picks_packages() {
         let reason = format!("{key} in .npmrc is unsupported");
         assert!(error.to_string().contains(&reason), "{npmrc}: {error}");
     }
-    // Others may be lists or have no value.
-    let npmrc = "# omit\npublic-hoist-pattern[]=*types*\nshamefully-hoist\n[section]\n\
-        //${HOST}/:_password=x\n";
+    // Others may be lists or have no value, and these change nothing.
+    let npmrc = "# omit\npublic-hoist-pattern[]=*types*\nshamefully-hoist\n\
+        //${HOST}/:_password=x\nlockfile = \"true\"\nrecursive-install=true\n\
+        production=false\n";
     let dirs = Dirs::new();
     let inputs = dirs.source(&[("pnpm-lock.yaml", &lock()), (".npmrc", npmrc)]);
+    let drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+    dirs.realize(&drv, &inputs, get).unwrap();
+}
+
+#[test]
+fn refuses_files_that_could_hide_a_setting() {
+    for (file, text, reason) in [
+        // The keys of the first level may be indented, or in a flow mapping.
+        (
+            "pnpm-workspace.yaml",
+            "  packages:\n    - a\n  dev: true\n",
+            "line 1 in",
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "# x\n{packages: [a], dev: true}\n",
+            "line 2 in",
+        ),
+        ("pnpm-workspace.yaml", "--- {dev: true}\n", "line 1 in"),
+        ("pnpm-workspace.yaml", "a: 1\n---\ndev: true\n", "line 2 in"),
+        ("pnpm-workspace.yaml", "\u{feff}dev: true\n", "line 1 in"),
+        ("pnpm-workspace.yaml", "\"d\\x65v\": true\n", "line 1 in"),
+        ("pnpm-workspace.yaml", "? dev\n: true\n", "line 1 in"),
+        (
+            "pnpm-workspace.yaml",
+            "a: &a {dev: true}\n<<: *a\n",
+            "line 2 in",
+        ),
+        ("pnpm-workspace.yaml", "!!str dev: true\n", "line 1 in"),
+        ("pnpm-workspace.yaml", "a: 1\rdev: true\n", "dev in"),
+        ("pnpm-workspace.yaml", "dev :\n  true\n", "dev in"),
+        // Text is not a boolean.
+        ("pnpm-workspace.yaml", "dev: 'false'\n", "dev in"),
+        (
+            "pnpm-workspace.yaml",
+            "recursiveInstall: false\n",
+            "recursiveInstall in",
+        ),
+        // Keys after a section are in it.
+        (".npmrc", "a=b\n[section]\nregistry=x\n", "line 2 in"),
+        (".npmrc", "\"d\\u0065v\"=true\n", "line 1 in"),
+        (".npmrc", "dev;x=true\n", "line 1 in"),
+        (".npmrc", "'\"dev\"'=true\n", "line 1 in"),
+        (".npmrc", "\"\u{a0}dev\"=true\n", "line 1 in"),
+        (".npmrc", "\u{feff}dev=true\n", "line 1 in"),
+        (
+            ".pnpmfile.cjs",
+            "module.exports = { hooks: { updateConfig: (c) => c } }\n",
+            "updateConfig in",
+        ),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock()), (file, text)]);
+        let drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = format!("{reason} {file} is unsupported");
+        assert!(error.to_string().contains(&reason), "{text:?}: {error}");
+    }
+    // The styles that projects have.
+    let workspace = "---\n# Projects\npackages:\n- web\n  # more\n  - 'lib/*'\n\n\
+        \"catalog\" :\n  dev: true\nonlyBuiltDependencies: [\n  esbuild,\n]\n\
+        dev: false # all\nnodeLinker: 'isolated'\n";
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&[
+        ("pnpm-lock.yaml", &lock()),
+        ("pnpm-workspace.yaml", workspace),
+    ]);
     let drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
     dirs.realize(&drv, &inputs, get).unwrap();
 }
