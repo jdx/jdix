@@ -272,13 +272,21 @@ impl Dirs {
 
     /// The source with a `composer.lock`, and `lock_file` beside it.
     fn inputs(&self, lock: &str, lock_file: Option<&str>) -> StoreInputs {
+        self.project(&[("composer.lock", lock)], lock_file)
+    }
+
+    /// The source with `files`, which are in the order of their names.
+    fn project(&self, files: &[(&'static str, &str)], lock_file: Option<&str>) -> StoreInputs {
         let src = self.store.join(SRC);
         fs::create_dir(&src).unwrap();
-        fs::write(src.join("composer.lock"), lock).unwrap();
         let mut nar = Vec::new();
         tokens(&mut nar, &["nix-archive-1"]);
-        let lock = Node::Text(lock.to_owned());
-        encode(&mut nar, &Node::Dir(vec![("composer.lock", lock)]));
+        let mut nodes = Vec::new();
+        for (name, text) in files {
+            fs::write(src.join(name), text).unwrap();
+            nodes.push((*name, Node::Text((*text).to_owned())));
+        }
+        encode(&mut nar, &Node::Dir(nodes));
         let mut objects = vec![(SRC, src, nar)];
         if let Some(text) = lock_file {
             let path = self.store.join(LOCK_FILE);
@@ -482,6 +490,12 @@ fn fails_closed_on_unsupported_derivations() {
         ("src", "", "requires src"),
         ("src", &other, "requires src among the inputs"),
         ("composerLock", &other, "requires composerLock among"),
+        ("COMPOSER", "other.json", "COMPOSER is unsupported"),
+        (
+            "COMPOSER_HOME",
+            "/build/home",
+            "COMPOSER_HOME is unsupported",
+        ),
     ] {
         let mut drv = drv.clone();
         drv["env"][key] = json!(value);
@@ -513,6 +527,45 @@ fn fails_closed_on_unsupported_lockfiles() {
             .realize(&deps(repository(false)), &inputs, no_download)
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
+fn refuses_packages_that_composer_takes_from_their_repositories() {
+    let realize = |preferred: Value, get: fn(&str) -> io::Result<Cursor<Vec<u8>>>| {
+        let project = json!({ "config": { "preferred-install": preferred } }).to_string();
+        let dirs = Dirs::new();
+        let inputs = dirs.project(
+            &[("composer.json", &project), ("composer.lock", &lock())],
+            None,
+        );
+        dirs.realize(&deps(repository(false)), &inputs, get)
+            .map(|_| ())
+    };
+    // `acme/two` has a development version.
+    for (preferred, package) in [
+        (json!("source"), "acme/one"),
+        (json!("auto"), "acme/two"),
+        (json!({}), "acme/two"),
+        (json!({ "acme/one": "dist" }), "acme/two"),
+        (json!({ "*": "dist", "ACME/t*o": "source" }), "acme/two"),
+        // The order of the patterns does not matter here.
+        (json!({ "acme/*": "dist", "*/*e": "source" }), "acme/one"),
+    ] {
+        let error = realize(preferred.clone(), no_download).unwrap_err();
+        let reason = format!("has {package}, whose source composer.json prefers");
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(&reason)),
+            "{preferred}: {error}"
+        );
+    }
+    for preferred in [
+        json!(null),
+        json!("dist"),
+        json!({ "*": "dist" }),
+        json!({ "acme/two": "dist", "other/*": "source" }),
+    ] {
+        realize(preferred, get).unwrap();
     }
 }
 

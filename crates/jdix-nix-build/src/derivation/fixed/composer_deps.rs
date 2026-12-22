@@ -28,6 +28,19 @@ use std::io::{self, Read};
 use std::path::Path;
 
 const COMPOSER_LOCK: &str = "composer.lock";
+const COMPOSER_JSON: &str = "composer.json";
+/// Variables of Composer that do not change the output, as most others do, such
+/// as `COMPOSER`, which names another `composer.json`.
+const VARIABLES: &[&str] = &[
+    "COMPOSER_ALLOW_SUPERUSER",
+    "COMPOSER_CACHE_DIR",
+    "COMPOSER_DISABLE_NETWORK",
+    "COMPOSER_HTACCESS_PROTECT",
+    "COMPOSER_MEMORY_LIMIT",
+    "COMPOSER_MIRROR_PATH_REPOS",
+    "COMPOSER_PROCESS_TIMEOUT",
+    "COMPOSER_ROOT_VERSION",
+];
 
 const MAX_PACKAGES: usize = 10_000;
 /// One downloaded archive.
@@ -128,6 +141,10 @@ fn parse(
             return Err(format!("composerRepositoryHook {key} is unsupported"));
         }
     }
+    let variable = |key: &&str| key.starts_with("COMPOSER") && !VARIABLES.contains(key);
+    if let Some(key) = attrs.exported_keys().find(variable) {
+        return Err(format!("composerRepositoryHook {key} is unsupported"));
+    }
     let input = |key: &str| {
         let path = attrs.get(key)?;
         if path.is_empty() {
@@ -163,6 +180,8 @@ struct Entry {
     version: String,
     #[serde(default, rename = "type")]
     kind: Option<String>,
+    #[serde(default)]
+    source: Option<Value>,
     #[serde(default)]
     dist: Option<Dist>,
 }
@@ -200,7 +219,61 @@ struct Archive {
     integrity: Option<Integrity>,
 }
 
-fn packages(text: &[u8], no_dev: bool) -> Result<Vec<Package>, LockError> {
+/// `config.preferred-install` of a `composer.json`: whether to install packages
+/// from their archives or from their Git repositories.
+fn preferred_install(project: &[u8]) -> Result<Value, serde_json::Error> {
+    let project: Value = serde_json::from_slice(project)?;
+    let preferred = project.pointer("/config/preferred-install");
+    Ok(preferred.cloned().unwrap_or_default())
+}
+
+/// Whether Composer could install a package from its Git repository. It uses the
+/// first pattern that matches the name, but here all of them must agree.
+fn prefers_source(preferred: &Value, name: &str, version: &str) -> bool {
+    let version = version.to_ascii_lowercase();
+    let dev = version.starts_with("dev-") || version.ends_with("-dev");
+    let source = |preference: &Value| match preference.as_str() {
+        Some("dist") => false,
+        Some("auto") => dev,
+        _ => true,
+    };
+    match preferred {
+        Value::Null => false,
+        Value::Object(patterns) => {
+            let mut matching = patterns
+                .iter()
+                .filter(|(pattern, _)| matches(pattern, name))
+                .peekable();
+            match matching.peek() {
+                None => dev,
+                Some(_) => matching.any(|(_, preference)| source(preference)),
+            }
+        }
+        preference => source(preference),
+    }
+}
+
+/// Whether `name` matches a pattern in which `*` is for any characters.
+fn matches(pattern: &str, name: &str) -> bool {
+    let (pattern, name) = (pattern.to_lowercase(), name.to_lowercase());
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(mut name) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts = rest.split('*');
+    let last = parts.next_back().unwrap_or_default();
+    for part in parts {
+        let Some((_, tail)) = name.split_once(part) else {
+            return false;
+        };
+        name = tail;
+    }
+    name.ends_with(last)
+}
+
+fn packages(text: &[u8], no_dev: bool, preferred: &Value) -> Result<Vec<Package>, LockError> {
     let lock: Lock = serde_json::from_slice(text).map_err(|err| BadLock(err.to_string()))?;
     let dev = lock.packages_dev.unwrap_or_default();
     let dev = dev.into_iter().filter(|_| !no_dev);
@@ -228,6 +301,12 @@ fn packages(text: &[u8], no_dev: bool) -> Result<Vec<Package>, LockError> {
             let archive = if entry.kind.as_deref() == Some("metapackage") {
                 None
             } else {
+                let source = entry.source.is_some_and(|source| !source.is_null());
+                if source && prefers_source(preferred, &name, &version) {
+                    return Err(UnsupportedLock(format!(
+                        "has {name}, whose source {COMPOSER_JSON} prefers to its dist"
+                    )));
+                }
                 let dist = entry
                     .dist
                     .ok_or_else(|| UnsupportedLock(format!("has no dist of {name}")))?;
@@ -311,7 +390,10 @@ pub(super) fn realize(
             .ok_or_else(|| failed(format!("{} does not exist", lock.name)))?,
         None => read_lock(&src, &[COMPOSER_LOCK], drv)?,
     };
-    let packages = packages(&lock, deps.no_dev).map_err(|error| match error {
+    let preferred = read_file(&src.join(COMPOSER_JSON), COMPOSER_JSON, drv)?
+        .map_or(Ok(Value::Null), |project| preferred_install(&project))
+        .map_err(|err| failed(format!("invalid {COMPOSER_JSON}: {err}")))?;
+    let packages = packages(&lock, deps.no_dev, &preferred).map_err(|error| match error {
         UnsupportedLock(reason) => unsupported(format!("lockfile {reason}")),
         BadLock(reason) => failed(format!("invalid {COMPOSER_LOCK}: {reason}")),
     })?;
