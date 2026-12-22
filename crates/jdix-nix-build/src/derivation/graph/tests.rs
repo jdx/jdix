@@ -387,18 +387,26 @@ fn an_input_hash_under_another_name_references_the_input() {
         .collect();
     assert_eq!(closure, [output.object.store_path.as_str(), TOOL]);
 
-    let prefix = root.join("p");
-    fs::create_dir(&prefix).unwrap();
-    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
-    let report = output.relocate(&prefix, &prefix).unwrap();
+    // The relocated directories are read-only, so the temporary directory
+    // cannot remove them, also when an assertion fails.
+    struct Prefix(PathBuf);
+    impl Drop for Prefix {
+        fn drop(&mut self) {
+            let _ = jdix_relocate::remove_tree(&self.0);
+        }
+    }
+    let prefix = Prefix(root.join("p"));
+    fs::create_dir(&prefix.0).unwrap();
+    fs::set_permissions(&prefix.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = output.relocate(&prefix.0, &prefix.0).unwrap();
     assert_eq!(report.dangling, BTreeSet::from([renamed.clone()]));
     let text = fs::read_to_string(&report.objects[0].path).unwrap();
     let missing = Path::new(text.trim_end());
     assert_eq!(missing.as_os_str().len(), renamed.len());
-    assert!(missing.starts_with(&prefix) && missing.symlink_metadata().is_err());
-    // The relocated directories are read-only, so the temporary directory
-    // cannot remove them.
-    jdix_relocate::remove_tree(&prefix).unwrap();
+    assert!(missing.starts_with(&prefix.0) && missing.symlink_metadata().is_err());
+    // The name says that the reference dangles.
+    let name = missing.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with('_'), "{name}");
 }
 
 // Only the opt-in sandbox test above launches a builder.
