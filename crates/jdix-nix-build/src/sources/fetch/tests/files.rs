@@ -329,7 +329,6 @@ fn a_declared_null_device_pin_must_be_the_recorded_one() {
     for fields in [
         format!(r#"url = "{url}?narHash={encoded}";"#),
         format!(r#"url = "file+{url}?narHash={EMPTY_HASH}";"#),
-        format!(r#"url = "{url}"; narHash = "{EMPTY_HASH}";"#),
         format!(r#"type = "file"; url = "{url}"; narHash = "{EMPTY_HASH}";"#),
     ] {
         assert!(reconcile(&fields, &pinned), "{fields}");
@@ -340,6 +339,14 @@ fn a_declared_null_device_pin_must_be_the_recorded_one() {
         format!(r#"url = "{url}?narHash={HASH}";"#),
         format!(r#"url = "{url}?narHash={encoded}&x=1";"#),
         format!(r#"url = "{url}?narHash=%zz";"#),
+        // Nix 2.36.0 refuses a pin beside a URL without a type.
+        format!(r#"url = "{url}"; narHash = "{EMPTY_HASH}";"#),
+        format!(r#"url = "{url}?narHash={encoded}"; narHash = "{EMPTY_HASH}";"#),
+        format!(r#"url = "{url}?narHash=x&x=1"; narHash = "{EMPTY_HASH}";"#),
+        // With a type, it takes the prefix or the parameter as part of the URL.
+        format!(r#"type = "file"; url = "file+{url}"; narHash = "{EMPTY_HASH}";"#),
+        format!(r#"type = "file"; url = "{url}?narHash={encoded}";"#),
+        format!(r#"type = "file"; url = "{url}?narHash=x&x=1"; narHash = "{EMPTY_HASH}";"#),
         format!(r#"url = "{url}?narHash=%é";"#),
         format!(r#"type = "tarball"; url = "{url}"; narHash = "{EMPTY_HASH}";"#),
         format!(r#"type = "git"; url = "{url}"; narHash = "{EMPTY_HASH}";"#),

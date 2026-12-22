@@ -1160,6 +1160,24 @@ fn locks_the_null_device_without_opening_it() {
             );
         }
     }
+    // Nix 2.36.0 refuses each of these, or keeps the parameter in the URL.
+    let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+    for declared in [
+        r#"type = "file"; url = "file+file:///dev/null";"#.to_owned(),
+        r#"type = "file"; url = "file+file:/dev/null";"#.to_owned(),
+        format!(r#"type = "file"; url = "file:///dev/null?narHash={encoded}";"#),
+        format!(r#"url = "file:///dev/null"; narHash = "{hash}";"#),
+        format!(r#"url = "file:///dev/null?narHash=x"; narHash = "{hash}";"#),
+        format!(r#"url = "file:///dev/null?narHash=x&x=1"; narHash = "{hash}";"#),
+        r#"url = "file:///dev/null"; dir = "x";"#.to_owned(),
+    ] {
+        let flake =
+            format!(r#"{{ inputs.n = {{ {declared} flake = false; }}; outputs = _: {{ }}; }}"#);
+        assert!(
+            FlakeLocker::new(&flake, None).resolve(offline).is_err(),
+            "{declared}"
+        );
+    }
     let pinned = r#"{ inputs.n = { type = "file"; url = "file:///dev/null"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; flake = false; }; outputs = _: { }; }"#;
     let err = FlakeLocker::new(pinned, None).resolve(offline).unwrap_err();
     assert!(err.to_string().contains("NAR hash mismatch"), "{err}");

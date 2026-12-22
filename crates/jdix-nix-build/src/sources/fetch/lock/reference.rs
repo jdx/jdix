@@ -255,6 +255,28 @@ fn pinned_url(reference: &str, url: &str, attrs: &mut Attrs) -> Result<(), Build
     Ok(())
 }
 
+/// Check how a declaration spells the null device. `beside` holds the
+/// attributes next to its URL. With a type, Nix takes the URL as it is, so a
+/// `file+` prefix or a parameter would be part of it. Without one, Nix refuses
+/// other attributes.
+pub(super) fn check_null_device(
+    name: &str,
+    url: &str,
+    parsed: &Attrs,
+    beside: &Attrs,
+) -> Result<(), BuildError> {
+    let null = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(is_null_device);
+    if !null || beside.is_empty() || (beside.contains_key("type") && is_null_device(url)) {
+        return Ok(());
+    }
+    Err(BuildError::Unsupported(format!(
+        "input '{name}': these attributes beside the null device's URL"
+    )))
+}
+
 /// Check the attribute-set form of an input declaration.
 pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
     let kind = attrs

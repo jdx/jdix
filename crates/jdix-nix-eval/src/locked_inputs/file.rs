@@ -142,30 +142,35 @@ pub(super) fn declaration(
 }
 
 /// Whether a declaration is the null device that `original` records, in the
-/// `url = …` or the `type = "file"; url = …` form. A pin may follow the URL or
-/// stand beside it, where it wins. It must be the recorded one.
+/// `url = …` or the `type = "file"; url = …` form. A URL alone may have a
+/// `file+` prefix and its pin as the only parameter. Beside a type, Nix takes
+/// the URL as it is, and the pin is an attribute. A pin must be the recorded one.
 pub(super) fn null_device_matches(
     kind: Option<&str>,
     url: &str,
     pin: Option<&str>,
     original: &wire::Attrs,
 ) -> bool {
-    let url = match kind {
-        None => url.strip_prefix("file+").unwrap_or(url),
-        Some("file") => url,
-        Some(_) => return false,
-    };
-    let (base, query) = match url.split_once('?') {
-        None => (url, None),
-        Some((base, query)) => match query.strip_prefix("narHash=").and_then(percent_decoded) {
-            Some(hash) => (base, Some(hash)),
-            None => return false,
-        },
+    let (base, pin) = match (kind, pin) {
+        (Some("file"), pin) => (url, pin.map(str::to_owned)),
+        (None, None) => {
+            let url = url.strip_prefix("file+").unwrap_or(url);
+            match url.split_once('?') {
+                None => (url, None),
+                Some((base, query)) => {
+                    match query.strip_prefix("narHash=").and_then(percent_decoded) {
+                        Some(hash) => (base, Some(hash)),
+                        None => return false,
+                    }
+                }
+            }
+        }
+        _ => return false,
     };
     let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
     is_null_device(original)
         && recorded("url") == Some(base)
-        && recorded("narHash") == pin.or(query.as_deref())
+        && recorded("narHash") == pin.as_deref()
 }
 
 pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
