@@ -432,6 +432,17 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
             true,
         ),
         ("https://github.com/demo/repo/raw/main/data.json", "", true),
+        // The server gets the query, and the hash pins what it answers.
+        ("https://example.org/blob/raw?file=list.txt", "", true),
+        (
+            "https://example.org/raw?B=1&a=x/y:z@~&a-b=&a.b=2",
+            "file+",
+            true,
+        ),
+        // Only the path makes an archive.
+        ("https://example.org/raw?file=x.tar.gz", "", true),
+        ("https://example.org/data.tar.gz?file=x", "file+", true),
+        ("https://example.org/data.tar.gz?file=x", "", false),
         // Nix records an archive URL as a tarball unless it has a prefix.
         (archive, "file+", true),
         (archive, "", false),
@@ -465,8 +476,28 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         "https://www.example.org/releases/a b",
         "https://www.example.org/releases/a=b",
         "https://www.example.org/releases/./active",
-        "https://www.example.org/releases/active?version=8",
+        // Nix drops or rewrites these queries when it locks the input.
+        "https://www.example.org/releases/active?",
+        "https://www.example.org/releases/active?version",
+        "https://www.example.org/releases/active?=8",
+        "https://www.example.org/releases/active?b=1&a=2",
+        "https://www.example.org/releases/active?a=1&a=2",
+        "https://www.example.org/releases/active?a=1&",
+        "https://www.example.org/releases/active?a=x+y",
+        "https://www.example.org/releases/active?a=x%2By",
+        // It reads these options itself.
+        "https://www.example.org/releases/active?dir=x",
+        "https://www.example.org/releases/active?lastModified=1",
+        "https://www.example.org/releases/active?name=x",
         "https://www.example.org/releases/active?narHash=x",
+        "https://www.example.org/releases/active?a=1&rev=0123456789012345678901234567890123456789",
+        "https://www.example.org/releases/active?revCount=1",
+        "https://www.example.org/releases/active?unpack=1",
+        "https://www.example.org/releases/active?url=x",
+        // No secrets.
+        "https://www.example.org/releases/active?token=x",
+        "https://www.example.org/releases/active?X-Amz-Signature=x",
+        "https://www.example.org/releases/active?api_key=x",
         "https://www.example.org/releases/active#top",
         "file:///releases/active",
         "/releases/active",
@@ -480,6 +511,15 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
     }
 
     // The declaration and both halves of the lock must agree.
+    let query = format!("{URL}?file=a");
+    let text = lock(&query).to_string();
+    for other in [
+        URL.into(),
+        query.replace("=a", "=b"),
+        format!("{query}&g=1"),
+    ] {
+        assert!(reconcile(&flake(&other, "flake = false;"), &text).is_err());
+    }
     let text = lock(URL).to_string();
     let other = "https://www.example.org/releases/old";
     assert!(reconcile(&flake(other, "flake = false;"), &text).is_err());

@@ -29,8 +29,10 @@ pub(super) fn direct_matches(
         }
         let declared = literal(declaration, "url")?;
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
+            // A query has no say in whether Nix unpacks the file.
+            let path = url.split('?').next().unwrap_or(url);
             return Ok(declared.strip_prefix("file+") == Some(url)
-                || declared == url && !archive_name(url));
+                || declared == url && !archive_name(path));
         }
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));

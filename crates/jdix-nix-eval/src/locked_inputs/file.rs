@@ -79,8 +79,12 @@ pub(super) fn declaration(
 }
 
 // The owner and the rest of a GitHub URL that names a commit. Any other one,
-// such as one with a branch, is only a location whose contents can change.
+// such as one with a branch, is only a location whose contents can change. So
+// is one with a query, which the server interprets.
 fn github_commit(url: &str) -> Option<(&str, &str)> {
+    if url.contains('?') {
+        return None;
+    }
     let (rest, raw) = match url.strip_prefix(RAW_GITHUB_PREFIX) {
         Some(rest) => (rest, true),
         None => (url.strip_prefix(GITHUB_PREFIX)?, false),
@@ -109,14 +113,61 @@ fn github_commit(url: &str) -> Option<(&str, &str)> {
     .then_some((owner, path))
 }
 
-// HTTPS with no port, credentials, query or fragment. Nix reads some query
-// options itself, such as `narHash`, instead of sending them.
+// HTTPS with no port, credentials or fragment.
 fn valid_url(url: &str) -> bool {
+    let (locator, query) = match url.split_once('?') {
+        Some((locator, query)) => (locator, Some(query)),
+        None => (url, None),
+    };
     url.len() <= 4096
-        && url
+        && locator
             .strip_prefix("https://")
             .and_then(|locator| locator.split_once('/'))
             .is_some_and(|(host, path)| hostname(host) && valid_path(path))
+        && query.is_none_or(valid_query)
+}
+
+// A query as Nix locks it: every option has a value, and the names are unique
+// and in byte order. Values Nix would encode are left out. So are the options
+// that it reads itself instead of sending them, and those that may hold a
+// secret.
+fn valid_query(query: &str) -> bool {
+    const NIX: [&str; 8] = [
+        "dir",
+        "lastModified",
+        "name",
+        "narHash",
+        "rev",
+        "revCount",
+        "unpack",
+        "url",
+    ];
+    const SECRET: [&str; 7] = [
+        "auth",
+        "credential",
+        "key",
+        "password",
+        "secret",
+        "sig",
+        "token",
+    ];
+    let mut last = "";
+    query.split('&').all(|option| {
+        let Some((name, value)) = option.split_once('=') else {
+            return false;
+        };
+        let lower = name.to_ascii_lowercase();
+        // The empty start also refuses an empty name.
+        std::mem::replace(&mut last, name) < name
+            && !NIX.contains(&name)
+            && !SECRET.iter().any(|secret| lower.contains(secret))
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~:@/".contains(&b))
+    })
 }
 
 // The characters Nix locks unchanged. It rewrites the others, such as `+` to

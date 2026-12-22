@@ -67,6 +67,7 @@ fn reads_a_pinned_file_from_other_hosts() {
     let branch = raw.replace(REV, "refs/heads/main");
     read_pinned(&branch, &["", "file+"]);
     read_pinned("https://example.org/releases/active", &["", "file+"]);
+    read_pinned("https://example.org/blob/raw?file=list.txt", &["", "file+"]);
     // Without `file+`, Nix unpacks this one.
     read_pinned("https://example.org/data.tar.gz", &["file+"]);
 }
