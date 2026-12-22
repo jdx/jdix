@@ -1638,11 +1638,13 @@ fn parse_fetchzip(script: &str) -> Option<Fetchzip> {
 }
 
 /// Exact `buildCommand` written by nixpkgs' `writeTextFile` (`writeText`),
-/// with `printf` (current nixpkgs) or `echo -n` (older nixpkgs).
+/// with `printf` (current nixpkgs) or `echo -n` (older nixpkgs). NixOS 24.05
+/// to 25.11 write the destination into the command, and `''` is an empty one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const WRITE_TEXT_BUILD_COMMANDS: &[&str] = &[
     "target=$out$destination\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  printf \"%s\" \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
     "target=$out$destination\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  echo -n \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
+    "target=$out''\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  echo -n \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
 ];
 
 /// Extract the static file contents of a pure nixpkgs `writeText` derivation
