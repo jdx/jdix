@@ -1,6 +1,6 @@
 ---
 title: Why jdix?
-description: Why we built a clean-room MIT Rust reimplementation of Nix designed for developer machines, rootless stores, and deep mise integration.
+description: Why we built an MIT-licensed Rust reimplementation of Nix designed for developer machines, rootless stores, and deep mise integration.
 ---
 
 # Why jdix?
@@ -27,12 +27,12 @@ Most developers just want to clone a repo and run its tools. Requiring `sudo` be
 
 Developer laptops are single-user machines. Dropping `nix-daemon` and multi-user build pools removes an entire class of installation, upgrade, and cross-platform failure modes. Builds run as your user inside a strict sandbox (Bubblewrap on Linux, Seatbelt on macOS), with atomic publication and **automatic live-root garbage collection** — reclaiming stale unrooted outputs after a 7-day grace period (or sooner under `min-free`/`max-free` disk pressure) without ever touching active shells, builds, or `result` links.
 
-### 3. Clean-room MIT Rust with zero `unsafe`
+### 3. MIT-licensed Rust with zero `unsafe`
 
-Every layer of `jdix` — lexer, parser, lazy evaluator, NAR/narinfo codec, binary relocator, Mach-O ad-hoc signer, store, sandbox runner, and signed catalog — is written from scratch in safe Rust (`unsafe_code = "forbid"`).
+Every layer of `jdix` — lexer, parser, lazy evaluator, NAR/narinfo codec, binary relocator, Mach-O ad-hoc signer, store, sandbox runner, and signed catalog — is written in safe Rust (`unsafe_code = "forbid"`).
 
-- **Permissive licensing:** MIT throughout, verified on every commit with `cargo-deny`. No GPL or LGPL code or dependencies, so `mise` and other Rust tools can embed it directly.
-- **Black-box compatibility:** Behavior is pinned against official Nix 2.36 via differential tests and a 106-project real-flake scoreboard rather than copying upstream internals.
+- **Permissive licensing:** jdix is MIT-licensed, and `cargo-deny` checks dependency licenses in CI. No GPL or LGPL dependencies, so `mise` and other Rust tools can embed it directly.
+- **Tested compatibility:** Behavior is pinned against official Nix 2.36 via differential tests and a 106-project real-flake scoreboard.
 
 ### 4. First-class integration with `mise`
 
@@ -57,7 +57,7 @@ Because `jdix` shares its core libraries, store, and automatic garbage collector
 | **Nix** | C++ | LGPL-2.1 | Required | Upstream reference implementation & NixOS |
 | **Lix** | C++ (Nix fork) | LGPL-2.1 | Required | Community fork focused on Nix correctness & UX |
 | **Tvix / Snix** | Rust | GPL-3.0 (protocol definitions MIT) | Custom stores / daemons | Modular Nix evaluator & build infrastructure |
-| **jdix** | Clean-room Rust | MIT | Rootless default; opt-in single-user `/nix/store` | Practical Nix replacement for developer workflows & `mise` |
+| **jdix** | Rust | MIT | Rootless default; opt-in single-user `/nix/store` | Practical Nix replacement for developer workflows & `mise` |
 
 ## What jdix is *not*
 
