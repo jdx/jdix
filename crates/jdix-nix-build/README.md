@@ -411,6 +411,8 @@ Legacy Haskell flakes can use a quoted input such as `"ghc-8.6.5-iohk"` with a l
 
 Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
+A `gitlab:` input can name a branch or tag as `gitlab:OWNER/REPO/REF` or `gitlab:OWNER/REPO?ref=REF`. It must match the lock's `original.ref` exactly. The locked full revision and `narHash` select the source.
+
 #### Git inputs
 
 A `git` node needs more than a GET, so `FetchedSources::fetch_with` takes a transport that receives a `Request`: a URL, extra headers, and a body for a POST. Archive downloads go through the same transport as plain GETs.

@@ -60,6 +60,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "https://flakehub.com/f/NixOS/nixpkgs/0.1",
         "https://flakehub.com/f/ipetkov/crane/*",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
+        "gitlab:sample/original/nixos-26.05",
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
@@ -221,7 +222,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         consumer.replace("github:sample/original", "github:sample/original/ref/extra"),
         consumer.replace(
             "github:sample/original",
-            "gitlab:sample/original/nixos-26.05",
+            "gitlab:sample/original/nixos-26.05/extra",
         ),
         consumer.replace("dep.url", "dep.follows"),
         consumer.replace("outputs =", "inputs.dep.flake = 0; outputs ="),

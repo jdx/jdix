@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `gitlab:OWNER/REPO` or `sourcehut:~OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
 /// and an optional boolean `flake`. These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
-/// owners and registry lookups are unsupported. A GitHub root can instead
-/// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
-/// with no other URL options.
+/// owners and registry lookups are unsupported. A GitHub or GitLab root can
+/// instead spell a full revision as `?rev=FULL_REV` or a named ref as
+/// `?ref=REF` with no other URL options.
 /// GitHub and GitLab inputs may instead spell out literal `type`, `owner`,
 /// `repo` and any `ref`, `rev` and `dir` fields exactly as in the original.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// whose logical store path matches its SHA-256 NAR identity.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref or matching full revision, locked to GitHub's `NixOS/nixpkgs` root.
-/// Only GitHub URLs accept a named component in place of FULL_REV.
+/// Every forge URL accepts a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
 /// Names can be dotted numbers such as `24.05`, or start with a lowercase
 /// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
@@ -465,7 +465,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             Some(reference) => {
                 revision(reference)
                     || (forge == "github" && github_archive_ref(reference, None))
-                    || (forge == "sourcehut" && github_ref(reference))
+                    || (matches!(forge, "gitlab" | "sourcehut") && github_ref(reference))
             }
         })
 }
