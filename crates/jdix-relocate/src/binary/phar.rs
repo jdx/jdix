@@ -78,9 +78,69 @@ impl Signature {
     }
 }
 
+/// Whether [rewrite] would read a file of `len` bytes as a PHP archive,
+/// well-formed or not. Reads it with `read_at`, never whole.
+pub(crate) fn is_archive(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    let Some(halt) = find_halt(len, &mut read_at)? else {
+        return Ok(false);
+    };
+    let mut tail = [0; 8];
+    read_at(len - 8, &mut tail)?;
+    if ends_signed(&tail) {
+        return Ok(true);
+    }
+    let stub = halt + HALT.len() as u64;
+    // The end of the stub and the manifest's length.
+    let mut head = [0; 9];
+    let head = &mut head[..(len - stub).min(9) as usize];
+    read_at(stub, head)?;
+    let mut input = Input { bytes: head, at: 0 };
+    input.skip_stub_end();
+    let Some(manifest) = input.word() else {
+        return Ok(false);
+    };
+    let end = input.at as u64 + u64::from(manifest);
+    if end > len - stub {
+        return Ok(false);
+    }
+    if end > crate::tree::input_limit() {
+        // Too large to read, so it could be one.
+        return Ok(true);
+    }
+    let mut manifest = vec![0; end as usize];
+    read_at(stub, &mut manifest)?;
+    let (Ok(stub), Ok(len)) = (stub.try_into(), len.try_into()) else {
+        return Ok(true);
+    };
+    Ok(parse(&manifest, stub, len, tail).is_some())
+}
+
+/// Where the first [HALT] starts.
+fn find_halt(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<u64>> {
+    // Chunks overlap by one byte less than the marker.
+    let keep = HALT.len() as u64 - 1;
+    let mut buffer = vec![0; crate::tree::CHUNK];
+    let mut at = 0;
+    while len - at > keep {
+        let read = (len - at).min(buffer.len() as u64) as usize;
+        read_at(at, &mut buffer[..read])?;
+        if let Some(found) = memmem::find(&buffer[..read], HALT) {
+            return Ok(Some(at + found as u64));
+        }
+        at += read as u64 - keep;
+    }
+    Ok(None)
+}
+
 /// Whether a file that ends in `tail` ends as a signed PHP archive does, with
 /// a signature type the format defines.
-pub(crate) fn ends_signed(tail: &[u8; 8]) -> bool {
+fn ends_signed(tail: &[u8; 8]) -> bool {
     tail[4..] == *END && matches!(tail[..4], [1..=4 | 0x10..=0x12, 0, 0, 0])
 }
 
@@ -90,8 +150,10 @@ pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<Option<bool
     let Some(halt) = memmem::find(bytes, HALT) else {
         return Ok(None);
     };
-    let Some(phar) = parse(bytes, halt + HALT.len()) else {
-        if bytes.last_chunk().is_some_and(ends_signed) {
+    let stub = halt + HALT.len();
+    let tail = bytes.last_chunk().copied().unwrap_or_default();
+    let Some(phar) = parse(&bytes[stub..], stub, bytes.len(), tail) else {
+        if ends_signed(&tail) {
             return Err(unsupported("store reference in a malformed PHP archive"));
         }
         return Ok(None);
@@ -165,20 +227,14 @@ fn rewrite_text(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     paths.rewrite(bytes)
 }
 
-/// Read the archive whose stub's code ends at `stub`. Every byte after it
-/// must belong to the manifest, a file or the signature.
-fn parse(bytes: &[u8], stub: usize) -> Option<Phar> {
-    let mut input = Input { bytes, at: stub };
-    if matches!(bytes.get(stub..stub + 3), Some(b" ?>" | b"\n?>")) {
-        input.at += 3;
-    }
-    if bytes[input.at..].starts_with(b"\r\n") {
-        input.at += 2;
-    } else if bytes[input.at..].starts_with(b"\n") {
-        input.at += 1;
-    }
-    let len = input.word()? as usize;
-    let end = input.at.checked_add(len)?;
+/// Read the archive of `len` bytes, the last of them `tail`, whose stub's code
+/// ends at `stub`. `bytes` follow it, at least through the manifest. Every
+/// byte after the stub must belong to the manifest, a file or the signature.
+fn parse(bytes: &[u8], stub: usize, len: usize, tail: [u8; 8]) -> Option<Phar> {
+    let mut input = Input { bytes, at: 0 };
+    input.skip_stub_end();
+    let manifest = input.word()? as usize;
+    let end = input.at.checked_add(manifest)?;
     let count = input.word()?;
     input.skip(2)?;
     let flags = input.word()?;
@@ -186,43 +242,48 @@ fn parse(bytes: &[u8], stub: usize) -> Option<Phar> {
     input.chunk()?;
     input.chunk()?;
     let mut files = Vec::new();
-    let mut contents = end;
+    let mut contents = stub.checked_add(end)?;
     for _ in 0..count {
         input.chunk()?;
-        input.skip(8)?;
+        let size = input.word()?;
+        input.skip(4)?;
+        let stored = input.word()?;
         let start = contents;
-        contents = start.checked_add(input.word()? as usize)?;
-        let crc = input.at;
+        contents = start.checked_add(stored as usize)?;
+        let crc = stub + input.at;
         input.skip(4)?;
         let compressed = input.word()? & COMPRESSED != 0;
         input.chunk()?;
+        // PHP refuses such an archive.
+        if !compressed && size != stored {
+            return None;
+        }
         files.push(StoredFile {
             contents: start..contents,
             crc,
             compressed,
         });
     }
-    if input.at != end || contents > bytes.len() {
+    if input.at != end || contents > len {
         return None;
     }
     let signature = if flags & SIGNED != 0 {
-        let tail = bytes[contents..].last_chunk::<8>()?;
-        if !ends_signed(tail) {
+        if len - contents < 8 || !ends_signed(&tail) {
             return None;
         }
         let kind = u32::from_le_bytes(*tail.first_chunk()?);
-        let len = match kind {
+        let digest = match kind {
             1 => Some(16),
             2 => Some(20),
             3 => Some(32),
             4 => Some(64),
             _ => None,
         };
-        if len.is_some_and(|len| contents + len + 8 != bytes.len()) {
+        if digest.is_some_and(|digest| contents + digest + 8 != len) {
             return None;
         }
         Some(Signature { kind, at: contents })
-    } else if contents == bytes.len() {
+    } else if contents == len {
         None
     } else {
         return None;
@@ -240,6 +301,19 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
+    /// The ` ?>` and line ending that may follow the stub's code.
+    fn skip_stub_end(&mut self) {
+        if matches!(self.bytes.get(..3), Some(b" ?>" | b"\n?>")) {
+            self.at = 3;
+        }
+        let rest = &self.bytes[self.at..];
+        if rest.starts_with(b"\r\n") {
+            self.at += 2;
+        } else if rest.starts_with(b"\n") {
+            self.at += 1;
+        }
+    }
+
     fn skip(&mut self, len: usize) -> Option<()> {
         self.at = self
             .at

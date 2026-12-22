@@ -29,7 +29,11 @@ fn unsigned(stub: &str, metadata: &str, files: &[File<'_>], flags: u32) -> Vec<u
     chunk(&mut manifest, metadata.as_bytes());
     for (name, contents, flags) in files {
         chunk(&mut manifest, name.as_bytes());
-        word(&mut manifest, contents.len());
+        // Only a compressed file's stored size may differ.
+        word(
+            &mut manifest,
+            contents.len() + usize::from(flags & GZIP != 0),
+        );
         word(&mut manifest, 0);
         word(&mut manifest, contents.len());
         manifest.extend(crc32fast::hash(contents).to_le_bytes());
@@ -161,6 +165,24 @@ fn php_archives_that_cannot_be_checked_again_are_refused() {
     data.extend(*b"\x02\0\0\0GBMB");
     refused(data, "checksum");
 
+    // A file stored as is whose two sizes differ, with a valid signature or
+    // without one.
+    for (flags, expected) in [
+        (0x1_0000, "malformed PHP archive"),
+        (0, "unsupported binary format"),
+    ] {
+        let mut data = unsigned("", "", &[("a", text.as_bytes(), 0)], flags);
+        let crc = crc32fast::hash(text.as_bytes()).to_le_bytes();
+        let size = memchr::memmem::find(&data, &crc).unwrap() - 12;
+        data[size] += 1;
+        if flags != 0 {
+            let signature = digest(2, &data);
+            data.extend(signature);
+            data.extend(*b"\x02\0\0\0GBMB");
+        }
+        refused(data, expected);
+    }
+
     // A manifest whose length is wrong, with a valid signature.
     let mut data = unsigned(&stub(&path), "", &[], 0x1_0000);
     let at = memchr::memmem::find(&data, b" ?>\n").unwrap() + 4;
@@ -210,5 +232,65 @@ fn store_relocation_signs_php_archives_again() {
         );
         let plain = archive("/usr", &large);
         assert!(relocate_file(&store_dir(), &plain).unwrap().0 == plain);
+    });
+}
+
+const LIMIT: u64 = 2 << 20;
+const SIGNED_TAIL: &[u8] = b"\x03\0\0\0GBMB";
+
+fn refused_streaming(data: &[u8]) {
+    let Err(error) = relocate_file(&store_dir(), data) else {
+        panic!("streamed a PHP archive");
+    };
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(
+        error.to_string().contains("PHP archive with store"),
+        "{error}"
+    );
+}
+
+/// An unsigned archive still records each file's CRC-32, which streaming
+/// cannot update.
+#[test]
+fn large_unsigned_php_archives_with_references_are_refused() {
+    crate::tree::with_input_limit(LIMIT, || {
+        let large = vec![b'x'; LIMIT as usize];
+        // The stub's end lies in the first read chunk, across it and the
+        // second, and in the second.
+        let chunk = 1 << 20;
+        for pad in [0, chunk - 30, chunk] {
+            let archive = |path: &str| {
+                let stub = format!("<?php /*{}*/ ", " ".repeat(pad));
+                let config = format!("<?php return '{path}/etc';\n");
+                let files: &[File<'_>] = &[("a", &large, 0), ("b", config.as_bytes(), 0)];
+                unsigned(&stub, "", files, 0)
+            };
+            refused_streaming(&archive(LIB));
+            let plain = archive("/usr");
+            assert!(relocate_file(&store_dir(), &plain).unwrap().0 == plain);
+        }
+    });
+}
+
+/// A file too large to read whole is a PHP archive by the same rules as a
+/// smaller one, not by its last bytes or a mention of `__HALT_COMPILER();`.
+#[test]
+fn large_files_that_only_resemble_php_archives_are_renamed() {
+    crate::tree::with_input_limit(LIMIT, || {
+        let large = vec![b'x'; LIMIT as usize];
+        let halt: &[u8] = b"\0__HALT_COMPILER();";
+        for (head, tail) in [
+            (&b"\0"[..], SIGNED_TAIL),
+            (halt, b""),
+            (b"\0__HALT_COMPILER(); ?>\n\x20\0\0\0", b""),
+            (halt, b"__HALT_COMPILER();"),
+        ] {
+            let file = |path: &str| [path.as_bytes(), head, &large, tail].concat();
+            let store = store_dir();
+            let local = LIB.replace("/nix/store", store.path().to_str().unwrap());
+            assert!(relocate_file(&store, &file(LIB)).unwrap().0 == file(&local));
+        }
+        // Read whole, this one is refused as malformed.
+        refused_streaming(&[LIB.as_bytes(), halt, &large, SIGNED_TAIL].concat());
     });
 }
