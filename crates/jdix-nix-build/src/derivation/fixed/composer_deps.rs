@@ -145,6 +145,10 @@ fn parse(
     if let Some(key) = attrs.exported_keys().find(variable) {
         return Err(format!("composerRepositoryHook {key} is unsupported"));
     }
+    let offline = attrs.exported("COMPOSER_DISABLE_NETWORK")?;
+    if !matches!(offline.as_str(), "" | "0") {
+        return Err("composerRepositoryHook COMPOSER_DISABLE_NETWORK is unsupported".into());
+    }
     let input = |key: &str| {
         let path = attrs.get(key)?;
         if path.is_empty() {
@@ -178,6 +182,8 @@ struct Lock {
 struct Entry {
     name: String,
     version: String,
+    #[serde(default)]
+    version_normalized: Option<Value>,
     #[serde(default, rename = "type")]
     kind: Option<String>,
     #[serde(default)]
@@ -220,12 +226,15 @@ struct Archive {
 }
 
 /// Whether Composer gives a package of this version the stability `dev`: that
-/// is a branch, or a version whose part before the build metadata ends in `dev`,
-/// with or without a separator (`1.0dev`).
+/// is a branch, also one with a name that `VersionParser::normalize` knows, or a
+/// version whose part before the build metadata ends in `dev`, with or without a
+/// separator (`1.0dev`).
 fn is_dev(version: &str) -> bool {
     let version = version.to_ascii_lowercase();
     let release = version.split('+').next().unwrap_or_default();
-    release.starts_with("dev-") || release.ends_with("dev")
+    release.starts_with("dev-")
+        || release.ends_with("dev")
+        || matches!(version.as_str(), "master" | "trunk" | "default")
 }
 
 /// `config.preferred-install` of a `composer.json`: whether to install packages
@@ -237,9 +246,9 @@ fn preferred_install(project: &[u8]) -> Result<Value, serde_json::Error> {
 }
 
 /// Whether Composer could install a package from its Git repository. It uses the
-/// first pattern that matches the name, but here all of them must agree.
-fn prefers_source(preferred: &Value, name: &str, version: &str) -> bool {
-    let dev = is_dev(version);
+/// first pattern that matches the name, but here all of them must agree. `dev`
+/// tells whether it is a development version.
+fn prefers_source(preferred: &Value, name: &str, dev: bool) -> bool {
     let source = |preference: &Value| match preference.as_str() {
         Some("dist") => false,
         Some("auto") => dev,
@@ -310,7 +319,11 @@ fn packages(text: &[u8], no_dev: bool, preferred: &Value) -> Result<Vec<Package>
                 None
             } else {
                 let source = entry.source.is_some_and(|source| !source.is_null());
-                if source && prefers_source(preferred, &name, &version) {
+                // Composer takes the stability from the normalized version, if the
+                // lockfile has one.
+                let normalized = entry.version_normalized.as_ref().and_then(Value::as_str);
+                let dev = is_dev(&version) || normalized.is_some_and(is_dev);
+                if source && prefers_source(preferred, &name, dev) {
                     return Err(UnsupportedLock(format!(
                         "has {name}, whose source {COMPOSER_JSON} prefers to its dist"
                     )));
