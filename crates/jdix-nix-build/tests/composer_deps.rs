@@ -425,7 +425,10 @@ fn rejects_archives_that_leave_their_directory() {
         (vec![("a/link", 0o120_777, "")], "invalid link"),
     ] {
         let error = dirs
-            .realize(&drv, &inputs, |_| Ok(Cursor::new(zip(&entries))))
+            .realize(&drv, &inputs, |url| match url {
+                ONE_URL => Ok(Cursor::new(zip(&entries))),
+                _ => get(url),
+            })
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{reason}: {error}");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
