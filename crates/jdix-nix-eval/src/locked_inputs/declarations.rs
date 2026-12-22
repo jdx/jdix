@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// with no other URL options.
 /// GitHub and GitLab inputs may instead spell out literal `type`, `owner`,
 /// `repo` and any `ref`, `rev` and `dir` fields exactly as in the original.
+/// A GitLab input on another host names it with `?host=HOST`, which may be
+/// combined with one `dir` and one `ref` or `rev` option in any order.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
 /// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
 /// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
@@ -817,7 +819,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         || original.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "type" | "owner" | "repo" | "dir" | "rev" | "ref"
+                "type" | "host" | "owner" | "repo" | "dir" | "rev" | "ref"
             )
         })
     {
@@ -830,6 +832,8 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         || original.contains_key("dir") != source.dir.is_some()
         || text("dir") != source.dir.as_deref()
         || (original.contains_key("rev") && text("rev") != Some(&source.rev))
+        || original.contains_key("host") != source.host.is_some()
+        || text("host") != source.host.as_deref()
     {
         return Err(Error::InvalidSource(id.into()));
     }
@@ -848,6 +852,11 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     if let Some(dir) = &source.dir {
         url.push_str("?dir=");
         url.push_str(dir);
+    }
+    if let Some(host) = &source.host {
+        url.push(if source.dir.is_some() { '&' } else { '?' });
+        url.push_str("host=");
+        url.push_str(host);
     }
     Ok(url)
 }

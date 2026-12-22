@@ -1,3 +1,5 @@
+#[path = "declarations/hosts.rs"]
+mod hosts;
 #[path = "declarations/structured.rs"]
 mod structured;
 

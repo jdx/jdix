@@ -123,6 +123,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     }
     Ok(Source {
         forge,
+        host: None,
         owner: owner.into(),
         repo: repo.into(),
         rev: rev.into(),

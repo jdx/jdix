@@ -20,6 +20,9 @@ pub(super) fn direct_matches(
         return Ok(false);
     }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    if original.contains_key("host") && declaration.contains_key("url") {
+        return hosted_url_matches(declaration, original);
+    }
     if declaration.contains_key("url") {
         // GitLab refs are compared as separate fields only. A canonical
         // spelling used for lock validation does not enable a new URL form.
@@ -64,7 +67,7 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     for (key, binding) in declaration {
         match key.as_str() {
             "flake" | "inputs" => continue,
-            "type" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
+            "type" | "host" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
             _ => return Err(unsupported("unsupported direct input option")),
         }
         let Expr::String(text) = value(binding)? else {
@@ -102,6 +105,52 @@ fn github_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
+}
+
+// Split a GitLab URL with a `host` option into fields and compare each one with
+// the original, which direct_urls validated. Nix accepts the options in any
+// order. Escapes, repeated options and a pin given twice are not accepted.
+fn hosted_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
+    {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    let Some((path, query)) = literal(declaration, "url")?
+        .strip_prefix("gitlab:")
+        .and_then(|url| url.split_once('?'))
+    else {
+        return Ok(false);
+    };
+    let mut fields = vec![("type", "gitlab")];
+    let mut parts = path.split('/');
+    for key in ["owner", "repo"] {
+        let Some(part) = parts.next() else {
+            return Ok(false);
+        };
+        fields.push((key, part));
+    }
+    if let Some(pin) = parts.next() {
+        fields.push((if revision(pin) { "rev" } else { "ref" }, pin));
+    }
+    if parts.next().is_some() {
+        return Ok(false);
+    }
+    for option in query.split('&') {
+        match option.split_once('=') {
+            Some((key @ ("host" | "dir" | "ref" | "rev"), text))
+                if fields.iter().all(|(known, _)| *known != key) =>
+            {
+                fields.push((key, text));
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(fields.len() == original.len()
+        && fields
+            .iter()
+            .all(|(key, text)| original.get(*key).and_then(|v| v.as_str()) == Some(*text)))
 }
 
 fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
