@@ -901,7 +901,8 @@ impl Fixed {
                     composer_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
                 Kind::ComposerVendor(vendor) => {
-                    composer_vendor::realize(&self.drv, vendor, pool, &path, upstream)?;
+                    let matches = |path: &Path| self.matches(path);
+                    composer_vendor::realize(&self.drv, vendor, pool, &path, &matches, upstream)?;
                 }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
@@ -1051,7 +1052,15 @@ impl Fixed {
 
     /// Check a local tree against the pinned output hash.
     fn verify(&self, path: &Path) -> Result<(), BuildError> {
-        let matches = match (self.method, self.hash) {
+        if !self.matches(path)? {
+            return Err(self.mismatch());
+        }
+        Ok(())
+    }
+
+    /// Whether a local tree has the pinned output hash.
+    fn matches(&self, path: &Path) -> Result<bool, BuildError> {
+        Ok(match (self.method, self.hash) {
             (Method::Nar, Hash::Sha256(h)) => nar_digest::<Sha256>(path)?[..] == h,
             (Method::Nar, Hash::Sha512(h)) => nar_digest::<Sha512>(path)?[..] == h,
             (_, Hash::Sha1(_) | Hash::Md5(_)) => {
@@ -1072,11 +1081,7 @@ impl Fixed {
                     Hash::Sha1(_) | Hash::Md5(_) => unreachable!(),
                 }
             }
-        };
-        if !matches {
-            return Err(self.mismatch());
-        }
-        Ok(())
+        })
     }
 
     fn download(

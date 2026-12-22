@@ -1,0 +1,1214 @@
+//! The files that `composer install --optimize-autoloader` writes for its
+//! autoloader: `vendor/autoload.php` and `vendor/composer/autoload_*.php`.
+
+use super::super::composer_deps::Context;
+use super::classes::Syntax;
+use super::platform::{self, Check};
+use super::templates::{self, fill};
+use super::{Links, LockError, Object, Value, export_string};
+use crate::BuildError;
+use LockError::Unsupported;
+use md5::{Digest, Md5};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// Files and directories to visit in all scans together. The largest project
+/// known, with Drupal, has 32,470.
+const MAX_VISITED: usize = 2_000_000;
+const MAX_FILE: u64 = 64 << 20;
+/// The names of all classes, and their lines in the class map.
+const MAX_CLASSES: usize = 64 << 20;
+/// Comparisons with the patterns of `exclude-from-classmap`.
+const MAX_STEPS: u64 = 4_000_000_000;
+
+/// What an installed package, or the project, has for the autoloader.
+#[derive(Debug)]
+pub(super) struct Package<'a> {
+    pub(super) name: &'a str,
+    /// Its directory from the project's, which has an empty path. A metapackage
+    /// has none.
+    path: Option<String>,
+    rules: Rules,
+    include_paths: Vec<String>,
+    pub(super) requires: BTreeMap<String, String>,
+    pub(super) links: &'a Links,
+    pub(super) dev: bool,
+}
+
+/// The `autoload` section of a `composer.json`.
+#[derive(Debug, Default)]
+struct Rules {
+    /// Namespaces with their directories.
+    psr_0: Vec<(String, String)>,
+    psr_4: Vec<(String, String)>,
+    classmap: Vec<String>,
+    files: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl Rules {
+    fn add(&mut self, autoload: &Object) -> Result<(), String> {
+        for (name, value) in autoload.iter() {
+            let items: Vec<(Option<&str>, &Value)> = match value {
+                Value::List(items) => items.iter().map(|item| (None, item)).collect(),
+                Value::Object(object) => {
+                    object.iter().map(|(key, item)| (Some(key), item)).collect()
+                }
+                // Composer skips it.
+                _ => continue,
+            };
+            for (key, item) in items {
+                let paths = match item {
+                    Value::List(items) => items.iter().collect(),
+                    Value::Object(object) => object.iter().map(|(_, item)| item).collect(),
+                    item => vec![item],
+                };
+                for path in paths {
+                    let path = path
+                        .as_str()
+                        .ok_or_else(|| format!("path in {name} is not a string"))?;
+                    let list = match name {
+                        "psr-0" | "psr-4" => {
+                            let namespace =
+                                key.ok_or_else(|| format!("{name} without namespaces"))?;
+                            if name == "psr-4"
+                                && !namespace.is_empty()
+                                && !namespace.ends_with('\\')
+                            {
+                                return Err(format!("{name} namespace {namespace:?}"));
+                            }
+                            let namespace = namespace.trim_start_matches('\\').to_owned();
+                            let list = if name == "psr-0" {
+                                &mut self.psr_0
+                            } else {
+                                &mut self.psr_4
+                            };
+                            list.push((namespace, path.to_owned()));
+                            continue;
+                        }
+                        "classmap" => &mut self.classmap,
+                        "files" => &mut self.files,
+                        "exclude-from-classmap" => &mut self.exclude,
+                        _ => continue,
+                    };
+                    list.push(path.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Package<'a> {
+    /// `json` is its `composer.json`, or its entry in a lockfile. Those of the
+    /// project's `autoload-dev` only count `with_dev`.
+    pub(super) fn new(
+        name: &'a str,
+        path: Option<String>,
+        json: &Object,
+        links: &'a Links,
+        requires: BTreeMap<String, String>,
+        dev: bool,
+        with_dev: bool,
+    ) -> Result<Self, LockError> {
+        let unsupported =
+            |reason: String| Unsupported(format!("has an autoload of {name}: {reason}"));
+        let mut rules = Rules::default();
+        for (key, used) in [("autoload", true), ("autoload-dev", with_dev)] {
+            if used && let Some(autoload) = json.get(key).and_then(Value::as_object) {
+                rules.add(autoload).map_err(unsupported)?;
+            }
+        }
+        let include_paths = match json.get("include-path") {
+            Some(Value::List(paths)) => paths
+                .iter()
+                .map(|path| path.as_str().map(str::to_owned))
+                .collect::<Option<_>>()
+                .ok_or_else(|| unsupported("include-path is not a list of strings".into()))?,
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            name,
+            path,
+            rules,
+            include_paths,
+            requires,
+            links,
+            dev,
+        })
+    }
+
+    /// The name of the package and of each that it replaces or provides.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.links.names(self.name)
+    }
+}
+
+/// The settings that the generated files depend on.
+#[derive(Debug)]
+pub(super) struct Settings {
+    /// What makes the names of the generated classes unique.
+    suffix: String,
+    authoritative: bool,
+    use_include_path: bool,
+    prepend: bool,
+    check: Check,
+    composer: [u32; 3],
+    syntax: Syntax,
+}
+
+impl Settings {
+    /// `php` is the version that Composer runs on, if known.
+    pub(super) fn parse(
+        config: Option<&Object>,
+        content_hash: Option<&str>,
+        composer: [u32; 3],
+        php: Option<[u32; 2]>,
+    ) -> Result<Self, LockError> {
+        let value = |key: &str| config.and_then(|config| config.get(key));
+        let flag = |key: &str, default: bool| match value(key) {
+            None => Ok(default),
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => Err(Unsupported(format!("has {key} that is not a boolean"))),
+        };
+        if flag("apcu-autoloader", false)? {
+            // It has a random prefix.
+            return Err(Unsupported("has apcu-autoloader".into()));
+        }
+        let suffix = match value("autoloader-suffix") {
+            None => content_hash,
+            Some(suffix) => suffix.as_str(),
+        };
+        let word = |suffix: &&str| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let suffix = suffix
+            .filter(word)
+            .ok_or_else(|| Unsupported("has no autoloader-suffix or content-hash".into()))?;
+        let check = match value("platform-check") {
+            None => Check::Php,
+            Some(Value::Bool(true)) => Check::PhpAndExtensions,
+            Some(Value::Bool(false)) => Check::Off,
+            Some(value) if value.as_str() == Some("php-only") => Check::Php,
+            Some(_) => return Err(Unsupported("has an unknown platform-check".into())),
+        };
+        let since = |version| php.is_none_or(|php| php >= version);
+        Ok(Self {
+            suffix: suffix.to_owned(),
+            authoritative: flag("classmap-authoritative", false)?,
+            use_include_path: flag("use-include-path", false)?,
+            prepend: flag("prepend-autoloader", true)?,
+            check,
+            composer,
+            syntax: Syntax {
+                attributes: since([8, 0]),
+                enums: since([8, 1]),
+                checks_backslash: composer >= [2, 7, 8],
+            },
+        })
+    }
+}
+
+/// The generated files, by their path in `vendor`. `packages` are the project
+/// and all of its installed packages. `src` has the project without its
+/// packages, which are in `vendor`. `filter` leaves out what the project does not
+/// require.
+pub(super) fn dump(
+    context: &Context<'_>,
+    packages: &[Package<'_>],
+    filter: bool,
+    settings: &Settings,
+    src: &Path,
+    vendor: &Path,
+) -> Result<Vec<(&'static str, Vec<u8>)>, BuildError> {
+    let Settings {
+        suffix, composer, ..
+    } = settings;
+    let (root, installed) = packages
+        .split_first()
+        .ok_or_else(|| context.unsupported("no project"))?;
+    let mut installed: Vec<_> = installed.iter().collect();
+    if filter {
+        installed = required(root, installed);
+    }
+    // The packages that others need are last here, and the project is first.
+    let sorted = sort(installed.clone());
+    let reversed: Vec<_> = [root]
+        .into_iter()
+        .chain(sorted.iter().rev().copied())
+        .collect();
+    let psr_order = if *composer < [2, 8, 5] {
+        [root].into_iter().chain(installed).collect()
+    } else {
+        reversed.clone()
+    };
+    let psr_0 = namespaces(context, &psr_order, |rules| &rules.psr_0)?;
+    let psr_4 = namespaces(context, &psr_order, |rules| &rules.psr_4)?;
+    let forward = || sorted.iter().copied().chain([root]);
+
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut identifiers = BTreeSet::new();
+    let mut excluded = Vec::new();
+    let mut tree = Tree {
+        context,
+        src: src.canonicalize()?,
+        vendor: vendor.canonicalize()?,
+        visited: 0,
+    };
+    for package in forward() {
+        let Some(directory) = &package.path else {
+            continue;
+        };
+        for path in &package.rules.files {
+            let identifier = hex::encode(Md5::digest(format!("{}:{path}", package.name)));
+            let path = resolve(context, directory, path)?;
+            if identifiers.insert(identifier.clone()) {
+                files.push((identifier, path));
+            }
+        }
+        for pattern in &package.rules.exclude {
+            excluded.extend(Exclusion::parse(&tree, directory, pattern));
+        }
+    }
+
+    let mut scan = Scan {
+        tree: &mut tree,
+        syntax: settings.syntax,
+        excluded,
+        steps: 0,
+        parsed: HashMap::new(),
+        scanned: HashSet::new(),
+        size: 0,
+        classes: BTreeMap::new(),
+    };
+    for package in reversed {
+        let Some(directory) = &package.path else {
+            continue;
+        };
+        for path in &package.rules.classmap {
+            scan.classmap(&resolve(context, directory, path)?)?;
+        }
+    }
+    let names: BTreeSet<_> = psr_0.keys().chain(psr_4.keys()).collect();
+    for namespace in names.into_iter().rev() {
+        for (paths, psr_4) in [(psr_4.get(namespace), true), (psr_0.get(namespace), false)] {
+            for path in paths.into_iter().flatten() {
+                scan.namespace(path, namespace, psr_4)?;
+            }
+        }
+    }
+    let mut classes = scan.classes;
+    classes.insert(
+        "Composer\\InstalledVersions".into(),
+        "vendor/composer/InstalledVersions.php".into(),
+    );
+
+    let code = Code {
+        phar_name: *composer >= [2, 8, 7],
+    };
+    let namespace_lines = |namespaces: &BTreeMap<String, Vec<String>>| -> String {
+        let namespaces = namespaces.iter().rev().map(|(namespace, paths)| {
+            let paths: Vec<_> = paths.iter().map(|path| code.of(path)).collect();
+            format!(
+                "    {} => array({}),\n",
+                export_string(namespace),
+                paths.join(", ")
+            )
+        });
+        namespaces.collect()
+    };
+    let line =
+        |key: &str, path: &str| format!("    {} => {},\n", export_string(key), code.of(path));
+    let class_lines: Vec<u8> = classes
+        .iter()
+        .flat_map(|(name, path)| {
+            [
+                b"    ",
+                &*export_bytes(name),
+                b" => ",
+                code.of(path).as_bytes(),
+                b",\n",
+            ]
+            .concat()
+        })
+        .collect();
+    let file_lines: String = files.iter().map(|(id, path)| line(id, path)).collect();
+    let mut include_lines = String::new();
+    for package in packages {
+        let Some(directory) = &package.path else {
+            continue;
+        };
+        for path in &package.include_paths {
+            let path = resolve(context, directory, path.trim_matches('/'))?;
+            include_lines += &format!("    {},\n", code.of(&path));
+        }
+    }
+
+    let mut output = vec![
+        (
+            "composer/autoload_namespaces.php",
+            php_array(
+                "autoload_namespaces.php",
+                namespace_lines(&psr_0).as_bytes(),
+            ),
+        ),
+        (
+            "composer/autoload_psr4.php",
+            php_array("autoload_psr4.php", namespace_lines(&psr_4).as_bytes()),
+        ),
+        (
+            "composer/autoload_classmap.php",
+            php_array("autoload_classmap.php", &class_lines),
+        ),
+    ];
+    if !include_lines.is_empty() {
+        let text = php_array("include_paths.php", include_lines.as_bytes());
+        output.push(("composer/include_paths.php", text));
+    }
+    if !files.is_empty() {
+        let text = php_array("autoload_files.php", file_lines.as_bytes());
+        output.push(("composer/autoload_files.php", text));
+    }
+    let mut static_file = code.static_file(suffix, &files, &psr_4, &psr_0, &classes);
+    if *composer >= [2, 9, 0] {
+        static_file = strip_spaces(&static_file);
+    }
+    output.push(("composer/autoload_static.php", static_file));
+    let check = platform::check(packages, settings.check, *composer)
+        .map_err(|reason| context.unsupported(&reason))?;
+    output.push((
+        "composer/autoload_real.php",
+        settings
+            .real(
+                check.is_some(),
+                !include_lines.is_empty(),
+                !files.is_empty(),
+            )
+            .into_bytes(),
+    ));
+    output.extend(check.map(|text| ("composer/platform_check.php", text.into_bytes())));
+    let mut autoload = fill(templates::AUTOLOAD, &[("SUFFIX", suffix)]);
+    if *composer < [2, 8, 7] {
+        autoload = autoload.replace(
+            "throw new RuntimeException($err);",
+            "trigger_error(\n        $err,\n        E_USER_ERROR\n    );",
+        );
+    }
+    output.push(("autoload.php", autoload.into_bytes()));
+    Ok(output)
+}
+
+impl Settings {
+    /// `autoload_real.php`.
+    fn real(&self, check: bool, include_paths: bool, files: bool) -> String {
+        let blocks = [
+            (templates::REAL, true),
+            (templates::REAL_PLATFORM_CHECK, check),
+            (templates::REAL_CLASS_LOADER, true),
+            (templates::REAL_INCLUDE_PATHS, include_paths),
+            (templates::REAL_STATIC, true),
+            (templates::REAL_CLASS_MAP_AUTHORITATIVE, self.authoritative),
+            (templates::REAL_USE_INCLUDE_PATH, self.use_include_path),
+            (templates::REAL_REGISTER, true),
+            (templates::REAL_FILES, files),
+            (templates::REAL_END, true),
+        ];
+        let blocks = blocks.into_iter().filter(|(_, used)| *used);
+        let text: String = blocks.map(|(block, _)| block).collect();
+        let prepend = if self.prepend { "true" } else { "false" };
+        fill(
+            &text,
+            &[("SUFFIX", &self.suffix), ("PREPEND_AUTOLOADER", prepend)],
+        )
+    }
+}
+
+/// A file that returns `lines`.
+fn php_array(name: &str, lines: &[u8]) -> Vec<u8> {
+    let start = format!(
+        "<?php\n\n// {name} @generated by Composer\n\n\
+         $vendorDir = dirname(__DIR__);\n$baseDir = dirname($vendorDir);\n\n\
+         return array(\n"
+    );
+    [start.as_bytes(), lines, b");\n"].concat()
+}
+
+/// [`export_string`] of the name of a class, which can be in any encoding.
+fn export_bytes(value: &[u8]) -> Vec<u8> {
+    let mut text = vec![b'\''];
+    for b in value {
+        if matches!(b, b'\\' | b'\'') {
+            text.push(b'\\');
+        }
+        text.push(*b);
+    }
+    text.push(b'\'');
+    text
+}
+
+/// `text` without the last space of each line.
+fn strip_spaces(text: &[u8]) -> Vec<u8> {
+    let mut lines = text.split(|b| *b == b'\n').peekable();
+    let mut out = Vec::with_capacity(text.len());
+    while let Some(line) = lines.next() {
+        if lines.peek().is_none() {
+            out.extend_from_slice(line);
+        } else {
+            out.extend_from_slice(line.strip_suffix(b" ").unwrap_or(line));
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// How PHP code spells the paths of the project.
+struct Code {
+    /// Whether `.phar` has to be at the end of a name.
+    phar_name: bool,
+}
+
+impl Code {
+    fn phar(&self, path: &str) -> &'static str {
+        let phar = if self.phar_name {
+            path.split('/').any(|name| name.ends_with(".phar"))
+        } else {
+            path.contains(".phar")
+        };
+        if phar { "'phar://' . " } else { "" }
+    }
+
+    fn of(&self, path: &str) -> String {
+        let phar = self.phar(path);
+        match in_vendor(path) {
+            Some(rest) => format!("{phar}$vendorDir . {}", export_string(rest)),
+            None => format!("{phar}$baseDir . {}", export_string(&format!("/{path}"))),
+        }
+    }
+
+    /// The same in `autoload_static.php`.
+    fn fixed(&self, path: &str) -> String {
+        let phar = self.phar(path);
+        match in_vendor(path).filter(|rest| !rest.is_empty()) {
+            Some(rest) => format!("{phar}__DIR__ . '/..' . {}", export_string(rest)),
+            None => {
+                let path = export_string(&format!("/{path}"));
+                format!("{phar}__DIR__ . '/../..' . {path}")
+            }
+        }
+    }
+
+    fn static_file(
+        &self,
+        suffix: &str,
+        files: &[(String, String)],
+        psr_4: &BTreeMap<String, Vec<String>>,
+        psr_0: &BTreeMap<String, Vec<String>>,
+        classes: &BTreeMap<Vec<u8>, Rc<str>>,
+    ) -> Vec<u8> {
+        // `var_export` of an array at a level of indentation.
+        fn array(level: usize, items: impl Iterator<Item = String>) -> String {
+            let indent = "    ".repeat(level);
+            let items: String = items.map(|item| format!("{indent}    {item},\n")).collect();
+            format!("array (\n{items}{indent})")
+        }
+        let nested = |level: usize, key: &str, value: String| {
+            format!("{key} => \n{}{value}", "    ".repeat(level))
+        };
+        let paths = |level: usize, paths: &[String]| {
+            let paths = paths.iter().enumerate();
+            array(
+                level,
+                paths.map(|(index, path)| format!("{index} => {}", self.fixed(path))),
+            )
+        };
+        // The namespaces but the empty one, by their first letter.
+        let letters = |namespaces: &BTreeMap<String, Vec<String>>| {
+            let names = namespaces.keys().rev().filter(|name| !name.is_empty());
+            let mut letters: Vec<(char, Vec<String>)> = Vec::new();
+            for name in names {
+                let letter = name.chars().next().unwrap_or_default();
+                match letters.last_mut() {
+                    Some((last, names)) if *last == letter => names.push(name.clone()),
+                    _ => letters.push((letter, vec![name.clone()])),
+                }
+            }
+            letters
+        };
+        let mut values = Vec::new();
+        if !files.is_empty() {
+            let files = files
+                .iter()
+                .map(|(id, path)| format!("{} => {}", export_string(id), self.fixed(path)));
+            values.push(("files", array(1, files)));
+        }
+        let psr_4_letters = letters(psr_4);
+        if !psr_4_letters.is_empty() {
+            let lengths = psr_4_letters.iter().map(|(letter, names)| {
+                let names = names
+                    .iter()
+                    .map(|name| format!("{} => {}", export_string(name), name.len()));
+                nested(2, &export_string(&letter.to_string()), array(2, names))
+            });
+            values.push(("prefixLengthsPsr4", array(1, lengths)));
+            let names = psr_4_letters.iter().flat_map(|(_, names)| names);
+            let directories =
+                names.map(|name| nested(2, &export_string(name), paths(2, &psr_4[name])));
+            values.push(("prefixDirsPsr4", array(1, directories)));
+        }
+        if let Some(fallback) = psr_4.get("") {
+            values.push(("fallbackDirsPsr4", paths(1, fallback)));
+        }
+        let psr_0_letters = letters(psr_0);
+        if !psr_0_letters.is_empty() {
+            let prefixes = psr_0_letters.iter().map(|(letter, names)| {
+                let names = names
+                    .iter()
+                    .map(|name| nested(3, &export_string(name), paths(3, &psr_0[name])));
+                nested(2, &export_string(&letter.to_string()), array(2, names))
+            });
+            values.push(("prefixesPsr0", array(1, prefixes)));
+        }
+        if let Some(fallback) = psr_0.get("") {
+            values.push(("fallbackDirsPsr0", paths(1, fallback)));
+        }
+
+        let mut text = fill(templates::STATIC, &[("SUFFIX", suffix)]);
+        let mut initializer = String::new();
+        for (name, value) in values {
+            text += &format!("    public static ${name} = {value};\n\n");
+            if name != "files" {
+                initializer += &format!(
+                    "            $loader->{name} = ComposerStaticInit{suffix}::${name};\n"
+                );
+            }
+        }
+        initializer +=
+            &format!("            $loader->classMap = ComposerStaticInit{suffix}::$classMap;\n");
+        let end = fill(
+            templates::STATIC_INITIALIZER,
+            &[("INITIALIZER", &initializer)],
+        );
+        let mut text = (text + "    public static $classMap = array (\n").into_bytes();
+        for (name, path) in classes {
+            text.extend_from_slice(b"        ");
+            text.extend(export_bytes(name));
+            text.extend_from_slice(format!(" => {},\n", self.fixed(path)).as_bytes());
+        }
+        text.extend_from_slice(b"    );\n\n");
+        text.extend_from_slice(end.as_bytes());
+        text
+    }
+}
+
+/// The part of a path after `vendor`.
+pub(super) fn in_vendor(path: &str) -> Option<&str> {
+    path.strip_prefix("vendor")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// A path without `.`, `..` and empty names. Nothing if it is outside.
+pub(super) fn normalize(path: &str) -> Option<String> {
+    let mut names = Vec::new();
+    for name in path.split(['/', '\\']) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop()?;
+            }
+            name => names.push(name),
+        }
+    }
+    Some(names.join("/"))
+}
+
+/// A path of an autoload rule from the project's directory.
+fn resolve(context: &Context<'_>, directory: &str, path: &str) -> Result<String, BuildError> {
+    let resolved = if directory.is_empty() {
+        (!path.starts_with(['/', '\\']))
+            .then(|| normalize(path))
+            .flatten()
+    } else {
+        normalize(&format!("{directory}/{path}"))
+    };
+    resolved.ok_or_else(|| {
+        context.unsupported(&format!("autoload path {path:?} is outside of the project"))
+    })
+}
+
+/// The directories of each namespace.
+fn namespaces(
+    context: &Context<'_>,
+    packages: &[&Package<'_>],
+    rules: impl Fn(&Rules) -> &Vec<(String, String)>,
+) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+    let mut namespaces = BTreeMap::<_, Vec<_>>::new();
+    for package in packages {
+        let Some(directory) = &package.path else {
+            continue;
+        };
+        for (namespace, path) in rules(&package.rules) {
+            if namespace.starts_with(|c: char| !c.is_ascii()) {
+                return Err(context.unsupported(&format!("autoload namespace {namespace:?}")));
+            }
+            namespaces
+                .entry(namespace.clone())
+                .or_default()
+                .push(resolve(context, directory, path)?);
+        }
+    }
+    Ok(namespaces)
+}
+
+/// The packages that the project requires, also through others. Composer
+/// leaves the rest out without `--dev`, but only if the lockfile has no packages
+/// for development.
+fn required<'a, 'b>(
+    root: &Package<'_>,
+    mut packages: Vec<&'b Package<'a>>,
+) -> Vec<&'b Package<'a>> {
+    let mut by_name = HashMap::new();
+    let mut replaced_by = HashMap::new();
+    for package in &packages {
+        by_name.insert(package.name, *package);
+        for target in package.links.replace.keys() {
+            replaced_by.insert(target.as_str(), package.name);
+        }
+    }
+    let mut required = HashSet::new();
+    let mut open: Vec<&str> = root.requires.keys().map(String::as_str).collect();
+    while let Some(target) = open.pop() {
+        let target = replaced_by.get(target).copied().unwrap_or(target);
+        if required.insert(target)
+            && let Some(package) = by_name.get(target)
+        {
+            open.extend(package.requires.keys().map(String::as_str));
+        }
+    }
+    packages.retain(|package| package.names().any(|name| required.contains(name)));
+    packages
+}
+
+/// Sort packages by how much others need them.
+fn sort<'a, 'b>(mut packages: Vec<&'b Package<'a>>) -> Vec<&'b Package<'a>> {
+    struct Frame<'a> {
+        name: &'a str,
+        next: usize,
+        weight: i64,
+    }
+    let mut users = HashMap::<&str, Vec<&str>>::new();
+    for package in &packages {
+        for target in package.requires.keys() {
+            users.entry(target).or_default().push(package.name);
+        }
+    }
+    let mut weights = HashMap::<&str, i64>::new();
+    for package in &packages {
+        // What needs a package is in front of it. The first package of a cycle
+        // counts as nothing.
+        let mut active = HashSet::new();
+        let mut frames = Vec::new();
+        let frame = |name| Frame {
+            name,
+            next: 0,
+            weight: 0,
+        };
+        if !weights.contains_key(package.name) {
+            active.insert(package.name);
+            frames.push(frame(package.name));
+        }
+        while let Some(top) = frames.last_mut() {
+            let user = users.get(top.name).and_then(|users| users.get(top.next));
+            let Some(user) = user.copied() else {
+                weights.insert(top.name, top.weight);
+                active.remove(top.name);
+                frames.pop();
+                continue;
+            };
+            let weight = match weights.get(user) {
+                Some(weight) => *weight,
+                None if active.contains(user) => 0,
+                None => {
+                    active.insert(user);
+                    frames.push(frame(user));
+                    continue;
+                }
+            };
+            top.next += 1;
+            top.weight = top.weight.saturating_add(weight).saturating_sub(1);
+        }
+    }
+    packages.sort_by(|a, b| {
+        let weight = |package: &Package<'_>| weights.get(package.name).copied().unwrap_or(0);
+        weight(a)
+            .cmp(&weight(b))
+            .then_with(|| natural_order(a.name, b.name))
+    });
+    packages
+}
+
+/// `strnatcasecmp` of two package names.
+fn natural_order(left: &str, right: &str) -> Ordering {
+    let digits = |text: &[u8]| text.iter().take_while(|b| b.is_ascii_digit()).count();
+    let trim = |text: &str| {
+        let text = text.as_bytes();
+        let zeros = text.iter().take_while(|b| **b == b'0').count();
+        // The last digit stays.
+        let zeros = zeros.min(digits(text).saturating_sub(1));
+        text[zeros..].to_ascii_uppercase()
+    };
+    let (left, right) = (trim(left), trim(right));
+    let (mut left, mut right) = (&left[..], &right[..]);
+    while let (Some(a), Some(b)) = (left.first(), right.first()) {
+        let run_a = &left[..digits(left)];
+        let run_b = &right[..digits(right)];
+        let order = if run_a.is_empty() || run_b.is_empty() {
+            left = &left[1..];
+            right = &right[1..];
+            a.cmp(b)
+        } else {
+            left = &left[run_a.len()..];
+            right = &right[run_b.len()..];
+            // Digits after a zero are like a fraction.
+            let length = if *a == b'0' || *b == b'0' {
+                Ordering::Equal
+            } else {
+                run_a.len().cmp(&run_b.len())
+            };
+            length.then_with(|| run_a.cmp(run_b))
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+/// The project's files, with its packages in `vendor`. Nothing outside of both
+/// directories is there.
+struct Tree<'a> {
+    context: &'a Context<'a>,
+    src: PathBuf,
+    vendor: PathBuf,
+    visited: usize,
+}
+
+impl Tree<'_> {
+    fn real(&self, path: &str) -> PathBuf {
+        match in_vendor(path) {
+            Some(rest) => self.vendor.join(rest.trim_start_matches('/')),
+            None => self.src.join(path),
+        }
+    }
+
+    /// The path without links. Nothing if there is no such file.
+    fn canonical(&self, path: &str) -> Option<String> {
+        let real = self.real(path).canonicalize().ok()?;
+        if let Ok(path) = real.strip_prefix(&self.vendor) {
+            let path = path.to_str()?;
+            return Some(if path.is_empty() {
+                "vendor".into()
+            } else {
+                format!("vendor/{path}")
+            });
+        }
+        real.strip_prefix(&self.src)
+            .ok()?
+            .to_str()
+            .map(str::to_owned)
+    }
+
+    /// The PHP files in a directory, also through links, as `symfony/finder`
+    /// finds them.
+    fn files(&mut self, directory: &str, with_vendor: bool) -> Result<Vec<String>, BuildError> {
+        const VERSION_CONTROL: [&str; 9] = [
+            ".svn",
+            "_svn",
+            "CVS",
+            "_darcs",
+            ".arch-params",
+            ".monotone",
+            ".bzr",
+            ".git",
+            ".hg",
+        ];
+        let mut files = Vec::new();
+        let mut open = vec![directory.to_owned()];
+        while let Some(path) = open.pop() {
+            self.visited += 1;
+            if self.visited > MAX_VISITED {
+                return Err(self
+                    .context
+                    .unsupported("the autoloader covers more than 2,000,000 files"));
+            }
+            let real = self.real(&path);
+            if real.symlink_metadata()?.is_symlink() && self.canonical(&path).is_none() {
+                continue;
+            }
+            let meta = fs::metadata(&real)?;
+            if meta.is_file() && is_php(&path) {
+                files.push(path);
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&real)? {
+                let name = entry?.file_name();
+                let name = name.to_str().ok_or_else(|| {
+                    self.context
+                        .unsupported(&format!("file name in {path:?} is not UTF-8"))
+                })?;
+                if !name.starts_with('.') && !VERSION_CONTROL.contains(&name) {
+                    names.push(name.to_owned());
+                }
+            }
+            if path.is_empty() && with_vendor {
+                names.push("vendor".into());
+            }
+            names.sort_unstable();
+            open.extend(names.into_iter().rev().map(|name| {
+                if path.is_empty() {
+                    name
+                } else {
+                    format!("{path}/{name}")
+                }
+            }));
+        }
+        Ok(files)
+    }
+}
+
+/// Whether Composer looks for classes in a file.
+fn is_php(path: &str) -> bool {
+    let extension = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'));
+    extension.is_some_and(|(_, extension)| matches!(extension, "php" | "inc" | "hh"))
+}
+
+/// A pattern of `exclude-from-classmap`.
+#[derive(Debug, PartialEq, Eq)]
+struct Exclusion {
+    /// Where it applies.
+    directory: String,
+    pattern: Vec<Token>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Text(String),
+    /// `*`: something without a slash.
+    Name,
+    /// `**`: anything.
+    Path,
+}
+
+impl Exclusion {
+    /// Nothing for a pattern in a directory that is not there.
+    fn parse(tree: &Tree<'_>, directory: &str, pattern: &str) -> Option<Self> {
+        let pattern = pattern.replace('\\', "/");
+        let names: Vec<_> = pattern.split('/').filter(|name| !name.is_empty()).collect();
+        // Without a slash after it, a dot is part of a name.
+        let up = names.iter().take_while(|name| matches!(**name, "." | ".."));
+        let up = up.count().min(names.len().saturating_sub(1));
+        let directory = normalize(&format!("{directory}/{}", names[..up].join("/")))?;
+        let mut tokens = Vec::new();
+        let pattern = names[up..].join("/");
+        let mut rest = pattern.as_str();
+        while !rest.is_empty() {
+            let (token, len) = match rest.find('*') {
+                Some(0) if rest.starts_with("**") => (Token::Path, 2),
+                Some(0) => (Token::Name, 1),
+                end => {
+                    let end = end.unwrap_or(rest.len());
+                    (Token::Text(rest[..end].to_owned()), end)
+                }
+            };
+            tokens.push(token);
+            rest = &rest[len..];
+        }
+        Some(Self {
+            directory: tree.canonical(&directory)?,
+            pattern: tokens,
+        })
+    }
+
+    /// Whether it matches `path` or a directory that `path` is in.
+    fn matches(&self, path: &str, steps: &mut u64) -> bool {
+        let rest = if self.directory.is_empty() {
+            Some(path)
+        } else {
+            path.strip_prefix(self.directory.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+        };
+        *steps += 1;
+        let Some(rest) = rest.map(str::as_bytes) else {
+            return false;
+        };
+        // Where what is matched so far can end, in order.
+        let mut ends = vec![0];
+        for token in &self.pattern {
+            *steps += ends.len() as u64;
+            let mut next = Vec::new();
+            match token {
+                Token::Text(text) => {
+                    ends.retain(|end| rest[*end..].starts_with(text.as_bytes()));
+                    next.extend(ends.iter().map(|end| end + text.len()));
+                }
+                Token::Name | Token::Path => {
+                    let stop = if *token == Token::Name { b'/' } else { b'\n' };
+                    for end in ends {
+                        let from = next.last().map_or(end, |last| end.max(*last));
+                        // A longer match from an earlier end covers this one.
+                        if from > end && rest[end..from].contains(&stop) {
+                            continue;
+                        }
+                        let run = rest[from..].iter().take_while(|b| **b != stop).count();
+                        next.extend(from + 1..=from + run);
+                        *steps += run as u64;
+                    }
+                }
+            }
+            ends = next;
+            if ends.is_empty() {
+                return false;
+            }
+        }
+        ends.iter()
+            .any(|end| rest.get(*end).is_none_or(|b| *b == b'/'))
+    }
+}
+
+/// The names of the classes in a file.
+type Names = Rc<[Vec<u8>]>;
+
+/// The class map while it is generated.
+struct Scan<'a, 'b> {
+    tree: &'a mut Tree<'b>,
+    syntax: Syntax,
+    excluded: Vec<Exclusion>,
+    steps: u64,
+    /// The classes in each file, by its path without links.
+    parsed: HashMap<String, Names>,
+    /// The files that no other rule applies to.
+    scanned: HashSet<String>,
+    size: usize,
+    classes: BTreeMap<Vec<u8>, Rc<str>>,
+}
+
+impl Scan<'_, '_> {
+    /// Add all classes of a file or directory.
+    fn classmap(&mut self, path: &str) -> Result<(), BuildError> {
+        let context = self.tree.context;
+        if self.tree.canonical(path).is_none() {
+            let reason = format!("classmap path {path:?}");
+            return Err(if path.contains('*') {
+                context.unsupported(&format!("{reason} is a pattern"))
+            } else {
+                context.failed(format!("{reason} is not there"))
+            });
+        }
+        for file in self.tree.files(path, true)? {
+            let Some((real, classes)) = self.candidates(&file)? else {
+                continue;
+            };
+            self.scanned.insert(real);
+            self.add(&file, &classes)?;
+        }
+        Ok(())
+    }
+
+    /// Add the classes of a directory that an autoloader finds by their name.
+    fn namespace(
+        &mut self,
+        directory: &str,
+        namespace: &str,
+        psr_4: bool,
+    ) -> Result<(), BuildError> {
+        if !self
+            .tree
+            .canonical(directory)
+            .is_some_and(|path| self.tree.real(&path).is_dir())
+        {
+            return Ok(());
+        }
+        for file in self.tree.files(directory, false)? {
+            let Some((real, classes)) = self.candidates(&file)? else {
+                continue;
+            };
+            if directory.is_empty() && in_vendor(&real).is_some() {
+                continue;
+            }
+            let name = file[directory.len()..].trim_start_matches('/');
+            let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
+            let expected = |class: &Vec<u8>| {
+                let separator = |b: &u8| if *b == b'\\' { b'/' } else { *b };
+                if psr_4 {
+                    let class = class.get(namespace.len()..).unwrap_or_default();
+                    class.iter().map(separator).eq(name.bytes())
+                } else {
+                    let start = class.iter().rposition(|b| *b == b'\\');
+                    let (namespace, class) = class.split_at(start.map_or(0, |end| end + 1));
+                    let class = class.iter().map(|b| if *b == b'_' { b'/' } else { *b });
+                    namespace
+                        .iter()
+                        .map(separator)
+                        .chain(class)
+                        .eq(name.bytes())
+                }
+            };
+            let classes: Vec<_> = classes.iter().filter(|c| expected(c)).cloned().collect();
+            if !classes.is_empty() {
+                self.scanned.insert(real);
+                self.add(&file, &classes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The path without links and the classes of a file, unless an earlier rule
+    /// had it or it is excluded.
+    fn candidates(&mut self, file: &str) -> Result<Option<(String, Names)>, BuildError> {
+        let context = self.tree.context;
+        let Some(real) = self.tree.canonical(file) else {
+            return Ok(None);
+        };
+        if self.scanned.contains(&real) {
+            return Ok(None);
+        }
+        for path in [real.as_str(), file] {
+            for exclusion in &self.excluded {
+                if exclusion.matches(path, &mut self.steps) {
+                    return Ok(None);
+                }
+            }
+            if self.steps > MAX_STEPS {
+                return Err(context.unsupported("exclude-from-classmap takes too long"));
+            }
+            if real == file {
+                break;
+            }
+        }
+        if let Some(classes) = self.parsed.get(&real) {
+            return Ok(Some((real, classes.clone())));
+        }
+        let path = self.tree.real(&real);
+        if fs::metadata(&path)?.len() > MAX_FILE {
+            return Err(context.unsupported(&format!("{file:?} exceeds 64 MiB")));
+        }
+        let classes = self.syntax.classes(&fs::read(&path)?);
+        self.spend(classes.iter().map(Vec::len).sum())?;
+        let classes: Names = classes.into();
+        self.parsed.insert(real.clone(), classes.clone());
+        Ok(Some((real, classes)))
+    }
+
+    /// The first file with a class has it.
+    fn add(&mut self, file: &str, classes: &[Vec<u8>]) -> Result<(), BuildError> {
+        let file: Rc<str> = file.into();
+        for class in classes {
+            if !self.classes.contains_key(class) {
+                self.spend(class.len() + file.len())?;
+                self.classes.insert(class.clone(), file.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn spend(&mut self, size: usize) -> Result<(), BuildError> {
+        self.size += size;
+        if self.size > MAX_CLASSES {
+            let context = self.tree.context;
+            return Err(context.unsupported("the class map exceeds 64 MiB"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matches(pattern: Vec<Token>, path: &str) -> bool {
+        let directory = "src".into();
+        Exclusion { directory, pattern }.matches(path, &mut 0)
+    }
+
+    #[test]
+    fn excludes_paths_below_a_match() {
+        let text = |text: &str| Token::Text(text.into());
+        for (path, name, any) in [
+            ("src/A/Tests", true, true),
+            ("src/A/Tests/B.php", true, true),
+            ("src/A/TestsOther.php", false, false),
+            ("src/A/B/Tests/C.php", false, true),
+            ("src/Tests/C.php", false, false),
+            ("other/A/Tests/C.php", false, false),
+        ] {
+            assert_eq!(matches(vec![Token::Name, text("/Tests")], path), name);
+            assert_eq!(matches(vec![Token::Path, text("/Tests")], path), any);
+        }
+        // Every end of the first pattern counts.
+        let pattern = || vec![Token::Name, text("a"), Token::Name, text("b/c")];
+        assert!(matches(pattern(), "src/xaaxb/c/d.php"));
+        assert!(!matches(pattern(), "src/xa/xb/c/d.php"));
+    }
+
+    #[test]
+    fn orders_names_with_numbers() {
+        let names = [
+            "a/x", "a2/x", "A10/x", "b/x-1", "b/x-01", "b/x-2", "b/x-10", "b/y",
+        ];
+        let mut sorted = names;
+        sorted.sort_by(|a, b| natural_order(a, b));
+        // `01` is less than `1`.
+        let expected = [
+            "a/x", "a2/x", "A10/x", "b/x-01", "b/x-1", "b/x-2", "b/x-10", "b/y",
+        ];
+        assert_eq!(sorted, expected);
+    }
+
+    #[test]
+    fn normalizes_paths() {
+        for (path, normalized) in [
+            ("./a//b/", Some("a/b")),
+            ("a/../b\\c", Some("b/c")),
+            ("", Some("")),
+            ("a/../../b", None),
+        ] {
+            assert_eq!(normalize(path).as_deref(), normalized, "{path}");
+        }
+    }
+
+    #[test]
+    fn strips_one_space_of_each_line() {
+        assert_eq!(strip_spaces(b"a \nb\n\nc "), b"a\nb\n\nc ");
+    }
+
+    #[test]
+    fn refuses_an_autoloader_that_is_not_reproducible() {
+        for (config, reason) in [
+            (r#"{"apcu-autoloader": true}"#, "has apcu-autoloader"),
+            (r#"{"autoloader-suffix": "a b"}"#, "no autoloader-suffix"),
+            (r#"{"platform-check": "no"}"#, "unknown platform-check"),
+            (r#"{"prepend-autoloader": 1}"#, "not a boolean"),
+        ] {
+            let config: Value = serde_json::from_str(config).unwrap();
+            let settings =
+                Settings::parse(config.as_object(), Some("0a"), [2, 8, 11], Some([8, 3]));
+            assert!(
+                matches!(&settings, Err(Unsupported(text)) if text.contains(reason)),
+                "{reason}"
+            );
+        }
+        assert!(Settings::parse(None, None, [2, 8, 11], None).is_err());
+    }
+}

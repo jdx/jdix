@@ -325,7 +325,7 @@ pub(super) fn packages(
                 let dist = entry
                     .dist
                     .ok_or_else(|| UnsupportedLock(format!("has no dist of {name}")))?;
-                Some(archive(&name, &dist)?)
+                Some(archive(&name, &version, &dist)?)
             };
             Ok(Package {
                 name,
@@ -336,15 +336,23 @@ pub(super) fn packages(
         .collect()
 }
 
-fn archive(name: &str, dist: &Dist) -> Result<Archive, LockError> {
+fn archive(name: &str, version: &str, dist: &Dist) -> Result<Archive, LockError> {
     if dist.kind != "zip" {
         return Err(UnsupportedLock(format!(
             "has a dist of {name} of type {:?}",
             dist.kind
         )));
     }
-    let url = github_archive(&dist.url).unwrap_or_else(|| dist.url.clone());
-    if !normal_url(url.split('?').next().unwrap_or_default()) || !super::downloadable(&url) {
+    let url = github_archive(&dist.url).unwrap_or_else(|| {
+        // Gitea's registry of packages has such URLs.
+        let url = dist.url.replace("%package%", name);
+        url.replace("%prettyVersion%", version)
+    });
+    let unknown = ["%version%", "%reference%", "%type%"];
+    if unknown.iter().any(|name| url.contains(name))
+        || !normal_url(url.split('?').next().unwrap_or_default())
+        || !super::downloadable(&url)
+    {
         return Err(UnsupportedLock(format!(
             "has an unsupported URL of {name}: {:?}",
             dist.url

@@ -152,6 +152,27 @@ fn encode(nar: &mut Vec<u8>, node: &Node) {
     }
 }
 
+/// The directory with these files, which are in order.
+fn tree(files: &[(&'static str, &str)]) -> Node {
+    let mut entries = Vec::new();
+    let mut rest = files;
+    while let Some((name, text)) = rest.first() {
+        let Some((directory, _)) = name.split_once('/') else {
+            entries.push((*name, Node::Text((*text).to_owned())));
+            rest = &rest[1..];
+            continue;
+        };
+        let inside = |name: &'static str| name.strip_prefix(directory)?.strip_prefix('/');
+        let files: Vec<_> = rest
+            .iter()
+            .map_while(|(name, text)| Some((inside(name)?, *text)))
+            .collect();
+        entries.push((directory, tree(&files)));
+        rest = &rest[files.len()..];
+    }
+    Node::Dir(entries)
+}
+
 fn hash(node: &Node) -> FixedHash {
     let mut nar = Vec::new();
     tokens(&mut nar, &["nix-archive-1"]);
@@ -284,14 +305,14 @@ impl Dirs {
     fn source(&self, files: &[(&'static str, &str)], lock_file: Option<&str>) -> StoreInputs {
         let src = self.store.join(SRC);
         fs::create_dir(&src).unwrap();
-        let mut entries = Vec::new();
         for (name, text) in files {
-            fs::write(src.join(name), text).unwrap();
-            entries.push((*name, Node::Text((*text).to_owned())));
+            let path = src.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
         }
         let mut nar = Vec::new();
         tokens(&mut nar, &["nix-archive-1"]);
-        encode(&mut nar, &Node::Dir(entries));
+        encode(&mut nar, &tree(files));
         let mut objects = vec![(SRC, src, nar)];
         if let Some(text) = lock_file {
             let path = self.store.join(LOCK_FILE);
@@ -522,6 +543,11 @@ fn fails_closed_on_unsupported_lockfiles() {
         (r#""dist""#, r#""other""#, "has no dist of acme/one"),
         (TWO_URL, "http://example.invalid/two.zip", "unsupported URL"),
         (TWO_URL, "https://u:p@example.invalid/a", "unsupported URL"),
+        (
+            TWO_URL,
+            "https://example.invalid/%reference%.zip",
+            "unsupported URL",
+        ),
         (r#""shasum": """#, r#""shasum": "12""#, "shasum \"12\""),
         (r#""packages""#, r#""none""#, "missing field `packages`"),
     ] {
@@ -533,6 +559,21 @@ fn fails_closed_on_unsupported_lockfiles() {
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{reason}: {error}");
     }
+}
+
+#[test]
+fn fills_in_the_package_in_urls() {
+    let dirs = Dirs::new();
+    let url = "https://example.invalid/%package%/%prettyVersion%.zip";
+    let inputs = dirs.inputs(&lock().replace(TWO_URL, url), None);
+    let mut requested = Vec::new();
+    let result = dirs.realize(&deps(repository(false)), &inputs, |url| {
+        requested.push(url.to_owned());
+        get(url)
+    });
+    assert!(matches!(result, Err(BuildError::Fetch { .. })));
+    let url = "https://example.invalid/acme/two/dev-feature/x.zip";
+    assert_eq!(requested.last().unwrap(), url);
 }
 
 #[test]

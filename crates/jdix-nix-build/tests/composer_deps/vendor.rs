@@ -1,11 +1,15 @@
 //! `mkComposerVendor`: the unpacked packages with Composer's records of them.
 use super::*;
+use serde::Deserialize;
 
 const VENDOR_NAME: &str = "app-composer-vendor-1.0";
 const VENDOR_TOOLS: &str = "/nix/store/33333333333333333333333333333333-composer-2.8.11 /nix/store/33333333333333333333333333333333-php-8.3.1 /nix/store/33333333333333333333333333333333-composer-vendor-hook.sh";
 const VERSIONS_URL: &str =
     "https://raw.githubusercontent.com/composer/composer/2.8.11/src/Composer/InstalledVersions.php";
 const VERSIONS: &str = "<?php class InstalledVersions {}";
+/// Only the older version of the hook has these two.
+const LOADER_URL: &str = "https://raw.githubusercontent.com/composer/composer/2.8.11/src/Composer/Autoload/ClassLoader.php";
+const LICENSE_URL: &str = "https://raw.githubusercontent.com/composer/composer/2.8.11/LICENSE";
 const PROJECT: &str = r#"{
     "name": "Acme/App",
     "type": "project",
@@ -311,6 +315,8 @@ fn vendor_get(url: &str) -> io::Result<Cursor<Vec<u8>>> {
         SHELL_URL => shell_zip(),
         DEBUG_URL => dev_zip(),
         VERSIONS_URL => VERSIONS.into(),
+        LOADER_URL => "<?php class ClassLoader {}".into(),
+        LICENSE_URL => "license".into(),
         other => return Err(io::Error::new(io::ErrorKind::NotFound, other.to_owned())),
     }))
 }
@@ -358,7 +364,6 @@ fn vendor(hash: FixedHash) -> Value {
         "composerNoPlugins",
         "composerNoScripts",
         "composerStrictValidation",
-        "dontCheckForBrokenSymlinks",
     ] {
         env.insert(key.into(), json!("1"));
     }
@@ -368,11 +373,7 @@ fn vendor(hash: FixedHash) -> Value {
 fn structured_vendor(drv: Value) -> Value {
     let mut drv = structured(drv);
     let attrs = &mut drv["structuredAttrs"];
-    for key in [
-        "composerNoPlugins",
-        "composerNoScripts",
-        "dontCheckForBrokenSymlinks",
-    ] {
+    for key in ["composerNoPlugins", "composerNoScripts"] {
         attrs[key] = json!(true);
     }
     attrs["nativeBuildInputs"] = json!(VENDOR_TOOLS.split(' ').collect::<Vec<_>>());
@@ -407,6 +408,84 @@ fn realizes_a_vendor_directory() {
         // The output hash covers every path and mode. Nothing else stays.
         assert_eq!(fs::read_dir(out.path.parent().unwrap()).unwrap().count(), 1);
     }
+}
+
+/// A project and packages with each kind of autoload rule and binary.
+#[derive(Deserialize)]
+struct Autoloader {
+    project: BTreeMap<String, String>,
+    archives: BTreeMap<String, BTreeMap<String, Contents>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Contents {
+    File(String),
+    /// With the word `executable` before the text.
+    Executable((String, String)),
+}
+
+fn archive_zip(archive: &BTreeMap<String, Contents>) -> Vec<u8> {
+    let entries: Vec<_> = archive
+        .iter()
+        .map(|(name, contents)| match contents {
+            Contents::File(text) => (name.as_str(), 0o644, text.as_str()),
+            Contents::Executable((_, text)) => (name.as_str(), 0o755, text.as_str()),
+        })
+        .collect();
+    zip(&entries)
+}
+
+/// The hashes are of what Composer 2.8.11 on PHP 8.3 writes for this project
+/// with the options of nixpkgs 25.11. Only the files that it copies from its own
+/// sources are replaced.
+#[test]
+fn realizes_a_vendor_directory_with_an_autoloader() {
+    let fixture: Autoloader =
+        serde_json::from_str(include_str!("../fixtures/composer-autoloader.json")).unwrap();
+    let mut files = Vec::<(&'static str, &str)>::new();
+    for (path, text) in &fixture.project {
+        files.push((path.clone().leak(), text));
+    }
+    // By directory, as in an archive.
+    files.sort_by(|(a, _), (b, _)| a.split('/').cmp(b.split('/')));
+    for (hash, no_dev) in [
+        (
+            "66e57c34b5be1b551634b329a37edadeadd62fc75292c6214390689127ed94ef",
+            "",
+        ),
+        (
+            "876a34fbedcc583b25020324d71fbf9793253a9fae4cbd45756934f198dca284",
+            "1",
+        ),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&files, None);
+        let hash = hex::decode(hash).unwrap().try_into().unwrap();
+        let mut drv = vendor(FixedHash::Nar(hash));
+        drv["env"]["composerNoDev"] = json!(no_dev);
+        let result = dirs.realize(&drv, &inputs, |url| {
+            let Some(archive) = fixture.archives.get(url) else {
+                return vendor_get(url);
+            };
+            Ok(Cursor::new(archive_zip(archive)))
+        });
+        result.unwrap();
+    }
+    // The hook has another version since Composer 2.10.
+    let dirs = Dirs::new();
+    let inputs = dirs.source(&files, None);
+    let mut drv = vendor(vendor_hash(false));
+    let tools = VENDOR_TOOLS.replace("composer-2.8.11", "composer-2.10.0");
+    drv["env"]["nativeBuildInputs"] = json!(tools);
+    let result = dirs.realize(&drv, &inputs, |url| match fixture.archives.get(url) {
+        Some(archive) => Ok(Cursor::new(archive_zip(archive))),
+        None => {
+            assert!(!url.ends_with("ClassLoader.php"));
+            Ok(Cursor::new(b"<?php".to_vec()))
+        }
+    });
+    assert!(result.unwrap_err().to_string().contains("hash mismatch"));
 }
 
 #[test]
@@ -445,7 +524,6 @@ fn fails_closed_on_unsupported_vendor_derivations() {
     for (key, value, reason) in [
         ("postInstall", "touch $out/x", "postInstall is unsupported"),
         ("buildPhase", "composer install", "buildPhase"),
-        ("dontCheckForBrokenSymlinks", "", "requires dontCheckFor"),
         ("nativeBuildInputs", &composer1, "requires a release of"),
         ("version", "dev-main", "has version \"dev-main\""),
     ] {
@@ -473,6 +551,12 @@ fn fails_closed_on_projects_that_composer_installs_otherwise() {
             r#""type": "project""#,
             r#""config": {"vendor-dir": "lib"}"#,
             "another vendor-dir",
+        ),
+        (
+            &drv,
+            r#""type": "project""#,
+            r#""config": {"bin-dir": "~/bin"}"#,
+            "unusual bin-dir",
         ),
         (
             &drv,

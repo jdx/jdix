@@ -2,15 +2,28 @@
 //! nixpkgs' `php.buildComposerProject2` (`*-composer-vendor-*.drv`), without
 //! running a builder or giving any sandbox network access.
 //!
-//! The output has `composer.json`, `composer.lock` and what `composer install
-//! --no-autoloader` leaves in `vendor`: the unpacked `dist` archive of each
-//! package, and in `vendor/composer` Composer's own record of them. That is
-//! `installed.json` with the lockfile's entries as Composer rewrites them,
-//! `installed.php` with their versions, and `InstalledVersions.php`, a file from
-//! Composer's own sources.
+//! The output has `composer.json`, `composer.lock` and what `composer install`
+//! leaves in `vendor`: the unpacked `dist` archive of each package, and in
+//! `vendor/composer` Composer's own record of them. That is `installed.json` with
+//! the lockfile's entries as Composer rewrites them, `installed.php` with their
+//! versions, and `InstalledVersions.php`, a file from Composer's own sources.
 //!
-//! Nothing but the pinned `outputHash` covers an archive from GitHub or
-//! `InstalledVersions.php`. The caller checks it.
+//! There are two versions of the hook, and their store paths have the same name.
+//! nixpkgs since December 2025 passes `--no-autoloader` and removes `vendor/bin`.
+//! Before, it passed `--optimize-autoloader`, so its output also has the
+//! autoloader with a map of all classes, and a proxy in `vendor/bin` for each
+//! binary. The pinned `outputHash` tells which one it was: the additional files
+//! are only written if it does not match without them.
+//!
+//! Nothing but the pinned hash covers an archive from GitHub or a file of
+//! Composer. The caller checks it at the end.
+
+mod autoload;
+mod classes;
+mod order;
+mod platform;
+mod proxy;
+mod templates;
 
 use super::composer_deps::{
     Archives, COMPOSER_JSON, COMPOSER_LOCK, ComposerDeps, Context, LockError, Package, bind,
@@ -30,15 +43,17 @@ use std::io::{self, Read};
 use std::path::Path;
 
 const HOOK: &str = "composerVendorHook";
-/// `InstalledVersions.php` has about 17 KiB.
-const MAX_INSTALLED_VERSIONS: u64 = 1 << 20;
+/// The largest file from Composer's sources has about 17 KiB.
+const MAX_SOURCE_FILE: u64 = 1 << 20;
 
 /// What `composerVendorHook` reads.
 #[derive(Debug)]
 pub(super) struct ComposerVendor {
     deps: ComposerDeps,
-    /// Composer's own version, which decides on `InstalledVersions.php`.
-    composer: String,
+    /// Composer's own version, which decides on the files it writes.
+    composer: [u32; 3],
+    /// The version of PHP that runs it, if known.
+    php: Option<[u32; 2]>,
     /// `COMPOSER_ROOT_VERSION`, if any.
     version: String,
     /// `composerNoPlugins`: do not load Composer plugins.
@@ -71,16 +86,14 @@ pub(super) fn recipe(
     };
     has_hook(&attrs, "-composer-vendor-hook.sh").then(|| {
         let deps = parse(&attrs, HOOK, method, inputs, input_outputs)?;
-        // Archives may have links that point nowhere.
-        if !attrs.flag("dontCheckForBrokenSymlinks")? {
-            return Err(format!("{HOOK} requires dontCheckForBrokenSymlinks"));
-        }
+        let tools = attrs.get("nativeBuildInputs")?;
         Ok(Recipe {
             urls: Vec::new(),
             mirrors: None,
             kind: Kind::ComposerVendor(Box::new(ComposerVendor {
                 deps,
-                composer: composer_version(&attrs.get("nativeBuildInputs")?)
+                php: php_version(&tools),
+                composer: composer_version(&tools)
                     .ok_or_else(|| format!("{HOOK} requires a release of Composer 2"))?,
                 version: attrs.get("version")?,
                 no_plugins: !attrs.get("composerNoPlugins")?.is_empty(),
@@ -91,28 +104,52 @@ pub(super) fn recipe(
     })
 }
 
-/// The version in the store path of the only Composer among `tools`.
-fn composer_version(tools: &str) -> Option<String> {
-    let mut versions = tools.split_ascii_whitespace().filter_map(|path| {
+/// The versions in the store paths of `tools` with one of the given names.
+fn versions<'a>(tools: &'a str, names: &'a [&str]) -> impl Iterator<Item = &'a str> {
+    tools.split_ascii_whitespace().filter_map(|path| {
         let name = path.strip_prefix(STORE)?;
         check_name(name).ok()?;
-        name.split_once('-')?
-            .1
-            .strip_prefix("composer-")
-            .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
-    });
-    let version = versions.next().filter(|_| versions.next().is_none())?;
-    let part = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    let parts: Vec<_> = version.split('.').collect();
-    (parts.len() == 3 && parts[0] == "2" && parts.into_iter().all(part)).then(|| version.to_owned())
+        let name = name.split_once('-')?.1;
+        let version = names.iter().find_map(|prefix| name.strip_prefix(prefix))?;
+        version
+            .starts_with(|c: char| c.is_ascii_digit())
+            .then_some(version)
+    })
 }
 
-/// Realize the output at `out_path`.
+/// The version of the only Composer among `tools`.
+fn composer_version(tools: &str) -> Option<[u32; 3]> {
+    let mut versions = versions(tools, &["composer-"]);
+    let version = versions.next().filter(|_| versions.next().is_none())?;
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    // Only the canonical spelling is a tag of Composer.
+    let parts: [u32; 3] = parts.try_into().ok()?;
+    (parts[0] == 2 && dotted(parts) == version).then_some(parts)
+}
+
+fn dotted([major, minor, patch]: [u32; 3]) -> String {
+    format!("{major}.{minor}.{patch}")
+}
+
+/// The major and minor version of the only PHP among `tools`.
+fn php_version(tools: &str) -> Option<[u32; 2]> {
+    let mut versions = versions(tools, &["php-with-extensions-", "php-"]);
+    let version = versions.next().filter(|_| versions.next().is_none())?;
+    let mut parts = version.split('.').map(|part| part.parse().ok());
+    Some([parts.next()??, parts.next()??])
+}
+
+/// Realize the output at `out_path`. `matches` tells whether a directory has the
+/// pinned hash.
 pub(super) fn realize(
     drv: &str,
     vendor: &ComposerVendor,
     pool: &Pool,
     out_path: &Path,
+    matches: &dyn Fn(&Path) -> Result<bool, BuildError>,
     upstream: &mut super::Upstream<'_>,
 ) -> Result<(), BuildError> {
     let context = Context { drv, hook: HOOK };
@@ -161,7 +198,12 @@ pub(super) fn realize(
         &composer_dir.join("installed.php"),
         installed_php.as_bytes(),
     )?;
-    let installed_versions = installed_versions(&context, &vendor.composer, upstream)?;
+    let installed_versions = composer_file(
+        &context,
+        vendor.composer,
+        "src/Composer/InstalledVersions.php",
+        upstream,
+    )?;
     write_file(
         &composer_dir.join("InstalledVersions.php"),
         &installed_versions,
@@ -173,13 +215,29 @@ pub(super) fn realize(
         }
     }
     archives.finish(&context)?;
-    // A binary can be a link.
-    for (package, entry) in bound.packages.iter().zip(&installed.packages) {
-        if package.archive.is_some() {
-            for bin in &entry.binaries {
-                make_executable(&context, &vendor_dir.join(&package.name), bin)?;
-            }
-        }
+    let packages = order::installed(&installed.packages)
+        .ok_or_else(|| context.unsupported(&format!("{COMPOSER_LOCK} has too many links")))?;
+    let binaries = binaries(&context, &packages, &vendor_dir)?;
+    // Nixpkgs had the newer version of the hook, which generates no autoloader,
+    // before Composer 2.10.
+    if vendor.composer >= [2, 10, 0] || matches(out_path)? {
+        return Ok(());
+    }
+
+    for (name, path) in [
+        ("ClassLoader.php", "src/Composer/Autoload/ClassLoader.php"),
+        ("LICENSE", "LICENSE"),
+    ] {
+        let text = composer_file(&context, vendor.composer, path, upstream)?;
+        write_file(&composer_dir.join(name), &text)?;
+    }
+    for (name, text) in
+        installed.autoloader(&packages, &context, &root, vendor, src, &vendor_dir)?
+    {
+        write_file(&vendor_dir.join(name), &text)?;
+    }
+    if root.bin_dir {
+        write_proxies(&context, &binaries, vendor.composer, &vendor_dir)?;
     }
     Ok(())
 }
@@ -197,46 +255,92 @@ fn is_executable(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// Composer makes the files in `bin` executable and ignores missing ones.
-fn make_executable(context: &Context<'_>, package: &Path, bin: &str) -> Result<(), BuildError> {
-    let path = match package.join(bin).canonicalize() {
-        Ok(path) => path,
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(());
+/// The binaries of all packages, by their name in `vendor/bin` with their path
+/// in `vendor`. Composer makes them executable. It ignores missing ones and
+/// those with the name of an earlier one.
+fn binaries(
+    context: &Context<'_>,
+    packages: &[&Entry],
+    vendor_dir: &Path,
+) -> Result<BTreeMap<String, String>, BuildError> {
+    let mut binaries = BTreeMap::new();
+    for entry in packages {
+        let Some(package) = entry.path() else {
+            continue;
+        };
+        let directory = vendor_dir.join(package);
+        for bin in &entry.binaries {
+            // A binary can be a link.
+            let real = match directory.join(bin).canonicalize() {
+                Ok(path) => path,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let inside = real.starts_with(directory.canonicalize()?);
+            let Some(path) = autoload::normalize(bin).filter(|_| inside) else {
+                return Err(context.failed(format!("binary {bin:?} is outside of its package")));
+            };
+            let name = path.rsplit('/').next().unwrap_or_default();
+            if real.is_file() && !binaries.contains_key(name) {
+                set_mode(&real, 0o555)?;
+                binaries.insert(name.to_owned(), format!("{package}/{path}"));
+            }
         }
-        Err(err) => return Err(err.into()),
-    };
-    if !path.starts_with(package.canonicalize()?) {
-        return Err(context.failed(format!("binary {bin:?} is outside of its package")));
     }
-    if path.is_file() {
+    Ok(binaries)
+}
+
+/// Write `vendor/bin`.
+fn write_proxies(
+    context: &Context<'_>,
+    binaries: &BTreeMap<String, String>,
+    composer: [u32; 3],
+    vendor_dir: &Path,
+) -> Result<(), BuildError> {
+    let directory = vendor_dir.join("bin");
+    if !binaries.is_empty() {
+        fs::create_dir_all(&directory)?;
+    }
+    for (name, path) in binaries {
+        let mut head = Vec::new();
+        fs::File::open(vendor_dir.join(path))?
+            .take(proxy::HEAD)
+            .read_to_end(&mut head)?;
+        let text = proxy::proxy(path, &head, composer).ok_or_else(|| {
+            context.unsupported(&format!("{COMPOSER_LOCK} has the binary {path:?}"))
+        })?;
+        let path = directory.join(name);
+        write_file(&path, text.as_bytes())?;
         set_mode(&path, 0o555)?;
     }
     Ok(())
 }
 
-/// The file that Composer copies from its own sources.
-fn installed_versions(
+/// A file that Composer copies from its own sources.
+fn composer_file(
     context: &Context<'_>,
-    composer: &str,
+    composer: [u32; 3],
+    path: &str,
     upstream: &mut super::Upstream<'_>,
 ) -> Result<Vec<u8>, BuildError> {
     let url = format!(
-        "https://raw.githubusercontent.com/composer/composer/{composer}/src/Composer/InstalledVersions.php"
+        "https://raw.githubusercontent.com/composer/composer/{}/{path}",
+        dotted(composer)
     );
     let body = upstream.get(&url).map_err(|source| BuildError::Fetch {
         url: url.clone(),
         source,
     })?;
     let mut text = Vec::new();
-    body.take(MAX_INSTALLED_VERSIONS + 1)
-        .read_to_end(&mut text)?;
-    if text.len() as u64 > MAX_INSTALLED_VERSIONS {
+    body.take(MAX_SOURCE_FILE + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_SOURCE_FILE {
         return Err(context.failed(format!("{url}: exceeds 1 MiB")));
     }
     Ok(text)
@@ -250,6 +354,10 @@ struct Root {
     version: String,
     kind: String,
     links: Links,
+    json: Object,
+    /// Whether the binaries of packages are in `vendor/bin`. They are not in the
+    /// output otherwise.
+    bin_dir: bool,
 }
 
 /// The packages that a package replaces and provides, with their versions.
@@ -261,19 +369,32 @@ struct Links {
 
 impl Links {
     fn of(package: &Object, name: &str, pretty_version: &str) -> Self {
-        let links = |key: &str| {
-            let mut links = links(package, key, name);
-            for version in links.values_mut() {
-                if version == "self.version" {
-                    pretty_version.clone_into(version);
-                }
-            }
-            links
-        };
         Self {
-            replace: links("replace"),
-            provide: links("provide"),
+            replace: Self::to(package, "replace", name, pretty_version),
+            provide: Self::to(package, "provide", name, pretty_version),
         }
+    }
+
+    /// The name of the package and of each that it replaces or provides.
+    fn names<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let links = self.replace.keys().chain(self.provide.keys());
+        [name].into_iter().chain(links.map(String::as_str))
+    }
+
+    /// One kind of links with the package's own version filled in.
+    fn to(
+        package: &Object,
+        key: &str,
+        name: &str,
+        pretty_version: &str,
+    ) -> BTreeMap<String, String> {
+        let mut links = links(package, key, name);
+        for version in links.values_mut() {
+            if version == "self.version" {
+                pretty_version.clone_into(version);
+            }
+        }
+        links
     }
 }
 
@@ -289,6 +410,22 @@ impl Root {
         };
         if nested("config", "vendor-dir").is_some_and(|dir| dir.as_str() != Some("vendor")) {
             return Err(UnsupportedLock("has another vendor-dir".into()));
+        }
+        let bin_dir = match nested("config", "bin-dir").map(Value::as_str) {
+            None => true,
+            Some(dir) => {
+                let dir = dir.map(|dir| dir.replace("{$vendor-dir}", "vendor"));
+                // An absolute path, or a variable or home directory in it.
+                let dir = dir.filter(|dir| !dir.starts_with(['/', '~', '$']) && !dir.contains('{'));
+                match dir.and_then(|dir| autoload::normalize(&dir)).as_deref() {
+                    Some("vendor/bin") => true,
+                    Some(dir) if !dir.is_empty() && autoload::in_vendor(dir).is_none() => false,
+                    _ => return Err(UnsupportedLock("has an unusual bin-dir".into())),
+                }
+            }
+        };
+        if json.get("target-dir").is_some() {
+            return Err(UnsupportedLock("has a target-dir".into()));
         }
         // The hook copies these, and Composer does if it loads plugins.
         if nested("extra", "installer-paths").is_some() {
@@ -309,6 +446,8 @@ impl Root {
             links: Links::of(json, &name, &pretty_version),
             pretty_version,
             name,
+            json: json.clone(),
+            bin_dir,
         })
     }
 }
@@ -317,6 +456,10 @@ impl Root {
 #[derive(Debug)]
 struct Installed {
     packages: Vec<Entry>,
+    /// The lockfile's hash of the `composer.json` it is for.
+    content_hash: Option<String>,
+    /// Whether the lockfile has packages for development, even if they are left out.
+    has_dev: bool,
 }
 
 #[derive(Debug)]
@@ -333,6 +476,10 @@ struct Entry {
     dev: bool,
     binaries: Vec<String>,
     links: Links,
+    /// The names that it requires, in the lockfile's order.
+    requires: Vec<String>,
+    /// A plugin that Composer installs before all other plugins.
+    modifies_downloads: bool,
 }
 
 impl Installed {
@@ -349,12 +496,15 @@ impl Installed {
             packages_dev: Option<Vec<php::Value>>,
             #[serde(default)]
             aliases: Vec<php::Value>,
+            #[serde(default, rename = "content-hash")]
+            content_hash: Option<String>,
         }
         let lock: Lock = serde_json::from_slice(lock).map_err(|err| BadLock(err.to_string()))?;
         if !lock.aliases.is_empty() {
             return Err(UnsupportedLock("has aliases".into()));
         }
         let dev = lock.packages_dev.unwrap_or_default();
+        let has_dev = !dev.is_empty();
         let dev = dev.iter().filter(|_| !vendor.deps.no_dev);
         let entries = lock.packages.iter().map(|entry| (entry, false));
         let packages = entries
@@ -364,7 +514,7 @@ impl Installed {
                 let object = entry
                     .as_object()
                     .ok_or_else(|| BadLock(format!("{} is not an object", package.name)))?;
-                let entry = Entry::parse(object, package, dev)?;
+                let entry = Entry::parse(object, package, dev, vendor.composer)?;
                 // A plugin could install packages elsewhere.
                 if !vendor.no_plugins && entry.kind == "composer-plugin" {
                     return Err(UnsupportedLock(format!(
@@ -375,7 +525,59 @@ impl Installed {
                 Ok(entry)
             })
             .collect::<Result<_, LockError>>()?;
-        Ok(Self { packages })
+        Ok(Self {
+            packages,
+            content_hash: lock.content_hash,
+            has_dev,
+        })
+    }
+
+    /// The files of the autoloader, by their path in `vendor`. `installed` are
+    /// the packages in Composer's order.
+    fn autoloader(
+        &self,
+        installed: &[&Entry],
+        context: &Context<'_>,
+        root: &Root,
+        vendor: &ComposerVendor,
+        src: &Path,
+        vendor_dir: &Path,
+    ) -> Result<Vec<(&'static str, Vec<u8>)>, BuildError> {
+        let dev = !vendor.deps.no_dev;
+        let parse = || {
+            let config = root.json.get("config").and_then(Value::as_object);
+            let content_hash = self.content_hash.as_deref();
+            let settings =
+                autoload::Settings::parse(config, content_hash, vendor.composer, vendor.php)?;
+            let requires = Links::to(&root.json, "require", &root.name, &root.pretty_version);
+            let mut packages = vec![autoload::Package::new(
+                &root.name,
+                Some(String::new()),
+                &root.json,
+                &root.links,
+                requires,
+                false,
+                dev,
+            )?];
+            for entry in installed {
+                let requires =
+                    Links::to(&entry.json, "require", &entry.name, &entry.pretty_version);
+                packages.push(autoload::Package::new(
+                    &entry.name,
+                    entry.path().map(|path| format!("vendor/{path}")),
+                    &entry.json,
+                    &entry.links,
+                    requires,
+                    entry.dev,
+                    false,
+                )?);
+            }
+            Ok((packages, settings))
+        };
+        let (packages, settings) = parse().map_err(|error| context.lock_error(error))?;
+        // The lockfile tells what is only for development if there is any of it.
+        let filter = !dev && !self.has_dev;
+        autoload::dump(context, &packages, filter, &settings, src, vendor_dir)
     }
 
     /// `vendor/composer/installed.json`.
@@ -534,8 +736,26 @@ fn install_path(name: &str, start: &str) -> String {
 }
 
 impl Entry {
+    /// Its name and each that it replaces or provides.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.links.names(&self.name)
+    }
+
+    /// Its directory in `vendor`. A metapackage has none.
+    fn path(&self) -> Option<&str> {
+        self.json
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|_| self.has_files)
+    }
+
     /// What `ArrayLoader` reads of a lockfile's entry and `ArrayDumper` writes.
-    fn parse(entry: &Object, package: &Package, dev: bool) -> Result<Self, LockError> {
+    fn parse(
+        entry: &Object,
+        package: &Package,
+        dev: bool,
+        composer: [u32; 3],
+    ) -> Result<Self, LockError> {
         let invalid = |what: &str| BadLock(format!("{}: {what}", package.name));
         let name = package.name.to_lowercase();
         let pretty_version = &package.version;
@@ -610,12 +830,14 @@ impl Entry {
                 Some(suggest.collect::<Object>().into()),
             );
         }
-        if let Some(time) = entry.get("time") {
-            let time = time.as_str().filter(|time| is_rfc3339(time));
-            let time = time.ok_or_else(|| {
-                UnsupportedLock(format!("has an unusual time of {}", package.name))
-            })?;
-            json.push("time", time);
+        for (key, since) in [("time", [2, 0, 0]), ("published-time", [2, 11, 0])] {
+            if let Some(time) = entry.get(key).filter(|_| composer >= since) {
+                let time = time.as_str().filter(|time| is_rfc3339(time));
+                let time = time.ok_or_else(|| {
+                    UnsupportedLock(format!("has an unusual {key} of {}", package.name))
+                })?;
+                json.push(key, time);
+            }
         }
         if entry.get("default-branch") == Some(&Value::Bool(true)) {
             json.push("default-branch", true);
@@ -705,8 +927,23 @@ impl Entry {
         } else {
             source.or(dist)
         };
+        let requires = entry.get("require").and_then(Value::as_object);
+        let requires = requires
+            .into_iter()
+            .flat_map(Object::iter)
+            .map(|(target, _)| target.to_lowercase())
+            .filter(|target| *target != name)
+            .collect();
+        let modifies_downloads = kind == "composer-plugin"
+            && entry
+                .get("extra")
+                .and_then(Value::as_object)
+                .and_then(|extra| extra.get("plugin-modifies-downloads"))
+                == Some(&Value::Bool(true));
         Ok(Self {
             links: Links::of(entry, &name, pretty_version),
+            requires,
+            modifies_downloads,
             json,
             name,
             pretty_version: pretty_version.clone(),
@@ -845,6 +1082,42 @@ fn normalize(version: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    impl ComposerVendor {
+        pub(super) fn for_tests() -> Self {
+            let input = Input::Source("src".into());
+            let name = String::new();
+            Self {
+                deps: ComposerDeps {
+                    src: SourceInput { input, name },
+                    lock: None,
+                    no_dev: true,
+                },
+                composer: [2, 8, 11],
+                php: Some([8, 3]),
+                version: "1.0.0".into(),
+                no_plugins: true,
+                no_scripts: true,
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_publication_time_since_composer_2_11() {
+        let time = "2026-01-02T03:04:05+00:00";
+        let package = serde_json::json!({
+            "name": "a/b", "version": "1.0", "type": "metapackage", "published-time": time,
+        });
+        let lock = serde_json::json!({ "packages": [package] }).to_string();
+        let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
+        let packages = packages.expect("packages of the lock");
+        for (composer, kept) in [([2, 10, 3], false), ([2, 11, 0], true)] {
+            let mut vendor = ComposerVendor::for_tests();
+            vendor.composer = composer;
+            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
+            assert_eq!(installed.json(false).to_json().contains(time), kept);
+        }
+    }
+
     #[test]
     fn normalizes_versions() {
         for (version, normalized) in [
@@ -881,15 +1154,25 @@ mod tests {
             let paths: Vec<_> = names.iter().map(|name| path(name)).collect();
             composer_version(&format!("{hook} {}", paths.join(" ")))
         };
-        assert_eq!(version(&["composer-2.8.11"]).as_deref(), Some("2.8.11"));
+        assert_eq!(version(&["composer-2.8.11"]), Some([2, 8, 11]));
         for names in [
             &["php-8.3.1"][..],
             &["composer-2.8.11", "composer-2.8.12"],
             &["composer-1.10.27"],
             &["composer-2.8.11-dev"],
             &["composer-2.8"],
+            &["composer-2.08.1"],
         ] {
             assert_eq!(version(names), None, "{names:?}");
         }
+        let php = |names: &[&str]| {
+            let paths: Vec<_> = names.iter().map(|name| path(name)).collect();
+            php_version(&paths.join(" "))
+        };
+        let composer = "composer-2.8.11";
+        assert_eq!(php(&["php-8.3.1", composer]), Some([8, 3]));
+        assert_eq!(php(&["php-with-extensions-7.4.33"]), Some([7, 4]));
+        assert_eq!(php(&["php-8.3.1", "php-8.4.1"]), None);
+        assert_eq!(php(&[composer]), None);
     }
 }
