@@ -219,6 +219,15 @@ struct Archive {
     integrity: Option<Integrity>,
 }
 
+/// Whether Composer gives a package of this version the stability `dev`: that
+/// is a branch, or a version whose part before the build metadata ends in `dev`,
+/// with or without a separator (`1.0dev`).
+fn is_dev(version: &str) -> bool {
+    let version = version.to_ascii_lowercase();
+    let release = version.split('+').next().unwrap_or_default();
+    release.starts_with("dev-") || release.ends_with("dev")
+}
+
 /// `config.preferred-install` of a `composer.json`: whether to install packages
 /// from their archives or from their Git repositories.
 fn preferred_install(project: &[u8]) -> Result<Value, serde_json::Error> {
@@ -230,8 +239,7 @@ fn preferred_install(project: &[u8]) -> Result<Value, serde_json::Error> {
 /// Whether Composer could install a package from its Git repository. It uses the
 /// first pattern that matches the name, but here all of them must agree.
 fn prefers_source(preferred: &Value, name: &str, version: &str) -> bool {
-    let version = version.to_ascii_lowercase();
-    let dev = version.starts_with("dev-") || version.ends_with("-dev");
+    let dev = is_dev(version);
     let source = |preference: &Value| match preference.as_str() {
         Some("dist") => false,
         Some("auto") => dev,
