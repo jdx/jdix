@@ -66,6 +66,31 @@ fn reads_of_a_substituted_output_match_the_literal_and_replay_offline() {
                builtins.concatStringsSep "" (builtins.attrNames (builtins.readDir generated))"#,
             Node::Dir(vec![("an", file("")), ("swer", file(""))]),
         ),
+        // Empty, `.` and `..` components are resolved before any symlink,
+        // as in `"${src}/${subdir}/file"` with an empty `subdir`, or crane's
+        // `cargoToml + "/../."`.
+        (
+            r#"let exists = path: builtins.pathExists "${generated}${path}"; in
+               assert builtins.all exists
+                 [ "/" "//" "//name" "/./name" "/sub/../name" "/sub//" "/link/../name" ];
+               assert !(builtins.any exists
+                 [ "//missing" "/name/" "/name/." "//name//x" "/link/../default.nix" ]);
+               assert builtins.attrNames (builtins.readDir "${generated}//sub/") == [ "deep" ];
+               assert builtins.readDir "${generated}/name/../." == builtins.readDir generated;
+               assert import "${generated}/sub/deep/" == "deep";
+               builtins.readFile "${generated}//name""#,
+            Node::Dir(vec![
+                ("link", Node::Link("sub/deep")),
+                ("name", file("answer")),
+                (
+                    "sub",
+                    Node::Dir(vec![(
+                        "deep",
+                        Node::Dir(vec![("default.nix", file(r#""deep""#))]),
+                    )]),
+                ),
+            ]),
+        ),
     ];
     for (read, output) in cases {
         let (root, sources, system) = substituted(read);
@@ -159,6 +184,123 @@ fn reads_of_a_substituted_output_match_the_literal_and_replay_offline() {
         assert_eq!(plain.closure.drv_path, expected.drv_path);
         assert!(unused.receipts().is_empty());
     }
+}
+
+#[test]
+fn references_mentioned_by_a_read_file_become_inputs_and_survive_replay() {
+    const DEP: &str = "/nix/store/4ziy7flad8ykpi4gdf84ariarl9lp4hq-dep";
+    const OTHER: &str = "/nix/store/jbpa71ri5bvh07kf2321lry9xcn6kq3w-other";
+    const UNRELATED: &str = "/nix/store/00000000000000000000000000000000-unrelated";
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+        shell = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        generated = derivation { name = "generated"; inherit system; builder = "/never"; };
+      in {
+        packages.SYSTEM.default = derivation {
+          name = "user";
+          inherit system stdenv;
+          builder = shell;
+          text = builtins.readFile "${generated}/f";
+        };
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("flake.nix"), flake).unwrap();
+    let snapshot = LocalFlake::snapshot(root.path(), |_| true).unwrap();
+    let sources = snapshot
+        .fetch::<io::Empty>(|_| panic!("no inputs"))
+        .unwrap();
+    let producer = producer(&snapshot, &sources, &system);
+    let out = producer.outputs()["out"].as_str();
+
+    let file = |text: String| Node::File(text.into_bytes(), false);
+    let mut cache = FakeCache::new();
+    cache.add(DEP, file("dep".into()), &[]);
+    cache.add(OTHER, file("other".into()), &[]);
+    // The signed record lists `DEP`, `OTHER` and the output itself, but not
+    // `UNRELATED`. Another file mentions `OTHER`, and none the output.
+    cache.add(
+        out,
+        Node::Dir(vec![
+            ("f", file(format!("{DEP}/bin {UNRELATED}\n"))),
+            ("g", file(OTHER.into())),
+        ]),
+        &[DEP, OTHER, out],
+    );
+    let dirs = Dirs::new();
+    let client = cache.client();
+    let directories = (dirs.store.as_path(), dirs.builds.as_path());
+    let mut imports =
+        DerivationImports::realize(&client, directories, |key| cache.fetch(key), no_upstream);
+    let closure = snapshot
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
+        .unwrap()
+        .closure;
+    let inputs = &closure.derivations[&closure.drv_path].json["inputs"];
+    assert_eq!(
+        inputs["srcs"],
+        serde_json::json!([&DEP["/nix/store/".len()..]])
+    );
+    assert_eq!(closure.sources, [DEP.to_owned()].into());
+    assert!(!closure.derivations.contains_key(&producer.drv_path));
+
+    // Offline, the receipt supplies the same references.
+    let receipts = imports.into_receipts();
+    let requests = cache.requests.borrow().len();
+    let mut replay = DerivationImports::replay(&client, directories, &receipts);
+    let replayed = snapshot
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut replay)
+        .unwrap()
+        .closure;
+    assert_eq!(replayed, closure);
+    let source = receipts[0]
+        .replay_source(
+            &snapshot,
+            &producer,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        source.references(),
+        Some(&[DEP, OTHER, out].map(str::to_owned).into())
+    );
+    assert_eq!(cache.requests.borrow().len(), requests);
+
+    // A build of the package gets the reference as an input.
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let boot = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap();
+    let bin = Node::Dir(vec![("sh", Node::File(b"exit 1".to_vec(), true))]);
+    cache.add(boot, Node::Dir(vec![("bin", bin)]), &[]);
+    cache.add(
+        env["stdenv"].as_str().unwrap(),
+        file(String::new()),
+        &[boot],
+    );
+    let plan = snapshot
+        .plan(
+            &closure,
+            closure.output_name.as_deref(),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert_eq!(plan.builds(), [closure.drv_path.as_str()]);
+    let objects: Vec<_> = plan.objects().map(|o| o.store_path.as_str()).collect();
+    assert!(objects.contains(&DEP));
+    assert!(!objects.contains(&OTHER) && !objects.contains(&out));
 }
 
 #[test]
@@ -303,8 +445,10 @@ fn check(generator: &str) {
         .execute_source_trusted(&mut BuildCache::default(), no_upstream)
         .unwrap();
     let source = result.index().unwrap();
-    let output =
-        ImportedOutput::from_trusted_output(&producer, build.store_path(), &source).unwrap();
+    let output = ImportedOutput::from_trusted_output(&producer, build.store_path(), &source)
+        .unwrap()
+        .with_references(result.references().unwrap())
+        .unwrap();
     let EvaluationStep::Resolved(actual) = plan(&[output]) else {
         panic!()
     };
@@ -1002,83 +1146,4 @@ fn a_local_build_reuses_an_imported_output_and_rejects_a_different_realization()
     );
     // Only the producer's build directory was created; the consumer never ran.
     assert_eq!(mismatch_dirs.builds.read_dir().unwrap().count(), 1);
-}
-
-#[test]
-fn ifd_read_file_preserves_verified_store_references_in_downstream_drv_and_replay() {
-    use std::collections::BTreeSet;
-
-    let glibc = "/nix/store/11111111111111111111111111111111-glibc-2.40";
-    let unused = "/nix/store/22222222222222222222222222222222-unused-dep";
-    let unverified = "/nix/store/33333333333333333333333333333333-unverified-fake";
-
-    let system = format!("{}-linux", std::env::consts::ARCH);
-    let flake = r#"{
-      outputs = { self }: let
-        system = "SYSTEM";
-        generated = derivation { name = "cc"; inherit system; builder = "/never"; };
-      in {
-        packages.SYSTEM.default = derivation {
-          name = "consumer";
-          inherit system;
-          builder = "/never";
-          NIX_CFLAGS_COMPILE = builtins.readFile "${generated}/nix-support/cflags";
-        };
-      };
-    }"#
-    .replace("SYSTEM", &system);
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("flake.nix"), flake).unwrap();
-    let snapshot = LocalFlake::snapshot(root.path(), |_| true).unwrap();
-    let sources = snapshot
-        .fetch::<io::Empty>(|_| panic!("no inputs"))
-        .unwrap();
-    let producer = producer(&snapshot, &sources, &system);
-    let mut cache = FakeCache::new();
-    cache.add(glibc, Node::Dir(vec![("lib", Node::Dir(vec![]))]), &[]);
-    cache.add(unused, Node::Dir(vec![("share", Node::Dir(vec![]))]), &[]);
-    let cflags = format!("-B{glibc}/lib -I{unverified}/include");
-    cache.add(
-        &producer.outputs()["out"],
-        Node::Dir(vec![(
-            "nix-support",
-            Node::Dir(vec![("cflags", Node::File(cflags.into_bytes(), false))]),
-        )]),
-        &[glibc, unused],
-    );
-
-    let dirs = Dirs::new();
-    let client = cache.client();
-    let directories = (dirs.store.as_path(), dirs.builds.as_path());
-    let mut imports =
-        DerivationImports::realize(&client, directories, |key| cache.fetch(key), no_upstream);
-    let resolved = snapshot
-        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
-        .unwrap();
-
-    let drv = &resolved.closure.derivations[&resolved.closure.drv_path];
-    let input_srcs: BTreeSet<&str> = drv.json["inputs"]["srcs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(
-        input_srcs,
-        BTreeSet::from(["11111111111111111111111111111111-glibc-2.40"])
-    );
-    assert!(resolved.closure.sources.contains(glibc));
-    assert!(!resolved.closure.sources.contains(unused));
-    assert!(!resolved.closure.sources.contains(unverified));
-
-    // Offline replay preserves the exact same verified references without cache traffic.
-    let receipts = imports.into_receipts();
-    let requests = cache.requests.borrow().len();
-    let mut replay = DerivationImports::replay(&client, directories, &receipts);
-    let replayed = snapshot
-        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut replay)
-        .unwrap();
-    assert_eq!(replayed.closure.to_json(), resolved.closure.to_json());
-    assert_eq!(replayed.closure.sources, resolved.closure.sources);
-    assert_eq!(cache.requests.borrow().len(), requests);
 }

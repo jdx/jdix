@@ -20,6 +20,41 @@ fn sequencing_is_curried_and_returns_the_second_argument_lazily() {
     }
 }
 
+// Checked against Nix 2.36.0, which prints each message to stderr as well.
+#[test]
+fn trace_evaluates_the_outer_message_and_returns_the_body_lazily() {
+    for op in ["builtins.trace", "__trace"] {
+        let run = |expr: &str| evaluate(&expr.replace("OP", op));
+        for expr in [
+            r#"OP "message" 42"#,
+            // Unlike `warn`, any value is a message and nested values stay lazy.
+            r#"OP { a = throw "lazy"; outPath = throw "lazy"; } 42"#,
+            r#"OP [ 1 (throw "lazy") ] 42"#,
+            r#"OP { type = "derivation"; drvPath = throw "lazy"; } 42"#,
+            "OP (x: x) 42",
+            "OP null 42",
+            r#"(OP "message" { a = 42; b = throw "later"; }).a"#,
+            r#"if builtins.typeOf (OP (throw "partial")) == "lambda" then 42 else 0"#,
+            r#"if (builtins.tryEval (OP (throw "caught") 1)).success then 0 else 42"#,
+        ] {
+            assert_eq!(run(expr), Ok(Value::Int(42)), "{op}: {expr}");
+        }
+        assert_eq!(
+            run(r#"OP (throw "first") (throw "body")"#),
+            Err(Error::Throw("first".into()))
+        );
+        assert_eq!(
+            run(r#"OP "message" (throw "body")"#),
+            Err(Error::Throw("body".into()))
+        );
+        assert_eq!(
+            run(r#"builtins.tryEval (OP (abort "first") 42)"#),
+            Err(Error::Abort("first".into()))
+        );
+        assert_eq!(run("let x = OP x 1; in x"), Err(Error::Recursion));
+    }
+}
+
 #[test]
 fn deep_seq_demands_fields_in_identifier_order_and_lists_in_order() {
     let fields = r#"{ zulu = throw "Z"; alpha = throw "A"; }"#;

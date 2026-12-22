@@ -252,3 +252,72 @@ fn macho_archive_symbols_name_member_headers() {
     // The only name runs off the end of the pool.
     rejected(with_names(first, b"_symbols").0);
 }
+
+/// [object] with `commands` before its symbol table command, as `ld -r`
+/// writes them.
+fn with_commands(path: &str, commands: &[&[u32]]) -> Vec<u8> {
+    let mut data = object(path);
+    let added: Vec<u8> = commands
+        .iter()
+        .flat_map(|command| command.iter().flat_map(|word| word.to_le_bytes()))
+        .collect();
+    let len = added.len() as u32;
+    let size = (data.len() - STRINGS - 8) as u32;
+    put(&mut data, 16, 2 + commands.len() as u32);
+    put(&mut data, 20, (STRINGS - 32) as u32 + len);
+    put(&mut data, 72, STRINGS as u32 + len);
+    put(&mut data, SECTION + 48, STRINGS as u32 + len);
+    put(&mut data, SYMTAB + 16, STRINGS as u32 + len + size);
+    data.splice(SYMTAB..SYMTAB, added);
+    data
+}
+
+/// GHC merges the objects of a Haskell module with `ld -r`, which names
+/// itself in LC_BUILD_VERSION and adds an empty LC_DATA_IN_CODE.
+#[test]
+fn macho_archive_accepts_objects_merged_by_the_linker() {
+    const VERSION: u32 = 0x32;
+    const DATA_IN_CODE: u32 = 0x29;
+    let merged = |path: &str, commands: &[&[u32]]| {
+        let mut bytes = b"!<arch>\n".to_vec();
+        member(&mut bytes, b"merged.o", &with_commands(path, commands));
+        bytes
+    };
+    let end = with_commands(ROOT, &[&[0; 4]]).len() as u32;
+    let accepted: [&[&[u32]]; 4] = [
+        &[&[VERSION, 24, 1, 0xe0000, 0xe0000, 0]],
+        &[
+            &[VERSION, 32, 1, 0xe0000, 0xe0000, 1, 3, 0x1f50000],
+            &[DATA_IN_CODE, 16, 0, 0],
+        ],
+        &[&[VERSION, 40, 1, 0xe0000, 0xe0000, 2, 3, 0x1f50000, 1, 2]],
+        // Entries after the segment.
+        &[&[DATA_IN_CODE, 16, end - 8, 8]],
+    ];
+    for commands in accepted {
+        let input = private();
+        let file = input.path().join("libmerged.a");
+        fs::write(&file, merged(ROOT, commands)).unwrap();
+        let output = private();
+        let report = relocate_trees(&[(source(), file)], output.path(), output.path()).unwrap();
+        let path = &report.objects[0].path;
+        assert_eq!(
+            fs::read(path).unwrap(),
+            merged(path.to_str().unwrap(), commands)
+        );
+        report.verify_at(output.path()).unwrap();
+    }
+    let refused: [&[u32]; 6] = [
+        // A tool count that does not fill the command.
+        &[VERSION, 24, 1, 0xe0000, 0xe0000, 1],
+        &[VERSION, 32, 1, 0xe0000, 0xe0000, 0, 3, 0x1f50000],
+        &[VERSION, 32, 1, 0xe0000, 0xe0000, u32::MAX, 3, 0x1f50000],
+        // Entries inside the segment, or past the file.
+        &[DATA_IN_CODE, 16, STRINGS as u32 + 16, 8],
+        &[DATA_IN_CODE, 16, end - 8, 16],
+        &[DATA_IN_CODE, 24, 0, 0, 0, 0],
+    ];
+    for command in refused {
+        rejected(merged(ROOT, &[command]));
+    }
+}

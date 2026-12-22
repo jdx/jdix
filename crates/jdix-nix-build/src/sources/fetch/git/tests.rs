@@ -371,6 +371,10 @@ pub(crate) struct Server {
     pub refs: BTreeMap<String, (Oid, Option<Oid>)>,
     pub mode: Mode,
     pub deltas: bool,
+    // Extra copies of one blob in every pack.
+    pub repeats: usize,
+    // Extra 60,000-byte lines in the capability advertisement.
+    pub padding: usize,
     pub log: RefCell<Vec<String>>,
 }
 
@@ -381,6 +385,8 @@ impl Server {
             refs: BTreeMap::new(),
             mode: Mode::Normal,
             deltas: false,
+            repeats: 0,
+            padding: 0,
             log: RefCell::default(),
         }
     }
@@ -418,6 +424,9 @@ impl Server {
                 _ => pkt::write_line(&mut response, "fetch=shallow wait-for-done filter"),
             }
             pkt::write_line(&mut response, "object-format=sha1");
+            for _ in 0..self.padding {
+                pkt::write_line(&mut response, &format!("x-pad={}", "x".repeat(60_000)));
+            }
             pkt::write_flush(&mut response);
             return Ok(io::Cursor::new(response));
         }
@@ -478,14 +487,24 @@ impl Server {
             if !matches!(self.mode, Mode::OmitRev) || target != want {
                 tag_ids.push(target);
             }
-            target = super::tree::peel_tag(data).unwrap();
+            match super::tree::peel_tag(data) {
+                Ok(object) => target = object,
+                Err(_) => break,
+            }
         }
-        let commits = if deepen {
-            vec![target]
-        } else {
-            self.repo.history(target)
-        };
         let mut ids = tag_ids;
+        let commits = match self.repo.get(&target).0 {
+            Kind::Commit if deepen => vec![target],
+            Kind::Commit => self.repo.history(target),
+            Kind::Tree => {
+                self.repo.tree_objects(target, &mut ids);
+                Vec::new()
+            }
+            _ => {
+                ids.push(target);
+                Vec::new()
+            }
+        };
         for commit in commits {
             if matches!(self.mode, Mode::OmitRev) && commit == target {
                 continue;
@@ -498,6 +517,13 @@ impl Server {
         }
         let mut seen = BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
+        if let Some(blob) = ids
+            .iter()
+            .copied()
+            .find(|id| self.repo.get(id).0 == Kind::Blob)
+        {
+            ids.extend(std::iter::repeat_n(blob, self.repeats));
+        }
         let mut pack = pack(&self.repo, &ids, self.deltas);
         if let Mode::CorruptPack = self.mode {
             let middle = pack.len() / 2;
@@ -986,17 +1012,18 @@ fn snapshots_an_unpinned_commit_for_a_locked_fetch() {
     let mut send = |request: &Request<'_>| server.respond(request);
     let limits = jdix_store::source::TarballLimits::default();
     let (archive, hash, modified) =
-        super::snapshot(&mut send, URL, &rev, None, limits, "fetchTree").unwrap();
+        super::snapshot(&mut send, URL, &rev, false, None, limits, "fetchTree").unwrap();
     assert_eq!(archive.nar().unwrap(), expected_nar());
     assert_eq!(hash, sri(&expected_nar()));
     assert_eq!(modified, time);
-    let (pinned, same, _) =
-        super::snapshot(&mut send, URL, &rev, Some(&hash), limits, "fetchTree").unwrap();
-    assert_eq!(pinned.nar().unwrap(), archive.nar().unwrap());
+    let mut pinned = |rev: &str, hash: Option<&str>| {
+        super::snapshot(&mut send, URL, rev, false, hash, limits, "fetchTree")
+    };
+    let (found, same, _) = pinned(&rev, Some(&hash)).unwrap();
+    assert_eq!(found.nar().unwrap(), archive.nar().unwrap());
     assert_eq!(same, hash);
-    let wrong = sri(b"other");
-    assert!(super::snapshot(&mut send, URL, &rev, Some(&wrong), limits, "fetchTree").is_err());
-    assert!(super::snapshot(&mut send, URL, "abc", None, limits, "fetchTree").is_err());
+    assert!(pinned(&rev, Some(&sri(b"other"))).is_err());
+    assert!(pinned("abc", None).is_err());
 }
 
 #[test]
@@ -1107,6 +1134,126 @@ fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
         matches!(&mismatch, BuildError::Fixed { drv: d, reason } if d == drv && reason.contains("mismatch")),
         "{mismatch}"
     );
+}
+
+/// `nix-prefetch-git` checks out a tree ID as if a commit held it. nixpkgs
+/// pins Julia packages that way.
+#[test]
+fn fetch_fixed_accepts_a_rev_that_names_a_tree() {
+    let limits = jdix_store::source::TarballLimits::default();
+    let drv = "00000000000000000000000000000000-source.drv";
+    let mut repo = Repo::default();
+    let file = repo.blob(b"module Leaf end\n");
+    let src = repo.tree(&[("100644", "Leaf.jl", file)]);
+    let root = repo.tree(&[("40000", "src", src)]);
+    let commit = repo.commit(root, &[], 1_700_000_000);
+    let tag_of_tree = repo.tag(root, "tree", "annotated");
+    let tag_of_blob = repo.tag(file, "blob", "blob");
+    let nar = |name: &str| {
+        jdix_store::source::nar_from_files([(name, b"module Leaf end\n".as_slice(), false)])
+            .unwrap()
+    };
+    let (whole, sub) = (nar("src/Leaf.jl"), nar("Leaf.jl"));
+    let mut server = Server::new(repo);
+    for (name, target) in [
+        ("refs/tags/light", (root, None)),
+        ("refs/trees/sub", (src, None)),
+        ("refs/tags/file", (file, None)),
+        ("refs/tags/annotated", (tag_of_tree, Some(root))),
+        ("refs/tags/blob", (tag_of_blob, Some(file))),
+    ] {
+        server.refs.insert(name.into(), target);
+    }
+    let fetch = |rev: &str, submodules, nar: &[u8]| {
+        let mut send = |request: &Request<'_>| server.respond(request);
+        super::fetch_fixed(
+            &mut send,
+            URL,
+            rev,
+            submodules,
+            Some(&sri(nar)),
+            limits,
+            drv,
+        )
+    };
+
+    for (rev, expected) in [
+        (hex::encode(commit), &whole),
+        (hex::encode(root), &whole),
+        ("light".into(), &whole),
+        (hex::encode(src), &sub),
+        ("refs/trees/sub".into(), &sub),
+    ] {
+        for submodules in [false, true] {
+            let archive = fetch(&rev, submodules, expected).unwrap();
+            assert_eq!(archive.nar().unwrap(), *expected, "{rev}");
+        }
+    }
+
+    // The tree ID does not replace the output hash.
+    let err = fetch(&hex::encode(root), false, &sub).err().unwrap();
+    assert!(err.to_string().contains("mismatch"), "{err}");
+
+    // Without an output hash, only a commit ID will do.
+    for (rev, accepted) in [(commit, true), (root, false)] {
+        let mut send = |request: &Request<'_>| server.respond(request);
+        let rev = hex::encode(rev);
+        let archive = super::fetch_fixed(&mut send, URL, &rev, false, None, limits, drv);
+        assert_eq!(archive.is_ok(), accepted, "{rev}");
+    }
+
+    // `nix-prefetch-git` refuses these too.
+    for rev in [
+        hex::encode(file),
+        hex::encode(tag_of_tree),
+        hex::encode(tag_of_blob),
+        "file".into(),
+        "annotated".into(),
+        "blob".into(),
+    ] {
+        let err = fetch(&rev, false, &whole).err().unwrap();
+        assert!(
+            matches!(&err, BuildError::Fixed { reason, .. } if reason.contains("not a commit") || reason.contains("not point to a commit")),
+            "{rev}: {err}"
+        );
+    }
+}
+
+/// A gitlink always names a commit, so a tree ID there stays refused.
+#[test]
+fn fetch_fixed_refuses_a_submodule_pinned_to_a_tree() {
+    let sub_url = "https://git.example.com/other/sub.git";
+    let mut sub = Repo::default();
+    let file = sub.blob(b"leaf\n");
+    let sub_tree = sub.tree(&[("100644", "leaf", file)]);
+    let mut repo = Repo::default();
+    let modules =
+        repo.blob(format!("[submodule \"sub\"]\n\tpath = sub\n\turl = {sub_url}\n").as_bytes());
+    let root = repo.tree(&[
+        ("100644", ".gitmodules", modules),
+        ("160000", "sub", sub_tree),
+    ]);
+    let commit = repo.commit(root, &[], 1_700_000_000);
+    let (server, sub_server) = (Server::new(repo), Server::new(sub));
+    let mut send = |request: &Request<'_>| {
+        if request.url.starts_with(sub_url) {
+            sub_server.respond_at(sub_url, request)
+        } else {
+            server.respond(request)
+        }
+    };
+    let err = super::fetch_fixed(
+        &mut send,
+        URL,
+        &hex::encode(commit),
+        true,
+        Some(&sri(b"")),
+        jdix_store::source::TarballLimits::default(),
+        "00000000000000000000000000000000-source.drv",
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("not a commit"), "{err}");
 }
 
 #[test]
@@ -1340,6 +1487,85 @@ fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
 }
 
 #[test]
+fn submodule_fetches_share_one_budget() {
+    const SUB: &str = "https://sub.example.com/org/sub.git";
+    let limits = jdix_store::source::TarballLimits {
+        nar_bytes: 4096,
+        entries: 16,
+    };
+    let mut sub_repo = Repo::default();
+    let blob = sub_repo.blob(b"s");
+    let tree = sub_repo.tree(&[("100644", "s", blob)]);
+    let sub_commit = sub_repo.commit(tree, &[], 1_700_000_000);
+    let mut sub = Server::new(sub_repo);
+    let mut repo = Repo::default();
+    let gitmodules =
+        repo.blob(format!("[submodule \"s\"]\n\tpath = s\n\turl = {SUB}\n").as_bytes());
+    let tree = repo.tree(&[
+        ("100644", ".gitmodules", gitmodules),
+        ("160000", "s", sub_commit),
+    ]);
+    let rev = hex::encode(repo.commit(tree, &[], 1_700_000_100));
+    let mut root = Server::new(repo);
+
+    let fetch = |root: &Server, sub: &Server, pin: Option<&str>| {
+        let mut send = |request: &Request<'_>| {
+            if request.url.starts_with(SUB) {
+                sub.respond_at(SUB, request)
+            } else {
+                root.respond(request)
+            }
+        };
+        let snapshot = super::snapshot(&mut send, URL, &rev, true, pin, limits, "git")
+            .map(|(_, hash, _)| hash);
+        let drv = "/nix/store/00000000000000000000000000000000-checkout.drv";
+        let fixed =
+            pin.map(|pin| super::fetch_fixed(&mut send, URL, &rev, true, Some(pin), limits, drv));
+        (snapshot, fixed)
+    };
+    let pin = fetch(&root, &sub, None).0.unwrap();
+    // Each server's pack or advertisement fits alone, but not both.
+    for (repeats, padding, reason) in [(2000, 0, "object limit"), (0, 9, "remaining budget")] {
+        for (in_root, in_sub) in [(true, false), (false, true), (true, true)] {
+            let load = |on: bool| if on { (repeats, padding) } else { (0, 0) };
+            (root.repeats, root.padding) = load(in_root);
+            (sub.repeats, sub.padding) = load(in_sub);
+            let (snapshot, fixed) = fetch(&root, &sub, Some(&pin));
+            let fixed = fixed.unwrap().map(drop);
+            for result in [snapshot.map(drop), fixed] {
+                match result {
+                    Ok(()) => assert!(!(in_root && in_sub), "{reason} was not shared"),
+                    Err(err) => assert!(
+                        in_root && in_sub && err.to_string().contains(reason),
+                        "{err}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pack_reports_everything_it_consumed() {
+    let mut repo = Repo::default();
+    let base = repo.blob(b"base");
+    let longer = repo.blob(b"base and more");
+    let limits = super::pack::Limits {
+        objects: 5,
+        inflated: 1000,
+    };
+    // Repeated entries count each time.
+    let bytes = pack(&repo, &[base, base, base], false);
+    let consumed = super::pack::parse(&bytes, limits).unwrap().consumed();
+    assert_eq!((consumed.entries, consumed.inflated), (3, 12));
+    // A delta costs its own bytes and those of the object it makes.
+    let bytes = pack(&repo, &[base, longer], true);
+    let consumed = super::pack::parse(&bytes, limits).unwrap().consumed();
+    let delta = delta(b"base", b"base and more").len();
+    assert_eq!((consumed.entries, consumed.inflated), (2, 4 + delta + 13));
+}
+
+#[test]
 fn fetch_fixed_applies_gitattributes_eol_crlf_and_isolates_submodules() {
     let drv = "00000000000000000000000000000000-ocaml-source.drv";
     let limits = jdix_store::source::TarballLimits::default();
@@ -1560,6 +1786,64 @@ fn fetch_fixed_applies_gitattributes_eol_crlf_and_isolates_submodules() {
 }
 
 #[test]
+fn leaves_gitlinks_missing_from_gitmodules_empty() {
+    let limits = jdix_store::source::TarballLimits::default();
+    let listed: &[u8] = b"[submodule \"dep\"]\n\tpath = dep\n\turl = ../dep.git\n";
+    let no_url: &[u8] = b"[submodule \"sub\"]\n\tpath = sub\n";
+    // The `.gitmodules` file at the root, and one in a directory.
+    let cases = [
+        (None, None, true),
+        (Some(&b""[..]), None, true),
+        (Some(listed), None, true),
+        (None, Some(listed), true),
+        (Some(no_url), None, false),
+    ];
+    for (root, nested, empty) in cases {
+        let mut repo = Repo::default();
+        let mut entries = Vec::new();
+        if let Some(root) = root {
+            entries.push(("100644", ".gitmodules", repo.blob(root)));
+        }
+        if let Some(nested) = nested {
+            let blob = repo.blob(nested);
+            entries.push((
+                "40000",
+                "dir",
+                repo.tree(&[("100644", ".gitmodules", blob)]),
+            ));
+        }
+        entries.push(("160000", "sub", [7; 20]));
+        let tree = repo.tree(&entries);
+        let rev = hex::encode(repo.commit(tree, &[], 1_700_000_000));
+        let server = Server::new(repo);
+        // Any request for the submodule itself would fail: only `URL` is served.
+        let mut send = |request: &Request<'_>| server.respond(request);
+
+        let (plain, plain_hash, _) =
+            super::snapshot(&mut send, URL, &rev, false, None, limits, "fetchTree").unwrap();
+        let expanded = super::snapshot(&mut send, URL, &rev, true, None, limits, "fetchTree");
+        if empty {
+            let (expanded, hash, _) = expanded.unwrap();
+            assert_eq!(expanded.nar().unwrap(), plain.nar().unwrap());
+            assert_eq!(hash, plain_hash);
+        } else {
+            let error = expanded.err().unwrap();
+            assert!(error.to_string().contains("has no url"), "{error}");
+        }
+
+        // `git submodule update` refuses such a gitlink, and so does `fetchgit`.
+        let error =
+            super::fetch_fixed(&mut send, URL, &rev, true, Some(&plain_hash), limits, "drv")
+                .err()
+                .unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("git submodules")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
     let limits = jdix_store::source::TarballLimits::default();
 
@@ -1589,8 +1873,8 @@ fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
     let direct_tree = direct_repo.tree(&[("100755", "run.sh", direct_bin)]);
     let direct_commit = direct_repo.commit(direct_tree, &[], 1_700_000_030);
 
-    // Submodule marked `update = none` in `.gitmodules`: Nix's libgit2 flake
-    // git fetcher still checks it out (unlike `fetchgit`'s `git submodule update`).
+    // Submodule marked `update = none` in `.gitmodules`: Nix still checks it out
+    // for a flake input (unlike `fetchgit`'s `git submodule update`).
     let mut opt_repo = Repo::default();
     let opt_file = opt_repo.blob(b"optional-submodule\n");
     let opt_tree = opt_repo.tree(&[("100644", "opt.txt", opt_file)]);
@@ -1807,6 +2091,24 @@ fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
     assert!(both.git_source_info("with_sub").unwrap().submodules);
     assert!(!both.git_source_info("without_sub").unwrap().submodules);
 
+    // `builtins.fetchGit` checks out the same trees, pinned or not.
+    let mut send = route;
+    let mut snapshot = |submodules, hash: Option<&str>| {
+        super::snapshot(&mut send, URL, &rev_hex, submodules, hash, limits, "git")
+    };
+    for (submodules, expected) in [
+        (true, &expected_with_submodules),
+        (false, &expected_without_submodules),
+    ] {
+        let hash = sri(expected);
+        for pin in [None, Some(hash.as_str())] {
+            let (archive, found, time) = snapshot(submodules, pin).unwrap();
+            assert_eq!(&archive.nar().unwrap()[..], &expected[..]);
+            assert_eq!((found, time), (hash.clone(), root_time));
+        }
+        assert!(snapshot(!submodules, Some(&hash)).is_err());
+    }
+
     // Mismatched narHash, lastModified, and revCount fail closed.
     let mut bad_hash = sub_locked.clone();
     bad_hash["narHash"] = json!(sri(b"wrong"));
@@ -1894,4 +2196,33 @@ fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
         );
         assert!(!err.to_string().contains("secret-token"), "{err}");
     }
+}
+
+/// `.gitmodules` cannot list a path that is not UTF-8, so its gitlink is an
+/// empty directory too.
+#[test]
+fn leaves_gitlinks_with_names_that_are_not_utf8_empty() {
+    let limits = jdix_store::source::TarballLimits::default();
+    let mut repo = Repo::default();
+    let blob = repo.blob(b"[submodule \"dep\"]\n\tpath = dep\n\turl = ../dep.git\n");
+    let mut data = b"100644 .gitmodules\0".to_vec();
+    data.extend_from_slice(&blob);
+    data.extend_from_slice(b"160000 \xff\0");
+    data.extend_from_slice(&[7; 20]);
+    let tree = repo.add(Kind::Tree, data);
+    let rev = hex::encode(repo.commit(tree, &[], 1_700_000_000));
+    let server = Server::new(repo);
+    let mut send = |request: &Request<'_>| server.respond(request);
+
+    let (plain, plain_hash, _) =
+        super::snapshot(&mut send, URL, &rev, false, None, limits, "fetchTree").unwrap();
+    let (expanded, hash, _) =
+        super::snapshot(&mut send, URL, &rev, true, None, limits, "fetchTree").unwrap();
+    assert_eq!(expanded.nar().unwrap(), plain.nar().unwrap());
+    assert_eq!(hash, plain_hash);
+
+    let error = super::fetch_fixed(&mut send, URL, &rev, true, Some(&plain_hash), limits, "drv")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("not valid UTF-8"), "{error}");
 }
