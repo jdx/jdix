@@ -944,6 +944,37 @@ fn a_published_copy_is_never_moved_again() {
     claim.release().unwrap();
 }
 
+#[test]
+fn a_copy_that_a_failed_rename_left_in_place_counts_as_published() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    sealed_output(&claim.path());
+    crate::store::FORCE_COPY.set(true);
+    // The copy is at its destination already, so the rename fails with it
+    // there.
+    crate::store::BEFORE_RENAME.set(|parent, name| {
+        // macOS 15 renames a directory only while it is writable.
+        let mode = rustix::fs::Mode::from_raw_mode;
+        let flags = rustix::fs::AtFlags::empty();
+        rustix::fs::chmodat(parent, name, mode(0o755), flags).unwrap();
+        rustix::fs::renameat(parent, name, parent, "out").unwrap();
+        rustix::fs::chmodat(parent, "out", mode(0o555), flags).unwrap();
+    });
+    let out = root.path().join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    crate::store::BEFORE_RENAME.set(|_, _| {});
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    check_sealed_output(&out);
+    // A second destination never gets another copy.
+    let again = root.path().join("again");
+    let error = claim.move_out(&again).unwrap_err();
+    crate::store::FORCE_COPY.set(false);
+    assert!(error.to_string().contains("copied out already"), "{error}");
+    assert!(again.symlink_metadata().is_err());
+    claim.release().unwrap();
+}
+
 /// Before the rename, swap the copy for a substitute, as a writer in the
 /// destination's directory could.
 fn substitute(parent: &File, name: &CStr) {

@@ -1329,6 +1329,10 @@ impl Claim {
         if let Err(error) = rename_copy(parent, &copy, &to_c, &made) {
             if same_entry(parent, &copy, &made) {
                 let _ = remove_tree_at(parent, &copy);
+            } else if same_entry(parent, &to_c, &made) {
+                // It got there but could not be taken back, so the output
+                // is out all the same, and nothing may move it again.
+                self.published = true;
             }
             self.reseal(store_lock, c, &loosened);
             return Err(context(error));
