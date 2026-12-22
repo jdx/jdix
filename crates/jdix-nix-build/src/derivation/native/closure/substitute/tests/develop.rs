@@ -227,15 +227,29 @@ fn sh_is_the_shells_own_bash_after_the_setup_path() {
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let own = stdout.strip_prefix(path).unwrap().trim_end();
-        let own = own.strip_prefix(':').unwrap_or(own);
+        // An empty PATH gets no separator: an empty entry means the
+        // working directory.
+        let own = if path.is_empty() {
+            own
+        } else {
+            own.strip_prefix(':').unwrap()
+        };
         assert!(own.starts_with('/') && !own.contains(':'), "{stdout}");
         assert!(!own.starts_with("/bin"), "{stdout}");
     }
-    // Setup can also remove it and make unset variables an error.
-    let output = run("set -u\nunset PATH\n", &["sh", "-c", "echo \"$PATH\""]);
-    assert!(output.status.success(), "{output:?}");
-    let own = String::from_utf8(output.stdout).unwrap();
-    assert!(own.starts_with('/') && !own.contains(':'), "{own}");
+    // Setup can also remove it, make unset variables an error, and unset or
+    // change what Bash says about itself.
+    for setup in [
+        "set -u\nunset PATH\n",
+        "unset BASH PATH\nset -u\n",
+        "BASH=/elsewhere/bash\nunset PATH\n",
+        "BASH=\nunset PATH\nset -u\n",
+    ] {
+        let output = run(setup, &["sh", "-c", "echo \"$PATH\""]);
+        assert!(output.status.success(), "{setup}: {output:?}");
+        let own = String::from_utf8(output.stdout).unwrap();
+        assert!(own.starts_with('/') && !own.contains(':'), "{setup}: {own}");
+    }
     // A program of the shell with that name comes first.
     let output = run(
         "printf '#!%s\\necho setup\\n' \"$BASH\" > \"$PWD/sh\"\n\

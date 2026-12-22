@@ -25,9 +25,15 @@ use std::process::{Command, Output, Stdio};
 /// directory is an input the sandbox already allows. The host's `/bin/sh`
 /// stays out of reach. A `PATH` that setup made readonly stays as it is.
 const OWN_SH: &str = r#"
-if [[ -x ${BASH%/*}/sh ]] && (PATH=${PATH-}) 2>/dev/null; then
-    export PATH="${PATH:+$PATH:}${BASH%/*}" || exit 125
+if [[ -x $mise_dev_shell/sh ]] && (PATH=${PATH-}) 2>/dev/null; then
+    export PATH="${PATH:+$PATH:}$mise_dev_shell" || exit 125
 fi
+"#;
+
+/// The directory for [OWN_SH], kept before setup runs. Setup can unset or
+/// change `BASH`, but not a readonly variable.
+const KEEP_SHELL: &str = r#"
+readonly mise_dev_shell="${BASH%/*}"
 "#;
 
 impl DevShellPlan {
@@ -256,7 +262,7 @@ impl DevShellPlan {
         match argv {
             Some(argv) => {
                 let tail = format!("{OWN_SH}{}", super::EXEC);
-                self.launch_relocated(("", &tail), false, scratch, argv, snapshot, source)
+                self.launch_relocated((KEEP_SHELL, &tail), false, scratch, argv, snapshot, source)
             }
             None => self.launch_relocated(
                 (environment::KEEP_STDOUT, environment::CAPTURE),
