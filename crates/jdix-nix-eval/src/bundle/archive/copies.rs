@@ -12,7 +12,8 @@ impl<'a> Bundle<'a> {
     /// Resolve an issued copy only within its originating input. Identical
     /// root and dependency subtrees must retain separate module caches.
     /// A filtered view and an ordinary copy with the same store path stay
-    /// apart, because only the ordinary copy can copy its subdirectories.
+    /// apart, because only the ordinary copy keeps its subdirectories'
+    /// archive bytes.
     pub(crate) fn copy_tree(&self, origin: TreeId, root: &str, filtered: bool) -> Option<TreeId> {
         let archives = self.archive.as_ref()?;
         let source = archives.tree(origin).ok()?.source;
@@ -111,8 +112,9 @@ impl<'a> Bundle<'a> {
     }
 
     /// Mount a read-only view of a filtered directory copy at its store
-    /// path. Lookups see only entries the filter kept, and copies of its
-    /// subdirectories fail. See [jdix_store::source::LargeSource::filtered_directory_metered].
+    /// path. Lookups see only entries the filter kept. The view keeps no
+    /// archive bytes for its subdirectories, so evaluation copies them by
+    /// serializing their entries. See [jdix_store::source::LargeSource::filtered_directory_metered].
     pub(crate) fn register_filtered_copy(
         &self,
         copy: &Rc<crate::eval::FilteredCopy>,
@@ -289,7 +291,7 @@ fn filtered_views_and_ordinary_copies_keep_separate_mounts() {
     let ordinary = bundle.copy_tree(TreeId(0), &path, false).unwrap();
     assert!(view != ordinary);
     assert!(bundle.filtered_copy(ordinary).is_none());
-    // Only the ordinary copy can copy its subdirectories.
+    // Only the ordinary copy keeps its subdirectories' archive bytes.
     let mut remaining = usize::MAX;
     let (dir, _) = bundle.archive(ordinary).unwrap();
     assert!(

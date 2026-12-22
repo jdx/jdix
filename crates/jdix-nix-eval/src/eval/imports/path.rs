@@ -230,9 +230,18 @@ impl<'a> Eval<'a> {
             }
             filtered = directory.then_some(copy);
             copied
+        } else if let Some((copied, copy)) = self
+            .copy_view_directory(tree, &path, true, name)
+            .map_err(source_error)?
+        {
+            filtered = Some(copy);
+            copied
         } else {
             let copied = source
-                .named_path_metered(&path, name, charge)
+                .named_path_metered(&path, name, |bytes| {
+                    self.charge(bytes + 32)
+                        .map_err(|_| ErrorKind::QuotaExceeded.into())
+                })
                 .map_err(source_error)?;
             let view = self
                 .imports
@@ -240,9 +249,8 @@ impl<'a> Eval<'a> {
                 .and_then(|i| i.bundle.filtered_copy(tree));
             if let Some(view) = view {
                 // A plain copy of a filtered copy has the same contents, so
-                // the same decisions rebuild it. Only its root and its
-                // regular files can be copied; its subdirectories keep no
-                // archive bytes.
+                // the same decisions rebuild it. Its subdirectories were
+                // copied above, which leaves its root and regular files.
                 let (resolved, _) = source
                     .resolve_metered(&path, true, |bytes| {
                         self.charge(bytes + 32)
@@ -310,6 +318,61 @@ impl<'a> Eval<'a> {
 }
 
 impl Eval<'_> {
+    /// Copy a directory below the root of a filtered view, as Nix copies
+    /// any directory inside a store path. The view keeps no archive bytes
+    /// for it, so serialize the retained entries again, as a filter that
+    /// accepts all of them would. The result reaches only those entries.
+    /// Return `None` for any other tree or path, which can be copied whole.
+    pub(in crate::eval) fn copy_view_directory(
+        &mut self,
+        tree: crate::bundle::TreeId,
+        path: &str,
+        follow_final: bool,
+        name: &str,
+    ) -> io::Result<Option<(String, Rc<FilteredCopy>)>> {
+        let over = |_| io::Error::from(ErrorKind::QuotaExceeded);
+        let is_view = self
+            .imports
+            .as_ref()
+            .is_some_and(|i| i.bundle.filtered_copy(tree).is_some());
+        if !is_view || path.is_empty() {
+            return Ok(None);
+        }
+        let source = self.archive_source(tree).map_err(io::Error::other)?;
+        let (resolved, entry) = source.resolve_metered(path, follow_final, |bytes| {
+            self.charge(bytes + 32).map_err(over)
+        })?;
+        if resolved.is_empty() || !matches!(entry, Entry::Directory) {
+            return Ok(None);
+        }
+        self.charge(256 + name.len()).map_err(over)?;
+        let mut kept = BTreeSet::new();
+        let (copied, digest, nar_size) =
+            source.filtered_digest(&resolved, name, |child, _, leaf_bytes| {
+                // Charge an entry before hashing its bytes.
+                self.charge(384 + 2 * child.len() + 2 * leaf_bytes)
+                    .map_err(over)?;
+                kept.insert(Box::from(child));
+                Ok(true)
+            })?;
+        // The closure may rebuild the archive.
+        self.charge(nar_size).map_err(over)?;
+        let copy = Rc::new(FilteredCopy {
+            tree,
+            path: resolved,
+            digest,
+            nar_size,
+            kept,
+        });
+        if self.identities.records.is_some() {
+            self.identities
+                .filtered_copies
+                .entry(copied.clone())
+                .or_insert_with(|| (copy.clone(), name.to_owned()));
+        }
+        Ok(Some((copied, copy)))
+    }
+
     /// Record a renamed copy of a filtered view for the closure to rebuild.
     /// Its digest is cached, so charge the archive the closure will build
     /// now, once for each new store path.

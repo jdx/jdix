@@ -89,7 +89,7 @@ struct Archive<'a> {
     root: String,
     copied: Cell<bool>,
     // A read-only view of a filtered copy. Ordinary copies never share
-    // its slot, since the view cannot copy its subdirectories.
+    // its slot, since the view keeps no archive bytes for its directories.
     filtered: Option<Rc<crate::eval::FilteredCopy>>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
