@@ -15,7 +15,7 @@
 //! SQLite database.
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_lock, write_file};
-use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, decompress, invalid, walk_tar};
+use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, TarRules, decompress, invalid, walk_tar};
 use super::yaml::Yaml;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
@@ -1249,8 +1249,12 @@ fn tar_entries(
         !name.is_empty()
     };
     // pnpm does not use the targets of links.
-    let refused = ["path", "size"];
-    walk_tar(tar, len, &refused, names.directories, used, |entry| {
+    let rules = TarRules {
+        refused: &["path", "size"],
+        directories: names.directories,
+        keep_extensions: false,
+    };
+    walk_tar(tar, len, rules, used, |entry| {
         if matches!(entry.kind, TarKind::File | TarKind::HardLink) {
             let mode = entry.mode()?;
             let name = match &entry.extended_name {
@@ -1591,6 +1595,30 @@ mod tests {
             );
             assert_eq!(names(version, long), ok(&["n", "p/q", r"package\o", "r"]));
         }
+        // An extension counts for the next header, even if that is another one.
+        let pax: (&str, u8, &[u8]) = ("package/pax", b'x', b"20 path=package/pax\n");
+        let comment: (&str, u8, &[u8]) = ("package/pax", b'x', b"14 comment=hi\n");
+        let long: (&str, u8, &[u8]) = ("././@LongLink", b'L', b"package/long");
+        let target: (&str, u8, &[u8]) = ("././@LongLink", b'K', b"z");
+        let file: (&str, u8, &[u8]) = ("package/x", b'0', b"x");
+        for version in ["9.0.6", "10.0.0", "10.34.10"] {
+            for (extensions, name) in [
+                ([long, pax], "pax"),
+                ([pax, long], "long"),
+                ([long, comment], "x"),
+                ([pax, comment], "x"),
+            ] {
+                assert_eq!(
+                    names(version, &[extensions[0], extensions[1], file]),
+                    ok(&[name])
+                );
+            }
+            assert_eq!(
+                names(version, &[long, target, file]),
+                Err("unsupported tar entry type 75".into())
+            );
+        }
+
         // Until 10.34.9 the store has files with these names.
         for version in ["9.15.9", "10.34.9"] {
             assert_eq!(names(version, slash), refused("dir/"));
