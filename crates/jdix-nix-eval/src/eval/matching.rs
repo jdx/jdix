@@ -325,9 +325,7 @@ impl Pattern {
         loop {
             // Pays for the visit and the one entry it can add below.
             charge(16)?;
-            if untried.len() + saved.len() >= MAX_PATH_ENTRIES {
-                return Err(Error::Limit);
-            }
+            let full = untried.len() + saved.len() >= MAX_PATH_ENTRIES;
             let cell = pos * stride + i;
             let bit = 1 << (cell % 64);
             let fresh = seen[cell / 64] & bit == 0;
@@ -341,6 +339,10 @@ impl Pattern {
                         pos += 1;
                         next
                     }),
+                // Only these add an entry.
+                Step::Split(..) | Step::Alt(..) | Step::Save(..) if full => {
+                    return Err(Error::Limit);
+                }
                 Step::Split(x, y) | Step::Alt(x, y) => {
                     untried.push([small(y)?, small(pos)?, small(saved.len())?]);
                     Some(x)
@@ -579,7 +581,9 @@ mod tests {
         assert!(matches!(refused, Err(Error::Limit)));
 
         // Each repetition leaves one untried edge behind.
-        assert!(matches!(run("a*", 1 << 20).1, Ok(Some(_))));
+        // A full path may still end or fail.
+        assert!(matches!(run("a*", MAX_PATH_ENTRIES - 1).1, Ok(Some(_))));
+        assert!(matches!(run("a*b", MAX_PATH_ENTRIES - 1).1, Ok(None)));
         let (cells, refused) = run("a*", MAX_PATH_ENTRIES);
         assert!(cells <= MAX_VISIT_CELLS);
         assert!(matches!(refused, Err(Error::Limit)));
