@@ -1,5 +1,6 @@
-//! A non-flake GitHub raw JSON input. A short object name in the URL
-//! is only a locator. The full SHA-256 pin authenticates the file NAR.
+//! A non-flake file input. The URL, with any short object name in it, is only
+//! a locator. The full SHA-256 pin authenticates the file NAR.
+use super::fetch::hostname;
 use super::source::{component, github_owner, revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
 
@@ -25,7 +26,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
             .ok_or_else(unsupported)
     };
     let url = text("url")?;
-    let (owner, repo_path) = if let Some(rest) = url.strip_prefix(GITHUB_PREFIX) {
+    let (forge, owner, repo_path) = if let Some(rest) = url.strip_prefix(GITHUB_PREFIX) {
         let mut parts = rest.splitn(5, '/');
         let owner = parts.next().ok_or_else(unsupported)?;
         let repo = parts.next().ok_or_else(unsupported)?;
@@ -45,7 +46,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         {
             return Err(unsupported());
         }
-        (owner, format!("{repo}/raw/{rev}/{path}"))
+        (Forge::GithubFile, owner, format!("{repo}/raw/{rev}/{path}"))
     } else if let Some(rest) = url.strip_prefix(RAW_GITHUB_PREFIX) {
         let mut parts = rest.splitn(4, '/');
         let owner = parts.next().ok_or_else(unsupported)?;
@@ -61,7 +62,9 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         {
             return Err(unsupported());
         }
-        (owner, format!("{repo}/{rev}/{path}"))
+        (Forge::GithubFile, owner, format!("{repo}/{rev}/{path}"))
+    } else if plain(url) {
+        (Forge::File, "", url.into())
     } else {
         return Err(unsupported());
     };
@@ -70,7 +73,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         return Err(Error::InvalidSource(id.into()));
     }
     Ok(Source {
-        forge: Forge::GithubFile,
+        forge,
         owner: owner.into(),
         repo: repo_path,
         rev: String::new(),
@@ -91,6 +94,13 @@ pub(super) fn declaration(
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::InvalidSource(id.into()))?;
+    if source.forge == Forge::File {
+        return if url == source.repo {
+            Ok(url.into())
+        } else {
+            Err(Error::InvalidSource(id.into()))
+        };
+    }
     let prefix = if url.starts_with(RAW_GITHUB_PREFIX) {
         RAW_GITHUB_PREFIX
     } else {
@@ -101,6 +111,23 @@ pub(super) fn declaration(
         return Err(Error::InvalidSource(id.into()));
     }
     Ok(expected)
+}
+
+// Any other host, with no port, credentials, query or fragment. Nix reads some
+// query options itself, such as `narHash`, instead of sending them.
+fn plain(url: &str) -> bool {
+    url.len() <= 4096
+        && url
+            .strip_prefix("https://")
+            .and_then(|locator| locator.split_once('/'))
+            .is_some_and(|(host, path)| {
+                hostname(host)
+                    && host != "github.com"
+                    && host != "raw.githubusercontent.com"
+                    && path
+                        .split('/')
+                        .all(|part| part.len() <= 255 && component(part))
+            })
 }
 
 fn valid_json_path(path: &str) -> bool {

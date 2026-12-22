@@ -99,7 +99,7 @@ impl FetchPin {
 /// label. In-snapshot ancestors share the caller-supplied root NAR
 /// and have no independent fetch pin. Unlike [super::resolve], this accepts `github`, `gitlab` and
 /// `sourcehut` nodes on any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
-/// or absolute `file://` URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
+/// or absolute `file://` URL. `file` nodes need an identical original HTTPS URL and `flake = false`.
 /// With `verified-sources`, an indirect nixpkgs lock pointing to the
 /// exact content-addressed store path can return [Location::CachedPath].
 /// This never grants filesystem access. Other input types

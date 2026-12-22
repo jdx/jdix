@@ -399,12 +399,14 @@ let sources = FlakeSources::verify(lock, lock_sha256, &borrowed)?;
 | `gitlab` | `https://<host or gitlab.com>/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<rev>` |
 | `tarball` | The locked `url`, which must use HTTPS and contain no credentials |
 | `git` | Git smart HTTP (protocol version 2) at the locked `url`, which must use HTTPS and contain no credentials, query or fragment. Needs `FetchedSources::fetch_with` |
-| `file` | A non-flake `https://github.com/OWNER/REPO/raw/HEX/PATH.json` with an identical original URL and a locked SHA-256 NAR hash. |
+| `file` | The locked `url` of a non-flake input, with an identical original URL and a locked SHA-256 NAR hash. See below for the URLs. |
 | `path` | Cache only. A bare indirect `nixpkgs` input must lock the exact `/nix/store/<hash>-source` identity derived from its SHA-256 NAR hash. |
 
 Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. The in-snapshot ancestor described below is handled separately. No other relative or host paths are supported.
 
-For a raw file, the transport supplies the response body without unpacking. The 7–40 lowercase hexadecimal digits locate the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix.
+A file URL is `https://github.com/OWNER/REPO/raw/HEX/PATH.json`, `https://raw.githubusercontent.com/OWNER/REPO/FULL_REV/PATH.json`, or any path on another HTTPS host without a port, credentials, query, fragment or percent-encoding.
+
+The transport supplies the response body without unpacking. A revision in the URL only locates the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix. It must do so if the path ends in an archive extension such as `.tar.gz`, since Nix would otherwise unpack it.
 
 Every other type, including `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
 

@@ -532,13 +532,16 @@ fn archive_locator(locator: &str) -> bool {
     let Some((host, path)) = address.split_once('/') else {
         return false;
     };
-    super::fetch::hostname(host)
-        && subdirectory(path)
-        && [
-            ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
-        ]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+    super::fetch::hostname(host) && subdirectory(path) && archive_name(path)
+}
+
+// Nix takes a URL with one of these extensions as an archive, not as a file.
+fn archive_name(path: &str) -> bool {
+    [
+        ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+    ]
+    .iter()
+    .any(|extension| path.ends_with(extension))
 }
 
 fn cache_hint(expr: &Expr) -> bool {
@@ -780,7 +783,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Sourcehut => "sourcehut",
         Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
-        Forge::GithubFile => return super::file::declaration(id, source, original),
+        Forge::GithubFile | Forge::File => return super::file::declaration(id, source, original),
         Forge::CachedPath => return Ok("nixpkgs".into()),
         Forge::GithubTarball | Forge::FlakeHub => {
             return super::archives::declaration(id, source, original);

@@ -1,6 +1,6 @@
 use super::{
-    Error, Expr, Fields, Forge, github_archive_ref, github_ref, literal, revision, unsupported,
-    value, wire,
+    Error, Expr, Fields, Forge, archive_name, github_archive_ref, github_ref, literal, revision,
+    unsupported, value, wire,
 };
 
 pub(super) fn direct_matches(
@@ -29,7 +29,8 @@ pub(super) fn direct_matches(
         }
         let declared = literal(declaration, "url")?;
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
-            return Ok(declared == url || declared.strip_prefix("file+") == Some(url));
+            return Ok(declared.strip_prefix("file+") == Some(url)
+                || declared == url && !archive_name(url));
         }
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));

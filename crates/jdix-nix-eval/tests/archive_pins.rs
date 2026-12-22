@@ -352,3 +352,99 @@ fn raw_githubusercontent_json_files_require_strict_pins() {
         format!(r#"{{ inputs.data.url = "{raw_url}"; outputs = {{ self, data }}: {{}}; }}"#);
     assert!(reconcile(&flake_true, &as_flake.to_string()).is_err());
 }
+
+#[test]
+fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
+    const URL: &str = "https://www.example.org/releases/active";
+    let lock = |url: &str| {
+        json!({
+            "version": 7,
+            "root": "root",
+            "nodes": {
+                "root": { "inputs": { "data": "src" } },
+                "src": {
+                    "flake": false,
+                    "original": { "type": "file", "url": url },
+                    "locked": { "type": "file", "url": url, "narHash": HASH }
+                }
+            }
+        })
+    };
+    let flake = |url: &str, rest: &str| {
+        format!(
+            r#"{{ inputs.data = {{ url = "{url}"; {rest} }}; outputs = {{ self, data }}: {{}}; }}"#
+        )
+    };
+    let archive = "https://example.org/data.tar.gz";
+    for (url, prefix, accepted) in [
+        (URL, "", true),
+        (URL, "file+", true),
+        (URL, "tarball+", false),
+        ("https://example.org/v1.2/data.json", "", true),
+        // Nix records an archive URL as a tarball unless it has a prefix.
+        (archive, "file+", true),
+        (archive, "", false),
+    ] {
+        let text = lock(url).to_string();
+        let result = reconcile(&flake(&format!("{prefix}{url}"), "flake = false;"), &text);
+        assert_eq!(result.is_ok(), accepted, "{prefix}{url}");
+        let Ok(graph) = result else { continue };
+        let pin = graph.nodes["src"].source.as_ref().unwrap();
+        assert_eq!((pin.forge, pin.repo.as_str()), (Forge::File, url));
+        assert_eq!((pin.owner.as_str(), pin.rev.as_str()), ("", ""));
+        assert_eq!(pin.last_modified, None);
+        let location = Location::File { url: url.into() };
+        assert_eq!(fetch_pins(&text).unwrap()["src"].location, location);
+    }
+
+    for url in [
+        "http://www.example.org/releases/active",
+        "https://user@www.example.org/releases/active",
+        "https://user:secret@www.example.org/releases/active",
+        "https://www.example.org:8443/releases/active",
+        "https://www.example.org",
+        "https://www.example.org/",
+        "https:///releases/active",
+        "https://www.example.org/releases/../active",
+        "https://www.example.org/releases//active",
+        "https://www.example.org/%2e%2e/active",
+        "https://www.example.org/releases/active?version=8",
+        "https://www.example.org/releases/active?narHash=x",
+        "https://www.example.org/releases/active#top",
+        "file:///releases/active",
+        "/releases/active",
+        // GitHub names a commit or a movable ref here.
+        "https://github.com/demo/repo/raw/main/data.json",
+        "https://raw.githubusercontent.com/demo/repo/main/data.json",
+    ] {
+        let text = lock(url).to_string();
+        assert!(
+            reconcile(&flake(url, "flake = false;"), &text).is_err(),
+            "{url}"
+        );
+        assert!(fetch_pins(&text).is_err(), "{url}");
+    }
+
+    // The declaration and both halves of the lock must agree.
+    let text = lock(URL).to_string();
+    let other = "https://www.example.org/releases/old";
+    assert!(reconcile(&flake(other, "flake = false;"), &text).is_err());
+    assert!(reconcile(&flake(URL, ""), &text).is_err());
+    for (side, key, value) in [
+        ("original", "url", json!(other)),
+        ("original", "type", json!("tarball")),
+        ("original", "narHash", json!(HASH)),
+        ("locked", "url", json!(other)),
+        ("locked", "narHash", json!("sha256-AAAA")),
+        ("locked", "narHash", json!(null)),
+        ("locked", "name", json!("other")),
+    ] {
+        let mut changed = lock(URL);
+        changed["nodes"]["src"][side][key] = value;
+        let result = reconcile(&flake(URL, "flake = false;"), &changed.to_string());
+        assert!(result.is_err(), "{side} {key}");
+    }
+    let mut as_flake = lock(URL);
+    as_flake["nodes"]["src"]["flake"] = json!(true);
+    assert!(reconcile(&flake(URL, ""), &as_flake.to_string()).is_err());
+}
