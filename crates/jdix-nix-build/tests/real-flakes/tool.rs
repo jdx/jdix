@@ -201,6 +201,10 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
     if request.body.is_some() {
         cmd.args(["--data-binary", "@-"]);
     }
+    if request.final_url.is_some() {
+        cmd.args(["-w", "%{stderr}%{url_effective}"]);
+        cmd.stderr(Stdio::piped());
+    }
     cmd.arg("--").arg(request.url);
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -212,6 +216,19 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         stdin.write_all(body)?;
     }
     drop(stdin);
+    // Only Git's small capability advertisement asks for the final URL.
+    if let Some(final_url) = request.final_url {
+        let output = child.wait_with_output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "curl {} failed: {}: {stderr}",
+                request.url, output.status
+            )));
+        }
+        let _ = final_url.set(stderr.into_owned());
+        return Ok(Box::new(io::Cursor::new(output.stdout)));
+    }
     let stdout = child.stdout.take().expect("piped");
     Ok(Box::new(Curl {
         child,

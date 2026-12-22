@@ -74,7 +74,14 @@ impl Mirror {
             hasher.update(body);
         }
         let key = format!("request:{}", hex(&hasher.finalize()));
-        self.send("upstream", &key, request.url, request.headers, request.body)
+        let response =
+            self.send("upstream", &key, request.url, request.headers, request.body)?;
+        if let Some(final_url) = request.final_url
+            && let Ok(url) = fs::read_to_string(self.file("upstream", &key).with_extension("url"))
+        {
+            let _ = final_url.set(url);
+        }
+        Ok(response)
     }
 
     fn send(
@@ -103,7 +110,7 @@ impl Mirror {
         let tmp = file.with_extension(format!("part{}", std::process::id()));
         // Retry transport failures (curl's 000) and server errors only.
         let mut tries = 0;
-        let (status, code) = loop {
+        let (status, code, final_url) = loop {
             tries += 1;
             let mut cmd = Command::new("curl");
             cmd.args([
@@ -122,7 +129,7 @@ impl Mirror {
                 "/dev/null",
                 "--globoff",
                 "-w",
-                "%{http_code}",
+                "%{http_code} %{url_effective}",
                 "-o",
             ])
             .arg(&tmp);
@@ -154,10 +161,12 @@ impl Mirror {
                 let _ = stdin.write_all(body);
             }
             let status = child.wait_with_output()?;
-            let code = String::from_utf8_lossy(&status.stdout).to_string();
+            let written = String::from_utf8_lossy(&status.stdout).to_string();
+            let (code, final_url) = written.split_once(' ').unwrap_or((&written, url));
+            let (code, final_url) = (code.to_owned(), final_url.to_owned());
             let transient = code == "000" || code.starts_with('5') || !status.status.success();
             if !transient || code == "404" || tries == 3 {
-                break (status, code);
+                break (status, code, final_url);
             }
             std::thread::sleep(std::time::Duration::from_secs(5 * tries));
         };
@@ -173,6 +182,9 @@ impl Mirror {
                 )))
             }
             "200" => {
+                if final_url != url {
+                    fs::write(file.with_extension("url"), final_url)?;
+                }
                 fs::rename(&tmp, &file)?;
                 self.downloads += 1;
                 Ok(Cursor::new(fs::read(&file)?))

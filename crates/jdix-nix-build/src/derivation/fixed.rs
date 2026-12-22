@@ -59,6 +59,7 @@ impl<'a> Upstream<'a> {
                 url,
                 headers: &[],
                 body: None,
+                final_url: None,
             }),
         }
     }
