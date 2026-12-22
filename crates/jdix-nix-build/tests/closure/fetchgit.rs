@@ -577,6 +577,64 @@ fn realizes_fetchgit_fixed_output_with_submodules() {
     assert_eq!(*sub_git.log.borrow(), ["info/refs", "fetch"]);
 }
 
+/// What zon2nix puts in `build.zig.zon.nix`.
+const WITHOUT_ATTRIBUTES: &str = "\
+export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+";
+
+#[test]
+fn checks_out_files_as_committed_with_the_prefetch_of_zon2nix() {
+    let attributes: &[u8] = b"*.bat eol=crlf\n*.txt ident\n";
+    let nested: &[u8] = b"*.zig text eol=crlf\n";
+    let files: [(&str, &[u8], bool); 5] = [
+        (".gitattributes", attributes, false),
+        ("id.txt", b"$Id$\n", false),
+        ("run.bat", b"echo\n", false),
+        ("src/.gitattributes", nested, false),
+        ("src/main.zig", b"a\nb\n", false),
+    ];
+    let mut git = SyntheticGit::new();
+    let ids = files.map(|(_, bytes, _)| git.blob(bytes));
+    let src = git.tree(&[
+        ("100644", ".gitattributes", ids[3]),
+        ("100644", "main.zig", ids[4]),
+    ]);
+    let root = git.tree(&[
+        ("100644", ".gitattributes", ids[0]),
+        ("100644", "id.txt", ids[1]),
+        ("100644", "run.bat", ids[2]),
+        ("40000", "src", src),
+    ]);
+    let rev = hex::encode(git.commit(root));
+    let digest: [u8; 32] = Sha256::digest(nar_from_files(files).unwrap()).into();
+    let cache = FakeCache::new();
+    let realize = |pre_fetch: &str| {
+        let (closure, _) = fetchgit_closure(digest, &rev, |drv| {
+            drv["structuredAttrs"]["fetchSubmodules"] = json!(false);
+            drv["structuredAttrs"]["preFetch"] = json!(pre_fetch);
+        });
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        let outcome = plan.execute_trusted_with_requests(
+            &mut BuildCache::default(),
+            |req| git.respond(req),
+            &dirs.prefix,
+            &dirs.prefix,
+        );
+        outcome.map(|outcome| {
+            let installed = &outcome.relocation.objects[0].path;
+            for (path, bytes, _) in files {
+                assert_eq!(fs::read(installed.join(path)).unwrap(), bytes, "{path}");
+            }
+        })
+    };
+    realize(WITHOUT_ATTRIBUTES).unwrap();
+    // An ordinary checkout of the same commit has other contents.
+    let error = realize("").unwrap_err().to_string();
+    assert!(error.contains("source NAR SHA-256 mismatch"), "{error}");
+}
+
 #[test]
 fn rejects_unsupported_fetchgit_options_while_planning() {
     type Mutate = fn(&mut Value);
@@ -623,6 +681,24 @@ fn rejects_unsupported_fetchgit_options_while_planning() {
         }),
         ("preFetch", |d| {
             d["structuredAttrs"]["preFetch"] = json!("echo pre")
+        }),
+        // A shell takes a no-break space as part of the value.
+        ("preFetch", |d| {
+            d["structuredAttrs"]["fetchSubmodules"] = json!(false);
+            let script = WITHOUT_ATTRIBUTES.trim_end();
+            d["structuredAttrs"]["preFetch"] = json!(format!("{script}\u{a0}\n"));
+        }),
+        ("preFetch", |d| {
+            d["structuredAttrs"]["fetchSubmodules"] = json!(false);
+            d["structuredAttrs"]["preFetch"] = json!(format!("{WITHOUT_ATTRIBUTES}echo pre\n"));
+        }),
+        ("preFetch", |d| {
+            d["structuredAttrs"]["fetchSubmodules"] = json!(false);
+            d["structuredAttrs"]["preFetch"] = json!(WITHOUT_ATTRIBUTES.replace("4b82", "4b83"));
+        }),
+        // Not checked for submodules.
+        ("preFetch", |d| {
+            d["structuredAttrs"]["preFetch"] = json!(WITHOUT_ATTRIBUTES)
         }),
         ("postFetch", |d| {
             d["structuredAttrs"]["postFetch"] = json!("rm -rf $out/tests")
