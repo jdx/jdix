@@ -8,6 +8,7 @@ mod binary;
 mod fingerprint;
 mod paths;
 mod restore;
+mod shell;
 mod source;
 mod terminfo;
 #[cfg(test)]
@@ -296,7 +297,7 @@ impl Report {
 /// that relocates may be reached through one relative link to a file of its
 /// object, but not through other links, a linked cache or a linked
 /// `__pycache__`),
-/// little-endian ELF64 and little-endian
+/// little-endian ELF64, little-endian ELF32 for x86 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
