@@ -472,15 +472,52 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
 /// starts in its own session: macOS has no PID namespace to end it with the
 /// command. Give it a moment to finish.
 fn remove_after_command(directory: &Path) -> std::io::Result<()> {
-    for _ in 0..20 {
-        match remove_tree(directory) {
-            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            result => return result,
+    remove_until_gone(directory, || remove_tree(directory))
+}
+
+/// Call `remove` until `directory` is gone. A process that deletes its own
+/// file at the same time can end a removal early without an error, so success
+/// alone does not show that.
+fn remove_until_gone(
+    directory: &Path,
+    mut remove: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+    for attempt in 0..=20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match remove() {
+            Err(e) if e.kind() == DirectoryNotEmpty => continue,
+            result => result?,
+        }
+        match fs::symlink_metadata(directory) {
+            Err(e) if e.kind() == NotFound => return Ok(()),
+            result => drop(result?),
         }
     }
-    remove_tree(directory)
+    Err(DirectoryNotEmpty.into())
+}
+
+#[test]
+fn cleanup_that_leaves_the_directory_is_repeated_or_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("d");
+    fs::create_dir(&directory).unwrap();
+    let mut calls = 0;
+    remove_until_gone(&directory, || {
+        calls += 1;
+        match calls {
+            1 => Ok(()),
+            _ => remove_tree(&directory),
+        }
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+
+    fs::create_dir(&directory).unwrap();
+    let error = remove_until_gone(&directory, || Ok(())).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
 }
 
 #[test]
