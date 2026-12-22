@@ -343,13 +343,14 @@ fn stale_nested_overrides(
 }
 
 // The stale override's own name selects nothing, so it can differ from the
-// sibling it follows, as when the child renamed or dropped that input.
+// sibling it follows, as when the child renamed or dropped that input. The
+// sibling can itself be a `follows`, as when a parent replaces it.
 fn stale_follows(ctx: &OverrideContext<'_>, declaration: &Fields) -> Result<bool, Error> {
     if !only(declaration, "follows")? {
         return Ok(false);
     }
     let target = literal(declaration, "follows")?;
-    Ok(target != ctx.root_input && matches!(ctx.edges.get(target), Some(Input::Direct(_))))
+    Ok(target != ctx.root_input && ctx.edges.contains_key(target))
 }
 
 // The followed input decides whether it is a flake. Nix still requires a

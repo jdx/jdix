@@ -1815,6 +1815,98 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
     assert!(run(&renamed, &required).is_err());
 }
 
+// Checked against Nix 2.36.0: a stale override is ignored even if the sibling
+// it names is itself a follows, in the root or because the root replaced it.
+#[test]
+fn stale_follows_can_name_a_sibling_that_follows_another_input() {
+    let pkgs = archive(&[(
+        "flake.nix",
+        r#"{ outputs = { self }: { label = "pkgs"; }; }"#,
+    )]);
+    let shell = archive(&[(
+        "flake.nix",
+        r#"{ outputs = { self, ... }@inputs: {
+            label = if inputs ? utils then "injected-" else "plain-";
+        }; }"#,
+    )]);
+    let middle = archive(&[(
+        "flake.nix",
+        r#"{
+          inputs.nixpkgs.url = "github:example/pkgs";
+          inputs.shell.url = "github:example/shell";
+          inputs.shell.inputs.utils.follows = "nixpkgs";
+          outputs = { self, nixpkgs, shell }: { label = shell.label + nixpkgs.label; };
+        }"#,
+    )]);
+    let body = |inputs: &str, arguments: &str, name: &str| {
+        format!(
+            r#"{{
+              inputs = {{ middle.url = "github:example/middle"; {inputs} }};
+              outputs = {{ self, middle, {arguments} }}: {{
+                packages.x86_64-linux.default = derivation {{
+                  name = {name}; builder = "/never"; system = "x86_64-linux";
+                }};
+              }};
+            }}"#
+        )
+    };
+    let nodes = |middle_pkgs| {
+        json!({
+            "pkgs": github("pkgs", &pkgs.hash),
+            "shell": github("shell", &shell.hash),
+            "middle": {
+                "inputs": {"nixpkgs": middle_pkgs, "shell": "shell"},
+                "locked": github("middle", &middle.hash)["locked"],
+                "original": github("middle", &middle.hash)["original"],
+            },
+        })
+    };
+    let sources = [("pkgs", &pkgs), ("shell", &shell), ("middle", &middle)];
+    let replaced = |target: &str| {
+        let root = body(
+            r#"nixpkgs.url = "github:example/pkgs"; middle.inputs.nixpkgs.follows = "nixpkgs";"#,
+            "nixpkgs",
+            "middle.label",
+        );
+        let lock = lock(
+            nodes(json!([target])),
+            json!({"nixpkgs": "pkgs", "middle": "middle"}),
+        );
+        closure(&root, &lock, &sources, "default")
+    };
+    let result = replaced("nixpkgs").unwrap();
+    assert!(result.drv_path.ends_with("-plain-pkgs.drv"));
+    assert!(replaced("middle").is_err());
+
+    let mut nodes = nodes(json!("pkgs"));
+    nodes["shell_2"] = github("shell", &shell.hash);
+    let lock = lock(
+        nodes,
+        json!({"nixpkgs": ["middle", "nixpkgs"], "middle": "middle", "shell": "shell_2"}),
+    );
+    let sources = [
+        ("pkgs", &pkgs),
+        ("shell", &shell),
+        ("shell_2", &shell),
+        ("middle", &middle),
+    ];
+    let own = |target: &str| {
+        let root = body(
+            &format!(
+                r#"nixpkgs.follows = "middle/nixpkgs"; shell.url = "github:example/shell";
+                shell.inputs.utils.follows = "{target}";"#
+            ),
+            "nixpkgs, shell",
+            "shell.label + nixpkgs.label",
+        );
+        closure(&root, &lock, &sources, "default")
+    };
+    assert_eq!(own("nixpkgs").unwrap().drv_path, result.drv_path);
+    for target in ["missing", "shell", "", "middle/nixpkgs"] {
+        assert!(own(target).is_err(), "{target}");
+    }
+}
+
 #[test]
 fn stale_nested_sibling_follows_adds_no_child_input() {
     let root = r#"{
