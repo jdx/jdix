@@ -41,6 +41,15 @@ pub(super) struct Limits {
 pub(super) struct Objects {
     objects: Vec<(Kind, Vec<u8>)>,
     by_id: HashMap<Oid, usize>,
+    consumed: Consumed,
+}
+
+/// What parsing a pack cost, counted as [Limits] counts it. Repeated
+/// entries and deltas count although [Objects] keeps neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Consumed {
+    pub entries: usize,
+    pub inflated: usize,
 }
 
 impl Objects {
@@ -51,12 +60,8 @@ impl Objects {
         })
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.objects.len()
-    }
-
-    pub(super) fn inflated_bytes(&self) -> usize {
-        self.objects.iter().map(|(_, data)| data.len()).sum()
+    pub(super) fn consumed(&self) -> Consumed {
+        self.consumed
     }
 
     /// Add an object read from a trusted local object database, keyed by
@@ -151,7 +156,12 @@ pub(super) fn parse(pack: &[u8], limits: Limits) -> io::Result<Objects> {
     if cursor.pos != body.len() {
         return Err(invalid("trailing data in git pack"));
     }
-    resolve(raw, &mut budget)
+    let mut objects = resolve(raw, &mut budget)?;
+    objects.consumed = Consumed {
+        entries: count,
+        inflated: limits.inflated - budget.0,
+    };
+    Ok(objects)
 }
 
 // Resolve each delta once its base is known, in any order. Whole objects

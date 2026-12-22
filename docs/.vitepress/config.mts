@@ -33,7 +33,7 @@ const versionMatch = cargoToml.match(
 const latestVersion = versionMatch?.[1] ?? "0.0.0";
 const siteUrl = "https://jdix.jdx.dev";
 const siteDescription =
-  "A ground-up, clean-room MIT reimplementation of Nix in Rust — evaluator, store, relocator, and sandboxed builder. No daemon, no /nix, no Nix required.";
+  "An MIT-licensed reimplementation of Nix in Rust — evaluator, store, relocator, and sandboxed builder. No daemon, no /nix, no Nix required.";
 
 export default defineConfig({
   title: "jdix",

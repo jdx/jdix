@@ -1,6 +1,7 @@
 //! Builds that see verified, unrelocated inputs at their original store paths.
 
-use super::structured::{self, OutputChecks};
+use super::OutputChecks;
+use super::structured;
 use super::{Derivation, Document, STORE, check_name, name_byte};
 use crate::{BuildError, Input, check_sandbox};
 use BuildError::{Invalid, Unsupported};
@@ -90,7 +91,7 @@ pub struct StorePlan {
     /// the build directory and rewrites only these.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) build_paths: BTreeSet<String>,
-    /// `outputChecks` of structured attributes, by output name.
+    /// The checks each output must pass, by output name.
     pub(crate) checks: BTreeMap<String, OutputChecks>,
     /// Mounted objects by base name, closed under references.
     pub(crate) closure: BTreeMap<String, LocalObject>,
@@ -356,6 +357,21 @@ impl Pool {
 
     pub(crate) fn get(&self, name: &str) -> Option<&LocalObject> {
         self.0.get(name)
+    }
+
+    /// The objects at `paths`.
+    pub(crate) fn only<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Self, BuildError> {
+        let mut only = Self::default();
+        for path in paths {
+            let name = store_name(path)?;
+            if let Some(object) = self.0.get(name) {
+                only.0.insert(name.to_owned(), object.clone());
+            }
+        }
+        Ok(only)
     }
 
     pub(crate) fn check_pinned(&self, pinned: &BTreeMap<String, String>) -> Result<(), BuildError> {

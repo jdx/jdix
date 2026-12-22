@@ -20,7 +20,6 @@ This document fixes the phase-1 surface of both. For the shim it gives the flags
 accepts and refuses, the exact output and exit codes, and the mise-pkg code each command
 maps to. Where mise-pkg lacks something, the doc names the gap. The shim's contract
 comes from black-box runs of upstream Nix 2.36.1 (see [How the contract was recorded](#how-the-contract-was-recorded)).
-No Nix, Lix, nix-direnv or devenv source was read.
 
 ## Goals and non-goals
 
