@@ -13,6 +13,11 @@ use super::{STORE, check_name};
 /// Largest patch buffered in memory, both as downloaded and as normalized.
 pub(super) const MAX_PATCH: u64 = 64 << 20;
 
+/// Most lines in a downloaded patch. Each takes tens of bytes of bookkeeping
+/// besides its text, so a file of short lines would need far more memory than
+/// its size.
+const MAX_LINES: usize = 4 << 20;
+
 /// One piece of a `fetchpatch` script: fixed text, or a value that nixpkgs
 /// interpolates.
 #[derive(Debug, Clone, Copy)]
@@ -499,6 +504,9 @@ impl FetchPatch {
     pub(super) fn normalize(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
         if raw.is_empty() {
             return Err("fetched patch is empty".into());
+        }
+        if raw.iter().filter(|&&b| b == b'\n').count() > MAX_LINES {
+            return Err(format!("fetched patch has more than {MAX_LINES} lines"));
         }
         let lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
         let mut sections = parse_unified_sections(&lines)?;
@@ -1417,6 +1425,30 @@ mod tests {
         for argument in ["a b/", "$(id)/", "'a'/", "a;b/", "*/"] {
             assert_eq!(prefix(argument), None, "{argument}");
         }
+    }
+
+    #[test]
+    fn too_many_lines_are_refused_before_they_are_indexed() {
+        let patch = FetchPatch {
+            relative: None,
+            strip_len: 0,
+            extra_prefix: None,
+            excludes: Vec::new(),
+            includes: Vec::new(),
+        };
+        let diff = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut raw = diff.to_vec();
+        raw.resize(diff.len() + MAX_LINES - 5, b'\n');
+        assert!(
+            !patch
+                .normalize(&raw)
+                .is_err_and(|e| e.contains("more than"))
+        );
+        raw.push(b'\n');
+        assert_eq!(
+            patch.normalize(&raw).unwrap_err(),
+            "fetched patch has more than 4194304 lines"
+        );
     }
 
     #[test]
