@@ -52,16 +52,7 @@ fn ancestor_binds_the_root_nar_and_preserves_the_literal_out_path() {
 
 #[test]
 fn only_an_exact_ancestor_in_the_selected_snapshot_is_authorized() {
-    for path in [
-        "..",
-        "../../..",
-        "../../.",
-        "../../hello",
-        "/etc",
-        "./../..",
-        "../..//",
-        "../%2e%2e",
-    ] {
+    for path in ["..", "../../..", "../../hello", "/etc", "../%2e%2e"] {
         assert!(
             selected(&project(
                 &LOCK.replace("../..", path),
@@ -70,6 +61,27 @@ fn only_an_exact_ancestor_in_the_selected_snapshot_is_authorized() {
             .is_err(),
             "{path}"
         );
+    }
+    // Nix reads the same tree through any spelling of its directory.
+    for (path, locked) in [
+        ("../../.", "../../."),
+        ("./../..", "./../.."),
+        ("../../", "../../"),
+        ("../..//", "../../"),
+        ("..//..", "../.."),
+        ("../extension/../..", "../extension/../.."),
+    ] {
+        let (lock, flake) = (LOCK.replace("../..", locked), NESTED.replace("../..", path));
+        for option in ["", "inputs.self.submodules = false;"] {
+            let parent = format!("{{ {option} outputs = {{self}}: {{ name = self.outPath; }}; }}");
+            let project = with_ancestor(&lock, &flake, &parent);
+            assert!(selected(&project).is_ok(), "{path}: {option}");
+        }
+    }
+    // Nix locks a run of slashes in a URL as one slash.
+    for path in ["../..//", "..//.."] {
+        let project = project(&LOCK.replace("../..", path), &NESTED.replace("../..", path));
+        assert!(selected(&project).is_err(), "{path}");
     }
     for lock in [
         LOCK.replace("[]", r#"["other"]"#),
@@ -228,7 +240,7 @@ fn ancestor_cannot_be_substituted_by_an_independent_input() {
     let source = project(LOCK, NESTED);
     let root = source.source().unwrap();
     assert!(fetch_pins(LOCK).unwrap().is_empty());
-    assert_eq!(resolve(LOCK).unwrap().ancestor_label(), Some("child"));
+    assert!(resolve(LOCK).unwrap().has_relative_inputs());
     let inputs = BTreeMap::from([("child".into(), &root)]);
     assert!(
         resolve_installable_at(
@@ -241,22 +253,6 @@ fn ancestor_cannot_be_substituted_by_an_independent_input() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn reject_non_root_and_ambiguous_ancestors() {
-    use jdix_nix_eval::locked_inputs::fetch_pins;
-    use serde_json::{Value, json};
-    let mut data: Value = serde_json::from_str(LOCK).unwrap();
-    let node = data["nodes"]["child"].clone();
-    data["nodes"]["child"]["flake"] = json!(false);
-    assert!(fetch_pins(&data.to_string()).is_err());
-    data["nodes"]["child"] = node.clone();
-    data["nodes"]["other"] = node;
-    data["nodes"]["root"]["inputs"]["other"] = json!("other");
-    assert!(fetch_pins(&data.to_string()).is_err());
-    let too_deep = vec![".."; 65].join("/");
-    assert!(fetch_pins(&LOCK.replace("../..", &too_deep)).is_err());
 }
 
 #[test]

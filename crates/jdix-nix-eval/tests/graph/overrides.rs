@@ -142,6 +142,52 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
     }
+    // A relative input that the parent replaces is never read, so its path
+    // need not exist.
+    for dep in [
+        r#"url = "path:./sub";"#,
+        r#"url = "path:sub";"#,
+        r#"url = "path:.."; "#,
+        r#"url = "path:../../../../out";"#,
+        r#"url = "path:.//sub";"#,
+        r#"url = "./sub";"#,
+        r#"url = "../sub";"#,
+        "url = ./sub;",
+        r#"type = "path"; path = "./sub";"#,
+        r#"type = "path"; path = "sub"; flake = false;"#,
+        r#"url = "./sub"; inputs.nixpkgs.follows = "nixpkgs";"#,
+    ] {
+        let child = consumer.replace(
+            r#"inputs.dep.url = "github:sample/original";"#,
+            &format!("inputs.dep = {{ {dep} }};"),
+        );
+        assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{dep}");
+        // Without the replacement it needs a lock node of its own.
+        let parent = helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", "");
+        assert!(matches!(check(&parent, &child), Err(Error::Inputs(_))));
+    }
+    for dep in [
+        r#"url = "path:/srv/sub";"#,
+        r#"url = "/srv/sub";"#,
+        r#"url = "path:";"#,
+        r#"url = "path:./sub?dir=lib";"#,
+        // Unlike a string, a path literal may never leave the source tree.
+        "url = ../../sub;",
+        r#"type = "path"; path = ./sub;"#,
+        r#"type = "path"; path = "/srv/sub";"#,
+        r#"type = "path"; path = "./sub"; extra = "x";"#,
+        r#"type = "path"; url = "./sub";"#,
+        r#"type = "path";"#,
+        r#"path = "./sub";"#,
+        r#"url = "./sub"; flake = 0;"#,
+    ] {
+        let child = consumer.replace(
+            r#"inputs.dep.url = "github:sample/original";"#,
+            &format!("inputs.dep = {{ {dep} }};"),
+        );
+        let result = check(&helpers, &child);
+        assert!(result.is_err(), "{dep}");
+    }
     // Nix 2.36.0 never resolves a follows path that the parent replaces, even
     // when it names nothing. karamel declares one that eurydice replaces.
     for path in [
@@ -709,6 +755,48 @@ fn direct_url_override_of_child_input_checks_parent_url_and_marks_child_overridd
         assert!(
             matches!(run(&bad_parent, child_flake), Err(Error::Inputs(_))),
             "{bad_parent}"
+        );
+    }
+
+    // The replaced declaration can also be a relative path, in any spelling
+    // Nix accepts. The path need not exist.
+    let declared = |dep: &str| {
+        format!(
+            "{{ inputs.dep = {{ {dep} }}; outputs = {{ self, dep }}: {{ inherit (dep) value; }}; }}"
+        )
+    };
+    for dep in [
+        "url = ./sub;",
+        "url = ./.;",
+        "url = ./sub; flake = true;",
+        "url = ./sub; shallow = true;",
+        "url = ./sub; submodules = false;",
+        "url = ./sub; flake = true; shallow = false; submodules = true;",
+        r#"url = "path:./sub";"#,
+        r#"url = "path:./sub"; shallow = true; submodules = true;"#,
+        r#"url = "./sub";"#,
+        r#"type = "path"; path = "./sub";"#,
+    ] {
+        assert_eq!(
+            run(&app, &declared(dep)).unwrap().args,
+            ["replaced"],
+            "{dep}"
+        );
+    }
+    for dep in [
+        r#"type = "path"; path = ./sub;"#,
+        "url = ./sub; extra = true;",
+        "url = ./sub; shallow = 1;",
+        r#"url = ./sub; submodules = "true";"#,
+        "url = ../sub; shallow = true;",
+        r#"url = ./sub; dir = "lib";"#,
+        r#"url = ./. + "/sub";"#,
+        "url = [ ./sub ];",
+        "url = 1;",
+    ] {
+        assert!(
+            matches!(run(&app, &declared(dep)), Err(Error::Inputs(_))),
+            "{dep}"
         );
     }
 

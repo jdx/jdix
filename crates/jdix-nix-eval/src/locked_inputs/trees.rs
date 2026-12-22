@@ -1,4 +1,4 @@
-use super::declarations::{check_inputs, direct_urls};
+use super::declarations::{Declaring, check_inputs, direct_urls};
 use super::{Error, Graph, Source, at_node, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,7 +77,7 @@ impl<'a> Prepared<'a> {
     ) -> Result<Self, Error> {
         let raw = wire::parse(lock)?;
         let graph = resolve_lock(&raw)?;
-        if inputs.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+        if inputs.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(Error::SourceSet);
         }
         let urls = direct_urls(&raw, &graph)?;
@@ -155,6 +155,25 @@ pub(crate) fn check_archives(
     )
 }
 
+// A command-line override has no declaring flake, and Nix makes its path
+// absolute. A relative node there would skip the check against flake.nix.
+fn check_overridden_paths(raw: &wire::Lock, overridden_inputs: &[String]) -> Result<(), Error> {
+    for spec in overridden_inputs {
+        let mut label = &raw.root;
+        let mut names = spec.split('/').peekable();
+        while let Some(name) = names.next() {
+            let Some(wire::Input::Direct(next)) = raw.nodes[label].inputs.get(name) else {
+                break;
+            };
+            if names.peek().is_none() && raw.nodes[next].parent.is_some() {
+                return Err(Error::DeclarationMismatch(spec.clone()));
+            }
+            label = next;
+        }
+    }
+    Ok(())
+}
+
 fn check_declarations<'e>(
     raw: &wire::Lock,
     urls: &BTreeMap<&str, String>,
@@ -166,6 +185,7 @@ fn check_declarations<'e>(
     // direct_urls rejected repeated direct targets. Visit each label
     // along its unique declaration path, never along an alias. Carry
     // input names, not labels, to compare root-relative lock paths.
+    check_overridden_paths(raw, overridden_inputs)?;
     let root_overridden: BTreeSet<String> = overridden_inputs
         .iter()
         .filter(|path| !path.contains('/'))
@@ -190,8 +210,10 @@ fn check_declarations<'e>(
             expr,
             raw,
             urls,
-            id,
-            &prefix,
+            Declaring {
+                id,
+                prefix: &prefix,
+            },
             &overridden_by_node,
             &mut ignored,
         )

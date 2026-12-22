@@ -88,9 +88,25 @@ fn exact_import_never_enables_general_search_paths() {
         "builtins.readFile <nix/fetchurl.nix>",
         "toString <nix/fetchurl.nix>",
         r#"import "<nix/fetchurl.nix>""#,
-        "let __findFile = _: _: ./lib; in import <nix/fetchurl.nix>",
+        // Text that a replaced __findFile returns grants no file access.
+        r#"let __findFile = _: _: "/nix/fetchurl.nix"; in import <nix/fetchurl.nix>"#,
         "let __nixPath = []; in import <nix/fetchurl.nix>",
     ] {
         assert!(run(expr).is_err(), "{expr}");
     }
+    // A lexical __findFile picks the file instead, for this name as well.
+    for scope in ["let __findFile = _: _: ./lib; in", "(__findFile:"] {
+        let end = if scope.starts_with('(') {
+            ") (_: _: ./lib)"
+        } else {
+            ""
+        };
+        let expr = format!("{scope} import <nix/fetchurl.nix>{end}");
+        let version = run(&format!("({expr}).version"));
+        assert_eq!(version, Ok(Value::String("test".into())), "{expr}");
+    }
+    assert_eq!(
+        run("let __findFile = _: name: name; in <nix/fetchurl.nix>"),
+        Ok(Value::String("nix/fetchurl.nix".into()))
+    );
 }
