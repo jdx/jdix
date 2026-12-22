@@ -451,7 +451,7 @@ fn version_manifest_filters_packages_by_major_component() {
 }
 
 #[test]
-fn less_than_uses_shared_identifier_order_and_rejects_path_ordering() {
+fn less_than_uses_shared_identifier_order_and_orders_paths_by_name() {
     let mut files = named(r#"let alpha = 0; in if import ./compare then "yes" else "no""#);
     files.insert(
         "compare".into(),
@@ -459,9 +459,17 @@ fn less_than_uses_shared_identifier_order_and_rejects_path_ordering() {
             .into(),
     );
     assert_eq!(plan(&files), Err(Error::Throw("early".into())));
-    for test in ["builtins.lessThan ./a ./b", "./a < ./b"] {
+    for (test, name) in [
+        ("builtins.lessThan ./a ./b", "yes"),
+        ("./b < ./a", "no"),
+        ("./a-b < ./a/b", "yes"),
+    ] {
         let files = named(&format!(r#"if {test} then "yes" else "no""#));
-        assert!(matches!(plan(&files), Err(Error::Type(_))));
+        assert_eq!(plan(&files).unwrap().name, name, "{test}");
+    }
+    for test in [r#"./a < "b""#, r#""a" < ./b"#, "./a < 1"] {
+        let files = named(&format!(r#"if {test} then "yes" else "no""#));
+        assert!(matches!(plan(&files), Err(Error::Type(_))), "{test}");
     }
 }
 
