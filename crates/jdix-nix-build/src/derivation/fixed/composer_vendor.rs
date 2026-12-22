@@ -193,7 +193,9 @@ pub(super) fn realize(
         &composer_dir.join("installed.json"),
         installed_json.as_bytes(),
     )?;
-    let installed_php = installed.php(&root, !vendor.deps.no_dev);
+    let order::Order { packages, recorded } = order::installed(&installed.packages)
+        .ok_or_else(|| context.unsupported(&format!("{COMPOSER_LOCK} has too many links")))?;
+    let installed_php = installed.php(&recorded, &root, !vendor.deps.no_dev, vendor.composer);
     write_file(
         &composer_dir.join("installed.php"),
         installed_php.as_bytes(),
@@ -215,8 +217,6 @@ pub(super) fn realize(
         }
     }
     archives.finish(&context)?;
-    let packages = order::installed(&installed.packages)
-        .ok_or_else(|| context.unsupported(&format!("{COMPOSER_LOCK} has too many links")))?;
     let binaries = binaries(&context, &packages, &vendor_dir)?;
     // Nixpkgs had the newer version of the hook, which generates no autoloader,
     // before Composer 2.10.
@@ -624,15 +624,26 @@ impl Installed {
     }
 
     /// `vendor/composer/installed.php`.
-    fn php(&self, root: &Root, dev: bool) -> String {
+    ///
+    /// The lists of what others replace and provide have the order in which
+    /// Composer `recorded` the packages. It sorts them since version 2.8.4.
+    fn php(
+        &self,
+        recorded: &[(&Links, &Entry)],
+        root: &Root,
+        dev: bool,
+        composer: [u32; 3],
+    ) -> String {
+        /// Versions with their place.
+        type List = BTreeMap<String, usize>;
         /// What a version of a package is recorded for.
         #[derive(Default)]
         struct Version {
             /// The lines of a package that is there.
             package: String,
             dev: Option<bool>,
-            replaced: BTreeSet<String>,
-            provided: BTreeSet<String>,
+            replaced: List,
+            provided: List,
         }
         let line = |level: usize, key: &str, value: &str| {
             format!("{}'{key}' => {value},\n", "    ".repeat(level))
@@ -696,13 +707,7 @@ impl Installed {
                 ..Version::default()
             },
         );
-        let links = self.packages.iter().flat_map(|entry| {
-            let alias = entry.alias.as_ref().map(|alias| &alias.links);
-            [&entry.links]
-                .into_iter()
-                .chain(alias)
-                .map(|links| (links, entry.dev))
-        });
+        let links = recorded.iter().map(|(links, entry)| (*links, entry.dev));
         for (links, dev) in links.chain([(&root.links, false)]) {
             for (links, replaced) in [(&links.replace, true), (&links.provide, false)] {
                 for (target, version) in links.iter().filter(|(target, _)| !is_platform(target)) {
@@ -713,7 +718,8 @@ impl Installed {
                     } else {
                         &mut entry.provided
                     };
-                    list.insert(version.clone());
+                    let place = list.len();
+                    list.entry(version.clone()).or_insert(place);
                 }
             }
         }
@@ -742,8 +748,12 @@ impl Installed {
                 if items.is_empty() {
                     continue;
                 }
-                let mut items: Vec<_> = items.iter().map(String::as_str).collect();
-                items.sort_by(|a, b| natural_order(a, b));
+                let mut items: Vec<_> = items.iter().collect();
+                items.sort_by_key(|(_, place)| **place);
+                if composer >= [2, 8, 4] {
+                    items.sort_by(|(a, _), (b, _)| natural_order(a, b));
+                }
+                let items: Vec<_> = items.iter().map(|(item, _)| item.as_str()).collect();
                 php += &list(key, &items);
             }
             php += "        ),\n";
@@ -1249,6 +1259,141 @@ mod tests {
             let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
             assert_eq!(installed.json(false).to_json().contains(time), kept);
         }
+    }
+
+    /// The lists that Composer 2.7.9 and 2.8.12 write for these packages.
+    #[test]
+    fn orders_the_versions_that_packages_provide() {
+        let provided = |composer: [u32; 3], versions: &[&str]| {
+            let packages: Vec<_> = (10..)
+                .zip(versions)
+                .map(|(n, version)| {
+                    serde_json::json!({
+                        "name": format!("z/p{n}"),
+                        "version": version,
+                        "type": "metapackage",
+                        "provide": { "y/y": "self.version" },
+                    })
+                })
+                .collect();
+            let lock = serde_json::json!({ "packages": packages }).to_string();
+            let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
+            let packages = packages.expect("packages of the lock");
+            let mut vendor = ComposerVendor::for_tests();
+            vendor.composer = composer;
+            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
+            let root = Root::parse(b"{}", &vendor).expect("a project");
+            let order = order::installed(&installed.packages).expect("few links");
+            let php = installed.php(&order.recorded, &root, false, composer);
+            let (_, list) = php.split_once("'provided' => array(").expect("a list");
+            let (list, _) = list.split_once(')').expect("its end");
+            let items = list.lines().filter_map(|line| line.split('\'').nth(1));
+            items.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let installed = [
+            "1.010", "1.9", "1.09", "1.10", "1.01", "1.1", "0.9.0", "0.10.0", "1.2.03", "1.2.3",
+            "01.2", "1.9",
+        ];
+        for composer in [[2, 7, 9], [2, 8, 3]] {
+            assert_eq!(provided(composer, &installed), installed[..11]);
+        }
+        let sorted = [
+            "0.9.0", "0.10.0", "1.01", "1.010", "1.09", "1.1", "01.2", "1.2.03", "1.2.3", "1.9",
+            "1.10",
+        ];
+        for composer in [[2, 8, 4], [2, 8, 12]] {
+            assert_eq!(provided(composer, &installed), sorted);
+        }
+    }
+
+    /// As Composer 2.7.9 to 2.11.4 do. Without development packages they leave
+    /// the rules of a package that nothing requires out, but not its include
+    /// paths. Files with other extensions have no classes, listed or not.
+    #[test]
+    fn maps_the_files_and_include_paths_that_composer_does() {
+        let package = |name: &str, autoload: serde_json::Value| {
+            serde_json::json!({
+                "name": name,
+                "version": "1.0",
+                "type": "library",
+                "dist": {
+                    "type": "zip", "url": "https://example.invalid/a.zip", "shasum": "",
+                },
+                "autoload": autoload,
+                "include-path": ["lib/"],
+            })
+        };
+        let files = [
+            "one.php",
+            "two.inc",
+            "three.hh",
+            "four.txt",
+            "five",
+            "six.phtml",
+            "seven.PHP",
+            ".eight.php",
+            ".php",
+            "d/nine.txt",
+            "d/ten.php",
+        ];
+        let listed = [&files[..9], &["d"]].concat();
+        let lock = serde_json::json!({
+            "content-hash": "0a",
+            "packages": [
+                package("a/map", serde_json::json!({ "classmap": listed })),
+                package("a/unused", serde_json::json!({ "classmap": ["src"] })),
+            ],
+        });
+        let lock = lock.to_string();
+        let vendor = ComposerVendor::for_tests();
+        let project = br#"{ "require": { "a/map": "*" } }"#;
+        let root = Root::parse(project, &vendor).expect("a project");
+        let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
+        let packages = packages.expect("packages of the lock");
+        let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
+        let order = order::installed(&installed.packages).expect("few links");
+        let packages = order.packages;
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let (src, vendor_dir) = (dir.path().join("src"), dir.path().join("vendor"));
+        fs::create_dir(&src).expect("src");
+        let paths = files.iter().map(|file| format!("a/map/{file}"));
+        for (n, path) in paths.chain(["a/unused/src/c.php".into()]).enumerate() {
+            let path = vendor_dir.join(path);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
+            fs::write(path, format!("<?php class C{n:02} {{}}")).expect("a file");
+        }
+        let context = Context {
+            drv: "a.drv",
+            hook: HOOK,
+        };
+        let output = installed
+            .autoloader(&packages, &context, &root, &vendor, &src, &vendor_dir)
+            .expect("an autoloader");
+        let paths = |name: &str| {
+            let (_, text) = output.iter().find(|(path, _)| *path == name).expect(name);
+            let text = String::from_utf8_lossy(text).into_owned();
+            let paths = text.lines().filter_map(|line| {
+                let (_, path) = line.split_once("$vendorDir . '/a/")?;
+                Some(path.trim_end_matches("',").to_owned())
+            });
+            paths.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths("composer/autoload_classmap.php"),
+            [
+                "map/one.php",
+                "map/two.inc",
+                "map/three.hh",
+                "map/.eight.php",
+                "map/.php",
+                "map/d/ten.php",
+            ]
+        );
+        assert_eq!(
+            paths("composer/include_paths.php"),
+            ["map/lib", "unused/lib"]
+        );
     }
 
     #[test]

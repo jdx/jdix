@@ -406,9 +406,11 @@ fn parse(
                  SQLite database that is not reproducible"
             ));
         }
-        // Since then its shell spells the dump in another way.
+        // Its shell writes a tab with `unistr` since 3.50, and blobs with a
+        // lowercase x since 3.53.
         let sqlite = store_names(&tools).find_map(|name| name.strip_prefix("sqlite-"));
-        if !fixup.contains(UPPERCASE_BLOBS) && !sqlite.is_some_and(|v| before(v, [3, 53, 0])) {
+        let older = |than| sqlite.is_some_and(|version| before(version, than));
+        if older([3, 50, 0]) || !fixup.contains(UPPERCASE_BLOBS) && !older([3, 53, 0]) {
             return Err(format!(
                 "fetchPnpmDeps with a dump by sqlite {}",
                 sqlite.unwrap_or("of an unknown version")
@@ -639,21 +641,24 @@ fn is_directory(id: &str, package: &Yaml) -> bool {
     id.contains("@file:") && kind.and_then(Yaml::text) == Some("directory")
 }
 
-/// The URL in the `id` of a package that a project gets as a tarball from there.
-fn tarball_url(id: &str) -> Option<&str> {
-    // pnpm prepares the tarballs of these hosts as it does Git repositories.
-    const GIT_HOSTS: [&str; 3] = [
+/// Whether pnpm prepares a tarball from this URL as it does a Git repository.
+fn is_git_host(url: &str) -> bool {
+    [
         "https://bitbucket.org/",
         "https://codeload.github.com/",
         "https://gitlab.com/",
-    ];
+    ]
+    .iter()
+    .any(|host| url.starts_with(host))
+}
+
+/// The URL in the `id` of a package that a project gets as a tarball from there.
+fn tarball_url(id: &str) -> Option<&str> {
     let (name, _) = id.split_once("@https://")?;
     let url = &id[name.len() + 1..];
     // The URL is quoted in the text of the database.
-    let supported = is_package_name(name)
-        && normal_url(url)
-        && !url.contains('\'')
-        && !GIT_HOSTS.iter().any(|host| url.starts_with(host));
+    let supported =
+        is_package_name(name) && normal_url(url) && !url.contains('\'') && !is_git_host(url);
     supported.then_some(url)
 }
 
@@ -700,6 +705,11 @@ fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
     if !normal_url(&url) {
         return Err(UnsupportedLock(format!(
             "has an unsupported URL for {id}: {url:?}"
+        )));
+    }
+    if is_git_host(&url) {
+        return Err(UnsupportedLock(format!(
+            "has the tarball of a Git host for {id}: {url}"
         )));
     }
     if from_url.is_some_and(|from| from != url) {

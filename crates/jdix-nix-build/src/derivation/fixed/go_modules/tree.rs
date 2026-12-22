@@ -229,7 +229,11 @@ impl Section {
 
 impl Read for Section {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // A damaged archive can ask for any position.
         let left = self.len.saturating_sub(self.at);
+        if left == 0 {
+            return Ok(0);
+        }
         let len = buffer
             .len()
             .min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -273,8 +277,10 @@ mod tests {
         section.read_to_string(&mut text).unwrap();
         assert_eq!(text, "on]");
         assert!(section.seek(SeekFrom::Current(-10)).is_err());
-        section.seek(SeekFrom::Start(100)).unwrap();
-        assert_eq!(section.read(&mut [0; 4]).unwrap(), 0);
+        for past in [9, 100, u64::MAX] {
+            section.seek(SeekFrom::Start(past)).unwrap();
+            assert_eq!(section.read(&mut [0; 4]).unwrap(), 0);
+        }
     }
 
     fn archive(names: &[&str]) -> Tree {
