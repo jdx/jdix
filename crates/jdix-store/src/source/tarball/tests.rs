@@ -586,6 +586,19 @@ fn bzip2_archives_match_and_are_bounded() {
         io::ErrorKind::Unsupported
     );
 
+    // Padding does not count against the contents, but has its own limit.
+    let limits = TarballLimits {
+        nar_bytes: expected.len(),
+        entries: 20,
+    };
+    let mut padded = tar.clone();
+    padded.resize(tar.len() + (1 << 20), 0);
+    let archive = nar_from_tarball(&bzip2(&padded), &hash, limits).unwrap();
+    assert_eq!(archive.archive.nar().unwrap(), expected);
+    padded.resize(tar.len() + (5 << 20), 0);
+    let err = nar_from_tarball(&bzip2(&padded), &hash, limits).unwrap_err();
+    assert!(err.to_string().contains("exceeds limit"), "{err}");
+
     // Highly compressed contents still count in full.
     let mut tar = tar::Builder::new(Vec::new());
     raw(&mut tar, "top/a", EntryType::Regular, 0o644, &[0; 1 << 20]);

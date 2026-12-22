@@ -136,8 +136,10 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
     }
     let mut rest = tar.into_inner();
     // The parser stops at the end blocks, but bzip2 checks a block only after
-    // its last byte. As in Nix, a damaged or cut stream fails.
+    // its last byte. As in Nix, a damaged or cut stream fails. What is left is
+    // padding, which the parser does not count for the other formats.
     if archive.starts_with(b"BZh") {
+        rest.remaining = rest.remaining.max(MAX_PADDING);
         io::copy(&mut rest, &mut io::sink())?;
     }
     drop(rest);
@@ -384,6 +386,9 @@ fn content_limit() -> io::Error {
 }
 
 // Fail, rather than truncate, once the decompressed stream exceeds its bound.
+// More padding than any usual tar record size leaves after the end blocks.
+const MAX_PADDING: usize = 4 << 20;
+
 struct Bounded<R> {
     inner: R,
     remaining: usize,
