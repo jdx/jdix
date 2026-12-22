@@ -750,18 +750,27 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
 
 #[test]
 fn systems_indirect_accepts_only_the_pinned_default_repository() {
+    bare_indirect_input("systems", "nix-systems", "default");
+}
+
+#[test]
+fn flake_parts_indirect_accepts_only_the_pinned_official_repository() {
+    bare_indirect_input("flake-parts", "hercules-ci", "flake-parts");
+}
+
+fn bare_indirect_input(id: &str, owner: &str, repo: &str) {
     let mut graph = lock();
-    graph["nodes"]["app"]["inputs"] = json!({"systems":"helpers_2"});
+    graph["nodes"]["app"]["inputs"] = json!({id:"helpers_2"});
     let node = &mut graph["nodes"]["helpers_2"];
-    node["original"] = json!({"type":"indirect","id":"systems"});
-    node["locked"]["owner"] = json!("nix-systems");
-    node["locked"]["repo"] = json!("default");
+    node["original"] = json!({"type":"indirect","id":id});
+    node["locked"]["owner"] = json!(owner);
+    node["locked"]["repo"] = json!(repo);
     for source in [
-        r#"{ inputs.systems.url = "systems"; outputs = args: {}; }"#,
-        "{ outputs = { self, systems }: {}; }",
+        format!(r#"{{ inputs.{id}.url = "{id}"; outputs = args: {{}}; }}"#),
+        format!("{{ outputs = {{ self, {id} }}: {{}}; }}"),
     ] {
         assert_eq!(
-            reconcile(source, &graph.to_string()).unwrap(),
+            reconcile(&source, &graph.to_string()).unwrap(),
             resolve(&graph.to_string()).unwrap()
         );
         for (part, key, value) in [
@@ -769,13 +778,13 @@ fn systems_indirect_accepts_only_the_pinned_default_repository() {
             ("original", "ref", "main"),
             ("locked", "type", "gitlab"),
             ("locked", "owner", "demo"),
-            ("locked", "repo", "systems"),
+            ("locked", "repo", "other"),
             ("locked", "dir", "sub"),
         ] {
             let mut other = graph.clone();
             other["nodes"]["helpers_2"][part][key] = json!(value);
             assert!(
-                reconcile(source, &other.to_string()).is_err(),
+                reconcile(&source, &other.to_string()).is_err(),
                 "{part}.{key}"
             );
         }
