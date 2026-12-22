@@ -411,7 +411,7 @@ Legacy Haskell flakes can use a quoted input such as `"ghc-8.6.5-iohk"` with a l
 
 Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
-A `gitlab:` input can name a branch or tag as `gitlab:OWNER/REPO/REF` or `gitlab:OWNER/REPO?ref=REF`. It must match the lock's `original.ref` exactly. The locked full revision and `narHash` select the source.
+A `gitlab:` input can name a branch or tag as `gitlab:OWNER/REPO/REF` or `gitlab:OWNER/REPO?ref=REF`. It must match the lock's `original.ref` exactly. The locked full revision and `narHash` select the source. An input whose URL a parent flake overrides can use the same forms, including `?rev=FULL_REV`. A URL with a ref or revision in both its path and its query is refused.
 
 #### Git inputs
 

@@ -427,17 +427,14 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => {
             (path, false)
         }
-        Some((path, query)) if forge == "github" => {
+        Some((path, query)) if matches!(forge, "github" | "gitlab") => {
             let Some((owner, repo)) = path.split_once('/') else {
                 return Ok(false);
             };
             // poetry2nix and nix-overlays pin nixpkgs with ?rev=FULL_REV.
             return Ok(component(owner)
                 && component(repo)
-                && (query
-                    .strip_prefix("ref=")
-                    .is_some_and(|reference| github_archive_ref(reference, None))
-                    || query.strip_prefix("rev=").is_some_and(revision)));
+                && direct::pin_option(forge, query).is_some());
         }
         Some((path, query)) if forge == "sourcehut" => {
             let Some(pins_ref) = sourcehut_replaced_query(query) else {

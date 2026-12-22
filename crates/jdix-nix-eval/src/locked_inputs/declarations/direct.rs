@@ -80,11 +80,8 @@ fn forge_pin_query(declared: &str, canonical: &str) -> bool {
     let Some((forge @ ("github" | "gitlab"), path)) = base.split_once(':') else {
         return false;
     };
-    let pin = match query.split_once('=') {
-        Some(("rev", rev)) if revision(rev) => rev,
-        Some(("ref", name)) if forge == "github" && github_archive_ref(name, None) => name,
-        Some(("ref", name)) if forge == "gitlab" && github_ref(name) => name,
-        _ => return false,
+    let Some(pin) = pin_option(forge, query) else {
+        return false;
     };
     // A canonical URL without a revision may itself end in a
     // 40-character hexadecimal repository name. Require OWNER/REPO
@@ -99,6 +96,17 @@ fn forge_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
+}
+
+// The one query option that can pin a GitHub or GitLab URL. A URL that a parent
+// replaces has no lock record to compare with, but must have the same form.
+pub(super) fn pin_option<'a>(forge: &str, query: &'a str) -> Option<&'a str> {
+    match query.split_once('=')? {
+        ("rev", rev) if revision(rev) => Some(rev),
+        ("ref", name) if forge == "github" && github_archive_ref(name, None) => Some(name),
+        ("ref", name) if forge == "gitlab" && github_ref(name) => Some(name),
+        _ => None,
+    }
 }
 
 fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
