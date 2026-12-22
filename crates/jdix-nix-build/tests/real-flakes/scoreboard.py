@@ -338,6 +338,7 @@ def tail(path, limit=3000):
 LOG_TAIL_BYTES = 2048
 LOG_TAIL_LINES = 40
 LOG_TAIL_READ_BYTES = 64 * 1024
+LOG_TAIL_MAX_READ_BYTES = 16 * LOG_TAIL_READ_BYTES
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 DRV_PATH_RE = re.compile(r"/nix/store/[a-z0-9]{32}-[^\s:'\",)]+\.drv")
@@ -395,29 +396,49 @@ def sanitize_log_text(text):
     return lines
 
 
+def opens_unclear(data, partial):
+    """Whether what comes before `data` decides if it opens with quoted source:
+    its first whole line is numbered, or it has only blank whole lines."""
+    if partial:
+        data = data.partition(b"\n")[2]
+    lines = sanitize_log_text(data.decode("utf-8", errors="replace"))
+    if partial and not any(line.strip() for line in lines):
+        return True
+    return h.NUMBERED.match(lines[0]) is not None
+
+
 def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
-    """Return the sanitized last `max_lines` lines / `max_bytes` UTF-8 bytes of `path`."""
-    prev_byte = b"\n"
+    """Return the sanitized last `max_lines` lines / `max_bytes` UTF-8 bytes of
+    `path`, without the source lines that Nix quotes."""
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            read_from = max(0, size - max(LOG_TAIL_READ_BYTES, max_bytes * 2))
-            if read_from > 0:
-                fh.seek(read_from - 1)
-                prev_byte = fh.read(1)
-            else:
-                fh.seek(0)
-            data = fh.read()
+            window = max(LOG_TAIL_READ_BYTES, max_bytes * 2)
+            limit = max(LOG_TAIL_MAX_READ_BYTES, window)
+            while True:
+                read_from = max(0, size - window)
+                fh.seek(max(0, read_from - 1))
+                partial = read_from > 0 and fh.read(1) != b"\n"
+                data = fh.read(size - read_from)
+                unclear = read_from > 0 and opens_unclear(data, partial)
+                if not unclear or window == limit:
+                    break
+                window = min(window * 2, limit)
     except OSError:
         return ""
-    drop_first = read_from > 0 and prev_byte != b"\n" and b"\n" in data
+    if partial:
+        data = data.partition(b"\n")[2]
     lines = sanitize_log_text(data.decode("utf-8", errors="replace"))
     while lines and not lines[-1].strip():
         lines.pop()
-    if drop_first and len(lines) > 1:
-        lines.pop(0)
-    if not lines:
+    text = "\n".join(lines)
+    if unclear:
+        # Still unknown at the limit, so treat the numbered lines as quoted.
+        opening = h.NUMBERED.match(text)
+        text = text[opening.end():] if opening else text
+    lines = h.NUMBERED.sub(h.drop_excerpt, text).rstrip("\n").split("\n")
+    if lines == [""]:
         return ""
     text = "\n".join(lines[-max_lines:])
     encoded = text.encode("utf-8")
@@ -606,7 +627,7 @@ def enumerate_project(ctx, pid):
                          out / f"{category}.json", out / f"{category}.err")
         if rc:
             result[category] = None
-            result["errors"][category] = tail(out / f"{category}.err", 2000)
+            result["errors"][category] = h.error_tail(out / f"{category}.err", 2000)
         else:
             result[category] = json.loads((out / f"{category}.json").read_text())
     needs_build = [c for c, e in result["errors"].items() if BUILD_NEEDED.search(e)]
@@ -630,7 +651,7 @@ def enumerate_project(ctx, pid):
                 result["errors"].pop(category)
                 result.setdefault("imports_built", {})[category] = len(imports)
             else:
-                result["errors"][category] = tail(out / f"{category}.err", 2000)
+                result["errors"][category] = h.error_tail(out / f"{category}.err", 2000)
     for category, expr in metadata_expressions(ctx.system).items():
         if not result.get(category):
             continue
@@ -853,7 +874,7 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None, de
             summary["deps_exit"] = rc
             summary["deps_limit"] = 600
             summary["error"] = ("listing fixed-output prerequisites offline failed: "
-                                + tail(out / f"{label}.fdry.err", 1500))
+                                + h.error_tail(out / f"{label}.fdry.err", 1500))
             summary["fod_outputs"] = sorted(fod_outputs)
             return summary
         deps, _ = dry_run(tail(out / f"{label}.fdry.err", 10 ** 7))
@@ -871,7 +892,7 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None, de
                 # project code with the network.
                 summary["deps_exit"] = rc
                 summary["error"] = ("building fixed-output prerequisites offline failed: "
-                                    + tail(out / f"{label}.deps.err", 1500))
+                                    + h.error_tail(out / f"{label}.deps.err", 1500))
                 summary["fod_outputs"] = sorted(fod_outputs)
                 return summary
         limit = remaining()
@@ -883,7 +904,7 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None, de
                              out / f"{label}.fetch.out", out / f"{label}.fetch.err", limit)
         summary["fetch_exit"] = rc
         if rc:
-            summary["fetch_error"] = tail(out / f"{label}.fetch.err", 1500)
+            summary["fetch_error"] = h.error_tail(out / f"{label}.fetch.err", 1500)
     if build and set(will_build) - fods:
         limit = remaining()
         if limit <= 0:
@@ -1238,7 +1259,7 @@ def native_selection(ctx, selection, row, work_root):
             value = json.loads((out / f"{mode}.out").read_text().splitlines()[-1])
         except (IndexError, ValueError):
             value = {"status": "error", "stage": "timeout" if rc == 124 else "crash",
-                     "error": f"exit {rc}: {tail(out / f'{mode}.err', 1500)}"}
+                     "error": f"exit {rc}: {h.error_tail(out / f'{mode}.err', 1500)}"}
         if value.get("status") != "ok" and "log_tail" not in value:
             err_tail = log_tail(out / f"{mode}.err")
             if err_tail:
@@ -1551,7 +1572,7 @@ def cold_cache(ctx, pid, prime_dirs, out):
         if rc:
             # A timeout keeps its exit status, so the report lists it.
             summary["exit"] = rc
-            raise RuntimeError(f"{label}: {tail(out / f'cache.{label}.err', 1500)}")
+            raise RuntimeError(f"{label}: {h.error_tail(out / f'cache.{label}.err', 1500)}")
 
     result = None
     try:
@@ -1709,7 +1730,7 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
     if instantiate(fetcher, dirs, project, row, out, "setup") and \
             not BUILD_NEEDED.search(tail(out / "setup.err", 4000)):
         # An import that needs a build is left for the timed run.
-        result["cold"] = {"status": "error", "stage": "setup", "error": tail(out / "setup.err", 2000)}
+        result["cold"] = {"status": "error", "stage": "setup", "error": h.error_tail(out / "setup.err", 2000)}
         h.clear(base)
         return result
     targets = realize_targets(fetcher, dirs, project, selection, row, out, "setup.env")
@@ -1739,7 +1760,7 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
         value = {"status": "ok" if rc == 0 else "error", "exit": rc, "seconds": seconds, "peak_rss_mib": peak}
         if rc:
             value["stage"] = "timeout" if rc == 124 else phase
-            value["error"] = tail(out / f"{phase}.err", 2000)
+            value["error"] = h.error_tail(out / f"{phase}.err", 2000)
         result[phase] = value
         if rc:
             break
