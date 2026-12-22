@@ -638,6 +638,8 @@ Only definite package and vendor cache misses enable vendoring. Restrict the sep
 
 For an import such as a generated `doc` output containing `default.nix`, retain the producer's exact output name. The same trust and retention rules apply to these receipts. A producer served entirely by the signed cache can also use this path.
 
+A path into an imported output is resolved as Nix 2.36 resolves it: empty, `.` and `..` components are removed from the text before any symlink is followed. `"${src}/${subdir}/file"` with an empty `subdir` and crane's `cargoToml + "/../."` both work. A `..` that leaves the output is refused.
+
 ```rust,ignore
 let dirs = BuildDirs::new(&store, &builds);
 let recorded = RecordedPlan::for_source(&root, &producer, &client, dirs, PlanOptions::new(), cache_get)?;
