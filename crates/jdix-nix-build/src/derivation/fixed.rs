@@ -27,6 +27,7 @@ mod npm_deps;
 mod pnpm_deps;
 mod pypi;
 mod yaml;
+mod yarn_classic;
 use cargo_vendor::CargoVendorStaging;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
@@ -36,6 +37,7 @@ pub use go_proxy::{GoProxyInput, GoProxyLimits};
 use npm_deps::NpmDeps;
 use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
+use yarn_classic::YarnClassic;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
@@ -208,6 +210,8 @@ enum Kind {
     NpmDeps(NpmDeps),
     /// nixpkgs `fetchPnpmDeps` pnpm store.
     PnpmDeps(PnpmDeps),
+    /// nixpkgs `fetchYarnDeps` offline cache of Yarn 1.
+    YarnClassic(YarnClassic),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -219,6 +223,7 @@ impl Kind {
             Kind::CargoVendorStaging(staging) => Some(&staging.src),
             Kind::NpmDeps(deps) => Some(&deps.src),
             Kind::PnpmDeps(deps) => Some(&deps.src),
+            Kind::YarnClassic(deps) => Some(&deps.src),
             _ => None,
         }
     }
@@ -628,6 +633,15 @@ impl Fixed {
                                     input_outputs,
                                 )
                             })
+                            .or_else(|| {
+                                yarn_classic::recipe(
+                                    &json,
+                                    Some(attrs),
+                                    method,
+                                    &inputs,
+                                    input_outputs,
+                                )
+                            })
                             .unwrap_or_else(|| {
                                 Err("unsupported fetcher without fetchurl's urls".into())
                             })
@@ -658,6 +672,9 @@ impl Fixed {
                         .or_else(|| inline_shell_file(&json, method, &inputs))
                         .or_else(|| npm_deps::recipe(&json, None, method, &inputs, input_outputs))
                         .or_else(|| pnpm_deps::recipe(&json, None, method, &inputs, input_outputs))
+                        .or_else(|| {
+                            yarn_classic::recipe(&json, None, method, &inputs, input_outputs)
+                        })
                         .unwrap_or_else(|| {
                             Err("unsupported fetcher without structured fetchurl attributes".into())
                         })
@@ -886,6 +903,9 @@ impl Fixed {
                 }
                 Kind::PnpmDeps(deps) => {
                     ignored = pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                Kind::YarnClassic(deps) => {
+                    yarn_classic::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
                 _ => unreachable!("only dependency fetchers have a src"),
             }
@@ -1145,7 +1165,10 @@ impl Fixed {
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
-            Kind::CargoVendorStaging(_) | Kind::NpmDeps(_) | Kind::PnpmDeps(_) => {
+            Kind::CargoVendorStaging(_)
+            | Kind::NpmDeps(_)
+            | Kind::PnpmDeps(_)
+            | Kind::YarnClassic(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),

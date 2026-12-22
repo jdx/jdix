@@ -131,11 +131,11 @@ runHook postBuild"#,
 /// Maximum lockfile size read from `src`.
 const MAX_LOCK: u64 = 16 << 20;
 /// Maximum size of one package tarball.
-const MAX_TARBALL: u64 = 256 << 20;
+pub(super) const MAX_TARBALL: u64 = 256 << 20;
 /// Maximum aggregate size of all tarballs in one output.
-const MAX_TOTAL: u64 = 1 << 30;
+pub(super) const MAX_TOTAL: u64 = 1 << 30;
 /// Maximum number of distinct tarball URLs in one lockfile.
-const MAX_PACKAGES: usize = 10_000;
+pub(super) const MAX_PACKAGES: usize = 10_000;
 
 /// A bound `src` input and how `fetchNpmDeps` reads its lockfile.
 #[derive(Clone, Debug)]
@@ -374,7 +374,7 @@ impl Integrity {
 
     /// The preferred one of two hashes of the same tarball. Two different ones
     /// from the same algorithm cannot both be right.
-    fn stronger(self, other: Self) -> Result<Self, String> {
+    pub(super) fn stronger(self, other: Self) -> Result<Self, String> {
         if self.algo() == other.algo() && self != other {
             return Err(format!("conflicting {} integrity values", self.algo()));
         }
@@ -481,36 +481,45 @@ pub(super) fn realize(
     Ok(())
 }
 
-/// The first of `names` in the root of `src`, without following symlinks. Like
-/// the build phases' `-f` test, skip a directory.
+/// The first of `names` in the root of `src`, without following symlinks.
 pub(super) fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>, BuildError> {
+    for name in names {
+        if let Some(lock) = read_file(&src.join(name), name, drv)? {
+            return Ok(lock);
+        }
+    }
+    Err(BuildError::Fixed {
+        drv: drv.to_owned(),
+        reason: format!("src has no {}", names.join(" or ")),
+    })
+}
+
+/// The regular file at `path`, or nothing if there is none or, like for the build
+/// phases' `-f` test, a directory. Errors call it `name`.
+pub(super) fn read_file(path: &Path, name: &str, drv: &str) -> Result<Option<Vec<u8>>, BuildError> {
     let failed = |reason: String| BuildError::Fixed {
         drv: drv.to_owned(),
         reason,
     };
-    for name in names {
-        let path = src.join(name);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if meta.is_dir() {
-            continue;
-        }
-        if !meta.is_file() {
-            return Err(failed(format!("{name} is not a regular file")));
-        }
-        let mut lock = Vec::new();
-        fs::File::open(&path)?
-            .take(MAX_LOCK + 1)
-            .read_to_end(&mut lock)?;
-        if lock.len() as u64 > MAX_LOCK {
-            return Err(failed(format!("{name} exceeds 16 MiB")));
-        }
-        return Ok(lock);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.is_dir() {
+        return Ok(None);
     }
-    Err(failed(format!("src has no {}", names.join(" or "))))
+    if !meta.is_file() {
+        return Err(failed(format!("{name} is not a regular file")));
+    }
+    let mut text = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_LOCK + 1)
+        .read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_LOCK {
+        return Err(failed(format!("{name} exceeds 16 MiB")));
+    }
+    Ok(Some(text))
 }
 
 /// Create the directories of cacache's `<2 digits>/<2 digits>/<rest>` layout.
