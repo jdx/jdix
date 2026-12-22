@@ -1343,7 +1343,17 @@ fn git_declarations_select_a_locked_directory() {
             "{named} {original} {pinned}"
         );
     }
-    for bad in ["", "..", "../x", "a/../b", "/a", "a/", "a//b", "a b"] {
+    // The spelling is free, but it is part of the declaration.
+    for spelled in ["/a", "a/", "a//b", "./a"] {
+        let graph = locked("", json!(spelled), json!(spelled));
+        let plan = reconcile(&root(&format!("?dir={spelled}&submodules=1")), &graph).unwrap();
+        let source = plan.nodes["helpers_2"].source.as_ref().unwrap();
+        assert_eq!(source.dir.as_deref(), Some(spelled));
+        let plain = spelled.trim_matches(['.', '/']).replace("//", "/");
+        let declared = root(&format!("?dir={plain}&submodules=1"));
+        assert!(reconcile(&declared, &graph).is_err(), "{spelled:?}");
+    }
+    for bad in ["", "..", "../x", "a/../b", "/../a", "a/..", "a b"] {
         let graph = locked("", json!(bad), json!(bad));
         let declared = root(&format!("?dir={bad}&submodules=1"));
         assert!(reconcile(&declared, &graph).is_err(), "{bad:?}");

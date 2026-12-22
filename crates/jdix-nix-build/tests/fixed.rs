@@ -796,6 +796,174 @@ fn fetchzip_requires_one_top_level_entry() {
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 }
 
+/// fetchzip's `postFetch` in nixpkgs before December 2022, which ends in `end`.
+fn old_fetchzip(name: &str, writable: bool, end: &str) -> String {
+    let writable = if writable {
+        "chmod -R +w \"$unpackDir\"\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"unpackDir="$TMPDIR/unpack"
+mkdir "$unpackDir"
+cd "$unpackDir"
+
+renamed="$TMPDIR/{name}"
+mv "$downloadedFile" "$renamed"
+unpackFile "$renamed"
+{writable}if [ $(ls "$unpackDir" | wc -l) != 1 ]; then
+  echo "error: zip file must contain a single file or directory."
+  echo "hint: Pass stripRoot=false; to fetchzip to assume flat list of files."
+  exit 1
+fi
+fn=$(cd "$unpackDir" && echo *)
+if [ -f "$unpackDir/$fn" ]; then
+  mkdir $out
+fi
+mv "$unpackDir/$fn" "$out"
+{end}"#
+    )
+}
+
+/// The form in nixpkgs from December 2020 to February 2021.
+const OLD_FETCHZIP_END: &str = "chmod -R a-w \"$out\"\nchmod u+w \"$out\"\n";
+
+/// Build an unstructured fetchzip with this `postFetch`.
+fn run_fetchzip(
+    s: &Scratch,
+    script: &str,
+    hash: FixedHash,
+    archive: &[u8],
+) -> Result<StoreOutput, BuildError> {
+    let url = "https://up.invalid/a";
+    let env = [
+        ("urls", url),
+        ("downloadToTemp", "1"),
+        ("outputHashMode", "recursive"),
+        ("postFetch", script),
+    ];
+    let (doc, _) = unstructured(&env, hash);
+    let server = Server::new(&[(url, archive)]);
+    plan(&doc, HELLO_DRV, s, &StoreInputs::default())?
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .map(|mut outputs| outputs.remove("out").unwrap())
+}
+
+/// A plain tar archive of these files, one byte each.
+fn tar_of(names: &[&str]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for name in names {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// A directory that holds the one file `name`, as [tar_of] writes it.
+fn tree_of(name: &str) -> FixedHash {
+    let mut tokens: Vec<&[u8]> = vec![b"(", b"type", b"directory", b"entry", b"("];
+    tokens.extend([b"name".as_slice(), name.as_bytes(), b"node", b"(", b"type"]);
+    tokens.extend([b"regular".as_slice(), b"contents", b"x", b")", b")", b")"]);
+    FixedHash::Nar(sha256(&nar(&tokens)))
+}
+
+#[test]
+fn older_fetchzip_scripts_unpack_their_archives() {
+    let comment = "\n
+# Remove write permissions for files unpacked with write bits set
+# Fixes https://github.com/NixOS/nixpkgs/issues/38649
+#
+# However, we should (for the moment) retain write permission on the directory
+# itself, to avoid tickling https://github.com/NixOS/nix/issues/4295 in
+# single-user Nix installations. This is because in sandbox mode we'll try to
+# move the path, and if we don't have write permissions on the directory,
+# then we can't update the \"..\" entry.
+";
+    let hash = sha256(&jq_tree());
+    for (writable, end) in [
+        (false, String::new()),
+        (false, "chmod -R a-w \"$out\"\n".into()),
+        (false, OLD_FETCHZIP_END.into()),
+        (false, format!("{comment}{OLD_FETCHZIP_END}")),
+        (false, "\nchmod 755 \"$out\"\n".into()),
+        (true, "\nchmod 755 \"$out\"\n".into()),
+        (true, "\n\nchmod 755 \"$out\"\n".into()),
+    ] {
+        for (name, archive) in [("a.tar.gz", tarball()), ("a.zip", zipped())] {
+            let script = old_fetchzip(name, writable, &end);
+            let s = scratch();
+            let output = run_fetchzip(&s, &script, FixedHash::Nar(hash), &archive).unwrap();
+            assert_eq!(output.object.nar_hash, nix32(&hash));
+            assert_eq!(mode(&output.object.path.join("bin/run")), 0o555);
+        }
+
+        // Anything added to a script, or another way to strip the root, is
+        // not one of the known texts.
+        let script = old_fetchzip("a.tar.gz", writable, &end);
+        let root = script.find("if [ $(ls").unwrap();
+        let kept = script.find(&end).filter(|_| !end.is_empty());
+        let kept = &script[kept.unwrap_or(script.len())..];
+        for changed in [
+            format!("{script}rm -r $out/bin\n"),
+            script.replace(
+                "mv \"$unpackDir/$fn\" \"$out\"\n",
+                "mv \"$unpackDir/$fn\" \"$out\"\nrm $out/link\n",
+            ),
+            format!("{}mv \"$unpackDir\" \"$out\"\n{kept}", &script[..root]),
+            script.replace("a.tar.gz", "a\"; id; \""),
+        ] {
+            let s = scratch();
+            let error = run_fetchzip(&s, &changed, FixedHash::Nar(hash), &tarball()).unwrap_err();
+            assert!(
+                matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+                "{changed}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn older_fetchzip_scripts_do_not_see_hidden_entries() {
+    let old = old_fetchzip("a.tar", false, OLD_FETCHZIP_END);
+    let github: Value = serde_json::from_str(GITHUB).unwrap();
+    let current = github["derivations"][GITHUB_DRV]["structuredAttrs"]["postFetch"]
+        .as_str()
+        .unwrap()
+        .replace("download.tar.gz", "a.tar");
+    let mixed = tar_of(&[".hidden", "root/f"]);
+    // `ls` and `echo *` list only `root`. `ls -A` lists both.
+    let s = scratch();
+    let output = run_fetchzip(&s, &old, tree_of("f"), &mixed).unwrap();
+    assert_eq!(fs::read(output.object.path.join("f")).unwrap(), b"x");
+    assert_eq!(fs::read_dir(&output.object.path).unwrap().count(), 1);
+    // A lone hidden root is the reverse.
+    let hidden = tar_of(&[".root/f"]);
+    let s = scratch();
+    run_fetchzip(&s, &current, tree_of("f"), &hidden).unwrap();
+    for (script, archive) in [
+        (&current, &mixed),
+        (&old, &hidden),
+        (&old, &tar_of(&["a/f", "b/f"])),
+    ] {
+        let s = scratch();
+        let error = run_fetchzip(&s, script, tree_of("f"), archive).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("exactly one top-level")),
+            "{error}"
+        );
+        assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+    }
+    // Hidden names below the root stay.
+    let s = scratch();
+    run_fetchzip(&s, &old, tree_of(".f"), &tar_of(&["root/.f"])).unwrap();
+}
+
 #[test]
 fn repeated_fields_are_rejected() {
     let s = scratch();
