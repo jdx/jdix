@@ -270,9 +270,14 @@ fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     })
 }
 
-// Level 1 to 9. A plain tar can start with a file name such as `BZh-1.0/a`.
+// The level is followed by the mark of a first block, or of the end of an empty
+// stream. A plain tar can start with a file name such as `BZh1.0/a`.
 fn is_bzip2(archive: &[u8]) -> bool {
-    matches!(archive, [b'B', b'Z', b'h', b'1'..=b'9', ..])
+    let [b'B', b'Z', b'h', b'1'..=b'9', rest @ ..] = archive else {
+        return false;
+    };
+    rest.starts_with(&[0x31, 0x41, 0x59, 0x26, 0x53, 0x59])
+        || rest.starts_with(&[0x17, 0x72, 0x45, 0x38, 0x50, 0x90])
 }
 
 // Accept POSIX and GNU headers, checksum-valid V7 headers and an archive

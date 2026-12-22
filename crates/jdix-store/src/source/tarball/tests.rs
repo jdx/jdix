@@ -602,17 +602,19 @@ fn bzip2_archives_match_and_are_bounded() {
     }
 
     // A plain tar whose first name looks similar keeps its own rules.
-    let mut plain = tar::Builder::new(Vec::new());
-    raw(&mut plain, "BZh-1.0/a", EntryType::Regular, 0o644, b"a");
-    let mut plain = plain.into_inner().unwrap();
-    let (nar, ..) = super::unpack(&plain, TarballLimits::default()).unwrap();
-    plain.resize(plain.len() + (5 << 20), 0);
-    let small = TarballLimits {
-        nar_bytes: 1024,
-        entries: 20,
-    };
-    let archive = nar_from_tarball(&plain, &sri(&nar), small).unwrap();
-    assert_eq!(archive.archive.nar().unwrap(), nar);
+    for name in ["BZh-1.0/a", "BZh1.0/a", "BZh9/a"] {
+        let mut plain = tar::Builder::new(Vec::new());
+        raw(&mut plain, name, EntryType::Regular, 0o644, b"a");
+        let mut plain = plain.into_inner().unwrap();
+        let (nar, ..) = super::unpack(&plain, TarballLimits::default()).unwrap();
+        plain.resize(plain.len() + (5 << 20), 0);
+        let small = TarballLimits {
+            nar_bytes: 1024,
+            entries: 20,
+        };
+        let archive = nar_from_tarball(&plain, &sri(&nar), small).unwrap();
+        assert_eq!(archive.archive.nar().unwrap(), nar);
+    }
 
     // Highly compressed contents still count in full.
     let mut tar = tar::Builder::new(Vec::new());
