@@ -580,6 +580,7 @@ counts!(
     jimage_files_changed,
     ocaml_files_changed,
     beam_files_changed,
+    phar_files_changed,
     links_changed,
 );
 

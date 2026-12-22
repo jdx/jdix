@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
 pub(super) const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
-const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
+pub(super) const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
 
 fn object(store_path: &str) -> StoreObject {
     StoreObject {
@@ -45,6 +45,19 @@ pub(super) fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
     fs::create_dir_all(lib.join("lib")).unwrap();
     fs::write(lib.join("lib/data"), "plain\n").unwrap();
     vec![(object(TOOL), tool), (object(LIB), lib)]
+}
+
+/// Relocate a closure with this file into `store`, and return its copy.
+pub(super) fn relocate_file(
+    store: &super::Temp,
+    bytes: &[u8],
+) -> std::io::Result<(Vec<u8>, crate::Report)> {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[1].1.join("file"), bytes).unwrap();
+    let report = relocate_store(&trees, store.path())?;
+    let copy = store.path().join(&LIB["/nix/store/".len()..]).join("file");
+    Ok((fs::read(copy).unwrap(), report))
 }
 
 #[test]

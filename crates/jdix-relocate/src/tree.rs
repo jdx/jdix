@@ -514,6 +514,18 @@ impl CopyState {
                 }
                 binary::check_large(&file, size, &head, renamed.text)?;
             }
+            // Its CRC-32s and its signature would have to be recorded again.
+            // Only an unsigned archive that names the store just in its stub
+            // has none to update, and PHP refuses to open an unsigned one
+            // unless told otherwise, so the stream does not track positions.
+            if binary::phar::is_archive(size, |at, buffer| {
+                std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
+            })? {
+                return Err(unsupported(format!(
+                    "PHP archive with store references exceeds the {} MiB file limit",
+                    input_limit() >> 20
+                )));
+            }
             binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
         }
         if self.existing.is_none() {
