@@ -750,13 +750,18 @@ fn does_not_read_a_cargo_src_staged_for_another_derivation() {
     let deps = "00000000000000000000000000000000-cargo-deps-vendor-staging.drv";
     let user = "11111111111111111111111111111111-user.drv";
     let out = format!("{STORE}11111111111111111111111111111111-user");
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    let system = format!("{}-{os}", std::env::consts::ARCH);
     let doc = serde_json::to_vec(&json!({
         "version": 4,
         "derivations": {
             user: {
                 "version": 4,
                 "name": "user",
-                "system": "x86_64-linux",
+                "system": system,
                 "builder": format!("{source}/builder"),
                 "args": ["-c", ":"],
                 "env": { "out": out, "src": source, "deps": deps_out },
