@@ -58,10 +58,11 @@ impl<'a> ImportedOutput<'a> {
         Ok(self)
     }
 
-    /// Attach the verified runtime closure of this output, including the
+    /// Attach the runtime closure of this output, including the
     /// output itself. Once the evaluation has read the output, Nix code can
     /// also read the other objects, through a link or by their store path.
-    /// Each object that is consulted is recorded like the output.
+    /// Each object that is consulted must match its NAR hash, and is recorded
+    /// like the output.
     pub fn with_closure(mut self, closure: &'a ClosureFiles) -> Result<Self> {
         if closure.object(self.path).map(|object| &object.nar_hash)
             != Some(&self.archive.nix_nar_hash())

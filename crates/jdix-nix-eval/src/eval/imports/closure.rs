@@ -77,9 +77,9 @@ impl<'a> Eval<'a> {
             .resolve(&at.store_path, &at.path, follow_final, |visit| {
                 let step = match visit {
                     ClosureVisit::Bytes(bytes) => self.charge(32 + bytes),
-                    ClosureVisit::Object(path, object) => self
+                    ClosureVisit::Object(path, object, entries) => self
                         .charge(512)
-                        .and_then(|()| bundle.record_output(path, &object.nar_hash)),
+                        .and_then(|()| bundle.record_closure_object(path, object, entries)),
                 };
                 step.map_err(|error| {
                     failed = Some(error);

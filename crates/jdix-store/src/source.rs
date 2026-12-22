@@ -2,7 +2,7 @@
 //! A match authenticates bytes relative to a caller-trusted pin, not the
 //! lock or repository itself. Archive verification never reads the host filesystem.
 //! Local snapshots read only the selected source tree. [ClosureFiles] reads
-//! installed objects that the caller verified.
+//! installed objects and checks each one against its NAR hash.
 //!
 //! ```
 //! use jdix_store::source::VerifiedSource;

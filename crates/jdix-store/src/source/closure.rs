@@ -1,12 +1,30 @@
 use super::{MAX_PATH, invalid};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod verify;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod verify {
+    use super::Node;
+    use std::{fs::File, io, path::Path};
+
+    pub(super) fn open_file(_: &Path) -> io::Result<File> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn index(_: &Path, _: &str) -> io::Result<(Node, usize)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
 
 const STORE: &str = "/nix/store/";
 const MAX_LINKS: usize = 40;
 
-/// One verified, unrelocated store object kept in a private directory.
+/// One unrelocated store object kept in a private directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClosureObject {
     /// Private path of the object root, a directory or a regular file.
@@ -20,12 +38,50 @@ pub struct ClosureObject {
 /// The runtime closure of a realized output, for reads during evaluation.
 ///
 /// Files are looked up and read only on demand, since a closure can hold
-/// gigabytes. The caller must have verified every object, and must keep the
-/// objects in place and unchanged for as long as this value is used, as for
-/// a build that mounts them. A lookup never leaves the closure: a link is
-/// followed by its original store path, never through the host.
+/// gigabytes. The first lookup in an object reads it completely, checks it
+/// against its NAR hash and keeps an index of its tree. Every answer comes
+/// from that index, and file contents must match the digest it holds. An
+/// object that is removed or changed on disk can thus make a read fail, but
+/// never changes an answer. Clones share the indexes. A lookup never leaves
+/// the closure: a link is followed by its original store path, never through
+/// the host.
 #[derive(Clone, Debug, Default)]
-pub struct ClosureFiles(BTreeMap<String, ClosureObject>);
+pub struct ClosureFiles(Arc<BTreeMap<String, Slot>>);
+
+#[derive(Debug)]
+struct Slot {
+    object: ClosureObject,
+    index: OnceLock<(Node, usize)>,
+}
+
+impl Slot {
+    fn index(&self) -> io::Result<&(Node, usize)> {
+        if let Some(index) = self.index.get() {
+            return Ok(index);
+        }
+        let index = verify::index(&self.object.path, &self.object.nar_hash).map_err(removed)?;
+        Ok(self.index.get_or_init(|| index))
+    }
+}
+
+// Part of an object whose NAR hash was checked. Names and link targets can
+// be non-UTF-8.
+#[derive(Debug)]
+enum Node {
+    Directory(BTreeMap<Box<[u8]>, Node>),
+    Regular { len: u64, sha256: [u8; 32] },
+    Symlink(Box<[u8]>),
+}
+
+impl Node {
+    fn entry(&self) -> ClosureEntry {
+        match self {
+            Self::Directory(_) => ClosureEntry::Directory,
+            Self::Regular { .. } => ClosureEntry::Regular,
+            Self::Symlink(_) => ClosureEntry::Symlink,
+        }
+    }
+}
 
 /// The type of an entry in a [ClosureFiles] object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,10 +94,11 @@ pub enum ClosureEntry {
     Symlink,
 }
 
-/// Work that a [ClosureFiles] lookup reports before it does it.
+/// Work that a [ClosureFiles] lookup reports.
 pub enum ClosureVisit<'a> {
-    /// The lookup consults this object.
-    Object(&'a str, &'a ClosureObject),
+    /// The lookup consults this object, which matches its NAR hash and has
+    /// this many entries in memory.
+    Object(&'a str, &'a ClosureObject, usize),
     /// The lookup processes this many bytes of names.
     Bytes(usize),
 }
@@ -56,23 +113,35 @@ pub struct ClosureLocation<'a> {
     pub path: String,
     /// The entry's type.
     pub entry: ClosureEntry,
+    // The entry and the directories above it, from the object's root.
+    nodes: Vec<&'a Node>,
 }
 
 impl ClosureFiles {
-    /// Bind each original store path to its verified object.
+    /// Bind each original store path to its object.
     pub fn new(objects: BTreeMap<String, ClosureObject>) -> Self {
-        Self(objects)
+        let slot = |object| Slot {
+            object,
+            index: OnceLock::new(),
+        };
+        Self(Arc::new(
+            objects
+                .into_iter()
+                .map(|(store_path, object)| (store_path, slot(object)))
+                .collect(),
+        ))
     }
 
     /// The object at a complete original store path.
     pub fn object(&self, store_path: &str) -> Option<&ClosureObject> {
-        self.0.get(store_path)
+        self.0.get(store_path).map(|slot| &slot.object)
     }
 
     /// Find `path`, relative and possibly empty, inside `store_path`. Links
     /// can lead to other objects of the closure. The final link is followed
     /// only with `follow_final`. `NotFound` and `NotADirectory` describe the
-    /// entry. A path or link that leaves the closure is `InvalidData`.
+    /// entry. A path or link that leaves the closure is `InvalidData`. An
+    /// object that is gone or doesn't match its NAR hash is `Other`.
     pub fn resolve(
         &self,
         store_path: &str,
@@ -110,53 +179,40 @@ impl ClosureFiles {
                     found
                         .path
                         .truncate(found.path.rfind('/').unwrap_or_default());
+                    found.nodes.pop();
                     continue;
                 }
                 (name, None) => {
-                    let (store_path, object) = self
+                    let (store_path, slot) = self
                         .0
                         .get_key_value(&format!("{STORE}{name}"))
                         .ok_or_else(outside)?;
-                    visit(ClosureVisit::Object(store_path, object))?;
-                    // A missing root means that the object was removed, not
-                    // that the evaluated path doesn't exist.
-                    let entry = kind(&object.path).map_err(removed)?;
-                    if entry == ClosureEntry::Symlink {
-                        return Err(invalid("closure object is a symlink"));
-                    }
+                    let (root, entries) = slot.index()?;
+                    visit(ClosureVisit::Object(store_path, &slot.object, *entries))?;
                     at = Some(ClosureLocation {
                         store_path,
-                        object,
+                        object: &slot.object,
                         path: String::new(),
-                        entry,
+                        entry: root.entry(),
+                        nodes: vec![root],
                     });
                 }
                 (name, Some(found)) => {
-                    let dir = found.object.path.join(&found.path);
-                    // The host may ignore case or normalize names, so take
-                    // the name from the listing.
-                    let mut listed = false;
-                    for child in std::fs::read_dir(&dir).map_err(removed)? {
-                        let child = child?.file_name();
-                        visit(ClosureVisit::Bytes(child.len()))?;
-                        if child == name {
-                            listed = true;
-                            break;
-                        }
-                    }
-                    if !listed {
-                        return Err(io::ErrorKind::NotFound.into());
-                    }
-                    let host = dir.join(name);
-                    let entry = kind(&host).map_err(removed)?;
-                    if entry == ClosureEntry::Symlink && (follow_final || !pending.is_empty()) {
+                    let Some(Node::Directory(children)) = found.nodes.last() else {
+                        return Err(io::ErrorKind::NotADirectory.into());
+                    };
+                    let node = children
+                        .get(name.as_bytes())
+                        .ok_or(io::ErrorKind::NotFound)?;
+                    if let Node::Symlink(target) = node
+                        && (follow_final || !pending.is_empty())
+                    {
                         links += 1;
                         if links > MAX_LINKS {
                             return Err(invalid("too many source links"));
                         }
-                        let target = std::fs::read_link(&host).map_err(removed)?;
-                        let target = target
-                            .to_str()
+                        let target = std::str::from_utf8(target)
+                            .ok()
                             .filter(|target| !target.is_empty() && target.len() <= MAX_PATH)
                             .ok_or_else(|| invalid("invalid source link"))?;
                         visit(ClosureVisit::Bytes(target.len() + pending.len()))?;
@@ -180,7 +236,8 @@ impl ClosureFiles {
                         found.path.push('/');
                     }
                     found.path.push_str(name);
-                    found.entry = entry;
+                    found.entry = node.entry();
+                    found.nodes.push(node);
                 }
             }
         }
@@ -193,53 +250,45 @@ impl ClosureFiles {
         dir: &ClosureLocation<'_>,
         mut visit: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<Vec<(String, ClosureEntry)>> {
-        let host = dir.object.path.join(&dir.path);
-        let mut entries = Vec::new();
-        for child in std::fs::read_dir(&host).map_err(removed)? {
-            let name = child?
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid("non-UTF-8 directory entry"))?;
-            visit(name.len())?;
-            let entry = kind(&host.join(&name)).map_err(removed)?;
-            entries.push((name, entry));
-        }
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        Ok(entries)
+        let Some(Node::Directory(children)) = dir.nodes.last() else {
+            return Err(io::ErrorKind::NotADirectory.into());
+        };
+        children
+            .iter()
+            .map(|(name, node)| {
+                let name =
+                    std::str::from_utf8(name).map_err(|_| invalid("non-UTF-8 directory entry"))?;
+                visit(name.len())?;
+                Ok((name.to_owned(), node.entry()))
+            })
+            .collect()
     }
 
     /// The contents of a resolved regular file. `admit` sees the size before
-    /// anything is read.
+    /// anything is read. Contents that changed since the object was checked
+    /// are an error.
     pub fn read(
         &self,
         file: &ClosureLocation<'_>,
         admit: impl FnOnce(u64) -> io::Result<()>,
     ) -> io::Result<Vec<u8>> {
-        if file.entry != ClosureEntry::Regular {
+        let Some(Node::Regular { len, sha256 }) = file.nodes.last() else {
             return Err(invalid("expected a regular source file"));
+        };
+        admit(*len)?;
+        // Joining an empty path would add a slash to an object that is a file.
+        let mut host = file.object.path.clone();
+        if !file.path.is_empty() {
+            host.push(&file.path);
         }
-        let host = std::fs::File::open(file.object.path.join(&file.path)).map_err(removed)?;
-        let len = host.metadata()?.len();
-        admit(len)?;
         let mut bytes = Vec::new();
-        host.take(len + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != len {
-            return Err(io::Error::other("closure file changed while being read"));
+        verify::open_file(&host)
+            .and_then(|host| host.take(len + 1).read_to_end(&mut bytes))
+            .map_err(removed)?;
+        if Sha256::digest(&bytes)[..] != sha256[..] {
+            return Err(removed(io::Error::other("the file changed")));
         }
         Ok(bytes)
-    }
-}
-
-fn kind(path: &Path) -> io::Result<ClosureEntry> {
-    let kind = std::fs::symlink_metadata(path)?.file_type();
-    if kind.is_dir() {
-        Ok(ClosureEntry::Directory)
-    } else if kind.is_file() {
-        Ok(ClosureEntry::Regular)
-    } else if kind.is_symlink() {
-        Ok(ClosureEntry::Symlink)
-    } else {
-        Err(io::Error::other("unsupported closure file type"))
     }
 }
 
@@ -248,11 +297,13 @@ fn removed(error: io::Error) -> io::Error {
     io::Error::other(format!("cannot read a closure object: {error}"))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    use crate::source::SourceSnapshot;
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
 
     const TOP: &str = "/nix/store/00000000000000000000000000000001-top";
     const LOW: &str = "/nix/store/00000000000000000000000000000002-low";
@@ -288,9 +339,10 @@ mod tests {
         ClosureFiles::new(
             [(TOP, top), (LOW, low), (FILE, dir.join("c"))]
                 .map(|(store_path, path)| {
+                    let nar = SourceSnapshot::capture_output(&path).unwrap();
                     let object = ClosureObject {
                         path,
-                        nar_hash: String::new(),
+                        nar_hash: nar.index().unwrap().nix_nar_hash(),
                         references: BTreeSet::new(),
                     };
                     (store_path.into(), object)
@@ -355,7 +407,7 @@ mod tests {
         let mut seen = Vec::new();
         files
             .resolve(TOP, "low/data", true, |visit| {
-                if let ClosureVisit::Object(path, _) = visit {
+                if let ClosureVisit::Object(path, ..) = visit {
                     seen.push(path.to_owned());
                 }
                 Ok(())
@@ -363,14 +415,14 @@ mod tests {
             .unwrap();
         assert_eq!(seen, [TOP, LOW]);
         let stopped = files.resolve(TOP, "low/data", true, |visit| match visit {
-            ClosureVisit::Object(LOW, _) => Err(io::ErrorKind::QuotaExceeded.into()),
+            ClosureVisit::Object(LOW, ..) => Err(io::ErrorKind::QuotaExceeded.into()),
             _ => Ok(()),
         });
         assert_eq!(stopped.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
     }
 
     #[test]
-    fn contents_are_sized_before_reading_and_a_removed_object_is_not_absence() {
+    fn contents_are_sized_before_reading() {
         let dir = tempfile::tempdir().unwrap();
         let files = closure(dir.path());
         let find = |path| files.resolve(TOP, path, true, |_| Ok(()));
@@ -391,8 +443,63 @@ mod tests {
         });
         assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::QuotaExceeded);
         assert!(files.read(&find("low").unwrap(), |_| Ok(())).is_err());
-        fs::remove_dir_all(dir.path().join("b")).unwrap();
-        let error = find("abs").err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            files.read(&find("file").unwrap(), |_| Ok(())).unwrap(),
+            b"file"
+        );
+    }
+
+    #[test]
+    fn an_object_must_match_its_hash_before_the_first_answer() {
+        type Change = fn(&Path);
+        let changes: [Change; 7] = [
+            |low| fs::write(low.join("data"), "DATA").unwrap(),
+            |low| fs::write(low.join("lib/new"), "").unwrap(),
+            |low| fs::remove_file(low.join("lib/a")).unwrap(),
+            |low| fs::rename(low.join("lib/a"), low.join("lib/c")).unwrap(),
+            |low| {
+                let mode = fs::Permissions::from_mode(0o755);
+                fs::set_permissions(low.join("data"), mode).unwrap();
+            },
+            |low| {
+                fs::rename(low.join("lib"), low.join("../moved")).unwrap();
+                symlink("../moved", low.join("lib")).unwrap();
+            },
+            |low| fs::remove_dir_all(low).unwrap(),
+        ];
+        for change in changes {
+            let dir = tempfile::tempdir().unwrap();
+            let files = closure(dir.path());
+            change(&dir.path().join("b"));
+            for path in ["abs", "low", "low/none"] {
+                let error = files.resolve(TOP, path, true, |_| Ok(())).err().unwrap();
+                assert_eq!(error.kind(), io::ErrorKind::Other, "{path}: {error}");
+            }
+            assert!(files.resolve(TOP, "lib/own", true, |_| Ok(())).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_later_change_can_fail_a_read_but_never_alters_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = closure(dir.path());
+        let low = dir.path().join("b");
+        let find = |path| files.resolve(LOW, path, true, |_| Ok(())).unwrap();
+        let listed = files.read_dir(&find("lib"), |_| Ok(())).unwrap();
+        let read = || files.clone().read(&find("data"), |_| Ok(()));
+        for change in ["DATA", "dat", "data and more"] {
+            fs::write(low.join("data"), change).unwrap();
+            assert_eq!(read().unwrap_err().kind(), io::ErrorKind::Other);
+        }
+        fs::remove_file(low.join("data")).unwrap();
+        fs::write(dir.path().join("same"), "data").unwrap();
+        symlink("../same", low.join("data")).unwrap();
+        assert!(read().is_err());
+        fs::remove_dir_all(&low).unwrap();
+        assert!(read().is_err());
+        assert_eq!(files.read_dir(&find("lib"), |_| Ok(())).unwrap(), listed);
+        fs::create_dir(&low).unwrap();
+        fs::write(low.join("data"), "data").unwrap();
+        assert_eq!(read().unwrap(), b"data");
     }
 }

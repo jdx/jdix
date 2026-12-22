@@ -3,11 +3,15 @@ mod copies;
 use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::archive::MAX_MANIFEST;
 use crate::{Error, Result, parse};
-use jdix_store::source::{ClosureFiles, Contents, Entry, LargeSource};
+use jdix_store::source::{ClosureFiles, ClosureObject, Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io::ErrorKind;
 use std::rc::Rc;
+
+// Bounds the indexes of consulted closure objects, at about 150 bytes per
+// entry. One object can have at most 400,000 entries.
+const MAX_CLOSURE_ENTRIES: usize = 1_000_000;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate
 // slots on demand. A regular entry always borrows the verified NAR bytes,
@@ -26,6 +30,10 @@ pub(super) struct Archives<'a> {
     // The outputs read through their own context. Two outputs can share a
     // logical path, so this is kept apart from `read_outputs`.
     read_imports: RefCell<BTreeSet<TreeId>>,
+    // The closure objects consulted, by address, and the entries that the
+    // indexes of further ones can still hold in memory.
+    closure_objects: RefCell<BTreeSet<*const ClosureObject>>,
+    closure_entries: Cell<usize>,
     copy_index: Cell<usize>,
     slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
@@ -223,6 +231,22 @@ impl<'a> Bundle<'a> {
         }
     }
 
+    /// Record a consulted object of an imported closure, whose index holds
+    /// this many entries.
+    pub(crate) fn record_closure_object(
+        &self,
+        path: &str,
+        object: &ClosureObject,
+        entries: usize,
+    ) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        if archives.closure_objects.borrow_mut().insert(object) {
+            let left = archives.closure_entries.get().checked_sub(entries);
+            archives.closure_entries.set(left.ok_or(Error::Limit)?);
+        }
+        self.record_output(path, &object.nar_hash)
+    }
+
     /// The closure of an imported output, with the output's store path.
     pub(crate) fn imported_closure(&self, tree: TreeId) -> Option<(&'a ClosureFiles, &str)> {
         let archive = self.archive.as_ref()?.trees.get(tree.0)?.get()?;
@@ -386,6 +410,8 @@ impl<'a> Bundle<'a> {
                     read_imports: RefCell::default(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
+                    closure_objects: RefCell::default(),
+                    closure_entries: Cell::new(MAX_CLOSURE_ENTRIES),
                     bytes: Cell::new(bytes),
                     large: limits.large_set.then(|| LargeImport {
                         module_bytes: limits.module_bytes,

@@ -969,6 +969,8 @@ mod closure {
     struct Fixture {
         dir: tempfile::TempDir,
         top: SourceSnapshot,
+        mid: String,
+        low: String,
     }
 
     impl Fixture {
@@ -994,8 +996,16 @@ mod closure {
             ] {
                 symlink(target, link).unwrap();
             }
-            let top = SourceSnapshot::capture_output(&top).unwrap();
-            Self { dir, top }
+            let hash = |path| {
+                let object = SourceSnapshot::capture_output(path).unwrap();
+                object.index().unwrap().nix_nar_hash()
+            };
+            Self {
+                mid: hash(&mid),
+                low: hash(&low),
+                top: SourceSnapshot::capture_output(&top).unwrap(),
+                dir,
+            }
         }
 
         fn files(&self, path: &str) -> ClosureFiles {
@@ -1003,8 +1013,8 @@ mod closure {
             ClosureFiles::new(
                 [
                     (path, "top", archive.nix_nar_hash(), vec![MID, LOW]),
-                    (MID, "mid", hash('1'), vec![MID, LOW]),
-                    (LOW, "low", hash('2'), vec![]),
+                    (MID, "mid", self.mid.clone(), vec![MID, LOW]),
+                    (LOW, "low", self.low.clone(), vec![]),
                 ]
                 .map(|(store_path, name, nar_hash, references)| {
                     let object = ClosureObject {
@@ -1019,12 +1029,11 @@ mod closure {
         }
     }
 
-    fn hash(digit: char) -> String {
-        format!("sha256:{}", String::from(digit).repeat(52))
+    fn evaluate(assertion: &str) -> Result<BTreeMap<String, String>, Error> {
+        evaluate_in(&Fixture::new(), assertion)
     }
 
-    fn evaluate(assertion: &str) -> Result<BTreeMap<String, String>, Error> {
-        let fixture = Fixture::new();
+    fn evaluate_in(fixture: &Fixture, assertion: &str) -> Result<BTreeMap<String, String>, Error> {
         let expression = TOP.replace("EXPR", assertion);
         let EvaluationStep::NeedsOutput { producer, .. } = with_imports(&expression, &[])? else {
             panic!("expected a demand for the output: {assertion}");
@@ -1066,9 +1075,13 @@ mod closure {
         ] {
             evaluate(assertion).unwrap_or_else(|error| panic!("{assertion}: {error}"));
         }
+        let fixture = Fixture::new();
         assert_eq!(
-            evaluate(r#"builtins.readFile "${top}/chain" == "data""#).unwrap(),
-            BTreeMap::from([(MID.into(), hash('1')), (LOW.into(), hash('2'))])
+            evaluate_in(&fixture, r#"builtins.readFile "${top}/chain" == "data""#).unwrap(),
+            BTreeMap::from([
+                (MID.into(), fixture.mid.clone()),
+                (LOW.into(), fixture.low.clone())
+            ])
         );
         for refused in [
             r#"builtins.readFile "${top}/etc" == """#,
@@ -1099,9 +1112,10 @@ mod closure {
         ] {
             evaluate(assertion).unwrap_or_else(|error| panic!("{assertion}: {error}"));
         }
+        let fixture = Fixture::new();
         assert_eq!(
-            evaluate(r#"builtins.pathExists (low + "/data")"#).unwrap(),
-            BTreeMap::from([(LOW.into(), hash('2'))])
+            evaluate_in(&fixture, r#"builtins.pathExists (low + "/data")"#).unwrap(),
+            BTreeMap::from([(LOW.into(), fixture.low.clone())])
         );
         for refused in [
             r#"builtins.pathExists "/nix/store/00000000000000000000000000000003-other""#,
@@ -1113,6 +1127,33 @@ mod closure {
                 evaluate(&format!(r#"mid != "" && {refused}"#)).is_err(),
                 "{refused}"
             );
+        }
+    }
+
+    #[test]
+    fn a_closure_object_that_changed_on_disk_never_gives_an_answer() {
+        let queries = [
+            r#"builtins.readFile "${top}/chain" != """#,
+            r#"builtins.readDir low != { }"#,
+            r#"builtins.pathExists (low + "/none") || true"#,
+        ];
+        let fixture = Fixture::new();
+        let data = fixture.dir.path().join("low/data");
+        for change in ["DATA", "data and more"] {
+            fs::write(&data, change).unwrap();
+            for query in queries {
+                let error = evaluate_in(&fixture, query).unwrap_err();
+                assert!(matches!(error.root(), Error::SourceRead(_)), "{error}");
+            }
+        }
+        fs::write(&data, "data").unwrap();
+        for query in queries {
+            evaluate_in(&fixture, query).unwrap();
+        }
+        fs::remove_dir_all(fixture.dir.path().join("low")).unwrap();
+        for query in queries {
+            let error = evaluate_in(&fixture, query).unwrap_err();
+            assert!(matches!(error.root(), Error::SourceRead(_)), "{error}");
         }
     }
 
