@@ -904,20 +904,30 @@ fn rename_opened(parent: &File, from: &CStr, to: &CStr, made: &rustix::fs::Stat)
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    set_mode(parent, from, &stat, mode | Mode::RWXU)?;
-    // Held open from before the rename, so that sealing the copy again never
-    // depends on finding or opening it at its new name.
+    // Held open from before its mode changes, so that sealing it again never
+    // depends on finding or opening it.
     let flags = OFlags::RDONLY | OFlags::DIRECTORY;
     let copy = open_at(parent, from, flags, Mode::empty())?;
     same(&copy, &stat)?;
+    rustix::fs::fchmod(&copy, mode | Mode::RWXU).map_err(errno)?;
     let rename = |from, to| {
         rustix::fs::renameat_with(parent, from, parent, to, RenameFlags::NOREPLACE).map_err(errno)
     };
     let renamed = rename(from, to);
     let sealed = rustix::fs::fchmod(&copy, mode).map_err(errno);
-    if renamed.is_ok() && sealed.is_err() {
-        // A copy that others could change is no output: take it back.
-        rename(to, from)?;
+    if renamed.is_ok()
+        && let Err(error) = &sealed
+    {
+        // A writable copy is no output: take it back.
+        rename(to, from).map_err(|back| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "a copy is there, but it could not be made read-only ({error}) \
+                     or taken back ({back}): remove it before trying again"
+                ),
+            )
+        })?;
     }
     renamed.and(sealed)
 }
