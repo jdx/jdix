@@ -8,6 +8,7 @@ mod binary;
 mod fingerprint;
 mod paths;
 mod restore;
+mod shell;
 mod source;
 mod terminfo;
 #[cfg(test)]
@@ -191,8 +192,8 @@ pub struct Report {
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
-    /// Nix ignores such text when it scans for references, so these are
-    /// never dependencies.
+    /// They are never dependencies themselves. Nix scans for hash parts, so
+    /// one with an object's hash part counts as a reference to that object.
     pub dangling: BTreeSet<String>,
 }
 
@@ -271,14 +272,16 @@ impl Report {
 /// the relocated source's hash although recompiling would fold differently.
 ///
 /// A complete store path whose hash part names no object of the closure is
-/// plain text to Nix, which finds references by hash. Relocation points it
+/// plain text to Nix, which finds references by hash. A path with an object's
+/// hash part that neither matches nor extends that object's path names nothing
+/// that exists. Relocation points either one
 /// at `prefix/_<digest>`, a path of the same length that depends only on the
 /// reference. Relocation never creates a name starting with `_` in the prefix,
 /// so the path never exists, and it lists each one in [Report::dangling]. Its
 /// name may be any length. One relocation rewrites at most 4096 distinct
 /// dangling paths of at most about 16 MiB in total, and fails past that. A
-/// path that shares an object's hash part, a symlink to a missing object, and
-/// any reference in [relocate_store] still fail.
+/// symlink to a missing object and any such path in [relocate_store] still
+/// fail.
 ///
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix,
@@ -297,7 +300,7 @@ impl Report {
 /// that relocates may be reached through one relative link to a file of its
 /// object, but not through other links, a linked cache or a linked
 /// `__pycache__`),
-/// little-endian ELF64 and little-endian
+/// little-endian ELF64, little-endian ELF32 for x86 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
