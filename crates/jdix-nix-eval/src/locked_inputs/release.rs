@@ -109,8 +109,13 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         .and_then(|v| v.as_u64())
         .filter(|time| i64::try_from(*time).is_ok())
         .ok_or_else(unsupported)?;
-    // It can only repeat the lock's own attributes.
-    if query.is_some_and(|q| rev.is_empty() || q != format!("lastModified={modified}&rev={rev}")) {
+    // It can only repeat the lock's own attributes, and the whole URL has
+    // to be one that can be fetched.
+    if query.is_some_and(|q| {
+        rev.is_empty()
+            || q != format!("lastModified={modified}&rev={rev}")
+            || url.len() + 1 + q.len() > 4096
+    }) {
         return Err(unsupported());
     }
     Ok(Source {

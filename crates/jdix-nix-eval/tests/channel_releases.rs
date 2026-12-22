@@ -138,6 +138,15 @@ fn a_release_query_can_only_repeat_the_locked_revision_and_time() {
             "{bad}"
         );
     }
+    // The length limit counts the query.
+    for (length, accepted) in [(4096, true), (4097, false)] {
+        let build = "1".repeat(length - release.len() - query.len() + "1234".len());
+        let url = release.replace("pre1234", &format!("pre{build}")) + &query;
+        assert_eq!(url.len(), length);
+        let text = lock(nixpkgs, &url).to_string();
+        assert_eq!(reconcile(&flake(nixpkgs), &text).is_ok(), accepted);
+        assert_eq!(fetch_pins(&text).is_ok(), accepted);
+    }
 }
 
 #[test]
