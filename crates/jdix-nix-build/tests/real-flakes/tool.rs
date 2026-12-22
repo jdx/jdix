@@ -203,6 +203,12 @@ fn curl_url(
         "3",
         "--max-time",
         "600",
+        // Temporary errors such as HTTP 429 and 503, as jdix's own client and
+        // Nix do. A retry starts only in the first minute.
+        "--retry",
+        "4",
+        "--retry-max-time",
+        "60",
         "--netrc-file",
         "/dev/null",
         // One URL is one request: no `{a,b}` or `[1-9]` expansion.

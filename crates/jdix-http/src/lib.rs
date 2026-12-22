@@ -33,6 +33,13 @@ pub const MAX_REDIRECTS: u32 = 5;
 /// but moving download is never cut off.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How many times [Http::send_retrying] sends a request before it gives up.
+pub const MAX_ATTEMPTS: u32 = 5;
+
+/// The longest `Retry-After` that [Http::send_retrying] waits for. It gives up
+/// at once if a server asks for more.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 const USER_AGENT: &str = concat!("mise-pkg-http/", env!("CARGO_PKG_VERSION"));
 
 /// An HTTPS client.
@@ -245,7 +252,26 @@ impl Http {
     ) -> io::Result<Body> {
         self.check(url)?;
         let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
-        request(&agent, url, headers, body)
+        request(&agent, url, headers, body, &mut None)
+    }
+
+    /// Like [Http::send], but sends the request up to [MAX_ATTEMPTS] times while
+    /// the server answers with a temporary error: status 408, 429, 500, 502,
+    /// 503 or 504. Only use it for a POST that is safe to repeat.
+    ///
+    /// It waits 1, 2, 4 and 8 seconds between attempts, or as long as a
+    /// `Retry-After` in seconds asks, up to [MAX_RETRY_AFTER]. Failed
+    /// connections and other statuses are not retried, nor is a body that
+    /// breaks off while the caller reads it.
+    pub fn send_retrying(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Body> {
+        self.check(url)?;
+        let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
+        request_retrying(&agent, url, headers, body, std::thread::sleep)
     }
 
     fn check(&self, url: &str) -> io::Result<()> {
@@ -444,11 +470,46 @@ fn send_once(
     .map_err(|err| download_error(url, err))
 }
 
+fn request_retrying(
+    agent: &Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<Body> {
+    let mut delay = Duration::from_secs(1);
+    for _ in 1..MAX_ATTEMPTS {
+        let mut retry_after = None;
+        let err = match request(agent, url, headers, body, &mut retry_after) {
+            Err(err) if is_temporary(&err) => err,
+            done => return done,
+        };
+        let asked = retry_after.unwrap_or(delay);
+        if asked > MAX_RETRY_AFTER {
+            return Err(err);
+        }
+        wait(asked);
+        delay *= 2;
+    }
+    request(agent, url, headers, body, &mut None)
+}
+
+/// Whether `err` is a status that [Http::send_retrying] retries. curl's
+/// `--retry` documents the same ones as transient.
+pub fn is_temporary(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|err| err.downcast_ref::<Status>())
+        .is_some_and(|status| matches!(status.0, 408 | 429 | 500 | 502 | 503 | 504))
+}
+
+/// Send one request. An error status sets `retry_after` if the server gave one
+/// in seconds.
 fn request(
     agent: &Agent,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    retry_after: &mut Option<Duration>,
 ) -> io::Result<Body> {
     let has_private_token = headers
         .iter()
@@ -501,6 +562,11 @@ fn request(
     };
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
+        *retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+            .map(Duration::from_secs);
         return Err(io::Error::other(Status(status)));
     }
     let final_url = response.get_uri().to_string();
@@ -609,6 +675,7 @@ mod tests {
     struct Response {
         status: u16,
         location: Option<String>,
+        retry_after: Option<&'static str>,
         body: Vec<u8>,
     }
 
@@ -616,6 +683,7 @@ mod tests {
         Response {
             status: 200,
             location: None,
+            retry_after: None,
             body: body.into(),
         }
     }
@@ -624,6 +692,7 @@ mod tests {
         Response {
             status: 302,
             location: Some(location),
+            retry_after: None,
             body: Vec::new(),
         }
     }
@@ -632,6 +701,7 @@ mod tests {
         Response {
             status,
             location: None,
+            retry_after: None,
             body: b"error page".to_vec(),
         }
     }
@@ -727,6 +797,9 @@ mod tests {
         if let Some(location) = response.location {
             head.push_str(&format!("location: {location}\r\n"));
         }
+        if let Some(seconds) = response.retry_after {
+            head.push_str(&format!("retry-after: {seconds}\r\n"));
+        }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
         stream.write_all(&response.body)?;
@@ -740,8 +813,85 @@ mod tests {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> io::Result<Vec<u8>> {
-        let body = request(&server.agent(), &server.url(path), headers, body)?;
+        let body = request(&server.agent(), &server.url(path), headers, body, &mut None)?;
         read_limited(body, 1 << 20)
+    }
+
+    /// Answer with `answers` in turn, repeating the last one. Returns the
+    /// result, the waits in seconds and how many requests arrived.
+    fn retry(
+        answers: Vec<(u16, Option<&'static str>)>,
+        body: Option<&[u8]>,
+    ) -> (io::Result<Vec<u8>>, Vec<u64>, usize) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let server = Server::start(move |req, _| {
+            let mut log = log.lock().unwrap();
+            let (code, retry_after) = answers[log.len().min(answers.len() - 1)];
+            log.push(req.body.clone());
+            Response {
+                status: code,
+                location: None,
+                retry_after,
+                body: b"body".to_vec(),
+            }
+        });
+        let mut waits = Vec::new();
+        let result = request_retrying(&server.agent(), &server.url("/x"), &[], body, |wait| {
+            waits.push(wait.as_secs());
+        })
+        .and_then(|body| read_limited(body, 1 << 20));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|sent| sent == body.unwrap_or_default()));
+        (result, waits, seen.len())
+    }
+
+    #[test]
+    fn temporary_statuses_are_retried() {
+        for code in [408, 429, 500, 502, 503, 504] {
+            let (result, waits, requests) = retry(vec![(code, None), (200, None)], None);
+            assert_eq!(result.unwrap(), b"body", "{code}");
+            assert_eq!((waits, requests), (vec![1], 2), "{code}");
+        }
+        // A POST sends its whole body again.
+        let (result, _, requests) = retry(vec![(503, None), (200, None)], Some(b"payload"));
+        assert_eq!((result.unwrap(), requests), (b"body".to_vec(), 2));
+    }
+
+    #[test]
+    fn retries_end_with_the_last_status() {
+        let (result, waits, requests) = retry(vec![(503, None)], None);
+        assert_eq!(result.unwrap_err().to_string(), "HTTP status 503");
+        assert_eq!((waits, requests), (vec![1, 2, 4, 8], 5));
+    }
+
+    #[test]
+    fn other_statuses_are_not_retried() {
+        for code in [400, 401, 403, 404, 410, 501] {
+            let (result, waits, requests) = retry(vec![(code, None), (200, None)], None);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("HTTP status {code}")
+            );
+            assert_eq!((waits, requests), (vec![], 1), "{code}");
+        }
+    }
+
+    #[test]
+    fn retry_after_sets_the_wait_up_to_a_limit() {
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        let answers = vec![
+            (429, Some("7")),
+            (429, Some(date)),
+            (429, Some("60")),
+            (200, None),
+        ];
+        let (result, waits, _) = retry(answers, None);
+        assert_eq!((result.unwrap(), waits), (b"body".to_vec(), vec![7, 2, 60]));
+
+        let (result, waits, requests) = retry(vec![(429, Some("61")), (200, None)], None);
+        assert_eq!(result.unwrap_err().to_string(), "HTTP status 429");
+        assert_eq!((waits, requests), (vec![], 1));
     }
 
     #[test]
@@ -850,7 +1000,8 @@ mod tests {
         let token = [("PRIVATE-TOKEN", "glpat-top-secret")];
         for headers in [&[][..], &token] {
             for (path, answered) in [("/old?q=1", "/new?q=1"), ("/new?q=1", "/new?q=1")] {
-                let body = request(&server.agent(), &server.url(path), headers, None).unwrap();
+                let body =
+                    request(&server.agent(), &server.url(path), headers, None, &mut None).unwrap();
                 assert_eq!(body.url(), server.url(answered));
             }
         }
@@ -924,7 +1075,7 @@ mod tests {
             no_proxy: Vec::new(),
         };
         let agent = new_agent(5, server.roots(), Some(&proxy)).unwrap();
-        let body = request(&agent, &server.url("/"), &[], None).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None, &mut None).unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"through");
         assert_eq!(
             *seen.lock().unwrap(),
@@ -937,7 +1088,7 @@ mod tests {
             no_proxy: Vec::new(),
         };
         let agent = new_agent(5, server.roots(), Some(&authenticated)).unwrap();
-        let body = request(&agent, &server.url("/"), &[], None).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None, &mut None).unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"through");
         assert_eq!(
             seen.lock().unwrap()[1..],
@@ -953,7 +1104,7 @@ mod tests {
             ..proxy
         };
         let agent = new_agent(5, server.roots(), Some(&direct)).unwrap();
-        let body = request(&agent, &server.url("/"), &[], None).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None, &mut None).unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"through");
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -1041,7 +1192,7 @@ mod tests {
         let server = Server::start(|_, _| ok("secret"));
         let other = Server::start(|_, _| ok(""));
         let agent = new_agent(5, other.roots(), None).unwrap();
-        let err = request(&agent, &server.url("/"), &[], None).unwrap_err();
+        let err = request(&agent, &server.url("/"), &[], None, &mut None).unwrap_err();
         assert!(err.to_string().starts_with("unable to download"), "{err}");
         assert!(err.get_ref().unwrap().downcast_ref::<Status>().is_none());
     }
@@ -1071,6 +1222,7 @@ mod tests {
             &source.url("/start"),
             &[("Authorization", "Bearer top-secret")],
             None,
+            &mut None,
         )
         .unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"target");
@@ -1114,6 +1266,7 @@ mod tests {
                 ("X-Keep", "yes"),
             ],
             None,
+            &mut None,
         )
         .unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"target");
