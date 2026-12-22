@@ -75,7 +75,7 @@ A derivation with `__structuredAttrs = true` is built as Nix 2.36 builds it. Its
 
 The file contents follow the official binary byte for byte, including its quirks. Numbers in `.attrs.sh` are truncated to 32 bits. A float appears there only if it is integral in single precision. `true` becomes `1` and `false` an empty word. The one known difference is in `.attrs.json`: floats use the shortest digits that read back exactly, where Nix's JSON library occasionally prints a longer form, such as `9.999999999999999e+22` for `1e23`.
 
-Non-empty `requiredSystemFeatures`, `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes return `BuildError::Unsupported`. The `outputs` list must name each output of the derivation once. `passAsFile` is an ordinary attribute here and creates no files. A store path in an attribute that is not an input is plain text, as in Nix.
+Non-empty `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes return `BuildError::Unsupported`. The `outputs` list must name each output of the derivation once. `passAsFile` is an ordinary attribute here and creates no files. A store path in an attribute that is not an input is plain text, as in Nix.
 
 `outputChecks` is enforced as in Nix 2.36. Each entry applies to the output it names and may hold `allowedReferences`, `allowedRequisites`, `disallowedReferences`, `disallowedRequisites` and `maxSize`:
 
@@ -115,6 +115,10 @@ An ordinary derivation declares `allowedReferences`, `allowedRequisites`, `disal
 After the build, the first list that an output breaks fails it with `BuildError::Disallowed`, which holds the output's store path and every path that broke the rule. A path inside a store object, such as `/nix/store/<hash>-<name>/bin`, does not stand for that object. It is treated as an output name, and a name the derivation lacks returns `BuildError::Invalid`, as does any malformed check. Both fail during planning, while Nix reports an unknown name only after the build.
 
 A development shell's root is never built, so its lists are ignored. Pre-relocated builds cannot enforce them and reject them, except for an empty `disallowed` list, which checks nothing.
+
+### Required system features
+
+A derivation may require the features official Nix 2.36 grants by default on every platform: `benchmark`, `big-parallel` and `nixos-test`. They only tell a scheduler which machine to pick, so they change nothing about the build. Any other name in `requiredSystemFeatures` fails planning with `BuildError::Unsupported`, naming the feature, before anything runs. That includes `kvm`, `uid-range`, `recursive-nix`, `apple-virt` and `gccarch-*`, which need a device, user IDs, a daemon or a processor that the sandbox does not provide or check. An ordinary derivation separates names with spaces, tabs or line breaks. With structured attributes the value must be a list, and each entry is one name. A cached output is used whatever its derivation requires, as in Nix.
 
 ### Local graphs
 
