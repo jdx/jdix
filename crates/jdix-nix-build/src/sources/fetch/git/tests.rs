@@ -1626,6 +1626,63 @@ fn fetch_fixed_applies_gitattributes_eol_crlf_and_isolates_submodules() {
 }
 
 #[test]
+fn leaves_gitlinks_missing_from_gitmodules_empty() {
+    let limits = jdix_store::source::TarballLimits::default();
+    let listed: &[u8] = b"[submodule \"dep\"]\n\tpath = dep\n\turl = ../dep.git\n";
+    let no_url: &[u8] = b"[submodule \"sub\"]\n\tpath = sub\n";
+    // The `.gitmodules` file at the root, and one in a directory.
+    let cases = [
+        (None, None, true),
+        (Some(&b""[..]), None, true),
+        (Some(listed), None, true),
+        (None, Some(listed), true),
+        (Some(no_url), None, false),
+    ];
+    for (root, nested, empty) in cases {
+        let mut repo = Repo::default();
+        let mut entries = Vec::new();
+        if let Some(root) = root {
+            entries.push(("100644", ".gitmodules", repo.blob(root)));
+        }
+        if let Some(nested) = nested {
+            let blob = repo.blob(nested);
+            entries.push((
+                "40000",
+                "dir",
+                repo.tree(&[("100644", ".gitmodules", blob)]),
+            ));
+        }
+        entries.push(("160000", "sub", [7; 20]));
+        let tree = repo.tree(&entries);
+        let rev = hex::encode(repo.commit(tree, &[], 1_700_000_000));
+        let server = Server::new(repo);
+        // Any request for the submodule itself would fail: only `URL` is served.
+        let mut send = |request: &Request<'_>| server.respond(request);
+
+        let (plain, plain_hash, _) =
+            super::snapshot(&mut send, URL, &rev, false, None, limits, "fetchTree").unwrap();
+        let expanded = super::snapshot(&mut send, URL, &rev, true, None, limits, "fetchTree");
+        if empty {
+            let (expanded, hash, _) = expanded.unwrap();
+            assert_eq!(expanded.nar().unwrap(), plain.nar().unwrap());
+            assert_eq!(hash, plain_hash);
+        } else {
+            let error = expanded.err().unwrap();
+            assert!(error.to_string().contains("has no url"), "{error}");
+        }
+
+        // `git submodule update` refuses such a gitlink, and so does `fetchgit`.
+        let error = super::fetch_fixed(&mut send, URL, &rev, true, &plain_hash, limits, "drv")
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("git submodules")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
     let limits = jdix_store::source::TarballLimits::default();
 
@@ -1655,8 +1712,8 @@ fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
     let direct_tree = direct_repo.tree(&[("100755", "run.sh", direct_bin)]);
     let direct_commit = direct_repo.commit(direct_tree, &[], 1_700_000_030);
 
-    // Submodule marked `update = none` in `.gitmodules`: Nix's libgit2 flake
-    // git fetcher still checks it out (unlike `fetchgit`'s `git submodule update`).
+    // Submodule marked `update = none` in `.gitmodules`: Nix still checks it out
+    // for a flake input (unlike `fetchgit`'s `git submodule update`).
     let mut opt_repo = Repo::default();
     let opt_file = opt_repo.blob(b"optional-submodule\n");
     let opt_tree = opt_repo.tree(&[("100644", "opt.txt", opt_file)]);

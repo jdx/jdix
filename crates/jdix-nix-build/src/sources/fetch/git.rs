@@ -448,7 +448,11 @@ struct SubmoduleContext<'a> {
     limits: TarballLimits,
     budget: &'a mut FetchBudget,
     apply_gitattributes: bool,
-    honor_update_none: bool,
+    /// Follow `git submodule update`, as `fetchgit` does: skip submodules with
+    /// `update = none`, and refuse a gitlink that `.gitmodules` does not list.
+    /// Nix's own git fetcher ignores `update` and leaves an unlisted gitlink as
+    /// an empty directory.
+    submodule_update: bool,
 }
 
 fn serialize_tree_with_submodules<R: Read>(
@@ -500,20 +504,28 @@ fn serialize_tree_with_submodules<R: Read>(
                 }
             };
             let Some(entry) = map.get(&rel_path) else {
+                if !ctx.submodule_update {
+                    return Ok(tree::SubmoduleCheckout::Empty);
+                }
                 return Err(fail(unsupported(
                     "git submodules: missing .gitmodules entry",
                 )));
             };
-            if ctx.honor_update_none && entry.update_none {
+            if ctx.submodule_update && entry.update_none {
                 return Ok(tree::SubmoduleCheckout::Empty);
             }
+            let Some(raw_url) = &entry.url else {
+                return Err(fail(unsupported(
+                    "git submodules: .gitmodules entry has no url",
+                )));
+            };
             if req.sub_depth >= MAX_SUBMODULE_DEPTH {
                 return Err(fail(invalid("git submodule nesting exceeds limit")));
             }
             if fetched_submodules >= MAX_SUBMODULES {
                 return Err(fail(invalid("git submodule count exceeds limit")));
             }
-            let sub_url = submodules::resolve_url(req.repo_url, &entry.url).map_err(fail)?;
+            let sub_url = submodules::resolve_url(req.repo_url, raw_url).map_err(fail)?;
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
             let (sub_objects, sub_tree) =
@@ -562,7 +574,7 @@ pub(crate) fn fetch_fixed<R: Read>(
             limits,
             budget: &mut budget,
             apply_gitattributes: true,
-            honor_update_none: true,
+            submodule_update: true,
         };
         serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?
     };
@@ -838,7 +850,8 @@ fn locked_commit(
 }
 
 // Serialize the commit's tree with its submodules checked out as Nix's own
-// git fetcher does: blobs as committed, and `update = none` ignored.
+// git fetcher does: blobs as committed, `update = none` ignored, and gitlinks
+// missing from `.gitmodules` left as empty directories.
 fn expand_submodules<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     objects: &Objects,
@@ -853,7 +866,7 @@ fn expand_submodules<R: Read>(
         limits,
         budget,
         apply_gitattributes: false,
-        honor_update_none: false,
+        submodule_update: false,
     };
     serialize_tree_with_submodules(send, objects, &commit.tree, &mut ctx, &|e| {
         failure(label, e)

@@ -10,7 +10,8 @@ const MAX_GITMODULES_BYTES: usize = 1 << 20;
 /// One submodule declaration from `.gitmodules`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Submodule {
-    pub url: String,
+    /// `None` when the declaration has no URL.
+    pub url: Option<String>,
     pub update_none: bool,
 }
 
@@ -90,22 +91,10 @@ pub(super) fn parse_gitmodules(data: &[u8]) -> io::Result<BTreeMap<String, Submo
             continue;
         };
         let normalized = normalize_submodule_path(&path)?;
-        let Some(url) = raw.url else {
-            if raw.update_none {
-                by_path.insert(
-                    normalized,
-                    Submodule {
-                        url: String::new(),
-                        update_none: true,
-                    },
-                );
-            }
-            continue;
-        };
         by_path.insert(
             normalized,
             Submodule {
-                url,
+                url: raw.url,
                 update_none: raw.update_none,
             },
         );
@@ -443,35 +432,35 @@ mod tests {
         assert_eq!(
             map["vendor/foo"],
             Submodule {
-                url: "https://git.example.invalid/org/foo.git".into(),
+                url: Some("https://git.example.invalid/org/foo.git".into()),
                 update_none: false,
             }
         );
         assert_eq!(
             map["libs/bar"],
             Submodule {
-                url: "../bar.git".into(),
+                url: Some("../bar.git".into()),
                 update_none: false,
             }
         );
         assert_eq!(
             map["optional/skip"],
             Submodule {
-                url: "ssh://git@example.invalid/skip.git".into(),
+                url: Some("ssh://git@example.invalid/skip.git".into()),
                 update_none: true,
             }
         );
         assert_eq!(
             map["optional/not-skipped"],
             Submodule {
-                url: "https://git.example.invalid/org/keep.git".into(),
+                url: Some("https://git.example.invalid/org/keep.git".into()),
                 update_none: false,
             }
         );
         assert_eq!(
             map["legacy/mod"],
             Submodule {
-                url: "./legacy.git".into(),
+                url: Some("./legacy.git".into()),
                 update_none: false,
             }
         );
