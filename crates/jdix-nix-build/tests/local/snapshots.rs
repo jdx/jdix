@@ -63,9 +63,25 @@ fn only_an_exact_ancestor_in_the_selected_snapshot_is_authorized() {
         );
     }
     // Nix reads the same tree through any spelling of its directory.
-    for path in ["../../.", "./../..", "../..//"] {
+    for (path, locked) in [
+        ("../../.", "../../."),
+        ("./../..", "./../.."),
+        ("../../", "../../"),
+        ("../..//", "../../"),
+        ("..//..", "../.."),
+        ("../extension/../..", "../extension/../.."),
+    ] {
+        let (lock, flake) = (LOCK.replace("../..", locked), NESTED.replace("../..", path));
+        for option in ["", "inputs.self.submodules = false;"] {
+            let parent = format!("{{ {option} outputs = {{self}}: {{ name = self.outPath; }}; }}");
+            let project = with_ancestor(&lock, &flake, &parent);
+            assert!(selected(&project).is_ok(), "{path}: {option}");
+        }
+    }
+    // Nix locks a run of slashes in a URL as one slash.
+    for path in ["../..//", "..//.."] {
         let project = project(&LOCK.replace("../..", path), &NESTED.replace("../..", path));
-        assert!(selected(&project).is_ok(), "{path}");
+        assert!(selected(&project).is_err(), "{path}");
     }
     for lock in [
         LOCK.replace("[]", r#"["other"]"#),

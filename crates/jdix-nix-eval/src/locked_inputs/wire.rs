@@ -67,13 +67,22 @@ impl Node {
         .then_some(path)
     }
 
-    // A flake above the root flake in the same snapshot.
+    // A flake above the root flake in the same snapshot, by any spelling of
+    // its directory. The lock and `outPath` keep the declared spelling.
     pub(super) fn ancestor(&self) -> bool {
-        self.flake
-            && self.parent.as_ref().is_some_and(Vec::is_empty)
-            && self
-                .relative()
-                .is_some_and(|path| path.split('/').all(|part| part == ".."))
+        let Some(path) = self.relative() else {
+            return false;
+        };
+        let (mut up, mut down) = (0, 0);
+        for part in path.split('/') {
+            match part {
+                "" | "." => (),
+                ".." if down > 0 => down -= 1,
+                ".." => up += 1,
+                _ => down += 1,
+            }
+        }
+        self.flake && self.parent.as_ref().is_some_and(Vec::is_empty) && up > 0 && down == 0
     }
 }
 

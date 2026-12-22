@@ -482,13 +482,13 @@ inputs.tools.url = "path:./tools"; # or "./tools", or the path literal ./tools
 inputs.data = { url = "path:../data"; flake = false; };
 ```
 
-As in Nix, the lock node has no hash. Its original and locked records must both contain exactly `type = "path"` and the declared `path`, and its `parent` must be the input path of the declaring flake, with `[]` for the root. A string must match the lock byte for byte. A path literal is locked in normal form without a leading `./`. Paths are relative to the directory of the declaring flake and can use ASCII letters, digits and `+-._/`, up to 512 bytes.
+As in Nix, the lock node has no hash. Its original and locked records must both contain exactly `type = "path"` and the declared `path`, and its `parent` must be the input path of the declaring flake, with `[]` for the root. A string must match the lock byte for byte, except that Nix locks a run of slashes in `url` as one slash. A path literal is locked in normal form without a leading `./`. Paths are relative to the directory of the declaring flake and can use ASCII letters, digits and `+-._/`, up to 512 bytes.
 
 The evaluator resolves the path only inside the already verified NAR of the declaring flake, whether that is the root or a pinned input. It never opens a host path. Absolute paths and paths leaving the tree fail, as does a flake directory reached through a symlink. The input has no separate pin, download or cache entry. It shares the NAR hash, store path and source metadata of the containing tree, and its `outPath` keeps the literal spelling below that store path. APIs taking independent file maps reject these inputs. So does an `--override-input` that names one.
 
 ### Bind a nested flake or a Git root with submodules
 
-`LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."`, a [relative input](#relative-path-inputs) that leads back to the top of the snapshot. The evaluator reads that tree's `flake.nix` and shares its Git metadata. No parent directory on the host is opened.
+`LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."`, a [relative input](#relative-path-inputs) that leads back to the top of the snapshot. Other spellings of that directory, such as `path:../../.`, work the same way. The evaluator reads that tree's `flake.nix` and shares its Git metadata. No parent directory on the host is opened.
 
 Call `snapshot.requests_submodules()?` on the initial selection before deciding whether to collect submodules. It reads only the selected snapshot's `flake.nix` using the selected closure profile’s parser limits. Missing or literal false returns false. Malformed and unsupported self options fail. This query never evaluates outputs or authorizes fetching. Recheck the selected declaration after collecting the expanded tree.
 

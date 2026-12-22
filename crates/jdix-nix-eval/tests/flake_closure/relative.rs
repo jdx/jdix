@@ -180,6 +180,93 @@ fn the_lock_must_repeat_each_spelling() {
     }
 }
 
+// Nix collapses a run of slashes as it reads a URL, so its lock never holds
+// one. The `path` attribute is locked as written.
+#[test]
+fn only_a_path_attribute_keeps_repeated_slashes_in_the_lock() {
+    for (name, before, after, locked, refused) in [
+        ("plain", "path:s\"", "path:s///\"", "s/", "s///"),
+        (
+            "bare",
+            "\"../f/s/\"",
+            "\"..//f//s/\"",
+            "../f/s/",
+            "..//f//s/",
+        ),
+        ("typed", "\"./s\"", "\".//s\"", ".//s", "./s"),
+    ] {
+        let check = |path: &str| {
+            let (mut files, mut nodes) = spellings();
+            let flake = files.get_mut("f/flake.nix").unwrap();
+            assert_eq!(flake.matches(before).count(), 1);
+            *flake = flake.replace(before, after);
+            for side in ["locked", "original"] {
+                nodes[name][side]["path"] = json!(path);
+            }
+            spelled(files, nodes)
+        };
+        check(locked).unwrap();
+        let err = check(refused).unwrap_err();
+        assert!(mismatched(&err), "{after} locked as {refused}: {err}");
+    }
+}
+
+// A literal that leaves the tree names a store path beside it, and Nix fails
+// with every lock. It never stands for the entry left after dropping `..`.
+#[test]
+fn an_escaping_path_literal_matches_no_lock() {
+    let flake = |literal: &str| {
+        format!(
+            r#"{{
+              inputs.data = {{ url = {literal}; flake = false; }};
+              outputs = {{ self, data }}: {{
+                packages.x86_64-linux.default = derivation {{
+                  name = "escape"; system = "x86_64-linux"; builder = "/bin/sh";
+                  value = builtins.readFile "${{data}}/value";
+                }};
+              }};
+            }}"#
+        )
+    };
+    let check = |dir: &str, literal: &str, path: &str| {
+        let at = |name: &str| format!("{dir}{name}");
+        let (nix, locked) = (at("flake.nix"), at("flake.lock"));
+        let files = BTreeMap::from([
+            (nix.as_str(), flake(literal)),
+            (
+                locked.as_str(),
+                lock(
+                    json!({"data": data(path, json!([]))}),
+                    json!({"data": "data"}),
+                ),
+            ),
+            ("data/value", "data".into()),
+            ("f/data/value", "f".into()),
+        ]);
+        evaluate(&files, dir.trim_end_matches('/'), &[])
+    };
+    check("", "./data", "data").unwrap();
+    check("", "./data/../data", "data").unwrap();
+    check("f/", "../data", "../data").unwrap();
+    check("f/", "./../f/data", "data").unwrap();
+    for (dir, literal) in [
+        ("", "../data"),
+        ("", "./../data"),
+        ("", "../../data"),
+        ("", "./data/../../data"),
+        ("f/", "../../data"),
+        ("f/", "../../../data"),
+        ("f/", "../../f/data"),
+    ] {
+        for path in ["data", "./data", "../data", "../../data", literal] {
+            assert!(
+                check(dir, literal, path).is_err(),
+                "{dir}: {literal} locked as {path}"
+            );
+        }
+    }
+}
+
 const PINNED: &str = r#"{
   inputs.lib.url = "github:example/lib";
   outputs = { self, lib }: { inherit (lib) packages; };

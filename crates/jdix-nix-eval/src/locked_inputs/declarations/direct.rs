@@ -78,7 +78,13 @@ fn relative_matches(declaration: &Fields, node: &wire::Node) -> Result<bool, Err
     let url = literal(declaration, "url")?;
     // Without a scheme, any other first component is a registry name.
     let bare = matches!(path.split('/').next(), Some("." | ".."));
-    Ok(url.strip_prefix("path:").or(bare.then_some(url)) == Some(path))
+    let Some(declared) = url.strip_prefix("path:").or(bare.then_some(url)) else {
+        return Ok(false);
+    };
+    // Nix locks a run of slashes in a URL as one, but keeps it in `path`.
+    let mut bytes = declared.as_bytes().to_vec();
+    bytes.dedup_by(|next, last| (*next, *last) == (b'/', b'/'));
+    Ok(bytes == path.as_bytes())
 }
 
 // direct_urls already validated the original against the resolved source.

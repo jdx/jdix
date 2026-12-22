@@ -68,8 +68,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// never activates Git fetching. Evaluation requires a matching snapshot
 /// supplied by the caller. A relative input is declared as `path:./sub`,
 /// `./sub` in a string, a literal `type` and `path`, or a path literal. The
-/// lock must repeat a string byte for byte. It stores a path literal in
-/// normal form, relative to the directory of the declaring flake.
+/// lock must repeat a string byte for byte, except that it stores a run of
+/// slashes in a URL as one. It stores a path literal in normal form,
+/// relative to the directory of the declaring flake.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
