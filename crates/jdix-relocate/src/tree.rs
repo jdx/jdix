@@ -475,6 +475,9 @@ impl CopyState {
                 return Err(too_large());
             }
             // Its CRC-32s and its signature would have to be recorded again.
+            // Only an unsigned archive that names the store just in its stub
+            // has none to update, and PHP refuses to open an unsigned one
+            // unless told otherwise, so the stream does not track positions.
             if binary::phar::is_archive(size, |at, buffer| {
                 std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
             })? {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
 pub(super) const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
-const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
+pub(super) const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
 
 fn object(store_path: &str) -> StoreObject {
     StoreObject {

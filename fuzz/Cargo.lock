@@ -996,6 +996,7 @@ dependencies = [
  "crc32fast",
  "data-encoding",
  "exacl",
+ "flate2",
  "jdix-core",
  "memchr",
  "object",

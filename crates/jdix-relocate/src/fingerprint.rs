@@ -52,7 +52,7 @@ pub enum Check<'a> {
 
 pub(crate) const MAGIC: &[u8] = b"mise-pkg relocation fingerprint\0";
 /// Change with the manifest's layout or what it records.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// Larger than the manifest of any prefix this would accept.
 const MANIFEST_LIMIT: u64 = 1 << 30;
 /// Relocation allows 256 levels below each object's root, which is one

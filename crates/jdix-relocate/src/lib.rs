@@ -294,7 +294,8 @@ impl Report {
 /// the stub and uncompressed text files of PHP archives without a signature
 /// or signed with SHA-1, SHA-256 or SHA-512, whose checksums and signature are
 /// recorded again (a signature that did not match before is kept, so PHP
-/// still refuses the archive),
+/// still refuses the archive; one with a reference anywhere else, GZIP files
+/// included, or with bytes the format does not explain is refused),
 /// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
