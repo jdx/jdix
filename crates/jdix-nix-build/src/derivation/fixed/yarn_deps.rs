@@ -15,7 +15,7 @@
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_file, read_lock, write_file};
 use super::pnpm_deps::is_package_name;
-use super::tar::{MAX_NAMES, TarKind, decompress, invalid, walk_tar};
+use super::tar::{MAX_NAMES, TarKind, TarRules, decompress, invalid, walk_tar};
 use super::yaml::Yaml;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, set_mode,
@@ -416,68 +416,76 @@ fn convert(tarball: &Path, tar: &Path, root: &str, archive: &Path, limit: u64) -
     let mut entries = Entries::default();
     let mut buffer = [0; 1 << 16];
     let mut contents = tar.try_clone()?;
-    let refused = ["path", "linkpath", "size"];
-    // Yarn takes a file whose name ends with a slash for a directory.
-    let any = |_: &str| true;
-    walk_tar(&mut tar, size, &refused, true, any, |member| {
-        let name = match &member.extended_name {
-            Some(name) => package_path(root, name),
-            None => match member.header_name()? {
-                ("", name) => package_path(root, name),
-                (prefix, name) => package_path(root, &format!("{prefix}/{name}")),
-            },
-        };
-        let Some(name) = name else {
-            return Ok(());
-        };
-        entries.charge(&name)?;
-        let (parent, _) = name.rsplit_once('/').unwrap_or_default();
-        match member.kind {
-            TarKind::HardLink => {}
-            TarKind::Directory => entries.directory(&name)?,
-            TarKind::Symlink => {
-                entries.directory(parent)?;
-                let link = member.link()?;
-                entries.charge(link)?;
-                let mut crc = flate2::Crc::new();
-                crc.update(link.as_bytes());
-                entries.insert(Entry {
-                    name,
-                    mode: 0o120_777,
-                    crc: crc.sum(),
-                    data: Data::Inline(link.to_owned()),
-                })?;
-            }
-            TarKind::File => {
-                entries.directory(parent)?;
-                let mut crc = flate2::Crc::new();
-                contents.seek(SeekFrom::Start(member.offset))?;
-                let mut left = (&mut contents).take(member.size);
-                loop {
-                    let read = left.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    crc.update(&buffer[..read]);
+    let rules = TarRules {
+        refused: &["path", "linkpath", "size"],
+        directories: true,
+        keep_extensions: true,
+    };
+    walk_tar(
+        &mut tar,
+        size,
+        rules,
+        |_| true,
+        |member| {
+            let name = match &member.extended_name {
+                Some(name) => package_path(root, name),
+                None => match member.header_name()? {
+                    ("", name) => package_path(root, name),
+                    (prefix, name) => package_path(root, &format!("{prefix}/{name}")),
+                },
+            };
+            let Some(name) = name else {
+                return Ok(());
+            };
+            entries.charge(&name)?;
+            let (parent, _) = name.rsplit_once('/').unwrap_or_default();
+            match member.kind {
+                TarKind::HardLink => {}
+                TarKind::Directory => entries.directory(&name)?,
+                TarKind::Symlink => {
+                    entries.directory(parent)?;
+                    let link = member.link()?;
+                    entries.charge(link)?;
+                    let mut crc = flate2::Crc::new();
+                    crc.update(link.as_bytes());
+                    entries.insert(Entry {
+                        name,
+                        mode: 0o120_777,
+                        crc: crc.sum(),
+                        data: Data::Inline(link.to_owned()),
+                    })?;
                 }
-                let executable = if member.mode()? & 0o111 == 0 {
-                    0
-                } else {
-                    0o111
-                };
-                entries.insert(Entry {
-                    name,
-                    mode: 0o100_644 | executable,
-                    crc: crc.sum(),
-                    data: Data::Tar {
-                        offset: member.offset,
-                        size: member.size,
-                    },
-                })?;
+                TarKind::File => {
+                    entries.directory(parent)?;
+                    let mut crc = flate2::Crc::new();
+                    contents.seek(SeekFrom::Start(member.offset))?;
+                    let mut left = (&mut contents).take(member.size);
+                    loop {
+                        let read = left.read(&mut buffer)?;
+                        if read == 0 {
+                            break;
+                        }
+                        crc.update(&buffer[..read]);
+                    }
+                    let executable = if member.mode()? & 0o111 == 0 {
+                        0
+                    } else {
+                        0o111
+                    };
+                    entries.insert(Entry {
+                        name,
+                        mode: 0o100_644 | executable,
+                        crc: crc.sum(),
+                        data: Data::Tar {
+                            offset: member.offset,
+                            size: member.size,
+                        },
+                    })?;
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     // It has names twice, and directories that the tar archive leaves out.
     let mut out = BufWriter::new(fs::File::create_new(archive)?);
     entries.write(&mut tar, &mut out)?;
@@ -785,6 +793,50 @@ mod tests {
         let file: Raw<'_> = (b"file", b"0", b"", b'0', b"");
         let error = convert_members(&[(b"pax", b"0", b"", b'x', &name), file]).unwrap_err();
         assert_eq!(error.to_string(), too_large().to_string());
+    }
+
+    /// Yarn 4.0.0, 4.9.2 and 4.12.0 give the members of such archives these names
+    /// and targets.
+    #[test]
+    fn an_extension_counts_for_the_next_member() {
+        let (pax_name, pax_link) = (pax("path", "package/pax"), pax("linkpath", "pax"));
+        let (comment, size) = (pax("comment", "text"), pax("size", "0"));
+        let name: Raw<'_> = (b"long", b"0", b"", b'L', b"package/long\0");
+        let target: Raw<'_> = (b"long", b"0", b"", b'K', b"long\0");
+        let pax_name: Raw<'_> = (b"pax", b"0", b"", b'x', &pax_name);
+        let pax_link: Raw<'_> = (b"pax", b"0", b"", b'x', &pax_link);
+        let comment: Raw<'_> = (b"pax", b"0", b"", b'x', &comment);
+        let global: Raw<'_> = (comment.0, comment.1, comment.2, b'g', comment.4);
+        let link: Raw<'_> = (b"package/x", b"777", b"x", b'2', b"");
+        // Nothing is left of an extension for this one.
+        let last: Raw<'_> = (b"package/z", b"777", b"z", b'2', b"");
+        for (extensions, expected_name, expected_target) in [
+            (&[name, target][..], &b"package/long"[..], &b"long"[..]),
+            (&[target, name], b"package/long", b"long"),
+            (&[pax_name, target], b"package/pax", b"long"),
+            (&[target, pax_name], b"package/pax", b"long"),
+            (&[name, pax_link], b"package/long", b"pax"),
+            (&[pax_link, name], b"package/long", b"pax"),
+            (&[name, pax_name], b"package/pax", b"x"),
+            (&[pax_name, name], b"package/long", b"x"),
+            (&[target, pax_link], b"package/x", b"pax"),
+            (&[pax_link, target], b"package/x", b"long"),
+            (&[name, comment, global], b"package/long", b"x"),
+            (&[pax_name, comment, global], b"package/pax", b"x"),
+        ] {
+            let members = [extensions, &[link, last]].concat();
+            let expected: Raw<'_> = (expected_name, b"777", expected_target, b'2', b"");
+            assert!(
+                convert_archive(&archive(&members)).unwrap()
+                    == convert_archive(&archive(&[expected, last])).unwrap(),
+                "{}",
+                String::from_utf8_lossy(expected_name)
+            );
+        }
+
+        // Yarn would use the size for both headers.
+        let error = convert_members(&[(b"pax", b"0", b"", b'x', &size), name, link]).unwrap_err();
+        assert_eq!(error.to_string(), "a tar extension follows a pax size");
     }
 
     #[test]
