@@ -35,6 +35,7 @@ mod sync;
 mod terminfo;
 mod typelib;
 mod universal;
+mod zipapp;
 mod zsh;
 
 use crate::{
