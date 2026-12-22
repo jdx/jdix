@@ -2,11 +2,13 @@ use super::{
     Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, gitlab_ref, literal,
     revision, take_dir, unsupported, value, wire,
 };
+use std::borrow::Cow;
 
 pub(super) fn direct_matches(
     declaration: &Fields,
     url: &str,
     node: &wire::Node,
+    prefix: &[&str],
 ) -> Result<bool, Error> {
     if declaration.contains_key("follows") {
         return Ok(false);
@@ -20,6 +22,10 @@ pub(super) fn direct_matches(
         _ => return Err(unsupported("non-boolean input flake flag")),
     };
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    if let Some(parent) = &node.parent {
+        let declared_here = parent.iter().map(String::as_str).eq(prefix.iter().copied());
+        return Ok(declared_here && relative_matches(declaration, node)?);
+    }
     if original.contains_key("host") && declaration.contains_key("url") {
         return hosted_url_matches(declaration, original);
     }
@@ -36,7 +42,7 @@ pub(super) fn direct_matches(
         {
             return Err(unsupported("unsupported direct input option"));
         }
-        let declared = literal(declaration, "url")?;
+        let declared = &*without_trailing_slashes(literal(declaration, "url")?);
         // Read an equal FlakeHub range in the lock's own spelling.
         let same_range = super::super::archives::same_range(declared, url);
         let declared = if same_range { url } else { declared };
@@ -64,6 +70,44 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(&declared, url));
     }
     fields_match(declaration, original)
+}
+
+// The caller checked that this flake is the one recorded as the parent.
+fn relative_matches(declaration: &Fields, node: &wire::Node) -> Result<bool, Error> {
+    let path = node.relative().ok_or(Error::InvalidLock)?;
+    Ok(declared_path(declaration)?.is_some_and(|declared| declared == path))
+}
+
+// The path of an input inside its declaring flake's source tree, spelled as
+// Nix locks it. Any other kind of input has none.
+pub(super) fn declared_path(declaration: &Fields) -> Result<Option<String>, Error> {
+    let url = declaration.get("url").map(value).transpose()?;
+    let kind = declaration.get("type").map(value).transpose()?;
+    let (path, fields) = match (url, kind) {
+        (Some(Expr::Path(literal)), None) => (literal.relative_to_importer(), 1),
+        (Some(Expr::String(url)), None) => {
+            // Without a scheme, any other first component is a registry name.
+            let bare = matches!(url.split('/').next(), Some("." | ".."));
+            let Some(declared) = url.strip_prefix("path:").or(bare.then_some(url)) else {
+                return Ok(None);
+            };
+            // Nix locks a run of slashes in a URL as one, but keeps it in `path`.
+            let mut path = declared.to_owned();
+            while path.contains("//") {
+                path = path.replace("//", "/");
+            }
+            (path, 1)
+        }
+        (None, Some(Expr::String(kind))) if &**kind == "path" => {
+            (literal(declaration, "path")?.to_owned(), 2)
+        }
+        _ => return Ok(None),
+    };
+    let common = ["flake", "inputs"].map(|key| usize::from(declaration.contains_key(key)));
+    if declaration.len() != fields + common[0] + common[1] {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    Ok(Some(path))
 }
 
 fn null_device_matches(
@@ -94,6 +138,17 @@ fn null_device_matches(
         optional("narHash")?,
         original,
     ))
+}
+
+// Nix ignores empty components of a GitHub path, so `github:OWNER/REPO/?dir=sub`
+// names the same source without the slash. Drop only those at the path's end.
+pub(super) fn without_trailing_slashes(url: &str) -> Cow<'_, str> {
+    let (path, query) = url.split_at(url.find('?').unwrap_or(url.len()));
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.len() == path.len() || !path.starts_with("github:") {
+        return url.into();
+    }
+    format!("{trimmed}{query}").into()
 }
 
 // Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL

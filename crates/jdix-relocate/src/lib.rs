@@ -8,6 +8,7 @@ mod binary;
 mod fingerprint;
 mod paths;
 mod restore;
+mod shell;
 mod source;
 mod terminfo;
 #[cfg(test)]
@@ -182,13 +183,19 @@ pub struct Report {
     pub ghc_pkg_db_files_changed: usize,
     /// OpenJDK `jimage` module archives (`lib/modules`).
     pub jimage_files_changed: usize,
+    /// Compiled OCaml files (`.cmt`, `.cmti`, `.cmi`, `.cmx`, `.cmxa`, `.cmo`,
+    /// `.cma`), and bytecode programs and `runtime-launch-info` files except
+    /// when only the store directory is renamed.
+    pub ocaml_files_changed: usize,
+    /// Compiled Erlang modules (`.beam`).
+    pub beam_files_changed: usize,
     /// PHP archives (`.phar`), with their checksums and valid signatures.
     pub phar_files_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
-    /// Nix ignores such text when it scans for references, so these are
-    /// never dependencies.
+    /// They are never dependencies themselves. Nix scans for hash parts, so
+    /// one with an object's hash part counts as a reference to that object.
     pub dangling: BTreeSet<String>,
 }
 
@@ -258,7 +265,8 @@ impl Report {
 /// whose syntax allows only ASCII at that point, such as Python bytes
 /// literals. Relocation cannot tell source languages apart and still
 /// succeeds, but such a file no longer parses. Use an ASCII prefix for
-/// closures that may contain one.
+/// closures that may contain one. A compiled Erlang module with a reference
+/// in a list of characters is refused with any other prefix.
 ///
 /// Only verbatim references are rewritten. A value a compiler derived from a
 /// path keeps its original form, such as a C character or a CPython constant
@@ -266,14 +274,16 @@ impl Report {
 /// the relocated source's hash although recompiling would fold differently.
 ///
 /// A complete store path whose hash part names no object of the closure is
-/// plain text to Nix, which finds references by hash. Relocation points it
+/// plain text to Nix, which finds references by hash. A path with an object's
+/// hash part that neither matches nor extends that object's path names nothing
+/// that exists. Relocation points either one
 /// at `prefix/_<digest>`, a path of the same length that depends only on the
 /// reference. Relocation never creates a name starting with `_` in the prefix,
 /// so the path never exists, and it lists each one in [Report::dangling]. Its
 /// name may be any length. One relocation rewrites at most 4096 distinct
 /// dangling paths of at most about 16 MiB in total, and fails past that. A
-/// path that shares an object's hash part, a symlink to a missing object, and
-/// any reference in [relocate_store] still fail.
+/// symlink to a missing object and any such path in [relocate_store] still
+/// fail.
 ///
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix,
@@ -297,7 +307,7 @@ impl Report {
 /// recorded again (a signature that did not match before is kept, so PHP
 /// still refuses the archive; one with a reference anywhere else, GZIP files
 /// included, or with bytes the format does not explain is refused),
-/// little-endian ELF64 and little-endian
+/// little-endian ELF64, little-endian ELF32 for x86 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.

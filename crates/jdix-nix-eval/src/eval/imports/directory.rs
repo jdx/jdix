@@ -7,11 +7,27 @@ use jdix_store::source::{Entry, LargeSource};
 use std::io::ErrorKind;
 use std::rc::Rc;
 
-pub(super) fn entry_kind(entry: &Entry<'_>) -> &'static str {
-    match entry {
-        Entry::Directory => "directory",
-        Entry::Regular { .. } => "regular",
-        Entry::Symlink { .. } => "symlink",
+pub(super) enum Kind {
+    Directory,
+    Regular,
+    Symlink,
+}
+
+impl From<&Entry<'_>> for Kind {
+    fn from(entry: &Entry<'_>) -> Self {
+        match entry {
+            Entry::Directory => Self::Directory,
+            Entry::Regular { .. } => Self::Regular,
+            Entry::Symlink { .. } => Self::Symlink,
+        }
+    }
+}
+
+pub(super) fn entry_kind(entry: impl Into<Kind>) -> &'static str {
+    match entry.into() {
+        Kind::Directory => "directory",
+        Kind::Regular => "regular",
+        Kind::Symlink => "symlink",
     }
 }
 
@@ -41,6 +57,16 @@ impl<'a> Eval<'a> {
             return Ok(local);
         }
         Ok(self.archive(tree)?.1)
+    }
+
+    /// True when a copy of this tree's root keeps the root's whole store
+    /// name, as in Nix: inside a flake closure, and for any filtered copy.
+    pub(in crate::eval) fn copy_keeps_root_name(&self, tree: TreeId) -> bool {
+        self.identities.records.is_some()
+            || self
+                .imports
+                .as_ref()
+                .is_some_and(|imports| imports.bundle.filtered_copy(tree).is_some())
     }
 
     /// The archive tree named by a logical store path string, and the
@@ -191,29 +217,10 @@ impl<'a> Eval<'a> {
                 .unwrap_or(rest),
             _ => rest,
         };
-        // Nix preserves the literal ../.. suffix of an in-snapshot
-        // ancestor. Recognize only the exact, verified root alias and
-        // keep validating the remainder as an ordinary archive path.
-        let rest = if tree == crate::bundle::ROOT_TREE
-            && matches!(
-                deps.archive_copy,
-                Some(ArchiveCopy::Root(crate::bundle::ROOT_TREE))
-            )
-            && let Some(alias) = &bundle.ancestor_alias
-        {
-            if rest == alias {
-                ""
-            } else {
-                rest.strip_prefix(alias)
-                    .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or(rest)
-            }
-        } else {
-            rest
-        };
         // Nix 2.36 resolves `.`, `..` and empty components of a store
         // path string lexically, as in naersk's `readDir "${root}/."` and
-        // blueprint's `"${self}/nix/" + "/packages"`. `..` never leaves the
+        // blueprint's `"${self}/nix/" + "/packages"`, and the literal `../..`
+        // kept in the `outPath` of a relative input. `..` never leaves the
         // copy. The result is never longer than `rest`, whose size the
         // archive check then bounds.
         if crate::bundle::needs_lexical_join(rest) {
@@ -285,10 +292,23 @@ impl<'a> Eval<'a> {
                     literal
                 }
                 None => match value {
-                    Head::String(text)
-                        if matches!(op, Primitive::PathExists) && text.starts_with('/') =>
-                    {
-                        return self.absent_outside_store(&text);
+                    Head::String(text) if text.starts_with('/') => {
+                        return self.unissued_path(op, &text);
+                    }
+                    // opam-nix looks for `"${dirOf opamFile}/url"` beside a
+                    // `toFile` result.
+                    Head::ContextString(text, context) if text.starts_with('/') => {
+                        self.charge(32 * context.len())?;
+                        if !context.names_only_paths() {
+                            return Err(Error::Unsupported(
+                                if matches!(op, Primitive::PathExists) {
+                                    "pathExists on a string that depends on a derivation"
+                                } else {
+                                    "expected an archive path"
+                                },
+                            ));
+                        }
+                        return self.unissued_path(op, &text);
                     }
                     // opam-nix looks for `"${dirOf opamFile}/url"` beside a
                     // `toFile` result.
@@ -342,7 +362,10 @@ impl<'a> Eval<'a> {
                     }
                     ErrorKind::NotFound => Err(Error::MissingSource(path)),
                     ErrorKind::QuotaExceeded => Err(Error::Limit),
-                    _ => Err(Error::InvalidSourcePath),
+                    _ => match self.closure_link(tree, &path) {
+                        Some(at) => self.closure_query(op, &at, require_dir),
+                        None => Err(Error::InvalidSourcePath),
+                    },
                 };
             }
         };
@@ -365,6 +388,18 @@ impl<'a> Eval<'a> {
         Ok(Head::Set(Rc::new(fields.into())))
     }
 
+    // Text that the evaluator didn't issue as a path. It can still name an
+    // object in the closure of an output that this evaluation read.
+    fn unissued_path(&mut self, op: Primitive, text: &str) -> Result<Head<'a>> {
+        if let Some(at) = self.closure_text(text)? {
+            return self.closure_query(op, &at, requires_directory(text));
+        }
+        if matches!(op, Primitive::PathExists) {
+            return self.absent_outside_store(text);
+        }
+        Err(Error::Unsupported("expected an archive path"))
+    }
+
     // Pure evaluation denies access to absolute paths outside its inputs,
     // and pathExists reports a denied path as missing. Never consult the
     // host. Nix 2.36 gives the same answer for a string whose context names
@@ -372,17 +407,7 @@ impl<'a> Eval<'a> {
     // callers refuse those strings.
     fn absent_outside_store(&mut self, text: &str) -> Result<Head<'a>> {
         self.charge(128 + text.len())?;
-        // Resolve . and .. lexically, as Nix does for a path string.
-        let mut parts = Vec::new();
-        for part in text.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                _ => parts.push(part),
-            }
-        }
+        let parts = lexical_parts(text);
         // Pure evaluation in Nix 2.36 reports the root and the store
         // directory, but no other path outside the store. A name without a
         // store hash is missing even if the directory has such an entry.
@@ -396,6 +421,21 @@ impl<'a> Eval<'a> {
             _ => false,
         }))
     }
+}
+
+// Resolve . and .. lexically, as Nix does for a path string.
+pub(super) fn lexical_parts(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for part in text.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts
 }
 
 // Trailing `/` or `/.` on a path string requires the resolved entry to be a
