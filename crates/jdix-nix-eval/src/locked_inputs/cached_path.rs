@@ -52,6 +52,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         .ok_or_else(invalid)?;
     Ok(Source {
         forge: Forge::CachedPath,
+        host: None,
         owner: "nixpkgs".into(),
         repo: path,
         rev,
