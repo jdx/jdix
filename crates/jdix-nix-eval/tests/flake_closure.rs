@@ -1767,8 +1767,19 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
         "/nix/store/1shk7s64x1f8bn0hdihss3cmvj1i6j1l-plain-pkgs"
     );
 
+    // The child may have renamed or dropped the input the parent overrides.
+    let renamed = root.replace("nixpkgs.follows", "pkgs.follows");
+    assert_eq!(run(&renamed, child).unwrap().drv_path, result.drv_path);
+    let undeclared = child.replace("nixpkgs", "pkgs");
+    assert_eq!(
+        run(&renamed, &undeclared).unwrap().drv_path,
+        result.drv_path
+    );
     for bad in [
-        root.replace("nixpkgs.follows", "unknown.follows"),
+        root.replace("nixpkgs.follows", "\"1bad\".follows"),
+        root.replace("follows = \"nixpkgs\"", "follows = \"missing\""),
+        root.replace("follows = \"nixpkgs\"", "follows = \"\""),
+        root.replace("follows = \"nixpkgs\"", "follows = \"nixpkgs/x\""),
         root.replace("follows = \"nixpkgs\"", "follows = \"crane\""),
         root.replace("follows = \"nixpkgs\"", "follows = throw \"ignored\""),
         root.replace("nixpkgs.follows", "nixpkgs.url"),
@@ -1780,6 +1791,11 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
         r#"inputs.nixpkgs.url = "github:example/pkgs"; outputs ="#,
     );
     assert!(run(root, &missing).is_err());
+    // A child that does declare or require the input still needs an edge.
+    let renamed_missing = missing.replace("inputs.nixpkgs.url", "inputs.pkgs.url");
+    assert!(run(&renamed, &renamed_missing).is_err());
+    let required = child.replace("{ self, ... }@inputs", "{ self, pkgs, ... }@inputs");
+    assert!(run(&renamed, &required).is_err());
 }
 
 #[test]
@@ -1826,9 +1842,11 @@ fn stale_nested_sibling_follows_adds_no_child_input() {
         result.drv_path
     );
 
+    let renamed = root.replace("systems.follows", "unknown.follows");
+    assert_eq!(run(&renamed).unwrap().drv_path, result.drv_path);
     for bad in [
         root.replace(r#"follows = "systems""#, r#"follows = throw "ignored""#),
-        root.replace("systems.follows", "unknown.follows"),
+        root.replace(r#"follows = "systems""#, r#"follows = "missing""#),
         root.replace(r#"follows = "systems""#, r#"follows = "devshell""#),
         root.replace(
             r#"systems.follows = "systems""#,

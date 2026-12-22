@@ -298,12 +298,11 @@ fn check_input_overrides(
                         .insert(dep.clone());
                 }
             }
-            // Nix warns about stale overrides. Ignore only a same-name sibling
-            // pin (directly or nested under `inputs`), never invent an edge or
-            // grant an override when checking the child.
-            None if dep != ctx.root_input
-                && matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
-                && follows(fields, &[], std::slice::from_ref(dep))? => {}
+            // Nix warns about stale overrides. Ignore only one that follows a
+            // direct sibling pin (itself or nested under `inputs`), never
+            // invent an edge or grant an override when checking the child.
+            // That check fails if the child does declare the input.
+            None if input_name(dep) && stale_follows(ctx, fields)? => {}
             None if fields.len() == 1
                 && input_name(dep)
                 && let Some(nested_binding) = fields.get("inputs")
@@ -336,14 +335,21 @@ fn stale_nested_overrides(
             {
                 return Ok(false);
             }
-        } else if dep == ctx.root_input
-            || !matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
-            || !follows(fields, &[], std::slice::from_ref(dep))?
-        {
+        } else if !input_name(dep) || !stale_follows(ctx, fields)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+// The stale override's own name selects nothing, so it can differ from the
+// sibling it follows, as when the child renamed or dropped that input.
+fn stale_follows(ctx: &OverrideContext<'_>, declaration: &Fields) -> Result<bool, Error> {
+    if declaration.len() != 1 || !declaration.contains_key("follows") {
+        return Ok(false);
+    }
+    let target = literal(declaration, "follows")?;
+    Ok(target != ctx.root_input && matches!(ctx.edges.get(target), Some(Input::Direct(_))))
 }
 
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
