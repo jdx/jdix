@@ -1,4 +1,6 @@
-use jdix_nix_eval::locked_inputs::{Forge, Location, fetch_pins, nixos_release_path, reconcile};
+use jdix_nix_eval::locked_inputs::{
+    Forge, Location, fetch_pins, nixos_release_path, reconcile, resolve,
+};
 use serde_json::{Value, json};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -97,6 +99,12 @@ fn a_release_query_can_only_repeat_the_locked_revision_and_time() {
         let data = lock(channel, &format!("{url}{query}"));
         let text = data.to_string();
         assert_eq!(reconcile(&flake(channel), &text).unwrap(), plain);
+        // The lock alone gives the archive key, without the query.
+        assert_eq!(nixos_release_path(&format!("{url}{query}")), None);
+        let graph = resolve(&text).unwrap();
+        let source = graph.nodes["source"].source.as_ref().unwrap();
+        assert_eq!(source.forge, Forge::NixosReleases);
+        assert_eq!(nixos_release_path(url), Some(source.repo.as_str()));
         // Like Nix, fetch the URL that the lock records.
         assert_eq!(
             fetch_pins(&text).unwrap()["source"].location,

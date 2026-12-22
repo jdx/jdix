@@ -10,6 +10,11 @@ use super::{Error, Forge, Source, wire};
 ///
 /// This checks syntax only. Use a fixed HTTPS origin with no redirects,
 /// authenticate the lock independently and verify the unpacked NAR.
+///
+/// A lock can also record a release URL with a query that repeats its own
+/// `lastModified` and `rev`. Only the whole lock can show that they agree, so
+/// take that key from [resolve](super::resolve): it is the `repo` of a source
+/// whose `forge` is [Forge::NixosReleases].
 pub fn nixos_release_path(url: &str) -> Option<&str> {
     release(url).map(|release| release.path)
 }
