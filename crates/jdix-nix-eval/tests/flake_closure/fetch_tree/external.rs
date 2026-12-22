@@ -212,6 +212,12 @@ fn extras_cannot_replace_or_shadow_a_lock_node_or_exceed_the_shared_limit() {
             ));
         }
     }
+    // Another revision of the same repository is a tree of its own.
+    let mut other_rev = respelled[0].clone();
+    other_rev.rev = "1".repeat(40);
+    let other = || FetchTree::from_trusted_pin(&other_rev, &archive_data).unwrap();
+    resolve(&inputs, &[other()]).unwrap();
+    evaluate(&[extra(), other()], &request).unwrap();
     let many: Vec<_> = (0..512).map(|_| extra()).collect();
     assert!(matches!(evaluate(&many, &request), Err(Error::Limit)));
 }
