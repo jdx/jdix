@@ -273,17 +273,15 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(dangling.as_os_str().len(), foreign.len());
     assert!(dangling.starts_with(&prefix) && dangling.symlink_metadata().is_err());
 
-    // An input's hash with another name is a reference to Nix that
-    // relocation cannot map. It fails the build and frees its directory.
-    let before = builds.read_dir().unwrap().count();
+    // An input's hash with another name references that input, as in Nix.
+    // The path itself names no object, so it is listed as dangling too.
     let renamed = format!("{}-other", &DATA[11..43]);
-    match build(&builds, &inputs, Some(&renamed)) {
-        Err(BuildError::Reference { reference, .. }) => {
-            assert_eq!(reference, format!("/nix/store/{renamed}"));
-        }
-        other => panic!("expected a reference error, got {other:?}"),
-    }
-    assert_eq!(builds.read_dir().unwrap().count(), before);
+    let output = build(&builds, &inputs, Some(&renamed)).unwrap();
+    assert_eq!(
+        output.dangling,
+        BTreeSet::from([format!("/nix/store/{renamed}")])
+    );
+    assert_eq!(output.object.references, expected);
 }
 
 fn for_system(system: &str) -> Vec<u8> {
