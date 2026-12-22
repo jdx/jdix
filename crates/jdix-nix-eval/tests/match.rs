@@ -122,7 +122,9 @@ fn stacked_quantifiers_reduce_to_one_and_stay_greedy() {
 }
 
 #[test]
-fn match_charges_the_entire_table_before_allocating() {
+fn match_visits_each_state_and_offset_at_most_once() {
+    // Every repetition can end at every offset. Without a record of the
+    // failed ones this search would never finish.
     let pattern = "a*".repeat(200);
     let input = "a".repeat(300);
     assert_eq!(
@@ -131,13 +133,60 @@ fn match_charges_the_entire_table_before_allocating() {
     );
     let input = "a".repeat(8000);
     assert_eq!(
-        evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
+        evaluate(&format!(r#"builtins.match "{pattern}b" "{input}""#)),
         Err(Error::Limit)
+    );
+    // The first path reaches the end, so the others cost nothing.
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
+        Ok(Value::List(vec![]))
     );
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{}" "a""#, "a".repeat(1025))),
         Err(Error::Limit)
     );
+}
+
+#[test]
+fn match_pays_only_for_the_states_a_subject_reaches() {
+    // The NixOS module path filter: a long literal prefix, then a choice.
+    // A table of every state at every offset exceeds this budget.
+    let prefix = "/nix/store/00000000000000000000000000000000-source";
+    let source = format!(
+        r#"builtins.length (builtins.filter (n:
+            builtins.match "^{prefix}($|/(modules|nixos)($|/.*))"
+                "{prefix}/nixos/modules/services/${{toString n}}.nix" != null)
+            (builtins.genList (n: n) 400))"#
+    );
+    assert_eq!(evaluate(&source), Ok(Value::Int(400)));
+}
+
+#[test]
+fn a_pattern_used_again_is_not_compiled_again() {
+    // Compiling this one takes about 64 KiB of the 8 MiB budget. More
+    // patterns than are kept must still give each its own result.
+    let pattern = format!("({}|b)", "a".repeat(1000));
+    let source = format!(
+        r#"builtins.length (builtins.filter (n: builtins.match "{pattern}" "b" == ["b"])
+            (builtins.genList (n: n) 1000))"#
+    );
+    assert_eq!(evaluate(&source), Ok(Value::Int(1000)));
+    let source = r#"builtins.all (n: builtins.match "x(${toString n})" "x${toString n}"
+            == [(toString n)] && builtins.match "x(1)" "x1" == ["1"])
+        (builtins.genList (n: n) 200)"#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn an_abandoned_branch_leaves_no_captures() {
+    for source in [
+        r#"builtins.match "((a)b|(a)c)" "ac" == ["ac" null "a"]"#,
+        r#"builtins.match "(a*)(ab)?(b*)" "aab" == ["aa" null "b"]"#,
+        r#"builtins.match "((a)|(b))*x" "abx" == ["b" "a" "b"]"#,
+        r#"builtins.match "((a)|b)*c" "abd" == null"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
 }
 
 #[test]
@@ -201,8 +250,8 @@ fn ordered_literal_choices_and_final_anchors() {
 
 #[test]
 fn choices_are_metered_even_in_a_single_capture() {
-    let pattern = format!("({}|b)$", "a".repeat(950));
-    let text = "a".repeat(10000);
+    let pattern = format!("({}|b)$", "a*".repeat(400));
+    let text = format!("{}c", "a".repeat(10_000));
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
         Err(Error::Limit)
@@ -239,8 +288,8 @@ fn skipped_and_empty_captures_are_distinct_and_greedy() {
 }
 
 #[test]
-fn optional_captures_charge_the_skip_rows_too() {
-    let pattern = "(a)?".repeat(200);
+fn optional_captures_are_metered_at_every_offset() {
+    let pattern = format!("a*{}b", "(a)?".repeat(200));
     let input = "a".repeat(1600);
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
@@ -281,13 +330,13 @@ fn repeated_final_capture_returns_the_last_iteration_or_null() {
 }
 
 #[test]
-fn repeated_capture_reuses_the_bounded_match_table() {
+fn a_repeated_capture_never_repeats_a_failed_search() {
     let text = "a".repeat(30_000);
     assert_eq!(
         evaluate(&format!(r#"builtins.match "(a)+" "{text}" == ["a"]"#)),
         Ok(Value::Bool(true))
     );
-    let pattern = format!("({}a)+", "a?".repeat(30));
+    let pattern = format!("({}a)+b", "a?".repeat(30));
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
         Err(Error::Limit)
@@ -385,9 +434,8 @@ fn repeated_captures_can_leave_a_suffix_or_another_capture() {
 }
 
 #[test]
-fn repeated_groups_charge_loop_rows_and_require_progress() {
-    // The entry and repeat markers each require a table row.
-    let pattern = "(a)+".repeat(100);
+fn repeated_groups_are_metered_and_require_progress() {
+    let pattern = format!("{}b", "(a)+".repeat(100));
     let input = "a".repeat(1800);
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
@@ -448,9 +496,10 @@ fn exact_counts_are_bounded_before_allocating_the_matching_table() {
             Err(Error::Limit)
         );
     }
-    let subject = "x".repeat(4096);
+    // Even a cheap search keeps a bit for every state at every offset.
+    let subject = "x".repeat(80_000);
     assert_eq!(
-        evaluate(&format!(r#"builtins.match ".{{512}}" "{subject}""#)),
+        evaluate(&format!(r#"builtins.match ".{{1000}}" "{subject}""#)),
         Err(Error::Limit)
     );
 }
@@ -525,8 +574,8 @@ fn end_branch_wins_at_the_end_and_uses_the_second_branch_elsewhere() {
 }
 
 #[test]
-fn end_branch_charges_both_rows_even_when_the_first_would_succeed() {
-    let pattern = format!("x*{}", "($|x)".repeat(200));
+fn end_branches_are_metered_at_every_offset() {
+    let pattern = format!("x*{}y", "($|x)".repeat(200));
     let text = "x".repeat(1600);
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
