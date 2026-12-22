@@ -1790,6 +1790,67 @@ fn nested_parent_follows_is_lazy_as_in_nix_2_36() {
 }
 
 #[test]
+fn an_input_that_follows_its_own_flake_is_lazy_as_in_nix_2_36() {
+    const ROOT: &str = r#"{
+      inputs.dep.url = "github:example/dep";
+      outputs = { self, dep }: {
+        packages.x86_64-linux.default = derivation {
+          name = "${dep.viaStub}-${if dep.same then "same" else "other"}";
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let child = r#"{
+      inputs.stub.follows = "";
+      outputs = { self, stub }: {
+        label = "own";
+        same = stub.narHash == self.narHash;
+        viaStub = stub.label;
+      };
+    }"#;
+    let mid = archive(&[(
+        "flake.nix",
+        r#"{
+      inputs.child.url = "github:example/child";
+      outputs = { self, child }: { inherit (child) same viaStub; };
+    }"#,
+    )]);
+    let run = |child: &str, nested: bool, stub: Value| {
+        let child = archive(&[("flake.nix", child)]);
+        let node = |repo: &str, hash: &str, inputs: Value| {
+            let mut node = github(repo, hash);
+            node["inputs"] = inputs;
+            node
+        };
+        let inputs = json!({ "stub": stub });
+        let (nodes, dep) = if nested {
+            let mid = node("dep", &mid.hash, json!({"child":"child"}));
+            let child = node("child", &child.hash, inputs);
+            (json!({"mid":mid,"child":child}), "mid")
+        } else {
+            (json!({"child":node("dep", &child.hash, inputs)}), "child")
+        };
+        let lock = lock(nodes, json!({ "dep": dep }));
+        let all = [("mid", &mid), ("child", &child)];
+        closure(ROOT, &lock, &all[usize::from(!nested)..], "default")
+    };
+    for (nested, path) in [(false, json!(["dep"])), (true, json!(["dep", "child"]))] {
+        assert_eq!(
+            run(child, nested, path.clone()).unwrap().drv_path,
+            "/nix/store/dkrrsnwxh1fn7fnkikjk24ack7fl15s5-own-same.drv"
+        );
+        let loops = child.replace("\"own\"", "stub.label");
+        let error = run(&loops, nested, path).unwrap_err();
+        assert_eq!(error.root(), &Error::Recursion);
+        // Only an alias can lead back, never a second copy of the node.
+        assert!(run(child, nested, json!("child")).is_err());
+    }
+    // The declaration names the flake itself, not the one around it.
+    assert!(run(child, true, json!(["dep"])).is_err());
+}
+
+#[test]
 fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
     let root = r#"{
       inputs.nixpkgs.url = "github:example/pkgs";
