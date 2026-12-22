@@ -39,6 +39,12 @@ pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 const STORE: &str = "/nix/store/";
 
+/// Attributes that start with `__` but that only nixpkgs' own builder scripts
+/// read, here TeX Live's `build-tex-env.sh`. Nix gives them no meaning and
+/// passes them on like any other. Nix's special attributes start the same
+/// way, so every other such name stays refused.
+const NIXPKGS_ATTRS: [&str; 2] = ["__combine", "__formatsOf"];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -270,6 +276,7 @@ impl Derivation {
                 | "TMP"
                 | "TEMP"
                 | "TEMPDIR" => return Err(Unsupported(key.clone())),
+                key if NIXPKGS_ATTRS.contains(&key) => (),
                 _ if key.starts_with("__") => return Err(Unsupported(key.clone())),
                 _ => (),
             }

@@ -128,6 +128,7 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     for falsy in [
         json!({"requiredSystemFeatures": [], "passAsFile": null, "__darwinAllowLocalNetworking": false}),
         json!({"__noChroot": false}),
+        json!({"__combine": true, "__formatsOf": "pdftex"}),
         json!({"exportReferencesGraph": {}, "unsafeDiscardReferences": {}, "impureEnvVars": []}),
         json!({"name": "out", "system": "x86_64-linux", "outputs": ["out"]}),
         // Without effect under structured attributes, as in Nix.
@@ -149,6 +150,7 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         (json!({"impureEnvVars": ["HOME"]}), true),
         (json!({"outputHash": "sha256-x"}), true),
         (json!({"__noChroot": true}), true),
+        (json!({"__combined": true}), true),
         (json!({"__impureHostDeps": ["/bin/sh"]}), true),
         // The declared outputs must be the derivation's.
         (json!({"outputs": ["out", "dev"]}), false),
