@@ -1752,7 +1752,8 @@ fn recipe(
 /// tree instead of any `.gitattributes`, which leaves every file as committed.
 const FETCHGIT_WITHOUT_ATTRIBUTES: &str = "\
 export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false";
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+";
 
 /// Reviewed `pkgs/build-support/fetchgit/builder.sh` scripts of nixpkgs, by
 /// their store base names, which fix their contents.
@@ -1869,7 +1870,7 @@ fn fetchgit_recipe(
     }
     let attributes = match string("preFetch")? {
         "" => true,
-        script if !fetch_submodules && script.trim() == FETCHGIT_WITHOUT_ATTRIBUTES => false,
+        FETCHGIT_WITHOUT_ATTRIBUTES if !fetch_submodules => false,
         _ => return Err("preFetch is unsupported".into()),
     };
     if !string("postFetch")?.is_empty() {

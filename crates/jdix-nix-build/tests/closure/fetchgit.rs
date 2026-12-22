@@ -558,6 +558,12 @@ fn rejects_unsupported_fetchgit_options_while_planning() {
         ("preFetch", |d| {
             d["structuredAttrs"]["preFetch"] = json!("echo pre")
         }),
+        // A shell takes a no-break space as part of the value.
+        ("preFetch", |d| {
+            d["structuredAttrs"]["fetchSubmodules"] = json!(false);
+            let script = WITHOUT_ATTRIBUTES.trim_end();
+            d["structuredAttrs"]["preFetch"] = json!(format!("{script}\u{a0}\n"));
+        }),
         ("preFetch", |d| {
             d["structuredAttrs"]["fetchSubmodules"] = json!(false);
             d["structuredAttrs"]["preFetch"] = json!(format!("{WITHOUT_ATTRIBUTES}echo pre\n"));
