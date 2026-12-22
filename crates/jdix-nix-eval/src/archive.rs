@@ -80,8 +80,8 @@ pub enum ClosureProfile {
     #[default]
     Standard,
     /// For large nixpkgs workloads, allow 6,144 files, 7,168 lookup paths,
-    /// 1 MiB per TOML document,
-    /// 40 MiB of ordinary source, 3,670,016 tokens, depth 8,192, 8 MiB per
+    /// 2 MiB and 524,288 tokens per TOML document, 40 MiB of ordinary
+    /// source, 3,670,016 tokens, depth 8,192, 8 MiB per
     /// ordinary JSON document and 3,072 times the basic work budget (capped
     /// at `usize::MAX`). The scoped worker has a 64 MiB stack in release
     /// builds (256 MiB with debug assertions). Large
@@ -120,8 +120,12 @@ impl ClosureProfile {
                 bytes: 40 << 20,
                 tokens: 7 << 19,
                 // A Rust channel manifest that atuin's toolchain reads has
-                // 898,637 bytes and 180,158 tokens.
-                toml_bytes: 1 << 20,
+                // 898,637 bytes and 180,158 tokens. nixpkgs' catalog of Typst
+                // packages at 9215894a has 1,725,971 bytes and 267,830 tokens,
+                // and its tree takes 9 MiB. The densest document measured,
+                // a list of inline tables, takes 95 MiB and 0.1 seconds. The
+                // work budget charges every parse, so it bounds the total.
+                toml_bytes: 2 << 20,
                 // The flox crate2nix shell needs 20.7 billion units and
                 // 2.3 GiB of peak RSS. dune's packages need 18.3 billion.
                 work: eval::WORK_BUDGET.saturating_mul(3072),
@@ -237,12 +241,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_nixpkgs_closure_profile_reads_megabyte_toml_documents() {
+    fn only_the_nixpkgs_closure_profile_reads_two_megabyte_toml_documents() {
         for (limits, bytes) in [
             (ArchiveProfile::Standard.limits(), eval::DEFAULT_TOML_BYTES),
             (ArchiveProfile::Nixpkgs.limits(), 512 * 1024),
             (ClosureProfile::Standard.limits(), 512 * 1024),
-            (ClosureProfile::Nixpkgs.limits(), 1 << 20),
+            (ClosureProfile::Nixpkgs.limits(), 2 << 20),
         ] {
             assert_eq!(limits.toml_bytes, bytes);
         }

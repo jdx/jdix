@@ -248,6 +248,37 @@ fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
 }
 
 #[test]
+fn nixpkgs_profile_decodes_large_toml_catalogs_with_a_token_bound() {
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = (builtins.fromTOML (builtins.readFile ./catalog.toml)).name;
+            system = "x86_64-linux";
+            builder = "/never";
+        };
+    }; }"#;
+    let evaluate = |text: &str, profile| {
+        profiled(
+            &archive(&[("flake.nix", flake), ("catalog.toml", text)]),
+            profile,
+        )
+    };
+    // The first line has six tokens. A comment is one token, and so is
+    // each newline.
+    let head = "name = \"example\"\n";
+    let long = format!("{head}#{}", "x".repeat((2 << 20) - head.len() - 1));
+    let dense = format!("{head}{}", "\n".repeat((512 << 10) - 6));
+    for (mut text, last) in [(long, 'x'), (dense, '\n')] {
+        let standard = evaluate(&text, ClosureProfile::Standard).unwrap_err();
+        assert_eq!(standard.root(), &Error::Limit);
+        let plan = evaluate(&text, ClosureProfile::Nixpkgs).unwrap();
+        assert_eq!(names(&plan), ["example"]);
+        text.push(last);
+        let over = evaluate(&text, ClosureProfile::Nixpkgs).unwrap_err();
+        assert_eq!(over.root(), &Error::Limit);
+    }
+}
+
+#[test]
 fn nixpkgs_profile_still_indexes_large_catalogs_outside_the_ordinary_byte_budget() {
     let flake = r#"{ outputs = { self }: {
         packages.x86_64-linux.default = derivation {
