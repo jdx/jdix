@@ -85,8 +85,17 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original/release-26.05?dir=flakes/library",
         "github:sample/original/pull/41/merge?dir=flakes/library",
         "github:sample/original?ref=pull/41/head",
+        "github:sample/original/refs/pull/41/head",
+        "github:sample/original?ref=refs/pull/41/merge",
+        "github:sample/original/user/topic?dir=flakes/library",
+        "github:sample/original?ref=user/topic",
         "github:sample/original/0123456789abcdef",
         "github:sample/original?ref=0123456789abcdef",
+        "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567",
+        "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library",
+        "github:sample/original?dir=flakes/library&ref=0123456789abcdef0123456789abcdef01234567",
+        "github:sample/original?ref=0123456&dir=flakes/library",
+        "github:sample/original?dir=flakes/library&ref=0123456789abcdef",
         "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?dir=flakes/library",
         "github://github.com/sample/original/release-26.05",
@@ -110,6 +119,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "flake:nixpkgs/some-branch/0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original/nixos-26.05",
         "gitlab:sample/original?ref=nixos-26.05",
+        "gitlab:sample/original/deadbeef",
+        "gitlab:sample/original?ref=deadbeef",
         "gitlab:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original?dir=flakes/library",
         "gitlab:sample/original?host=gitlab.example.org",
@@ -119,6 +130,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "gitlab:sample/original?dir=flakes/library&host=gitlab.example.org",
         "gitlab:sample/original?ref=main&host=gitlab.example.org",
         "gitlab:sample/original/main?host=gitlab.example.org&dir=flakes/library",
+        "gitlab:sample/original/deadbeef?host=gitlab.example.org",
+        "gitlab:sample/original?ref=deadbeef&host=gitlab.example.org",
+        "gitlab:sample/original?host=gitlab.example.org&ref=deadbeef",
+        "gitlab:sample/original/deadbeef?host=gitlab.example.org&dir=flakes/library",
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
@@ -174,6 +189,42 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         assert!(
             matches!(check(&helpers, &child), Err(Error::Inputs(_))),
             "{child}"
+        );
+    }
+    for query in [
+        "ref=0123456789abcdef0123456789abcdef01234567&ref=main",
+        "ref=0123456789abcdef0123456789abcdef01234567&dir=../library",
+        "ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library&dir=flakes/library",
+        "dir=flakes/library&ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library",
+        "rev=0123456789abcdef0123456789abcdef01234567&ref=main",
+        "ref=012345&dir=flakes/library",
+        "ref=ABCDEF0&dir=flakes/library",
+        "ref=0123456&dir=../library",
+        "ref=0123456&ref=0123456&dir=flakes/library",
+        "rev=0123456&dir=flakes/library",
+    ] {
+        let child = consumer.replace("sample/original", &format!("sample/original?{query}"));
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{query}"
+        );
+    }
+    // An abbreviated GitLab commit has at least eight lower-case digits.
+    for tail in [
+        "/deadbee?host=gitlab.example.org",
+        "/DEADBEEF?host=gitlab.example.org",
+        "/deadbeef?host=gitlab.example.org&ref=main",
+        "/deadbeef?host=gitlab.example.org/x",
+        "?ref=deadbee&host=gitlab.example.org",
+        "?rev=deadbeef&host=gitlab.example.org",
+    ] {
+        let child = consumer.replace(
+            "github:sample/original",
+            &format!("gitlab:sample/original{tail}"),
+        );
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{tail}"
         );
     }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
@@ -359,7 +410,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "?rev=".into(),
         "?rev=main".into(),
         "?ref=HEAD".into(),
-        "?ref=deadbeef".into(),
+        "?ref=deadbee".into(),
+        "?ref=DEADBEEF".into(),
         "?ref=a..b".into(),
         "?ref=main/extra".into(),
         "?tag=main".into(),
@@ -488,7 +540,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "github:sample/original",
             "gitlab:sample/original/pull/1/head",
         ),
-        consumer.replace("github:sample/original", "github:sample/original/ref/extra"),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/ref//extra",
+        ),
         consumer.replace(
             "github:sample/original",
             "gitlab:sample/original/nixos-26.05/extra",
