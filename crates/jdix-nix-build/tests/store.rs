@@ -71,7 +71,7 @@ fn inputs(objects: &Path, shell: &[u8]) -> StoreInputs {
     fs::create_dir_all(busybox.join("bin")).unwrap();
     fs::write(busybox.join("bin/sh"), shell).unwrap();
     fs::set_permissions(busybox.join("bin/sh"), fs::Permissions::from_mode(0o555)).unwrap();
-    for applet in ["mkdir", "ln", "chmod", "id", "hostname"] {
+    for applet in ["mkdir", "ln", "chmod", "id", "hostname", "uname"] {
         symlink("sh", busybox.join("bin").join(applet)).unwrap();
     }
     let builder = name(BUILDER).join("file");
@@ -284,6 +284,89 @@ fn builds_at_store_paths_detects_references_and_relocates() {
         other => panic!("expected a reference error, got {other:?}"),
     }
     assert_eq!(builds.read_dir().unwrap().count(), before);
+}
+
+fn for_system(system: &str) -> Vec<u8> {
+    let mut job = document(None);
+    let drv = &mut job["derivations"][DRV];
+    drv["system"] = json!(system);
+    drv["env"]["system"] = json!(system);
+    drv["builder"] = json!(format!("{BUSYBOX}/bin/sh"));
+    drv["env"]["builder"] = drv["builder"].clone();
+    drv["args"] = json!([
+        "-c",
+        format!(
+            "{BUSYBOX}/bin/uname -m > $out; while read -r x; do echo $x; done \
+             < /proc/self/personality >> $out"
+        )
+    ]);
+    serde_json::to_vec(&job).unwrap()
+}
+
+#[test]
+fn only_x86_64_linux_also_builds_for_i686_linux() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let inputs = inputs(&root.join("objects"), b"not executed");
+    let plan = |system: &str| {
+        let doc: Value = serde_json::from_slice(&for_system(system)).unwrap();
+        let runtime = jdix_nix_runtime::DerivationPlan {
+            drv_path: format!("/nix/store/{DRV}"),
+            outputs: BTreeMap::from([("out".into(), OUT.into())]),
+            derivation: doc["derivations"][DRV].clone(),
+        };
+        StorePlan::from_runtime(&runtime, &root, &inputs).map(|plan| plan.recipe_id().to_owned())
+    };
+    let host = format!("{}-linux", std::env::consts::ARCH);
+    let native = plan(&host).unwrap();
+    if cfg!(target_arch = "x86_64") {
+        // The same recipe for the other system is another build.
+        assert_ne!(plan("i686-linux").unwrap(), native);
+    }
+    for system in [
+        "i486-linux",
+        "i586-linux",
+        "armv7l-linux",
+        "x86_64-darwin",
+        "i686-darwin",
+        "aarch64-linux",
+        "x86_64-linux",
+        "i686-linux",
+    ] {
+        if system == host || (host == "x86_64-linux" && system == "i686-linux") {
+            continue;
+        }
+        let error = plan(system).unwrap_err().to_string();
+        assert!(error.ends_with(&format!("system {system}")), "{error}");
+    }
+}
+
+/// Recorded from Nix 2.36.0 on x86_64-linux: a builder for i686-linux sees an
+/// i686 machine and the 32-bit personality, one for x86_64-linux neither.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires Linux Bubblewrap, util-linux and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn builders_see_the_machine_of_their_system() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    for (system, expected) in [
+        ("x86_64-linux", "x86_64\n00000000\n"),
+        ("i686-linux", "i686\n00000008\n"),
+    ] {
+        let outputs = BuildGraph::from_json(&for_system(system), DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+            .unwrap();
+        let text = fs::read_to_string(&outputs["out"].object.path).unwrap();
+        assert_eq!(text, expected, "{system}");
+    }
 }
 
 /// `cp -r` of a store path leaves an output its owner can't write to, and
