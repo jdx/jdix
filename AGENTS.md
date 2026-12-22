@@ -15,6 +15,8 @@ Keep changes focused and testable. No external PRs.
 - Each provider handles its own version semantics and solves an entire explicit group.
   Honor explicit selections and compatible locks. An unsupported package can be
   skipped. A failed verification, network request or locked install must fail closed.
+  A failed download of a locked flake input stops evaluation only if that input is
+  needed. A hash mismatch always stops it.
 - Keep upstream identities separate from local transformed outputs. Use full hashes
   and immutable source identities. No credentials or machine-local paths in locks.
   Never collect system packages or modify a user's profiles during private installs.

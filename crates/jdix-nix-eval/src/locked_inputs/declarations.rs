@@ -1006,7 +1006,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Sourcehut => "sourcehut",
         Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
-        Forge::GithubFile | Forge::EmptyFile => {
+        Forge::GithubFile | Forge::EmptyFile | Forge::File => {
             return super::file::declaration(id, source, original);
         }
         Forge::CachedPath => return Ok("nixpkgs".into()),

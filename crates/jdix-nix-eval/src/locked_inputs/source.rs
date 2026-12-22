@@ -25,6 +25,8 @@ pub enum Forge {
     CachedPath,
     /// A raw, non-flake JSON file on GitHub.
     GithubFile,
+    /// A non-flake file at any other HTTPS URL. The NAR hash alone pins it.
+    File,
     /// The null device as a non-flake file, always empty. Never open it.
     EmptyFile,
 }
@@ -32,7 +34,7 @@ pub enum Forge {
 impl Forge {
     /// Whether the source is one regular file rather than a tree.
     pub fn is_file(self) -> bool {
-        matches!(self, Self::GithubFile | Self::EmptyFile)
+        matches!(self, Self::GithubFile | Self::File | Self::EmptyFile)
     }
 
     pub(super) fn valid_owner(self, owner: &str) -> bool {
@@ -51,6 +53,7 @@ impl Forge {
             | Self::Tarball
             | Self::CachedPath
             | Self::GithubFile
+            | Self::File
             | Self::EmptyFile => false, // Release paths have their own grammar.
         }
     }
@@ -83,13 +86,14 @@ pub struct Source {
     /// organization, without the query Nix may add. For a cached
     /// store path, the logical store identity. Never open this path.
     /// For raw GitHub files, the exact URL path after the owner.
+    /// For [Forge::File], the literal URL from the lock.
     /// For the null device, the literal `file:` URL from the lock.
     /// For [Forge::Tarball], the literal URL from the lock.
     /// For [Forge::Git], the repository URL from the lock, without a `?dir=`
     /// that repeats `dir`.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
-    /// for raw files, cached paths and tarballs without a revision.
+    /// for files, cached paths and tarballs without a revision.
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
