@@ -233,6 +233,12 @@ impl<'a> Bundle<'a> {
     }
 
     pub(crate) fn load(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr)> {
+        self.load_sized(tree, path)
+            .map(|(name, expr, _)| (name, expr))
+    }
+
+    /// Like `load`, with the length of the module's source text.
+    pub(crate) fn load_sized(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr, usize)> {
         #[cfg(feature = "verified-sources")]
         if let Some(local) = &self.local {
             if tree != ROOT_TREE {
@@ -245,7 +251,8 @@ impl<'a> Bundle<'a> {
             let (name, source) = archive.get(tree, path, true)?;
             // Positions name the file by its logical store path.
             let file = format!("{}/{name}", archive.root(tree)?);
-            return Ok((name, source.parse(tree, name, &file, &self.state)?));
+            let expr = source.parse(tree, name, &file, &self.state)?;
+            return Ok((name, expr, source.bytes.len()));
         }
         let index = self.trees.get(tree.0).ok_or(Error::InvalidSourcePath)?;
         let default;
@@ -261,7 +268,8 @@ impl<'a> Bundle<'a> {
             .files
             .get_key_value(path)
             .ok_or_else(|| Error::MissingSource(path.to_owned()))?;
-        Ok((name, source.parse(tree, name, name, &self.state)?))
+        let expr = source.parse(tree, name, name, &self.state)?;
+        Ok((name, expr, source.bytes.len()))
     }
 }
 
@@ -500,6 +508,16 @@ impl SourcePath {
             prefix_len: 0,
             tail,
         })
+    }
+
+    /// The module file that `origin` names.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn module(origin: Rc<Origin>) -> Self {
+        Self {
+            prefix_len: origin.path.len(),
+            importer: origin,
+            tail: String::new(),
+        }
     }
 
     pub(crate) fn target_len(&self) -> usize {
