@@ -57,7 +57,9 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "(ab){2}",
         "a{2}{2}",
         "a{2}+",
-        "a**",
+        "a{2}?",
+        "a$*?",
+        "(a*)*?",
         "a$*",
         "a$+",
         "a$?",
@@ -65,10 +67,6 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "(a?)*",
         "(a*b?)+",
         "()*",
-        "(ab)**",
-        "(ab)??",
-        "(ab)?+",
-        "a*?",
         "?",
         "(ab",
         "ab)",
@@ -97,6 +95,27 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
     for source in [
         r#"builtins.match "λ" "λ" == []"#,
         r#"builtins.match "(λ+)" "λλ" == null"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn stacked_quantifiers_reduce_to_one_and_stay_greedy() {
+    // Offline Nix 2.36.0. `*?` and `+?` are optional repetitions, not lazy
+    // ones, so the first capture takes all it can and `+?` matches nothing.
+    for source in [
+        r#"builtins.match ".*<V>(.*?)</V>.*" "a<V>1</V>b</V>" == ["1</V>b"]"#,
+        r#"builtins.match "(.*?)(a+?)b" "aab" == ["aa" ""]"#,
+        r#"builtins.match "(a+?)" "" == [""]"#,
+        r#"builtins.match "(a)+?" "aa" == ["a"]"#,
+        r#"builtins.match "(ab)??" "ab" == ["ab"]"#,
+        r#"builtins.match "(ab)??" "abab" == null"#,
+        r#"builtins.match "(ab)?+" "abab" == ["ab"]"#,
+        r#"builtins.match "(ab)**" "" == [null]"#,
+        r#"builtins.match "a++" "" == null"#,
+        r#"builtins.match "a++" "aa" == []"#,
+        r#"builtins.match "a*??" "aa" == []"#,
     ] {
         assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
     }
