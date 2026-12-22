@@ -118,6 +118,8 @@ struct Word {
     len: usize,
     /// Whether the last byte is an unquoted `=`, which an array can follow.
     assigns: bool,
+    /// Whether the word is the target of a redirection.
+    target: bool,
     /// The first bytes after the last `/`, to recognize a program.
     name: [u8; 4],
     name_len: usize,
@@ -131,6 +133,7 @@ impl Word {
         head: [0; 4],
         len: 0,
         assigns: false,
+        target: false,
         name: [0; 4],
         name_len: 0,
     };
@@ -138,7 +141,7 @@ impl Word {
     /// Whether the word names a program that runs patterns.
     fn edits(&self) -> bool {
         let name = self.name.get(..self.name_len);
-        matches!(name, Some(b"sed" | b"gsed" | b"perl"))
+        !self.target && matches!(name, Some(b"sed" | b"gsed" | b"perl"))
     }
 
     fn is(&self, text: &[u8]) -> bool {
@@ -237,6 +240,9 @@ enum Pending {
     Heredoc,
     /// `>`
     Output,
+    /// `&` after a command with or without `sed` or `perl`, which a `>` can
+    /// turn into the redirection `&>`.
+    Background(bool),
     /// A `(` after a word, which only a function definition allows.
     Function,
     Comment,
@@ -246,6 +252,8 @@ struct Scanner {
     at: usize,
     /// The interpreter line, until it ends.
     line: Option<Vec<u8>>,
+    /// Whether that line names `bash`.
+    bash: bool,
     /// The script itself and what is open in it.
     stack: Vec<Context>,
     /// The words that hold the open substitutions, with `edits`.
@@ -261,6 +269,7 @@ impl Scanner {
         Self {
             at: 0,
             line: Some(Vec::new()),
+            bash: false,
             stack: vec![Context::Commands(0)],
             outer: Vec::new(),
             word: Word::NEW,
@@ -283,15 +292,14 @@ impl Scanner {
                     Ok(None)
                 };
             }
-            if !is_shell(line) {
-                return Err(Unsure);
-            }
+            self.bash = shell(line).ok_or(Unsure)? == b"bash";
             self.line = None;
             return Ok(None);
         }
         let context = self.context();
         let commands = matches!(context, Context::Commands(_));
-        match std::mem::replace(&mut self.pending, Pending::None) {
+        let pending = std::mem::replace(&mut self.pending, Pending::None);
+        match pending {
             // The shell drops an escaped newline, but the file has it, so a
             // pattern that it splits has no one place to rename.
             Pending::Escape if byte == b'\n' => {
@@ -309,6 +317,9 @@ impl Scanner {
                 return Ok(None);
             }
             Pending::None | Pending::Comment => {}
+            // Other shells run the command in the background, and what
+            // follows is another one.
+            Pending::Background(edits) => self.edits = edits && byte == b'>' && self.bash,
             // An escaped newline can hide the rest of an operator.
             _ if byte == b'\\' => return Err(Unsure),
             Pending::Dollar => match byte {
@@ -344,6 +355,9 @@ impl Scanner {
                 self.pending = Pending::Heredoc;
                 return Ok(None);
             }
+            // These end no command: `>&`, `<&` and `>|`.
+            Pending::Input | Pending::Output if byte == b'&' => return Ok(None),
+            Pending::Output if byte == b'|' => return Ok(None),
             Pending::Input | Pending::Output if byte == b'(' => {
                 self.word.other();
                 self.substitution()?;
@@ -399,7 +413,10 @@ impl Scanner {
     fn finish(&mut self) -> Found {
         if self.line.is_some()
             || !matches!(self.stack[..], [Context::Commands(_)])
-            || !matches!(self.pending, Pending::None | Pending::Comment)
+            || !matches!(
+                self.pending,
+                Pending::None | Pending::Comment | Pending::Background(_)
+            )
         {
             return Err(Unsure);
         }
@@ -413,16 +430,21 @@ impl Scanner {
             b' ' | b'\t' => return self.end_word(),
             b'\n' | b';' | b'&' | b'|' => {
                 let found = self.end_word();
+                if byte == b'&' {
+                    self.pending = Pending::Background(self.edits);
+                }
                 self.edits = false;
                 return found;
             }
-            b'<' => {
-                self.pending = Pending::Input;
-                return self.end_word();
-            }
-            b'>' => {
-                self.pending = Pending::Output;
-                return self.end_word();
+            b'<' | b'>' => {
+                let found = self.end_word();
+                self.word.target = true;
+                self.pending = if byte == b'<' {
+                    Pending::Input
+                } else {
+                    Pending::Output
+                };
+                return found;
             }
             b'(' if self.word.started && !self.word.assigns => {
                 self.pending = Pending::Function;
@@ -495,8 +517,10 @@ impl Scanner {
             return Err(Unsure);
         }
         // Elsewhere the same string is data, such as an operand of a test.
-        let edits = self.edits;
+        let edits = self.edits && !word.target;
         self.edits |= word.edits();
+        // Blanks can come before the target of a redirection.
+        self.word.target = word.target && !word.started;
         Ok(match (word.path, word.pattern) {
             (Path::Part { start, len }, _) if len == DIRECTORY.len() => Some(start),
             (_, Pattern::Closed(start)) if edits => Some(start),
@@ -553,12 +577,10 @@ impl Scanner {
     }
 }
 
-/// Whether an interpreter line names a shell whose quoting the scan knows.
-fn is_shell(line: &[u8]) -> bool {
-    let Some(command) = line.strip_prefix(b"#!") else {
-        return false;
-    };
-    let mut words = command
+/// The shell that an interpreter line names, if the scan knows its quoting.
+fn shell(line: &[u8]) -> Option<&[u8]> {
+    let mut words = line
+        .strip_prefix(b"#!")?
         .split(|b| matches!(b, b' ' | b'\t'))
         .filter(|word| !word.is_empty())
         .map(|word| word.rsplit(|&b| b == b'/').next().unwrap_or_default());
@@ -566,5 +588,5 @@ fn is_shell(line: &[u8]) -> bool {
     if program == Some(b"env") {
         program = words.next();
     }
-    matches!(program, Some(b"sh" | b"bash" | b"dash"))
+    program.filter(|name| matches!(*name, b"sh" | b"bash" | b"dash"))
 }

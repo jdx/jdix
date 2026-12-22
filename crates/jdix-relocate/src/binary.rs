@@ -21,7 +21,7 @@ use std::path::Path;
 /// be signed before publication.
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
-    rewrite_file(bytes, paths, report, || Ok(None))
+    Ok(rewrite_file(bytes, paths, report, || Ok(None))?.sign)
 }
 
 /// Rewrite one file read whole, then record the relocated hash of a checked
@@ -35,10 +35,10 @@ pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
     report: &mut Report,
-    python_source: impl Fn() -> io::Result<Option<Vec<u8>>>,
-) -> io::Result<bool> {
+    python_source: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
+) -> io::Result<Rewritten> {
     let archive = archive_in(bytes)?;
-    let Rewritten { mut changed, sign } = if paths.renames_store() {
+    let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
     } else {
         relocate(bytes, paths, report)?
@@ -48,45 +48,36 @@ pub(crate) fn rewrite_file(
         && python_source_hash(bytes, &source, paths)?
     {
         report.python_source_hashes_changed += 1;
-        changed = true;
-    } else if paths.renames_store()
-        && unchecked_python_bytecode(bytes)
-        && memmem::find(bytes, crate::shell::DIRECTORY).is_some()
-        && let Some(mut source) = python_source()?
-        && is_script(&source)
-        && paths.rename_words(&mut source)
-    {
-        // CPython would load the old constant next to the renamed source.
-        // A cache that records its source's time needs no such check: the
-        // renamed source is a new file, so the cache is stale.
-        return Err(unsupported(
-            "unchecked CPython bytecode of a shell script that names the store directory",
-        ));
+        rewritten.changed = true;
     }
-    if let (true, Some(kind)) = (changed, archive) {
+    if let (true, Some(kind)) = (rewritten.changed, archive) {
         return Err(stale_archive(kind));
     }
-    Ok(sign)
+    Ok(rewritten)
 }
 
 /// What a rewrite did to a file.
 #[derive(Clone, Copy, Default)]
-struct Rewritten {
+pub(crate) struct Rewritten {
     changed: bool,
     /// The file is a changed Mach-O image, to be signed before publication.
-    sign: bool,
+    pub(crate) sign: bool,
+    /// The file is a shell script with renamed words, to be written with the
+    /// modification time [RENAMED_MTIME].
+    pub(crate) words: bool,
 }
 
 impl Rewritten {
     const UNCHANGED: Self = Self {
         changed: false,
         sign: false,
+        words: false,
     };
 
     fn changed(changed: bool) -> Self {
         Self {
             changed,
-            sign: false,
+            ..Self::UNCHANGED
         }
     }
 }
@@ -189,6 +180,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         return Ok(Rewritten {
             changed: true,
             sign: true,
+            words: false,
         });
     } else if text {
         report.text_files_changed += 1;
@@ -360,7 +352,8 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     {
         return Ok(rewritten);
     }
-    if !(rename_text(bytes, paths)? | walked) {
+    let (renamed, words) = rename_text(bytes, paths)?;
+    if !renamed && !walked {
         return Ok(Rewritten::UNCHANGED);
     }
     if is_macho(bytes) {
@@ -368,6 +361,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         return Ok(Rewritten {
             changed: true,
             sign: true,
+            words: false,
         });
     }
     count_renamed(
@@ -375,14 +369,26 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
         report,
     )?;
-    Ok(Rewritten::changed(true))
+    Ok(Rewritten {
+        changed: true,
+        sign: false,
+        words,
+    })
 }
 
 /// Rename the references in a file, and the words of a shell script that name
-/// the store directory. Returns whether anything changed.
-fn rename_text(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
+/// the store directory. Returns whether anything changed, and whether words
+/// did.
+fn rename_text(bytes: &mut [u8], paths: &Paths) -> io::Result<(bool, bool)> {
     let changed = paths.rewrite(bytes)?;
-    Ok(is_script(bytes) && paths.rename_words(bytes) || changed)
+    let words = rename_script(bytes, paths);
+    Ok((changed || words, words))
+}
+
+/// Rename the words of a shell script that name the store directory. Returns
+/// whether anything changed.
+pub(crate) fn rename_script(bytes: &mut [u8], paths: &Paths) -> bool {
+    is_script(bytes) && paths.rename_words(bytes)
 }
 
 /// Whether `bytes` is text that starts with an interpreter line.
@@ -485,10 +491,43 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
     python_bytecode(bytes) && word(bytes, 4) == 3
 }
 
-/// Whether `bytes` is hash-based CPython bytecode that is loaded without
-/// reading its source.
-fn unchecked_python_bytecode(bytes: &[u8]) -> bool {
-    python_bytecode(bytes) && word(bytes, 4) == 1
+/// The modification time of a shell script with renamed words, in seconds.
+/// The rename keeps the length, so CPython would take the timestamp cache of
+/// such a source as valid if the times were equal too, and load the old
+/// constants. Every file in a Nix store has the time 1, and so have the
+/// sources that its caches record. A cache that records this time instead is
+/// refused, see [trusted_python_bytecode].
+pub(crate) const RENAMED_MTIME: u32 = 2;
+
+/// Whether CPython would load `bytes`, a cache, next to a source written with
+/// [RENAMED_MTIME]: it is hash-based and unchecked, or records that time.
+/// Unlike [python_bytecode], this knows the header of every version that
+/// reads `__pycache__`. Before 3.7 (PEP 552) it had no flags.
+fn trusted_python_bytecode(bytes: &[u8]) -> bool {
+    if bytes.len() <= 16 || bytes[2..4] != *b"\r\n" {
+        return false;
+    }
+    match u16::from_le_bytes([bytes[0], bytes[1]]) {
+        3000..3392 => word(bytes, 4) == RENAMED_MTIME,
+        _ => match word(bytes, 4) {
+            0 => word(bytes, 8) == RENAMED_MTIME,
+            // No flags, but the time in an old version of PyPy.
+            flags => flags == 1 || flags == RENAMED_MTIME,
+        },
+    }
+}
+
+/// Whether the relocated cache `bytes` still names the store directory and
+/// CPython would load it next to a source with renamed words.
+pub(crate) fn keeps_directory(bytes: &[u8]) -> bool {
+    trusted_python_bytecode(bytes) && memmem::find(bytes, crate::shell::DIRECTORY).is_some()
+}
+
+/// [keeps_directory] for the unrelocated cache `bytes`. The copy reports why
+/// it cannot relocate one.
+pub(crate) fn will_keep_directory(bytes: &mut [u8], paths: &Paths) -> bool {
+    trusted_python_bytecode(bytes)
+        && (rename_store(bytes, paths, &mut Report::default()).is_err() || keeps_directory(bytes))
 }
 
 /// A checked hash-based file records its source's hash, and CPython
@@ -510,7 +549,7 @@ fn python_source_hash(bytes: &mut [u8], source: &[u8], paths: &Paths) -> io::Res
         return Ok(false);
     }
     let mut relocated = source.to_vec();
-    if !paths.rewrite(&mut relocated)? || is_script(source) && paths.rename_words(&mut relocated) {
+    if !paths.rewrite(&mut relocated)? || rename_script(&mut relocated, paths) {
         return Ok(false);
     }
     bytes[8..16].copy_from_slice(&python::source_hash(magic, &relocated));

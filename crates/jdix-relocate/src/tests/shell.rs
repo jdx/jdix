@@ -4,6 +4,7 @@ use super::store::{LIB, TOOL, sources, store_dir};
 use super::{checked_pyc, fs};
 use crate::{relocate_store, restore_store};
 use std::io::ErrorKind;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 const HEAD: &str = "#! /bin/sh -e\n";
@@ -151,6 +152,55 @@ fn patterns_that_no_program_runs_stay() {
             "sed $(echo x) 's|^@/||'",
         ],
     );
+}
+
+/// The `&` and `|` of a redirection end no command, and its target is no
+/// program.
+#[test]
+fn redirections_keep_the_program() {
+    check(
+        HEAD,
+        &[
+            "sed 2>&1 's|^@/||'",
+            "sed >&2 's|^@/||' <&3 's|^@/||'",
+            "sed 2>&- 's|^@/||' <&- 's|^@/||'",
+            "sed >|x 's|^@/||' >| x 's|^@/||'",
+            "sed <>x 's|^@/||' >>x 's|^@/||' <<<x 's|^@/||'",
+            "sed >&$fd 's|^@/||'",
+            "2>&1 sed 's|^@/||'",
+            ">x sed 's|^@/||'",
+            "sed > >(cat) 's|^@/||' < <(ls) 's|^@/||'",
+            "echo $(sed 2>&1 's|^@/||')",
+        ],
+    );
+    check(
+        HEAD,
+        &[
+            "sed p |& tee 's|^/nix/store/||'",
+            "sed p 2>&1 | tee 's|^/nix/store/||'",
+            "sed p 2>&1; tee 's|^/nix/store/||'",
+            "sed p 2>&1 & tee 's|^/nix/store/||'",
+            "sed p 2>&1 && tee 's|^/nix/store/||'",
+            "sed p & tee 's|^/nix/store/||'",
+            "sed p &\\\n tee 's|^/nix/store/||'",
+            "sed p && >x tee 's|^/nix/store/||'",
+            "sed p & >x tee 's|^/nix/store/||'",
+            // A target of a redirection.
+            "echo >sed 's|^/nix/store/||' > sed 's|^/nix/store/||'",
+            "echo >&sed 's|^/nix/store/||' >| x/sed 's|^/nix/store/||'",
+            "cat <sed 's|^/nix/store/||' <<<sed 's|^/nix/store/||'",
+            "sed >'s|^/nix/store/||' p",
+            "ls @ &",
+        ],
+    );
+    // Only bash reads `&>` as one operator.
+    let line = |store| format!("sed p &>x 's|^{store}/||'");
+    let more = |store| format!("sed p &>>x 's|^{store}/||' 2>&1 's|^{store}/||'");
+    check("#!/bin/bash\n", &[&line("@"), &more("@")]);
+    for head in ["#!/bin/dash\n", "#!/bin/sh\n"] {
+        check(head, &[&line("/nix/store"), &more("/nix/store")]);
+    }
+    check("#!/bin/bash\n", &["echo &>sed 's|^/nix/store/||'"]);
 }
 
 /// Other paths, some of which a neighbouring character alone does not tell
@@ -331,53 +381,244 @@ fn renamed_words_leave_a_checked_cache_stale() {
     }
 }
 
-/// CPython loads an unchecked cache whatever its source holds, so one that
-/// would keep the old constant of a renamed source is refused.
+/// The start of a Python file that is also a shell script.
+const POLYGLOT: &str = "#!/bin/sh\n\"\"\":\"\nexec python3 \"$0\" \"$@\"\n\":\"\"\"\n";
+const CACHE: &str = "__pycache__/x.cpython-312.pyc";
+
+/// A cache of `source` with the constant `constant` and this header.
+fn cache_with(source: &str, constant: &str, flags: u32, mtime: u32) -> Vec<u8> {
+    let mut pyc = checked_pyc(source.as_bytes());
+    pyc[4..8].copy_from_slice(&flags.to_le_bytes());
+    if flags & 1 == 0 {
+        pyc[8..12].copy_from_slice(&mtime.to_le_bytes());
+        pyc[12..16].copy_from_slice(&(source.len() as u32).to_le_bytes());
+    }
+    // The first constant, `n`.
+    let at = pyc.windows(3).position(|w| w == b"z\x01n").unwrap();
+    let string = [&[b'z', constant.len() as u8], constant.as_bytes()].concat();
+    pyc.splice(at..at + 3, string);
+    pyc
+}
+
+fn set_mtime(file: &Path, seconds: u64) {
+    let file = fs::File::options().write(true).open(file).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    file.set_modified(time).unwrap();
+}
+
+fn refused(result: std::io::Result<crate::Report>, name: &str) {
+    let error = result.expect_err(name);
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}: {error}");
+    assert!(
+        error.to_string().contains("without noticing"),
+        "{name}: {error}"
+    );
+}
+
+/// CPython loads an unchecked cache whatever its source holds, and one that
+/// records its source's time and size if they are the same. Neither may keep
+/// the old constant of a renamed source, which has the same size.
 #[test]
-fn renamed_words_refuse_an_unchecked_cache_with_the_directory() {
-    let head = "#!/bin/sh\n\"\"\":\"\nexec python3 \"$0\" \"$@\"\n\":\"\"\"\n";
-    let word = format!("{head}X = '/nix/store'\n");
-    let path = format!("{head}Y = '/nix/store/'\n");
-    let relocate = |text: &str, constant: &str, flags: u8| {
+fn renamed_words_leave_no_valid_cache_with_the_directory() {
+    let word = format!("{POLYGLOT}X = '/nix/store'\n");
+    let path = format!("{POLYGLOT}Y = '/nix/store/'\n");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // The source's time is the one its cache records, as in any store.
+    let relocate = |text: &str, pyc: &[u8], mtime: u64| {
         let source = tempfile::tempdir().unwrap();
         let trees = sources(source.path());
         let py = trees[1].1.join("lib/py");
         fs::create_dir_all(py.join("__pycache__")).unwrap();
-        let file = py.join("x.py");
-        fs::write(&file, text).unwrap();
-        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        let opened = fs::File::options().write(true).open(&file).unwrap();
-        opened.set_modified(old).unwrap();
-        let mut pyc = checked_pyc(text.as_bytes());
-        pyc[4] = flags;
-        // The first constant, `n`.
-        let at = pyc.windows(3).position(|w| w == b"z\x01n").unwrap();
-        let string = [&[b'z', constant.len() as u8], constant.as_bytes()].concat();
-        pyc.splice(at..at + 3, string);
-        fs::write(py.join("__pycache__/x.cpython-312.pyc"), &pyc).unwrap();
+        fs::write(py.join("x.py"), text).unwrap();
+        set_mtime(&py.join("x.py"), mtime);
+        fs::write(py.join(CACHE), pyc).unwrap();
         let store = store_dir();
         let report = relocate_store(&trees, store.path())?;
         let copied = report.objects[1].path.join("lib/py");
-        let cache = fs::read(copied.join("__pycache__/x.cpython-312.pyc")).unwrap();
-        assert_eq!(cache, pyc);
-        // A cache that records its source's time is stale once the source
-        // is written anew.
+        assert_eq!(fs::read(copied.join(CACHE)).unwrap(), pyc);
         if text == word {
             let time = copied.join("x.py").metadata().unwrap().modified().unwrap();
-            assert!(time.duration_since(old).unwrap().as_secs() > 1 << 20);
+            let time = time.duration_since(std::time::UNIX_EPOCH).unwrap();
+            assert_eq!(time.as_secs(), 2);
         }
-        std::io::Result::Ok(())
+        Ok(report)
     };
-    let error = relocate(&word, "/nix/store", 1).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-    assert!(error.to_string().contains("x.cpython-312.pyc"), "{error}");
-    for (text, constant, flags) in [
-        (&word, "n", 1),
-        (&path, "/nix/store/", 1),
-        (&word, "/nix/store", 0),
-        (&word, "/nix/store", 3),
+    let store = "/nix/store";
+    for (constant, flags, mtime) in [(store, 1, 1), (store, 0, 2)] {
+        let pyc = cache_with(&word, constant, flags, mtime);
+        refused(relocate(&word, &pyc, mtime.into()), "word");
+    }
+    // Python 3.8 and 3.6, whose caches are otherwise not read as such.
+    let old = |magic: u16, header: &[u8]| {
+        let mut pyc = cache_with(&word, store, 1, 1);
+        pyc[..2].copy_from_slice(&magic.to_le_bytes());
+        pyc[4..4 + header.len()].copy_from_slice(header);
+        pyc
+    };
+    for pyc in [
+        old(3413, &[1, 0, 0, 0]),
+        old(3413, &[0, 0, 0, 0, 2, 0, 0, 0]),
+        old(3379, &[2, 0, 0, 0]),
     ] {
-        relocate(text, constant, flags).unwrap();
+        refused(relocate(&word, &pyc, 2), "old");
+    }
+    relocate(&word, &old(3379, &[1, 0, 0, 0]), 1).unwrap();
+    for (text, constant, flags, mtime) in [
+        (&word, "n", 1, 1),
+        (&word, "n", 0, 2),
+        (&path, "/nix/store/", 1, 1),
+        (&path, "/nix/store/", 0, 2),
+        (&word, store, 3, 1),
+        // The time of every file in a store, and that of the copy.
+        (&word, store, 0, 1),
+        (&word, store, 0, now as u32),
+        (&word, store, 0, now as u32 + 1),
+    ] {
+        let pyc = cache_with(text, constant, flags, mtime);
+        relocate(text, &pyc, mtime.into()).unwrap();
+    }
+}
+
+/// CPython follows links to a cache, to its directory and to its source, and
+/// so does the check for a cache that keeps the old constant.
+#[test]
+fn renamed_words_refuse_caches_behind_links() {
+    let word = format!("{POLYGLOT}X = '/nix/store'\n");
+    let path = format!("{POLYGLOT}Y = '/nix/store/'\n");
+    // Links as (object, path, target).
+    type Links<'a> = &'a [(usize, &'a str, &'a str)];
+    // A name, the places of the source and the cache, and the links.
+    type Case<'a> = (&'a str, (usize, &'a str), (usize, &'a str), Links<'a>);
+    let relocate = |text: &str,
+                    flags: u32,
+                    source_at: (usize, &str),
+                    cache_at: (usize, &str),
+                    links: Links| {
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let put = |(object, name): (usize, &str), bytes: &[u8]| {
+            let file = trees[object].1.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        };
+        put(source_at, text.as_bytes());
+        put(cache_at, &cache_with(text, "/nix/store", flags, 1));
+        for (object, name, target) in links {
+            let target = target.replace("LIB", LIB).replace("TOOL", TOOL);
+            let link = trees[*object].1.join(name);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(target, link).unwrap();
+        }
+        let store = store_dir();
+        relocate_store(&trees, store.path())
+    };
+    let cache = format!("py/{CACHE}");
+    let cache = cache.as_str();
+    let caches = "py/__pycache__";
+    let cases: &[Case] = &[
+        // The source is a link.
+        (
+            "source",
+            (1, "src/x.py"),
+            (1, cache),
+            &[(1, "py/x.py", "../src/x.py")],
+        ),
+        (
+            "source in another object",
+            (0, "src/x.py"),
+            (1, cache),
+            &[(1, "py/x.py", "TOOL/src/x.py")],
+        ),
+        (
+            "source in a linked directory",
+            (0, "src/x.py"),
+            (1, cache),
+            &[(1, "py/x.py", "../dir/x.py"), (1, "dir", "TOOL/src")],
+        ),
+        (
+            "source behind two links",
+            (0, "src/x.py"),
+            (1, cache),
+            &[(1, "py/x.py", "y.py"), (1, "py/y.py", "TOOL/src/x.py")],
+        ),
+        // The cache is.
+        (
+            "cache",
+            (1, "py/x.py"),
+            (1, "c/a.pyc"),
+            &[(1, cache, "../../c/a.pyc")],
+        ),
+        (
+            "cache in another object",
+            (1, "py/x.py"),
+            (0, "c/a.pyc"),
+            &[(1, cache, "TOOL/c/a.pyc")],
+        ),
+        // Its directory is.
+        (
+            "directory",
+            (1, "py/x.py"),
+            (1, "c/x.cpython-312.pyc"),
+            &[(1, caches, "../c")],
+        ),
+        (
+            "directory in another object",
+            (1, "py/x.py"),
+            (0, "c/x.cpython-312.pyc"),
+            &[(1, caches, "TOOL/c")],
+        ),
+        // Everything is.
+        (
+            "all",
+            (0, "src/x.py"),
+            (0, "c/a.pyc"),
+            &[
+                (1, "py/x.py", "../dir/x.py"),
+                (1, "dir", "TOOL/src"),
+                (1, caches, "../c"),
+                (1, "c/x.cpython-312.pyc", "TOOL/c/a.pyc"),
+            ],
+        ),
+    ];
+    for (name, source, cache, links) in cases {
+        refused(relocate(&word, 1, *source, *cache, links), name);
+        // A cache that notices the change, or a source that does not change.
+        relocate(&word, 0, *source, *cache, links).expect(name);
+        relocate(&word, 3, *source, *cache, links).expect(name);
+        relocate(&path, 1, *source, *cache, links).expect(name);
+    }
+    // Links that end nowhere, as CPython then finds no source or no cache.
+    let gone = "../gone/x.py";
+    relocate(
+        &word,
+        1,
+        (0, "src/x.py"),
+        (1, cache),
+        &[(1, "py/x.py", gone)],
+    )
+    .unwrap();
+    relocate(
+        &word,
+        1,
+        (1, "py/x.py"),
+        (0, "c/a.pyc"),
+        &[(1, caches, "../gone")],
+    )
+    .unwrap();
+    // A source or a cache that cannot be followed might be such a one.
+    for (source, cache, link) in [
+        ((0, "src/x.py"), (1, cache), (1, "py/x.py", "/etc/x.py")),
+        ((0, "src/x.py"), (1, cache), (1, "py/x.py", "x.py")),
+        ((1, "py/x.py"), (0, "c/a.pyc"), (1, cache, "/etc/x.pyc")),
+        ((1, "py/x.py"), (0, "c/a.pyc"), (1, caches, "/etc/caches")),
+    ] {
+        refused(relocate(&word, 1, source, cache, &[link]), link.2);
+        // Unless nothing suggests it.
+        let other = if source.0 == 0 { 0 } else { 1 };
+        relocate(&path, other, source, cache, &[link]).expect(link.2);
     }
 }
 
