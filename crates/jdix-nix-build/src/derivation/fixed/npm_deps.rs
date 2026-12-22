@@ -456,8 +456,8 @@ pub(super) fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>
     })
 }
 
-/// The regular file at `path`, or nothing if there is none. Errors call it
-/// `name`.
+/// The regular file at `path`, or nothing if there is none or, like for the build
+/// phases' `-f` test, a directory. Errors call it `name`.
 pub(super) fn read_file(path: &Path, name: &str, drv: &str) -> Result<Option<Vec<u8>>, BuildError> {
     let failed = |reason: String| BuildError::Fixed {
         drv: drv.to_owned(),
@@ -468,6 +468,9 @@ pub(super) fn read_file(path: &Path, name: &str, drv: &str) -> Result<Option<Vec
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
+    if meta.is_dir() {
+        return Ok(None);
+    }
     if !meta.is_file() {
         return Err(failed(format!("{name} is not a regular file")));
     }

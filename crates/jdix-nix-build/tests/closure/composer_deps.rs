@@ -6,6 +6,7 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 const PHP_SRC: &str = "/nix/store/55555555555555555555555555555555-source";
 const PHP_LOCK: &str = "/nix/store/88888888888888888888888888888888-composer.lock";
+const UNCACHED: &str = "/nix/store/99999999999999999999999999999999-composer.lock";
 const PHP_BUILDER: &str = "/nix/store/22222222222222222222222222222222-default-builder.sh";
 const HOOK: &str = "/nix/store/33333333333333333333333333333333-composer-repository-hook.sh";
 const REPOSITORY: &str = "app-composer-repository-1.0";
@@ -101,12 +102,16 @@ fn plans_the_first_sibling_whose_inputs_are_all_available() {
     patched["env"]["postPatch"] = json!("rm composer.lock");
     // TOOL_DRV stands in for a lockfile that this host cannot build.
     let from_tool = repository(TOOL, Some(TOOL_DRV));
+    // The binary cache does not have this lockfile.
+    let uncached = repository(UNCACHED, None);
     for (first, second, chosen) in [
         (good.clone(), good.clone(), SRC_DRV),
         (patched, good.clone(), SRC2_DRV),
-        (from_tool, good, SRC2_DRV),
+        (from_tool, good.clone(), SRC2_DRV),
+        (uncached, good, SRC2_DRV),
     ] {
         let mut closure = siblings(first, second);
+        closure.sources.insert(UNCACHED.into());
         let tool = closure.derivations.get_mut(TOOL_DRV).unwrap();
         tool.json["env"]["requiredSystemFeatures"] = json!("kvm");
         // The package itself does not need the tool here.
