@@ -12,6 +12,15 @@ const ARCHIVE_EXTENSIONS: [&str; 7] = [
     ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
 ];
 
+/// The null device as a file input: the two spellings Nix 2.36 keeps as they
+/// are. Match them literally. The input is always one empty file, so nothing
+/// opens the path.
+const NULL_DEVICE: [&str; 2] = ["file:///dev/null", "file:/dev/null"];
+
+pub(super) fn is_null_device(url: &str) -> bool {
+    NULL_DEVICE.contains(&url)
+}
+
 fn invalid(reference: &str, reason: &str) -> BuildError {
     BuildError::Invalid(format!(
         "flake reference '{}': {reason}",
@@ -162,6 +171,16 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
         }
         return Ok(attrs);
     }
+    if is_null_device(base.strip_prefix("file+").unwrap_or(base)) {
+        let url = reference.strip_prefix("file+").unwrap_or(reference);
+        attrs.insert("type".into(), "file".into());
+        pinned_url(reference, url, &mut attrs)?;
+        // Only the pin may follow the path.
+        if !attrs["url"].as_str().is_some_and(is_null_device) {
+            return Err(unsupported(reference, "null device parameters"));
+        }
+        return Ok(attrs);
+    }
     for (prefix, kind) in [("tarball+", "tarball"), ("file+", "file")] {
         if let Some(url) = reference.strip_prefix(prefix) {
             if !url.starts_with("https://") && !url.starts_with("http://") {
@@ -243,6 +262,28 @@ fn pinned_url(reference: &str, url: &str, attrs: &mut Attrs) -> Result<(), Build
     Ok(())
 }
 
+/// Check how a declaration spells the null device. `beside` holds the
+/// attributes next to its URL. With a type, Nix takes the URL as it is, so a
+/// `file+` prefix or a parameter would be part of it. Without one, Nix refuses
+/// other attributes.
+pub(super) fn check_null_device(
+    name: &str,
+    url: &str,
+    parsed: &Attrs,
+    beside: &Attrs,
+) -> Result<(), BuildError> {
+    let null = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(is_null_device);
+    if !null || beside.is_empty() || (beside.contains_key("type") && is_null_device(url)) {
+        return Ok(());
+    }
+    Err(BuildError::Unsupported(format!(
+        "input '{name}': these attributes beside the null device's URL"
+    )))
+}
+
 /// Check the attribute-set form of an input declaration.
 pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
     let kind = attrs
@@ -260,6 +301,18 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
             )));
         }
     };
+    // An explicit type replaces the one its URL implies. The null device is
+    // never opened, so no fetcher that would read it may take it.
+    if kind != "file"
+        && attrs
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(is_null_device)
+    {
+        return Err(BuildError::Unsupported(format!(
+            "input '{name}': the null device as input type '{kind}'"
+        )));
+    }
     // A pin of another type would read as no pin at all.
     let present = attrs.contains_key("narHash").then_some("narHash");
     for key in required.iter().copied().chain(present) {
@@ -319,6 +372,21 @@ pub(super) fn is_rev(text: &str) -> bool {
 
 fn is_archive(url: &str) -> bool {
     ARCHIVE_EXTENSIONS.iter().any(|ext| url.ends_with(ext))
+}
+
+/// Whether the evaluator can read the options of a declared Git URL. It compares
+/// them with the lock entry as written, while [parse] decodes them. True for
+/// other references, and for options that locking refuses by name.
+pub(super) fn plain_git_options(reference: &str) -> bool {
+    let Some((base, query)) = reference.split_once('?') else {
+        return true;
+    };
+    !base.starts_with("git+")
+        || query.split('&').all(|option| match option.split_once('=') {
+            None | Some(("narHash", _)) => false,
+            Some(("shallow" | "submodules", value)) => value == "1",
+            Some(_) => !option.contains('%'),
+        })
 }
 
 fn params(reference: &str, query: &str) -> Result<Vec<(String, String)>, BuildError> {
@@ -576,6 +644,39 @@ mod tests {
             assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{url}");
         }
         assert!(parse("https://example.com/a.tar.gz?narHash=x&narHash=y").is_err());
+    }
+
+    #[test]
+    fn the_null_device_is_the_only_local_file() {
+        for url in ["file:///dev/null", "file:/dev/null"] {
+            for (query, expected) in [
+                ("", json!({"type": "file", "url": url})),
+                (
+                    "?narHash=sha256-AAAA%2BA%3D%3D",
+                    json!({"narHash": "sha256-AAAA+A==", "type": "file", "url": url}),
+                ),
+            ] {
+                for prefix in ["", "file+"] {
+                    let reference = format!("{prefix}{url}{query}");
+                    let parsed = parse(&reference).unwrap();
+                    assert_eq!(parsed, attrs(expected.clone()), "{reference}");
+                    assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{reference}");
+                }
+            }
+        }
+        for url in [
+            "file:///dev/null?x=1",
+            "file:///dev/null/",
+            "file:///dev/./null",
+            "file://localhost/dev/null",
+            "file:///etc/hostname",
+            "file:dev/null",
+            "tarball+file:///dev/null",
+        ] {
+            for prefix in ["", "file+"] {
+                assert!(parse(&format!("{prefix}{url}")).is_err(), "{prefix}{url}");
+            }
+        }
     }
 
     #[test]

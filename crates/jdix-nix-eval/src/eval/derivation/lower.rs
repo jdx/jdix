@@ -10,6 +10,9 @@ use std::rc::Rc;
 
 mod deep;
 
+/// An all-zero SHA-512 digest in hexadecimal. Shorter digests are prefixes.
+const ZERO_HEX: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
 // Cache only the identities needed by dependents, never the full ATerm.
 struct Computed {
     drv_path: String,
@@ -30,6 +33,10 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) generated_texts: BTreeMap<String, crate::verified::GeneratedText>,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) persistent_copies: BTreeSet<String>,
+    /// Units for the persistent copies recorded before the first imported
+    /// output. Only an evaluation that reads one pays them.
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) uncharged_copies: usize,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) copied_subpaths: BTreeMap<String, (crate::bundle::TreeId, String)>,
     /// Copied paths that some tree other than a locked input recorded. Only
@@ -72,6 +79,7 @@ impl Identities {
 
 /// Defer constructing JSON objects for the environment, outputs and input
 /// edges until closure traversal, after the evaluator heap has been released.
+#[derive(Clone)]
 pub(in crate::eval) struct Recorded {
     name: String,
     system: String,
@@ -91,6 +99,11 @@ fn bare(path: &str) -> &str {
 }
 
 impl Recorded {
+    /// The size of its ATerm, which holds every other field.
+    pub(in crate::eval) fn size(&self) -> usize {
+        self.aterm.len()
+    }
+
     pub(in crate::eval) fn finish(
         self,
         pending: &mut Vec<String>,
@@ -300,6 +313,8 @@ impl<'a> Eval<'a> {
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::String(_),
                 ) => {}
+                // Null becomes the empty string here, as for any variable.
+                ("outputHash", Head::Null) if !structured => {}
                 (
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::ByteString(_, None),
@@ -429,6 +444,17 @@ impl<'a> Eval<'a> {
                             && !s.ends_with('='))
                 })
                 .unwrap_or(digest);
+            // Nix reads an empty hash with an explicit algorithm as that
+            // algorithm's all-zero digest, for example an unfilled `mvnHash`.
+            // The recipe keeps the empty string, and since no real output has
+            // that digest, realizing the derivation still fails.
+            let digest = match (digest, algo) {
+                ("", Some("sha256")) => &ZERO_HEX[..64],
+                ("", Some("sha1")) => &ZERO_HEX[..40],
+                ("", Some("sha512")) => ZERO_HEX,
+                ("", Some("md5")) => &ZERO_HEX[..32],
+                _ => digest,
+            };
             let hash = FixedHash::parse(digest, algo, mode)
                 .map_err(|_| Error::Unsupported("invalid or unsupported output hash"))?;
             let fixed = recipe

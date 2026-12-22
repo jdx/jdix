@@ -526,6 +526,123 @@ fn unpadded_sri_matches_nix_2_36_derivation_identities() {
 }
 
 #[test]
+fn an_empty_output_hash_is_the_zero_digest_of_an_explicit_algorithm() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |attrs: &str| {
+        let expr = format!(
+            r#"let d = derivation {{
+                name = "empty"; system = "x86_64-linux"; builder = "/bin/sh";
+                args = [ "-c" "exit" ]; {attrs}
+            }}; in [ d.drvPath d.outPath ]"#
+        );
+        Nix2_36.evaluate_archive(&expr, &source)
+    };
+    // Every path is from Nix 2.36.0 on this synthetic derivation.
+    for (attrs, drv, out) in [
+        (
+            r#"outputHashAlgo = "sha256"; outputHash = "";"#,
+            "ph9w2d5h9cvx3yy83gn0bjsww880w84q",
+            "aygrinwrhs481bjc5dp341m9r122l73y",
+        ),
+        (
+            r#"outputHashAlgo = "sha256"; outputHash = null;"#,
+            "ph9w2d5h9cvx3yy83gn0bjsww880w84q",
+            "aygrinwrhs481bjc5dp341m9r122l73y",
+        ),
+        (
+            r#"outputHashAlgo = "sha256"; outputHash = ""; __structuredAttrs = true;"#,
+            "9rii097smgq0lc23vmi66wqjrn19gy00",
+            "aygrinwrhs481bjc5dp341m9r122l73y",
+        ),
+        // An explicit zero digest has the same output but another recipe.
+        (
+            r#"outputHashAlgo = "sha256";
+               outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";"#,
+            "pxyjyxliydqafm0p49p1wiyfspdclf1g",
+            "aygrinwrhs481bjc5dp341m9r122l73y",
+        ),
+        (
+            r#"outputHashAlgo = "sha256"; outputHashMode = "flat"; outputHash = "";"#,
+            "asz9z8m3v8qwkqav2nhh77gniy9kcq2h",
+            "aygrinwrhs481bjc5dp341m9r122l73y",
+        ),
+        (
+            r#"outputHashAlgo = "sha256"; outputHashMode = "recursive"; outputHash = "";"#,
+            "iz441hbl7bnqd6lj43ykkqzg337d6xbc",
+            "wazh3cjw9zy9wr02aqyw9p83774pcli9",
+        ),
+        (
+            r#"outputHashAlgo = "sha1"; outputHash = "";"#,
+            "9iyxqwmk63wsnjx66pw9sqaa6fv0xvs8",
+            "yblkpyj9a55q3ahs5q2vaxfg5v2r819b",
+        ),
+        (
+            r#"outputHashAlgo = "sha1"; outputHashMode = "recursive"; outputHash = "";"#,
+            "587qmrwwvd3xx5xhnypkgc6q9g7122q4",
+            "sczag44p3hzycb7lzy06g27bl7xxcg2g",
+        ),
+        (
+            r#"outputHashAlgo = "sha512"; outputHash = "";"#,
+            "sf237sz7cq6sk13hwad07fzb9mc16y27",
+            "0w2xhwrd2bmw3y5bl9hn4nvk4smsw5n8",
+        ),
+        (
+            r#"outputHashAlgo = "sha512"; outputHashMode = "recursive"; outputHash = "";"#,
+            "idlzppv6h146cj157llcxwz3brqs00wv",
+            "fqx6vrnvvy6hb8n4ixiwwiswls1yb8f9",
+        ),
+        (
+            r#"outputHashAlgo = "md5"; outputHash = "";"#,
+            "sqjmy3ip39fv7hvlrk028i2ahfafkvlh",
+            "fknkkvqsqg5gwfc24c8agihp1wbpw7g1",
+        ),
+        (
+            r#"outputHashAlgo = "md5"; outputHashMode = "recursive"; outputHash = "";"#,
+            "w2ysyvqcgpc9p2hahg1mrqrw46x599yy",
+            "0b4zl06d9x0g921fg8dh5k7m856w8rbw",
+        ),
+    ] {
+        assert_eq!(
+            eval(attrs),
+            Ok(Value::List(vec![
+                Value::String(format!("/nix/store/{drv}-empty.drv")),
+                Value::String(format!("/nix/store/{out}-empty")),
+            ])),
+            "{attrs}"
+        );
+    }
+    // Nix 2.36.0 refuses each of these too.
+    for attrs in [
+        r#"outputHash = "";"#,
+        r#"outputHash = null;"#,
+        r#"outputHash = ""; __structuredAttrs = true;"#,
+        r#"outputHash = ""; outputHashMode = "flat";"#,
+        r#"outputHash = ""; outputHashMode = "recursive";"#,
+        r#"outputHash = ""; outputHashAlgo = null;"#,
+        r#"outputHash = ""; outputHashAlgo = "";"#,
+        r#"outputHash = ""; outputHashAlgo = " ";"#,
+        r#"outputHash = ""; outputHashAlgo = "SHA256";"#,
+        r#"outputHash = ""; outputHashAlgo = "sha3";"#,
+        r#"outputHash = ""; outputHashAlgo = "blake3";"#,
+        r#"outputHash = ""; outputHashAlgo = "sha256"; outputHashMode = "";"#,
+        r#"outputHash = ""; outputHashAlgo = "sha256"; outputHashMode = "bogus";"#,
+        r#"outputHash = ""; outputHashAlgo = "sha256"; outputs = [ "dev" ];"#,
+        r#"outputHash = ""; outputHashAlgo = "sha256"; outputs = [ "out" "dev" ];"#,
+        r#"outputHash = " "; outputHashAlgo = "sha256";"#,
+        r#"outputHash = "   "; outputHashAlgo = "sha256";"#,
+        r#"outputHash = "   ";"#,
+        r#"outputHash = "\n"; outputHashAlgo = "sha256";"#,
+        r#"outputHash = "\t"; outputHashAlgo = "sha256";"#,
+        r#"outputHash = "="; outputHashAlgo = "sha256";"#,
+        r#"outputHash = "sha256-"; outputHashAlgo = "sha256";"#,
+        r#"outputHash = "sha256:"; outputHashAlgo = "sha256";"#,
+    ] {
+        assert!(eval(attrs).is_err(), "{attrs}");
+    }
+}
+
+#[test]
 fn hash_string_drops_input_context_and_rejects_context_on_the_algorithm() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();

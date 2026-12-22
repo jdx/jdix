@@ -126,7 +126,7 @@ impl Mirror {
         }
         fs::create_dir_all(file.parent().unwrap())?;
         let tmp = file.with_extension(format!("part{}", std::process::id()));
-        // Retry transport failures (curl's 000) and server errors only.
+        // Retry transport failures (curl's 000), 429 and server errors only.
         let mut tries = 0;
         let (status, code, final_url) = loop {
             tries += 1;
@@ -182,8 +182,12 @@ impl Mirror {
             let written = String::from_utf8_lossy(&status.stdout).to_string();
             let (code, final_url) = written.split_once(' ').unwrap_or((&written, url));
             let (code, final_url) = (code.to_owned(), final_url.to_owned());
-            let transient = code == "000" || code.starts_with('5') || !status.status.success();
-            if !transient || code == "404" || tries == 3 {
+            let transient = code == "000"
+                || code == "408"
+                || code == "429"
+                || code.starts_with('5')
+                || !status.status.success();
+            if !transient || code == "404" || tries == 5 {
                 break (status, code, final_url);
             }
             std::thread::sleep(std::time::Duration::from_secs(5 * tries));
