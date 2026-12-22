@@ -2119,6 +2119,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zip",
+ "zstd",
 ]
 
 [[package]]
