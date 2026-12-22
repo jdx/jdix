@@ -2010,7 +2010,9 @@ dependencies = [
 name = "jdix-core"
 version = "1.1.0"
 dependencies = [
+ "rustix",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
