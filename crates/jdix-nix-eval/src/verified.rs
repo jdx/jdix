@@ -12,14 +12,16 @@
 mod attribute;
 mod fetch_tree;
 mod fetcher;
-pub(crate) mod import;
+mod import;
 mod plan;
+mod references;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput};
 pub use plan::{EvaluationStep, plan_installable_at};
+pub(crate) use references::References;
 
 pub use crate::archive::ClosureProfile;
 use crate::archive::on_worker;
