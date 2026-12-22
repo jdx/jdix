@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
-const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
+pub(super) const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
+pub(super) const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
 const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
 
 fn object(store_path: &str) -> StoreObject {
@@ -16,7 +16,7 @@ fn object(store_path: &str) -> StoreObject {
 }
 
 /// A fresh directory exactly as long as `/nix/store`, like the builder uses.
-fn store_dir() -> super::Temp {
+pub(super) fn store_dir() -> super::Temp {
     tempfile::Builder::new()
         .prefix("")
         .rand_bytes(5)
@@ -26,7 +26,7 @@ fn store_dir() -> super::Temp {
         .into()
 }
 
-fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
+pub(super) fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
     let tool = root.join("tool");
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::write(
