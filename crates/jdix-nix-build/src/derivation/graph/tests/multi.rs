@@ -382,6 +382,41 @@ fn structured_output_checks_apply_per_output() {
     );
 }
 
+/// The lists of an ordinary derivation apply to each of its outputs.
+#[test]
+fn ordinary_reference_lists_apply_to_every_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let run = |list: &str, items: &str, dev: String| {
+        for entry in builds.read_dir().unwrap() {
+            crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
+        }
+        let mut doc = document(&[("out", OUT), ("dev", DEV)]);
+        doc["derivations"][MULTI]["env"][list] = json!(items);
+        graph(&builds, &doc, MULTI, &inputs).run(&mut BuildCache::default(), None, |plan| {
+            write(plan, &[("out", TOOL.into()), ("dev", dev.clone())])
+        })
+    };
+    // `dev` reaches the tool only through `out`, and never counts itself.
+    let dev = format!("{OUT} {DEV}");
+    run("allowedRequisites", &format!("out {TOOL}"), dev.clone()).unwrap();
+    run("disallowedRequisites", "dev", dev.clone()).unwrap();
+    for (list, items, output, path) in [
+        ("allowedRequisites", TOOL, DEV, OUT),
+        ("disallowedRequisites", TOOL, DEV, TOOL),
+        ("disallowedReferences", TOOL, OUT, TOOL),
+        ("disallowedReferences", "dev", DEV, DEV),
+    ] {
+        match run(list, items, dev.clone()) {
+            Err(BuildError::Disallowed {
+                output: failing,
+                paths,
+            }) => assert_eq!((failing.as_str(), paths), (output, vec![path.to_owned()])),
+            other => panic!("{list} {items}: {other:?}"),
+        }
+    }
+}
+
 /// A cached `lib` of a derivation whose other outputs are missing: the
 /// derivation builds in full, and like Nix, the valid object is kept.
 #[test]

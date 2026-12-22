@@ -1613,9 +1613,10 @@ fn is_fetchzip(script: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(FETCHZIP_TAIL))
         .is_some_and(|name| {
             !name.is_empty()
+                // The name is the end of the URL. GitLab archives have a query.
                 && name
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%?".contains(&b))
         })
 }
 

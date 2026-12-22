@@ -61,6 +61,31 @@ pub(super) fn next_reference(bytes: &[u8], mut offset: usize) -> Option<std::ops
     None
 }
 
+/// Where the first [next_reference] of a file of `len` bytes starts, reading
+/// it in chunks with `read_at`.
+pub(super) fn first_reference(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<u64>> {
+    const CHUNK: u64 = 1 << 20;
+    let mut buffer = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let start = buffer.len();
+        let n = CHUNK.min(len - at);
+        buffer.resize(start + n as usize, 0);
+        read_at(at, &mut buffer[start..])?;
+        at += n;
+        if let Some(found) = next_reference(&buffer, 0) {
+            return Ok(Some(at - (buffer.len() - found.start) as u64));
+        }
+        // One could start in the last bytes and be decided by the next chunk.
+        let decided = buffer.len().saturating_sub(SHORTEST_REFERENCE - 1);
+        buffer.drain(..decided);
+    }
+    Ok(None)
+}
+
 fn hash_alias(path: &str, nar_hash: &str, len: usize) -> String {
     let digest = Sha256::new()
         .chain_update(HASH_ALIAS_VERSION.to_be_bytes())
@@ -407,10 +432,21 @@ impl Paths {
 
     /// How much of `bytes`, a part of a longer stream, [Self::rewrite] can
     /// rename now. A reference that reaches the end of `bytes` may continue
-    /// past it, and while it is no longer than the longest closure path, its
-    /// full name decides whether it is a case alias of one. Leave it out.
+    /// past it. In a prefix its full name decides its alias. Renaming the
+    /// store directory, it decides whether it is a case alias of a closure
+    /// path while it is no longer than the longest one. Leave it out.
     pub(super) fn settled(&self, bytes: &[u8]) -> usize {
         let run = bytes.iter().rev().take_while(|&&b| name_byte(b)).count();
+        if !self.renames_store() {
+            return match (bytes.len() - run).checked_sub(STORE.len()) {
+                // A shorter one is not a reference yet, and the caller keeps
+                // the bytes one could start in.
+                Some(start) if next_reference(&bytes[start..], 0).is_some_and(|r| r.start == 0) => {
+                    start
+                }
+                _ => bytes.len(),
+            };
+        }
         let longest = self.by_source.keys().map(String::len).max().unwrap_or(0);
         match (bytes.len() - run).checked_sub(STORE.len()) {
             Some(start)
@@ -446,8 +482,17 @@ impl Paths {
     /// as text. It points into the reserved namespace instead, so it can
     /// never resolve to an object or to a host store path.
     pub fn rewrite(&self, bytes: &mut [u8]) -> io::Result<bool> {
-        let mut changed = false;
-        let mut offset = 0;
+        Ok(self.rewrite_from(bytes, 0)?.is_some())
+    }
+
+    /// [Self::rewrite] from `offset`, returning where the last reference
+    /// replaced ends.
+    pub(super) fn rewrite_from(
+        &self,
+        bytes: &mut [u8],
+        mut offset: usize,
+    ) -> io::Result<Option<usize>> {
+        let mut last = None;
         while let Some(range) = next_reference(bytes, offset) {
             let start = range.start;
             offset = range.end;
@@ -465,9 +510,9 @@ impl Paths {
                 return Err(invalid(format!("{key} maps to a path of another length")));
             }
             bytes[start..offset].copy_from_slice(&target);
-            changed = true;
+            last = Some(offset);
         }
-        Ok(changed)
+        Ok(last)
     }
 
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
