@@ -1147,14 +1147,15 @@ impl<'a> Store<'a> {
             requires_build,
             version: text("version")?,
         };
-        let mut json = serde_json::to_vec_pretty(&index)?;
-        json.push(b'\n');
+        // jq escapes this character and serde_json does not. Only strings have it.
+        let mut json = serde_json::to_string_pretty(&index)?.replace('\x7f', "\\u007f");
+        json.push('\n');
         let written = size + json.len() as u64;
         if written > limit {
             return Err(invalid("exceeds the unpacked size limit"));
         }
         if new_index {
-            write_file(&index_path, &json)?;
+            write_file(&index_path, json.as_bytes())?;
         }
         Ok(written)
     }
@@ -1436,7 +1437,6 @@ fn file_name(mut name: String, names: TarNames) -> io::Result<String> {
         name = parts.join("/");
     }
     let name = name.replace("//", "/");
-    // Control characters include the one that jq escapes and serde_json does not.
     if name.is_empty() || name.ends_with('/') || name.contains(|c: char| c.is_ascii_control()) {
         return Err(invalid(format!("unsupported tar entry name {name:?}")));
     }
@@ -1655,6 +1655,33 @@ mod tests {
         assert_eq!(read(&entries[..4]).unwrap().len(), 2);
         let error = read(&entries).unwrap_err();
         assert_eq!(error.to_string(), "tar entry names exceed 32 MiB");
+    }
+
+    /// jq 1.7 to 1.8.1 write these characters the same way.
+    #[test]
+    fn writes_an_index_as_jq_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = "{\"name\": \"a\\u007f\\b\\f\\u001f\\/é\\u2028\", \"version\": \"1\x7f\"}";
+        let tarball = dir.path().join("tarball");
+        fs::write(
+            &tarball,
+            tar(&[("package/package.json", b'0', manifest.as_bytes())]),
+        )
+        .unwrap();
+        let root = dir.path().join("store");
+        let mut store = Store::create(&root, dir.path(), Pnpm::V10, TarNames::default()).unwrap();
+        let package = Package {
+            id: "a@1".into(),
+            url: String::new(),
+            integrity: Integrity::Sha512([0; 64]),
+        };
+        store.add(&package, &tarball, u64::MAX).unwrap();
+        let index = fs::read_to_string(store.index_path(&package).unwrap()).unwrap();
+        let (_, fields) = index.split_once("\n  },\n").unwrap();
+        assert_eq!(
+            fields,
+            "  \"name\": \"a\\u007f\\b\\f\\u001f/é\u{2028}\",\n  \"requiresBuild\": false,\n  \"version\": \"1\\u007f\"\n}\n"
+        );
     }
 
     /// The expected names are those in the store of each of these pnpm releases
