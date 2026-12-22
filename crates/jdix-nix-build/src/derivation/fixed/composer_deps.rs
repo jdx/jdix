@@ -35,6 +35,9 @@ const MAX_ARCHIVE: u64 = 256 << 20;
 /// All downloaded and all unpacked archives, which are streamed through the disk.
 const MAX_DOWNLOADS: u64 = 4 << 30;
 const MAX_UNPACKED: u64 = 16 << 30;
+/// Their files and directories, as many as one store object may have that is
+/// imported. A Drupal project with 152 packages has 32,470.
+const MAX_ENTRIES: usize = 400_000;
 
 /// What `composerRepositoryHook` reads.
 #[derive(Debug)]
@@ -322,10 +325,8 @@ pub(super) fn realize(
     write_file(&out_path.join(COMPOSER_LOCK), &lock)?;
     // Beside the output. The caller removes both on failure.
     let scratch = out_path.with_file_name(".composer-deps");
-    let mut left = Left {
-        downloads: MAX_DOWNLOADS,
-        unpacked: MAX_UNPACKED,
-    };
+    let mut downloads = MAX_DOWNLOADS;
+    let mut unpacker = Unpacker::new(MAX_UNPACKED, MAX_ENTRIES);
     for package in &packages {
         let path = out_path.join(&package.name);
         let Some(archive) = &package.archive else {
@@ -336,33 +337,44 @@ pub(super) fn realize(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        download(archive, &scratch, &path, &mut left, upstream).map_err(|err| match err {
-            BuildError::Io(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                ) =>
-            {
-                failed(format!("{}: {err}", archive.url))
-            }
+        download(
+            archive,
+            &scratch,
+            &path,
+            &mut downloads,
+            &mut unpacker,
+            upstream,
+        )
+        .map_err(|err| match err {
+            BuildError::Io(err) if malformed(&err) => failed(format!("{}: {err}", archive.url)),
             err => err,
         })?;
     }
-    Ok(())
+    unpacker.finish().map_err(|err| {
+        if malformed(&err) {
+            failed(err.to_string())
+        } else {
+            err.into()
+        }
+    })
 }
 
-/// The bytes that may still be written.
-struct Left {
-    downloads: u64,
-    unpacked: u64,
+/// Whether the contents of an archive are at fault.
+fn malformed(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
 }
 
-/// Unpack a package's archive as the new directory `path`.
+/// Unpack a package's archive as the new directory `path`, and subtract its size
+/// from `downloads`.
 fn download(
     archive: &Archive,
     scratch: &Path,
     path: &Path,
-    left: &mut Left,
+    downloads: &mut u64,
+    unpacker: &mut Unpacker,
     upstream: &mut super::Upstream<'_>,
 ) -> Result<(), BuildError> {
     let url = &archive.url;
@@ -371,26 +383,36 @@ fn download(
         source,
     })?;
     let mut file = fs::File::create(scratch)?;
-    let limit = MAX_ARCHIVE.min(left.downloads);
+    let limit = MAX_ARCHIVE.min(*downloads);
     let size = io::copy(&mut body.by_ref().take(limit + 1), &mut file)?;
     drop(file);
     if size > limit {
         return Err(invalid("exceeds the download size limit").into());
     }
-    left.downloads -= size;
+    *downloads -= size;
     if let Some(integrity) = &archive.integrity
         && !integrity.matches(&mut fs::File::open(scratch)?)?
     {
         return Err(invalid("does not match its shasum").into());
     }
-    left.unpacked -= unpack(scratch, path, left.unpacked)?;
+    unpacker.unpack(scratch, path)?;
     fs::remove_file(scratch)?;
     Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::unzip::unpack;
+use super::unzip::Unpacker;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn unpack(_: &Path, _: &Path, _: u64) -> io::Result<u64> {
-    Err(io::ErrorKind::Unsupported.into())
+struct Unpacker;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Unpacker {
+    fn new(_: u64, _: usize) -> Self {
+        Self
+    }
+    fn unpack(&mut self, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn finish(self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
