@@ -35,13 +35,8 @@ pub(crate) fn retry<R: Read>(
             let imports = outputs
                 .iter()
                 .zip(&indexed)
-                .map(|((request, snapshot), archive)| {
-                    request
-                        .bind_trusted(archive)
-                        .with_references(snapshot.references())
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| FetchedSources::selection_error(installable, err))?;
+                .map(|((request, _), archive)| request.bind_trusted(archive))
+                .collect::<Vec<_>>();
             git.with_trees(|trees| plan(trees, &imports))?
         };
         let producer = match step {
@@ -64,7 +59,12 @@ pub(crate) fn retry<R: Read>(
             )));
         }
         let (path, snapshot) = realize(&producer, &git.sources(&producer)?)?;
+        // Without references the evaluator rejects a readFile that needs them.
         let request = ImportRequest::new(&producer, &path)
+            .and_then(|request| match snapshot.references() {
+                Some(references) => request.with_references(references),
+                None => Ok(request),
+            })
             .map_err(|err| FetchedSources::selection_error(installable, err))?;
         remaining = remaining.checked_sub(snapshot.nar().len()).ok_or_else(|| {
             BuildError::Unsupported(format!(

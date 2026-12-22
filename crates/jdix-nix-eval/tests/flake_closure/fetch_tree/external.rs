@@ -2,12 +2,13 @@ use super::super::{BTreeMap, LargeSource, SYSTEM};
 use super::{Error, FlakeClosure, HASH, REQUEST, REV, SOURCE, archive, grammar, json, lock, node};
 use jdix_nix_eval::locked_inputs::{Forge, Source};
 use jdix_nix_eval::verified::{
-    FetchTree, Installable, SourceOptions, resolve_installable_at_with_sources,
+    FetchTree, Installable, LockedFetcher, SourceOptions, resolve_installable_at_with_sources,
 };
 
 fn pin() -> Source {
     Source {
         forge: Forge::Github,
+        host: None,
         owner: "example".into(),
         repo: "grammars".into(),
         rev: REV.into(),
@@ -20,6 +21,14 @@ fn pin() -> Source {
 }
 
 pub(super) fn evaluate(trees: &[FetchTree<'_>], value: &str) -> Result<FlakeClosure, Error> {
+    evaluate_with(trees, None, value)
+}
+
+pub(super) fn evaluate_with(
+    trees: &[FetchTree<'_>],
+    fetcher: Option<&dyn LockedFetcher>,
+    value: &str,
+) -> Result<FlakeClosure, Error> {
     let flake = r#"{
         outputs = {self}: {
             packages.x86_64-linux.default = assert self.inputs == {}; let
@@ -47,6 +56,7 @@ pub(super) fn evaluate(trees: &[FetchTree<'_>], value: &str) -> Result<FlakeClos
         Installable::Package("default"),
         SourceOptions {
             fetch_trees: trees,
+            fetcher,
             ..Default::default()
         },
     )?
