@@ -121,3 +121,46 @@ fn position_strings_grant_nothing_outside_their_source() {
         assert_eq!(error.root(), &expected, "{expr}");
     }
 }
+
+// Inputs that lock one nixpkgs revision share the parsed fields of a large
+// module. Its positions still have to name the input that was imported.
+#[test]
+fn equal_large_modules_name_their_own_source() {
+    const FLAKE: &str = r#"{
+  outputs = { self }: { pkg = import ./tool/large.nix; };
+}
+"#;
+    let mut module = r#"{ a = { here = __curPos; }; b = 1; }"#.to_owned();
+    module.push_str(&" ".repeat((3 << 20) + 1));
+    let [one, two] = ["1", "2"].map(|near| {
+        archive(&[
+            ("flake.nix", FLAKE),
+            ("tool/large.nix", &module),
+            ("tool/near", near),
+        ])
+    });
+    let root = r#"{
+  inputs.one.url = "github:example/one";
+  inputs.two.url = "github:example/two";
+  outputs = { self, one, two }:
+    let
+      near = pos: builtins.readFile "${dirOf pos.file}/near";
+      read = { pkg, ... }: near pkg.a.here + near (builtins.unsafeGetAttrPos "b" pkg);
+    in {
+      packages.x86_64-linux.default = derivation {
+        name = "positions";
+        system = "x86_64-linux";
+        builder = "/nonexistent";
+        value = "${read one} ${read two} ${read one}";
+      };
+    };
+}
+"#;
+    let lock = lock(
+        json!({ "one": github("one", &one.hash), "two": github("two", &two.hash) }),
+        json!({ "one": "one", "two": "two" }),
+    );
+    let result = closure(root, &lock, &[("one", &one), ("two", &two)], "default").unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["value"], "11 22 11");
+}

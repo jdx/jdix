@@ -4,7 +4,7 @@
 mod manifest;
 
 use jdix_nix_eval::{ArchiveProfile, CompatibilityTarget::Nix2_36, Error, verified::flake_closure};
-use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+use jdix_store::source::{LargeSource, TarballLimits, nar_from_files, nar_hash};
 use std::collections::BTreeMap;
 
 const LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
@@ -14,7 +14,7 @@ fn padded(source: &str) -> String {
     format!("{source}{}", " ".repeat(MODULE))
 }
 
-fn plan(expression: &str, files: &[(&str, &[u8])]) -> Result<String, Error> {
+fn flake_nar(expression: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
     let flake = format!(
         r#"{{ outputs = {{self}}: {{ packages.x86_64-linux.default = derivation {{
             name = "large"; system = "x86_64-linux"; builder = "/ignore";
@@ -25,15 +25,22 @@ fn plan(expression: &str, files: &[(&str, &[u8])]) -> Result<String, Error> {
         ("flake.nix", flake.as_bytes()),
         ("flake.lock", LOCK.as_bytes()),
     ];
-    let nar = nar_from_files(
+    nar_from_files(
         entries
             .iter()
             .chain(files)
             .map(|&(path, bytes)| (path, bytes, false)),
     )
-    .unwrap();
-    let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
-    let graph = flake_closure(LOCK, &root, &BTreeMap::new(), "x86_64-linux", "default")?;
+    .unwrap()
+}
+
+fn plan(expression: &str, files: &[(&str, &[u8])]) -> Result<String, Error> {
+    let nar = flake_nar(expression, files);
+    plan_source(&LargeSource::verify(&nar, &nar_hash(&nar)).unwrap())
+}
+
+fn plan_source(root: &LargeSource<'_>) -> Result<String, Error> {
+    let graph = flake_closure(LOCK, root, &BTreeMap::new(), "x86_64-linux", "default")?;
     Ok(graph.derivations[&graph.drv_path].json["env"]["result"]
         .as_str()
         .unwrap()
@@ -130,8 +137,10 @@ fn unused_fields_still_report_errors() {
 
 #[test]
 fn large_imports_are_scoped_to_two_verified_closure_modules() {
-    let data = padded(r#"{x="x";}"#);
-    let files = ["a", "b", "c"].map(|path| (path, data.as_bytes()));
+    // Trailing bytes keep the three modules distinct.
+    let data = ["", " ", "  "].map(|end| padded(&format!(r#"{{x="x";}}{end}"#)));
+    let files = [("a", &data[0]), ("b", &data[1]), ("c", &data[2])]
+        .map(|(path, data)| (path, data.as_bytes()));
     assert_eq!(
         plan("(import ./a).x + (import ./b).x + (import ./a).x", &files),
         Ok("xxx".into())
@@ -251,6 +260,145 @@ fn each_large_import_pays_for_its_own_text() {
             .root(),
         &Error::Limit
     );
+}
+
+#[test]
+fn files_with_equal_bytes_share_one_allowance_in_any_order() {
+    let [a, b, c] = ["a", "b", "c"].map(|x| padded(&format!(r#"{{x="{x}";}}"#)));
+    let files = [("a", &a), ("a2", &a), ("a3", &a), ("b", &b), ("c", &c)]
+        .map(|(path, data)| (path, data.as_bytes()));
+    let import = |names: &[&str]| {
+        let fields = names.iter().map(|name| format!("(import ./{name}).x"));
+        plan(&fields.collect::<Vec<_>>().join(" + "), &files)
+    };
+    for (names, expected) in [
+        (["a", "a2", "b"], "aab"),
+        (["a", "b", "a2"], "aba"),
+        (["b", "a", "a2"], "baa"),
+    ] {
+        assert_eq!(import(&names), Ok(expected.into()));
+    }
+    // A copy pays for its text, here from the twelve MiB of ordinary source.
+    assert_eq!(import(&["a", "b", "a2", "a3"]), Ok("abaa".into()));
+    let ordinary = format!("1{}", " ".repeat((3 << 20) - 1));
+    let files = files
+        .into_iter()
+        .chain([("o", ordinary.as_bytes()), ("p", ordinary.as_bytes())])
+        .collect::<Vec<_>>();
+    let used = "builtins.substring 0 1 (toString (import ./o + import ./p))";
+    for (names, expected) in [
+        (vec!["a", "b", "a2"], Ok("aba2".into())),
+        (vec!["a", "a2", "b"], Ok("aab2".into())),
+        (vec!["a", "b", "a2", "a3"], Err(Error::Limit)),
+        (vec!["a", "a2", "a3", "b"], Err(Error::Limit)),
+        // The third distinct module still fails, with or without copies.
+        (vec!["a", "b", "c"], Err(Error::Limit)),
+        (vec!["a", "a2", "b", "c"], Err(Error::Limit)),
+    ] {
+        let fields = names.iter().map(|name| format!("(import ./{name}).x"));
+        let sum = fields.collect::<Vec<_>>().join(" + ");
+        let result = plan(&format!("{sum} + {used}"), &files);
+        assert_eq!(result.map_err(|e| e.root().clone()), expected, "{names:?}");
+    }
+}
+
+#[test]
+fn reads_of_equal_files_cost_the_same_in_any_order() {
+    // Twelve MiB of ordinary source pay for one of these files, not for two.
+    let [a, b] = ["a", "b"].map(|x| format!(r#"{{x="{x}";}}{}"#, " ".repeat(7 << 20)));
+    let files = [("a", &a), ("a2", &a), ("b", &b)].map(|(path, data)| (path, data.as_bytes()));
+    let sum = |uses: &[&str]| {
+        let uses = uses.iter().map(|name| match name.strip_prefix("read ") {
+            Some(name) => format!("builtins.substring 0 1 (builtins.readFile ./{name})"),
+            None => format!("(import ./{name}).x"),
+        });
+        plan(&uses.collect::<Vec<_>>().join(" + "), &files)
+    };
+    for (uses, expected) in [
+        (["a", "a2", "read a", "b"], "aa{b"),
+        (["a2", "a", "read a", "b"], "aa{b"),
+        (["a", "read a", "b", "a2"], "a{ba"),
+        (["read a", "a", "b", "a2"], "{aba"),
+        (["a", "b", "a2", "read a"], "aba{"),
+        (["a2", "b", "a", "read a"], "aba{"),
+    ] {
+        assert_eq!(sum(&uses), Ok(expected.into()), "{uses:?}");
+    }
+    for uses in [
+        ["a", "a2", "read a", "read a2"],
+        ["a", "read a", "a2", "read a2"],
+        ["read a2", "read a", "a", "a2"],
+    ] {
+        let error = sum(&uses).unwrap_err();
+        assert_eq!(error.root(), &Error::Limit, "{uses:?}");
+    }
+}
+
+#[test]
+fn files_with_equal_bytes_keep_their_own_paths_positions_and_errors() {
+    let module = padded(
+        r#"{ prefix, header ? __curPos }:
+let near = ./near; in
+{
+  name = prefix + builtins.readFile ./near + builtins.readFile near;
+  pos = { a = __curPos; };
+    header = header;
+  fail = {
+    bad = throw "nested";
+  };
+}"#,
+    );
+    let files = [
+        ("x/large.nix", module.as_bytes()),
+        ("x/near", b"1"),
+        ("y/large.nix", module.as_bytes()),
+        ("y/near", b"2"),
+        ("z/large.nix", module.as_bytes()),
+        ("z/near", b"3"),
+        ("other", &[module.as_bytes(), b" "].concat()),
+    ];
+    let show = r#"
+        load = dir: import (./. + "/${dir}/large.nix") { prefix = dir; };
+        tail = file: builtins.substring 51 99 file;
+        at = pos: "${tail pos.file}:${toString pos.line}:${toString pos.column}";
+        show = dir: let m = load dir; in builtins.concatStringsSep " " [
+            m.name (at m.pos.a) (at m.header)
+            (at (builtins.unsafeGetAttrPos "name" m)) (at (builtins.unsafeGetAttrPos "header" m))
+        ];
+    "#;
+    let all = r#"builtins.concatStringsSep "|" (map show [ "x" "y" "z" ])"#;
+    let other = "(import ./other { prefix = null; }).fail != null";
+    let expected = [("x", "1"), ("y", "2"), ("z", "3")].map(|(dir, near)| {
+        let file = format!("{dir}/large.nix");
+        format!("{dir}{near}{near} {file}:5:15 {file}:1:20 {file}:4:3 {file}:6:5")
+    });
+    assert_eq!(
+        plan(
+            &format!("let {show} in if {other} then {all} else null"),
+            &files
+        ),
+        Ok(expected.join("|"))
+    );
+    for dir in ["x", "y", "z"] {
+        let error = plan(
+            &format!(r#"let {show} in {all} + (load "{dir}").fail.bad"#),
+            &files,
+        );
+        let Err(Error::At {
+            file,
+            line: 8,
+            column: 5,
+            error,
+        }) = error
+        else {
+            panic!("{error:?}");
+        };
+        assert!(
+            file.ends_with(&format!("-source/{dir}/large.nix")),
+            "{file}"
+        );
+        assert_eq!(*error, Error::Throw("nested".into()));
+    }
 }
 
 #[test]
@@ -400,6 +548,49 @@ fn wrapped_set_budgets_the_whole_wrapper_and_each_field() {
     ] {
         assert!(run(bad, select).is_err());
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_third_large_module_is_refused_before_it_is_read() {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+
+    let [a, b, c] = ["a", "bb", "ccc"].map(|x| padded(&format!(r#"{{x="{x}";}}"#)));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nar");
+    // A body that changed on disk since its archive was verified fails when
+    // it is read, and only then.
+    let plan = |expression: &str, third: &str| {
+        let files = [("a", &a), ("b", &b), ("c", &c), ("same", &a)]
+            .map(|(path, data)| (path, data.as_bytes()));
+        let nar = flake_nar(expression, &files);
+        std::fs::write(&path, &nar).unwrap();
+        let archive = TarballLimits::default()
+            .read_nar_file(File::open(&path).unwrap(), &nar_hash(&nar))
+            .unwrap();
+        let name = [
+            b"name\0\0\0\0",
+            &(third.len() as u64).to_le_bytes()[..],
+            third.as_bytes(),
+        ];
+        let name = name.concat();
+        let entry = nar.windows(name.len()).position(|at| at == name).unwrap();
+        // The middle of the padding after the module's text.
+        let file = File::options().write(true).open(&path).unwrap();
+        file.write_all_at(b"x", (entry + MODULE / 2) as u64)
+            .unwrap();
+        let error = plan_source(&archive.index().unwrap()).unwrap_err();
+        error.root().clone()
+    };
+    let two = "(import ./a).x + (import ./b).x";
+    let three = format!("{two} + (import ./c).x");
+    assert_eq!(plan(&three, "c"), Error::Limit);
+    // Within the count, or as a possible copy, the module has to be read.
+    let one = "(import ./a).x + (import ./c).x";
+    assert!(matches!(plan(one, "c"), Error::SourceRead(_)));
+    let copy = format!("{two} + (import ./same).x");
+    assert!(matches!(plan(&copy, "same"), Error::SourceRead(_)));
 }
 
 // The shape node2nix generates: packages share a let-bound set of sources.

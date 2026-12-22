@@ -14,6 +14,8 @@ pub(crate) use strings::canonical_absolute;
 use self::lexer::{Token, identifier, tokenize};
 use crate::bundle::{Origin, SourcePath};
 use crate::{Error, Result};
+#[cfg(feature = "verified-sources")]
+use std::cell::OnceCell;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -410,7 +412,7 @@ pub(crate) fn parse_module(
         if state.large_set
             && let (Some(origin), Some(file)) = (origin, file)
         {
-            return large::parse(source, origin, file, &state.order);
+            return large::parse(source, origin, file, &state.order, &OnceCell::new());
         }
         return Err(Error::Limit);
     }
