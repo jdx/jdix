@@ -68,6 +68,8 @@ class Refusal(unittest.TestCase):
             "F='-A zip'; gh release download 2.36.0 -R NixOS/nix $F",
             "F=(-A zip); gh release download 2.36.0 -R NixOS/nix \"${F[@]}\"",
             "T=2.36.0 F=\"-A zip\"; gh release download $T -R NixOS/nix $F",
+            "F='-A zip' # it's small\ngh release download 2.36.0 -R NixOS/nix $F",
+            "F='-A zip' 2>/dev/null; gh release download 2.36.0 -R NixOS/nix $F",
             "F=$(echo -A zip); gh release download 2.36.0 -R NixOS/nix $F",
             "echo https://github.com/NixOS/nix/blob/master/a | xargs -n1 curl",
             "bash -c 'curl \\\nhttps://github.com/NixOS/nix/blob/master/a'",
