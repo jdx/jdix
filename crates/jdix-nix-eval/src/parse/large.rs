@@ -85,6 +85,7 @@ pub(super) fn parse(
         cursor: Some(Cursor::new(file, source, Some(&origin))),
         origin: Some(origin),
         tokens: &tokens,
+        operators: false,
     };
     let expr = parser.expression(0)?;
     let parsed = parser
@@ -96,6 +97,7 @@ pub(super) fn parse(
     }
     // Symbol order is fixed by the original file, never by demand order.
     order.record(&tokens, RETAINED_TOKENS)?;
+    order.note_operators(&parser);
     Ok(expr)
 }
 
@@ -344,6 +346,8 @@ impl Part {
             cursor: Some(Cursor::resume(&self.source, self.pos.clone())),
             origin: Some(self.origin.clone()),
             tokens: &tokens,
+            // The first pass over the whole file already noted its names.
+            operators: false,
         };
         let mut expr = parser.expression(0)?;
         parser.expect("", "end of expression")?;
