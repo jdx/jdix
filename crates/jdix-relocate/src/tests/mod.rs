@@ -1,4 +1,5 @@
 mod archive;
+mod beam;
 mod clone;
 mod compact;
 mod dangling;
@@ -23,6 +24,7 @@ mod sealed;
 mod shell;
 #[cfg(target_os = "macos")]
 mod sign;
+mod split;
 mod stale;
 mod store;
 mod support;

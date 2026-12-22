@@ -27,6 +27,7 @@ mod inspect;
 pub(crate) mod json;
 mod lists;
 mod matching;
+mod operators;
 mod plain;
 mod position;
 #[cfg(feature = "verified-sources")]
@@ -108,6 +109,9 @@ impl<'a> Scope<'a> {
 #[derive(Clone)]
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
+    // An arithmetic run up to this many operators, the unevaluated left
+    // operand of a replaced operator further along the same run.
+    Infix(&'a Expr, usize, Env<'a>),
     #[cfg(feature = "verified-sources")]
     JsonRecord(&'a str),
     Inherited(Id, &'a str),
@@ -736,6 +740,14 @@ impl<'a> Eval<'a> {
             Thunk::Pending(expr, env) => {
                 self.busy(id);
                 self.evaluate(expr, &env, depth + 1)?
+            }
+            Thunk::Infix(run, count, env) => {
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.charge(128)?;
+                self.busy(id);
+                self.infix(run, count, &env, depth + 1)?
             }
             #[cfg(feature = "verified-sources")]
             Thunk::Output { fields, name, path } => self.output_metadata(&fields, name, path)?,

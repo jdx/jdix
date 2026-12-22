@@ -24,6 +24,7 @@ pub struct LocalFlake {
     last_modified: Option<u64>,
     profile: ClosureProfile,
     omitted_gitlinks: bool,
+    archive: bool,
 }
 
 impl LocalFlake {
@@ -117,15 +118,22 @@ impl LocalFlake {
             git: None,
             last_modified: None,
             omitted_gitlinks,
+            archive: false,
             profile: ClosureProfile::default(),
         })
     }
 
-    /// Read the selected manifest's literal `inputs.self.submodules` flag.
-    /// Absent or false returns false. Unsupported self options and nonliteral
-    /// values fail. This reads only the captured NAR, never evaluates outputs
-    /// and does not authorize a checkout, network request or build.
+    /// Whether this Git tree needs the files of its submodules: the selected
+    /// manifest's literal `inputs.self.submodules` flag. Absent or false
+    /// returns false. Unsupported self options and nonliteral values fail.
+    /// Nix ignores the flag outside a Git tree, so this returns false after
+    /// [with_archive_source](Self::with_archive_source). It reads only the
+    /// captured NAR, never evaluates outputs and does not authorize a checkout,
+    /// network request or build.
     pub fn requests_submodules(&self) -> Result<bool, BuildError> {
+        if self.archive {
+            return Ok(false);
+        }
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
             .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
     }
@@ -149,6 +157,10 @@ impl LocalFlake {
 
     pub(crate) fn git(&self) -> Option<&LocalGitRevision> {
         self.git.as_ref()
+    }
+
+    pub(crate) fn is_archive(&self) -> bool {
+        self.archive
     }
 
     // The time evaluated code sees for a tree without Git metadata.
@@ -181,11 +193,23 @@ impl LocalFlake {
     fn source_options(&self) -> SourceOptions<'_> {
         SourceOptions {
             git: self.git.as_ref(),
+            archive: self.archive,
             last_modified: self.last_modified,
             profile: self.profile,
             overridden_inputs: &self.overridden_inputs,
             ..Default::default()
         }
+    }
+
+    /// State that this snapshot is an archive, such as a GitHub tarball, or a
+    /// plain directory, and not a Git tree. As in Nix, `inputs.self.submodules`
+    /// and `inputs.self.lfs` then have no effect, and `self` has no
+    /// `submodules` attribute. Never use this for a Git tree: evaluation would
+    /// accept it without the submodule files that the flake asks for.
+    #[must_use]
+    pub fn with_archive_source(mut self) -> Self {
+        self.archive = true;
+        self
     }
 
     /// Attach a modification timestamp for a non-Git snapshot (such as a
@@ -216,7 +240,10 @@ impl LocalFlake {
     /// The caller must verify HEAD and each recursive gitlink commit and tree,
     /// exclude Git metadata and untracked files, and independently authenticate
     /// the expected SHA-256 SRI of the complete expanded NAR. The snapshot
-    /// must not have replaced any gitlinks with empty directories. No Git
+    /// must not have replaced any gitlinks with empty directories. For
+    /// `inputs.self.submodules`, Nix reads every file as Git stores it, so the
+    /// snapshot must not contain line endings, `$Id$` keywords or encodings
+    /// that `.gitattributes` changed during the checkout. No Git
     /// operation or network access is performed here.
     pub fn with_git_submodules(
         mut self,
@@ -321,8 +348,8 @@ impl LocalFlake {
     /// Verify every complete input under the [Self::fetch_with] archive limits,
     /// charging each label. Only regular flake.nix files enter the parser, up
     /// to 128 files and 1 MiB total, regardless of [Self::with_closure_profile].
-    /// Every input needs an independent pin. Linked input manifests, ancestor
-    /// aliases and expanded Git snapshots are unsupported. Declarations
+    /// Every input needs an independent pin. Linked input manifests, relative
+    /// path inputs and expanded Git snapshots are unsupported. Declarations
     /// requesting submodules also fail.
     /// A missing entry is an error. No downloads, writes or output evaluation.
     /// This grants no permissions. Fetch and verify again before evaluation.
@@ -496,6 +523,7 @@ impl LocalFlake {
                 flake_dir: self.flake_dir.clone(),
                 profile: self.profile,
                 git: self.git.clone(),
+                archive: self.archive,
                 last_modified: self.last_modified(),
                 system: system.to_owned(),
                 installable: format!("{installable:?}"),
@@ -534,6 +562,7 @@ pub(crate) struct TracedContext {
     pub(crate) flake_dir: String,
     pub(crate) profile: ClosureProfile,
     pub(crate) git: Option<LocalGitRevision>,
+    pub(crate) archive: bool,
     pub(crate) last_modified: Option<u64>,
     pub(crate) system: String,
     pub(crate) installable: String,

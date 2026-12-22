@@ -123,6 +123,11 @@
 //! features. A lookup path such as `<nixpkgs>` parses, but no search path is
 //! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
 //! unsupported because Nix resolves them from files built into the evaluator.
+//! A lexical binding of `__sub`, `__mul`, `__div` or `__lessThan` replaces the
+//! operators it is behind, including unary minus and all four orderings, and
+//! `__findFile` replaces `<name>`. As in Nix, `with`, an importing file and
+//! builtins have no effect, and operands are passed unevaluated. Lookup
+//! paths under a binding of `__nixPath` alone are unsupported.
 //! `builtins.addErrorContext` preserves the primary error. Error traces
 //! are not rendered, so the context expression remains unevaluated.
 //! `builtins.trace` and `__trace` evaluate the message to its outer value and
@@ -503,9 +508,8 @@ impl CompatibilityTarget {
     /// outputs. Strings for other store paths fail.
     /// `builtins.scopedImport` takes the same archive paths as `import`, but not
     /// `<nix/fetchurl.nix>`. Its set adds names over the globals for that file
-    /// alone, and each call evaluates the file again. A set that defines `__sub`,
-    /// `__mul`, `__div`, `__lessThan`, `__findFile` or `__nixPath` is refused,
-    /// because Nix would use them for operators and `<name>` in the file.
+    /// alone, and each call evaluates the file again. Names such as `__sub` in the
+    /// set replace operators in the file, as a `let` around it would.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.

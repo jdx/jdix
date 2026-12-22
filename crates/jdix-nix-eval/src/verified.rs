@@ -15,6 +15,7 @@ mod fetcher;
 mod import;
 mod plan;
 mod references;
+mod relative;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
@@ -127,10 +128,13 @@ impl LocalGitRevision {
         self.expanded_hash.is_some()
     }
 
-    fn source_fields(&self) -> Vec<(&'static str, Meta)> {
+    // Nix describes submodules only for a tree that it fetched with Git.
+    fn source_fields(&self, archive: bool) -> Vec<(&'static str, Meta)> {
         let short = &self.revision[..7];
         let mut info = Vec::from(modified_fields(self.last_modified));
-        info.push(("submodules", Meta::Bool(self.has_submodules())));
+        if !archive {
+            info.push(("submodules", Meta::Bool(self.has_submodules())));
+        }
         if self.dirty {
             info.push(("dirtyRev", Meta::Text(format!("{}-dirty", self.revision))));
             info.push(("dirtyShortRev", Meta::Text(format!("{short}-dirty"))));
@@ -376,8 +380,11 @@ impl FlakeClosure {
 /// Each module has a separate allowance of 16 MiB and 2,097,152 tokens. Up to
 /// 32,768 fields, 8,192 tokens per field or wrapper, 131,072 additional
 /// identifiers, 131,072 free variable references and 131,072 tokens across all
-/// forced fields are supported, shared by all flat sets of a module. Reading a
-/// file as text still spends the ordinary aggregate byte budget.
+/// forced fields are supported, shared by all flat sets of a module.
+/// Files with the same bytes, as in two inputs that lock one nixpkgs revision,
+/// share all of these and count as one module. When the allowances run out,
+/// each further copy spends the ordinary aggregate byte budget, and so does
+/// reading a file as text.
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
 /// three subsequent catalogs of 64 KiB to 3 MiB each, up to 8 MiB combined
@@ -606,11 +613,14 @@ fn run_locked(
     };
     let invalid = |err| Error::Inputs(Box::new(err));
     let expanded = options.git.and_then(|git| git.expanded_hash.as_deref());
+    if options.archive && expanded.is_some() {
+        return Err(Error::InvalidPackage("an archive has no Git submodules"));
+    }
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
-    let (graph, alias) = locked_inputs::in_snapshot(lock, root_dir).map_err(invalid)?;
-    if inputs.len() != graph.nodes.len() - 1 - usize::from(alias.is_some()) {
+    let graph = locked_inputs::resolve(lock).map_err(invalid)?;
+    if inputs.len() != graph.pinned_inputs() {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
@@ -631,12 +641,7 @@ fn run_locked(
         (TreeId::archive(0), format!("{prefix}flake.nix")),
     )]);
     for (label, node) in &graph.nodes {
-        let Some(pin) = &node.source else {
-            if label != &graph.root {
-                trees.insert(label.clone(), (TreeId::archive(0), "flake.nix".into()));
-            }
-            continue;
-        };
+        let Some(pin) = &node.source else { continue };
         let archive = inputs
             .get(label)
             .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
@@ -662,10 +667,11 @@ fn run_locked(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
+    let relative = relative::bind(&graph, root_dir, &sources, &mut trees).map_err(invalid)?;
     let limits = options.profile.limits();
     let task = jdix_core::progress::Task::start(job.label());
     let result = on_worker(&limits, || {
-        let (mut bundle, expr) = Bundle::from_archives_with_extras(
+        let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
@@ -673,39 +679,44 @@ fn run_locked(
             &limits,
             options.fetcher.is_some(),
         )?;
-        bundle.ancestor_alias = alias;
         let ignored = locked_inputs::check_archives(
             lock,
             &bundle,
             &trees,
-            expanded.is_some(),
+            if options.archive {
+                locked_inputs::RootTree::Archive
+            } else {
+                locked_inputs::RootTree::Git {
+                    submodules: expanded.is_some(),
+                }
+            },
             options.overridden_inputs,
         )
         .map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
-            let (dir, info) = match &node.source {
+            // Nix gives a relative input the sourceInfo of its whole tree.
+            let place = relative.get(label);
+            let source = &graph.nodes[place.map_or(label, |place| &place.source)].source;
+            let (dir, info) = match source {
                 Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
                     if let Some(git) = options.git {
-                        info.extend(git.source_fields());
+                        info.extend(git.source_fields(options.archive));
                     } else if let Some(time) = options.last_modified {
                         info.extend(modified_fields(time));
                     }
-                    (if label == &graph.root { root_dir } else { "" }, info)
+                    (root_dir, info)
                 }
             };
+            let (dir, display) = place.map_or((dir, dir), |place| (&place.dir, &place.display));
             nodes.insert(
                 label.clone(),
                 LockedNode {
                     tree,
-                    display: if label != &graph.root && node.source.is_none() {
-                        bundle.ancestor_alias.as_deref()
-                    } else {
-                        None
-                    },
+                    display,
                     pin: node.source.as_ref(),
                     flake: node.flake,
                     dir,
@@ -716,6 +727,7 @@ fn run_locked(
         }
         let closure_inputs = closure::Inputs {
             nodes: &nodes,
+            archives: sources.len(),
             root: &graph.root,
             extras: options.fetch_trees,
             fetcher: options.fetcher,
@@ -836,7 +848,7 @@ fn with_graph<T>(
 ) -> Result<T> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
-    if archives.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+    if archives.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     let mut budget = Budget {
