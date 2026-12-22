@@ -45,6 +45,15 @@ fn channel_declarations_match_only_the_corresponding_release() {
             "https://channels.nixos.org/nixos-unstable-small/nixexprs.tar.xz",
             "https://releases.nixos.org/nixos/unstable-small/nixos-26.05pre982961.0123456789ab/nixexprs.tar.xz",
         ),
+        // The archive of a small stable channel has the name of the series.
+        (
+            "https://channels.nixos.org/nixos-25.05-small/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixos/25.05-small/nixos-25.05.813814.0123456789ab/nixexprs.tar.xz",
+        ),
+        (
+            "https://channels.nixos.org/nixpkgs-25.05-darwin/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixpkgs/25.05-darwin/nixpkgs-darwin-25.05pre813816.0123456789ab/nixexprs.tar.xz",
+        ),
         // The older spelling redirects to the same channel.
         (
             "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.xz",
@@ -150,6 +159,49 @@ fn a_release_query_can_only_repeat_the_locked_revision_and_time() {
 }
 
 #[test]
+fn a_small_stable_channel_is_distinct_from_the_full_one() {
+    let small = STABLE.replace("25.05", "25.05-small");
+    let archive = ARCHIVE.replace("25.05/", "25.05-small/");
+    let check = |channel: &str, url: &str| {
+        reconcile(&flake(channel), &lock(channel, url).to_string()).is_ok()
+    };
+    assert!(check(&small, &archive));
+    assert!(!check(STABLE, &archive));
+    assert!(!check(&small, ARCHIVE));
+    assert!(!check(&small.replace("25.05", "25.11"), &archive));
+}
+
+#[test]
+fn a_darwin_release_repeats_the_series_of_its_channel() {
+    let channel = "https://channels.nixos.org/nixpkgs-25.05-darwin/nixexprs.tar.xz";
+    let release = "https://releases.nixos.org/nixpkgs/25.05-darwin/nixpkgs-darwin-25.05pre813816.0123456789ab/nixexprs.tar.xz";
+    assert!(nixos_release_path(release).is_some());
+    for bad in [
+        release.replace("25.05-darwin/", "25.11-darwin/"),
+        release.replace("25.05-darwin/", "25.05/"),
+        release.replace("25.05-darwin/", "25.05-small/"),
+        release.replace("25.05-darwin/", ""),
+        release.replace("nixpkgs-darwin-", "nixpkgs-"),
+        release.replace("nixpkgs/", "nixos/"),
+        release.replace("pre", "."),
+        release.replace("pre", "beta"),
+        release.replace("25.05", "25.06"),
+    ] {
+        assert_eq!(nixos_release_path(&bad), None, "{bad}");
+    }
+    let text = lock(channel, release).to_string();
+    reconcile(&flake(channel), &text).unwrap();
+    for other in [
+        channel.replace("25.05", "25.11"),
+        channel.replace("25.05-darwin", "unstable"),
+        STABLE.into(),
+    ] {
+        let text = lock(&other, release).to_string();
+        assert!(reconcile(&flake(&other), &text).is_err(), "{other}");
+    }
+}
+
+#[test]
 fn an_indirect_nixpkgs_channel_must_match_the_lock() {
     let mut data = lock(CHANNEL, &RELEASE.replace(".xz", ".zst"));
     data["nodes"]["source"]["original"] =
@@ -173,7 +225,8 @@ fn bare_indirect_nixpkgs_accepts_only_nixpkgs_unstable_releases() {
 
     let explicit = r#"{ inputs.nixpkgs.url = "nixpkgs"; outputs = { self, nixpkgs }: {}; }"#;
     let implicit = r#"{ outputs = { self, nixpkgs }: {}; }"#;
-    for manifest in [explicit, implicit] {
+    let scheme = r#"{ inputs.nixpkgs.url = "flake:nixpkgs"; outputs = { self, nixpkgs }: {}; }"#;
+    for manifest in [explicit, scheme, implicit] {
         let graph = reconcile(manifest, &data.to_string()).unwrap();
         let pin = graph.nodes["source"].source.as_ref().unwrap();
         assert_eq!(pin.forge, Forge::NixosReleases);
@@ -287,6 +340,11 @@ fn transport_and_lock_reject_malformed_release_keys() {
         ARCHIVE.replace(".org/", ".org@other.invalid/"),
         ARCHIVE.replace("25.05/", "25.11/"),
         ARCHIVE.replace("25.05/", "unstable/"),
+        ARCHIVE.replace("25.05/", "25.11-small/"),
+        ARCHIVE.replace("25.05/", "25.05-large/"),
+        ARCHIVE.replace("25.05/", "-small/"),
+        ARCHIVE.replace("25.05/", "25.05-small-small/"),
+        ARCHIVE.replace("25.05", "25.05-small"),
         ARCHIVE.replace("25.05/", "25.05/../25.05/"),
         ARCHIVE.replace("25.05", "25.06"),
         ARCHIVE.replace("25.05", "5.05"),

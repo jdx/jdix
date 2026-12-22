@@ -1703,6 +1703,13 @@ fn open_verified<R: Read>(
             let decoder = lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
             verified_file(store, decoder, size, hash)?
         }
+        Compression::Bzip2 => {
+            // Parallel compressors write several streams one after another.
+            // The decoder needs at most a few MiB.
+            let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
+            let decoder = bzip2::read::MultiBzDecoder::new(transfer);
+            verified_file(store, decoder, size, hash)?
+        }
         Compression::None => verified_file(store, transfer, size, hash)?,
     };
     Ok(BufReader::with_capacity(COPY_BUF_LEN, archive))
