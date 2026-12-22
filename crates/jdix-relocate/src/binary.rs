@@ -822,7 +822,9 @@ pub(crate) fn check_large_archive(
         return Ok(());
     };
     let limit = crate::tree::input_limit();
-    let ranges = Ranges::new(file, size, limit, u64::MAX)?;
+    // The limit is on a member, which is read with what frames it.
+    let longest = limit + archive::FRAME as u64;
+    let ranges = Ranges::new(file, size, longest, u64::MAX)?;
     let checked = archive::validate(&ranges, first as usize);
     ranges.result(checked)
 }
@@ -842,6 +844,8 @@ pub(crate) fn check_large(file: &File, size: u64, head: &[u8], text: bool) -> io
     }
     let limit = crate::tree::input_limit();
     if head.starts_with(b"\x7fELF") {
+        // [check_elf] holds the program headers, a dynamic table and its
+        // strings at once, so the limit is on all of them together.
         let ranges = Ranges::new(file, size, limit, limit)?;
         let checked = check_elf(&ranges);
         return ranges.result(checked);

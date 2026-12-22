@@ -204,6 +204,44 @@ fn large_archives_are_refused_like_small_ones() {
     }
 }
 
+/// The limit is on a member, not on the header, padding and start of the next
+/// member that are read with it.
+#[test]
+fn an_archive_member_at_the_limit_is_accepted() {
+    let even = elf_object(ROOT, &[0x90; 4096]);
+    let mut odd = even.clone();
+    odd.push(0);
+    for object in [even, odd] {
+        let limit = object.len() as u64;
+        let bytes = gnu(&[("a.o", object), ("b.o", elf_object(ROOT, &[0x90; 8]))]);
+        let (_, report) = same(limit, "lib/lib.a", &bytes).unwrap();
+        assert_eq!(report.archives_changed, 1);
+    }
+}
+
+/// The tables of an ELF are held together, so they share one limit.
+#[test]
+fn elf_tables_over_the_limit_together_are_refused() {
+    let with_strings = |size: u64| {
+        let mut bytes = elf(LIMIT as usize + 4096, &[]);
+        bytes[0x398..0x3a0].copy_from_slice(&size.to_le_bytes());
+        bytes
+    };
+    let (_, report) = same(LIMIT, "bin/tool", &with_strings(LIMIT - 4096)).unwrap();
+    assert_eq!(report.elf_files_changed, 1);
+
+    let dir = private();
+    let trees = object_with(dir.path(), "bin/tool", &with_strings(LIMIT - 64));
+    let error = relocated(LIMIT, &trees, private().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(
+        error
+            .to_string()
+            .contains("tables together exceed the 2 MiB limit"),
+        "{error}"
+    );
+}
+
 #[test]
 fn an_archive_member_over_the_limit_is_refused() {
     let path = format!("{ROOT}/x");

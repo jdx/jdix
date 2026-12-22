@@ -38,7 +38,8 @@ pub(crate) struct Ranges<'a> {
     size: usize,
     /// The longest range to read at once.
     longest: usize,
-    /// How many more bytes to read in total.
+    /// How many more bytes to read in total. A check that holds several
+    /// ranges at once is bounded by this rather than by `longest`.
     budget: Cell<u64>,
     error: RefCell<Option<io::Error>>,
 }
@@ -78,8 +79,15 @@ impl Source for Ranges<'_> {
             return None;
         }
         let left = self.budget.get().checked_sub(range.len() as u64);
+        let limit = self.longest >> 20;
         let read = match left {
-            Some(left) if range.len() <= self.longest => {
+            _ if range.len() > self.longest => Err(unsupported(format!(
+                "a table or archive member exceeds the {limit} MiB limit"
+            ))),
+            None => Err(unsupported(format!(
+                "tables together exceed the {limit} MiB limit"
+            ))),
+            Some(left) => {
                 self.budget.set(left);
                 let mut bytes = vec![0; range.len()];
                 self.file
@@ -92,10 +100,6 @@ impl Source for Ranges<'_> {
                         _ => e,
                     })
             }
-            _ => Err(unsupported(format!(
-                "a table or archive member exceeds the {} MiB limit",
-                self.longest >> 20
-            ))),
         };
         match read {
             Ok(bytes) => Some(Cow::Owned(bytes)),

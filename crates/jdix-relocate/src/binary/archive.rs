@@ -15,6 +15,10 @@ use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
 
+/// What [check] reads along with a member's bytes: its header, a padding byte
+/// and enough of the next member to decide a reference.
+pub(super) const FRAME: usize = 60 + 1 + SHORTEST_REFERENCE - 1;
+
 pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     let Some(first) = next_reference(bytes, 0) else {
         return Ok(false);
