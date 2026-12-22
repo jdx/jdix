@@ -463,14 +463,10 @@ fn rewrite(mut value: &str, paths: &BTreeMap<&str, &str>) -> Result<String, Buil
     Ok(result)
 }
 
-/// Nix replaces `builtins.placeholder "out"` with the output's store path when
-/// the build starts. The relocation then maps that path like any other
-/// reference, so the builder sees the private output it writes to.
+/// An argument or variable as a relocated builder sees it: the placeholder of
+/// `out` resolved, and every store path mapped.
 fn relocate(value: &str, out: &str, paths: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
-    rewrite(
-        &value.replace(&store::placeholder("out"), &format!("{STORE}{out}")),
-        paths,
-    )
+    todo!()
 }
 
 struct Bindings<'a> {

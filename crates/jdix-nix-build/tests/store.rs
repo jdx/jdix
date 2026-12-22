@@ -41,7 +41,6 @@ printf '#!%s/sh\necho hello\n' "$bin" > "$out/bin/hello"
 $bin/chmod +x "$out/bin/hello"
 printf '%s\n' "$out" > "$out/share/self"
 printf '%s\n' "$NIX_STORE/${suffix-}" > "$out/share/extra"
-printf '%s\n' "$prefix" > "$out/share/prefix"
 {
   printf '%s\n' "$HOME" "$NIX_BUILD_TOP" "$TMPDIR" "$NIX_STORE" "$PWD" "$PATH"
   $bin/id -un
@@ -109,8 +108,6 @@ fn document(extra: Option<&str>) -> Value {
         "outputs": "out",
         "out": OUT,
         "data": DATA,
-        // `builtins.placeholder "out"`, resolved when the build starts.
-        "prefix": "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9/bin",
     });
     if let Some(suffix) = extra {
         env["suffix"] = json!(suffix);
@@ -191,7 +188,6 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(read("share/ref"), format!("{DATA}/value\n"));
     assert_eq!(read("share/value"), "42\n");
     assert_eq!(read("share/self"), format!("{OUT}\n"));
-    assert_eq!(read("share/prefix"), format!("{OUT}/bin\n"));
     assert_eq!(
         read("share/env"),
         "/homeless-shelter\n/build\n/build\n/nix/store\n/build\n/path-not-set\n\

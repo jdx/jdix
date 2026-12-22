@@ -136,6 +136,16 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
 }
 
+/// Whether `system` can be a derivation's platform.
+fn valid_system(system: &str) -> bool {
+    todo!()
+}
+
+/// The platform field, with its quotes.
+fn write_system(s: &mut String, system: &str) {
+    todo!()
+}
+
 fn edge(s: &mut String, key: &str, outputs: &BTreeSet<&str>) {
     s.push('(');
     quote(s, key);
@@ -203,10 +213,7 @@ impl Derivation<'_> {
         {
             return Err(invalid("invalid or shadowed derivation output"));
         }
-        // The platform is a verbatim ATerm field. Reject delimiters that
-        // would make the resulting file unreadable, but preserve whitespace.
-        if self.system.is_empty()
-            || self.system.contains(['\0', '"', '\\'])
+        if !valid_system(self.system)
             || self.builder.is_empty()
             || self.builder.contains('\0')
             || self.args.iter().any(|s| s.contains('\0'))
@@ -254,12 +261,17 @@ impl Derivation<'_> {
         inputs
     }
 
+    /// The input derivations as the masked text lists them.
+    fn masked_inputs(&self) -> String {
+        todo!()
+    }
+
     fn fields(&self) -> String {
         let mut fields = String::new();
         list(&mut fields, self.sources.iter().copied(), quote);
-        fields.push_str(",\"");
-        fields.push_str(self.system);
-        fields.push_str("\",");
+        fields.push(',');
+        write_system(&mut fields, self.system);
+        fields.push(',');
         quote(&mut fields, self.builder);
         fields.push(',');
         list(&mut fields, self.args.iter().copied(), quote);
@@ -330,22 +342,7 @@ impl Derivation<'_> {
     /// come from the same graph as the paths embedded in arguments and env.
     pub fn compute(&self) -> Result<Computed> {
         self.validate()?;
-        // Substitution can change sort order. Keep file and masked inputs
-        // separately ordered and never silently drop a colliding selection.
-        let mut hashes = BTreeMap::new();
-        for input in self.inputs.values() {
-            // The lowercase hex encoding has the same order as the digest bytes.
-            // Distinct .drv paths may resolve to the same input hash.
-            // Keep the paths separate in the file, union selections for masking.
-            hashes
-                .entry(input.input_hash)
-                .or_insert_with(BTreeSet::new)
-                .extend(input.outputs.iter().copied());
-        }
-        let mut masked_inputs = String::new();
-        list(&mut masked_inputs, &hashes, |s, (key, ids)| {
-            edge(s, &identity::hex(key), ids)
-        });
+        let masked_inputs = self.masked_inputs();
         let encoder = self.encoder();
         let masked_hash = {
             let encode = encoder.resolve(&BTreeMap::new(), "", "");
@@ -564,87 +561,6 @@ mod tests {
             next.inputs.remove(second);
             assert_eq!(next.compute().unwrap().outputs["out"], out);
         }
-    }
-
-    #[test]
-    fn system_is_a_verbatim_platform_field() {
-        let long = "z".repeat(212);
-        for (system, path) in [
-            (
-                "a/b",
-                "/nix/store/bm7qflbxb21rmp0fczglrfq7m22lf041-sample.drv",
-            ),
-            (
-                long.as_str(),
-                "/nix/store/ky5h2g4kgpq2anj654vpxc0gf4qlzz07-sample.drv",
-            ),
-            (
-                "a\nb",
-                "/nix/store/j6bldpw2cvxgi8yf06fcrqhsnjnd1nqa-sample.drv",
-            ),
-        ] {
-            let mut drv = sample("sample");
-            drv.system = system;
-            drv.env.insert("system", system);
-            assert_eq!(drv.compute().unwrap().drv_path, path);
-        }
-        for system in ["", "a\0b", "a\"b", "a\\b"] {
-            let mut drv = sample("sample");
-            drv.system = system;
-            assert!(drv.compute().is_err());
-        }
-    }
-
-    #[test]
-    fn aliases_union_selected_outputs_only_in_the_masked_derivation() {
-        // Two fetch recipes supply identical bytes to a multi-output node.
-        let fixed = identity::FixedOutput::flat("demo", Sha256::digest(b"payload").into()).unwrap();
-        let middle = |fetch| {
-            let mut spec = sample("middle");
-            spec.outputs.insert("dev");
-            spec.env.insert("outputs", "out dev");
-            spec.env.insert("x", &fixed.path);
-            spec.inputs.insert(
-                fetch,
-                Input {
-                    input_hash: fixed.input_hash,
-                    outputs: BTreeSet::from(["out"]),
-                },
-            );
-            spec.compute().unwrap()
-        };
-        let a = middle("/nix/store/d69lcn878hv8j6bdhp72jz3dxk47r5dq-demo.drv");
-        let b = middle("/nix/store/w0spa1jknafd2bjjnfznhnm8m3d1f2ij-demo.drv");
-        assert_ne!(a.drv_path, b.drv_path);
-        assert_eq!(a.input_hash, b.input_hash);
-        let x = format!("{}:{}", a.outputs["out"], b.outputs["dev"]);
-        let mut parent = sample("final");
-        parent.env.insert("x", &x);
-        parent.inputs.insert(&a.drv_path, select(&a, "out"));
-        parent.inputs.insert(&b.drv_path, select(&b, "dev"));
-        let split = parent.compute().unwrap();
-        assert_eq!(
-            split.drv_path,
-            "/nix/store/7nhj2ldiqzg5r45slnc56dmmh83h6qz5-final.drv"
-        );
-        assert_eq!(
-            split.outputs["out"],
-            "/nix/store/3db4pshnqmhisniangaallz8rsl6bqhi-final"
-        );
-        parent.inputs.remove(b.drv_path.as_str());
-        parent
-            .inputs
-            .get_mut(a.drv_path.as_str())
-            .unwrap()
-            .outputs
-            .insert("dev");
-        let joined = parent.compute().unwrap();
-        assert_eq!(
-            joined.drv_path,
-            "/nix/store/cbs7hsvf9hc1jc9036nfk8x7w3w6lwdm-final.drv"
-        );
-        assert_eq!(joined.input_hash, split.input_hash);
-        assert_eq!(joined.outputs, split.outputs);
     }
 
     #[test]

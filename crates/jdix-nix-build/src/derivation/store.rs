@@ -218,12 +218,9 @@ pub(crate) fn nix32(bytes: &[u8; 32]) -> String {
     result
 }
 
-/// `builtins.placeholder output`: a slash and the Nix base-32 SHA-256 of
-/// `nix-output:<output>`. Input-addressed derivations keep it, and Nix
-/// replaces it with the output path when the build starts.
+/// The text that `builtins.placeholder output` evaluates to.
 pub(crate) fn placeholder(output: &str) -> String {
-    let hash = nix32(&Sha256::digest(format!("nix-output:{output}")).into());
-    format!("/{}", &hash["sha256:".len()..])
+    todo!()
 }
 
 /// The longest allowed object name that a greedily matched reference starts
@@ -583,21 +580,6 @@ impl StorePlan {
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-        // Nix resolves each output's placeholder in everything the builder
-        // sees, but the recipe identity keeps the derivation as written.
-        let placeholders: Vec<_> = outputs
-            .iter()
-            .map(|(name, path)| (placeholder(name), format!("{STORE}{path}")))
-            .collect();
-        let resolve = |s: &str| {
-            let mut s = s.to_owned();
-            for (placeholder, path) in &placeholders {
-                if s.contains(placeholder.as_str()) {
-                    s = s.replace(placeholder.as_str(), path);
-                }
-            }
-            s
-        };
         let owned: BTreeMap<String, String> = outputs
             .iter()
             .map(|(name, path)| ((*name).to_owned(), (*path).to_owned()))
@@ -610,46 +592,9 @@ impl StorePlan {
         } else {
             BTreeMap::new()
         };
-        match &drv.structured_attrs {
-            Some(attrs) => {
-                // Like Nix, render first and rewrite the text, so keys
-                // keep the order of the attributes as written.
-                let (json, sh) = structured::files(attrs, &owned);
-                for (name, file, text) in [
-                    ("NIX_ATTRS_JSON_FILE", structured::JSON_FILE, json),
-                    ("NIX_ATTRS_SH_FILE", structured::SH_FILE, sh),
-                ] {
-                    env.insert(name.into(), format!("/build/{file}"));
-                    build_paths.insert(name.to_owned());
-                    build_files.push((file.into(), resolve(&text)));
-                }
-            }
-            None => {
-                let names: BTreeSet<_> = drv
-                    .env
-                    .get("passAsFile")
-                    .into_iter()
-                    .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
-                    .filter(|name| !name.is_empty())
-                    .collect();
-                for (key, value) in &drv.env {
-                    if names.contains(key.as_str()) {
-                        // Only the name digest reaches the filesystem. A later
-                        // explicit fooPath shadows the generated variable.
-                        let hash = nix32(&Sha256::digest(key.as_bytes()).into());
-                        let file = format!(".attr-{}", &hash["sha256:".len()..]);
-                        env.insert(format!("{key}Path"), format!("/build/{file}"));
-                        build_paths.insert(format!("{key}Path"));
-                        build_files.push((file, resolve(value)));
-                    } else {
-                        // A later variable with the same name as a generated
-                        // path replaces it.
-                        build_paths.remove(key);
-                        env.insert(key.clone(), resolve(value));
-                    }
-                }
-            }
-        }
+        // Fill `env`, `build_files` and `build_paths` from the derivation, with
+        // the placeholders of its outputs resolved.
+        todo!();
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
             env.insert(name.into(), "/build".into());
             build_paths.insert(name.into());
@@ -662,7 +607,7 @@ impl StorePlan {
             id,
             outputs: owned,
             builder: drv.builder.clone(),
-            args: drv.args.iter().map(|a| resolve(a)).collect(),
+            args: todo!(),
             env,
             build_files,
             build_paths,
@@ -1009,15 +954,6 @@ mod tests {
         fs::set_permissions(&top, fs::Permissions::from_mode(0o555)).unwrap();
         remove_tree(&top).unwrap();
         assert!(!top.exists());
-    }
-
-    #[test]
-    fn placeholder_matches_nix() {
-        // `builtins.placeholder "out"` in official Nix 2.36.
-        assert_eq!(
-            placeholder("out"),
-            "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"
-        );
     }
 
     #[test]

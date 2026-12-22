@@ -214,16 +214,7 @@ impl DevShellPlan {
                     ));
                 }
                 let hook = env_hook.or(top_hook);
-                let replace_placeholders = |mut text: String| {
-                    for (name, output_name) in &plan.outputs {
-                        let placeholder = super::store::placeholder(name);
-                        let out_path = format!("{STORE}{output_name}");
-                        if text.contains(&placeholder) {
-                            text = text.replace(&placeholder, &out_path);
-                        }
-                    }
-                    text
-                };
+                let replace_placeholders = |text: String| -> String { todo!() };
                 let has_stripped_env = attrs
                     .get("env")
                     .and_then(|v| v.as_object())
@@ -415,12 +406,7 @@ impl DevShellPlan {
                 }
                 // Never let passAsFile turn the withheld hook into a readable
                 // shellHookPath, or replace a required setup binding by a file.
-                let pass_as_file: Vec<_> = drv
-                    .env
-                    .get("passAsFile")
-                    .into_iter()
-                    .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
-                    .collect();
+                let pass_as_file: Vec<&str> = todo!();
                 for key in ["shellHook", "stdenv", "IN_NIX_SHELL", "HOME"]
                     .into_iter()
                     .chain(outputs.keys().map(String::as_str))
