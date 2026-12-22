@@ -1,6 +1,6 @@
 //! Locks written from the immutable link of Nix's Lockable HTTP Tarball
-//! Protocol. The shapes and the metadata follow Nix 2.36.0 and the locks of
-//! earlier versions, which keep the link's query.
+//! Protocol. The shapes and the metadata follow Nix 2.36.0. Nix writes the link
+//! without its query, but locks in use can keep it.
 
 use jdix_nix_eval::locked_inputs::{Error, Forge, Location, fetch_pins, reconcile};
 use serde_json::{Value, json};

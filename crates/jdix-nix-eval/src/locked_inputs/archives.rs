@@ -208,8 +208,10 @@ fn linked(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     }
     let last_modified = number("lastModified")?;
     let rev_count = number("revCount")?;
-    // Some Nix versions keep the link's query. It can only repeat the lock's
-    // own attributes, each at most once.
+    // Nix records the link without its query, but locks in use keep it. Nix
+    // 2.36 evaluates them when the store has the tree or the server repeats no
+    // link, and otherwise asks for the lock to be rewritten. Here the query can
+    // only repeat the lock's own attributes, each at most once.
     if let Some(query) = query {
         let mut seen = Vec::new();
         for pair in query.split('&') {
