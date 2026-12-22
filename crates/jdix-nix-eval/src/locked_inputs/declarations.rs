@@ -74,8 +74,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
 /// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
 /// respectively, or the matching bare nixpkgs archive or cached path described above. No registry is consulted.
-/// Other implicit inputs are unsupported. The root and its shared ancestor may declare
-/// `inputs.self.submodules`, and it must be a literal boolean. This check
+/// Other implicit inputs are unsupported. The root and relative inputs may declare
+/// `inputs.self.submodules`, and it must be a literal boolean. As in Nix, only
+/// the root's has an effect. This check
 /// never activates Git fetching. Evaluation requires a matching snapshot
 /// supplied by the caller. A relative input is declared as `path:./sub`,
 /// `./sub` in a string, a literal `type` and `path`, or a path literal. The
@@ -120,7 +121,6 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         Declaring {
             id: &raw.root,
             prefix: &[],
-            self_options: true,
         },
         &BTreeMap::new(),
         &mut BTreeSet::new(),
@@ -156,13 +156,11 @@ pub(super) struct Declaring<'a> {
     pub id: &'a str,
     /// Input names leading here from the root.
     pub prefix: &'a [&'a str],
-    /// Whether `inputs.self` can set options, as in the root flake and the
-    /// flakes above it in the same tree.
-    pub self_options: bool,
 }
 
 pub(super) struct CheckedInputs {
     pub overrides: BTreeMap<String, BTreeSet<String>>,
+    /// Whether the root flake asks for the submodules of its tree.
     pub submodules: Option<bool>,
 }
 pub(super) fn check_inputs(
@@ -182,7 +180,8 @@ pub(super) fn check_inputs(
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    let submodules = if flake.self_options {
+    // A relative input is part of its parent's tree, so Nix ignores its flag.
+    let submodules = if prefix.is_empty() || node.parent.is_some() {
         submodule_flag(inputs)?
     } else {
         None
@@ -251,7 +250,7 @@ pub(super) fn check_inputs(
     }
     Ok(CheckedInputs {
         overrides: children,
-        submodules,
+        submodules: submodules.filter(|_| prefix.is_empty()),
     })
 }
 

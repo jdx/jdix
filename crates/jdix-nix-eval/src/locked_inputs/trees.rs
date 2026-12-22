@@ -106,7 +106,6 @@ impl<'a> Prepared<'a> {
             prepared.graph.nodes.len(),
             false,
             overridden_inputs,
-            |id| id == raw.root,
             |id| {
                 prepared
                     .bundle
@@ -132,20 +131,12 @@ pub(crate) fn check_archives(
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
-    let (root_tree, root_path) = &trees[&raw.root];
     check_declarations(
         &raw,
         &urls,
         graph.nodes.len(),
         submodules,
         overridden_inputs,
-        // The root and the flakes above it in the same tree. Compare the
-        // bound directories, since a path can spell each in many ways.
-        |id| {
-            let (tree, path) = &trees[id];
-            let dir = path.strip_suffix("flake.nix");
-            tree == root_tree && dir.is_some_and(|dir| root_path.starts_with(dir))
-        },
         |id| {
             let (tree, path) = &trees[id];
             bundle.load(*tree, path).map(|(_, expr)| expr)
@@ -178,7 +169,6 @@ fn check_declarations<'e>(
     nodes: usize,
     submodules: bool,
     overridden_inputs: &[String],
-    self_options: impl Fn(&str) -> bool,
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
 ) -> Result<Vec<&'static str>, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
@@ -212,7 +202,6 @@ fn check_declarations<'e>(
             Declaring {
                 id,
                 prefix: &prefix,
-                self_options: self_options(id),
             },
             &overridden_by_node,
             &mut ignored,

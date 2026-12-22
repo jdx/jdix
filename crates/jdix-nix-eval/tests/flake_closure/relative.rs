@@ -267,10 +267,11 @@ fn an_escaping_path_literal_matches_no_lock() {
     }
 }
 
-// The lock and `outPath` keep the spelling, but only the directory decides
-// whether a flake is above the root and so can repeat its self options.
+// Recorded from Nix 2.36.0: in a Git tree with a submodule, `./s`, `../b` and
+// `..` lock and evaluate the same without the option and with either value, and
+// the tree has no submodule files. Only the root flake sets it for the tree.
 #[test]
-fn a_flake_above_the_root_can_set_self_options_through_any_spelling() {
+fn a_relative_input_cannot_set_the_submodules_of_its_tree() {
     const PLAIN: &str = "outputs = { self }: { v = \"a\"; };";
     let check = |path: &str, target: &str, option: &str| {
         let root = format!(
@@ -295,7 +296,6 @@ fn a_flake_above_the_root_can_set_self_options_through_any_spelling() {
         files.insert(target, format!("{{ {option} {PLAIN} }}"));
         evaluate(&files, "a/sub", &[])
     };
-    let no = "inputs.self.submodules = false;";
     for (path, target) in [
         ("..", "a/flake.nix"),
         ("../../a", "a/flake.nix"),
@@ -304,24 +304,20 @@ fn a_flake_above_the_root_can_set_self_options_through_any_spelling() {
         ("../../a/b/..", "a/flake.nix"),
         ("../..", "flake.nix"),
         ("../../a/..", "flake.nix"),
-    ] {
-        for option in ["", no] {
-            let result = check(path, target, option);
-            assert!(result.is_ok(), "{path} {option}: {:?}", result.err());
-        }
-        // The root's tree was collected without submodules.
-        let err = check(path, target, "inputs.self.submodules = true;").unwrap_err();
-        assert!(mismatched(&err), "{path}: {err}");
-    }
-    // A flake beside or below the root is not above it.
-    for (path, target) in [
         ("../b", "a/b/flake.nix"),
         ("../../a/su", "a/su/flake.nix"),
         ("./s", "a/sub/s/flake.nix"),
     ] {
-        check(path, target, "").unwrap();
-        let err = check(path, target, no).unwrap_err();
-        assert!(mismatched(&err), "{path}: {err}");
+        for option in [
+            "",
+            "inputs.self.submodules = false;",
+            "inputs.self.submodules = true;",
+        ] {
+            let result = check(path, target, option);
+            assert!(result.is_ok(), "{path} {option}: {:?}", result.err());
+        }
+        // Ignoring the option is no reason to accept any value.
+        assert!(check(path, target, "inputs.self.submodules = 1;").is_err());
     }
 }
 
