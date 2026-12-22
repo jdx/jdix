@@ -123,7 +123,7 @@ struct Word {
     pattern: Pattern,
     /// Whether the word began, if only with an empty string.
     started: bool,
-    /// The first bytes, to recognize `case` and `=~`.
+    /// The first bytes, to recognize `case`, `=~` and the end of `find -exec`.
     head: [u8; 4],
     len: usize,
     /// Whether the last byte is an unquoted `=`, which an array can follow.
@@ -171,7 +171,9 @@ impl Word {
 
     /// Whether the word is the descriptor of the redirection right after it.
     fn is_descriptor(&self) -> bool {
-        self.is_plain() && self.len > 0 && self.program().iter().all(u8::is_ascii_digit)
+        self.is_plain()
+            && (1..=self.name.len()).contains(&self.len)
+            && self.program().iter().all(u8::is_ascii_digit)
     }
 
     fn is(&self, text: &[u8]) -> bool {
@@ -258,26 +260,66 @@ impl Word {
 #[derive(Clone, Copy, PartialEq)]
 struct Command {
     operands: Operands,
-    /// `find` can run other programs.
-    find: bool,
+    find: Find,
+    /// Whether the words are those of `[[ … ]]`, where operators and
+    /// parentheses separate no commands.
+    test: bool,
+}
+
+/// Whether the command is `find`, which can run other programs.
+#[derive(Clone, Copy, PartialEq)]
+enum Find {
+    No,
+    Yes,
+    /// The words are those of a program that it runs, the last one being
+    /// `{}` or not.
+    Exec {
+        file: bool,
+    },
 }
 
 impl Command {
     const NEW: Self = Self {
         operands: Operands::Program(Before::Nothing),
-        find: false,
+        find: Find::No,
+        test: false,
     };
     /// The words of an array.
     const ARRAY: Self = Self {
         operands: Operands::Text,
-        find: false,
+        find: Find::No,
+        test: false,
     };
+
+    /// The command after an operator or a parenthesis.
+    fn next(self) -> Self {
+        if self.test { self } else { Self::NEW }
+    }
 
     fn read(&mut self, word: &Word) {
         let name = word.program();
-        if self.find && matches!(name, b"-exec" | b"-execdir") {
-            self.operands = Operands::Program(Before::Wrapper);
+        if self.test {
+            self.test = !(word.is_plain() && name == b"]]");
             return;
+        }
+        match self.find {
+            Find::Yes if word.len == word.name_len && matches!(name, b"-exec" | b"-execdir") => {
+                self.find = Find::Exec { file: false };
+                self.operands = Operands::Program(Before::Wrapper);
+                return;
+            }
+            // Its own words go on after `;`, and after `{} +`.
+            Find::Exec { file } if word.is(b";") || file && word.is(b"+") => {
+                self.find = Find::Yes;
+                self.operands = Operands::Text;
+                return;
+            }
+            Find::Exec { .. } => {
+                self.find = Find::Exec {
+                    file: word.is(b"{}"),
+                }
+            }
+            Find::No | Find::Yes => {}
         }
         // Later words are what an earlier one works on.
         let Operands::Program(before) = self.operands else {
@@ -295,9 +337,15 @@ impl Command {
             {
                 Operands::Program(Before::Nothing)
             }
+            b"[[" if before == Before::Nothing && word.is_plain() => {
+                self.test = true;
+                Operands::Text
+            }
             b"sed" | b"gsed" | b"perl" => Operands::Patterns,
             b"find" | b"gfind" => {
-                self.find = true;
+                if self.find == Find::No {
+                    self.find = Find::Yes;
+                }
                 Operands::Text
             }
             // These also take variables for the program that they run.
@@ -441,6 +489,10 @@ impl Scanner {
             }
             Pending::Escape => {
                 self.word.other();
+                // This alone ends `find -exec`.
+                if commands && byte == b';' && self.word.len == 1 {
+                    self.word.head[0] = byte;
+                }
                 return Ok(None);
             }
             Pending::Comment if byte != b'\n' => {
@@ -568,7 +620,12 @@ impl Scanner {
         {
             return Err(Unsure);
         }
-        self.end_word()
+        let found = self.end_word()?;
+        // A test that nothing ends is something else.
+        if self.command.test {
+            return Err(Unsure);
+        }
+        Ok(found)
     }
 
     /// A byte outside quotes, with `open` parentheses around it.
@@ -581,7 +638,7 @@ impl Scanner {
                 if byte == b'&' {
                     self.pending = Pending::Background(self.command);
                 }
-                self.command = Command::NEW;
+                self.command = self.command.next();
                 return found;
             }
             b'<' | b'>' => {
@@ -609,13 +666,13 @@ impl Scanner {
             }
             b'(' => {
                 self.word = Word::NEW;
-                self.command = Command::NEW;
+                self.command = self.command.next();
                 self.replace(Context::Commands(open + 1));
                 self.pending = Pending::Subshell;
             }
             b')' => {
                 let found = self.end_word()?;
-                self.command = Command::NEW;
+                self.command = self.command.next();
                 if nested && open == 0 {
                     self.leave();
                     (self.word, self.command) = self.outer.pop().ok_or(Unsure)?;

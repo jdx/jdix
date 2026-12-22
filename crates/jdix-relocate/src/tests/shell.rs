@@ -253,6 +253,48 @@ fn only_assignments_come_before_a_program() {
     );
 }
 
+/// Operators and parentheses in `[[ … ]]` separate no commands.
+#[test]
+fn operands_of_a_test_are_text() {
+    check(
+        HEAD,
+        &[
+            "[[ $x && sed != 's|^/nix/store/||' ]]",
+            "[[ $x == y || perl == 's|^/nix/store/||' ]]",
+            "if ! [[ $x &&\nsed != 's|^/nix/store/||' ]]; then :; fi",
+            "[[ ( sed != 's|^/nix/store/||' ) && ( $x ) ]]",
+            "[[ ( $x ) && sed != 's|^/nix/store/||' ]]",
+            "[[ $x && sed < 's|^/nix/store/||' ]]",
+            "[[ $x && ']]' && sed != 's|^/nix/store/||' ]]",
+            // The words of the shell that end it, and other uses of the name.
+            "[[ $x && @ ]] && sed 's|^@/||'",
+            "[[ $(sed 's|^@/||') && $x ]]; sed 's|^@/||'",
+            "( [[ $x ]] ); sed 's|^@/||'; ( [[ $x ]]; sed 's|^@/||' )",
+            "echo [[; sed 's|^@/||'; '[[' x; sed 's|^@/||'",
+        ],
+    );
+}
+
+/// `find` ends the command that it runs before its own words go on.
+#[test]
+fn a_command_of_find_ends() {
+    check(
+        HEAD,
+        &[
+            "find . -exec sed p {} \\; -name 's|^/nix/store/||'",
+            "find . -exec sed p {} ';' -name 's|^/nix/store/||'",
+            "find . -exec sed p {} \";\" -name 's|^/nix/store/||'",
+            "find . -exec sed p {} + -name 's|^/nix/store/||'",
+            "find . -exec grep -exec sed 's|^/nix/store/||' {} +",
+            "find . -name a/-exec sed 's|^/nix/store/||'",
+            // Neither of these ends it.
+            "find . -exec sed -e + -e 's|^@/||' {} \\;",
+            "find . -exec sed -e 'p;' -e \"\\;\" -e 's|^@/||' {} +",
+            "find . -exec sed 's|^@/||' {} \\; -exec perl -pe 's|^@/||' {} +",
+        ],
+    );
+}
+
 /// Arithmetic keeps the words in it, and a default there is a number.
 #[test]
 fn arithmetic_is_not_a_command() {
@@ -295,6 +337,8 @@ fn redirections_keep_the_program() {
     check(
         HEAD,
         &[
+            // Too long for a descriptor, or none at all.
+            "123456789x>y sed 's|^/nix/store/||'",
             "sed 2>&1 's|^@/||'",
             "sed >&2 's|^@/||' <&3 's|^@/||'",
             "sed 2>&- 's|^@/||' <&- 's|^@/||'",
@@ -401,6 +445,8 @@ fn scripts_the_scan_cannot_follow_stay() {
             &both("((ls /nix/store); id)"),
             &both("if ((sed)); then :; fi"),
             &both(&"$(".repeat(40)),
+            // Nothing ends the test.
+            &both("[[ $x"),
         ],
     );
 }
