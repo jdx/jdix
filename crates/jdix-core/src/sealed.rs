@@ -8,7 +8,8 @@
 
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::fs::{
-    CWD, FlockOperation, Mode, OFlags, RenameFlags, fchmod, flock, fstat, openat, renameat_with,
+    CWD, FlockOperation, Mode, OFlags, RenameFlags, fchmod, flock, fstat, fsync, openat,
+    renameat_with,
 };
 use std::io;
 use std::path::Path;
@@ -93,6 +94,24 @@ pub fn wait_until_sealed(path: &Path) {
     }
 }
 
+/// Seal `name` in `dir` again if it is a directory that a [rename_noreplace]
+/// left opened up to its owner, as one does when its process dies before the
+/// rename. Anything else, or nothing at the name, is left as it is.
+pub fn reseal(dir: impl AsFd, name: &Path) -> io::Result<()> {
+    let opened = match openat(dir, name, directory_flags(), Mode::empty()) {
+        Ok(opened) => opened,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if mode_of(&opened) == Some(Mode::from_raw_mode(0o755)) {
+        fchmod(&opened, Mode::from_raw_mode(0o555))?;
+        fsync(&opened)?;
+    }
+    Ok(())
+}
+
 fn directory_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
@@ -126,6 +145,22 @@ mod tests {
         assert!(!from.exists());
         assert_eq!(mode(&to), 0o555);
         wait_until_sealed(&to);
+    }
+
+    #[test]
+    fn only_a_directory_left_opened_up_is_resealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = fs::File::open(dir.path()).unwrap();
+        for (name, before, after) in [("opened", 0o755, 0o555), ("private", 0o700, 0o700)] {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+            reseal(&held, Path::new(name)).unwrap();
+            assert_eq!(mode(&path), after);
+        }
+        fs::write(dir.path().join("file"), "").unwrap();
+        reseal(&held, Path::new("file")).unwrap();
+        reseal(&held, Path::new("absent")).unwrap();
     }
 
     #[test]

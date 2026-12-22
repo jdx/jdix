@@ -667,6 +667,30 @@ fn an_interrupted_removal_keeps_the_record_of_an_identical_reimport() -> io::Res
 }
 
 #[test]
+fn a_detach_that_stopped_before_its_rename_is_resealed() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    INTERRUPT.set(|now| match now {
+        "prepared" => Err(io::Error::other("interrupted")),
+        _ => Ok(()),
+    });
+    let interrupted = registry.reclaim(&cache.client, 1, 0, 10, || Ok(vec![]));
+    INTERRUPT.set(|_| Ok(()));
+    assert!(interrupted.is_err());
+    // As left on macOS 15 when the process dies with the entry opened up.
+    let path = store.join(name_of(&object.store_path));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    registry.reclaim(&cache.client, 1, 0, 0, || Ok(vec![]))?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o555);
+    assert_eq!(registry.objects(&cache.client)?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn a_record_the_reader_would_refuse_is_never_written() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
