@@ -1,4 +1,5 @@
 mod direct;
+mod registry;
 
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
@@ -54,6 +55,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// input. [super::reconcile_all] still checks every child declaration.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
+/// A replaced URL can also be a registry name: `ID`, `ID/REF`, `ID/FULL_REV` or
+/// `ID/REF/FULL_REV`, optionally after `flake:`. Only its spelling is checked.
+/// Relative paths, queries, fragments, percent-escapes and authorities are refused.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert.
 /// A checked parent override may supply a required child output parameter
@@ -421,7 +425,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
-        return Ok(false);
+        return Ok(registry::replaced_name(url));
     };
     let (path, query_pins_ref) = match locator.split_once('?') {
         Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => {
