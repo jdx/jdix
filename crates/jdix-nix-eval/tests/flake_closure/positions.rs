@@ -37,6 +37,7 @@ fn value(expr: &str) -> Result<serde_json::Value, Error> {
         ("tool/package.nix", PACKAGE),
         ("tool/data/deps.json", r#"{"a":1}"#),
         ("tool/number.nix", "7\n"),
+        ("toolx/number.nix", "7\n"),
         ("top", "top\n"),
     ]);
     let lock = lock(
@@ -84,8 +85,6 @@ fn position_strings_grant_nothing_outside_their_source() {
         // Nix refuses these too.
         r#"builtins.readFile dep.pkg.position"#,
         r#"builtins.readFile "${dir}/none""#,
-        r#"builtins.readFile "${dir}x/number.nix""#,
-        r#"builtins.readFile "${dirOf dir}x/top""#,
         r#"builtins.readFile "${dir}/../../../../etc/passwd""#,
         r#"builtins.readFile "/etc/passwd""#,
         // Nix reads any text that spells a locked source, and lists the
@@ -96,5 +95,16 @@ fn position_strings_grant_nothing_outside_their_source() {
         r#"builtins.readFile "${dir}/../../${baseNameOf own}/flake.nix""#,
     ] {
         assert!(value(expr).is_err(), "{expr}");
+    }
+    // Text right after the string names another path, which here exists.
+    for expr in [
+        r#"builtins.readFile "${dir}x/number.nix""#,
+        r#"builtins.readFile "${dirOf dir}x/top""#,
+    ] {
+        let err = value(expr).unwrap_err();
+        assert!(
+            matches!(err, Error::At { error, .. } if *error == Error::InvalidSourcePath),
+            "{expr}"
+        );
     }
 }
