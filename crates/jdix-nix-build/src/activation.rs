@@ -200,7 +200,8 @@ pub enum Skipped {
     /// Evaluated code fetched a source, whose metadata comes from the
     /// fetcher rather than the snapshot.
     Fetches,
-    /// The snapshot includes expanded Git submodules.
+    /// The snapshot includes expanded Git submodules, or it is an archive for
+    /// which Nix ignores the flake's request for them.
     Submodules,
     /// The key or the evaluation does not describe this snapshot.
     Key,
@@ -328,7 +329,11 @@ impl ActivationCache {
         if traced.fetched() {
             return Ok(Err(Skipped::Fetches));
         }
-        if flake.git().is_some_and(LocalGitRevision::has_submodules) {
+        // A lookup cannot tell an archive from a Git tree. They differ only
+        // when the flake asks for its submodules, or has Git metadata.
+        let archive = flake.is_archive()
+            && (flake.git().is_some() || !matches!(flake.requests_submodules(), Ok(false)));
+        if archive || flake.git().is_some_and(LocalGitRevision::has_submodules) {
             return Ok(Err(Skipped::Submodules));
         }
         // Compare resolved paths: a root reached through a link or given

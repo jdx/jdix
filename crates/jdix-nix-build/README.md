@@ -448,7 +448,7 @@ A locked `lastModified` must equal the commit's committer time. A locked `revCou
 
 These are rejected:
 
-- `submodules = true`, `lfs = true` and `exportIgnore = true`, with `BuildError::Unsupported`. A submodule would need its own repository fetched and placed in the tree. Use a separate input for it.
+- `lfs = true` and `exportIgnore = true`, with `BuildError::Unsupported`.
 - Commit signature checks (`verifyCommit`, `keytype`, `publicKey`, `publicKeys`), with `BuildError::Unsupported`. They cannot be checked here.
 - `shallow = true` together with a locked `revCount`, as invalid. Nix rejects that lock too.
 - Servers that speak only protocol version 0 or 1, and SHA-256 repositories, with `BuildError::Unsupported`.
@@ -467,7 +467,7 @@ Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separ
 
 The root and all selected directories together must fit 128 files and 1 MiB of UTF-8 text. Paths use the evaluator's relative path syntax and a 512-byte limit. Checks reject symlinks in the selected trees. Unlike Nix, a selected `dir` bounds the entire input view, even if a parent file has the same archive pin. The executable `BuildPlan` constructors for locked flakes still require self-contained sources.
 
-For a local snapshot on Linux or macOS, use `flake.check_cached_declarations(&cache)?` for an offline check of the entrypoints alone. Authenticate the snapshot first and provide a trusted read-only `SourceCache`. The check streams and verifies each locked directory NAR, retaining just the requested regular `flake.nix` and dropping the index before opening the next input. Identical selections share a read. Each label counts against the full fetch budgets and each manifest counts against the 128-file and 1 MiB text budgets, even with `ClosureProfile::Nixpkgs`. Raw file inputs retain their existing 64 MiB verification path. Missing cache entries and linked input manifests fail the check. This file-map check requires an independent pin for each input and rejects ancestor aliases, expanded Git snapshots and requests for submodules.
+For a local snapshot on Linux or macOS, use `flake.check_cached_declarations(&cache)?` for an offline check of the entrypoints alone. Authenticate the snapshot first and provide a trusted read-only `SourceCache`. The check streams and verifies each locked directory NAR, retaining just the requested regular `flake.nix` and dropping the index before opening the next input. Identical selections share a read. Each label counts against the full fetch budgets and each manifest counts against the 128-file and 1 MiB text budgets, even with `ClosureProfile::Nixpkgs`. Raw file inputs retain their existing 64 MiB verification path. Missing cache entries and linked input manifests fail the check. This file-map check requires an independent pin for each input and rejects ancestor aliases, expanded Git snapshots and requests for submodules or Git LFS files.
 
 This checks input declarations without evaluating outputs, validating imports, or certifying every file as a bundle member. Fetch and verify again for evaluation. Skip this separate pass when already planning the full closure.
 
@@ -488,9 +488,15 @@ For a trusted snapshot with pinned nixpkgs inputs, use `let flake = flake.with_c
 
 ### Bind a nested flake or a Git root with submodules
 
+`inputs.self` can set `submodules` and `lfs`, each to a literal `true` or `false`. As in Nix 2.36, they apply only to a flake whose own source is a Git tree:
+
+- A Git root with `submodules = true` needs the files of its submodules, bound as described below. Without them evaluation fails and names the option. `lfs = true` always fails.
+- An archive (`github:`, a tarball) or a plain directory ignores both options, and its `self` has no `submodules` attribute. `fetch_flake` handles this. For a snapshot that you take yourself, call `with_archive_source()`, and never for a Git tree. The default treats every snapshot as a Git tree.
+- For an input, the lock decides. A `git` input whose lock has `submodules = true` must ask for them in its URL or in its own flake. Without `submodules` in the lock, the input's options have no effect. `FlakeLocker` does not fetch submodules, so it refuses to lock a Git input whose flake sets either option to `true`.
+
 `LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."` if the original and locked records both contain exactly `{"type":"path","path":"../.."}` and the node has `parent: []`. A lock may have one such ancestor. Its 1–64 parent components must lead exactly to the top of the snapshot. The evaluator reads that tree's `flake.nix` and shares its NAR hash, store identity and Git metadata. As in Nix, `outPath` keeps the literal suffix. No parent directory on the host is opened. The input has no separate pin, download or cache entry. APIs taking independent file maps cannot supply that binding.
 
-Call `snapshot.requests_submodules()?` on the initial selection before deciding whether to collect submodules. It reads only the selected snapshot's `flake.nix` using the selected closure profile’s parser limits. Missing or literal false returns false. Malformed and unsupported self options fail. This query never evaluates outputs or authorizes fetching. Recheck the selected declaration after collecting the expanded tree.
+Call `snapshot.requests_submodules()?` on the initial selection before deciding whether to collect submodules. It reads only the selected snapshot's `flake.nix` using the selected closure profile’s parser limits. Missing or literal false returns false. Malformed and unsupported self options, including `lfs = true`, fail. This query never evaluates outputs or authorizes fetching. Recheck the selected declaration after collecting the expanded tree.
 
 For a clean Git snapshot with `inputs.self.submodules = true`, the host collector must authenticate the complete selection before calling `with_git_submodules(revision, last_modified, rev_count, expected_hash)` on the snapshot.
 
@@ -498,7 +504,7 @@ For a clean Git snapshot with `inputs.self.submodules = true`, the host collecto
 2. Select the tracked root and submodule files with `snapshot` or `snapshot_at`, including their parents. Exclude untracked files and Git administration files at every level. A tracked `.gitmodules` belongs in the snapshot. The snapshot and its collector must refer to the same stable checkout.
 3. Supply an independently authenticated SHA-256 SRI of the expanded NAR. Computing this value from an unchecked worktree would defeat the check. The ordinary archive size, entry, link and evaluation limits still apply.
 
-This API checks the hash and binds the metadata. It never runs Git, interprets submodule URLs, fetches submodules or discovers tracked files. This mode accepts clean metadata only. Suppressed gitlinks, a mismatched hash or a conflicting literal submodule setting cause an error. Remote Git lock nodes with `submodules = true` remain unsupported.
+This API checks the hash and binds the metadata. It never runs Git, interprets submodule URLs, fetches submodules or discovers tracked files. This mode accepts clean metadata only. Suppressed gitlinks, a mismatched hash or a conflicting literal submodule setting cause an error. It covers the root only. The submodules of a locked `git+https` input are fetched and verified with that input.
 
 ## Install a cached flake output on macOS or Linux
 

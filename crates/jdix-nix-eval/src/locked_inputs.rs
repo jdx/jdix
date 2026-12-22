@@ -36,9 +36,9 @@ pub use release::nixos_release_path;
 pub(crate) use source::sha256_sri as valid_nar_hash;
 pub use source::{Forge, Source};
 pub(crate) use trees::Prepared;
-#[cfg(feature = "verified-sources")]
-pub(crate) use trees::check_archives;
 pub use trees::{FlakeInput, reconcile_all, reconcile_all_with_overrides};
+#[cfg(feature = "verified-sources")]
+pub(crate) use trees::{RootTree, check_archives};
 
 /// Labels are local to this lock. Two edges to one label share a single node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +64,9 @@ pub enum Error {
     InvalidLock,
     Flake(crate::Error),
     DeclarationMismatch(String),
+    /// The root flake sets `inputs.self.submodules = true`, but its source
+    /// was supplied without the files of its Git submodules.
+    MissingSubmodules,
     SharedNode(String),
     SourceSet,
     AtNode {
@@ -106,6 +109,9 @@ impl fmt::Display for Error {
             Self::DeclarationMismatch(name) => {
                 write!(f, "input {name:?} does not match its lock declaration")
             }
+            Self::MissingSubmodules => f.write_str(
+                "the flake sets inputs.self.submodules = true, but its source has no submodule files",
+            ),
             Self::SourceSet => f.write_str("expected one source per non-root lock node"),
             Self::AtNode { node, error } => write!(f, "flake node {node:?}: {error}"),
             Self::SharedNode(id) => write!(f, "multiple direct inputs share node {id:?}"),

@@ -168,6 +168,58 @@ fn mismatched_submodule_mode_and_dynamic_options_fail_closed() {
 }
 
 #[test]
+fn a_git_tree_without_requested_submodule_files_names_the_option() {
+    let root = checkout(GIT);
+    let snapshot = LocalFlake::snapshot(root.path(), tracked).unwrap();
+    let git = snapshot.with_git_revision(REV, TIME, Some(1)).unwrap();
+    let error = selected(&git).unwrap_err().to_string();
+    assert!(
+        error.contains("inputs.self.submodules = true, but its source has no submodule files"),
+        "{error}"
+    );
+    let lfs = checkout(&GIT.replace("submodules = true", "lfs = true"));
+    let snapshot = LocalFlake::snapshot(lfs.path(), tracked).unwrap();
+    let error = selected(&snapshot).unwrap_err().to_string();
+    assert!(error.contains("inputs.self.lfs = true"), "{error}");
+}
+
+// Nix 2.36.0 ignores both options for a GitHub archive and a `path:` flake,
+// and `self` has no `submodules` attribute there.
+#[test]
+fn an_archive_ignores_the_self_options() {
+    let probe = r#"{ inputs.self = { OPTIONS }; outputs = {self}: { packages.x86_64-linux.default = derivation { name = if self ? submodules || self.sourceInfo ? submodules then "git" else "archive"; system = "x86_64-linux"; builder = "/bin/sh"; }; }; }"#;
+    for options in [
+        "",
+        "submodules = true;",
+        "submodules = false;",
+        "submodules = true; lfs = true;",
+    ] {
+        let root = checkout(&probe.replace("OPTIONS", options));
+        let snapshot = || {
+            LocalFlake::snapshot(root.path(), tracked)
+                .unwrap()
+                .with_archive_source()
+        };
+        let revision = snapshot().with_git_revision(REV, TIME, None).unwrap();
+        for source in [snapshot(), revision] {
+            let drv = selected(&source).unwrap();
+            assert!(drv.ends_with("-archive.drv"), "{options}: {drv}");
+        }
+        let hash = snapshot().nar_hash().to_owned();
+        let expanded = snapshot().with_git_submodules(REV, TIME, None, &hash);
+        assert!(selected(&expanded.unwrap()).is_err(), "{options}");
+    }
+    // Ignoring an option is not a reason to accept one that Nix refuses.
+    for options in ["shallow = true;", "submodules = null;", "submodules = 1;"] {
+        let root = checkout(&probe.replace("OPTIONS", options));
+        let source = LocalFlake::snapshot(root.path(), tracked)
+            .unwrap()
+            .with_archive_source();
+        assert!(selected(&source).is_err(), "{options}");
+    }
+}
+
+#[test]
 fn ancestor_cannot_be_substituted_by_an_independent_input() {
     use jdix_nix_eval::locked_inputs::{fetch_pins, resolve};
     use jdix_nix_eval::verified::{Installable, resolve_installable_at};
@@ -233,6 +285,9 @@ fn query_reads_the_selected_manifest_without_forcing_outputs_or_opening_the_chec
     for (declaration, expected) in [
         ("", false),
         ("# inputs.self.submodules = true;\n", false),
+        ("inputs.self = {};", false),
+        ("inputs.self.lfs = false;", false),
+        ("inputs.self = { submodules = true; lfs = false; };", true),
         ("inputs.self.submodules = false;", false),
         ("inputs.self.submodules = true;", true),
         (r#"inputs = { "self" = { submodules = true; }; };"#, true),
@@ -255,7 +310,6 @@ fn query_rejects_unsupported_self_options_and_nonliteral_values() {
         "inputs.self.submodules = throw \"unsupported\";",
         "inputs.self.submodules = true; inputs.self.lfs = true;",
         "inputs.self.submodules = \"true\";",
-        "inputs.self = {};",
         "inputs = rec { self.submodules = true; };",
         "inputs.self.submodules = true; inputs.self.submodules = false;",
         "inputs.self.submodules = ;",

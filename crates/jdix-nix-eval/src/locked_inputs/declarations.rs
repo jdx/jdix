@@ -115,27 +115,46 @@ pub(crate) fn requests_submodules(expr: &Expr) -> Result<bool, Error> {
     let Some(binding) = literal_fields(expr)?.get("inputs") else {
         return Ok(false);
     };
-    Ok(submodule_flag(nested_fields(value(binding)?)?)?.unwrap_or(false))
+    let options = self_options(nested_fields(value(binding)?)?)?.unwrap_or_default();
+    if options.lfs == Some(true) {
+        return Err(unsupported("local flake self option"));
+    }
+    Ok(options.submodules.unwrap_or(false))
 }
 
-fn submodule_flag(inputs: &Fields) -> Result<Option<bool>, Error> {
+/// What a flake asks of its own source with `inputs.self`. Nix 2.36 has these
+/// two options and applies them only to a flake that it fetches with Git.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SelfOptions {
+    pub submodules: Option<bool>,
+    pub lfs: Option<bool>,
+}
+
+fn self_options(inputs: &Fields) -> Result<Option<SelfOptions>, Error> {
     let Some(binding) = inputs.get("self") else {
         return Ok(None);
     };
-    let fields = nested_fields(value(binding)?)?;
-    if fields.len() == 1
-        && let Some(option) = fields.get("submodules")
-        && let Expr::Var(flag, _) = value(option)?
-        && matches!(flag.as_str(), "true" | "false")
-    {
-        return Ok(Some(flag == "true"));
+    let mut options = SelfOptions::default();
+    for (name, binding) in nested_fields(value(binding)?)? {
+        let option = match name.as_str() {
+            "submodules" => &mut options.submodules,
+            "lfs" => &mut options.lfs,
+            _ => return Err(unsupported("local flake self option")),
+        };
+        *option = match value(binding)? {
+            Expr::Var(flag, _) if flag == "true" => Some(true),
+            Expr::Var(flag, _) if flag == "false" => Some(false),
+            _ => return Err(unsupported("local flake self option")),
+        };
     }
-    Err(unsupported("local flake self option"))
+    Ok(Some(options))
 }
 
 pub(super) struct CheckedInputs {
     pub overrides: BTreeMap<String, BTreeSet<String>>,
-    pub submodules: Option<bool>,
+    /// The options that apply to the root tree: those of the root flake, or of
+    /// a parent directory's flake in the same tree.
+    pub root_options: SelfOptions,
 }
 pub(super) fn check_inputs(
     expr: &Expr,
@@ -154,13 +173,20 @@ pub(super) fn check_inputs(
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    let submodules = if prefix.is_empty() || node.ancestor().is_some() {
-        submodule_flag(inputs)?
-    } else {
-        None
-    };
+    // The lock already says how to fetch any other flake. Nix then ignores the
+    // options that the flake itself declares.
+    let options = self_options(inputs)?;
+    // Only the option can explain a lock with submodules that the URL omits.
+    if super::git::submodules_from_flake(node)
+        && options.and_then(|options| options.submodules) != Some(true)
+    {
+        return Err(Error::DeclarationMismatch("self.submodules".into()));
+    }
+    let root_options = options
+        .filter(|_| prefix.is_empty() || node.ancestor().is_some())
+        .unwrap_or_default();
     for name in inputs.keys() {
-        if name == "self" && submodules.is_some() {
+        if name == "self" && options.is_some() {
             continue;
         }
         if !edges.contains_key(name) {
@@ -223,7 +249,7 @@ pub(super) fn check_inputs(
     }
     Ok(CheckedInputs {
         overrides: children,
-        submodules,
+        root_options,
     })
 }
 

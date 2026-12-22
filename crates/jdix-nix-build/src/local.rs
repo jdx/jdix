@@ -23,6 +23,7 @@ pub struct LocalFlake {
     last_modified: Option<u64>,
     profile: ClosureProfile,
     omitted_gitlinks: bool,
+    archive: bool,
 }
 
 impl LocalFlake {
@@ -115,14 +116,16 @@ impl LocalFlake {
             git: None,
             last_modified: None,
             omitted_gitlinks,
+            archive: false,
             profile: ClosureProfile::default(),
         })
     }
 
     /// Read the selected manifest's literal `inputs.self.submodules` flag.
     /// Absent or false returns false. Unsupported self options and nonliteral
-    /// values fail. This reads only the captured NAR, never evaluates outputs
-    /// and does not authorize a checkout, network request or build.
+    /// values fail. Nix honors the flag only for a flake in a Git tree. This
+    /// reads only the captured NAR, never evaluates outputs and does not
+    /// authorize a checkout, network request or build.
     pub fn requests_submodules(&self) -> Result<bool, BuildError> {
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
             .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
@@ -149,6 +152,10 @@ impl LocalFlake {
         self.git.as_ref()
     }
 
+    pub(crate) fn is_archive(&self) -> bool {
+        self.archive
+    }
+
     pub(crate) fn profile(&self) -> ClosureProfile {
         self.profile
     }
@@ -167,11 +174,23 @@ impl LocalFlake {
     fn source_options(&self) -> SourceOptions<'_> {
         SourceOptions {
             git: self.git.as_ref(),
+            archive: self.archive,
             last_modified: self.last_modified,
             profile: self.profile,
             overridden_inputs: &self.overridden_inputs,
             ..Default::default()
         }
+    }
+
+    /// State that this snapshot is an archive, such as a GitHub tarball, or a
+    /// plain directory, and not a Git tree. As in Nix, `inputs.self.submodules`
+    /// and `inputs.self.lfs` then have no effect, and `self` has no
+    /// `submodules` attribute. Never use this for a Git tree: evaluation would
+    /// accept it without the submodule files that the flake asks for.
+    #[must_use]
+    pub fn with_archive_source(mut self) -> Self {
+        self.archive = true;
+        self
     }
 
     /// Attach a modification timestamp for a non-Git snapshot (such as a

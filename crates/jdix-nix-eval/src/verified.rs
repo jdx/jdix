@@ -125,10 +125,13 @@ impl LocalGitRevision {
         self.expanded_hash.is_some()
     }
 
-    fn source_fields(&self) -> Vec<(&'static str, Meta)> {
+    // Nix describes submodules only for a tree that it fetched with Git.
+    fn source_fields(&self, archive: bool) -> Vec<(&'static str, Meta)> {
         let short = &self.revision[..7];
         let mut info = Vec::from(modified_fields(self.last_modified));
-        info.push(("submodules", Meta::Bool(self.has_submodules())));
+        if !archive {
+            info.push(("submodules", Meta::Bool(self.has_submodules())));
+        }
         if self.dirty {
             info.push(("dirtyRev", Meta::Text(format!("{}-dirty", self.revision))));
             info.push(("dirtyShortRev", Meta::Text(format!("{short}-dirty"))));
@@ -594,6 +597,9 @@ fn run_locked(
     };
     let invalid = |err| Error::Inputs(Box::new(err));
     let expanded = options.git.and_then(|git| git.expanded_hash.as_deref());
+    if options.archive && expanded.is_some() {
+        return Err(Error::InvalidPackage("an archive has no Git submodules"));
+    }
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
@@ -666,7 +672,13 @@ fn run_locked(
             lock,
             &bundle,
             &trees,
-            expanded.is_some(),
+            if options.archive {
+                locked_inputs::RootTree::Archive
+            } else {
+                locked_inputs::RootTree::Git {
+                    submodules: expanded.is_some(),
+                }
+            },
             options.overridden_inputs,
         )
         .map_err(invalid)?;
@@ -678,7 +690,7 @@ fn run_locked(
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
                     if let Some(git) = options.git {
-                        info.extend(git.source_fields());
+                        info.extend(git.source_fields(options.archive));
                     } else if let Some(time) = options.last_modified {
                         info.extend(modified_fields(time));
                     }

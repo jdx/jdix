@@ -703,6 +703,30 @@ fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
 }
 
 #[test]
+fn an_archive_that_a_git_tree_could_not_replace_is_not_kept() {
+    let mut project = Project::new();
+    let store = |project: &Project| {
+        let flake = project.snapshot().with_archive_source();
+        let resolved = traced(&flake, SYSTEM, DEFAULT);
+        project
+            .cache()
+            .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"")
+            .unwrap()
+    };
+    assert_eq!(store(&project), Ok(()));
+    // A Git tree with this flake would need its submodules.
+    project.write(
+        "flake.nix",
+        &FLAKE.replacen('{', "{ inputs.self.submodules = true;", 1),
+    );
+    assert_eq!(store(&project), Err(Skipped::Submodules));
+    // `self` of a Git tree has a `submodules` attribute.
+    project.write("flake.nix", FLAKE);
+    project.git = Some(LocalGitRevision::clean(REV, 1, None).unwrap());
+    assert_eq!(store(&project), Err(Skipped::Submodules));
+}
+
+#[test]
 fn entries_that_cannot_fit_the_limits_are_not_kept() {
     let project = Project::new();
     let flake = project.snapshot();

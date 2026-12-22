@@ -27,14 +27,8 @@ fn invalid(reason: impl std::fmt::Display) -> BuildError {
 
 /// Evaluate `inputs` of a flake. A flake without inputs has none.
 pub(super) fn inputs(flake_nix: &str) -> Result<BTreeMap<String, Declaration>, BuildError> {
-    // The newline keeps a trailing line comment from swallowing the paren.
-    let expression = format!("let flake = (\n{flake_nix}\n); in flake.inputs or {{ }}");
-    let value = jdix_nix_eval::evaluate(&expression).map_err(invalid)?;
-    let Value::Attrs(inputs) = value else {
-        return Err(invalid("'inputs' is not an attribute set"));
-    };
     let mut out = BTreeMap::new();
-    for (name, value) in inputs {
+    for (name, value) in evaluate(flake_nix)? {
         // `inputs.self` sets options of the flake itself.
         if name == "self" {
             continue;
@@ -42,6 +36,29 @@ pub(super) fn inputs(flake_nix: &str) -> Result<BTreeMap<String, Declaration>, B
         out.insert(name.clone(), declaration(&name, &value, 0)?);
     }
     Ok(out)
+}
+
+/// The `inputs.self` option that makes a flake's Git tree need more files than
+/// its own commit has, if one is set.
+pub(super) fn self_request(flake_nix: &str) -> Result<Option<&'static str>, BuildError> {
+    let Some(Value::Attrs(mut options)) = evaluate(flake_nix)?.remove("self") else {
+        return Ok(None);
+    };
+    Ok(["submodules", "lfs"].into_iter().find(|name| {
+        options
+            .remove(*name)
+            .is_some_and(|value| value != Value::Bool(false))
+    }))
+}
+
+fn evaluate(flake_nix: &str) -> Result<BTreeMap<String, Value>, BuildError> {
+    // The newline keeps a trailing line comment from swallowing the paren.
+    let expression = format!("let flake = (\n{flake_nix}\n); in flake.inputs or {{ }}");
+    let value = jdix_nix_eval::evaluate(&expression).map_err(invalid)?;
+    let Value::Attrs(inputs) = value else {
+        return Err(invalid("'inputs' is not an attribute set"));
+    };
+    Ok(inputs)
 }
 
 fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, BuildError> {

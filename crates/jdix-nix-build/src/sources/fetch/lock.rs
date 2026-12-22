@@ -605,6 +605,17 @@ where
             }
         }
         let fetched = self.fetch(path, &original, flake)?;
+        // Nix locks a Git input with the contents that its own flake asks for.
+        if fetched.locked.get("type").and_then(Value::as_str) == Some("git")
+            && let Some(flake_nix) = &fetched.flake_nix
+            && let Some(option) =
+                declare::self_request(flake_nix).map_err(|err| in_input(path, err))?
+        {
+            return Err(BuildError::Unsupported(format!(
+                "input '{}': its flake sets inputs.self.{option} = true",
+                path.join("/")
+            )));
+        }
         let id = self.graph.add(Node {
             locked: fetched.locked.clone(),
             original,
@@ -851,6 +862,9 @@ pub fn fetch_flake<R: Read>(
         flake = flake.with_git_revision(rev, last_modified.unwrap_or(0), rev_count)?;
     } else if let Some(time) = last_modified {
         flake = flake.with_last_modified(time);
+    }
+    if source.locked.get("type").and_then(Value::as_str) != Some("git") {
+        flake = flake.with_archive_source();
     }
     Ok(FetchedFlake {
         flake,
