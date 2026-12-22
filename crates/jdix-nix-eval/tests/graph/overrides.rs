@@ -64,6 +64,13 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "gitlab:sample/original?ref=nixos-26.05",
         "gitlab:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original?dir=flakes/library",
+        "gitlab:sample/original?host=gitlab.example.org",
+        "gitlab:sample/original/main?host=gitlab.example.org",
+        "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?host=gitlab.example.org",
+        "gitlab:sample/original?host=gitlab.example.org&dir=flakes/library",
+        "gitlab:sample/original?dir=flakes/library&host=gitlab.example.org",
+        "gitlab:sample/original?ref=main&host=gitlab.example.org",
+        "gitlab:sample/original/main?host=gitlab.example.org&dir=flakes/library",
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
@@ -169,6 +176,21 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         format!("/main?rev={rev}"),
         format!("/{rev}?rev={rev}"),
         format!("/{rev}?ref=main"),
+        "?host=".into(),
+        "?host=bad host".into(),
+        "?host=user@example.org".into(),
+        "?host=example.org/path".into(),
+        "?host=example.org&host=example.org".into(),
+        "?host=example.org&dir=".into(),
+        "?host=example.org&dir=../x".into(),
+        "?host=example.org&token=x".into(),
+        "?host=example.org&".into(),
+        "?host=example.org&ref=HEAD".into(),
+        "?host=example.org&rev=main".into(),
+        "/main?host=example.org&ref=main".into(),
+        "/main/extra?host=example.org".into(),
+        format!("?host=example.org&ref=main&rev={rev}"),
+        format!("/{rev}?host=example.org&ref=main"),
     ] {
         let url = format!("gitlab:sample/original{suffix}");
         let child = consumer.replace("github:sample/original", &url);

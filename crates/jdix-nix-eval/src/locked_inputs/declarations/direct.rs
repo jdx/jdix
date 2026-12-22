@@ -101,9 +101,8 @@ fn forge_pin_query(declared: &str, canonical: &str) -> bool {
             == Some(pin)
 }
 
-// Split a GitLab URL with a `host` option into fields and compare each one with
-// the original, which direct_urls validated. Nix accepts the options in any
-// order. Escapes, repeated options and a pin given twice are not accepted.
+// Compare each field of a GitLab URL with a `host` option with the original,
+// which direct_urls validated.
 fn hosted_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
     if declaration
         .keys()
@@ -111,40 +110,49 @@ fn hosted_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     {
         return Err(unsupported("unsupported direct input option"));
     }
-    let Some((path, query)) = literal(declaration, "url")?
-        .strip_prefix("gitlab:")
-        .and_then(|url| url.split_once('?'))
-    else {
+    let Some(fields) = hosted_fields(literal(declaration, "url")?) else {
         return Ok(false);
     };
-    let mut fields = vec![("type", "gitlab")];
-    let mut parts = path.split('/');
-    for key in ["owner", "repo"] {
-        let Some(part) = parts.next() else {
-            return Ok(false);
-        };
-        fields.push((key, part));
-    }
-    if let Some(pin) = parts.next() {
-        fields.push((if revision(pin) { "rev" } else { "ref" }, pin));
-    }
-    if parts.next().is_some() {
-        return Ok(false);
-    }
-    for option in query.split('&') {
-        match option.split_once('=') {
-            Some((key @ ("host" | "dir" | "ref" | "rev"), text))
-                if fields.iter().all(|(known, _)| *known != key) =>
-            {
-                fields.push((key, text));
-            }
-            _ => return Ok(false),
-        }
-    }
     Ok(fields.len() == original.len()
         && fields
             .iter()
             .all(|(key, text)| original.get(*key).and_then(|v| v.as_str()) == Some(*text)))
+}
+
+// Split a GitLab URL with a `host` option into its fields. Nix accepts the
+// options in any order. Escapes, repeated options and a second pin are not
+// accepted. The caller validates each value.
+pub(super) fn hosted_fields(url: &str) -> Option<Vec<(&str, &str)>> {
+    let (path, query) = url.strip_prefix("gitlab:")?.split_once('?')?;
+    let mut parts = path.split('/');
+    let mut fields = vec![
+        ("type", "gitlab"),
+        ("owner", parts.next()?),
+        ("repo", parts.next()?),
+    ];
+    if let Some(pin) = parts.next() {
+        fields.push((if revision(pin) { "rev" } else { "ref" }, pin));
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    for option in query.split('&') {
+        let (key, text) = option.split_once('=')?;
+        let conflicts: &[&str] = match key {
+            "host" => &["host"],
+            "dir" => &["dir"],
+            "ref" | "rev" => &["ref", "rev"],
+            _ => return None,
+        };
+        if fields.iter().any(|(known, _)| conflicts.contains(known)) {
+            return None;
+        }
+        fields.push((key, text));
+    }
+    fields
+        .iter()
+        .any(|(key, _)| *key == "host")
+        .then_some(fields)
 }
 
 // The one query option that can pin a GitHub or GitLab URL. A URL that a parent

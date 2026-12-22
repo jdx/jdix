@@ -420,7 +420,7 @@ For official nixexprs archives, `jdix_nix_build::nixos_release_path(url)` return
 
 Legacy Haskell flakes can use a quoted input such as `"ghc-8.6.5-iohk"` with a literal `release/8.6.5-iohk` branch. A bare indirect `hydra` must lock to `NixOS/hydra`. An indirect `nixpkgs/FULL_REV` must lock that exact revision of `NixOS/nixpkgs`. Neither operation consults a registry.
 
-A GitLab input on another host needs the same host in `flake.nix`, in the original and in the locked source, for example `gitlab:OWNER/REPO?host=gitlab.example.org`. The option can be combined with one `dir` and one `ref` or `rev`. As in Nix, naming `gitlab.com` differs from omitting the host.
+A GitLab input on another host needs the same host in `flake.nix`, in the original and in the locked source, for example `gitlab:OWNER/REPO?host=gitlab.example.org`. The option can be combined with one `dir` and one `ref` or `rev`. As in Nix, naming `gitlab.com` differs from omitting the host. An input whose URL a parent flake overrides can use the same forms.
 
 Other fetched tarballs, other Git hosts and GitHub or SourceHut nodes on a custom host are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 

@@ -429,6 +429,16 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(url.len() <= 4096
             && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
+    if let Some(fields) = direct::hosted_fields(url) {
+        return Ok(fields.iter().all(|(key, text)| match *key {
+            "owner" | "repo" => component(text),
+            "host" => super::fetch::hostname(text),
+            "dir" => subdirectory(text),
+            "ref" => github_ref(text),
+            "rev" => revision(text),
+            _ => true,
+        }));
+    }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
