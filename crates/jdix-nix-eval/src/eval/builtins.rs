@@ -173,6 +173,10 @@ impl<'a> Eval<'a> {
             Primitive::SourceFetcher("fetchurl") if self.identities.records.is_some() => {
                 self.fetch_url_builtin(arg, depth)
             }
+            #[cfg(feature = "verified-sources")]
+            Primitive::SourceFetcher("getFlake") if self.identities.records.is_some() => {
+                self.get_flake(arg, depth)
+            }
             Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
             // first argument solely for trace rendering. Even a failing

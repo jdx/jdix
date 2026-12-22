@@ -5,6 +5,9 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
+#[cfg(target_os = "linux")]
+#[path = "closure/composer_deps.rs"]
+mod composer_deps;
 #[path = "closure/develop.rs"]
 mod develop;
 #[cfg(target_os = "linux")]
@@ -38,6 +41,9 @@ mod multi;
 #[path = "closure/npm_deps.rs"]
 mod npm_deps;
 #[cfg(target_os = "linux")]
+#[path = "closure/pnpm_deps.rs"]
+mod pnpm_deps;
+#[cfg(target_os = "linux")]
 #[path = "closure/program.rs"]
 mod program;
 #[path = "closure/replay.rs"]
@@ -45,6 +51,9 @@ mod replay;
 #[cfg(target_os = "linux")]
 #[path = "closure/shallow.rs"]
 mod shallow;
+#[cfg(target_os = "linux")]
+#[path = "closure/yarn_classic.rs"]
+mod yarn_classic;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -2406,3 +2415,6 @@ fn sandboxed_build_reads_discarded_drv_source_closure_and_replays_offline() {
 #[cfg(target_os = "linux")]
 #[path = "closure/generated.rs"]
 mod generated;
+#[cfg(target_os = "linux")]
+#[path = "closure/yarn_deps.rs"]
+mod yarn_deps;

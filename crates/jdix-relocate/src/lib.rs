@@ -320,11 +320,12 @@ impl Report {
 /// of unsigned arm64 Mach-O objects. These members are linker inputs and are
 /// never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
-/// bytecode compiles them in.
+/// bytecode compiles them in. An ELF relocatable object outside an archive
+/// follows the same rules, and is refused if it is a signed kernel module.
 /// A file up to 512 MiB is read whole. A larger one, up to 4 GiB, is streamed
-/// if it is an ELF image, a static archive with no member over 512 MiB or
-/// UTF-8 text, or in any format but CPython bytecode if it has no store
-/// reference. Any other is refused, including a Mach-O image that needs
+/// if it is an ELF image with segments, a static archive with no member over
+/// 512 MiB or UTF-8 text, or in any format but CPython bytecode if it has no
+/// store reference. Any other is refused, including a Mach-O image that needs
 /// signing again. So is a checked CPython file of any size whose source is over
 /// 512 MiB, because its source hash needs the whole source; renaming the store
 /// directory instead keeps the hash. A streamed archive may have up to

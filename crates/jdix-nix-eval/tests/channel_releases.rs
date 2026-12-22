@@ -267,6 +267,112 @@ fn bare_indirect_nixpkgs_accepts_only_nixpkgs_unstable_releases() {
     }
 }
 
+// A registry can point a name anywhere. Only the unstable channels' own names
+// are accepted, and only for a release of that same channel.
+#[test]
+fn a_registry_name_can_only_be_the_channel_of_the_locked_release() {
+    let nixpkgs =
+        "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1234.0123456789ab/nixexprs.tar.zst";
+    let small = RELEASE.replace("/unstable/", "/unstable-small/");
+    let channels = [
+        ("nixpkgs-unstable", nixpkgs),
+        ("nixos-unstable", RELEASE),
+        ("nixos-unstable-small", small.as_str()),
+    ];
+    let named = |id: &str, release: &str| {
+        let mut data = lock(CHANNEL, release);
+        data["nodes"]["source"]["original"] = json!({"type": "indirect", "id": id});
+        data
+    };
+    let accepts = |manifest: &str, data: &Value| reconcile(manifest, &data.to_string()).is_ok();
+    for (id, release) in channels {
+        let data = named(id, release);
+        let attributes = format!(
+            r#"{{ inputs.pkgs = {{ type = "indirect"; id = "{id}"; }}; outputs = {{ self, pkgs }}: {{}}; }}"#
+        );
+        let bare = flake(id);
+        for manifest in [&bare, &flake(&format!("flake:{id}")), &attributes] {
+            let graph = reconcile(manifest, &data.to_string()).unwrap();
+            let pin = graph.nodes["source"].source.as_ref().unwrap();
+            assert_eq!(pin.forge, Forge::NixosReleases);
+            assert_eq!((pin.owner.as_str(), pin.rev.as_str()), (id, REV));
+            assert_eq!(nixos_release_path(release), Some(pin.repo.as_str()));
+        }
+        // An undeclared input takes its registry name from the argument.
+        let mut implicit = data.clone();
+        implicit["nodes"]["root"]["inputs"] = json!({id: "source"});
+        let undeclared = format!("{{ outputs = {{ self, {id} }}: {{}}; }}");
+        assert!(accepts(&undeclared, &implicit), "{id}");
+        assert!(!accepts("{ outputs = { self, other }: {}; }", &implicit));
+        assert!(!accepts(
+            &format!("{{ outputs = {{ self, {id} ? null }}: {{}}; }}"),
+            &implicit
+        ));
+
+        for wrong in [
+            "nixpkgs",
+            "nixpkgs/nixpkgs-unstable",
+            "nixpkgs/nixos-unstable",
+            "github:NixOS/nixpkgs",
+            release,
+            &format!("{id}/{REV}"),
+            &format!("{id}/main"),
+            &format!("{id}?dir=lib"),
+            &id.to_uppercase(),
+        ] {
+            assert!(!accepts(&flake(wrong), &data), "{id}: {wrong}");
+        }
+        for (other, url) in channels {
+            assert_eq!(accepts(&bare, &named(id, url)), id == other, "{id}: {url}");
+        }
+        for url in [
+            ARCHIVE.to_string(),
+            release.replace("https:", "http:"),
+            release.replace("releases.nixos.org", "example.org"),
+            release.replace("releases.nixos.org", "channels.nixos.org"),
+            release.replace("89ab", "89ac"),
+            release.replace("nixexprs", "other"),
+            format!("{release}?dir=lib"),
+        ] {
+            assert!(!accepts(&bare, &named(id, &url)), "{id}: {url}");
+        }
+        for (key, value) in [
+            ("ref", json!("main")),
+            ("rev", json!(REV)),
+            ("dir", json!("lib")),
+        ] {
+            let mut bad = data.clone();
+            bad["nodes"]["source"]["original"][key] = value;
+            assert!(!accepts(&bare, &bad), "{id}: {key}");
+        }
+        let mut forge = data.clone();
+        forge["nodes"]["source"]["locked"] = json!({
+            "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": REV,
+            "lastModified": 123, "narHash": data["nodes"]["source"]["locked"]["narHash"],
+        });
+        assert!(!accepts(&bare, &forge), "{id}");
+        for hash in [None, Some("sha256-bad")] {
+            let mut bad = data.clone();
+            let locked = bad["nodes"]["source"]["locked"].as_object_mut().unwrap();
+            locked.remove("narHash");
+            if let Some(hash) = hash {
+                locked.insert("narHash".into(), json!(hash));
+            }
+            assert!(!accepts(&bare, &bad), "{id}: {hash:?}");
+        }
+    }
+    // A name that only resembles a channel, or a stable one, stays refused.
+    for (id, release) in [
+        ("nixos-25.05", ARCHIVE),
+        ("nixos-25-05", ARCHIVE),
+        ("nixpkgs-stable", ARCHIVE),
+        ("unstable", RELEASE),
+        ("nixpkgs-master", nixpkgs),
+    ] {
+        assert!(!accepts(&flake(id), &named(id, release)), "{id}");
+    }
+}
+
 #[test]
 fn direct_release_tarball_original_must_match_locked_url_exactly() {
     let nixpkgs_release =

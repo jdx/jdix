@@ -13,7 +13,7 @@ const DANGLING: &str = "/nix/store/11111111111111111111111111111111-dangling";
 
 type Trees = [(StoreObject, PathBuf)];
 
-fn object_with(dir: &Path, name: &str, bytes: &[u8]) -> Vec<(StoreObject, PathBuf)> {
+pub(super) fn object_with(dir: &Path, name: &str, bytes: &[u8]) -> Vec<(StoreObject, PathBuf)> {
     let root = dir.join("object");
     let file = root.join(name);
     let _ = fs::remove_dir_all(&root);
@@ -33,7 +33,7 @@ fn only_file(dir: &Path) -> Vec<u8> {
 }
 
 /// Relocate for `prefix` into a new directory, and return the one file.
-fn relocated(limit: u64, trees: &Trees, prefix: &Path) -> io::Result<(Vec<u8>, Report)> {
+pub(super) fn relocated(limit: u64, trees: &Trees, prefix: &Path) -> io::Result<(Vec<u8>, Report)> {
     let output = private();
     tree::with_input_limit(limit, || relocate_trees(trees, output.path(), prefix))
         .map(|report| (only_file(output.path()), report))

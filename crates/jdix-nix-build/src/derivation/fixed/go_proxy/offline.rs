@@ -1,5 +1,5 @@
 //! Snapshot exact Go proxy inputs for an offline Go toolchain.
-use super::{BuildError, GoModule, PROXY, PublicGoProxy, invalid, open_zip};
+use super::{BuildError, GoModule, PROXY, PublicGoProxy, invalid, unzip};
 use crate::output::DigestWriter;
 use base64::prelude::*;
 use jdix_store::source::{TarballLimits, nar_from_files};
@@ -261,7 +261,7 @@ fn zip_hash(
     limits: TarballLimits,
     remaining: &mut usize,
 ) -> io::Result<[u8; 32]> {
-    let mut archive = open_zip(Cursor::new(bytes), limits)?;
+    let mut archive = unzip::open(Cursor::new(bytes), limits.entries, false)?;
     let prefix = format!("{}@{}/", module.path, module.version);
     let mut hashes = BTreeMap::new();
     for index in 0..archive.len() {
