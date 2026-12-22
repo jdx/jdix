@@ -27,6 +27,7 @@ mod inspect;
 pub(crate) mod json;
 mod lists;
 mod matching;
+mod operators;
 mod plain;
 mod position;
 #[cfg(feature = "verified-sources")]
@@ -82,12 +83,14 @@ enum Frame<'a> {
     // String by a thin pointer to keep each entry to two words.
     Pattern(Box<[(&'a String, Id)]>),
     With(Id),
+    // The names a scopedImport adds between a file and the globals.
+    Import(Rc<Fields<'a>>),
 }
 
 impl<'a> Scope<'a> {
     fn binding(&self, index: usize) -> Option<Id> {
         match &self.frame {
-            Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
+            Frame::Shared(fields) | Frame::Import(fields) => fields.get(index).map(|(_, id)| *id),
             Frame::Let(fields, base) if index < fields.named.len() => Some(base + index),
             Frame::Argument(_, id) if index == 0 => Some(*id),
             Frame::Pattern(fields) => fields.get(index).map(|(_, id)| *id),
@@ -106,6 +109,9 @@ impl<'a> Scope<'a> {
 #[derive(Clone)]
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
+    // An arithmetic run up to this many operators, the unevaluated left
+    // operand of a replaced operator further along the same run.
+    Infix(&'a Expr, usize, Env<'a>),
     #[cfg(feature = "verified-sources")]
     JsonRecord(&'a str),
     Inherited(Id, &'a str),
@@ -207,6 +213,9 @@ struct Eval<'a> {
     git_trees: Vec<fetch_tree::GitTree>,
     #[cfg(feature = "verified-sources")]
     fetched: fetch_tree::Fetched<'a>,
+    // Realizes the outputs that evaluation reads, if the caller allows it.
+    #[cfg(feature = "verified-sources")]
+    realize: Option<crate::verified::Realize<'a>>,
     #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
     // `builtins` is the whole pure set without recording derivations.
@@ -374,6 +383,8 @@ impl<'a> Eval<'a> {
             git_trees: Vec::new(),
             #[cfg(feature = "verified-sources")]
             fetched: Default::default(),
+            #[cfg(feature = "verified-sources")]
+            realize: None,
             #[cfg(feature = "verified-sources")]
             builtin_fields: None,
             #[cfg(feature = "verified-sources")]
@@ -655,7 +666,7 @@ impl<'a> Eval<'a> {
     fn located(&mut self, error: Error) -> Error {
         match self.error_at.take() {
             Some(pos) if !matches!(error, Error::At { .. }) => Error::At {
-                file: pos.file.to_string(),
+                file: pos.file.name.to_string(),
                 line: pos.line,
                 column: pos.column,
                 error: Box::new(error),
@@ -734,6 +745,14 @@ impl<'a> Eval<'a> {
             Thunk::Pending(expr, env) => {
                 self.busy(id);
                 self.evaluate(expr, &env, depth + 1)?
+            }
+            Thunk::Infix(run, count, env) => {
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.charge(128)?;
+                self.busy(id);
+                self.infix(run, count, &env, depth + 1)?
             }
             #[cfg(feature = "verified-sources")]
             Thunk::Output { fields, name, path } => self.output_metadata(&fields, name, path)?,

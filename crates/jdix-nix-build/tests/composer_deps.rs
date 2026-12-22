@@ -628,14 +628,19 @@ fn knows_the_versions_that_composer_calls_development_versions() {
         }
     }
     // Composer goes by the normalized version of a lockfile that has one.
-    for (normalized, reason) in [
-        (json!("dev-main"), "whose source composer.json prefers"),
-        (json!("2.0.0.0-dev"), "whose source composer.json prefers"),
-        (json!("2.0.0.0"), "hash mismatch"),
-        (json!(2), "hash mismatch"),
+    let (source, dist) = ("whose source composer.json prefers", "hash mismatch");
+    for (version, normalized, reason) in [
+        ("2.0", json!("dev-main"), source),
+        ("2.0", json!("2.0.0.0-dev"), source),
+        ("2.0", json!("2.0.0.0"), dist),
+        ("2.0", json!(2), dist),
+        ("dev-main", json!("1.0.0.0"), dist),
+        ("dev-main", json!(2), source),
+        ("dev-main", json!("9999999-dev"), source),
+        ("2.0", json!("9999999-dev"), dist),
     ] {
-        let error = realize_as("2.0", normalized.clone(), &auto[0]);
-        assert!(error.contains(reason), "{normalized}: {error}");
+        let error = realize_as(version, normalized.clone(), &auto[0]);
+        assert!(error.contains(reason), "{version}, {normalized}: {error}");
     }
 }
 

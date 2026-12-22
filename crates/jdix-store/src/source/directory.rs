@@ -56,7 +56,9 @@ fn capture(
 pub(super) fn output_nar(root: &Path) -> io::Result<Vec<u8>> {
     let kind = root.symlink_metadata()?.file_type();
     if kind.is_dir() {
-        return nar_from_directory(root, |_| true);
+        // The index of a captured output borrows its link targets from the
+        // archive, so the archive's size limit bounds them too.
+        return capture(root, |_| true, &BTreeSet::new(), LargeSource::MAX_NAR);
     }
     if !kind.is_file() {
         return Err(invalid("expected a directory or regular output file"));
