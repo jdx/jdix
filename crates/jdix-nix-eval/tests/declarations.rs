@@ -170,13 +170,29 @@ fn a_url_and_a_follows_declaration_are_not_interchangeable() {
     lock["nodes"]["app"]["inputs"]["alias"] = json!(["lib"]);
     let lock = lock.to_string();
     let source = flake(r#"lib.url = "github:tools/helpers"; alias.follows = "lib";"#);
-    assert!(reconcile(&source, &lock).is_ok());
+    let graph = reconcile(&source, &lock).unwrap();
+    // The holochain flake marks inputs that follow a source as `flake = false`.
+    // Nix 2.36 requires a Boolean there and otherwise ignores it.
+    for flag in ["false", "true"] {
+        let flagged = source.replace(
+            "alias.follows",
+            &format!("alias.flake = {flag}; alias.follows"),
+        );
+        assert_eq!(reconcile(&flagged, &lock).unwrap(), graph, "{flag}");
+    }
     for wrong in [
         source.replace(
             r#"alias.follows = "lib""#,
             r#"alias.url = "github:tools/helpers""#,
         ),
-        source.replace("alias.follows", "alias.flake = false; alias.follows"),
+        source.replace("alias.follows", "alias.flake = 0; alias.follows"),
+        source.replace("alias.follows", "alias.flake = \"false\"; alias.follows"),
+        source.replace("alias.follows", "alias.ref = \"main\"; alias.follows"),
+        source.replace(
+            r#"follows = "lib""#,
+            r#"follows = "app"; alias.flake = false"#,
+        ),
+        source.replace(r#"alias.follows = "lib""#, "alias.flake = false"),
         source.replace("lib.url", "lib.follows"),
     ] {
         assert!(matches!(

@@ -70,6 +70,12 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
     assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
+    let flagged = helpers.replace(
+        "dep.follows",
+        "dep.flake = false; inputs.consumer.inputs.dep.follows",
+    );
+    assert_eq!(check(&flagged, consumer).unwrap().args, ["ok"]);
+    assert!(check(&flagged.replace("= false", "= 0"), consumer).is_err());
     for child in [
         implicit.replace("self, dep", "self, ..."),
         implicit.replace("self, dep", "self, dep ? null"),

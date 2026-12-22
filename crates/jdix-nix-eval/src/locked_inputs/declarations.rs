@@ -346,8 +346,15 @@ fn stale_nested_overrides(
     Ok(true)
 }
 
+// The followed input decides whether it is a flake. Nix still requires a
+// Boolean `flake` here, but its value has no effect.
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
-    if declaration.len() != 1 || !declaration.contains_key("follows") {
+    let flag = match declaration.get("flake").map(value).transpose()? {
+        None => false,
+        Some(Expr::Var(flag, _)) if flag == "true" || flag == "false" => true,
+        Some(_) => return Ok(false),
+    };
+    if declaration.len() != 1 + usize::from(flag) || !declaration.contains_key("follows") {
         return Ok(false);
     }
     let path = path.iter().map(String::as_str);
