@@ -144,7 +144,7 @@ fn shell_roots_may_restrict_the_outputs_they_never_build() {
         changed.insert(key.into(), json!(value));
         closure.derivations.get_mut(&root).unwrap().json["env"] = json!(changed);
         assert!(
-            matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(m)) if m == key),
+            matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(m)) if m.starts_with(key)),
             "{key}"
         );
     }

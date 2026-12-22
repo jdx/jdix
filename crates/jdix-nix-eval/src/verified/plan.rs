@@ -29,7 +29,8 @@ pub enum EvaluationStep {
 /// graph for the first derivation output the evaluator needs to read. The
 /// caller must authenticate the root, lock and supplied sources as for that
 /// function. Only caller-supplied imported outputs are readable. Pass the
-/// same inputs with the additional authenticated output to retry. Nothing
+/// same inputs with the additional authenticated output to retry, or supply
+/// an [super::OutputRealizer] to continue one evaluation instead. Nothing
 /// is built or fetched here. Outputs read during evaluation are recorded in
 /// [FlakeClosure::imported_outputs] with their verified NAR digests, for
 /// intermediate producer graphs as well as the final selection.
@@ -67,6 +68,14 @@ impl EvaluationStep {
             },
         }
     }
+}
+
+/// The graph of a derivation output that evaluation demands.
+pub(crate) fn producer(
+    found: Evaluated,
+    imported_outputs: BTreeMap<String, String>,
+) -> FlakeClosure {
+    unpack(found, imported_outputs).0
 }
 
 fn unpack(

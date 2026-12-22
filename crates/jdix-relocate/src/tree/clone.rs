@@ -10,9 +10,9 @@
 //! store's normalized modification time. A clone keeps those modes, so the
 //! tree is already in the state [super::seal] leaves a written copy in, and
 //! [super::seal] still clears any ACL. Files keep the input's modification
-//! time, where a written copy gets the current time: the store's time
-//! keeps CPython's timestamp caches consistent with their sources. Its
-//! digest is the one the per-file copy computes, from the same bytes.
+//! time, where a written copy gets the current time or, for a script with
+//! renamed words, [binary::RENAMED_MTIME]: the store's time keeps CPython's
+//! timestamp caches consistent with their sources. Its digest is the one the per-file copy computes, from the same bytes.
 //!
 //! As for directories and links the per-file copy creates, the device
 //! cache flush in [super::CopyState::finish] makes a clone durable. Its
@@ -24,8 +24,8 @@
 //! goes through the per-file copy, which reports any error itself.
 
 use super::{
-    DirectoryDigest, Identity, Paths, cache_source, check_linked_python_cache, directory_names,
-    file_digest, input_limit, link_digest, read_file, sealed_mode,
+    DirectoryDigest, Identity, Object, Paths, cache_source, check_linked_python_cache,
+    directory_names, file_digest, input_limit, link_digest, read_file, sealed_mode,
 };
 use crate::{Report, binary};
 use sha2::Digest as _;
@@ -156,13 +156,15 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
     }
     let mut rewritten = data.clone();
     let mut report = Report::default();
-    let sign = binary::rewrite_file(&mut rewritten, ctx.paths, &mut report, || {
+    let rewritten_as = binary::rewrite_file(&mut rewritten, ctx.paths, &mut report, || {
         cache_source(input, depth, ctx.paths)?
             .map(|py| read_file(&py, limit))
             .transpose()
     })
     .ok()?;
-    if sign || rewritten != data || report != Report::default() {
+    let object = Object::new(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
+    object.check_cache(&rewritten).ok()?;
+    if rewritten_as.sign || rewritten != data || report != Report::default() {
         return None;
     }
     Some(Node {

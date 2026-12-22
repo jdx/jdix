@@ -494,6 +494,68 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
 }
 
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
+/// Nix finds references by hash part alone. An input's hash under another name
+/// keeps that input in the closure, although the path itself names no object.
+/// The sandbox test in tests/store.rs runs a builder that does the same.
+#[test]
+fn an_input_hash_under_another_name_references_the_input() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, mut inputs) = fixture(&root, b"never executed");
+    let tool = &mut inputs.objects[0];
+    crate::output::canonicalize(&tool.path, 0).unwrap();
+    tool.nar_hash = nix32(
+        &crate::output::nar_digest::<Sha256>(&tool.path)
+            .unwrap()
+            .into(),
+    );
+    let renamed = format!("{}-other", &TOOL[..43]);
+    let doc = serde_json::to_vec(&document()).unwrap();
+    let output = BuildGraph::from_json(&doc, ROOT, &builds, &inputs)
+        .unwrap()
+        .run(&mut BuildCache::default(), None, |plan| {
+            fs::create_dir(&plan.directory)?;
+            let path = plan.output_paths()["out"].clone();
+            fs::write(&path, format!("{renamed}\n"))?;
+            crate::output::canonicalize(&path, 0)?;
+            plan.audit()
+        })
+        .unwrap()["out"]
+        .clone();
+    assert_eq!(output.object.references, BTreeSet::from([TOOL.to_owned()]));
+    assert_eq!(output.dangling, BTreeSet::from([renamed.clone()]));
+    let closure: Vec<_> = output
+        .runtime_closure
+        .iter()
+        .map(|o| o.store_path.as_str())
+        .collect();
+    assert_eq!(closure, [output.object.store_path.as_str(), TOOL]);
+
+    // The relocated directories are read-only, so the temporary directory
+    // cannot remove them, also when an assertion fails.
+    struct Prefix(PathBuf);
+    impl Drop for Prefix {
+        fn drop(&mut self) {
+            let _ = jdix_relocate::remove_tree(&self.0);
+        }
+    }
+    let prefix = Prefix(root.join("p"));
+    fs::create_dir(&prefix.0).unwrap();
+    fs::set_permissions(&prefix.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = output.relocate(&prefix.0, &prefix.0).unwrap();
+    assert_eq!(report.dangling, BTreeSet::from([renamed.clone()]));
+    let text = fs::read_to_string(&report.objects[0].path).unwrap();
+    let missing = Path::new(text.trim_end());
+    assert_eq!(missing.as_os_str().len(), renamed.len());
+    assert!(missing.starts_with(&prefix.0) && missing.symlink_metadata().is_err());
+    // The name says that the reference dangles.
+    let name = missing.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with('_'), "{name}");
+}
+
 // Only the opt-in sandbox test above launches a builder.
 #[test]
 fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
