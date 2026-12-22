@@ -511,8 +511,9 @@ fn remove_until_gone(
             result => result?,
         }
         match fs::symlink_metadata(directory) {
+            Ok(_) => {}
             Err(e) if e.kind() == NotFound => return Ok(()),
-            result => drop(result?),
+            Err(e) => return Err(e),
         }
     }
     Err(DirectoryNotEmpty.into())
