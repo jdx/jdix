@@ -45,7 +45,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// and the lock records it again or the server's immutable link for it.
 /// The bare `nixpkgs` shorthand can also use a pinned
 /// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
-/// whose logical store path matches its SHA-256 NAR identity.
+/// whose logical store path matches its SHA-256 NAR identity. The three
+/// unstable channel names above can use such a source too.
 /// A FlakeHub release URL must match the original organization, project and
 /// version range, with range operators literal or percent-encoded.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
@@ -1009,7 +1010,8 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::GithubFile | Forge::EmptyFile | Forge::File => {
             return super::file::declaration(id, source, original);
         }
-        Forge::CachedPath => return Ok("nixpkgs".into()),
+        // The registry ID of the original, checked when the lock was read.
+        Forge::CachedPath => return Ok(source.owner.clone()),
         Forge::GithubTarball | Forge::FlakeHub | Forge::Tarball => {
             return super::archives::declaration(id, source, original);
         }
