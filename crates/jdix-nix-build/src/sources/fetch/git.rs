@@ -811,7 +811,6 @@ fn verify_tree(
     Ok((archive, entries, commit.time))
 }
 
-// Read one response with a byte limit.
 const REFS_PATH: &str = "/info/refs?service=git-upload-pack";
 
 /// GET the capability advertisement of the repository at `url`. Also returns
@@ -855,6 +854,7 @@ fn redirected_base<'u>(base: &str, final_url: &'u str) -> Option<&'u str> {
     (plain && !host.contains('@') && host.eq_ignore_ascii_case(authority(base)?)).then_some(to)
 }
 
+// Read one response with a byte limit.
 fn transfer<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     request: &Request<'_>,
