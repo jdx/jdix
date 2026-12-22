@@ -453,7 +453,10 @@ fn realizes_fetchgit_from_nixpkgs_without_structured_attributes() {
     ] {
         git.log.borrow_mut().clear();
         let (closure, path) =
-            unstructured_fetchgit_closure(digest, &hex::encode(commit), builder, |_| {});
+            unstructured_fetchgit_closure(digest, &hex::encode(commit), builder, |drv| {
+                // This builder does not read it, but `fetchurl`'s does.
+                drv["env"]["urls"] = json!("https://example.invalid/source.tar.gz");
+            });
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&closure, &cache).unwrap();
         assert_eq!(plan.fetches(), [SRC_DRV]);

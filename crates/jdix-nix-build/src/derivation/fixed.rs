@@ -605,6 +605,8 @@ impl Fixed {
                             zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
                         })
                         .or_else(|| pypi::recipe(&json, method, &inputs))
+                        // Before `fetchurl`, which takes any builder with `urls`.
+                        .or_else(|| unstructured_fetchgit(&json, method, hash, &inputs))
                         .or_else(|| {
                             unstructured_fetchurl(
                                 &json,
@@ -615,7 +617,6 @@ impl Fixed {
                                 inline_mirrors,
                             )
                         })
-                        .or_else(|| unstructured_fetchgit(&json, method, hash, &inputs))
                         .or_else(|| inline_shell_file(&json, method, &inputs))
                         .unwrap_or_else(|| {
                             Err("unsupported fetcher without structured fetchurl attributes".into())
