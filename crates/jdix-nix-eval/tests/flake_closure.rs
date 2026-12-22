@@ -22,6 +22,8 @@ mod fetch_tree;
 mod metadata;
 #[path = "support/nar.rs"]
 mod nar;
+#[path = "flake_closure/positions.rs"]
+mod positions;
 #[path = "flake_closure/recipes.rs"]
 mod recipes;
 #[path = "flake_closure/tails.rs"]

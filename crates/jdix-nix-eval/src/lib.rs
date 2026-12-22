@@ -501,6 +501,9 @@ impl CompatibilityTarget {
     /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
     /// and one-based line and byte column. Expression-only bindings and fields
     /// without positions yield null. Internal derivation positions are unsupported.
+    /// The filename is plain text and cannot be opened here. In a flake
+    /// closure, the filename and strings that extend it or its `dirOf` can be
+    /// read within the source tree they name, like those from `toString ./x`.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
     ///

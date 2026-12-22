@@ -487,6 +487,16 @@ impl SourcePath {
         })
     }
 
+    /// The module file that `origin` names.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn module(origin: Rc<Origin>) -> Self {
+        Self {
+            prefix_len: origin.path.len(),
+            importer: origin,
+            tail: String::new(),
+        }
+    }
+
     pub(crate) fn target_len(&self) -> usize {
         self.prefix_len + self.tail.len()
     }

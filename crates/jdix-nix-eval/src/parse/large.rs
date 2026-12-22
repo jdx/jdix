@@ -39,11 +39,12 @@ pub(super) fn parse(
     let state = ParseState::archive(MAX_TOKENS, MAX_BYTES);
     let tokens = tokenize(source, true, &state)?;
     let opening = trailing_set(&tokens)?;
+    let origin = Rc::new(origin);
     let mut parser = Parser {
         compact: Some((opening, source)),
         stop: tokens.len().saturating_sub(FIELD_TOKENS),
-        cursor: Some(Cursor::new(file, source)),
-        origin: Some(Rc::new(origin)),
+        cursor: Some(Cursor::new(file, source, Some(&origin))),
+        origin: Some(origin),
         tokens: &tokens,
     };
     let expr = parser.expression(0)?;
