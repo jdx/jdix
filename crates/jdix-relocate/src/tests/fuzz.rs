@@ -27,6 +27,7 @@ const MAGIC: &[&[u8]] = &[
     b"!<arch>\n",
     b"!<thin>\n",
     b"\x7fELF\x02\x01\x01\0",
+    b"\x7fELF\x01\x01\x01\0",
     b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe",
     b"\x07\x06\x05\x04",

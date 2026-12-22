@@ -699,11 +699,29 @@ fn check_ghc_pkg_db(bytes: &[u8]) -> io::Result<usize> {
 // without a section table. The equal-width rewrite also covers paths outside
 // these tables, including the loader's own compiled-in library directories.
 fn check_elf(bytes: &[u8]) -> io::Result<()> {
-    let malformed = |e: object::Error| invalid(e.to_string());
-    if !bytes.starts_with(b"\x7fELF\x02\x01") {
-        return Err(unsupported("expected a little-endian 64-bit ELF"));
+    if bytes.starts_with(b"\x7fELF\x02\x01") {
+        return check_segments(elf_header::<elf::FileHeader64<LittleEndian>>(bytes)?, bytes);
     }
-    let header = elf::FileHeader64::<LittleEndian>::parse(bytes).map_err(malformed)?;
+    if bytes.starts_with(b"\x7fELF\x01\x01") {
+        // 32-bit x86 programs and libraries, as in nixpkgs' pkgsi686Linux.
+        let header = elf_header::<elf::FileHeader32<LittleEndian>>(bytes)?;
+        if header.e_machine(LittleEndian) != elf::EM_386 {
+            return Err(unsupported("32-bit ELF for a machine other than x86"));
+        }
+        return check_segments(header, bytes);
+    }
+    Err(unsupported("expected a little-endian ELF"))
+}
+
+fn elf_header<Elf: FileHeader>(bytes: &[u8]) -> io::Result<&Elf> {
+    Elf::parse(bytes).map_err(|e| invalid(e.to_string()))
+}
+
+fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
+    header: &Elf,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let malformed = |e: object::Error| invalid(e.to_string());
     let endian = LittleEndian;
     let segments = header.program_headers(endian, bytes).map_err(malformed)?;
     if !segments.iter().any(|p| p.p_type(endian) == elf::PT_LOAD) {
