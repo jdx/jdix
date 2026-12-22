@@ -325,6 +325,38 @@ fn a_flake_above_the_root_can_set_self_options_through_any_spelling() {
     }
 }
 
+// Nix 2.36.0 drops a component before `..` to find the input, but spells it
+// out in `outPath` and in recipes. It does so even if the component is missing
+// or is a file, where a builder cannot open the path.
+#[test]
+fn a_canceled_component_need_not_exist_and_stays_in_the_out_path() {
+    for path in ["../missing/../top", "../file/../top", "../sub/../top"] {
+        let root = format!(
+            r#"{{
+              inputs.d = {{ url = "path:{path}"; flake = false; }};
+              outputs = {{ self, d }}: {{
+                packages.x86_64-linux.default = derivation {{
+                  name = "canceled"; system = "x86_64-linux"; builder = "/bin/sh";
+                  value = assert "${{d}}" == "${{self.sourceInfo}}/sub/{path}";
+                    assert builtins.readFile (d + "/value") == "top"; "ok";
+                }};
+              }};
+            }}"#
+        );
+        let files = Files::from([
+            ("sub/flake.nix", root),
+            (
+                "sub/flake.lock",
+                lock(json!({"d": data(path, json!([]))}), json!({"d": "d"})),
+            ),
+            ("file", "x".into()),
+            ("top/value", "top".into()),
+        ]);
+        let result = evaluate(&files, "sub", &[]);
+        assert!(result.is_ok(), "{path}: {:?}", result.err());
+    }
+}
+
 const PINNED: &str = r#"{
   inputs.lib.url = "github:example/lib";
   outputs = { self, lib }: { inherit (lib) packages; };

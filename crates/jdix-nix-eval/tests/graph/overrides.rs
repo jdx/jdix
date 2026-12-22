@@ -426,6 +426,41 @@ fn direct_url_override_of_child_input_checks_parent_url_and_marks_child_overridd
         );
     }
 
+    // The replaced declaration can also be a relative path, in any spelling
+    // Nix accepts. The path need not exist.
+    let declared = |dep: &str| {
+        format!(
+            "{{ inputs.dep = {{ {dep} }}; outputs = {{ self, dep }}: {{ inherit (dep) value; }}; }}"
+        )
+    };
+    for dep in [
+        "url = ./sub;",
+        "url = ./.;",
+        "url = ./sub; flake = true;",
+        r#"url = "path:./sub";"#,
+        r#"url = "./sub";"#,
+        r#"type = "path"; path = "./sub";"#,
+    ] {
+        assert_eq!(
+            run(&app, &declared(dep)).unwrap().args,
+            ["replaced"],
+            "{dep}"
+        );
+    }
+    for dep in [
+        r#"type = "path"; path = ./sub;"#,
+        "url = ./sub; extra = true;",
+        r#"url = ./sub; dir = "lib";"#,
+        r#"url = ./. + "/sub";"#,
+        "url = [ ./sub ];",
+        "url = 1;",
+    ] {
+        assert!(
+            matches!(run(&app, &declared(dep)), Err(Error::Inputs(_))),
+            "{dep}"
+        );
+    }
+
     let bad_child = child_flake.replace(
         r#""https://github.com/sample/original/archive/0123456789abcdef0123456789abcdef01234567.tar.gz""#,
         r#"(throw "computed")"#,

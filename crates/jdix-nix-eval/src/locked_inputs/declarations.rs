@@ -397,6 +397,15 @@ fn overridden_declaration_valid(declaration: &Fields) -> Result<bool, Error> {
                     return Ok(false);
                 }
             }
+            // Only `url` can be a path literal. The override replaces it, so
+            // it is never read.
+            "url" if matches!(expr, Expr::Path(_)) => {
+                if !direct::declared_path(declaration)?
+                    .is_some_and(|path| wire::relative_path(&path))
+                {
+                    return Ok(false);
+                }
+            }
             "url" | "follows" | "type" | "owner" | "repo" | "ref" | "rev" | "dir" | "host"
             | "id" | "path" | "narHash" => {
                 let _ = literal(declaration, key)?;
