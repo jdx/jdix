@@ -403,6 +403,28 @@ fn ocaml_archive_refuses_references_outside_whole_strings() {
     ] {
         refused(case, bytes);
     }
+    // Symbols that share one long name take many times the object to read.
+    let mut long = good.clone();
+    let count = 40;
+    for _ in 0..count {
+        long.mark("x");
+    }
+    long.mark(&"y".repeat(4096));
+    let mut bytes = object(&long, 62);
+    accepted("long name", |path| {
+        let mut data = unit(path);
+        data.symbols
+            .extend_from_slice(&long.symbols[good.symbols.len()..]);
+        library(&data)
+    });
+    let at = sh(&bytes, SYMBOLS, OFFSET);
+    let symbols = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let last = symbols + 24 * long.symbols.len();
+    let name = u32::from_le_bytes(bytes[last..last + 4].try_into().unwrap());
+    for symbol in 1..=count {
+        put(&mut bytes, last - 24 * symbol, u64::from(name), 4);
+    }
+    refused("shared long name", gnu(&[("config.o", bytes)]));
     // Each section is well formed, but the compiler writes only one.
     let mut other = Data::default();
     other.unit("Other", ".", ROOT);
