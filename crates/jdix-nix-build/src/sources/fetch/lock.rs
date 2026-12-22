@@ -600,7 +600,7 @@ where
             && !self.update.contains(path)
         {
             let old = &self.olds[lock].graph.nodes[node];
-            if old.original == original && old.flake == flake {
+            if same_declaration(&old.original, &original) && old.flake == flake {
                 return self.reuse(path, lock, node, parent_real);
             }
         }
@@ -779,6 +779,34 @@ fn in_input(path: &[String], err: BuildError) -> BuildError {
         BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),
         other => other,
     }
+}
+
+// Older Nix releases repeat the directory of a Git input in its URL, as in
+// `"dir": "sub", "url": "https://example.org/r?dir=sub"`. Return the URL without
+// it, or `None` if the URL names a directory that the attribute does not.
+fn without_directory(attrs: &Attrs) -> Option<&str> {
+    let url = optional(attrs, "url")?;
+    match url.split_once("?dir=") {
+        None => Some(url),
+        Some((base, named)) => (Some(named) == optional(attrs, "dir")).then_some(base),
+    }
+}
+
+// Whether a lock entry records this declaration. Nix 2.36.0 keeps an entry whose
+// URL repeats the directory, in its old spelling, when it locks again.
+fn same_declaration(recorded: &Attrs, declared: &Attrs) -> bool {
+    if recorded == declared {
+        return true;
+    }
+    if optional(recorded, "type") != Some("git") {
+        return false;
+    }
+    let Some(url) = without_directory(recorded) else {
+        return false;
+    };
+    let mut recorded = recorded.clone();
+    recorded.insert("url".into(), url.into());
+    recorded == *declared
 }
 
 fn indirect(id: &str) -> Attrs {
@@ -1338,7 +1366,12 @@ fn fetch_locked_source<R: Read>(
             unpack(&bytes, Some(nar_hash), limits, label)?.0
         }
         "git" => {
-            let url = text(locked, "url", label)?;
+            text(locked, "url", label)?;
+            let url = without_directory(locked).ok_or_else(|| {
+                BuildError::Invalid(format!(
+                    "input '{label}': the locked URL names a directory other than 'dir'"
+                ))
+            })?;
             let rev = text(locked, "rev", label)?;
             let submodules = locked
                 .get("submodules")

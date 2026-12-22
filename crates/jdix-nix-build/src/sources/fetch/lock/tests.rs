@@ -808,12 +808,24 @@ impl GitRepo {
         let repo = gix::open_opts(self.dir.path(), gix::open::Options::isolated()).unwrap();
         let mut entries = Vec::new();
         for (name, contents) in files {
-            let oid = repo.write_blob(contents).unwrap().detach();
-            entries.push(gix::objs::tree::Entry {
+            let mut entry = gix::objs::tree::Entry {
                 mode: gix::objs::tree::EntryKind::Blob.into(),
-                filename: (*name).into(),
-                oid,
-            });
+                filename: name.rsplit('/').next().unwrap().into(),
+                oid: repo.write_blob(contents).unwrap().detach(),
+            };
+            // Each named directory holds a single file.
+            if let Some((directory, _)) = name.split_once('/') {
+                std::fs::create_dir_all(self.dir.path().join(directory)).unwrap();
+                let tree = gix::objs::Tree {
+                    entries: vec![entry],
+                };
+                entry = gix::objs::tree::Entry {
+                    mode: gix::objs::tree::EntryKind::Tree.into(),
+                    filename: directory.into(),
+                    oid: repo.write_object(tree).unwrap().detach(),
+                };
+            }
+            entries.push(entry);
             std::fs::write(self.dir.path().join(name), contents).unwrap();
         }
         entries.sort();
@@ -1296,4 +1308,109 @@ fn removing_a_nested_override_keeps_its_pin_until_update() {
         .resolve(offline)
         .unwrap();
     assert_eq!(child_path(updated.lock()), child);
+}
+
+// Recorded from Nix 2.36.0 with a Git repository that moved on after it was
+// locked. An entry that repeats the directory in its URL keeps its revision and
+// its spelling on `nix flake lock`, also when another input is overridden.
+#[test]
+fn keeps_a_git_pin_whose_url_repeats_the_directory() {
+    let repo = GitRepo::new();
+    let old = repo.commit(&[("sub/flake.nix", b"{ outputs = _: { }; }")], 1);
+    let other = tempfile::tempdir().unwrap();
+    let other_path = other.path().canonicalize().unwrap();
+    std::fs::write(other_path.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+    let url = format!("file://{}", repo.path().display());
+    let flake = |dir: &str| {
+        format!(
+            r#"{{ inputs.d.url = "git+{url}?dir={dir}"; inputs.o.url = "path:{}"; outputs = _: {{ }}; }}"#,
+            other_path.display()
+        )
+    };
+    let locked = FlakeLocker::new(&flake("sub"), None)
+        .resolve(offline)
+        .unwrap();
+    let new = repo.commit(
+        &[
+            ("sub/flake.nix", b"{ outputs = _: { v = 1; }; }"),
+            ("top/flake.nix", b"{ outputs = _: { }; }"),
+        ],
+        2,
+    );
+    let legacy = |records: &[&str], named: &str| {
+        let mut lock: Value = serde_json::from_str(locked.lock()).unwrap();
+        for record in records {
+            lock["nodes"]["d"][*record]["url"] = format!("{url}?dir={named}").into();
+        }
+        lock
+    };
+    let rev = |lock: &str| json(lock)["nodes"]["d"]["locked"]["rev"].clone();
+    let again = tempfile::tempdir().unwrap();
+    let again = again.path().canonicalize().unwrap();
+    std::fs::write(again.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+
+    for records in [&["original", "locked"][..], &["original"], &["locked"]] {
+        let lock = legacy(records, "sub");
+        let text = lock.to_string();
+        let kept = FlakeLocker::new(&flake("sub"), Some(&text))
+            .resolve(offline)
+            .unwrap();
+        assert_eq!(json(kept.lock()), lock, "{records:?}");
+
+        let changed = FlakeLocker::new(&flake("sub"), Some(&text))
+            .override_input("o", &format!("path:{}", again.display()))
+            .resolve(offline)
+            .unwrap();
+        assert_eq!(json(changed.lock())["nodes"]["d"], lock["nodes"]["d"]);
+        assert_ne!(json(changed.lock())["nodes"]["o"], lock["nodes"]["o"]);
+
+        let updated = FlakeLocker::new(&flake("sub"), Some(&text))
+            .update_inputs(["d"])
+            .resolve(offline)
+            .unwrap();
+        assert_eq!(rev(updated.lock()), *new, "{records:?}");
+        assert!(!updated.lock().contains("?dir="));
+    }
+
+    // A changed declaration, or a URL that names another directory, is not
+    // the recorded declaration, so the input is resolved again.
+    let text = legacy(&["original"], "sub").to_string();
+    let moved = FlakeLocker::new(&flake("top"), Some(&text))
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(rev(moved.lock()), *new);
+    let text = legacy(&["original"], "top").to_string();
+    let other = FlakeLocker::new(&flake("sub"), Some(&text))
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(rev(other.lock()), *new);
+    assert_ne!(old, new);
+}
+
+#[test]
+fn fetches_a_locked_git_url_without_the_repeated_directory() {
+    let repo = GitRepo::new();
+    let rev = repo.commit(&[("sub/flake.nix", b"{ outputs = _: { }; }")], 1);
+    let url = format!("file://{}", repo.path().display());
+    let flake = format!(r#"{{ inputs.d.url = "git+{url}?dir=sub"; outputs = _: {{ }}; }}"#);
+    let lock = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+    let mut locked = json(lock.lock())["nodes"]["d"]["locked"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(locked["rev"], *rev);
+    let limits = TarballLimits {
+        nar_bytes: 1 << 20,
+        entries: 100,
+    };
+    let mut fetch = |named: &str| {
+        locked.insert("url".into(), format!("{url}?dir={named}").into());
+        fetch_locked_source(&mut offline, &locked, limits, "d").map(|source| source.nar_hash)
+    };
+    assert_eq!(
+        fetch("sub").unwrap(),
+        json(lock.lock())["nodes"]["d"]["locked"]["narHash"]
+    );
+    let err = fetch("top").unwrap_err().to_string();
+    assert!(err.contains("names a directory other than 'dir'"), "{err}");
 }
