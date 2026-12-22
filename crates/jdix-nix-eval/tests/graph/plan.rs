@@ -208,7 +208,10 @@ fn outputs_of_a_recursive_input_can_read_its_other_attributes() {
     let unread = child(r#"throw "edition""#, r#""ok""#);
     assert_eq!(plan(args, &unread).unwrap().args, ["ok", "absent"]);
     let thrown = child(r#"throw "edition""#, "edition");
-    assert!(plan(args, &thrown).is_err());
+    assert_eq!(
+        plan(args, &thrown).unwrap_err(),
+        Error::Throw("edition".into())
+    );
 }
 
 #[test]
