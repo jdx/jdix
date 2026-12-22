@@ -371,6 +371,10 @@ pub(crate) struct Server {
     pub refs: BTreeMap<String, (Oid, Option<Oid>)>,
     pub mode: Mode,
     pub deltas: bool,
+    // Extra copies of one blob in every pack.
+    pub repeats: usize,
+    // Extra 60,000-byte lines in the capability advertisement.
+    pub padding: usize,
     pub log: RefCell<Vec<String>>,
 }
 
@@ -381,6 +385,8 @@ impl Server {
             refs: BTreeMap::new(),
             mode: Mode::Normal,
             deltas: false,
+            repeats: 0,
+            padding: 0,
             log: RefCell::default(),
         }
     }
@@ -418,6 +424,9 @@ impl Server {
                 _ => pkt::write_line(&mut response, "fetch=shallow wait-for-done filter"),
             }
             pkt::write_line(&mut response, "object-format=sha1");
+            for _ in 0..self.padding {
+                pkt::write_line(&mut response, &format!("x-pad={}", "x".repeat(60_000)));
+            }
             pkt::write_flush(&mut response);
             return Ok(io::Cursor::new(response));
         }
@@ -498,6 +507,13 @@ impl Server {
         }
         let mut seen = BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
+        if let Some(blob) = ids
+            .iter()
+            .copied()
+            .find(|id| self.repo.get(id).0 == Kind::Blob)
+        {
+            ids.extend(std::iter::repeat_n(blob, self.repeats));
+        }
         let mut pack = pack(&self.repo, &ids, self.deltas);
         if let Mode::CorruptPack = self.mode {
             let middle = pack.len() / 2;
@@ -1310,6 +1326,84 @@ fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
         matches!(&err, BuildError::Unsupported(m) if m.contains("HTTPS")),
         "{err}"
     );
+}
+
+#[test]
+fn submodule_fetches_share_one_budget() {
+    const SUB: &str = "https://sub.example.com/org/sub.git";
+    let limits = jdix_store::source::TarballLimits {
+        nar_bytes: 4096,
+        entries: 16,
+    };
+    let mut sub_repo = Repo::default();
+    let blob = sub_repo.blob(b"s");
+    let tree = sub_repo.tree(&[("100644", "s", blob)]);
+    let sub_commit = sub_repo.commit(tree, &[], 1_700_000_000);
+    let mut sub = Server::new(sub_repo);
+    let mut repo = Repo::default();
+    let gitmodules =
+        repo.blob(format!("[submodule \"s\"]\n\tpath = s\n\turl = {SUB}\n").as_bytes());
+    let tree = repo.tree(&[
+        ("100644", ".gitmodules", gitmodules),
+        ("160000", "s", sub_commit),
+    ]);
+    let rev = hex::encode(repo.commit(tree, &[], 1_700_000_100));
+    let mut root = Server::new(repo);
+
+    let fetch = |root: &Server, sub: &Server, pin: Option<&str>| {
+        let mut send = |request: &Request<'_>| {
+            if request.url.starts_with(SUB) {
+                sub.respond_at(SUB, request)
+            } else {
+                root.respond(request)
+            }
+        };
+        let snapshot = super::snapshot(&mut send, URL, &rev, true, pin, limits, "git")
+            .map(|(_, hash, _)| hash);
+        let drv = "/nix/store/00000000000000000000000000000000-checkout.drv";
+        let fixed = pin.map(|pin| super::fetch_fixed(&mut send, URL, &rev, true, pin, limits, drv));
+        (snapshot, fixed)
+    };
+    let pin = fetch(&root, &sub, None).0.unwrap();
+    // Each server's pack or advertisement fits alone, but not both.
+    for (repeats, padding, reason) in [(2000, 0, "object limit"), (0, 9, "remaining budget")] {
+        for (in_root, in_sub) in [(true, false), (false, true), (true, true)] {
+            let load = |on: bool| if on { (repeats, padding) } else { (0, 0) };
+            (root.repeats, root.padding) = load(in_root);
+            (sub.repeats, sub.padding) = load(in_sub);
+            let (snapshot, fixed) = fetch(&root, &sub, Some(&pin));
+            let fixed = fixed.unwrap().map(drop);
+            for result in [snapshot.map(drop), fixed] {
+                match result {
+                    Ok(()) => assert!(!(in_root && in_sub), "{reason} was not shared"),
+                    Err(err) => assert!(
+                        in_root && in_sub && err.to_string().contains(reason),
+                        "{err}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pack_reports_everything_it_consumed() {
+    let mut repo = Repo::default();
+    let base = repo.blob(b"base");
+    let longer = repo.blob(b"base and more");
+    let limits = super::pack::Limits {
+        objects: 5,
+        inflated: 1000,
+    };
+    // Repeated entries count each time.
+    let bytes = pack(&repo, &[base, base, base], false);
+    let consumed = super::pack::parse(&bytes, limits).unwrap().consumed();
+    assert_eq!((consumed.entries, consumed.inflated), (3, 12));
+    // A delta costs its own bytes and those of the object it makes.
+    let bytes = pack(&repo, &[base, longer], true);
+    let consumed = super::pack::parse(&bytes, limits).unwrap().consumed();
+    let delta = delta(b"base", b"base and more").len();
+    assert_eq!((consumed.entries, consumed.inflated), (2, 4 + delta + 13));
 }
 
 #[test]

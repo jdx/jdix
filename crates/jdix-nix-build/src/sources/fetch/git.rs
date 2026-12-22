@@ -101,6 +101,7 @@ pub(super) fn download<R: Read>(
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
     let mut budget = FetchBudget::new(limits, pin.submodules);
+    budget.charge_transfer(remote.advertised);
     let tree_fetch = Fetch {
         deepen: remote.caps.shallow,
         filter_trees: false,
@@ -428,10 +429,17 @@ impl FetchBudget {
         Self { transfer, pack }
     }
 
+    fn charge_transfer(&mut self, bytes: usize) {
+        self.transfer = self.transfer.saturating_sub(bytes);
+    }
+
+    // Charge an upload response and what parsing its pack consumed, which
+    // can be far more than the distinct objects it left.
     fn charge(&mut self, transfer_bytes: usize, objects: &Objects) {
-        self.transfer = self.transfer.saturating_sub(transfer_bytes);
-        self.pack.objects = self.pack.objects.saturating_sub(objects.len());
-        self.pack.inflated = self.pack.inflated.saturating_sub(objects.inflated_bytes());
+        self.charge_transfer(transfer_bytes);
+        let consumed = objects.consumed();
+        self.pack.objects = self.pack.objects.saturating_sub(consumed.entries);
+        self.pack.inflated = self.pack.inflated.saturating_sub(consumed.inflated);
     }
 }
 
@@ -578,9 +586,10 @@ fn fetch_commit_tree<R: Read>(
             headers: &[("Git-Protocol", "version=2")],
             body: None,
         },
-        MAX_ADVERTISEMENT,
+        MAX_ADVERTISEMENT.min(budget.transfer),
     )?
     .map_err(fail)?;
+    budget.charge_transfer(advertisement.len());
     let caps = capabilities(&advertisement).map_err(fail)?;
     let upload_url = format!("{base}/git-upload-pack");
 
@@ -613,9 +622,10 @@ fn fetch_commit_tree<R: Read>(
                 headers: &UPLOAD_PACK_HEADERS,
                 body: Some(&body),
             },
-            MAX_REF_LISTING,
+            MAX_REF_LISTING.min(budget.transfer),
         )?
         .map_err(fail)?;
+        budget.charge_transfer(listing.len());
         let entry = parse_ref_listing(&listing)
             .map_err(fail)?
             .into_iter()
@@ -674,6 +684,8 @@ struct Remote<'a> {
     label: &'a str,
     caps: Capabilities,
     upload_url: String,
+    // Size of the capability advertisement.
+    advertised: usize,
 }
 
 impl<'a> Remote<'a> {
@@ -700,6 +712,7 @@ impl<'a> Remote<'a> {
             label,
             caps,
             upload_url,
+            advertised: advertisement.len(),
         })
     }
 
@@ -749,6 +762,7 @@ pub(super) fn snapshot<R: Read>(
         ));
     }
     let mut budget = FetchBudget::new(limits, submodules);
+    budget.charge_transfer(remote.advertised);
     let fetch = Fetch {
         deepen: true,
         filter_trees: false,
