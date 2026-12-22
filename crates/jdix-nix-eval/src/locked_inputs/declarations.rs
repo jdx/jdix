@@ -1003,7 +1003,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
             return super::file::declaration(id, source, original);
         }
         Forge::CachedPath => return Ok("nixpkgs".into()),
-        Forge::GithubTarball | Forge::FlakeHub => {
+        Forge::GithubTarball | Forge::FlakeHub | Forge::Tarball => {
             return super::archives::declaration(id, source, original);
         }
     };
