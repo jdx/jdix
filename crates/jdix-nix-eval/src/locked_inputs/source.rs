@@ -21,9 +21,16 @@ pub enum Forge {
     CachedPath,
     /// A raw, non-flake JSON file on GitHub.
     GithubFile,
+    /// The null device as a non-flake file, always empty. Never open it.
+    EmptyFile,
 }
 
 impl Forge {
+    /// Whether the source is one regular file rather than a tree.
+    pub fn is_file(self) -> bool {
+        matches!(self, Self::GithubFile | Self::EmptyFile)
+    }
+
     pub(super) fn valid_owner(self, owner: &str) -> bool {
         match self {
             Self::Github => component(owner),
@@ -38,7 +45,8 @@ impl Forge {
             | Self::GithubTarball
             | Self::FlakeHub
             | Self::CachedPath
-            | Self::GithubFile => false, // Release paths have their own grammar.
+            | Self::GithubFile
+            | Self::EmptyFile => false, // Release paths have their own grammar.
         }
     }
 }
@@ -70,6 +78,7 @@ pub struct Source {
     /// organization, without the query Nix may add. For a cached
     /// store path, the logical store identity. Never open this path.
     /// For raw GitHub files, the exact URL path after the owner.
+    /// For the null device, the literal `file:` URL from the lock.
     /// For [Forge::Git], the literal repository URL from the lock.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
