@@ -77,7 +77,10 @@ impl Mirror {
         let response =
             self.send("upstream", &key, request.url, request.headers, request.body)?;
         if let Some(final_url) = request.final_url
-            && let Ok(url) = fs::read_to_string(self.file("upstream", &key).with_extension("url"))
+            && let Ok(url) = fs::read_to_string(answered_by(
+                &self.file("upstream", &key),
+                response.get_ref(),
+            ))
         {
             let _ = final_url.set(url);
         }
@@ -184,9 +187,11 @@ impl Mirror {
             "200" => {
                 // Before the body, which marks the entry as complete. An
                 // earlier interrupted download may have left a stale one.
-                let sidecar = file.with_extension("url");
+                let sidecar = answered_by(&file, &fs::read(&tmp)?);
                 if final_url != url {
-                    fs::write(sidecar, final_url)?;
+                    let part = tmp.with_extension(format!("url-part{}", std::process::id()));
+                    fs::write(&part, final_url)?;
+                    fs::rename(part, sidecar)?;
                 } else if let Err(e) = fs::remove_file(sidecar)
                     && e.kind() != io::ErrorKind::NotFound
                 {
@@ -207,6 +212,13 @@ impl Mirror {
             }
         }
     }
+}
+
+/// Where the mirror keeps the URL that answered with `body` after a redirect.
+/// Runs share a mirror without a lock, so it is named after the body: another
+/// run's answer to the same request cannot change which URL this one has.
+fn answered_by(file: &Path, body: &[u8]) -> PathBuf {
+    file.with_extension(format!("{}.url", hex(&Sha256::digest(body))))
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<PathBuf> {

@@ -223,22 +223,33 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         const LIMIT: u64 = 1 << 20;
         let mut body = Vec::new();
         let stdout = child.stdout.take().expect("piped");
+        let mut errors = child.stderr.take().expect("piped");
+        // curl writes the URL before it closes stdout, so a long one would
+        // block it if nobody read stderr meanwhile.
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            errors.read_to_end(&mut bytes).map(|_| bytes)
+        });
         let read = stdout.take(LIMIT + 1).read_to_end(&mut body);
         if read.is_err() || body.len() as u64 > LIMIT {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stderr.join();
             read?;
             return Err(io::Error::other(format!(
                 "curl {}: response exceeds {LIMIT} bytes",
                 request.url
             )));
         }
-        let output = child.wait_with_output()?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() {
+        let status = child.wait()?;
+        let stderr = stderr
+            .join()
+            .map_err(|_| io::Error::other("reading curl's messages panicked"))??;
+        let stderr = String::from_utf8_lossy(&stderr);
+        if !status.success() {
             return Err(io::Error::other(format!(
-                "curl {} failed: {}: {stderr}",
-                request.url, output.status
+                "curl {} failed: {status}: {stderr}",
+                request.url
             )));
         }
         let _ = final_url.set(stderr.into_owned());
