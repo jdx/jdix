@@ -174,8 +174,22 @@ pub(crate) fn proxy_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// HTTPS only, no credentials, redirects only to HTTPS.
 fn curl(request: &Request<'_>) -> io::Result<Response> {
+    curl_url(
+        request.url,
+        request.headers,
+        request.body,
+        request.final_url,
+    )
+}
+
+/// HTTPS only, no credentials, redirects only to HTTPS.
+fn curl_url(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    final_url: Option<&std::sync::OnceLock<String>>,
+) -> io::Result<Response> {
     let mut cmd = Command::new("curl");
     cmd.args([
         // First, so no .curlrc is read.
@@ -196,29 +210,29 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         // Decode any Content-Encoding while streaming, as the contract asks.
         "--compressed",
     ]);
-    for (name, value) in request.headers {
+    for (name, value) in headers {
         cmd.arg("-H").arg(format!("{name}: {value}"));
     }
-    if request.body.is_some() {
+    if body.is_some() {
         cmd.args(["--data-binary", "@-"]);
     }
-    if request.final_url.is_some() {
+    if final_url.is_some() {
         cmd.args(["-w", "%{stderr}%{url_effective}"]);
         cmd.stderr(Stdio::piped());
     }
-    cmd.arg("--").arg(request.url);
+    cmd.arg("--").arg(url);
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .envs(proxy_env());
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
-    if let Some(body) = request.body {
+    if let Some(body) = body {
         stdin.write_all(body)?;
     }
     drop(stdin);
     // Only Git's small capability advertisement asks for the final URL.
-    if let Some(final_url) = request.final_url {
+    if let Some(final_url) = final_url {
         // Git's fetcher reads at most 1 MiB of it. curl reports the URL only
         // once it is done, so the body has to be buffered here.
         const LIMIT: u64 = 1 << 20;
@@ -239,7 +253,7 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
             read?;
             return Err(io::Error::other(format!(
                 "curl {}: response exceeds {LIMIT} bytes",
-                request.url
+                url
             )));
         }
         let status = child.wait()?;
@@ -250,7 +264,7 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         if !status.success() {
             return Err(io::Error::other(format!(
                 "curl {} failed: {status}: {stderr}",
-                request.url
+                url
             )));
         }
         let _ = final_url.set(stderr.into_owned());
@@ -260,7 +274,7 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
     Ok(Box::new(Curl {
         child,
         stdout,
-        url: request.url.to_owned(),
+        url: url.to_owned(),
     }))
 }
 
@@ -407,7 +421,8 @@ fn activate(args: &[String]) -> Value {
     let inputs_us = start.elapsed().as_micros() - check_us - snapshot_us;
     let eval_start = Instant::now();
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), offline);
-    let resolved = match root.resolve_installable_traced(&inputs, system, selected, Some(&fetches)) {
+    let resolved = match root.resolve_installable_traced(&inputs, system, selected, Some(&fetches))
+    {
         Ok(resolved) => resolved,
         Err(err) => return error_json("eval", &err),
     };
@@ -659,6 +674,13 @@ fn fetch(args: &[String]) -> Value {
         Ok(root) => root,
         Err(err) => return error_json("snapshot", &err),
     };
+    // As the CLI does with its default substituter and key.
+    let substituted = root.substitute_paths(&cache, &jdix_store::Client::default(), |key| {
+        curl_url(&format!("{}{key}", realize::CACHE), &[], None, None)
+    });
+    if let Err(err) = substituted {
+        return error_json("fetch", &err);
+    }
     match root.fetch_with(&cache, curl) {
         Ok(inputs) => json!({
             "status": "ok",
