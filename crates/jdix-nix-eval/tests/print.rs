@@ -198,6 +198,21 @@ fn describe_functions_by_binding_name_and_position() {
         show("let\n  id =\n    v: v;\nin id"),
         "«lambda id @ «string»:3:5»"
     );
+    // A function that a named function directly returns has the same name.
+    assert_eq!(
+        show(
+            "let s = { f = x: (y: { a }: x); g = x: { h = y: x; }; }; in [ (s.f 1) (s.f 1 2) (s.g 1) ]"
+        ),
+        "[ «lambda f @ «string»:1:19» «lambda f @ «string»:1:22» { h = «lambda h @ «string»:1:46»; } ]"
+    );
+    assert_eq!(
+        show("{ f = let z = 1; in x: z; g = (x: y: x) 1; }"),
+        "{ f = «lambda @ «string»:1:21»; g = «lambda @ «string»:1:35»; }"
+    );
+    assert_eq!(
+        show(r#"{ "a b" = x: x; "if" = x: x; or = x: x; }"#),
+        r#"{ "a b" = «lambda "a b" @ «string»:1:11»; "if" = «lambda "if" @ «string»:1:24»; or = «lambda or @ «string»:1:35»; }"#
+    );
     // A function in a list or returned by a call keeps its own name, if any.
     assert_eq!(
         show("[ (a: a) ((f: f) (b: b)) ]"),
