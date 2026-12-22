@@ -21,16 +21,21 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod cargo_vendor;
+mod composer_deps;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
+mod nupkg;
 mod pnpm_deps;
 mod pypi;
 mod tar;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unzip;
 mod yaml;
 mod yarn_classic;
 mod yarn_deps;
 use cargo_vendor::CargoVendorStaging;
+use composer_deps::ComposerDeps;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
@@ -45,6 +50,9 @@ use yarn_deps::YarnDeps;
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
 const MAX_FILE: u64 = 1 << 30;
+/// Largest NuGet package, which is rewritten in memory. nuget.org accepts
+/// packages of up to 250 MB.
+const MAX_NUPKG: u64 = 256 << 20;
 /// Largest mirrors list read from a bound object.
 pub(crate) const MAX_MIRRORS: u64 = 1 << 20;
 
@@ -199,6 +207,8 @@ enum Kind {
     /// fetchzip: unpack a tarball, or a ZIP archive if its temporary name
     /// ends in `.zip`, and strip its lone top-level directory.
     Unpack(Fetchzip),
+    /// fetchNupkg: remove the signature from a NuGet package.
+    Unsign,
     /// fetchpatch: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
@@ -217,6 +227,8 @@ enum Kind {
     YarnClassic(YarnClassic),
     /// nixpkgs `fetchYarnBerryDeps` offline cache.
     YarnDeps(YarnDeps),
+    /// nixpkgs `mkComposerRepository` package repository.
+    ComposerDeps(ComposerDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -231,6 +243,7 @@ impl Kind {
             Kind::PnpmDeps(deps) => vec![&deps.src],
             Kind::YarnClassic(deps) => vec![&deps.src],
             Kind::YarnDeps(deps) => deps.sources(),
+            Kind::ComposerDeps(deps) => deps.sources(),
             _ => Vec::new(),
         }
     }
@@ -901,6 +914,9 @@ impl Fixed {
                 Kind::YarnDeps(deps) => {
                     yarn_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
+                Kind::ComposerDeps(deps) => {
+                    composer_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
@@ -1157,13 +1173,30 @@ impl Fixed {
                 crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
+            Kind::Unsign => {
+                let mut signed = Vec::new();
+                body.take(MAX_NUPKG + 1).read_to_end(&mut signed)?;
+                if signed.len() as u64 > MAX_NUPKG {
+                    return Err(self.failed("NuGet package exceeds 256 MiB"));
+                }
+                let mut file = fs::File::create_new(&path)?;
+                file.write_all(
+                    &nupkg::unsign(&signed).map_err(|err| self.failed(&err.to_string()))?,
+                )?;
+                file.sync_all()?;
+                drop(file);
+                set_mode(&path, 0o444)?;
+                crate::output::canonicalize(&path, 0)?;
+                self.verify(&path)?;
+            }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
             Kind::CargoVendorStaging(_)
             | Kind::NpmDeps(_)
             | Kind::PnpmDeps(_)
             | Kind::YarnClassic(_)
-            | Kind::YarnDeps(_) => {
+            | Kind::YarnDeps(_)
+            | Kind::ComposerDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -1803,6 +1836,8 @@ fn recipe(
         && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?)
     {
         Kind::Patch(patch)
+    } else if to_temp && !executable && method == Method::Flat && nupkg::is_unsign(post_fetch) {
+        Kind::Unsign
     } else {
         return Err("postFetch is unsupported".into());
     };
@@ -2147,6 +2182,7 @@ fn dependencies(
         pnpm_deps::recipe,
         yarn_classic::recipe,
         yarn_deps::recipe,
+        composer_deps::recipe,
     ]
     .into_iter()
     .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))

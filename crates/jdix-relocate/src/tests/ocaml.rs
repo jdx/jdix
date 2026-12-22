@@ -250,6 +250,8 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("a.cmti", [interface(), object(b'T', &[value()])].concat()),
         ("a.cmx", object(b'Y', &[value(), vec![0x41; 16]])),
         ("a.cmxa", object(b'Z', &[value()])),
+        ("flambda.cmx", object(b'y', &[value(), vec![0x41; 16]])),
+        ("flambda.cmxa", object(b'z', &[value()])),
         ("a.cmo", library(b'O', &units[1..2], path)),
         ("a.cma", library(b'A', &units, path)),
         ("a.byte", program(path)),
@@ -401,7 +403,6 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
     short[7] -= 1;
     for (name, bytes) in [
         ("kind", object(b'Q', &[value()])),
-        ("another optimizer", object(b'y', &[value(), vec![0; 16]])),
         ("trailing data", object(b'T', &[value(), vec![0]])),
         ("two values", object(b'T', &[value(), value()])),
         ("two interface values", object(b'I', &[value(), value()])),
@@ -414,6 +415,11 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
             .concat(),
         ),
         ("missing digest", object(b'Y', &[value()])),
+        ("missing flambda digest", object(b'y', &[value()])),
+        (
+            "digest after a flambda library",
+            object(b'z', &[value(), vec![0; 16]]),
+        ),
         ("compressed", object(b'T', &[other_header(0xbd)])),
         ("large", object(b'T', &[other_header(0xbf)])),
         ("data after the value", object(b'T', &[long])),

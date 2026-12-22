@@ -488,6 +488,20 @@ fn unlocked_and_unsupported_references_never_fetch() {
             "{reference}"
         );
     }
+    // The same URL rules as for fetchTarball.
+    for url in [
+        "https://user:pw@example.com/plain.tar.gz",
+        "https://example.com/plain tar.gz",
+        "https://example.com/plain\u{1}.tar.gz",
+        "https://example.com/plaín.tar.gz",
+    ] {
+        let expr = format!(r#"(get "{url}?narHash={hash}").name"#);
+        assert_eq!(
+            root(evaluate(Some(&forge), &expr).unwrap_err()),
+            Error::Unsupported("builtins.fetchTarball expects an HTTPS URL"),
+            "{url}"
+        );
+    }
     for (arg, expected) in [
         ("1", Error::Type("flake reference string")),
         ("{ }", Error::Type("flake reference string")),
@@ -506,6 +520,14 @@ fn unlocked_and_unsupported_references_never_fetch() {
         ),
         (
             r#""https://example.com/plain.tar.gz?narHash=""#,
+            Error::Unsupported("getFlake narHash"),
+        ),
+        (
+            r#""https://example.com/plain.tar.gz?narHash=sha256:0000000000000000000000000000000000000000000000000000000000000000""#,
+            Error::Unsupported("getFlake narHash"),
+        ),
+        (
+            r#""https://example.com/plain.tar.gz?narHash=sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==""#,
             Error::Unsupported("getFlake narHash"),
         ),
     ] {
