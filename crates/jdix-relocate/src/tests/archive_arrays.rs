@@ -188,6 +188,8 @@ fn archive_arrays_are_rewritten_in_place() {
         let text = object.text();
         object.symbols.push((text.start + 1, 8, FUNC, 2));
         object.symbols.push((text.start + 1, 8, OBJECT, 0));
+        // SHN_ABS
+        object.symbols.push((text.start + 1, 8, OBJECT, 0xfff1));
         object
     });
 }
@@ -230,6 +232,15 @@ fn archive_arrays_with_anything_else_are_refused() {
     });
     case("inside a larger one", &|o| {
         o.symbols.push((0, text.end, OBJECT, 1));
+    });
+    case("overlaps one that leaves the section", &|o| {
+        o.symbols.push((text.start + 4, o.data.len(), OBJECT, 1));
+    });
+    case("overlaps one of any size", &|o| {
+        o.symbols.push((text.start + 4, usize::MAX, OBJECT, 1));
+    });
+    case("a symbol of a missing section", &|o| {
+        o.symbols.push((text.start + 4, 8, OBJECT, 99));
     });
     case("overlaps a function", &|o| {
         o.symbols.push((text.end - 4, 8, FUNC, 1));

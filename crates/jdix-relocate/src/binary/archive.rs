@@ -452,25 +452,31 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
     most: usize,
     unread: &mut usize,
 ) -> Option<BTreeMap<usize, Vec<Range<usize>>>> {
-    // Where bytes of a section of constants are in the file.
-    let place = |index: usize, start: u64, size: u64| {
+    let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
+    // The section, file range and type of a symbol that names some bytes of a
+    // section of constants, or `Some(None)` for any other symbol. A symbol
+    // whose section or range is invalid could share bytes with an array, so
+    // it refuses the object.
+    let named = |at, symbol: &H::Sym| {
+        let Some(SectionIndex(index)) = symbols.symbol_section(LE, symbol, at).ok()? else {
+            return Some(None);
+        };
         let section = sections.section(SectionIndex(index)).ok()?;
-        let (offset, len) = section.file_range(LE).filter(|_| is_constants(section))?;
+        let size: u64 = symbol.st_size(LE).into();
+        if size == 0 || !is_constants(section) {
+            return Some(None);
+        }
+        let (offset, len) = section.file_range(LE)?;
+        let start: u64 = symbol.st_value(LE).into();
         let end = start.checked_add(size).filter(|&end| end <= len)?;
         let at = |position| usize::try_from(offset.checked_add(position)?).ok();
-        Some(at(start)?..at(end)?)
-    };
-    let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
-    // The section, file range and type of a symbol that names some bytes.
-    let named = |at, symbol: &H::Sym| {
-        let index = symbols.symbol_section(LE, symbol, at).ok()??.0;
-        let range = place(index, symbol.st_value(LE).into(), symbol.st_size(LE).into())?;
-        (!range.is_empty()).then_some((index, range, symbol.st_type() == elf::STT_OBJECT))
+        let object = symbol.st_type() == elf::STT_OBJECT;
+        Some(Some((index, at(start)?..at(end)?, object)))
     };
     // The end of each array by section and start.
     let mut arrays = BTreeMap::new();
     for (at, symbol) in symbols.enumerate() {
-        if let Some((index, range, true)) = named(at, symbol)
+        if let Some((index, range, true)) = named(at, symbol)?
             && referenced(&range)
         {
             let name = symbol.name(LE, symbols.strings()).ok()?;
@@ -488,7 +494,7 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
     };
     // This also refuses arrays that overlap each other.
     for (at, symbol) in symbols.enumerate() {
-        if let Some((index, range, object)) = named(at, symbol)
+        if let Some((index, range, object)) = named(at, symbol)?
             && let Some(array) = shared(index, range.start, range.end)
         {
             (object && array == range).then_some(())?;
