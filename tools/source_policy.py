@@ -44,8 +44,10 @@ SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R[=
 # inside this one, as in $(...) or <(...), is not part of the match.
 RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?:[<>][&|]|&>|(?![$<>]\()[^;|&`()\n])*""")
 ARCHIVE = re.compile(r"""(?:^|[\s"'=(`])(?:--archive|-[a-z]*A)""")
-# Commands that can put a flag in a variable or a substitution.
-HOLDS = re.compile(r"\s*(?:(?:echo|printf|export|local|readonly|declare)\s|\w+\+?=|-)")
+# Commands that can put a flag in a variable or a substitution. An assignment
+# before a command, as in LANG=C grep, only sets the environment of that command.
+HOLDS = re.compile(r"""\s*(?:(?:echo|printf|export|local|readonly|declare)\s|-
+    |(?:\w+\+?=(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])*(?:\s+|$))+$)""", re.S | re.X)
 # A quoted script, as in bash -c '...' or ssh host '...'.
 QUOTED = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)\"""", re.S)
 SCRIPT = re.compile(r"\b(?:gh|curl|wget)\s")
