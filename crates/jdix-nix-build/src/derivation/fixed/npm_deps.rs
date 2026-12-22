@@ -131,11 +131,11 @@ runHook postBuild"#,
 /// Maximum lockfile size read from `src`.
 const MAX_LOCK: u64 = 16 << 20;
 /// Maximum size of one package tarball.
-const MAX_TARBALL: u64 = 256 << 20;
+pub(super) const MAX_TARBALL: u64 = 256 << 20;
 /// Maximum aggregate size of all tarballs in one output.
-const MAX_TOTAL: u64 = 1 << 30;
+pub(super) const MAX_TOTAL: u64 = 1 << 30;
 /// Maximum number of distinct tarball URLs in one lockfile.
-const MAX_PACKAGES: usize = 10_000;
+pub(super) const MAX_PACKAGES: usize = 10_000;
 
 /// A bound `src` input and how `fetchNpmDeps` reads its lockfile.
 #[derive(Clone, Debug)]
@@ -374,7 +374,7 @@ impl Integrity {
 
     /// The preferred one of two hashes of the same tarball. Two different ones
     /// from the same algorithm cannot both be right.
-    fn stronger(self, other: Self) -> Result<Self, String> {
+    pub(super) fn stronger(self, other: Self) -> Result<Self, String> {
         if self.algo() == other.algo() && self != other {
             return Err(format!("conflicting {} integrity values", self.algo()));
         }
