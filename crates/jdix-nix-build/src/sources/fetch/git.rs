@@ -7,6 +7,7 @@ use crate::BuildError;
 use jdix_store::source::{PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
+use std::sync::OnceLock;
 
 mod attributes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -285,6 +286,7 @@ pub(super) fn ls_refs<R: Read>(
             url: &remote.upload_url,
             headers: &UPLOAD_PACK_HEADERS,
             body: Some(&body),
+            final_url: None,
         },
         MAX_REF_LISTING,
         label,
@@ -626,21 +628,10 @@ fn fetch_rev_tree<R: Read>(
     budget: &mut FetchBudget,
     fail: &impl Fn(io::Error) -> BuildError,
 ) -> Result<(Objects, Oid), BuildError> {
-    let base = url.trim_end_matches('/');
-    let refs_url = format!("{base}/info/refs?service=git-upload-pack");
-    let advertisement = transfer_raw(
-        send,
-        &Request {
-            url: &refs_url,
-            headers: &[("Git-Protocol", "version=2")],
-            body: None,
-        },
-        MAX_ADVERTISEMENT.min(budget.transfer),
-    )?
-    .map_err(fail)?;
+    let max = MAX_ADVERTISEMENT.min(budget.transfer);
+    let (advertisement, upload_url) = advertisement(send, url, max)?.map_err(fail)?;
     budget.charge_transfer(advertisement.len());
     let caps = capabilities(&advertisement).map_err(fail)?;
-    let upload_url = format!("{base}/git-upload-pack");
 
     let (want, peeled) = if let Some(oid) = tree::hex_id(rev.as_bytes()) {
         (oid, false)
@@ -670,6 +661,7 @@ fn fetch_rev_tree<R: Read>(
                 url: &upload_url,
                 headers: &UPLOAD_PACK_HEADERS,
                 body: Some(&body),
+                final_url: None,
             },
             MAX_REF_LISTING.min(budget.transfer),
         )?
@@ -699,6 +691,7 @@ fn fetch_rev_tree<R: Read>(
             url: &upload_url,
             headers: &UPLOAD_PACK_HEADERS,
             body: Some(&body),
+            final_url: None,
         },
         tree_fetch.max_transfer,
     )?
@@ -744,20 +737,9 @@ impl<'a> Remote<'a> {
         url: &str,
         label: &'a str,
     ) -> Result<Self, BuildError> {
-        let base = url.trim_end_matches('/');
-        let refs_url = format!("{base}/info/refs?service=git-upload-pack");
-        let advertisement = transfer(
-            send,
-            &Request {
-                url: &refs_url,
-                headers: &[("Git-Protocol", "version=2")],
-                body: None,
-            },
-            MAX_ADVERTISEMENT,
-            label,
-        )?;
+        let (advertisement, upload_url) =
+            advertisement(send, url, MAX_ADVERTISEMENT)?.map_err(|e| failure(label, e))?;
         let caps = capabilities(&advertisement).map_err(|e| failure(label, e))?;
-        let upload_url = format!("{base}/git-upload-pack");
         Ok(Self {
             label,
             caps,
@@ -781,6 +763,7 @@ impl<'a> Remote<'a> {
                 url: &self.upload_url,
                 headers: &UPLOAD_PACK_HEADERS,
                 body: Some(&body),
+                final_url: None,
             },
             fetch.max_transfer,
             self.label,
@@ -932,6 +915,50 @@ fn pin_nar(
     })?;
     let entries = archive.entries().max(entries);
     Ok((archive, entries))
+}
+
+const REFS_PATH: &str = "/info/refs?service=git-upload-pack";
+
+/// GET the capability advertisement of the repository at `url`, of up to `max`
+/// bytes. Also returns the URL for the POSTs that follow it.
+fn advertisement<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    max: usize,
+) -> Result<io::Result<(Vec<u8>, String)>, BuildError> {
+    let base = url.trim_end_matches('/');
+    let final_url = OnceLock::new();
+    let response = transfer_raw(
+        send,
+        &Request {
+            url: &format!("{base}{REFS_PATH}"),
+            headers: &[("Git-Protocol", "version=2")],
+            body: None,
+            final_url: Some(&final_url),
+        },
+        max,
+    )?;
+    let base = final_url
+        .get()
+        .and_then(|url| redirected_base(base, url))
+        .unwrap_or(base);
+    Ok(response.map(|bytes| (bytes, format!("{base}/git-upload-pack"))))
+}
+
+/// The repository that answered a request for `base`'s refs from `final_url`,
+/// when it is one on the same HTTPS host and port. Any other redirect keeps
+/// `base`: the user named that host, and no later request goes to another.
+fn redirected_base<'u>(base: &str, final_url: &'u str) -> Option<&'u str> {
+    fn authority(url: &str) -> Option<&str> {
+        let host = url.strip_prefix("https://")?.split('/').next()?;
+        Some(host.strip_suffix(":443").unwrap_or(host))
+    }
+    let to = final_url.strip_suffix(REFS_PATH)?;
+    let host = authority(to)?;
+    let plain = to
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'));
+    (plain && !host.contains('@') && host.eq_ignore_ascii_case(authority(base)?)).then_some(to)
 }
 
 // Read one response with a byte limit.
