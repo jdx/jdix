@@ -60,7 +60,7 @@ export function writeLlmsFiles(srcDir, outDir, siteUrl) {
   const indexLines = [
     "# jdix",
     "",
-    "> A ground-up, clean-room MIT reimplementation of Nix in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no /nix, and no Nix installation required.",
+    "> An MIT-licensed reimplementation of Nix in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no /nix, and no Nix installation required.",
     "",
     "## Documentation",
     "",
