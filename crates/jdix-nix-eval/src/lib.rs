@@ -118,6 +118,11 @@
 //! features. A lookup path such as `<nixpkgs>` parses, but no search path is
 //! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
 //! unsupported because Nix resolves them from files built into the evaluator.
+//! A lexical binding of `__sub`, `__mul`, `__div` or `__lessThan` replaces the
+//! operators it is behind, including unary minus and all four orderings, and
+//! `__findFile` replaces `<name>`. As in Nix, `with`, an importing file and
+//! builtins have no effect, and operands are passed unevaluated. Lookup
+//! paths under a binding of `__nixPath` alone are unsupported.
 //! `builtins.addErrorContext` preserves the primary error. Trace messages
 //! are not rendered, so the context expression remains unevaluated.
 //! Verified archives support the value semantics of `builtins.warn` and

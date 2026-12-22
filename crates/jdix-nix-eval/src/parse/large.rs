@@ -45,6 +45,7 @@ pub(super) fn parse(
         cursor: Some(Cursor::new(file, source)),
         origin: Some(Rc::new(origin)),
         tokens: &tokens,
+        operators: false,
     };
     let expr = parser.expression(0)?;
     if parser.compact.is_some() || parser.tokens.len() != 1 {
@@ -52,6 +53,7 @@ pub(super) fn parse(
     }
     // Symbol order is fixed by the original file, never by demand order.
     order.record(&tokens, RETAINED_TOKENS)?;
+    order.note_operators(&parser);
     Ok(expr)
 }
 
@@ -172,6 +174,8 @@ impl Part {
             cursor: Some(Cursor::resume(&self.source, self.pos.clone())),
             origin: Some(self.origin.clone()),
             tokens: &tokens,
+            // The first pass over the whole file already noted its names.
+            operators: false,
         };
         let expr = parser.expression(0)?;
         parser.expect("", "end of expression")?;

@@ -36,12 +36,14 @@ impl<'a> Eval<'a> {
             && self.archive_mode()
         {
             self.charge(128)?;
-            if self.lexical("__findFile", &env)?.is_some()
-                || self.lexical("__nixPath", &env)?.is_some()
-            {
-                return Err(Error::Unsupported("shadowed search path"));
+            // A replaced __findFile chooses another file. Force the path to
+            // call it, then import the result like any other value.
+            if self.redefined("__findFile", &env)?.is_none() {
+                if self.redefined("__nixPath", &env)?.is_some() {
+                    return Err(Error::Unsupported("redefined __nixPath"));
+                }
+                return Ok(Head::Primitive(super::Primitive::FetchUrl));
             }
-            return Ok(Head::Primitive(super::Primitive::FetchUrl));
         }
         let id = match self.force(arg, depth)? {
             Head::Path(literal) => {
