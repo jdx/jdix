@@ -1,3 +1,5 @@
+#[path = "declarations/hosts.rs"]
+mod hosts;
 #[path = "declarations/structured.rs"]
 mod structured;
 
@@ -44,7 +46,6 @@ fn recursive_roots_still_require_static_matching_inputs() {
     for invalid in [
         source.replace(r#""github:tools/helpers""#, "description"),
         source.replace("inputs.lib.url", r#"${description}.lib.url"#),
-        r#"rec { inputs = rec { lib.url = "github:tools/helpers"; }; outputs = args: {}; }"#.into(),
         source.replace(r#"description = "Local tool";"#, "inherit description;"),
     ] {
         assert!(
@@ -55,6 +56,60 @@ fn recursive_roots_still_require_static_matching_inputs() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn input_sets_can_be_recursive() {
+    let mut lock = lock();
+    lock["nodes"]["app"]["inputs"]["other"] = json!("other");
+    lock["nodes"]["other"] = pin();
+    lock["nodes"]["helpers_2"]["inputs"] = json!({"dep": ["other"]});
+    let graph = resolve(&lock.to_string()).unwrap();
+    let source = |inputs: &str| format!("{{ inputs = {inputs}; outputs = args: {{}}; }}");
+    for inputs in [
+        r#"rec {
+            other.url = "github:tools/helpers";
+            lib = { url = "github:tools/helpers"; inputs.dep.follows = "other"; };
+        }"#,
+        r#"{
+            other = rec { url = "github:tools/helpers"; flake = true; };
+            lib = rec {
+                url = "github:tools/helpers";
+                inputs = rec { dep = rec { follows = "other"; }; };
+            };
+        }"#,
+    ] {
+        assert_eq!(
+            reconcile(&source(inputs), &lock.to_string()).as_ref(),
+            Ok(&graph),
+            "{inputs}"
+        );
+    }
+    let unsupported = |source: &str| {
+        assert!(
+            matches!(
+                reconcile(source, &lock.to_string()),
+                Err(Error::Flake(EvalError::Unsupported(_)))
+            ),
+            "{source}"
+        );
+    };
+    let other = r#"other.url = "github:tools/helpers";"#;
+    for inputs in [
+        // A reference to a sibling is not a literal.
+        format!(r#"rec {{ {other} lib = other; }}"#),
+        format!(r#"{{ {other} lib = rec {{ url = dir; dir = "github:tools/helpers"; }}; }}"#),
+        // The set gives `true` or `false` another meaning.
+        format!(
+            r#"{{ {other} lib = rec {{ url = "github:tools/helpers"; flake = true; true = false; }}; }}"#
+        ),
+        format!(
+            r#"rec {{ {other} lib = {{ url = "github:tools/helpers"; flake = false; }}; false.url = "github:tools/helpers"; }}"#
+        ),
+    ] {
+        unsupported(&source(&inputs));
+    }
+    unsupported("{ nixConfig = rec { warn-dirty = false; }; outputs = args: {}; }");
 }
 
 #[test]
@@ -103,13 +158,51 @@ fn matches_a_full_revision_directory_and_source_only_flag() {
         source.replace(REV, &"0".repeat(40)),
         source.replace("pkgs/tools", "pkgs/../tools"),
         source.replace("pkgs/tools", "pkgs%2Ftools"),
-        source.replace("false", "true"),
-        source.replace("flake = false;", ""),
     ] {
         assert_eq!(
             reconcile(&wrong, &lock.to_string()),
             Err(Error::DeclarationMismatch("lib".into()))
         );
+    }
+}
+
+// Nix 2.36.0 never relocks an input because only its flake flag changed,
+// even with lock updates enabled. The locked flag stays in force.
+#[test]
+fn the_locked_flake_flag_wins_but_never_excuses_another_source() {
+    for locked in [true, false] {
+        let mut lock = lock();
+        if !locked {
+            lock["nodes"]["helpers_2"]["flake"] = json!(false);
+        }
+        let lock = lock.to_string();
+        for declared in ["", "flake = true;", "flake = false;"] {
+            let source = flake(&format!(
+                r#"lib = {{ url = "github:tools/helpers"; {declared} }};"#
+            ));
+            let graph = reconcile(&source, &lock).unwrap();
+            assert_eq!(graph.nodes["helpers_2"].flake, locked);
+            for wrong in [
+                source.replace("tools/", "other/"),
+                source.replace("helpers", "other"),
+                source.replace("helpers", "helpers/main"),
+                source.replace("helpers", &format!("helpers/{REV}")),
+                source.replace("helpers", "helpers?dir=lib"),
+                source.replace("github:", "gitlab:"),
+            ] {
+                assert_eq!(
+                    reconcile(&wrong, &lock),
+                    Err(Error::DeclarationMismatch("lib".into())),
+                    "{wrong}"
+                );
+            }
+        }
+        for flag in ["0", "null", r#""false""#, "(!true)", "throw"] {
+            let source = flake(&format!(
+                r#"lib = {{ url = "github:tools/helpers"; flake = {flag}; }};"#
+            ));
+            assert!(reconcile(&source, &lock).is_err(), "{flag}");
+        }
     }
 }
 
@@ -153,7 +246,25 @@ fn follows_must_match_the_exact_path_even_through_an_alias() {
     );
     let graph = reconcile(&source, &lock.to_string()).unwrap();
     assert_eq!(graph.nodes["app"].inputs["chosen"], "leaf");
-    for path in ["lib/child", "alias", "alias//child", "", "/alias/child"] {
+    // Nix ignores empty components, so these name the same locked path.
+    for path in ["/alias/child", "alias/child/", "alias//child"] {
+        let source = source.replace("alias/child", path);
+        assert_eq!(reconcile(&source, &lock.to_string()).unwrap(), graph);
+    }
+    for path in [
+        "lib/child",
+        "alias",
+        "",
+        "/",
+        "/alias",
+        "alias/",
+        "child/alias",
+        "/lib/child",
+        "aliaschild",
+        "alias/./child",
+        "alias/child/child",
+        "alias /child",
+    ] {
         assert_eq!(
             reconcile(&source.replace("alias/child", path), &lock.to_string()),
             Err(Error::DeclarationMismatch("chosen".into()))
@@ -273,7 +384,7 @@ fn rejects_implicit_inputs_overrides_and_computed_declarations_without_forcing_t
         ROOT.replace("outputs =", r#"inputs.lib.follows = "lib"; outputs ="#),
         ROOT.replace("inputs.lib.url", "inputs.lib"),
         flake("inherit lib;"),
-        flake("lib = rec { url = \"github:tools/helpers\"; };"),
+        flake("lib = rec { url = pin; pin = \"github:tools/helpers\"; };"),
     ] {
         assert!(
             matches!(
@@ -363,6 +474,71 @@ fn github_ref_query_requires_one_matching_name_and_repository() {
     }
     // The repository name cannot double as a ref when original.ref is absent.
     assert!(reconcile(&source("github:tools?ref=helpers"), &lock().to_string()).is_err());
+}
+
+#[test]
+fn a_directory_and_a_pin_can_share_a_query_in_either_order() {
+    let other = "1123456789abcdef0123456789abcdef01234567";
+    for (forge, owner) in [
+        ("github", "tools"),
+        ("gitlab", "tools"),
+        ("sourcehut", "~tools"),
+    ] {
+        let base = format!("{forge}:{owner}/helpers");
+        let source =
+            |suffix: &str| ROOT.replace("github:tools/helpers", &format!("{base}{suffix}"));
+        for (key, pin, wrong) in [("ref", "v0.45.2", "v0.45.3"), ("rev", REV, other)] {
+            let mut plain = lock();
+            for kind in ["original", "locked"] {
+                plain["nodes"]["helpers_2"][kind]["type"] = json!(forge);
+                plain["nodes"]["helpers_2"][kind]["owner"] = json!(owner);
+            }
+            let mut dir_only = plain.clone();
+            for kind in ["original", "locked"] {
+                dir_only["nodes"]["helpers_2"][kind]["dir"] = json!("nix/lib");
+            }
+            let mut raw = dir_only.clone();
+            raw["nodes"]["helpers_2"]["original"][key] = json!(pin);
+            let raw = raw.to_string();
+            for suffix in [
+                format!("?dir=nix/lib&{key}={pin}"),
+                format!("?{key}={pin}&dir=nix/lib"),
+                format!("/{pin}?dir=nix/lib"),
+            ] {
+                assert_eq!(
+                    reconcile(&source(&suffix), &raw).unwrap(),
+                    resolve(&raw).unwrap(),
+                    "{base}{suffix}"
+                );
+            }
+            for suffix in [
+                format!("?{key}={pin}"),
+                "?dir=nix/lib".into(),
+                format!("?dir=nix&{key}={pin}"),
+                format!("?dir=lib&{key}={pin}"),
+                format!("?dir=&{key}={pin}"),
+                format!("?dir=nix%2Flib&{key}={pin}"),
+                format!("?dir=nix/lib&{key}={wrong}"),
+                format!("?dir=nix/lib&{key}="),
+                format!("?dir=nix/lib&dir=nix/lib&{key}={pin}"),
+                format!("?dir=nix/lib&{key}={pin}&dir=nix/lib"),
+                format!("?dir=nix/lib&{key}={pin}&{key}={pin}"),
+                format!("?dir=nix/lib&{key}={pin}&shallow=1"),
+                format!("?dir=nix/lib&{key}={pin}&"),
+                format!("?dir=nix/lib?{key}={pin}"),
+                format!("/{pin}?dir=nix/lib&{key}={pin}"),
+                format!("/{pin}&dir=nix/lib"),
+            ] {
+                assert!(reconcile(&source(&suffix), &raw).is_err(), "{base}{suffix}");
+            }
+            // A pin or directory that only the declaration names never matches.
+            let suffix = format!("?dir=nix/lib&{key}={pin}");
+            plain["nodes"]["helpers_2"]["original"][key] = json!(pin);
+            for lock in [plain, dir_only] {
+                assert!(reconcile(&source(&suffix), &lock.to_string()).is_err());
+            }
+        }
+    }
 }
 
 #[test]
@@ -516,6 +692,137 @@ fn bare_nixpkgs_requires_a_matching_indirect_pin_without_a_ref() {
 }
 
 #[test]
+fn indirect_inputs_accept_the_flake_scheme_and_exact_attributes() {
+    for (reference, accepted, refused) in [
+        (
+            json!({}),
+            [
+                r#"lib.url = "nixpkgs";"#,
+                r#"lib.url = "flake:nixpkgs";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; };"#,
+            ],
+            [
+                r#"lib.url = "flake:other";"#,
+                r#"lib.url = "flake:nixpkgs/main";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "main"; };"#,
+                r#"lib = { type = "indirect"; id = "other"; };"#,
+                r#"lib = { type = "github"; id = "nixpkgs"; };"#,
+                r#"lib = { id = "nixpkgs"; };"#,
+            ],
+        ),
+        (
+            json!({"ref":"main"}),
+            [
+                r#"lib.url = "nixpkgs/main";"#,
+                r#"lib.url = "flake:nixpkgs/main";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "main"; };"#,
+            ],
+            [
+                r#"lib.url = "flake:nixpkgs";"#,
+                r#"lib.url = "flake:nixpkgs/other";"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; };"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "other"; };"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; rev = "main"; };"#,
+                r#"lib = { type = "indirect"; id = "nixpkgs"; ref = "main"; dir = "x"; };"#,
+            ],
+        ),
+    ] {
+        let mut lock = lock();
+        let node = &mut lock["nodes"]["helpers_2"];
+        node["original"] = json!({"type":"indirect", "id":"nixpkgs"});
+        for (key, value) in reference.as_object().unwrap() {
+            node["original"][key] = value.clone();
+        }
+        node["locked"]["owner"] = json!("NixOS");
+        node["locked"]["repo"] = json!("nixpkgs");
+        let text = lock.to_string();
+        for input in accepted {
+            assert_eq!(
+                reconcile(&flake(input), &text).expect(input),
+                resolve(&text).unwrap()
+            );
+        }
+        for input in refused {
+            assert!(reconcile(&flake(input), &text).is_err(), "{input}");
+        }
+    }
+    // The scheme belongs to indirect references only.
+    let direct = flake(r#"lib.url = "flake:github:demo/helpers";"#);
+    assert!(reconcile(&direct, &lock().to_string()).is_err());
+}
+
+#[test]
+fn every_supported_indirect_id_accepts_an_exact_ref_or_revision() {
+    for (id, owner, repo) in [
+        ("flake-parts", "hercules-ci", "flake-parts"),
+        ("flake-utils", "numtide", "flake-utils"),
+        ("hydra", "NixOS", "hydra"),
+        ("nixpkgs", "NixOS", "nixpkgs"),
+        ("systems", "nix-systems", "default"),
+    ] {
+        for (key, pin, other) in [("ref", "main", "other"), ("rev", REV, &"f".repeat(40))] {
+            let mut graph = lock();
+            let node = &mut graph["nodes"]["helpers_2"];
+            node["original"] = json!({"type":"indirect", "id":id, key:pin});
+            node["locked"]["owner"] = json!(owner);
+            node["locked"]["repo"] = json!(repo);
+            let text = graph.to_string();
+            let inputs = |pin: &str| {
+                [
+                    format!(r#"lib.url = "{id}/{pin}";"#),
+                    format!(r#"lib.url = "flake:{id}/{pin}";"#),
+                    format!(r#"lib = {{ type = "indirect"; id = "{id}"; {key} = "{pin}"; }};"#),
+                ]
+            };
+            for input in inputs(pin) {
+                assert_eq!(
+                    reconcile(&flake(&input), &text).expect(&input),
+                    resolve(&text).unwrap()
+                );
+                for (side, key, value) in [
+                    ("original", "id", "custom"),
+                    ("original", key, other),
+                    ("original", "dir", "sub"),
+                    ("locked", "type", "gitlab"),
+                    ("locked", "owner", "other"),
+                    ("locked", "repo", "other"),
+                    ("locked", "dir", "sub"),
+                    ("locked", "rev", &"0".repeat(40)),
+                ] {
+                    let mut bad = graph.clone();
+                    bad["nodes"]["helpers_2"][side][key] = json!(value);
+                    assert!(
+                        reconcile(&flake(&input), &bad.to_string()).is_err(),
+                        "{input} {side}.{key}"
+                    );
+                }
+            }
+            for input in inputs(other).into_iter().chain([
+                format!(r#"lib.url = "{id}";"#),
+                format!(r#"lib.url = "github:{owner}/{repo}/{pin}";"#),
+            ]) {
+                assert!(reconcile(&flake(&input), &text).is_err(), "{input}");
+            }
+            // A ref together with a revision cannot come from Nix.
+            graph["nodes"]["helpers_2"]["original"] =
+                json!({"type":"indirect", "id":id, "ref":"main", "rev":REV});
+            let both = [
+                format!(r#"lib.url = "{id}/main/{REV}";"#),
+                format!(
+                    r#"lib = {{ type = "indirect"; id = "{id}"; ref = "main"; rev = "{REV}"; }};"#
+                ),
+            ];
+            for input in both {
+                assert!(
+                    reconcile(&flake(&input), &graph.to_string()).is_err(),
+                    "{input}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn nixpkgs_shorthand_requires_the_exact_indirect_ref_and_official_forge_pin() {
     let input = |url: &str| flake(&format!(r#"lib.url = "{url}";"#));
     let root = input("nixpkgs/nixos-unstable");
@@ -529,7 +836,11 @@ fn nixpkgs_shorthand_requires_the_exact_indirect_ref_and_official_forge_pin() {
     for url in [
         "nixpkgs",
         "nixpkgs/stable",
-        "flake:nixpkgs/nixos-unstable",
+        "flake:nixpkgs",
+        "flake:nixpkgs/stable",
+        "flake:flake:nixpkgs/nixos-unstable",
+        "FLAKE:nixpkgs/nixos-unstable",
+        "flake:github:NixOS/nixpkgs/nixos-unstable",
         "github:NixOS/nixpkgs/nixos-unstable",
     ] {
         assert!(reconcile(&input(url), &text).is_err(), "{url}");
@@ -759,18 +1070,27 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
 
 #[test]
 fn systems_indirect_accepts_only_the_pinned_default_repository() {
+    bare_indirect_input("systems", "nix-systems", "default");
+}
+
+#[test]
+fn flake_parts_indirect_accepts_only_the_pinned_official_repository() {
+    bare_indirect_input("flake-parts", "hercules-ci", "flake-parts");
+}
+
+fn bare_indirect_input(id: &str, owner: &str, repo: &str) {
     let mut graph = lock();
-    graph["nodes"]["app"]["inputs"] = json!({"systems":"helpers_2"});
+    graph["nodes"]["app"]["inputs"] = json!({id:"helpers_2"});
     let node = &mut graph["nodes"]["helpers_2"];
-    node["original"] = json!({"type":"indirect","id":"systems"});
-    node["locked"]["owner"] = json!("nix-systems");
-    node["locked"]["repo"] = json!("default");
+    node["original"] = json!({"type":"indirect","id":id});
+    node["locked"]["owner"] = json!(owner);
+    node["locked"]["repo"] = json!(repo);
     for source in [
-        r#"{ inputs.systems.url = "systems"; outputs = args: {}; }"#,
-        "{ outputs = { self, systems }: {}; }",
+        format!(r#"{{ inputs.{id}.url = "{id}"; outputs = args: {{}}; }}"#),
+        format!("{{ outputs = {{ self, {id} }}: {{}}; }}"),
     ] {
         assert_eq!(
-            reconcile(source, &graph.to_string()).unwrap(),
+            reconcile(&source, &graph.to_string()).unwrap(),
             resolve(&graph.to_string()).unwrap()
         );
         for (part, key, value) in [
@@ -778,13 +1098,13 @@ fn systems_indirect_accepts_only_the_pinned_default_repository() {
             ("original", "ref", "main"),
             ("locked", "type", "gitlab"),
             ("locked", "owner", "demo"),
-            ("locked", "repo", "systems"),
+            ("locked", "repo", "other"),
             ("locked", "dir", "sub"),
         ] {
             let mut other = graph.clone();
             other["nodes"]["helpers_2"][part][key] = json!(value);
             assert!(
-                reconcile(source, &other.to_string()).is_err(),
+                reconcile(&source, &other.to_string()).is_err(),
                 "{part}.{key}"
             );
         }
@@ -845,6 +1165,53 @@ fn dotted_input_names_and_release_branches_are_literal() {
     ] {
         graph["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
         assert!(reconcile(&source(name), &graph.to_string()).is_err());
+    }
+}
+
+#[test]
+fn a_forge_url_can_name_only_the_default_host() {
+    for (forge, owner, host, other) in [
+        ("github", "tools", "github.com", "example.org"),
+        ("gitlab", "tools", "gitlab.com", "gitlab.example.org"),
+        ("sourcehut", "~tools", "git.sr.ht", "hg.sr.ht"),
+    ] {
+        let mut lock = lock();
+        let node = &mut lock["nodes"]["helpers_2"];
+        for key in ["original", "locked"] {
+            node[key]["type"] = json!(forge);
+            node[key]["owner"] = json!(owner);
+        }
+        let url = |rest: &str| flake(&format!(r#"lib.url = "{forge}:{rest}";"#));
+        let plain = lock.to_string();
+        let mut named = lock.clone();
+        named["nodes"]["helpers_2"]["original"]["ref"] = json!("main");
+        let named = named.to_string();
+        for (raw, suffix) in [(&plain, ""), (&named, "/main"), (&named, "?ref=main")] {
+            let source = url(&format!("//{host}/{owner}/helpers{suffix}"));
+            assert_eq!(reconcile(&source, raw).unwrap(), resolve(raw).unwrap());
+            for wrong in [
+                format!("//{other}/{owner}/helpers{suffix}"),
+                format!("//user@{host}/{owner}/helpers{suffix}"),
+                format!("//{host}:443/{owner}/helpers{suffix}"),
+                format!("///{owner}/helpers{suffix}"),
+                format!("//{host}//{owner}/helpers{suffix}"),
+                format!("//{host}//{host}/{owner}/helpers{suffix}"),
+                format!("//{host}/{owner}/other{suffix}"),
+                format!("//{host}/{owner}/helpers{suffix}/extra"),
+                format!("//{owner}/helpers{suffix}"),
+            ] {
+                assert_eq!(
+                    reconcile(&url(&wrong), raw),
+                    Err(Error::DeclarationMismatch("lib".into())),
+                    "{forge}:{wrong}"
+                );
+            }
+        }
+        // A branch is still not a missing ref, and neither is a revision.
+        for suffix in ["/main".to_string(), format!("/{REV}")] {
+            let source = url(&format!("//{host}/{owner}/helpers{suffix}"));
+            assert!(reconcile(&source, &plain).is_err(), "{forge}{suffix}");
+        }
     }
 }
 
@@ -920,5 +1287,54 @@ fn matches_sourcehut_url_ref_rev_and_dir_declarations() {
             &with_dir.to_string()
         )
         .is_ok()
+    );
+}
+
+// Nix 2.36.0 keeps a lock whose halves differ in case, and compares
+// flake.nix with the original half only.
+#[test]
+fn github_names_ignore_case_only_between_the_halves_of_a_lock_node() {
+    let mut data = lock();
+    data["nodes"]["helpers_2"]["original"]["owner"] = json!("Tools");
+    data["nodes"]["helpers_2"]["original"]["repo"] = json!("Helpers");
+    let text = data.to_string();
+    let urls = [
+        r#"lib.url = "github:Tools/Helpers";"#,
+        r#"lib = { type = "github"; owner = "Tools"; repo = "Helpers"; };"#,
+    ];
+    for declared in urls {
+        let source = flake(declared);
+        assert_eq!(reconcile(&source, &text).unwrap(), resolve(&text).unwrap());
+        for (from, to) in [("Tools", "tools"), ("Helpers", "helpers")] {
+            assert_eq!(
+                reconcile(&source.replace(from, to), &text),
+                Err(Error::DeclarationMismatch("lib".into()))
+            );
+        }
+    }
+    // Only ASCII case may differ, and only where the forge ignores it.
+    for (key, name) in [
+        ("owner", "Other"),
+        ("owner", "Tools-"),
+        ("repo", "Helper"),
+        ("repo", "Helpers.git"),
+    ] {
+        let mut wrong = data.clone();
+        wrong["nodes"]["helpers_2"]["original"][key] = json!(name);
+        assert_eq!(
+            reconcile(&flake(urls[0]), &wrong.to_string()),
+            Err(Error::InvalidSource("helpers_2".into())),
+            "{name}"
+        );
+    }
+    for half in ["original", "locked"] {
+        data["nodes"]["helpers_2"][half]["type"] = json!("gitlab");
+    }
+    assert_eq!(
+        reconcile(
+            &flake(r#"lib.url = "gitlab:Tools/Helpers";"#),
+            &data.to_string()
+        ),
+        Err(Error::InvalidSource("helpers_2".into()))
     );
 }

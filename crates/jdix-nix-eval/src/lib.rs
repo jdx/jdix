@@ -6,9 +6,10 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
-//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
+//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings, paths and lists.
 //! `builtins.lessThan` is the curried form of `<`.
-//! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
+//! Paths compare by the bytes of their absolute text, and never with strings.
+//! List comparison stops at the first unequal pair.
 //!
 //! Arithmetic uses checked signed 64-bit integers. Multiplication and division
 //! bind more tightly than addition and subtraction. Integer division truncates
@@ -60,11 +61,12 @@
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded
 //! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
 //! trailing commas in inline tables are unsupported. Each document is limited
-//! to 64 KiB (512 KiB in the Nixpkgs archive profile, 1 MiB in the Nixpkgs
-//! closure profile) and 262,144 TOML tokens
-//! including whitespace and comments. Other limits include 24 nested
-//! delimiters, 32 unquoted dots along one nested path (including
-//! decimal points), 64 decoded levels including the root and the shared work budget.
+//! to 64 KiB and 262,144 TOML tokens including whitespace and comments. The
+//! Nixpkgs archive profile and the standard closure profile allow 512 KiB,
+//! and the Nixpkgs closure profile allows 2 MiB and 524,288 tokens. Other
+//! limits include 24 nested delimiters, 32 unquoted dots along one nested
+//! path (including decimal points), 64 decoded levels including the root and
+//! the shared work budget.
 //!
 //! `builtins.match` and `__match` match a whole string using literal bytes
 //! (a multibyte character such as `λ` matches byte by byte), escaped
@@ -118,8 +120,12 @@
 //! features. A lookup path such as `<nixpkgs>` parses, but no search path is
 //! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
 //! unsupported because Nix resolves them from files built into the evaluator.
-//! `builtins.addErrorContext` preserves the primary error. Trace messages
+//! `builtins.addErrorContext` preserves the primary error. Error traces
 //! are not rendered, so the context expression remains unevaluated.
+//! `builtins.trace` and `__trace` evaluate the message to its outer value and
+//! return the second argument. Nix prints the message to stderr. This library
+//! prints nothing and drops it. `builtins.traceVerbose` never evaluates its
+//! message, as in Nix without `trace-verbose`.
 //! Verified archives support the value semantics of `builtins.warn` and
 //! `__warn`. They evaluate the warning string without printing it. The
 //! archive evaluator can discard context from plain strings and coercible
@@ -180,6 +186,10 @@
 //! from `flake = false` inputs. Enable `verified-sources` for the `verified`
 //! module, which additionally checks full NAR bindings and exposes the
 //! verified `narHash` on non-root inputs. File maps alone cannot supply it.
+//! Its planner can also read derivation outputs that the caller realized.
+//! `builtins.readFile` on one returns text whose context has the output's
+//! references that the file mentions, from the list the caller supplies
+//! with `ImportedOutput::with_references`.
 //! The same feature enables `CompatibilityTarget::evaluate_archive` for
 //! plain expressions with a single verified tree. [evaluate] and
 //! [plan_locked_package] reject paths. No API consults host
@@ -470,7 +480,8 @@ impl CompatibilityTarget {
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// The literal `/.` equals the lexical filesystem root obtained by walking
-    /// up with `dirOf`. It grants no access to files or directories.
+    /// up with `dirOf` or with `path + "/.."`. Neither it nor any other path
+    /// above an archive grants access to files or directories.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
     /// cannot rename the root of the verified archive.
@@ -481,9 +492,12 @@ impl CompatibilityTarget {
     /// `import nixpkgs { … }` or `"${./.}/sub"`. Sets with custom
     /// `__toString` hooks are unsupported. Plain strings, reconstructed
     /// contexts and copies of subpaths grant no access, except that
-    /// `pathExists` returns false for a plain absolute string outside the
-    /// store, as pure evaluation does, without checking the host. Other
-    /// strings for the store, its parents or the archive fail.
+    /// `pathExists` answers for an absolute string as pure evaluation does,
+    /// without checking the host: true for `/` and `/nix/store`, false for
+    /// other paths outside the store and for store entries whose names have
+    /// no store hash. The string can have a context of plain paths, such as
+    /// `"${dirOf (builtins.toFile "a" "")}/url"`, but not of derivation
+    /// outputs. Strings for other store paths fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.

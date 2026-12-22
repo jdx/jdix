@@ -224,9 +224,26 @@ pub(crate) struct Lambda {
     /// Where the function starts, when its file records positions.
     #[cfg(feature = "verified-sources")]
     pub pos: Option<Position>,
-    /// The attribute or let binding that directly holds this function.
+    /// The attribute or let binding that directly holds this function, or
+    /// the function that directly returns it.
     #[cfg(feature = "verified-sources")]
-    pub name: Option<Box<str>>,
+    pub name: Option<Rc<str>>,
+}
+
+#[cfg(feature = "verified-sources")]
+impl Lambda {
+    /// Name a function after its binding. As in Nix, `f = x: y: x` gives the
+    /// inner function the same name, which they share.
+    fn set_name(&mut self, name: &Rc<str>) {
+        let mut lambda = self;
+        while lambda.name.is_none() {
+            lambda.name = Some(name.clone());
+            let Expr::Lambda(inner) = &mut lambda.body else {
+                break;
+            };
+            lambda = inner;
+        }
+    }
 }
 
 pub(crate) enum Expr {
@@ -397,9 +414,9 @@ pub(crate) fn parse_module(
 }
 
 struct Parser<'a> {
-    // Opening brace and original source of the one compact set, if present.
+    // The flat sets of a large module, except while parsing their fields.
     #[cfg(feature = "verified-sources")]
-    compact: Option<(usize, &'a str)>,
+    compact: Option<large::Sets<'a>>,
     // Large-set headers and fields each have a token window. Ordinary
     // parsing keeps zero tokens in reserve.
     stop: usize,
@@ -780,11 +797,11 @@ impl<'a> Parser<'a> {
             #[cfg(feature = "verified-sources")]
             "{" if self
                 .compact
-                .is_some_and(|(offset, _)| offset == self.tokens[0].offset) =>
+                .as_ref()
+                .is_some_and(|sets| sets.starts_at(self.tokens[0].offset)) =>
             {
                 self.take();
-                let (_, source) = self.compact.take().expect("matched compact set");
-                large::set(self, source, depth)?
+                large::set(self, depth)?
             }
             "{" | "rec" => {
                 let recursive = self.eat("rec");
@@ -934,34 +951,43 @@ impl Bindings {
     // As in Nix 2.35, the first declaration determines that subtree's rec flag.
     fn insert(&mut self, name: String, binding: Binding, pos: Option<Position>) -> Result<()> {
         let named = self.named.building();
-        match (named.get_mut(&name), binding) {
-            (None, value) => {
-                // Nix names a function after the binding that defines it.
-                #[cfg(feature = "verified-sources")]
-                let value = match value {
-                    Binding::Value(Expr::Lambda(mut lambda)) => {
-                        lambda.name.get_or_insert_with(|| name.as_str().into());
-                        Binding::Value(Expr::Lambda(lambda))
-                    }
-                    other => other,
-                };
-                named.insert(name, (value, pos));
+        let Some((existing, _)) = named.get_mut(&name) else {
+            #[cfg(feature = "verified-sources")]
+            let mut binding = binding;
+            #[cfg(feature = "verified-sources")]
+            if let Binding::Value(Expr::Lambda(lambda)) = &mut binding {
+                lambda.set_name(&name.as_str().into());
             }
-            (
-                Some((Binding::Value(Expr::Set { fields, .. }), _)),
-                Binding::Value(Expr::Set { fields: more, .. }),
-            ) => {
-                let offset = fields.sources.len();
-                fields.sources.extend(more.sources);
-                fields.dynamic.extend(more.dynamic);
-                for (key, (mut value, pos)) in more.named {
-                    if let Binding::From(index) = &mut value {
-                        *index += offset;
-                    }
-                    fields.insert(key, value, pos)?;
-                }
+            named.insert(name, (binding, pos));
+            return Ok(());
+        };
+        #[cfg(feature = "verified-sources")]
+        let mut binding = binding;
+        // Only two sets can merge, so nothing else spends the budget of a large
+        // set's forced fields.
+        #[cfg(feature = "verified-sources")]
+        if let (Binding::Value(first), Binding::Value(second)) = (&mut *existing, &mut binding)
+            && large::is_set(first)
+            && large::is_set(second)
+        {
+            large::expand(first)?;
+            large::expand(second)?;
+        }
+        let (
+            Binding::Value(Expr::Set { fields, .. }),
+            Binding::Value(Expr::Set { fields: more, .. }),
+        ) = (existing, binding)
+        else {
+            return Err(Error::Duplicate(name));
+        };
+        let offset = fields.sources.len();
+        fields.sources.extend(more.sources);
+        fields.dynamic.extend(more.dynamic);
+        for (key, (mut value, pos)) in more.named {
+            if let Binding::From(index) = &mut value {
+                *index += offset;
             }
-            _ => return Err(Error::Duplicate(name)),
+            fields.insert(key, value, pos)?;
         }
         Ok(())
     }

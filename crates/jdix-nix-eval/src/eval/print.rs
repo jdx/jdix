@@ -141,9 +141,10 @@ impl<'a> Eval<'a> {
                     .pos
                     .as_ref()
                     .map(|pos| format!("{}:{}:{}", pos.file.name, pos.line, pos.column));
-                self.charge(position.as_ref().map_or(0, String::len))?;
+                let name = lambda.name.as_deref();
+                self.charge(name.map_or(0, str::len) + position.as_ref().map_or(0, String::len))?;
                 Printed::Lambda {
-                    name: lambda.name.as_deref().map(str::to_owned),
+                    name: name.map(str::to_owned),
                     position,
                 }
             }
