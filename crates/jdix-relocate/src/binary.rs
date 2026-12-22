@@ -419,8 +419,8 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
 }
 
 /// Rename the references in a file and, in a store rename, the words of a
-/// shell script that name the store directory. Returns whether anything changed, and whether words
-/// did.
+/// shell script that name the store directory. Returns whether anything
+/// changed, and whether words did.
 fn rename_text(bytes: &mut [u8], paths: &Paths) -> io::Result<(bool, bool)> {
     let changed = paths.rewrite(bytes)?;
     let words = rename_script(bytes, paths);
