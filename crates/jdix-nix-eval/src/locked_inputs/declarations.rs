@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Resolve a v7 lock and check its root inputs against a literal flake in memory.
 ///
 /// The outer set can be recursive. Its outputs function may reference sibling
-/// attributes, but input declarations must still be literal and non-recursive.
+/// attributes, but input declarations must still be literal. Their sets can be
+/// recursive too, unless one gives `true` or `false` another meaning.
 ///
 /// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`,
 /// `gitlab:OWNER/REPO` or `sourcehut:~OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
@@ -614,7 +615,10 @@ fn literal_scalar(expr: &Expr) -> bool {
 // Do not evaluate, store or relay any of these values. Only the static
 // names are safe to expose in diagnostics, even for a verified source.
 fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
-    for (name, binding) in nested_fields(config)? {
+    if is_recursive(config) {
+        return Err(unsupported("non-literal flake declaration"));
+    }
+    for (name, binding) in literal_fields(config)? {
         let setting = match (name.as_str(), value(binding)?) {
             ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
             ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
@@ -669,17 +673,28 @@ fn unsupported(feature: &'static str) -> Error {
 
 type Fields = parse::Named;
 
+/// The fields of a set in the input declarations. Those are literals, so `rec`
+/// only matters if it changes what `true` and `false` are in the set or below.
 fn nested_fields(expr: &Expr) -> Result<&Fields, Error> {
-    if matches!(
+    let fields = literal_fields(expr)?;
+    if is_recursive(expr)
+        && ["true", "false"]
+            .iter()
+            .any(|name| fields.contains_key(name))
+    {
+        return Err(unsupported("non-literal flake declaration"));
+    }
+    Ok(fields)
+}
+
+fn is_recursive(expr: &Expr) -> bool {
+    matches!(
         expr,
         Expr::Set {
             recursive: true,
             ..
         }
-    ) {
-        return Err(unsupported("non-literal flake declaration"));
-    }
-    literal_fields(expr)
+    )
 }
 
 fn literal_fields(expr: &Expr) -> Result<&Fields, Error> {

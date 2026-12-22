@@ -46,7 +46,6 @@ fn recursive_roots_still_require_static_matching_inputs() {
     for invalid in [
         source.replace(r#""github:tools/helpers""#, "description"),
         source.replace("inputs.lib.url", r#"${description}.lib.url"#),
-        r#"rec { inputs = rec { lib.url = "github:tools/helpers"; }; outputs = args: {}; }"#.into(),
         source.replace(r#"description = "Local tool";"#, "inherit description;"),
     ] {
         assert!(
@@ -57,6 +56,60 @@ fn recursive_roots_still_require_static_matching_inputs() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn input_sets_can_be_recursive() {
+    let mut lock = lock();
+    lock["nodes"]["app"]["inputs"]["other"] = json!("other");
+    lock["nodes"]["other"] = pin();
+    lock["nodes"]["helpers_2"]["inputs"] = json!({"dep": ["other"]});
+    let graph = resolve(&lock.to_string()).unwrap();
+    let source = |inputs: &str| format!("{{ inputs = {inputs}; outputs = args: {{}}; }}");
+    for inputs in [
+        r#"rec {
+            other.url = "github:tools/helpers";
+            lib = { url = "github:tools/helpers"; inputs.dep.follows = "other"; };
+        }"#,
+        r#"{
+            other = rec { url = "github:tools/helpers"; flake = true; };
+            lib = rec {
+                url = "github:tools/helpers";
+                inputs = rec { dep = rec { follows = "other"; }; };
+            };
+        }"#,
+    ] {
+        assert_eq!(
+            reconcile(&source(inputs), &lock.to_string()).as_ref(),
+            Ok(&graph),
+            "{inputs}"
+        );
+    }
+    let unsupported = |source: &str| {
+        assert!(
+            matches!(
+                reconcile(source, &lock.to_string()),
+                Err(Error::Flake(EvalError::Unsupported(_)))
+            ),
+            "{source}"
+        );
+    };
+    let other = r#"other.url = "github:tools/helpers";"#;
+    for inputs in [
+        // A reference to a sibling is not a literal.
+        format!(r#"rec {{ {other} lib = other; }}"#),
+        format!(r#"{{ {other} lib = rec {{ url = dir; dir = "github:tools/helpers"; }}; }}"#),
+        // The set gives `true` or `false` another meaning.
+        format!(
+            r#"{{ {other} lib = rec {{ url = "github:tools/helpers"; flake = true; true = false; }}; }}"#
+        ),
+        format!(
+            r#"rec {{ {other} lib = {{ url = "github:tools/helpers"; flake = false; }}; false.url = "github:tools/helpers"; }}"#
+        ),
+    ] {
+        unsupported(&source(&inputs));
+    }
+    unsupported("{ nixConfig = rec { warn-dirty = false; }; outputs = args: {}; }");
 }
 
 #[test]
@@ -331,7 +384,7 @@ fn rejects_implicit_inputs_overrides_and_computed_declarations_without_forcing_t
         ROOT.replace("outputs =", r#"inputs.lib.follows = "lib"; outputs ="#),
         ROOT.replace("inputs.lib.url", "inputs.lib"),
         flake("inherit lib;"),
-        flake("lib = rec { url = \"github:tools/helpers\"; };"),
+        flake("lib = rec { url = pin; pin = \"github:tools/helpers\"; };"),
     ] {
         assert!(
             matches!(
