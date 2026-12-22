@@ -109,12 +109,15 @@ impl Mirror {
         self.requests += 1;
         let file = self.file(namespace, key);
         let missing = file.with_extension("404");
-        if let Ok(bytes) = fs::read(&file)
-            && !(self.online && wants_final_url && !answered_by(&file, &bytes).exists())
-        {
-            return Ok(Cursor::new(bytes));
+        let mut incomplete = false;
+        if let Ok(bytes) = fs::read(&file) {
+            incomplete = self.online && wants_final_url && !answered_by(&file, &bytes).exists();
+            if !incomplete {
+                return Ok(Cursor::new(bytes));
+            }
         }
-        if missing.exists() {
+        // An entry that has a body was not missing before, so ask again.
+        if missing.exists() && !incomplete {
             return Err(io::ErrorKind::NotFound.into());
         }
         if !self.online {
