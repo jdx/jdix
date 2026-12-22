@@ -61,6 +61,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library",
         "github:sample/original?dir=flakes/library&ref=0123456789abcdef0123456789abcdef01234567",
+        "github:sample/original?ref=0123456&dir=flakes/library",
+        "github:sample/original?dir=flakes/library&ref=0123456789abcdef",
         "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?dir=flakes/library",
         // easy-template declares FlakeHub ranges that the root replaces.
@@ -82,6 +84,11 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "ref=0123456789abcdef0123456789abcdef01234567&dir=../library",
         "ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library&dir=flakes/library",
         "rev=0123456789abcdef0123456789abcdef01234567&ref=main",
+        "ref=012345&dir=flakes/library",
+        "ref=ABCDEF0&dir=flakes/library",
+        "ref=0123456&dir=../library",
+        "ref=0123456&ref=0123456&dir=flakes/library",
+        "rev=0123456&dir=flakes/library",
     ] {
         let child = consumer.replace("sample/original", &format!("sample/original?{query}"));
         assert!(

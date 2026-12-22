@@ -480,14 +480,16 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         })
 }
 
-// `ref=FULL_REV`, alone or with one `dir` option in either order.
+// `ref=REV`, full or abbreviated, alone or with one `dir` option in either
+// order. A replaced input has no locked revision for an abbreviation to begin.
 fn revision_ref(query: &str) -> bool {
     let (name, dir) = match query.split_once('&') {
         Some((dir, name)) if dir.starts_with("dir=") => (name, Some(dir)),
         Some((name, dir)) => (name, Some(dir)),
         None => (query, None),
     };
-    name.strip_prefix("ref=").is_some_and(revision)
+    name.strip_prefix("ref=")
+        .is_some_and(|name| revision(name) || github_short_commit(name))
         && dir.is_none_or(|dir| dir.strip_prefix("dir=").is_some_and(subdirectory))
 }
 
@@ -751,7 +753,7 @@ fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
     }
     // GitHub shows a commit as its first seven digits. Nix asks GitHub for such
     // a ref as for any branch, so it must begin the locked revision.
-    if name.len() >= 7 && abbreviated_commit(name) {
+    if github_short_commit(name) {
         return rev.is_none_or(|full| full.starts_with(name));
     }
     // `refs/pull/1/head` and `pull/1/head` are two names of one ref to GitHub.
@@ -773,6 +775,10 @@ fn gitlab_ref(name: &str, rev: Option<&str>) -> bool {
         || name.len() >= 8
             && abbreviated_commit(name)
             && rev.is_none_or(|full| full.starts_with(name))
+}
+
+fn github_short_commit(name: &str) -> bool {
+    name.len() >= 7 && abbreviated_commit(name)
 }
 
 fn abbreviated_commit(name: &str) -> bool {
