@@ -40,6 +40,7 @@ mod linked;
 #[cfg(target_os = "linux")]
 #[path = "closure/mix_deps.rs"]
 mod mix_deps;
+#[cfg(target_os = "linux")]
 #[path = "closure/multi.rs"]
 mod multi;
 #[cfg(target_os = "linux")]

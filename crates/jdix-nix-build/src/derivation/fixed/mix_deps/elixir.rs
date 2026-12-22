@@ -10,6 +10,8 @@ use std::ops::Range;
 const MAX_DEPTH: usize = 64;
 /// Local functions that make up a list, like `deps: deps()`.
 const MAX_CALLS: usize = 64;
+/// Terms in such a list, also those within others.
+const MAX_TERMS: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Term {
@@ -45,6 +47,15 @@ impl Term {
         match self {
             Self::List(items) => Some(items),
             _ => None,
+        }
+    }
+
+    /// It and all terms within it.
+    fn count(&self) -> usize {
+        1 + match self {
+            Self::List(items) | Self::Tuple(items) => items.iter().map(Self::count).sum(),
+            Self::Map(pairs) => pairs.iter().map(|(k, v)| k.count() + v.count()).sum(),
+            _ => 0,
         }
     }
 
@@ -592,11 +603,16 @@ impl Source {
         name: &str,
         range: Range<usize>,
         calls: &mut usize,
+        terms: &mut usize,
         items: &mut Vec<Term>,
     ) -> Result<(), String> {
         let computed = || format!("computes {name}");
         for part in self.split(range, |token| *token == Token::Concat) {
             if let Term::List(list) = self.value(part.clone(), 0) {
+                *terms += list.iter().map(Term::count).sum::<usize>();
+                if *terms > MAX_TERMS {
+                    return Err(format!("has more than {MAX_TERMS} terms in {name}"));
+                }
                 items.extend(list);
                 continue;
             }
@@ -611,7 +627,7 @@ impl Source {
             };
             let body = self.body(function).map_err(|_| computed())?;
             *calls += 1;
-            self.list(name, body, calls, items)?;
+            self.list(name, body, calls, terms, items)?;
         }
         Ok(())
     }
@@ -638,7 +654,7 @@ impl Keywords<'_> {
     pub(super) fn list(&self, key: &str) -> Result<Vec<Term>, String> {
         let mut items = Vec::new();
         if let Some(range) = self.field(key) {
-            self.source.list(key, range, &mut 0, &mut items)?;
+            self.source.list(key, range, &mut 0, &mut 0, &mut items)?;
         }
         Ok(items)
     }
@@ -782,6 +798,26 @@ mod tests {
         assert_eq!(project.list("x"), Err("computes x".into()));
         let source = Source::new("def project do x = 1 [] end").unwrap();
         assert!(source.keywords("project").is_err());
+    }
+
+    #[test]
+    fn a_list_has_a_limited_number_of_terms() {
+        let list = |calls: usize, item: &str| {
+            let calls = vec!["d()"; calls].join(" ++ ");
+            let text = format!("def project, do: [deps: {calls}] defp d, do: [{item}]");
+            let source = Source::new(&text).unwrap();
+            let list = source.keywords("project").unwrap().list("deps");
+            list.map(|items| items.len())
+        };
+        // Ten calls have exactly as many terms as there may be.
+        let flat = ":a,".repeat(MAX_TERMS / 10);
+        let nested = format!("{{:a, ~w({})a}}", "a ".repeat(MAX_TERMS / 10 - 3));
+        assert_eq!(list(10, &flat), Ok(MAX_TERMS));
+        assert_eq!(list(10, &nested), Ok(10));
+        for item in [flat, nested] {
+            let error = Err("has more than 100000 terms in deps".into());
+            assert_eq!(list(11, &item), error);
+        }
     }
 
     #[test]

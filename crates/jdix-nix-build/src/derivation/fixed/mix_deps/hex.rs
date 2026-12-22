@@ -17,6 +17,8 @@ const MAX_CONTENTS: u64 = 128 << 20;
 const MAX_METADATA: u64 = 1 << 20;
 /// The names of a package's files.
 const MAX_NAMES: usize = super::super::tar::MAX_NAMES;
+/// Names in the path of one of them, the same limit as for every output.
+const MAX_DEPTH: usize = 256;
 const METADATA: &str = "hex_metadata.config";
 const MANIFEST: &str = ".hex";
 
@@ -240,6 +242,11 @@ fn entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, Entry>> 
                     Entry::Directory => Ok(()),
                     _ => Err(invalid(format!("has the path {name:?}"))),
                 };
+            }
+            if parts.len() > MAX_DEPTH {
+                return Err(invalid(format!(
+                    "has files or directories more than {MAX_DEPTH} deep"
+                )));
             }
             for depth in 1..=parts.len() {
                 let path = parts[..depth].join("/");
@@ -680,6 +687,25 @@ pub(super) mod tests {
             let error = unpacked(&members).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
         }
+    }
+
+    #[test]
+    fn deep_paths_are_refused() {
+        let entries = |depth: usize| {
+            let path = vec!["d"; depth].join("/");
+            let name = pax("path", &path);
+            let members = [
+                (&b"x"[..], &b""[..], &b""[..], b'x', &name[..]),
+                file("f", b""),
+            ];
+            let tar = archive(&members);
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&tar).unwrap();
+            super::entries(&mut file, tar.len() as u64).map(|entries| entries.len())
+        };
+        assert_eq!(entries(MAX_DEPTH).unwrap(), MAX_DEPTH);
+        let error = entries(MAX_DEPTH + 1).unwrap_err().to_string();
+        assert!(error.contains("more than 256 deep"), "{error}");
     }
 
     #[test]

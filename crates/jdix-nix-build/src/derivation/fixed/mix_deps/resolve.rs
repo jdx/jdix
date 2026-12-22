@@ -5,6 +5,7 @@ use super::project::{Dep, From, HexLock, Locked, MIX_LOCK, Names, Project};
 use super::{Context, MIX_EXS};
 use crate::BuildError;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// Dependencies of dependencies.
 const MAX_DEPTH: usize = 256;
@@ -39,7 +40,7 @@ pub(super) fn resolve(
         env,
         projects,
         known: BTreeMap::new(),
-        discarded: Vec::new(),
+        discarded: BTreeMap::new(),
         paths: 0,
         packages: BTreeMap::new(),
     };
@@ -68,7 +69,7 @@ pub(super) fn resolve(
         }
     }
     deps.extend(resolver.nodes(&root.deps, "", None)?);
-    resolver.level(deps, &BTreeSet::new(), 0)?;
+    resolver.level(deps, &mut BTreeSet::new(), 0)?;
     Ok(resolver.packages)
 }
 
@@ -103,8 +104,9 @@ struct Resolver<'a> {
     projects: &'a mut dyn Projects,
     /// The dependencies so far.
     known: BTreeMap<String, Node>,
-    /// The optional ones that nothing has required so far.
-    discarded: Vec<Node>,
+    /// The sources of the optional ones that nothing has required so far, by
+    /// application.
+    discarded: BTreeMap<String, Vec<From>>,
     paths: usize,
     packages: BTreeMap<String, HexLock>,
 }
@@ -171,11 +173,11 @@ impl Resolver<'_> {
 
     /// Visit `nodes`, which have the same parent, and then what they depend on, in
     /// the order of Mix. `upper` has the names of their ancestors, and of the
-    /// siblings of those.
+    /// siblings of those, and is the same again after a success.
     fn level(
         &mut self,
         nodes: Vec<Node>,
-        upper: &BTreeSet<String>,
+        upper: &mut BTreeSet<String>,
         depth: usize,
     ) -> Result<(), BuildError> {
         if depth > MAX_DEPTH {
@@ -183,14 +185,14 @@ impl Resolver<'_> {
                 .context
                 .unsupported("dependencies are nested too deeply"));
         }
-        let mut names = upper.clone();
+        let mut names = Vec::new();
         let mut visited = Vec::new();
         for node in nodes {
             if node.discarded && self.known.get(&node.app).is_none_or(|known| known.skipped) {
-                self.discarded.push(node);
+                self.discarded.entry(node.app).or_default().push(node.from);
                 continue;
             }
-            names.insert(node.app.clone());
+            names.push(node.app.clone());
             if let Some(known) = self.known.get(&node.app) {
                 let merged = self.converge(known, &node, upper.contains(&node.app))?;
                 let visit = known.skipped && !merged.skipped;
@@ -206,17 +208,21 @@ impl Resolver<'_> {
             }
         }
         for node in &visited {
-            for other in self.discarded.extract_if(.., |other| other.app == node.app) {
-                if other.from != node.from {
-                    return Err(self.context.unsupported(&two_sources(&node.app)));
-                }
+            let others = self.discarded.remove(&node.app).unwrap_or_default();
+            if others.iter().any(|from| *from != node.from) {
+                return Err(self.context.unsupported(&two_sources(&node.app)));
             }
         }
+        // Only these are removed again.
+        names.retain(|name| upper.insert(name.clone()));
         for node in visited.iter().rev() {
             let children = self.children(node)?;
             if !children.is_empty() {
-                self.level(children, &names, depth + 1)?;
+                self.level(children, upper, depth + 1)?;
             }
+        }
+        for name in &names {
+            upper.remove(name);
         }
         Ok(())
     }
@@ -265,7 +271,14 @@ impl Resolver<'_> {
             known
         }
         .clone();
-        let union = |one: &Names, two: &Names| Some(one.as_ref()? | two.as_ref()?);
+        let union = |one: &Names, two: &Names| {
+            let (one, two) = (one.as_ref()?, two.as_ref()?);
+            Some(if Rc::ptr_eq(one, two) {
+                one.clone()
+            } else {
+                Rc::new(&**one | &**two)
+            })
+        };
         merged.only = union(&known.only, &node.only);
         merged.targets = match (&known.targets, &node.targets) {
             (Some(known), Some(node)) => Some(union(known, node)),
@@ -658,6 +671,67 @@ mod tests {
             fetched(&[("", root)], &packages, Some("prod")),
             Ok("a b".into())
         );
+    }
+
+    /// What is below one dependency is not above its siblings, nor above what is
+    /// below them.
+    #[test]
+    fn only_ancestors_and_their_siblings_decide() {
+        let root = r#"def project, do: [deps: [{:a, "1"}, {:b, "1", only: :test}]]"#;
+        for packages in [
+            &["a>x", "b>x", "x"][..],
+            &["a>c", "b>d", "c>x", "d>x", "x"],
+            &["a>c", "b>x", "c>x", "x"],
+        ] {
+            let mut expected: Vec<_> = packages.iter().map(|name| &name[..1]).collect();
+            expected.sort_unstable();
+            let found = fetched(&[("", root)], packages, Some("test"));
+            assert_eq!(found, Ok(expected.join(" ")));
+        }
+        // `b` is one of the root's, also below `a`, and after a repeated name.
+        let twice = root
+            .replace("[{:a", "[{:b, \"1\", only: :test}, {:a")
+            .leak();
+        let reason = "has only for b, but another dependency requires it for more";
+        for (root, packages) in [
+            (root, &["a>c", "b", "c>b"][..]),
+            (twice, &["a>c", "b", "c>b"]),
+            (root, &["a>b,c", "b", "c>b"]),
+        ] {
+            let error = fetched(&[("", root)], packages, Some("test")).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn dependencies_share_the_names_of_their_parent() {
+        let context = Context {
+            drv: "test.drv",
+            hook: "fetchMixDeps",
+        };
+        let mut texts = Texts(BTreeMap::new(), Vec::new());
+        let resolver = Resolver {
+            context: &context,
+            lock: &BTreeMap::new(),
+            env: None,
+            projects: &mut texts,
+            known: BTreeMap::new(),
+            discarded: BTreeMap::new(),
+            paths: 0,
+            packages: BTreeMap::new(),
+        };
+        let deps = |text: &str| Project::parse(text).unwrap().deps;
+        let root = "def project, do: [deps: [{:a, \"1\", only: :test, targets: :rpi}]]";
+        let root = resolver.nodes(&deps(root), "", None).unwrap();
+        let list = deps("def project, do: [deps: [{:b, \"1\"}, {:c, \"1\"}]]");
+        let children = resolver.nodes(&list, "", Some((&root[0], "prod")));
+        for child in children.unwrap() {
+            let shared =
+                |one: &Names, two: &Names| Rc::ptr_eq(one.as_ref().unwrap(), two.as_ref().unwrap());
+            assert!(shared(&child.only, &root[0].only));
+            let targets = (child.targets.unwrap(), root[0].targets.as_ref().unwrap());
+            assert!(shared(&targets.0, targets.1));
+        }
     }
 
     #[test]

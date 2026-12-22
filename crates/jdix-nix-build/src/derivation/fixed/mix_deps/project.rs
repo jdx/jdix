@@ -3,6 +3,7 @@
 
 use super::elixir::{Source, Term};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// What an error calls the lockfile, which has the same syntax.
 pub(super) const MIX_EXS: &str = "mix.exs";
@@ -21,6 +22,11 @@ const IGNORED: &[&str] = &[
 /// Options that `mix.lock` repeats for a Git repository.
 const GIT_OPTIONS: &[&str] = &["branch", "ref", "tag", "sparse", "subdir"];
 
+/// Environments or targets that one option lists.
+const MAX_NAMES: usize = 1000;
+/// Dependencies of one package in `mix.lock`.
+const MAX_DEPS: usize = 1000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GitSource {
     pub(super) url: String,
@@ -37,8 +43,9 @@ pub(super) enum From {
     Path(String),
 }
 
-/// Those that an option lists, or all without the option.
-pub(super) type Names = Option<BTreeSet<String>>;
+/// Those that an option lists, or all without the option. Dependencies without
+/// an option of their own share their parent's.
+pub(super) type Names = Option<Rc<BTreeSet<String>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Dep {
@@ -217,17 +224,21 @@ impl Dep {
         {
             return Err(format!("has another build tool than Mix for {app}"));
         }
-        let names = |key: &str| -> Option<Names> {
+        let names = |key: &str| -> Result<Option<Names>, String> {
             let Some(value) = get(key) else {
-                return Some(None);
+                return Ok(Some(None));
             };
             let one = std::slice::from_ref(value);
-            let names = value.list().unwrap_or(one).iter();
-            let names = names.map(|name| match name.atom() {
+            let names = value.list().unwrap_or(one);
+            if names.len() > MAX_NAMES {
+                return Err(format!("has more than {MAX_NAMES} names in {key} of {app}"));
+            }
+            let names = names.iter().map(|name| match name.atom() {
                 None | Some("nil" | "true" | "false") => None,
                 Some(name) => Some(name.to_owned()),
             });
-            names.collect::<Option<_>>().map(Some)
+            let names = names.collect::<Option<BTreeSet<_>>>();
+            Ok(names.map(|names| Some(Rc::new(names))))
         };
         let env = match get("env") {
             None => "prod",
@@ -235,8 +246,8 @@ impl Dep {
         };
         Ok(Self {
             from,
-            only: names("only").ok_or_else(|| computed("only"))?,
-            targets: names("targets"),
+            only: names("only")?.ok_or_else(|| computed("only"))?,
+            targets: names("targets")?,
             optional: flag("optional")?,
             overrides: flag("override")?,
             env: env.to_owned(),
@@ -319,6 +330,9 @@ fn locked(app: &str, entry: &Term) -> Result<Locked, String> {
             if !valid {
                 return Err(unknown("version"));
             }
+            if deps.len() > MAX_DEPS {
+                return Err(format!("has more than {MAX_DEPS} dependencies of {app}"));
+            }
             let outer = match outer {
                 [] => None,
                 [outer, ..] => Some(digest(outer).ok_or_else(|| unknown("checksum"))?),
@@ -388,7 +402,7 @@ mod tests {
                 options: pairs.collect(),
             })
         };
-        let only = |names: &[&str]| Some(names.iter().map(|&name| name.into()).collect());
+        let only = |names: &[&str]| Some(Rc::new(names.iter().map(|&name| name.into()).collect()));
         let with = |app: &str, from: From| Dep { from, ..hex(app) };
         for (text, expected) in [
             (r#"{:a, "~> 1.0"}"#, hex("a")),
@@ -486,6 +500,30 @@ mod tests {
         ] {
             assert_eq!(deps(text), Err(reason.into()), "{text}");
         }
+    }
+
+    #[test]
+    fn long_lists_are_refused() {
+        for key in ["only", "targets"] {
+            let names = |count: usize| {
+                let names = "e ".repeat(count);
+                deps(&format!("[{{:a, \"1\", {key}: ~w({names})a}}]"))
+            };
+            assert!(names(MAX_NAMES).is_ok());
+            let reason = format!("has more than 1000 names in {key} of a");
+            assert_eq!(names(MAX_NAMES + 1), Err(reason));
+        }
+        let sum = "ab".repeat(32);
+        let entry = |count: usize| {
+            let deps = "{:b, \"1\"},".repeat(count);
+            let text = format!(
+                "%{{\"a\": {{:hex, :a, \"1.0.0\", \"{sum}\", [:mix], [{deps}], \"hexpm\", \"{sum}\"}}}}"
+            );
+            lock(&text).unwrap().remove("a").unwrap()
+        };
+        assert!(matches!(entry(MAX_DEPS), Locked::Hex(_)));
+        let reason = "has more than 1000 dependencies of a".into();
+        assert_eq!(entry(MAX_DEPS + 1), Locked::Unsupported(reason));
     }
 
     #[test]
