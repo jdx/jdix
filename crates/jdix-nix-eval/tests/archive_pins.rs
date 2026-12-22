@@ -215,7 +215,16 @@ fn the_declared_flake_flag_selects_the_type_of_a_plain_url() {
                 let mut node = file.clone();
                 node["original"]["url"] = json!(queried);
                 node["locked"]["url"] = json!(queried);
-                assert!(!accepts(node, &queried, declared, locked));
+                // The fixture is locked with `flake = false`. Cover a file
+                // locked as a flake too, with the flag omitted or spelled out.
+                assert!(!accepts(node.clone(), &queried, declared, locked));
+                for flag in [None, Some(true)] {
+                    match flag {
+                        Some(flag) => node["flake"] = json!(flag),
+                        None => drop(node.as_object_mut().unwrap().remove("flake")),
+                    }
+                    assert!(!accepts(node.clone(), &queried, declared, true));
+                }
             }
             let queried = format!("{raw}{query}");
             assert!(!accepts(file.clone(), &queried, declared, false));
