@@ -201,7 +201,6 @@ fn rejects_bad_command_and_setup_cannot_exit_early_with_success() {
     assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
 }
 
-// Every entry below a directory: its path, inode, mode and file bytes.
 #[test]
 fn sh_is_the_shells_own_bash_after_the_setup_path() {
     let run = |setup: &str, argv: &[&str]| {
@@ -242,6 +241,7 @@ fn sh_is_the_shells_own_bash_after_the_setup_path() {
     assert_eq!(output.stdout, b"setup\n");
 }
 
+// Every entry below a directory: its path, inode, mode and file bytes.
 fn tree_state(dir: &Path) -> Vec<(PathBuf, u64, u32, Vec<u8>)> {
     use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
