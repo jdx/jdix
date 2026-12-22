@@ -411,10 +411,13 @@ fn a_large_let_bound_set_is_checked_eagerly() {
         let err = run(&generated(shared, packages), select).unwrap_err();
         assert_eq!(err.root(), &expected, "{shared}");
     }
-    // Only flat static names keep their source.
-    for shared in ["x = ;", "x.y = 1;", "inherit prefix;"] {
+    let err = run(&generated("x = ;", packages), select).unwrap_err();
+    assert!(matches!(err.root(), Error::Syntax { .. }), "{err:?}");
+    // Only flat static names keep their source. The wrapper has no room for
+    // a set of this size.
+    for shared in ["x.y = 1;", "inherit prefix;"] {
         let err = run(&generated(shared, packages), select).unwrap_err();
-        assert!(matches!(err.root(), Error::Syntax { .. }), "{err:?}");
+        assert_eq!(err.root(), &Error::Limit, "{shared}");
     }
 }
 
@@ -476,4 +479,143 @@ fn a_let_bound_set_of_any_size_fits_beside_the_wrapper() {
     let sets = format!("s = {}; n = {{ x.y = 1; }};", set(8180));
     let source = format!("let {sets} in {{ ok = s.b + n.x.y; }}");
     assert_eq!(run(&source, select), Ok("8".into()));
+}
+
+#[test]
+fn only_sets_with_flat_names_are_taken_out_of_the_wrapper() {
+    let zeros = |count: usize| "0 ".repeat(count);
+    let select = "toString (import ./large.nix).ok";
+    // The larger set needs the ordinary grammar, and fits in the wrapper.
+    for (entry, path) in [
+        ("x.y =", "x.y"),
+        ("inherit (t) k; x =", "x"),
+        ("inherit t; x =", "x"),
+        ("${t.k} =", "name"),
+        ("\"${t.k}\" =", "name"),
+    ] {
+        let source = format!(
+            "let t = {{ k = \"name\"; }}; s = {{ a = [{}]; b = 7; }}; \
+             n = {{ {entry} [{}]; }}; in {{ ok = s.b + builtins.length n.{path}; }}",
+            zeros(4000),
+            zeros(5000)
+        );
+        assert_eq!(run(&source, select), Ok("5007".into()), "{entry}");
+    }
+    // Neither does the last set have to be flat, if another one is.
+    let shared = format!("{{ a = [{0}]; b = 7; c = [{0}]; }}", zeros(5000));
+    for last in [
+        "{ inherit (s) b; ok = s.b; }",
+        "{ x.y = s.b; ok = s.b; }",
+        "rec { ok = b; b = s.b; }",
+    ] {
+        for shared in [&shared, "{ b = 7; }"] {
+            let source = format!("let s = {shared}; in {last}");
+            assert_eq!(run(&source, select), Ok("7".into()), "{last}");
+        }
+        assert_eq!(
+            run(
+                &last.replace("s.b", "7").replace("(s)", "({ b = 7; })"),
+                select
+            )
+            .unwrap_err()
+            .root(),
+            &Error::Limit,
+            "{last}"
+        );
+    }
+    // Semicolons, dots and inherit inside a value belong to that value.
+    let value = format!(
+        "let c.d = 1; inherit (t) k; e = with t; k; in with t; assert c.d == 1; \
+         assert let f = with t; k; in f == e; [{}]",
+        zeros(5000)
+    );
+    let source = format!(
+        "let t = {{ k = 1; }}; n = {{ x = {value}; or = {value}; \"z\" = {value}; \
+         ${{\"w\"}} = 1; }}; in {{ ok = builtins.length n.x + n.w; }}"
+    );
+    assert_eq!(run(&source, select), Ok("5001".into()));
+}
+
+#[test]
+fn dotted_bindings_extend_the_fields_of_a_large_set() {
+    let fill = (0..2500).map(|i| format!("f{i} = 0;")).collect::<String>();
+    let module = |fields: &str, more: &str, ok: &str| {
+        let set = format!("s = {{ {fields} {fill} }};");
+        [
+            format!("let {set} {more} in {{ ok = {ok}; }}"),
+            format!("let {more} {set} in {{ ok = {ok}; }}"),
+        ]
+    };
+    let select = "toString (import ./large.nix).ok";
+    for (fields, more, ok, expected) in [
+        ("a = { x = 1; };", "s.a.y = 2;", "s.a.y * 10 + s.a.x", "21"),
+        (
+            "a = { x.p = 1; };",
+            "s.a.x.q = 2;",
+            "s.a.x.p + s.a.x.q",
+            "3",
+        ),
+        ("a = { x = 1; };", "s.a = { y = 2; };", "s.a.y + s.a.x", "3"),
+        ("a = { x = 1; }; a = { y = 2; };", "", "s.a.y + s.a.x", "3"),
+        ("a = { x = 1; };", "s.b.y = 2;", "s.a.x + s.b.y", "3"),
+        ("a = { x = b; };", "s.a.y = 2; b = 3;", "s.a.x + s.a.y", "5"),
+    ] {
+        for source in module(fields, more, ok) {
+            assert_eq!(run(&source, select), Ok(expected.into()), "{fields} {more}");
+        }
+    }
+    for (fields, more, name) in [
+        ("a = { x = 1; };", "s.a.x = 2;", "x"),
+        ("a = 1;", "s.a.x = 2;", "a"),
+        ("a = { x = 1; };", "s.a = 2;", "a"),
+        ("a = { x }: x;", "s.a.x = 2;", "a"),
+        ("a = { x = 1; } // { };", "s.a.y = 2;", "a"),
+    ] {
+        for source in module(fields, more, "1") {
+            assert_eq!(
+                run(&source, select).unwrap_err().root(),
+                &Error::Duplicate(name.into()),
+                "{fields} {more}"
+            );
+        }
+    }
+    // The first declaration decides whether the merged set is recursive.
+    let [first, last] = module("a = rec { x = y; y = 1; };", "s.a.z = 2;", "s.a.x");
+    assert_eq!(run(&first, select), Ok("1".into()));
+    assert_eq!(
+        run(&last, select).unwrap_err().root(),
+        &Error::Undefined("y".into())
+    );
+    // A merged field keeps its position.
+    let [source, _] = module("\n a = { x =\n  throw \"x\"; };", "s.a.y = 2;", "s.a.x");
+    let error = run(&source, select).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::At {
+                line: 2,
+                column: 8,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn merged_fields_spend_the_forced_token_budget() {
+    // Each field has 7,804 tokens, so 16 of them fit in 131,072.
+    let field = format!("{{ x = [{}]; }}", "0 ".repeat(7797));
+    let source = |merged: usize| {
+        let fields = (0..17)
+            .map(|i| format!("k{i} = {field};"))
+            .collect::<String>();
+        let more = (0..merged)
+            .map(|i| format!("s.k{i}.y = 1;"))
+            .collect::<String>();
+        format!("let s = {{ {fields} }}; {more} in {{ ok = \"ok\"; }}")
+    };
+    let ok = "(import ./large.nix).ok";
+    assert_eq!(run(&source(16), ok), Ok("ok".into()));
+    assert_eq!(run(&source(17), ok).unwrap_err().root(), &Error::Limit);
 }

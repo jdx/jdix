@@ -88,9 +88,9 @@ pub(super) fn parse(
 
 // Let the ordinary grammar parse the wrapper, including a let expression
 // or a call like makeScope scope (self: { ... }). Keep the entire wrapper
-// within the existing header budget. If it is larger, read the largest sets
-// that are the whole value of a let binding like the trailing set, until the
-// rest fits.
+// within the existing header budget. If it is larger, read the largest flat
+// sets that are the whole value of a let binding like the trailing set, until
+// the rest fits. At least one set must be flat.
 // The lexer includes interpolation braces in the surrounding string or path
 // segments. Return the opening braces from last to first.
 fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
@@ -105,7 +105,7 @@ fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
         return Err(Error::Limit);
     }
     let mut openings = Vec::new();
-    // Token counts and opening braces of the sets that a let binds.
+    // Token counts and brace indices of the sets that a let binds.
     let mut bound = Vec::new();
     let mut wrapper = tokens.len();
     let mut depth = 0_usize;
@@ -123,15 +123,14 @@ fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
                     return Err(Error::Limit);
                 }
                 let count = close - i + 1;
+                let before = i.checked_sub(1).map_or("", |i| tokens[i].text);
                 if trailing {
-                    openings.push(token.offset);
-                    wrapper -= count;
-                } else if token.text == "{"
-                    && i > 0
-                    && tokens[i - 1].text == "="
-                    && tokens[close + 1].text == ";"
-                {
-                    bound.push((count, token.offset));
+                    if before != "rec" && is_flat(&tokens[i + 1..=close]) {
+                        openings.push(token.offset);
+                        wrapper -= count;
+                    }
+                } else if token.text == "{" && before == "=" && tokens[close + 1].text == ";" {
+                    bound.push((count, i, close));
                 }
             }
         }
@@ -142,18 +141,64 @@ fn flat_sets(tokens: &[Token<'_>]) -> Result<Vec<usize>> {
             depth += 1;
         }
     }
-    // Take the largest bound sets out until the rest fits.
+    // Take the largest bound sets out until the rest fits. The ordinary
+    // grammar has to read the ones that aren't flat.
     bound.sort_unstable();
-    while wrapper > FIELD_TOKENS {
-        let (count, offset) = bound.pop().ok_or(Error::Limit)?;
-        openings.push(offset);
-        wrapper -= count;
-    }
-    if openings.is_empty() {
-        return Err(Error::Limit);
+    while wrapper > FIELD_TOKENS || openings.is_empty() {
+        let (count, open, close) = bound.pop().ok_or(Error::Limit)?;
+        if is_flat(&tokens[open + 1..=close]) {
+            openings.push(tokens[open].offset);
+            wrapper -= count;
+        }
     }
     openings.sort_unstable_by(|a, b| b.cmp(a));
     Ok(openings)
+}
+
+// Whether each binding of a set has one static name, as `set` requires. The
+// tokens start after the opening brace and include the closing one. Anything
+// else that is wrong with the set is left for the parser to report.
+fn is_flat(tokens: &[Token<'_>]) -> bool {
+    let text = |i: usize| tokens.get(i).map_or("", |token| token.text);
+    // The let, with and assert keywords of a value whose own semicolons
+    // are still to come. A let has any number of them, up to its in.
+    let mut open = Vec::new();
+    let mut depth = 0_usize;
+    let mut named = false;
+    for (i, token) in tokens.iter().enumerate() {
+        if !named {
+            // A static name can also be written as ${"name"}.
+            let next = match token.text {
+                "}" => return true,
+                "inherit" => return false,
+                "${" if text(i + 1).starts_with('"') && text(i + 2) == "}" => i + 3,
+                name if name.ends_with('{') => return false,
+                _ => i + 1,
+            };
+            if text(next) == "." {
+                return false;
+            }
+            named = true;
+        }
+        let closes = token.text.starts_with('}') || matches!(token.text, ")" | "]");
+        depth = depth.saturating_sub(usize::from(closes));
+        if token.text.ends_with('{') || matches!(token.text, "(" | "[") {
+            depth += 1;
+        } else if depth == 0 {
+            match (token.text, open.last()) {
+                (word @ ("let" | "with" | "assert"), _) => open.push(word),
+                ("in", Some(_)) => {
+                    open.pop();
+                }
+                (";", None) => named = false,
+                (";", Some(&"with" | &"assert")) => {
+                    open.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 /// Parse the set whose opening brace the parser just consumed.
@@ -209,6 +254,15 @@ pub(super) fn set(parser: &mut Parser<'_>, depth: usize) -> Result<Expr> {
         recursive: false,
         fields,
     })
+}
+
+/// Replace a field that a dotted binding or another set may extend with its
+/// syntax tree. It counts as a forced field.
+pub(super) fn expand(expr: &mut Expr) -> Result<()> {
+    if let Expr::Compact(part) = expr {
+        *expr = part.expr.take().unwrap_or_else(|| part.reparse())?;
+    }
+    Ok(())
 }
 
 impl Part {

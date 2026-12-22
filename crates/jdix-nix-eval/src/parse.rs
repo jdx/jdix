@@ -931,34 +931,42 @@ impl Bindings {
     // As in Nix 2.35, the first declaration determines that subtree's rec flag.
     fn insert(&mut self, name: String, binding: Binding, pos: Option<Position>) -> Result<()> {
         let named = self.named.building();
-        match (named.get_mut(&name), binding) {
-            (None, value) => {
-                // Nix names a function after the binding that defines it.
-                #[cfg(feature = "verified-sources")]
-                let value = match value {
-                    Binding::Value(Expr::Lambda(mut lambda)) => {
-                        lambda.name.get_or_insert_with(|| name.as_str().into());
-                        Binding::Value(Expr::Lambda(lambda))
-                    }
-                    other => other,
-                };
-                named.insert(name, (value, pos));
-            }
-            (
-                Some((Binding::Value(Expr::Set { fields, .. }), _)),
-                Binding::Value(Expr::Set { fields: more, .. }),
-            ) => {
-                let offset = fields.sources.len();
-                fields.sources.extend(more.sources);
-                fields.dynamic.extend(more.dynamic);
-                for (key, (mut value, pos)) in more.named {
-                    if let Binding::From(index) = &mut value {
-                        *index += offset;
-                    }
-                    fields.insert(key, value, pos)?;
+        let Some((existing, _)) = named.get_mut(&name) else {
+            // Nix names a function after the binding that defines it.
+            #[cfg(feature = "verified-sources")]
+            let binding = match binding {
+                Binding::Value(Expr::Lambda(mut lambda)) => {
+                    lambda.name.get_or_insert_with(|| name.as_str().into());
+                    Binding::Value(Expr::Lambda(lambda))
                 }
+                other => other,
+            };
+            named.insert(name, (binding, pos));
+            return Ok(());
+        };
+        #[cfg(feature = "verified-sources")]
+        let mut binding = binding;
+        // A field of a large set only shows whether it is a set once expanded.
+        #[cfg(feature = "verified-sources")]
+        if let (Binding::Value(first), Binding::Value(second)) = (&mut *existing, &mut binding) {
+            large::expand(first)?;
+            large::expand(second)?;
+        }
+        let (
+            Binding::Value(Expr::Set { fields, .. }),
+            Binding::Value(Expr::Set { fields: more, .. }),
+        ) = (existing, binding)
+        else {
+            return Err(Error::Duplicate(name));
+        };
+        let offset = fields.sources.len();
+        fields.sources.extend(more.sources);
+        fields.dynamic.extend(more.dynamic);
+        for (key, (mut value, pos)) in more.named {
+            if let Binding::From(index) = &mut value {
+                *index += offset;
             }
-            _ => return Err(Error::Duplicate(name)),
+            fields.insert(key, value, pos)?;
         }
         Ok(())
     }
