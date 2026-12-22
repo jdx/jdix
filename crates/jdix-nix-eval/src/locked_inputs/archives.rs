@@ -175,19 +175,6 @@ pub(super) fn declaration(
     Err(Error::InvalidSource(id.into()))
 }
 
-/// A FlakeHub release URL without its scheme,
-/// `flakehub.com/f/ORG/PROJECT/RANGE`.
-pub(super) fn flakehub_range(locator: &str) -> bool {
-    let Some(path) = locator.strip_prefix("flakehub.com/f/") else {
-        return false;
-    };
-    let mut parts = path.splitn(3, '/');
-    let (Some(org), Some(project), Some(range)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    github_owner(org) && component(project) && project.len() <= 100 && version_range(range)
-}
-
 // A FlakeHub version requirement such as `0`, `0.1`, `*`, `=2.36.0`,
 // `~0.2305`, `^1` or `1.tar.gz`.
 fn version_range(range: &str) -> bool {

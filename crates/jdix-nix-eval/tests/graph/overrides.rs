@@ -59,6 +59,11 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         // easy-template declares FlakeHub ranges that the root replaces.
         "https://flakehub.com/f/NixOS/nixpkgs/0.1",
         "https://flakehub.com/f/ipetkov/crane/*",
+        "https://flakehub.com/f/ipetkov/crane/%2A?dir=x",
+        "https://example.org/releases/active",
+        "https://example.org/data.json?version=1&raw=true",
+        "file+https://example.org/data.tar.gz",
+        "tarball+https://example.org/releases/active",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
         "gitlab:sample/original/nixos-26.05",
         "gitlab:sample/original?ref=nixos-26.05",
@@ -149,8 +154,78 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             check(&helpers, consumer).unwrap()
         );
     }
-    // The same query forms as for a direct input, and one pin at most.
+    // The attribute form of each source, and no source at all, as in Nix 2.36.0.
     let rev = "0123456789abcdef0123456789abcdef01234567";
+    let hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let github = r#"type = "github"; owner = "sample"; repo = "original";"#;
+    let registry = r#"type = "indirect"; id = "nixpkgs";"#;
+    let git = r#"type = "git"; url = "https://example.org/original.git";"#;
+    let file = r#"type = "file"; url = "https://example.org/data.json";"#;
+    let with = |attributes: &str| {
+        consumer.replace(
+            r#"inputs.dep.url = "github:sample/original";"#,
+            &format!("inputs.dep = {{ {attributes} }};"),
+        )
+    };
+    for attributes in [
+        String::new(),
+        "flake = false;".into(),
+        r#"inputs.nixpkgs.follows = "nixpkgs";"#.into(),
+        github.into(),
+        format!(r#"{github} flake = false; inputs.nixpkgs.follows = "nixpkgs";"#),
+        format!(r#"{github} ref = "refs/pull/1/head"; dir = "flakes/library";"#),
+        format!(r#"{github} rev = "{rev}"; narHash = "{hash}";"#),
+        format!(r#"{github} host = "git.example.org"; ref = "release/v1";"#),
+        r#"type = "gitlab"; owner = "group%2Fsub"; repo = "original"; ref = "main";"#.into(),
+        format!(r#"type = "sourcehut"; owner = "~sample"; repo = "original"; rev = "{rev}";"#),
+        registry.into(),
+        format!(r#"{registry} ref = "nixos-26.05"; rev = "{rev}"; dir = "lib";"#),
+        git.into(),
+        format!(r#"{git} ref = "main"; rev = "{rev}"; dir = "lib"; narHash = "{hash}";"#),
+        format!(r#"{git} submodules = true; shallow = false; allRefs = true;"#),
+        file.into(),
+        format!(r#"{file} narHash = "{hash}"; flake = false;"#),
+        r#"type = "tarball"; url = "https://example.org/releases/active"; dir = "lib";"#.into(),
+    ] {
+        let child = with(&attributes);
+        assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{child}");
+    }
+    for attributes in [
+        format!(r#"{github} ref = "main"; rev = "{rev}";"#),
+        format!(r#"{github} ref = "a..b";"#),
+        format!(r#"{github} ref = "-x";"#),
+        format!(r#"{github} rev = "0123456789ab";"#),
+        format!(r#"{github} host = "bad host";"#),
+        format!(r#"{github} submodules = true;"#),
+        format!(r#"{github} url = "github:sample/original";"#),
+        format!(r#"{github} follows = "shared";"#),
+        format!(r#"{github} flake = 0;"#),
+        format!(r#"{github} inputs.nixpkgs.follows = "../nixpkgs";"#),
+        r#"type = "github"; owner = "sample";"#.into(),
+        r#"type = "github"; owner = "sample"; repo = 1;"#.into(),
+        r#"type = "github"; owner = "sample"; repo = (throw "computed");"#.into(),
+        r#"owner = "sample"; repo = "original";"#.into(),
+        r#"type = "indirect";"#.into(),
+        r#"type = "indirect"; id = "1x";"#.into(),
+        format!(r#"{registry} owner = "sample";"#),
+        r#"type = "git";"#.into(),
+        format!(r#"{git} submodules = "1";"#),
+        format!(r#"{git} ref = "a b";"#),
+        format!(r#"{git} owner = "sample";"#),
+        format!(r#"{file} ref = "main";"#),
+        // Nix accepts these. A child naming a host path or an unknown type
+        // stays refused.
+        r#"type = "path"; path = "/outside";"#.into(),
+        r#"type = "file"; url = "file:///outside";"#.into(),
+        r#"type = "other"; url = "https://example.org/original";"#.into(),
+    ] {
+        let child = with(&attributes);
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{child}"
+        );
+    }
+    // The same query forms as for a direct input, and one pin at most.
     for suffix in [
         "?ref=".into(),
         "?rev=".into(),
@@ -199,22 +274,6 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "git+https://github.com/sample/original?lfs=1",
         ),
         consumer.replace("github:sample/original", "path:/outside"),
-        consumer.replace(
-            "github:sample/original",
-            "https://flakehub.com/f/NixOS/nixpkgs/0.1?dir=x",
-        ),
-        consumer.replace(
-            "github:sample/original",
-            "https://flakehub.com/f/NixOS/nixpkgs/0.1/extra",
-        ),
-        consumer.replace(
-            "github:sample/original",
-            "https://flakehub.com/f/NixOS/../0.1",
-        ),
-        consumer.replace(
-            "github:sample/original",
-            "https://flakehub.com/NixOS/nixpkgs/0.1",
-        ),
         consumer.replace(
             "github:sample/original",
             "github:sample/original?dir=../library",

@@ -1,4 +1,5 @@
 mod direct;
+mod structured;
 
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
@@ -416,16 +417,28 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         Some(inputs) if replaced_overrides(inputs)? => true,
         Some(_) => return Ok(false),
     };
-    if declaration.len() != 1 + usize::from(original_flag) + usize::from(overrides) {
+    let attributes = declaration.len() - usize::from(original_flag) - usize::from(overrides);
+    // Nix needs no source here at all, as the parent supplies one.
+    if attributes == 0 {
+        return Ok(true);
+    }
+    if declaration.contains_key("type") {
+        return structured::valid(declaration);
+    }
+    if attributes != 1 {
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
     }
-    if let Some(locator) = url.strip_prefix("https://") {
-        return Ok(url.len() <= 4096
-            && (archive_locator(locator) || super::archives::flakehub_range(locator)));
+    // Nix downloads any HTTPS URL as a file or an archive.
+    let download = ["file+", "tarball+"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme))
+        .unwrap_or(url);
+    if download.starts_with("https://") {
+        return Ok(structured::downloadable(download));
     }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(false);
@@ -521,24 +534,6 @@ fn input_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         && !name.ends_with('.')
         && !name.contains("..")
-}
-
-fn archive_locator(locator: &str) -> bool {
-    let address = match locator.split_once('?') {
-        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
-        Some(_) => return false,
-        None => locator,
-    };
-    let Some((host, path)) = address.split_once('/') else {
-        return false;
-    };
-    super::fetch::hostname(host)
-        && subdirectory(path)
-        && [
-            ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
-        ]
-        .iter()
-        .any(|extension| path.ends_with(extension))
 }
 
 fn cache_hint(expr: &Expr) -> bool {
@@ -878,24 +873,7 @@ pub(super) fn github_ref(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{archive_locator, sourcehut_replaced_query};
-
-    #[test]
-    fn overwritten_https_archives_allow_only_simple_locators() {
-        assert!(archive_locator(
-            "example.org/archives/lib.tar.gz?dir=flakes/library"
-        ));
-        for locator in [
-            "user@example.org/lib.tar.gz",
-            "example.org/../lib.tar.gz",
-            "example.org/lib.tar.gz?dir=../library",
-            "example.org/lib.tar.gz?token=secret",
-            "example.org/lib.tar.gz#fragment",
-            "example.org/lib.git",
-        ] {
-            assert!(!archive_locator(locator), "{locator}");
-        }
-    }
+    use super::sourcehut_replaced_query;
 
     #[test]
     fn replaced_sourcehut_queries_validate_host_dir_and_pin() {
