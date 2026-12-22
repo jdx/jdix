@@ -6,7 +6,7 @@ use rustix::fs::{Mode, OFlags, open};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
@@ -98,6 +98,20 @@ impl Existing {
         mode: u32,
         expected: &[u8],
     ) -> io::Result<()> {
+        let mut compare = self.compare(input, path, mode, expected.len() as u64)?;
+        compare.write_all(expected)?;
+        compare.finish().map(drop)
+    }
+
+    /// Like [Self::file], comparing the bytes written to the result, `len`
+    /// in all.
+    pub(super) fn compare<'a>(
+        &self,
+        input: &Path,
+        path: &'a Path,
+        mode: u32,
+        len: u64,
+    ) -> io::Result<Compare<'a>> {
         let meta = self.linked_metadata(path)?;
         if meta.nlink() != 1 {
             let source = input.symlink_metadata()?;
@@ -105,27 +119,48 @@ impl Existing {
                 return Err(mismatch(path));
             }
         }
-        if !meta.is_file() || meta.mode() & 0o7777 != mode || meta.len() != expected.len() as u64 {
+        if !meta.is_file() || meta.mode() & 0o7777 != mode || meta.len() != len {
             return Err(mismatch(path));
         }
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        let mut file = File::from(open(path, flags, Mode::empty())?);
+        let file = File::from(open(path, flags, Mode::empty())?);
         let opened = file.metadata()?;
         if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
             return Err(mismatch(path));
         }
+        Ok(Compare { file, path })
+    }
+}
+
+/// An existing file being compared: writing bytes it does not hold fails.
+pub(super) struct Compare<'a> {
+    file: File,
+    path: &'a Path,
+}
+
+impl Write for Compare<'_> {
+    fn write(&mut self, expected: &[u8]) -> io::Result<usize> {
         let mut buffer = [0; 16 * 1024];
-        for chunk in expected.chunks(buffer.len()) {
-            let bytes = &mut buffer[..chunk.len()];
-            file.read_exact(bytes)?;
-            if chunk != bytes {
-                return Err(mismatch(path));
-            }
+        let len = expected.len().min(buffer.len());
+        self.file.read_exact(&mut buffer[..len])?;
+        if buffer[..len] != expected[..len] {
+            return Err(mismatch(self.path));
         }
-        if file.read(&mut buffer[..1])? != 0 {
-            return Err(mismatch(path));
-        }
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+impl Compare<'_> {
+    /// The file, once it holds nothing more.
+    pub(super) fn finish(mut self) -> io::Result<File> {
+        if self.file.read(&mut [0])? != 0 {
+            return Err(mismatch(self.path));
+        }
+        Ok(self.file)
     }
 }
 

@@ -413,57 +413,75 @@ impl CopyState {
         Ok(None)
     }
 
-    /// Rename the store directory in a file too large to read whole. Refuse
-    /// a Mach-O image, which would need the whole file to be signed again.
-    fn stream_store_file(
+    /// Relocate a file too large to read whole, holding only a chunk of it,
+    /// a table or an archive member at a time. A format whose strings only a
+    /// walk of the whole file delimits, or that needs signing again, is
+    /// refused if relocation would change it.
+    fn stream_file(
         &mut self,
         input: &Path,
         output: &Path,
         paths: &Paths,
         executable: bool,
+        terminfo: bool,
+        (mut reader, size): (io::Take<File>, u64),
     ) -> io::Result<Copied> {
-        let (mut reader, size) = open_file(input, u64::MAX)?;
+        use std::os::unix::fs::FileExt;
         // Enough to tell a universal file from a Java class, and to find
         // CPython bytecode, whose strings only the whole-file walk delimits.
-        let mut magic = [0; 17];
-        std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), &mut magic, 0)?;
-        let kind = if binary::is_macho(&magic) {
-            Some("Mach-O image")
-        } else if binary::python_bytecode(&magic) {
-            Some("CPython bytecode")
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            return Err(unsupported(format!(
-                "{kind} exceeds the {} MiB file limit",
-                input_limit() >> 20
-            )));
+        let mut head = [0; HEAD];
+        reader.get_ref().read_exact_at(&mut head, 0)?;
+        let limit = input_limit() >> 20;
+        let too_large =
+            |kind: &str| unsupported(format!("{kind} exceeds the {limit} MiB file limit"));
+        if binary::python_bytecode(&head) {
+            return Err(too_large("CPython bytecode"));
+        }
+        // Renaming the store directory refuses an image before it copies it.
+        if paths.renames_store() && binary::is_macho(&head) {
+            return Err(too_large("Mach-O image"));
         }
         // A dump's strings and instructions need the whole-file walk, which
         // reads zsh's tokens back as text and keeps instructions. The
         // stream sees only literal references, so look for tokenized ones.
-        let wordcode = binary::zsh::is_wordcode(&magic);
-        let too_large = || {
-            unsupported(format!(
-                "zsh wordcode with store references exceeds the {} MiB file limit",
-                input_limit() >> 20
-            ))
-        };
+        let wordcode = binary::zsh::is_wordcode(&head);
         if wordcode
             && binary::zsh::tokenized_reference(size, |at, buffer| {
-                std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
+                reader.get_ref().read_exact_at(buffer, at)
             })?
         {
-            return Err(too_large());
+            return Err(too_large("zsh wordcode with store references"));
         }
         // From the original bytes, which the rename could make look like one.
         let archive = binary::checksummed_archive(size, |at, buffer| {
-            std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
+            reader.get_ref().read_exact_at(buffer, at)
         })?;
-        let mut file = File::create_new(output)?;
+        if !paths.renames_store() && binary::is_archive(&head) {
+            binary::check_large_archive(reader.get_ref(), size, || {
+                paths::first_reference(size, |at, buffer| {
+                    reader.get_ref().read_exact_at(buffer, at)
+                })
+            })?;
+        }
         let mut hash = file_digest(executable);
-        let renamed = rename_stream(&mut reader, &mut file, &mut hash, paths)?;
+        let (renamed, file) = match &self.existing {
+            Some(existing) => {
+                let mode = sealed_mode(executable);
+                let mut compare = existing.compare(input, output, mode, size)?;
+                let renamed = rename_stream(&mut reader, &mut compare, &mut hash, paths)?;
+                (renamed, compare.finish()?)
+            }
+            None => {
+                let mut options = File::options();
+                let mut file = options
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(output)?;
+                let renamed = rename_stream(&mut reader, &mut file, &mut hash, paths)?;
+                (renamed, file)
+            }
+        };
         if renamed.len != size {
             return Err(invalid("file size changed during relocation"));
         }
@@ -472,7 +490,16 @@ impl CopyState {
                 return Err(binary::stale_archive(kind));
             }
             if wordcode {
-                return Err(too_large());
+                return Err(too_large("zsh wordcode with store references"));
+            }
+            if !paths.renames_store() {
+                if binary::is_macho(&head) {
+                    return Err(too_large("Mach-O image with store references"));
+                }
+                if terminfo && crate::terminfo::is_record(input, &head) {
+                    return Err(too_large("terminfo record with store references"));
+                }
+                binary::check_large(&file, size, &head, renamed.text)?;
             }
             // Its CRC-32s and its signature would have to be recorded again.
             // Only an unsigned archive that names the store just in its stub
@@ -488,15 +515,14 @@ impl CopyState {
             }
             binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
         }
-        file.set_permissions(Permissions::from_mode(if executable {
-            0o755
-        } else {
-            0o644
-        }))?;
-        #[cfg(target_os = "linux")]
-        self.writes.sync(file)?;
-        #[cfg(not(target_os = "linux"))]
-        self.sync_file(file)?;
+        if self.existing.is_none() {
+            let mode = if executable { 0o755 } else { 0o644 };
+            file.set_permissions(Permissions::from_mode(mode))?;
+            #[cfg(target_os = "linux")]
+            self.writes.sync(file)?;
+            #[cfg(not(target_os = "linux"))]
+            self.sync_file(file)?;
+        }
         Ok(Copied::Ready(hash.finalize().into()))
     }
 
@@ -570,6 +596,9 @@ pub(crate) fn flush_device(dir: &Path) -> io::Result<()> {
     {
         DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
         SEALED_UNFLUSHED.with(|n| n.set(0));
+        if SKIP_SYNC.with(|skip| skip.get()) {
+            return Ok(());
+        }
     }
     let dir = File::open(dir)?;
     Ok(rustix::io::retry_on_intr(|| {
@@ -1023,13 +1052,25 @@ fn copy_node(
         }
         let executable = meta.mode() & 0o111 != 0;
         let limit = input_limit();
-        if paths.renames_store() && state.existing.is_none() && meta.len() > limit {
+        if meta.len() > limit {
+            let most = match paths.renames_store() {
+                true => u64::MAX,
+                false => STREAM_LIMIT,
+            };
+            let opened = open_file(input, most)?;
             return state
-                .stream_store_file(input, output, paths, executable)
+                .stream_file(
+                    input,
+                    output,
+                    paths,
+                    executable,
+                    !executable && depth == 4,
+                    opened,
+                )
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
         }
-        // Scanning and validating the embedded binary tables needs the whole
-        // file. Avoid unbounded allocations for unexpectedly large artifacts.
+        // Every format's checks run on a file read whole. Avoid unbounded
+        // allocations for a larger one, whose checks fewer formats have.
         let mut data = read_file(input, limit)?;
         let terminfo = !executable && depth == 4 && crate::terminfo::candidate(input, &data);
         let sign = if terminfo && paths.renames_store() {
@@ -1342,10 +1383,15 @@ fn unlinked_metadata(root: &Path, path: &Path) -> io::Result<Option<fs::Metadata
     Ok(None)
 }
 
+/// The largest file to read whole. A larger one is streamed.
 pub(super) const INPUT_LIMIT: u64 = 512 << 20;
-// Allow headroom for per-page hashes, alignment and signature metadata.
-// The verifier has no pre-signing size, so use the same absolute bound
-// here and when reading the signed image for entitlement checks.
+/// The largest file to stream into a prefix. No file of a cached object is
+/// larger, since a NAR is at most this long. Memory does not depend on it.
+pub(super) const STREAM_LIMIT: u64 = 4 << 30;
+// The largest signed Mach-O image to read whole, with headroom for per-page
+// hashes, alignment and signature metadata. The entitlement checks have no
+// pre-signing size, so this bound is absolute.
+#[cfg(any(target_os = "macos", test))]
 pub(super) const FINAL_LIMIT: u64 = INPUT_LIMIT + (16 << 20);
 
 #[cfg(not(test))]
@@ -1362,6 +1408,26 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn input_limit() -> u64 {
     TEST_INPUT_LIMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SKIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` without making its copies durable. One syncfs or device flush
+/// writes out what every other process left unwritten, so a test of hundreds
+/// of copies could otherwise take minutes on a busy host.
+#[cfg(test)]
+pub(crate) fn without_sync<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SKIP_SYNC.with(|cell| cell.set(self.0));
+        }
+    }
+    let _reset = Reset(SKIP_SYNC.with(|cell| cell.replace(true)));
+    f()
 }
 
 #[cfg(test)]
@@ -1464,7 +1530,8 @@ fn same_file_contents(file: &mut File, data: &[u8]) -> io::Result<bool> {
 // Renaming the store directory decides each reference within its first
 // SHORTEST_REFERENCE bytes and changes only the directory, so chunks that
 // overlap by one byte less see every reference. A reference that reaches the
-// end of a chunk waits for the next one, so its whole name is checked.
+// end of a chunk waits for the next one, so its whole name is checked, or, in
+// a prefix, decides its alias.
 pub(crate) const CHUNK: usize = 1 << 20;
 // Long enough for every format [binary::count_renamed] recognizes.
 const HEAD: usize = 64;
@@ -1477,7 +1544,7 @@ pub(crate) struct Renamed {
     pub(crate) len: u64,
 }
 
-/// Rename the store directory in a stream of any length, hashing the output.
+/// Rewrite every store reference in a stream of any length, hashing the output.
 pub(crate) fn rename_stream(
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -1492,6 +1559,9 @@ pub(crate) fn rename_stream(
         head: Vec::new(),
         len: 0,
     };
+    // Where the last replaced reference ends in `buffer`. Its replacement is
+    // never read as a reference again.
+    let mut done = 0;
     loop {
         let start = buffer.len();
         buffer.resize(start + CHUNK, 0);
@@ -1502,9 +1572,19 @@ pub(crate) fn rename_stream(
         let settled = if last {
             buffer.len()
         } else {
-            paths.settled(&buffer)
+            // Never before what is already replaced.
+            paths.settled(&buffer).max(done)
         };
-        renamed.changed |= paths.rewrite(&mut buffer[..settled])?;
+        if buffer.len() - settled > paths::MAX_DANGLING_BYTES {
+            return Err(unsupported(format!(
+                "store reference over {} bytes long",
+                paths::MAX_DANGLING_BYTES
+            )));
+        }
+        if let Some(end) = paths.rewrite_from(&mut buffer[..settled], done)? {
+            renamed.changed = true;
+            done = end;
+        }
         if renamed.len == read as u64 {
             renamed.head = buffer[..buffer.len().min(HEAD)].to_vec();
         }
@@ -1527,6 +1607,7 @@ pub(crate) fn rename_stream(
         hash.update(&buffer[..emit]);
         writer.write_all(&buffer[..emit])?;
         buffer.drain(..emit);
+        done = done.saturating_sub(emit);
         if last {
             return Ok(renamed);
         }
@@ -1701,7 +1782,7 @@ fn copy_directory(
 
 /// Recompute the receipt digest without following links or transforming files.
 pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
-    digest_within(path, depth, FINAL_LIMIT)
+    digest_within(path, depth, STREAM_LIMIT)
 }
 
 /// [digest] with a different limit for each file.
@@ -1785,7 +1866,7 @@ fn signature_growth_is_bounded_separately_from_input_size() -> io::Result<()> {
     assert_eq!(open_file(path, FINAL_LIMIT)?.1, input + 1);
     file.as_file().set_len(FINAL_LIMIT)?;
     assert_eq!(open_file(path, FINAL_LIMIT)?.1, FINAL_LIMIT);
-    file.as_file().set_len(FINAL_LIMIT + 1)?;
+    file.as_file().set_len(STREAM_LIMIT + 1)?;
     assert_eq!(
         digest(path, 0).unwrap_err().kind(),
         io::ErrorKind::Unsupported
