@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 mod cargo_vendor;
 mod fetchpatch;
 mod go_proxy;
+mod npm_deps;
 mod pypi;
 use cargo_vendor::CargoVendorStaging;
 use fetchpatch::{FetchPatch, MAX_PATCH};
@@ -30,6 +31,7 @@ use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits};
+use npm_deps::NpmDeps;
 use pypi::PypiFetch;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
@@ -195,8 +197,29 @@ enum Kind {
     Inline(Vec<u8>),
     /// nixpkgs `rustPlatform.fetchCargoVendor` staging directory.
     CargoVendorStaging(CargoVendorStaging),
+    /// nixpkgs `fetchNpmDeps` npm cache directory.
+    NpmDeps(NpmDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
+}
+
+impl Kind {
+    /// The `src` a fetcher reads a lockfile from, if any.
+    fn src(&self) -> Option<&SourceInput> {
+        match self {
+            Kind::CargoVendorStaging(staging) => Some(&staging.src),
+            Kind::NpmDeps(deps) => Some(&deps.src),
+            _ => None,
+        }
+    }
+}
+
+/// A declared input (`Input::Source` or `Input::Output`) read natively as the
+/// `src` of a fetcher, with its store base name (`<hash>-<name>`).
+#[derive(Clone, Debug)]
+struct SourceInput {
+    input: Input,
+    name: String,
 }
 
 struct Recipe {
@@ -378,15 +401,11 @@ impl Download {
         }
     }
 
-    /// Declared `src` input and store base name of a `fetchCargoVendor`
-    /// staging derivation, if any.
-    pub(crate) fn cargo_vendor_src(&self) -> Option<(&Input, &str)> {
-        match &self.recipe.kind {
-            Kind::CargoVendorStaging(staging) => {
-                Some((&staging.src_input, staging.src_name.as_str()))
-            }
-            _ => None,
-        }
+    /// Declared input and store base name of the `src` a dependency fetcher
+    /// (`fetchCargoVendor`, `fetchNpmDeps`) reads its lockfile from, if any.
+    pub(crate) fn src(&self) -> Option<(&Input, &str)> {
+        let src = self.recipe.kind.src()?;
+        Some((&src.input, src.name.as_str()))
     }
 
     /// Whether it has a URL the transport may be asked for, once `mirror://`
@@ -447,10 +466,7 @@ impl Recipe {
     /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`,
     /// or the recipe produces its output locally without downloading.
     fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
-        if matches!(
-            self.kind,
-            Kind::Inline(_) | Kind::CargoVendorStaging(_) | Kind::Pypi(_)
-        ) {
+        if self.kind.src().is_some() || matches!(self.kind, Kind::Inline(_) | Kind::Pypi(_)) {
             return Ok(true);
         }
         let mirrors = match (&self.mirrors, list) {
@@ -584,7 +600,10 @@ impl Fixed {
                     } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
                         cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
-                        Err("unsupported fetcher without fetchurl's urls".into())
+                        npm_deps::recipe(&json, Some(attrs), method, &inputs, input_outputs)
+                            .unwrap_or_else(|| {
+                                Err("unsupported fetcher without fetchurl's urls".into())
+                            })
                     }
                 }
                 None => {
@@ -608,6 +627,7 @@ impl Fixed {
                             )
                         })
                         .or_else(|| inline_shell_file(&json, method, &inputs))
+                        .or_else(|| npm_deps::recipe(&json, None, method, &inputs, input_outputs))
                         .unwrap_or_else(|| {
                             Err("unsupported fetcher without structured fetchurl attributes".into())
                         })
@@ -625,7 +645,7 @@ impl Fixed {
     }
 
     /// The input and expected store base name this realization reads, if any
-    /// (either a mirrors list or a `fetchCargoVendor` staging `src`).
+    /// (either a mirrors list or the `src` of a dependency fetcher).
     pub(super) fn required_input(&self) -> Option<(&Input, &str)> {
         let recipe = self.recipe.as_ref().ok()?;
         if let Some(list) = recipe.mirrors.as_ref() {
@@ -634,16 +654,21 @@ impl Fixed {
             }
             return None;
         }
-        if let Kind::CargoVendorStaging(staging) = &recipe.kind {
-            return Some((&staging.src_input, staging.src_name.as_str()));
-        }
-        None
+        let src = recipe.kind.src()?;
+        Some((&src.input, src.name.as_str()))
     }
 
     /// Whether another ready recipe for the same output should be used
     /// instead: this one tries a single URL that a script only predicts.
     pub(super) fn fallback(&self) -> bool {
         self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
+    }
+
+    /// Whether it reads a lockfile from a `src` before it can download.
+    pub(super) fn reads_src(&self) -> bool {
+        self.recipe
+            .as_ref()
+            .is_ok_and(|recipe| recipe.kind.src().is_some())
     }
 
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
@@ -662,17 +687,14 @@ impl Fixed {
             // The closure planner can explicitly prefer an authorized recipe.
             return false;
         }
-        if let Kind::CargoVendorStaging(staging) = &recipe.kind {
-            let expected = format!("{STORE}{}", staging.src_name);
-            if inputs.bindings.get(&staging.src_input).map(String::as_str)
-                == Some(expected.as_str())
-            {
+        if let Some(src) = recipe.kind.src() {
+            let expected = format!("{STORE}{}", src.name);
+            if inputs.bindings.get(&src.input).map(String::as_str) == Some(expected.as_str()) {
                 return true;
             }
             return matches!(
-                &staging.src_input,
-                Input::Output { drv, output }
-                    if has_local_output(drv, output, &staging.src_name)
+                &src.input,
+                Input::Output { drv, output } if has_local_output(drv, output, &src.name)
             );
         }
         let list = match &recipe.mirrors {
@@ -821,9 +843,18 @@ impl Fixed {
             let object = self.write_inline(bytes, directory)?;
             return Ok((object, FixedSource::Download));
         }
-        if let Kind::CargoVendorStaging(staging) = &recipe.kind {
+        if recipe.kind.src().is_some() {
             let path = directory.join(&self.out);
-            cargo_vendor::realize(&self.drv, staging, pool, &path, &mut fetcher.upstream)?;
+            let upstream = &mut fetcher.upstream;
+            match &recipe.kind {
+                Kind::CargoVendorStaging(staging) => {
+                    cargo_vendor::realize(&self.drv, staging, pool, &path, upstream)?;
+                }
+                Kind::NpmDeps(deps) => {
+                    npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
+                _ => unreachable!("only dependency fetchers have a src"),
+            }
             crate::output::canonicalize(&path, 0)?;
             self.verify(&path)?;
             return Ok((
@@ -1079,8 +1110,8 @@ impl Fixed {
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
-            Kind::CargoVendorStaging(_) => {
-                unreachable!("cargo-vendor-staging outputs are handled in fill")
+            Kind::CargoVendorStaging(_) | Kind::NpmDeps(_) => {
+                unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
             Kind::GoModule(module) => {
@@ -1466,9 +1497,10 @@ fn is_fetchzip(script: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(FETCHZIP_TAIL))
         .is_some_and(|name| {
             !name.is_empty()
+                // The name is the end of the URL. GitLab archives have a query.
                 && name
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%?".contains(&b))
         })
 }
 
@@ -1913,6 +1945,64 @@ fn stdenv_script<'j>(json: &'j Json, suffix: &str, inputs: &BTreeSet<Input>) -> 
         && inputs.contains(&Input::Source(script.to_owned()))
         && wrapper.is_none_or(|name| inputs.contains(&Input::Source(name.to_owned()))))
     .then_some(script)
+}
+
+/// stdenv attributes that change what a dependency fetcher's `buildPhase` reads
+/// or what is left in `$out` after it.
+const STDENV_HOOKS: [&str; 25] = [
+    "srcs",
+    "sourceRoot",
+    "patches",
+    "preUnpack",
+    "unpackPhase",
+    "postUnpack",
+    "unpackCmd",
+    "prePatch",
+    "patchPhase",
+    "postPatch",
+    "preBuild",
+    "postBuild",
+    "preConfigure",
+    "configurePhase",
+    "postConfigure",
+    "preInstall",
+    "installPhase",
+    "postInstall",
+    "preFixup",
+    "fixupPhase",
+    "postFixup",
+    "prePhases",
+    "postPhases",
+    "phases",
+    "passAsFile",
+];
+
+/// The declared input whose store path is `src`: a source, or an output of an
+/// input derivation.
+fn source_input(
+    src: &str,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Option<SourceInput> {
+    let name = src
+        .strip_prefix(STORE)
+        .filter(|name| check_name(name).is_ok())?;
+    let source = Input::Source(name.to_owned());
+    let input = if inputs.contains(&source) {
+        source
+    } else {
+        inputs
+            .iter()
+            .find(|input| {
+                matches!(input, Input::Output { .. })
+                    && input_outputs.get(*input).map(String::as_str) == Some(name)
+            })
+            .cloned()?
+    };
+    Some(SourceInput {
+        input,
+        name: name.to_owned(),
+    })
 }
 
 /// Recognize nixpkgs' `fetchurl` before it used structured attributes, from

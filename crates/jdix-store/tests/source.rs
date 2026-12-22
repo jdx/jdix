@@ -1,5 +1,7 @@
 #[path = "source/copied_directory.rs"]
 mod copied_directory;
+#[path = "source/filtered.rs"]
+mod filtered;
 #[path = "source/inspection.rs"]
 mod inspection;
 
