@@ -539,12 +539,10 @@ fn too_large() -> io::Error {
 }
 
 impl Entries {
-    /// Count a name or a link target of the package, or fail if it is too long or
-    /// all of them are.
+    /// Count a name or a link target of the package, or fail if they are too long
+    /// together. The format has a limit for one name too, which [Self::write]
+    /// checks. A link target is an entry's contents.
     fn charge(&mut self, text: &str) -> io::Result<()> {
-        if text.len() > usize::from(u16::MAX) {
-            return Err(too_large());
-        }
         self.text += text.len();
         if self.text > MAX_NAMES {
             return Err(invalid("names in the archive exceed 32 MiB"));
@@ -704,6 +702,20 @@ mod tests {
         convert_names(&['a', 'b', 'c'].map(long)).unwrap();
         let error = convert_names(&['a', 'b', 'c', 'd', 'e'].map(long)).unwrap_err();
         assert_eq!(error.to_string(), "names in the archive exceed 32 MiB");
+    }
+
+    #[test]
+    fn limits_a_name_but_not_a_link_target_to_64_kib() {
+        let long = "d/".repeat(100) + &"n".repeat(1 << 16);
+        let target = pax("linkpath", &long);
+        let link: Raw<'_> = (b"package/link", b"777", b"", b'2', b"");
+        let size = convert_members(&[(b"pax", b"0", b"", b'x', &target), link]).unwrap();
+        assert!(size > long.len() as u64);
+
+        let name = pax("path", &format!("package/{long}"));
+        let file: Raw<'_> = (b"file", b"0", b"", b'0', b"");
+        let error = convert_members(&[(b"pax", b"0", b"", b'x', &name), file]).unwrap_err();
+        assert_eq!(error.to_string(), too_large().to_string());
     }
 
     #[test]
