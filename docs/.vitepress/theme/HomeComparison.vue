@@ -57,8 +57,8 @@
           </tr>
           <tr>
             <td>License &amp; implementation</td>
-            <td class="good">Clean-room MIT Rust (zero <code>unsafe</code>)</td>
-            <td class="good">Clean-room MIT Rust (zero <code>unsafe</code>)</td>
+            <td class="good">MIT-licensed Rust (zero <code>unsafe</code>)</td>
+            <td class="good">MIT-licensed Rust (zero <code>unsafe</code>)</td>
             <td>LGPL-2.1 C++</td>
           </tr>
         </tbody>
