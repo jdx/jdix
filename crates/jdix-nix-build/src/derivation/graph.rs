@@ -804,12 +804,15 @@ impl BuildGraph {
                     let path = self.leaves.get(key).unwrap_or_else(|| &built[key]);
                     (key.clone(), path.clone())
                 })
-                .collect();
+                .collect::<BTreeMap<_, _>>();
             let (outputs, source) = match &node.recipe {
                 Recipe::Fixed(fixed) => {
+                    // The pool may hold an object staged for another node, which
+                    // is not this one's input.
+                    let inputs = pool.only(bindings.values())?;
                     let (output, source) = fixed.realize(
                         &self.builds,
-                        &pool,
+                        &inputs,
                         fetcher.as_deref_mut(),
                         &mut cache.fixed,
                     )?;
