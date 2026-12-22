@@ -40,11 +40,13 @@ impl Placeholders {
 }
 
 /// The two files of structured attributes, by name in the build directory.
+/// `graphs` are the values of their reference graphs.
 pub(in crate::derivation) fn attribute_files(
     attrs: &Map<String, Value>,
     outputs: &BTreeMap<String, String>,
+    graphs: Map<String, Value>,
 ) -> Vec<(String, String)> {
-    let (json, sh) = structured::files(attrs, outputs);
+    let (json, sh) = structured::files(attrs, outputs, graphs);
     vec![
         (structured::JSON_FILE.into(), json),
         (structured::SH_FILE.into(), sh),
@@ -147,7 +149,7 @@ impl Variables {
         let mut found = Self::default();
         if let Some(attrs) = &drv.structured_attrs {
             // The builder sees the attributes only through the two files.
-            found.files = attribute_files(attrs, outputs);
+            found.files = attribute_files(attrs, outputs, Map::new());
             for (name, file) in [
                 ("NIX_ATTRS_JSON_FILE", structured::JSON_FILE),
                 ("NIX_ATTRS_SH_FILE", structured::SH_FILE),
