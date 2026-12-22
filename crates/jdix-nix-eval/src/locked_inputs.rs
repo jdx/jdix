@@ -248,7 +248,9 @@ fn resolve_available(raw: &wire::Lock, unavailable: &Unavailable) -> Result<Grap
             let copy = unhashed(node);
             match Source::parse(id, copy.as_ref().unwrap_or(node)) {
                 Err(err) if err.is_unsupported() => None,
-                source => Some(source?).filter(|_| copy.is_none()),
+                Err(err) => return Err(err),
+                // The stand-in hash only lets the source be checked.
+                Ok(source) => copy.is_none().then_some(source),
             }
         } else {
             Some(Source::parse(id, node)?)
