@@ -1461,6 +1461,63 @@ fn keeps_a_git_pin_whose_url_repeats_the_directory() {
     assert_ne!(old, new);
 }
 
+// Either record, both or neither can repeat the directory. Each entry that the
+// locker keeps must also pass the declaration check and evaluate.
+#[test]
+fn evaluates_every_kept_spelling_of_a_git_directory() {
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
+    use crate::{FlakeSources, LocalFlake, LockedFlakeBundle};
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+    let repo = GitRepo::new();
+    let rev = repo.commit(
+        &[("sub/flake.nix", b"{ outputs = { self }: { v = 7; }; }")],
+        1,
+    );
+    let url = format!("file://{}", repo.path().display());
+    for options in ["dir=sub".to_owned(), format!("rev={rev}&dir=sub")] {
+        let flake = format!(
+            r#"{{ inputs.d.url = "git+{url}?{options}"; outputs = {{ self, d }}: {{ v = d.v; }}; }}"#
+        );
+        let locked = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+        for records in [&[][..], &["original"], &["locked"], &["original", "locked"]] {
+            let mut lock = json(locked.lock());
+            for record in records {
+                lock["nodes"]["d"][*record]["url"] = format!("{url}?dir=sub").into();
+            }
+            let kept = FlakeLocker::new(&flake, Some(&lock.to_string()))
+                .resolve(offline)
+                .unwrap();
+            assert_eq!(json(kept.lock()), lock, "{records:?}");
+
+            let text = kept.lock();
+            let digest: [u8; 32] = Sha256::digest(text).into();
+            let fetched = FetchedSources::fetch_with(text, digest, &Disabled, offline).unwrap();
+            let archives = fetched.archives().unwrap();
+            let archives = archives.iter().map(|(k, v)| (k.clone(), &**v)).collect();
+            let root = [("flake.nix".to_owned(), flake.clone())].into();
+            FlakeSources::verify(text, digest, &archives)
+                .unwrap()
+                .check_declarations(&root, LockedFlakeBundle::digest(&root).unwrap())
+                .unwrap_or_else(|err| panic!("{options} {records:?}: {err}"));
+
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("flake.nix"), &flake).unwrap();
+            std::fs::write(dir.path().join("flake.lock"), text).unwrap();
+            let value = LocalFlake::snapshot(dir.path(), |_| true)
+                .unwrap()
+                .evaluate_attribute(
+                    &fetched,
+                    "x86_64-linux",
+                    AttributeRequest::new(Attribute::Fragment("v")),
+                    None,
+                )
+                .unwrap_or_else(|err| panic!("{options} {records:?}: {err}"))
+                .value;
+            assert_eq!(value.to_json().unwrap(), "7");
+        }
+    }
+}
+
 // The evaluator compares a declaration with its lock entry as written, so an
 // input that locks must also be one that it reads.
 #[test]
