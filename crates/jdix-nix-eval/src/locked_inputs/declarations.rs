@@ -857,25 +857,34 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
 }
 
 // A registry name, `ID`, `ID/REF`, `ID/REV` or `ID/REF/REV`. Only a replaced
-// input uses this. The name is never looked up and pins nothing, so any plain
-// branch name will do here, unlike in `github_ref`.
+// input uses this. The name is never looked up and pins nothing, so this takes
+// the refs that Nix 2.36 takes, unlike `github_ref`. Nix skips empty parts.
 fn registry_name(name: &str) -> bool {
-    let mut parts = name.splitn(3, '/');
-    let id = parts.next().unwrap_or_default();
-    id.starts_with(|c: char| c.is_ascii_alphabetic())
-        && id.len() <= 255
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && parts.next().is_none_or(|reference| {
-            reference.len() <= 255
-                && reference.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && component(reference)
-                && !reference.contains("..")
-                && !reference.ends_with('.')
-                && !reference.ends_with(".lock")
+    let commit = |part: &str| part.len() == 40 && part.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut parts = name.split('/').filter(|part| !part.is_empty());
+    !name.starts_with('/')
+        && parts.next().is_some_and(|id| {
+            id.starts_with(|c: char| c.is_ascii_alphabetic())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         })
-        && parts.next().is_none_or(revision)
+        && parts.next().is_none_or(registry_ref)
+        && parts.next().is_none_or(commit)
+        && parts.next().is_none()
+}
+
+// A branch, a tag or a commit without a slash, as Nix 2.36 takes them. Nix
+// also takes `^`, `[`, spaces and percent-encoding, which no real name needs.
+fn registry_ref(name: &str) -> bool {
+    !name.starts_with(['-', '.'])
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && name != "@"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.+@!$&(),;='\"<\\`".contains(&b))
 }
 
 // Dotted numbers are literal refs, never compared as versions, and so are
