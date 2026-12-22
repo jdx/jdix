@@ -362,7 +362,8 @@ that the link still exists and still points into the store.
 | `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
 | `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. A `narHash` query parameter is the pin. |
 | `nixpkgs` and other registry names | Only `nixpkgs`, built in as `github:NixOS/nixpkgs/nixpkgs-unstable`. jdix does not download the global registry. Any other name fails with `error: jdix does not support flake registry lookups yet: '<name>'`. |
-| `gitlab:`, `sourcehut:`, `hg+`, `file+`, `flake:` with a custom registry | Refused with the `does not support` error. |
+| `file:///dev/null`, `file:/dev/null`, with or without `file+` | A lock input declared with `flake = false`. It is always one empty file, and nothing opens the path. |
+| `gitlab:`, `sourcehut:`, `hg+`, any other local `file+` URL, `flake:` with a custom registry | Refused with the `does not support` error. |
 | `<ref>#<attr>`, `<ref>#<attr>^<outputs>` | Attribute paths with `^out,dev` and `^*` selectors. |
 | `/nix/store/<hash>-<name>` (an installable that is a store path) | Accepted by `build`, `path-info`, `shell` and `run` when the object is in jdix's store. |
 
@@ -419,7 +420,8 @@ Mapping, all inside `jdix-flake` (jdix only formats the result):
 1. Flake reference → snapshot: `LocalFlake::snapshot_at_with_gitlinks`, then
    `with_git_revision` or `with_dirty_git_revision`, with revision metadata read through
    gix as mise does.
-2. Inputs: `LocalFlake::fetch_with(cache, transport)`, with jdix's `SourceCache`.
+2. Inputs: `LocalFlake::substitute_paths` for locked nixpkgs store paths, then
+   `LocalFlake::fetch_with(cache, transport)`, both with jdix's `SourceCache`.
 3. Evaluation: `LocalFlake::resolve_installable_with_fetches(.., Installable::Package, ..)`,
    returning a `FlakeClosure`.
 4. Substitution: `ClosurePlan::substitute_recorded` against the configured substituters.

@@ -214,6 +214,14 @@ fn untrusted_manifests_are_ignored() {
     let format = crate::fingerprint::MAGIC.len();
     rewrite(&|bytes| bytes[format] ^= 1);
     fixture.full_then_fast();
+    // A build that counts other kinds of files, whose counts and dangling
+    // paths this one would read as something else.
+    let kind = original
+        .windows(8)
+        .position(|name| name == b"elf_file")
+        .unwrap();
+    rewrite(&|bytes| bytes[kind] ^= 1);
+    fixture.full_then_fast();
     // Another device for the prefix itself, the first recorded entry,
     // as after a restore from backup or a copy to another volume.
     let len = original.len();

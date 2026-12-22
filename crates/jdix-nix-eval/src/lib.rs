@@ -6,9 +6,10 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
-//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
+//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings, paths and lists.
 //! `builtins.lessThan` is the curried form of `<`.
-//! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
+//! Paths compare by the bytes of their absolute text, and never with strings.
+//! List comparison stops at the first unequal pair.
 //!
 //! Arithmetic uses checked signed 64-bit integers. Multiplication and division
 //! bind more tightly than addition and subtraction. Integer division truncates
@@ -20,7 +21,10 @@
 //! When planning a verified flake closure, `/. + text` can construct a
 //! lexical path from a plain absolute string of up to 512 bytes. This
 //! supports option validation with `dirOf`, `baseNameOf`, `isPath` and
-//! `toString`. The path cannot authorize imports, copies or reads.
+//! `toString`. The path cannot authorize imports, copies or reads. The
+//! exception is text that `toString` or `unsafeDiscardStringContext` returned
+//! for a verified source, or for a build output this evaluation has read.
+//! `/. + text` then names that source entry, and interpolation copies it.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -60,11 +64,12 @@
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded
 //! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
 //! trailing commas in inline tables are unsupported. Each document is limited
-//! to 64 KiB (512 KiB in the Nixpkgs archive profile, 1 MiB in the Nixpkgs
-//! closure profile) and 262,144 TOML tokens
-//! including whitespace and comments. Other limits include 24 nested
-//! delimiters, 32 unquoted dots along one nested path (including
-//! decimal points), 64 decoded levels including the root and the shared work budget.
+//! to 64 KiB and 262,144 TOML tokens including whitespace and comments. The
+//! Nixpkgs archive profile and the standard closure profile allow 512 KiB,
+//! and the Nixpkgs closure profile allows 2 MiB and 524,288 tokens. Other
+//! limits include 24 nested delimiters, 32 unquoted dots along one nested
+//! path (including decimal points), 64 decoded levels including the root and
+//! the shared work budget.
 //!
 //! `builtins.match` and `__match` match a whole string using literal bytes
 //! (a multibyte character such as `λ` matches byte by byte), escaped
@@ -118,6 +123,11 @@
 //! features. A lookup path such as `<nixpkgs>` parses, but no search path is
 //! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
 //! unsupported because Nix resolves them from files built into the evaluator.
+//! A lexical binding of `__sub`, `__mul`, `__div` or `__lessThan` replaces the
+//! operators it is behind, including unary minus and all four orderings, and
+//! `__findFile` replaces `<name>`. As in Nix, `with`, an importing file and
+//! builtins have no effect, and operands are passed unevaluated. Lookup
+//! paths under a binding of `__nixPath` alone are unsupported.
 //! `builtins.addErrorContext` preserves the primary error. Error traces
 //! are not rendered, so the context expression remains unevaluated.
 //! `builtins.trace` and `__trace` evaluate the message to its outer value and
@@ -496,6 +506,10 @@ impl CompatibilityTarget {
     /// no store hash. The string can have a context of plain paths, such as
     /// `"${dirOf (builtins.toFile "a" "")}/url"`, but not of derivation
     /// outputs. Strings for other store paths fail.
+    /// `builtins.scopedImport` takes the same archive paths as `import`, but not
+    /// `<nix/fetchurl.nix>`. Its set adds names over the globals for that file
+    /// alone, and each call evaluates the file again. Names such as `__sub` in the
+    /// set replace operators in the file, as a `let` around it would.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.
@@ -513,6 +527,9 @@ impl CompatibilityTarget {
     /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
     /// and one-based line and byte column. Expression-only bindings and fields
     /// without positions yield null. Internal derivation positions are unsupported.
+    /// The filename is plain text and cannot be opened here. In a flake
+    /// closure, the filename and strings that extend it or its `dirOf` can be
+    /// read within the source tree they name, like those from `toString ./x`.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
     ///

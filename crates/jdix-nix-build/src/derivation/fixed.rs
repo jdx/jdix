@@ -11,7 +11,7 @@ use base64::prelude::*;
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
-use jdix_store::source::{LargeSource, TarballLimits, nar_from_tarball};
+use jdix_store::source::{LargeSource, TarballLimits, nar_from_tarball, nar_from_zip};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
@@ -61,6 +61,7 @@ impl<'a> Upstream<'a> {
                 url,
                 headers: &[],
                 body: None,
+                final_url: None,
             }),
         }
     }
@@ -178,15 +179,16 @@ impl Hash {
 
 struct GitCheckout {
     rev: String,
-    fetch_submodules: bool,
+    checkout: crate::sources::Checkout,
 }
 
 /// What the fetcher's builder would do with the download.
 enum Kind {
     /// The download is the output, a regular file.
     File { executable: bool },
-    /// fetchzip: unpack a tarball and strip its lone top-level directory.
-    Unpack,
+    /// fetchzip: unpack a tarball, or a ZIP archive if its temporary name
+    /// ends in `.zip`, and strip its lone top-level directory.
+    Unpack { zip: bool },
     /// fetchpatch: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
@@ -595,8 +597,16 @@ impl Fixed {
                 Some(Attrs(attrs)) => {
                     if attrs.contains_key("urls") {
                         recipe(attrs, method, hash, &inputs, input_outputs, inline_mirrors)
-                    } else if is_fetchgit_builder(&json, attrs, &inputs) {
-                        fetchgit_recipe(&json, attrs, method, hash)
+                    } else if is_fetchgit_builder(
+                        &json,
+                        attrs.get("fetcher").and_then(Value::as_str),
+                        &inputs,
+                    ) {
+                        if json.env.len() == 1 {
+                            fetchgit_recipe(attrs, method, hash)
+                        } else {
+                            Err("custom fetchgit env is unsupported".into())
+                        }
                     } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
                         cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
@@ -616,6 +626,8 @@ impl Fixed {
                             zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
                         })
                         .or_else(|| pypi::recipe(&json, method, &inputs))
+                        // Before `fetchurl`, which takes any builder with `urls`.
+                        .or_else(|| unstructured_fetchgit(&json, method, hash, &inputs))
                         .or_else(|| {
                             unstructured_fetchurl(
                                 &json,
@@ -1049,7 +1061,7 @@ impl Fixed {
                 crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
-            Kind::Unpack => {
+            Kind::Unpack { zip } => {
                 let Hash::Sha256(_) = self.hash else {
                     unreachable!("recipe requires SHA-256 for unpacked outputs")
                 };
@@ -1069,7 +1081,8 @@ impl Fixed {
                     return Err(self.failed("download exceeds the archive limit"));
                 }
                 let sri = self.hash.sri();
-                let unpacked = nar_from_tarball(&archive, &sri, limits).map_err(|err| {
+                let unpack = if *zip { nar_from_zip } else { nar_from_tarball };
+                let unpacked = unpack(&archive, &sri, limits).map_err(|err| {
                     if err.kind() == io::ErrorKind::Unsupported {
                         Unsupported(format!("fixed-output derivation {}: {err}", self.drv))
                     } else {
@@ -1175,7 +1188,7 @@ impl Fixed {
             &mut |request| send(request),
             url,
             &git.rev,
-            git.fetch_submodules,
+            git.checkout,
             &sri,
             limits,
             &self.drv,
@@ -1709,7 +1722,11 @@ fn recipe(
         if !matches!(hash, Hash::Sha256(_)) {
             return Err("fetchzip with a non-SHA-256 hash is unsupported".into());
         }
-        Kind::Unpack
+        // As in nixpkgs' unpackFile, the name alone selects `unzip`.
+        let zip = post_fetch
+            .strip_suffix(FETCHZIP_TAIL)
+            .is_some_and(|head| head.ends_with(".zip"));
+        Kind::Unpack { zip }
     } else if !to_temp
         && !executable
         && method == Method::Flat
@@ -1748,6 +1765,13 @@ fn recipe(
     })
 }
 
+/// The `preFetch` of zon2nix. Git then reads attributes from its built-in empty
+/// tree instead of any `.gitattributes`, which leaves every file as committed.
+const FETCHGIT_WITHOUT_ATTRIBUTES: &str = "\
+export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+";
+
 /// Reviewed `pkgs/build-support/fetchgit/builder.sh` scripts of nixpkgs, by
 /// their store base names, which fix their contents.
 const FETCHGIT_BUILDERS: &[&str] = &[
@@ -1761,18 +1785,20 @@ const FETCHGIT_BUILDERS: &[&str] = &[
     "g9q326ika8akabxzml778da630a9vd2a-builder.sh",
     "qkmrvp7kijcp8ky6isxkmxxbbsljhxmg-builder.sh",
     "v7wqh83pzn39kjx6pdfixwyqlbmsqid3-builder.sh",
+    "q6s7g5chcr4pybil3qxxhmm4mrr70995-builder.sh",
+    "f16y4iaj8w3pnpbggcq7yc9bjq16rqpq-builder.sh",
+    "8jila4w19nb5sflkkzgh9qpva1d7wyhd-builder.sh",
+    "ydhgjgfz4g9absksiz11k9rlxclgilcn-builder.sh",
 ];
 
-fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSet<Input>) -> bool {
+fn is_fetchgit_builder(json: &Json, fetcher: Option<&str>, inputs: &BTreeSet<Input>) -> bool {
     let Some(script) = stdenv_script(json, "-builder.sh", inputs) else {
         return false;
     };
     if !FETCHGIT_BUILDERS.contains(&script) {
         return false;
     }
-    attrs
-        .get("fetcher")
-        .and_then(Value::as_str)
+    fetcher
         .and_then(|fetcher| fetcher.strip_prefix(STORE))
         .is_some_and(|name| {
             name.ends_with("-nix-prefetch-git")
@@ -1781,10 +1807,52 @@ fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSe
         })
 }
 
-/// Recognize nixpkgs' structured `fetchgit` derivations. Anything that would
-/// alter the tree or depend on unpinned repository state fails closed.
-fn fetchgit_recipe(
+/// Recognize nixpkgs' `fetchgit` before it used structured attributes, from
+/// its environment. A flag is `1` or empty, and an unset option is empty.
+fn unstructured_fetchgit(
     json: &Json,
+    method: Method,
+    hash: Hash,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    let env = &json.env;
+    if !is_fetchgit_builder(json, env.get("fetcher").map(String::as_str), inputs) {
+        return None;
+    }
+    Some((|| {
+        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
+            return Err("passAsFile is unsupported".into());
+        }
+        // Git reads its own settings from the environment. nixpkgs sets only
+        // the certificate file.
+        if env
+            .keys()
+            .any(|key| key.starts_with("GIT_") && key != "GIT_SSL_CAINFO")
+        {
+            return Err("custom fetchgit env is unsupported".into());
+        }
+        let mut attrs = Map::new();
+        for (key, value) in env {
+            let value = match key.as_str() {
+                "leaveDotGit" | "deepClone" | "fetchLFS" | "fetchTags" | "nonConeMode"
+                | "fetchSubmodules" => Value::Bool(match value.as_str() {
+                    "" => false,
+                    "1" => true,
+                    _ => return Err(format!("{key} is not a boolean")),
+                }),
+                // The structured form's own variables, not a setting here.
+                "env" => return Err("custom fetchgit env is unsupported".into()),
+                _ => Value::from(value.as_str()),
+            };
+            attrs.insert(key.clone(), value);
+        }
+        fetchgit_recipe(&attrs, method, hash)
+    })())
+}
+
+/// Read the settings of nixpkgs' `fetchgit`. Anything that would alter the
+/// tree or depend on unpinned repository state fails closed.
+fn fetchgit_recipe(
     attrs: &Map<String, Value>,
     method: Method,
     hash: Hash,
@@ -1861,9 +1929,11 @@ fn fetchgit_recipe(
     if !string("branchName")?.is_empty() || !string("NIX_PREFETCH_GIT_BRANCH_NAME")?.is_empty() {
         return Err("branchName is unsupported".into());
     }
-    if !string("preFetch")?.is_empty() {
-        return Err("preFetch is unsupported".into());
-    }
+    let attributes = match string("preFetch")? {
+        "" => true,
+        FETCHGIT_WITHOUT_ATTRIBUTES if !fetch_submodules => false,
+        _ => return Err("preFetch is unsupported".into()),
+    };
     if !string("postFetch")?.is_empty() {
         return Err("postFetch is unsupported".into());
     }
@@ -1892,15 +1962,15 @@ fn fetchgit_recipe(
         }
         Some(_) => return Err("env is not an attribute set".into()),
     }
-    if json.env.len() != 1 {
-        return Err("custom fetchgit env is unsupported".into());
-    }
     Ok(Recipe {
         urls: vec![url.to_owned()],
         mirrors: None,
         kind: Kind::Git(GitCheckout {
             rev: rev.to_owned(),
-            fetch_submodules,
+            checkout: crate::sources::Checkout {
+                submodules: fetch_submodules,
+                attributes,
+            },
         }),
         fallback: false,
     })

@@ -201,6 +201,19 @@ fn program(path: &str) -> Vec<u8> {
     )
 }
 
+/// A program linked with `-use-runtime`, whose first line is partly in a
+/// section of its own.
+fn chosen_runtime(path: &str) -> Vec<u8> {
+    bytecode(
+        "#!",
+        &[
+            (b"RNTM", format!("{path}/bin/ocamlrun\n").into_bytes()),
+            (b"CODE", vec![0x54, 0, 0, 0]),
+            (b"DATA", tree(path).marshal()),
+        ],
+    )
+}
+
 fn launch_info(path: &str) -> Vec<u8> {
     let mut bytes = format!("sh\n{path}/bin\0\n").into_bytes();
     bytes.extend(support::elf(
@@ -240,6 +253,7 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("a.cmo", library(b'O', &units[1..2], path)),
         ("a.cma", library(b'A', &units, path)),
         ("a.byte", program(path)),
+        ("runtime.byte", chosen_runtime(path)),
         ("runtime-launch-info", launch_info(path)),
         (
             "darwin/runtime-launch-info",
@@ -311,6 +325,11 @@ fn leaves_compiled_ocaml_files_without_references_unchanged() {
     }
 }
 
+/// Long enough for a reference, with only the start of one at its end.
+fn split_store_path() -> String {
+    format!("xx/nix/store/{}", "a".repeat(32))
+}
+
 #[test]
 fn refuses_references_outside_strings() {
     let (store, _) = fixture();
@@ -338,8 +357,22 @@ fn refuses_references_outside_strings() {
             "#!/bin/ocamlrun\n",
             &[(b"XTRA", tree(&store.store_path).marshal())],
         ),
+        // Only the first section can be part of the first line.
+        bytecode(
+            "#!/bin/ocamlrun\n",
+            &[
+                (b"CODE", vec![]),
+                (b"RNTM", format!("{}\n", store.store_path).into_bytes()),
+            ],
+        ),
         // Not the single digest that ends a `.cmx`.
         object(b'Y', &[plain(), digest]),
+        // The length of the next string, `-`, completes a reference that no
+        // string holds.
+        object(
+            b'T',
+            &[Block(vec![s(split_store_path()), s("x".repeat(13))]).marshal()],
+        ),
     ] {
         let kind = refused(&bytes).kind();
         assert!(matches!(
@@ -352,6 +385,7 @@ fn refuses_references_outside_strings() {
 #[test]
 fn refuses_compiled_ocaml_files_of_another_layout() {
     let (store, _) = fixture();
+    let path = &store.store_path;
     let value = || tree(&store.store_path).marshal();
     // Compressed, and too large for the short header.
     let other_header = |last| {
@@ -411,6 +445,17 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
         (
             "debugging data without a count",
             bytecode("#!/bin/ocamlrun\n", &[(b"DBUG", value())]),
+        ),
+        (
+            "first line without an end",
+            bytecode(
+                "#!",
+                &[(b"RNTM", format!("{path}/bin/ocamlrun").into_bytes())],
+            ),
+        ),
+        (
+            "binary first line",
+            bytecode("#!", &[(b"RNTM", format!("{path}\0\x01\n").into_bytes())]),
         ),
         (
             "binary header",
@@ -558,6 +603,43 @@ fn values_end_where_their_header_says() {
     assert_eq!(refused(&debug).kind(), ErrorKind::Unsupported);
 }
 
+/// Files that are mostly table, whose entries are smaller than what is known
+/// about each of them.
+fn files_with_large_tables(count: usize, path: &str) -> [Vec<u8>; 2] {
+    let mut sections = vec![(b"NONE", vec![]); count];
+    sections.push((b"DATA", tree(path).marshal()));
+    let units = vec![(vec![], vec![]); count];
+    [
+        bytecode(&format!("#!{path}/bin/ocamlrun\n"), &sections),
+        library(b'A', &units, path),
+    ]
+}
+
+#[test]
+fn relocates_files_with_large_tables() {
+    let (store, paths) = fixture();
+    let relocated = paths.by_source[&store.store_path].to_str().unwrap();
+    let expected = files_with_large_tables(1_000, relocated);
+    for (mut bytes, expected) in files_with_large_tables(1_000, &store.store_path)
+        .into_iter()
+        .zip(expected)
+    {
+        binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+        assert!(bytes == expected);
+    }
+}
+
+#[test]
+fn relocates_the_program_of_a_launcher_like_a_file_of_its_own() {
+    let (store, paths) = fixture();
+    let mut launcher = launch_info(&store.store_path);
+    let start = launcher.windows(4).position(|w| w == b"\x7fELF").unwrap();
+    let mut program = launcher[start..].to_vec();
+    binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
+    binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
+    assert_eq!(launcher[start..], program);
+}
+
 #[test]
 fn restores_the_file_when_a_rewrite_fails() {
     let (store, _) = fixture();
@@ -585,7 +667,7 @@ fn refuses_every_truncated_compiled_ocaml_file() {
     let (store, _) = fixture();
     for (name, bytes) in files(&store.store_path) {
         // A program loses its magic, and a launcher only the end of its program.
-        if name == "a.byte" || name.ends_with("runtime-launch-info") {
+        if name.ends_with(".byte") || name.ends_with("runtime-launch-info") {
             continue;
         }
         let first = memchr::memmem::find(&bytes, store.store_path.as_bytes()).unwrap();
@@ -647,7 +729,7 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
         binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
         assert!(bytes == expected, "{name}");
         // Files without a leading magic are changed uncounted.
-        let counted = name != "a.byte" && !name.ends_with("runtime-launch-info");
+        let counted = !name.ends_with(".byte") && !name.ends_with("runtime-launch-info");
         assert_eq!(report.ocaml_files_changed, usize::from(counted), "{name}");
     }
 }
@@ -655,7 +737,7 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
 proptest! {
     #[test]
     fn fuzz_damaged_compiled_ocaml_files_never_panic_or_resize(
-        file in 0..10usize,
+        file in 0..11usize,
         damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
     ) {
         let (store, paths) = fixture();

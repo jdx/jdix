@@ -174,8 +174,22 @@ pub(crate) fn proxy_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// HTTPS only, no credentials, redirects only to HTTPS.
 fn curl(request: &Request<'_>) -> io::Result<Response> {
+    curl_url(
+        request.url,
+        request.headers,
+        request.body,
+        request.final_url,
+    )
+}
+
+/// HTTPS only, no credentials, redirects only to HTTPS.
+fn curl_url(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    final_url: Option<&std::sync::OnceLock<String>>,
+) -> io::Result<Response> {
     let mut cmd = Command::new("curl");
     cmd.args([
         // First, so no .curlrc is read.
@@ -196,28 +210,71 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         // Decode any Content-Encoding while streaming, as the contract asks.
         "--compressed",
     ]);
-    for (name, value) in request.headers {
+    for (name, value) in headers {
         cmd.arg("-H").arg(format!("{name}: {value}"));
     }
-    if request.body.is_some() {
+    if body.is_some() {
         cmd.args(["--data-binary", "@-"]);
     }
-    cmd.arg("--").arg(request.url);
+    if final_url.is_some() {
+        cmd.args(["-w", "%{stderr}%{url_effective}"]);
+        cmd.stderr(Stdio::piped());
+    }
+    cmd.arg("--").arg(url);
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .envs(proxy_env());
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
-    if let Some(body) = request.body {
+    if let Some(body) = body {
         stdin.write_all(body)?;
     }
     drop(stdin);
+    // Only Git's small capability advertisement asks for the final URL.
+    if let Some(final_url) = final_url {
+        // Git's fetcher reads at most 1 MiB of it. curl reports the URL only
+        // once it is done, so the body has to be buffered here.
+        const LIMIT: u64 = 1 << 20;
+        let mut body = Vec::new();
+        let stdout = child.stdout.take().expect("piped");
+        let mut errors = child.stderr.take().expect("piped");
+        // curl writes the URL before it closes stdout, so a long one would
+        // block it if nobody read stderr meanwhile.
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            errors.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let read = stdout.take(LIMIT + 1).read_to_end(&mut body);
+        if read.is_err() || body.len() as u64 > LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr.join();
+            read?;
+            return Err(io::Error::other(format!(
+                "curl {}: response exceeds {LIMIT} bytes",
+                url
+            )));
+        }
+        let status = child.wait()?;
+        let stderr = stderr
+            .join()
+            .map_err(|_| io::Error::other("reading curl's messages panicked"))??;
+        let stderr = String::from_utf8_lossy(&stderr);
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "curl {} failed: {status}: {stderr}",
+                url
+            )));
+        }
+        let _ = final_url.set(stderr.into_owned());
+        return Ok(Box::new(io::Cursor::new(body)));
+    }
     let stdout = child.stdout.take().expect("piped");
     Ok(Box::new(Curl {
         child,
         stdout,
-        url: request.url.to_owned(),
+        url: url.to_owned(),
     }))
 }
 
@@ -230,7 +287,8 @@ pub(crate) fn offline(request: &Request<'_>) -> io::Result<Response> {
 
 /// Snapshot a clean shallow Git checkout as Nix's `git+file` fetcher sees it:
 /// tracked files only, gitlinks as empty directories, no `.git`. `tracked`
-/// is `git ls-files -s -z` output. A shallow clone has no `revCount`.
+/// is `git ls-files -s -z --recurse-submodules` output. A shallow clone has no
+/// `revCount`.
 fn snapshot(
     project: &Path,
     tracked: &Path,
@@ -241,13 +299,25 @@ fn snapshot(
     let root =
         LocalFlake::snapshot_at_with_gitlinks(project, "", |p| include.contains(p), &gitlinks)?;
     let last_modified = last_modified.parse().expect("lastModified");
-    Ok(root
-        .with_git_revision(rev, last_modified, None)?
-        .with_closure_profile(ClosureProfile::Nixpkgs))
+    let root = root.with_closure_profile(ClosureProfile::Nixpkgs);
+    if gitlinks.is_empty() && root.requests_submodules().unwrap_or(false) {
+        // prepare.sh checked out the pinned commits without conversions, and
+        // run.py compares this hash with the one that Nix finds for the same
+        // project.
+        let hash = root.nar_hash().to_owned();
+        return root.with_git_submodules(rev, last_modified, None, &hash);
+    }
+    root.with_git_revision(rev, last_modified, None)
+}
+
+/// Whether prepare.sh has to check out the project's submodules. An option
+/// that jdix does not support is reported by the steps that evaluate.
+fn requests_submodules(args: &[String]) -> Value {
+    json!(git_snapshot(args).is_ok_and(|root| root.requests_submodules().unwrap_or(false)))
 }
 
 /// The tracked paths with their parents, and the gitlinks, from
-/// `git ls-files -s -z` output.
+/// `git ls-files -s -z --recurse-submodules` output.
 fn selection(tracked: &Path) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let listing = fs::read(tracked)?;
     let mut include = BTreeSet::new();
@@ -323,6 +393,8 @@ fn activate(args: &[String]) -> Value {
             include: &mut includes,
             gitlinks: &gitlinks,
             git: Some(&revision),
+            archive: false,
+            last_modified: None,
         },
     );
     let check_us = start.elapsed().as_micros();
@@ -364,7 +436,8 @@ fn activate(args: &[String]) -> Value {
     let inputs_us = start.elapsed().as_micros() - check_us - snapshot_us;
     let eval_start = Instant::now();
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), offline);
-    let resolved = match root.resolve_installable_traced(&inputs, system, selected, Some(&fetches)) {
+    let resolved = match root.resolve_installable_traced(&inputs, system, selected, Some(&fetches))
+    {
         Ok(resolved) => resolved,
         Err(err) => return error_json("eval", &err),
     };
@@ -616,6 +689,13 @@ fn fetch(args: &[String]) -> Value {
         Ok(root) => root,
         Err(err) => return error_json("snapshot", &err),
     };
+    // As the CLI does with its default substituter and key.
+    let substituted = root.substitute_paths(&cache, &jdix_store::Client::default(), |key| {
+        curl_url(&format!("{}{key}", realize::CACHE), &[], None, None)
+    });
+    if let Err(err) = substituted {
+        return error_json("fetch", &err);
+    }
     match root.fetch_with(&cache, curl) {
         Ok(inputs) => json!({
             "status": "ok",
@@ -650,6 +730,7 @@ fn main() {
         "eval" => eval(rest),
         "activate" => activate(rest),
         "root-nar" => root_nar(rest),
+        "requests-submodules" => requests_submodules(rest),
         "realize" => realize::realize(rest),
         "develop" => develop::develop(rest),
         "develop-local" => develop_local::develop(rest),

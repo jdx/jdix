@@ -1,4 +1,4 @@
-use super::declarations::{check_inputs, direct_urls};
+use super::declarations::{Declaring, check_inputs, direct_urls};
 use super::{Error, Graph, Source, at_node, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,7 +77,7 @@ impl<'a> Prepared<'a> {
     ) -> Result<Self, Error> {
         let raw = wire::parse(lock)?;
         let graph = resolve_lock(&raw)?;
-        if inputs.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+        if inputs.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(Error::SourceSet);
         }
         let urls = direct_urls(&raw, &graph)?;
@@ -104,7 +104,7 @@ impl<'a> Prepared<'a> {
             &raw,
             &urls,
             prepared.graph.nodes.len(),
-            false,
+            RootTree::Git { submodules: false },
             overridden_inputs,
             |id| {
                 prepared
@@ -117,6 +117,17 @@ impl<'a> Prepared<'a> {
     }
 }
 
+/// How the root's source was made, which decides what `inputs.self` options
+/// of the root flake mean.
+#[derive(Clone, Copy)]
+pub(crate) enum RootTree {
+    /// A Git tree, with or without the files of its submodules.
+    Git { submodules: bool },
+    /// An archive or a plain directory. Nix ignores the options there.
+    #[cfg(feature = "verified-sources")]
+    Archive,
+}
+
 /// Check each flake's declarations against a lock whose nodes are bound to
 /// archive trees. `trees` maps every lock label to its tree and the path
 /// of its `flake.nix` inside that tree. Report each ignored setting once.
@@ -125,7 +136,7 @@ pub(crate) fn check_archives(
     lock: &str,
     bundle: &Bundle<'_>,
     trees: &BTreeMap<String, (TreeId, String)>,
-    submodules: bool,
+    tree: RootTree,
     overridden_inputs: &[String],
 ) -> Result<Vec<&'static str>, Error> {
     let raw = wire::parse(lock)?;
@@ -135,7 +146,7 @@ pub(crate) fn check_archives(
         &raw,
         &urls,
         graph.nodes.len(),
-        submodules,
+        tree,
         overridden_inputs,
         |id| {
             let (tree, path) = &trees[id];
@@ -144,17 +155,37 @@ pub(crate) fn check_archives(
     )
 }
 
+// A command-line override has no declaring flake, and Nix makes its path
+// absolute. A relative node there would skip the check against flake.nix.
+fn check_overridden_paths(raw: &wire::Lock, overridden_inputs: &[String]) -> Result<(), Error> {
+    for spec in overridden_inputs {
+        let mut label = &raw.root;
+        let mut names = spec.split('/').peekable();
+        while let Some(name) = names.next() {
+            let Some(wire::Input::Direct(next)) = raw.nodes[label].inputs.get(name) else {
+                break;
+            };
+            if names.peek().is_none() && raw.nodes[next].parent.is_some() {
+                return Err(Error::DeclarationMismatch(spec.clone()));
+            }
+            label = next;
+        }
+    }
+    Ok(())
+}
+
 fn check_declarations<'e>(
     raw: &wire::Lock,
     urls: &BTreeMap<&str, String>,
     nodes: usize,
-    submodules: bool,
+    tree: RootTree,
     overridden_inputs: &[String],
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
 ) -> Result<Vec<&'static str>, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
     // along its unique declaration path, never along an alias. Carry
     // input names, not labels, to compare root-relative lock paths.
+    check_overridden_paths(raw, overridden_inputs)?;
     let root_overridden: BTreeSet<String> = overridden_inputs
         .iter()
         .filter(|path| !path.contains('/'))
@@ -179,17 +210,28 @@ fn check_declarations<'e>(
             expr,
             raw,
             urls,
-            id,
-            &prefix,
+            Declaring {
+                id,
+                prefix: &prefix,
+            },
             &overridden_by_node,
             &mut ignored,
         )
         .map_err(|e| at_node(id, e))?;
-        if checked
-            .submodules
-            .is_some_and(|requested| requested != submodules)
-        {
-            return Err(Error::DeclarationMismatch("self.submodules".into()));
+        if let RootTree::Git { submodules } = tree {
+            let options = checked.root_options;
+            if options.lfs == Some(true) {
+                return Err(Error::Flake(crate::Error::Unsupported(
+                    "inputs.self.lfs = true, which needs files from Git LFS",
+                )));
+            }
+            match options.submodules {
+                Some(true) if !submodules => return Err(Error::MissingSubmodules),
+                Some(false) if submodules => {
+                    return Err(Error::DeclarationMismatch("self.submodules".into()));
+                }
+                _ => {}
+            }
         }
         for (target_id, deps) in checked.overrides {
             overridden_by_node

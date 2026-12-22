@@ -40,7 +40,7 @@ impl<'a> Eval<'a> {
     // alias. Set updates and listToAttrs preserve IDs, mapAttrs creates new ones.
     pub(super) fn note_position(&mut self, pos: &'a Option<Position>) -> Result<()> {
         if let Some(pos) = pos {
-            debug_assert!(!pos.file.is_empty());
+            debug_assert!(!pos.file.name.is_empty());
             self.charge(32)?;
             self.positions.push(self.heap.len(), Some(pos));
         }
@@ -89,10 +89,18 @@ impl<'a> Eval<'a> {
     pub(super) fn position_value(&mut self, pos: &Position) -> Result<Head<'a>> {
         use std::rc::Rc;
 
-        // A logical filename is plain text, without source path authority.
-        self.charge(3 * 128 + 2 * pos.file.len())?;
-        let file = pos.file.clone();
-        let file_id = self.push(Thunk::Done(Head::String(file.clone().into())));
+        // A logical filename is plain text without context. In a flake
+        // closure it can still be read, like `toString` of the same file:
+        // nixpkgs' gradle.fetchDeps reads "${dirOf meta.position}/deps.json".
+        self.charge(3 * 128 + 2 * pos.file.name.len())?;
+        let file = pos.file.name.clone();
+        #[cfg_attr(not(feature = "verified-sources"), allow(unused_mut))]
+        let mut name = super::Plain::from(file.clone());
+        #[cfg(feature = "verified-sources")]
+        if self.identities.records.is_some() {
+            name.origin = pos.file.issued.clone();
+        }
+        let file_id = self.push(Thunk::Done(Head::String(name)));
         // A file of the root flake is named by the root's store path. Record
         // that only if code forces the name: nixpkgs' mkDerivation takes
         // every package's position but rarely reads it.
@@ -133,7 +141,11 @@ impl<'a> Eval<'a> {
 fn positions_distinguish_missing_internal_and_parsed_fields_across_blocks() {
     let mut positions = Positions::default();
     let sources = [1, 2, 3].map(|line| Position {
-        file: "file.nix".into(),
+        file: std::rc::Rc::new(crate::parse::File {
+            name: "file.nix".into(),
+            #[cfg(feature = "verified-sources")]
+            issued: None,
+        }),
         line,
         column: 2,
     });

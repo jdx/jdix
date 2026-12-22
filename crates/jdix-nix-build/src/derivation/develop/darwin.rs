@@ -19,6 +19,24 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// Before a command, end `PATH` with the directory of the shell's own Bash
+/// when it holds an `sh` program, as nixpkgs' Bash does, so `sh` is found in
+/// a shell without a stdenv. The directory is an input the sandbox already
+/// allows. The host's `/bin/sh` stays out of reach. A `PATH` that setup made
+/// readonly stays as it is. The directory cannot contain a colon, which
+/// `PATH` would split, because relocation refuses such a prefix.
+const OWN_SH: &str = r#"
+if [[ -f $mise_dev_shell/sh && -x $mise_dev_shell/sh ]] && (PATH=${PATH-}) 2>/dev/null; then
+    export PATH="${PATH:+$PATH:}$mise_dev_shell" || exit 125
+fi
+"#;
+
+/// The directory for [OWN_SH], kept before setup runs. Setup can unset or
+/// change `BASH`, but not a readonly variable.
+const KEEP_SHELL: &str = r#"
+readonly mise_dev_shell="${BASH%/*}"
+"#;
+
 impl DevShellPlan {
     /// Relocate the verified inputs into a fresh short directory under
     /// `scratch` and run an explicit command under macOS Seatbelt. Pass a
@@ -244,7 +262,8 @@ impl DevShellPlan {
         }
         match argv {
             Some(argv) => {
-                self.launch_relocated(("", super::EXEC), false, scratch, argv, snapshot, source)
+                let tail = format!("{OWN_SH}{}", super::EXEC);
+                self.launch_relocated((KEEP_SHELL, &tail), false, scratch, argv, snapshot, source)
             }
             None => self.launch_relocated(
                 (environment::KEEP_STDOUT, environment::CAPTURE),
@@ -467,8 +486,89 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
     assert!(!directory.exists());
 }
 
+/// Remove the scratch directory of a command that has ended. What the shell
+/// left running may still add files, such as the telemetry process that `go`
+/// starts in its own session: macOS has no PID namespace to end it with the
+/// command. Give it a moment to finish.
+fn remove_after_command(directory: &Path) -> std::io::Result<()> {
+    remove_until_gone(directory, || remove_tree(directory))
+}
+
+/// Call `remove` until `directory` is gone. A process that deletes its own
+/// file at the same time can end a removal early without an error, so success
+/// alone does not show that.
+fn remove_until_gone(
+    directory: &Path,
+    mut remove: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+    for attempt in 0..=20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match remove() {
+            Err(e) if e.kind() == DirectoryNotEmpty => continue,
+            result => result?,
+        }
+        match fs::symlink_metadata(directory) {
+            Ok(_) => {}
+            Err(e) if e.kind() == NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(DirectoryNotEmpty.into())
+}
+
+#[test]
+fn cleanup_that_leaves_the_directory_is_repeated_or_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("d");
+    fs::create_dir(&directory).unwrap();
+    let mut calls = 0;
+    remove_until_gone(&directory, || {
+        calls += 1;
+        match calls {
+            1 => Ok(()),
+            _ => remove_tree(&directory),
+        }
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+
+    fs::create_dir(&directory).unwrap();
+    let error = remove_until_gone(&directory, || Ok(())).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+}
+
+#[test]
+fn cleanup_waits_for_a_process_that_still_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("d");
+    fs::create_dir(&directory).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let directory = directory.clone();
+            std::thread::spawn(move || {
+                let mut files = 0;
+                while std::time::Instant::now() < end
+                    && fs::write(directory.join(format!("{writer}-{files}")), "").is_ok()
+                {
+                    files += 1;
+                }
+            })
+        })
+        .collect();
+    let removed = remove_after_command(&directory);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    removed.unwrap();
+    assert!(!directory.exists());
+}
+
 fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {
-    if let Err(source) = remove_tree(&directory) {
+    if let Err(source) = remove_after_command(&directory) {
         return Err(BuildError::DevShellCleanup(Box::new(
             crate::DevShellCleanup {
                 directory,

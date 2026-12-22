@@ -5,6 +5,8 @@ mod number;
 mod validate;
 pub(crate) use validate::validate;
 mod position;
+#[cfg(test)]
+pub(crate) use position::File;
 pub(crate) use position::Position;
 mod strings;
 pub(crate) use strings::canonical_absolute;
@@ -12,6 +14,8 @@ pub(crate) use strings::canonical_absolute;
 use self::lexer::{Token, identifier, tokenize};
 use crate::bundle::{Origin, SourcePath};
 use crate::{Error, Result};
+#[cfg(feature = "verified-sources")]
+use std::cell::OnceCell;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -222,9 +226,26 @@ pub(crate) struct Lambda {
     /// Where the function starts, when its file records positions.
     #[cfg(feature = "verified-sources")]
     pub pos: Option<Position>,
-    /// The attribute or let binding that directly holds this function.
+    /// The attribute or let binding that directly holds this function, or
+    /// the function that directly returns it.
     #[cfg(feature = "verified-sources")]
-    pub name: Option<Box<str>>,
+    pub name: Option<Rc<str>>,
+}
+
+#[cfg(feature = "verified-sources")]
+impl Lambda {
+    /// Name a function after its binding. As in Nix, `f = x: y: x` gives the
+    /// inner function the same name, which they share.
+    fn set_name(&mut self, name: &Rc<str>) {
+        let mut lambda = self;
+        while lambda.name.is_none() {
+            lambda.name = Some(name.clone());
+            let Expr::Lambda(inner) = &mut lambda.body else {
+                break;
+            };
+            lambda = inner;
+        }
+    }
 }
 
 pub(crate) enum Expr {
@@ -283,12 +304,26 @@ pub(crate) enum Expr {
 pub(crate) const MAX_SOURCE: usize = 1024 * 1024;
 pub(crate) const MAX_TOKENS: usize = 131_072;
 
+/// Names that Nix looks up when it evaluates an operator or `<name>`, so that
+/// a lexical binding of one replaces the operator within its scope.
+pub(crate) const OPERATOR_NAMES: [&str; 6] = [
+    "__div",
+    "__findFile",
+    "__lessThan",
+    "__mul",
+    "__nixPath",
+    "__sub",
+];
+
 #[derive(Default)]
-pub(crate) struct IdentifierOrder(RefCell<HashMap<String, usize>>);
+pub(crate) struct IdentifierOrder {
+    ranks: RefCell<HashMap<String, usize>>,
+    operators: Cell<bool>,
+}
 
 impl IdentifierOrder {
     fn record(&self, tokens: &[Token<'_>], max_new: usize) -> Result<()> {
-        let mut order = self.0.borrow_mut();
+        let mut order = self.ranks.borrow_mut();
         let initial = order.len();
         for token in tokens {
             // Most occurrences refer to an earlier symbol. Borrow the token
@@ -305,7 +340,23 @@ impl IdentifierOrder {
     }
 
     pub(crate) fn rank(&self, name: &str) -> usize {
-        self.0.borrow().get(name).copied().unwrap_or(usize::MAX)
+        self.ranks.borrow().get(name).copied().unwrap_or(usize::MAX)
+    }
+
+    /// Whether any file parsed so far might bind one of `OPERATOR_NAMES`.
+    /// Until one does, operators need no lookup.
+    pub(crate) fn redefines_operators(&self) -> bool {
+        self.operators.get()
+    }
+
+    pub(crate) fn redefine_operators(&self) {
+        self.operators.set(true);
+    }
+
+    fn note_operators(&self, parser: &Parser<'_>) {
+        if parser.operators {
+            self.redefine_operators();
+        }
     }
 }
 
@@ -365,7 +416,7 @@ pub(crate) fn parse_module(
         if state.large_set
             && let (Some(origin), Some(file)) = (origin, file)
         {
-            return large::parse(source, origin, file, &state.order);
+            return large::parse(source, origin, file, &state.order, &OnceCell::new());
         }
         return Err(Error::Limit);
     }
@@ -378,6 +429,7 @@ pub(crate) fn parse_module(
     // lessThan even without an operator in the source. Record identifier
     // order across all demanded files, never in source map order.
     state.order.record(&tokens, tokens.len())?;
+    let origin = origin.map(Rc::new);
     let mut parser = Parser {
         #[cfg(feature = "verified-sources")]
         compact: None,
@@ -385,27 +437,36 @@ pub(crate) fn parse_module(
         tokens: &tokens,
         cursor: file
             .filter(|_| state.archive)
-            .map(|name| position::Cursor::new(name, source)),
-        origin: origin.map(Rc::new),
+            .map(|name| position::Cursor::new(name, source, origin.as_ref())),
+        origin,
+        operators: false,
     };
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
+    state.order.note_operators(&parser);
     Ok(expr)
 }
 
 struct Parser<'a> {
-    // Opening brace and original source of the one compact set, if present.
+    // The flat sets of a large module, except while parsing their fields.
     #[cfg(feature = "verified-sources")]
-    compact: Option<(usize, &'a str)>,
+    compact: Option<large::Sets<'a>>,
     // Large-set headers and fields each have a token window. Ordinary
     // parsing keeps zero tokens in reserve.
     stop: usize,
     cursor: Option<position::Cursor<'a>>,
     origin: Option<Rc<Origin>>,
     tokens: &'a [Token<'a>],
+    // Whether the source names an attribute or parameter that could
+    // replace an operator. An attribute path outside a scope counts too.
+    operators: bool,
 }
 
 impl<'a> Parser<'a> {
+    fn note_name(&mut self, name: &str) {
+        self.operators |= OPERATOR_NAMES.contains(&name);
+    }
+
     fn position(&mut self) -> Option<Position> {
         self.cursor
             .as_mut()
@@ -518,6 +579,7 @@ impl<'a> Parser<'a> {
     fn parameter(&mut self, depth: usize) -> Result<Option<Param>> {
         if identifier(self.peek(0)) && self.peek(1) == ":" {
             let name = self.take().to_owned();
+            self.note_name(&name);
             self.take();
             return Ok(Some(Param::Name(name)));
         }
@@ -660,6 +722,7 @@ impl<'a> Parser<'a> {
             }
             let pos = self.position();
             let name = self.take();
+            self.note_name(name);
             let default = if self.eat("?") {
                 Some(self.expression(depth + 1)?)
             } else {
@@ -679,10 +742,11 @@ impl<'a> Parser<'a> {
             }
             alias = Some(self.take().to_owned());
         }
-        if let Some(name) = &alias
-            && names.contains_key(name)
-        {
-            return Err(Error::Duplicate(name.clone()));
+        if let Some(name) = &alias {
+            if names.contains_key(name) {
+                return Err(Error::Duplicate(name.clone()));
+            }
+            self.note_name(name);
         }
         self.expect(":", "colon")?;
         Ok(Param::Fields { names, open, alias })
@@ -777,11 +841,11 @@ impl<'a> Parser<'a> {
             #[cfg(feature = "verified-sources")]
             "{" if self
                 .compact
-                .is_some_and(|(offset, _)| offset == self.tokens[0].offset) =>
+                .as_ref()
+                .is_some_and(|sets| sets.starts_at(self.tokens[0].offset)) =>
             {
                 self.take();
-                let (_, source) = self.compact.take().expect("matched compact set");
-                large::set(self, source, depth)?
+                large::set(self, depth)?
             }
             "{" | "rec" => {
                 let recursive = self.eat("rec");
@@ -845,7 +909,9 @@ impl<'a> Parser<'a> {
 
     fn name(&mut self, depth: usize) -> Result<Name> {
         if identifier(self.peek(0)) || self.peek(0) == "or" {
-            return Ok(Name::Static(self.take().to_owned()));
+            let name = self.take();
+            self.note_name(name);
+            return Ok(Name::Static(name.to_owned()));
         }
         let expr = if self.eat("${") {
             let expr = self.expression(depth + 1)?;
@@ -857,7 +923,10 @@ impl<'a> Parser<'a> {
             return Err(self.syntax("attribute name"));
         };
         Ok(match expr {
-            Expr::String(text) => Name::Static(text.to_string()),
+            Expr::String(text) => {
+                self.note_name(&text);
+                Name::Static(text.to_string())
+            }
             other => Name::Dynamic(other),
         })
     }
@@ -931,34 +1000,43 @@ impl Bindings {
     // As in Nix 2.35, the first declaration determines that subtree's rec flag.
     fn insert(&mut self, name: String, binding: Binding, pos: Option<Position>) -> Result<()> {
         let named = self.named.building();
-        match (named.get_mut(&name), binding) {
-            (None, value) => {
-                // Nix names a function after the binding that defines it.
-                #[cfg(feature = "verified-sources")]
-                let value = match value {
-                    Binding::Value(Expr::Lambda(mut lambda)) => {
-                        lambda.name.get_or_insert_with(|| name.as_str().into());
-                        Binding::Value(Expr::Lambda(lambda))
-                    }
-                    other => other,
-                };
-                named.insert(name, (value, pos));
+        let Some((existing, _)) = named.get_mut(&name) else {
+            #[cfg(feature = "verified-sources")]
+            let mut binding = binding;
+            #[cfg(feature = "verified-sources")]
+            if let Binding::Value(Expr::Lambda(lambda)) = &mut binding {
+                lambda.set_name(&name.as_str().into());
             }
-            (
-                Some((Binding::Value(Expr::Set { fields, .. }), _)),
-                Binding::Value(Expr::Set { fields: more, .. }),
-            ) => {
-                let offset = fields.sources.len();
-                fields.sources.extend(more.sources);
-                fields.dynamic.extend(more.dynamic);
-                for (key, (mut value, pos)) in more.named {
-                    if let Binding::From(index) = &mut value {
-                        *index += offset;
-                    }
-                    fields.insert(key, value, pos)?;
-                }
+            named.insert(name, (binding, pos));
+            return Ok(());
+        };
+        #[cfg(feature = "verified-sources")]
+        let mut binding = binding;
+        // Only two sets can merge, so nothing else spends the budget of a large
+        // set's forced fields.
+        #[cfg(feature = "verified-sources")]
+        if let (Binding::Value(first), Binding::Value(second)) = (&mut *existing, &mut binding)
+            && large::is_set(first)
+            && large::is_set(second)
+        {
+            large::expand(first)?;
+            large::expand(second)?;
+        }
+        let (
+            Binding::Value(Expr::Set { fields, .. }),
+            Binding::Value(Expr::Set { fields: more, .. }),
+        ) = (existing, binding)
+        else {
+            return Err(Error::Duplicate(name));
+        };
+        let offset = fields.sources.len();
+        fields.sources.extend(more.sources);
+        fields.dynamic.extend(more.dynamic);
+        for (key, (mut value, pos)) in more.named {
+            if let Binding::From(index) = &mut value {
+                *index += offset;
             }
-            _ => return Err(Error::Duplicate(name)),
+            fields.insert(key, value, pos)?;
         }
         Ok(())
     }
@@ -1012,4 +1090,30 @@ fn finished_sets_freeze_their_bindings_including_merged_paths() {
         parse("{ a = { y = 2; }; a.y = 3; }"),
         Err(Error::Duplicate(name)) if name == "y"
     ));
+}
+
+#[test]
+fn only_names_that_could_be_bound_enable_operator_lookups() {
+    let noted = |source| parse(source).unwrap().1.redefines_operators();
+    for source in [
+        "let x = 3; in x - 2 < 1",
+        "__sub 3 2",
+        "map (__sub 3) [ 1 ]",
+        "\"__sub\"",
+        "let sub = 1; in <foo>",
+    ] {
+        assert!(!noted(source), "{source}");
+    }
+    for source in [
+        "let __sub = 1; in 1",
+        "let \"__s\\ub\" = 1; in 1",
+        "let inherit ({ }) __nixPath; in 1",
+        "rec { a.${\"__div\"} = 1; }",
+        "__mul: 1",
+        "{ __lessThan }: 1",
+        "{ ... }@__findFile: 1",
+        "__findFile@{ ... }: 1",
+    ] {
+        assert!(noted(source), "{source}");
+    }
 }

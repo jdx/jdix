@@ -1,7 +1,7 @@
 //! Cache-only declaration check. This never constructs an evaluable source.
 use super::{MAX_ENTRIES, MAX_NAR_BYTES, SourceCache};
 use crate::{BuildError, FetchedSources};
-use jdix_nix_eval::locked_inputs::{self, FlakeInput, Forge};
+use jdix_nix_eval::locked_inputs::{self, FlakeInput};
 use jdix_store::source::TarballLimits;
 use std::collections::BTreeMap;
 
@@ -43,7 +43,7 @@ impl FetchedSources {
                 &pin.nar_hash,
                 pin.dir.as_deref(),
                 node.flake,
-                pin.forge == Forge::GithubFile,
+                pin.forge.is_file(),
             );
             groups.entry(key).or_insert_with(Vec::new).push((id, pin));
         }

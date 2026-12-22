@@ -482,11 +482,14 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
 
     let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
     let mut marks = Vec::new();
+    // Symbols can share a long name, which each of them reads to its end.
+    let mut unread = data.len();
     for (at, symbol) in symbols.enumerate() {
         if symbols.symbol_section(LE, symbol, at).ok()? != Some(SectionIndex(index)) {
             continue;
         }
         let name = symbol.name(LE, symbols.strings()).ok()?;
+        unread = unread.checked_sub(name.len())?;
         let Some(unit) = name.strip_prefix(b"caml") else {
             continue;
         };

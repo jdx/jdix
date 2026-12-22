@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import tempfile
 import types
@@ -8,6 +9,71 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import scoreboard  # noqa: E402
+
+
+def git(directory, *args):
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-C", str(directory), *args],
+        check=True, capture_output=True, env=scoreboard.git_env())
+
+
+def repository(path, submodule=None):
+    """A repository with one file and maybe a submodule whose edits it hides."""
+    path.mkdir(parents=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "file").write_text("content\n")
+    if submodule:
+        git(path, "submodule", "add", str(submodule), "sub")
+        git(path, "config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+    git(path, "add", "-A")
+    git(path, "commit", "-qm", "test")
+
+
+class CheckProjectTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        repository(root / "nested")
+        repository(root / "sub", root / "nested")
+        repository(root / "project", root / "sub")
+        (root / "data" / "git").mkdir(parents=True)
+        self.project = root / "data" / "git" / "01"
+        git(root, "clone", "-q", str(root / "project"), str(self.project))
+        git(self.project, "submodule", "update", "--init", "--recursive")
+        for hook in self.project.glob(".git/hooks/*"):
+            hook.unlink()
+
+        def output(*args):
+            return subprocess.run(["git", "-C", str(self.project), *args], check=True,
+                                  capture_output=True, env=scoreboard.git_env()).stdout
+
+        listing = output("ls-files", "-s", "-z", "--recurse-submodules")
+        self.assertIn(b"\tsub/sub/file\0", listing)
+        self.assertNotIn(b"160000 ", listing)
+        (root / "data" / "git" / "01.tracked").write_bytes(listing)
+        commit = output("rev-parse", "HEAD").decode().strip()
+        self.ctx = types.SimpleNamespace(data=root / "data", cohort={"01": ("01", "o/r", commit)})
+
+    def check(self):
+        return scoreboard.check_project(self.ctx, "01")
+
+    def test_unchanged_submodules(self):
+        self.assertEqual(self.check(), {"status": "ok", "problems": []})
+
+    def test_changes_that_gitmodules_hides(self):
+        for path in ("file", "sub/file", "sub/sub/file", "sub/extra", "sub/sub/extra"):
+            with self.subTest(path):
+                file = self.project / path
+                before = file.read_bytes() if file.exists() else None
+                file.write_text("edited\n")
+                self.assertEqual(self.check()["status"], "error")
+                if before is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(before)
+        self.assertEqual(self.check()["status"], "ok")
 
 
 class FragmentQuotingTest(unittest.TestCase):
@@ -156,6 +222,78 @@ class LogTailTest(unittest.TestCase):
             log.write_text("discard\nkeep1\nkeep2\n")
             tail = scoreboard.log_tail(log, max_bytes=len("keep1\nkeep2"))
             self.assertEqual(tail, "keep1\nkeep2")
+
+
+class ErrorTailTest(unittest.TestCase):
+    def test_quoted_source_is_dropped_and_positions_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text(
+                "error:\n"
+                "       … while calling the 'example' builtin\n"
+                "         at /nix/store/x/a.nix:9:3:\n"
+                "            8| let\n"
+                "            9|   secret = 1;\n"
+                "             |   ^\n"
+                "           10|\n"
+                "\n"
+                "       error: undefined variable 'b' | c\n")
+            text = scoreboard.h.error_tail(log, 2000)
+            self.assertEqual(text, "error:\n"
+                             "       … while calling the 'example' builtin\n"
+                             "         at /nix/store/x/a.nix:9:3:\n"
+                             "\n"
+                             "       error: undefined variable 'b' | c\n")
+            self.assertEqual(scoreboard.h.error_tail(log, 4), "| c\n")
+            self.assertEqual(scoreboard.log_tail(log), text.rstrip("\n"))
+            log.write_text("123|build step failed\n  4| retry\n"
+                           "  at «string»:1:2:\n   1| secret")
+            self.assertEqual(scoreboard.h.error_tail(log, 2000),
+                             "123|build step failed\n  4| retry\n  at «string»:1:2:\n")
+            self.assertEqual(scoreboard.h.error_tail(log.with_name("none"), 4), "")
+            # A command's own position line names no column.
+            log.write_text("  at job.log:9:\n123|build step failed\n  4| retry\n")
+            self.assertEqual(scoreboard.h.error_tail(log, 2000), log.read_text())
+
+    def test_quoted_source_is_dropped_across_the_read_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            quoted = ("  at /nix/store/x/a.nix:2:3:\n   1| secret\n   2| secret\n"
+                      "    |   ^\n   3| secret\n   4| secret\nend\n")
+            log.write_text("start\n" * 40 + quoted)
+            for window in range(8, len(quoted) + 8):
+                with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", window):
+                    self.assertNotIn("secret", scoreboard.log_tail(log, max_bytes=4))
+                    self.assertNotIn("secret", scoreboard.log_tail(log, max_bytes=window // 2))
+            log.write_text("start\n" * 40 + "1|step\n2|step\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 8):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=6), "2|step")
+
+    def test_quoted_source_is_dropped_when_only_part_of_its_line_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text("  at /nix/store/x/a.nix:1:1:\n   1| " + "secret" * 20 + "\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 8):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=4), "1:1:")
+                with mock.patch.object(scoreboard, "LOG_TAIL_MAX_READ_BYTES", 32):
+                    self.assertEqual(scoreboard.log_tail(log, max_bytes=4), "")
+
+    def test_numbered_lines_past_the_read_limit_are_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text("  at /nix/store/x/a.nix:1:1:\n" + "   1| secret\n" * 40 + "end\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 16), \
+                    mock.patch.object(scoreboard, "LOG_TAIL_MAX_READ_BYTES", 64):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=8), "end")
+
+    def test_a_long_line_before_lines_that_only_hold_escapes_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            for blank in ("\x1b[0m\n", "\x01\n", " \n"):
+                with self.subTest(blank=blank):
+                    log.write_text("first\nerror: " + "x" * 40 + "\n" + blank)
+                    with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 16):
+                        self.assertEqual(scoreboard.log_tail(log, max_bytes=8), "x" * 8)
 
 
 class ScoreboardFixesTest(unittest.TestCase):
