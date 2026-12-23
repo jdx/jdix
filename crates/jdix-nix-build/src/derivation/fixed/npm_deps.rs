@@ -133,7 +133,7 @@ const MAX_LOCK: u64 = 16 << 20;
 /// Maximum number of opening brackets and braces in a lockfile, since an object or
 /// array takes much more memory than its text. The densest lockfile of a large
 /// project would have half of this in 16 MiB.
-const MAX_COLLECTIONS: usize = 1 << 18;
+pub(super) const MAX_COLLECTIONS: usize = 1 << 18;
 /// Maximum size of one package tarball.
 pub(super) const MAX_TARBALL: u64 = 256 << 20;
 /// Maximum aggregate size of all tarballs in one output.

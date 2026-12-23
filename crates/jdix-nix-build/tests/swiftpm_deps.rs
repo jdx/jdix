@@ -207,6 +207,11 @@ fn realizes_the_lockfile_of_each_version() {
             }
         }
     }
+    let mut drv = deps(SCRIPT, EMPTY);
+    drv["structuredAttrs"]["src"] = json!(format!("{STORE}{SRC}//"));
+    drv["structuredAttrs"]["sourceRoot"] = json!("source/App");
+    let files = [("App/Package.resolved", EMPTY)];
+    Dirs::new().realize(&drv, &files, no_download).unwrap();
     let error = Dirs::new()
         .realize(&deps(SCRIPT, old), &[(RESOLVED, EMPTY)], no_download)
         .err()
@@ -294,4 +299,33 @@ fn refuses_other_projects_before_any_download() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("no Package.resolved"), "{error}");
+}
+
+#[test]
+fn names_packages_that_the_file_system_takes_for_one() {
+    let pin = |name: &str| {
+        json!({
+            "identity": "x",
+            "kind": "remoteSourceControl",
+            "location": format!("https://example.invalid/{name}"),
+            "state": { "revision": "0123456789abcdef0123456789abcdef01234567" },
+        })
+    };
+    let lock = json!({ "pins": [pin("One"), pin("one")], "version": 3 }).to_string();
+    let dirs = Dirs::new();
+    fs::write(dirs.store.join("One"), "").unwrap();
+    let ignores_case = dirs.store.join("one").exists();
+    fs::remove_file(dirs.store.join("One")).unwrap();
+    let error = dirs
+        .realize(&deps(SCRIPT, &lock), &[(RESOLVED, &lock)], no_download)
+        .err()
+        .unwrap()
+        .to_string();
+    // Where they are two directories, the next step needs a transport for Git.
+    let reason = if ignores_case {
+        "has two packages named one for this file system"
+    } else {
+        "requires Fetcher::with_requests"
+    };
+    assert!(error.contains(reason), "{error}");
 }

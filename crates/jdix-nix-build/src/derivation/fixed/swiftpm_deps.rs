@@ -13,11 +13,12 @@
 
 use super::composer_deps::Context;
 use super::mix_deps::Counted;
-use super::npm_deps::{Attributes, read_lock, write_file};
+use super::npm_deps::{Attributes, MAX_COLLECTIONS, read_lock, write_file};
 use super::php::{Object, Value};
 use super::{
     Json, Kind, Method, Recipe, RequestTransport, STDENV_HOOKS, STORE, SourceInput, Upstream,
-    downloadable, materialize, set_mode, source_input, source_root, stdenv_script,
+    downloadable, materialize, set_mode, source_directory, source_input, source_root,
+    stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -26,6 +27,7 @@ use serde_json::Map;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::Path;
 
 const FETCHER: &str = "fetchSwiftPMDeps";
@@ -179,7 +181,7 @@ fn parse(
     if let Some(key) = attrs.exported_keys().find(variable) {
         return Err(format!("{FETCHER} {key} is unsupported"));
     }
-    let src = source_input(&attrs.get("src")?, inputs, input_outputs)
+    let src = source_input(source_directory(&attrs.get("src")?), inputs, input_outputs)
         .ok_or_else(|| format!("{FETCHER} requires src among the inputs"))?;
     let bad_root = || format!("unsupported {FETCHER} sourceRoot");
     let root = attrs.get("sourceRoot")?;
@@ -245,6 +247,15 @@ pub(super) fn realize(
     if !lock.pins.is_empty() {
         fs::create_dir(&packages)?;
     }
+    // Not every file system tells names apart that differ only in case.
+    for name in lock.pins.keys() {
+        fs::create_dir(packages.join(name)).map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => context.unsupported(&format!(
+                "{PACKAGE_RESOLVED} has two packages named {name} for this file system, which ignores case"
+            )),
+            _ => err.into(),
+        })?;
+    }
     let mut left = TarballLimits {
         nar_bytes: MAX_UNPACKED,
         entries: MAX_ENTRIES,
@@ -267,19 +278,22 @@ pub(super) fn realize(
             .index()
             .map_err(|err| context.failed(err.to_string()))?;
         // A new directory, so no link of another checkout is on the way.
-        materialize(&tree, &packages.join(name))?;
-        let manifest = tree
-            .entries()
-            .find(|(path, _)| *path == PACKAGE_SWIFT.as_bytes());
-        let binary = match manifest {
-            Some((_, Entry::Regular { contents, .. })) => {
-                let needle = b"binaryTarget";
-                let mut windows = contents.bytes()?.windows(needle.len());
-                windows.any(|text| text == needle)
-            }
-            Some((_, Entry::Symlink { .. })) => true,
-            _ => false,
-        };
+        let path = packages.join(name);
+        fs::remove_dir(&path)?;
+        materialize(&tree, &path)?;
+        let mut binary = false;
+        for (path, entry) in tree.entries() {
+            binary |= is_manifest(path)
+                && match entry {
+                    Entry::Regular { contents, .. } => {
+                        let needle = b"binaryTarget";
+                        let mut windows = contents.bytes()?.windows(needle.len());
+                        windows.any(|text| text == needle)
+                    }
+                    Entry::Symlink { .. } => true,
+                    Entry::Directory => false,
+                };
+        }
         if deps.script && binary {
             binaries.push(name.as_str());
         }
@@ -314,6 +328,13 @@ fn fetch(
         limits,
         drv,
     )
+}
+
+/// Whether Swift may read the file at `path` as the package's manifest:
+/// `Package.swift`, or one for a version of Swift such as `Package@swift-5.9.swift`.
+fn is_manifest(path: &[u8]) -> bool {
+    path == PACKAGE_SWIFT.as_bytes()
+        || path.starts_with(b"Package@swift-") && path.ends_with(b".swift") && !path.contains(&b'/')
 }
 
 fn executable(meta: &fs::Metadata) -> bool {
@@ -354,6 +375,11 @@ struct Lock {
 impl Lock {
     fn parse(text: &[u8]) -> Result<Self, LockError> {
         let bad = |reason: &str| Bad(reason.to_owned());
+        let collections = text.iter().filter(|byte| matches!(byte, b'{' | b'['));
+        if collections.count() > MAX_COLLECTIONS {
+            let reason = format!("has more than {MAX_COLLECTIONS} objects and arrays");
+            return Err(Unsupported(reason));
+        }
         let lock = match serde_json::from_slice(text) {
             Ok(Value::Object(lock)) => lock,
             Ok(_) => return Err(bad("it is not an object")),
@@ -478,7 +504,7 @@ fn quote(text: &str) -> Result<String, LockError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{self, Read};
+    use std::io::Read;
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -632,6 +658,33 @@ mod tests {
             "state": {{"revision": "{REV}"}}}}]}}, "version": 1}}"#
         );
         assert!(refused(&control).contains("has the text"));
+    }
+
+    #[test]
+    fn bounds_the_collections_of_a_lockfile() {
+        let lock = |others: usize| {
+            let others = vec!["[]"; others].join(",");
+            parse(&format!(r#"{{"pins": [], "version": 2, "x": [{others}]}}"#))
+        };
+        assert!(lock(MAX_COLLECTIONS - 3).is_ok());
+        assert!(matches!(
+            lock(MAX_COLLECTIONS - 2),
+            Err(Unsupported(reason)) if reason.contains("objects and arrays")
+        ));
+    }
+
+    #[test]
+    fn knows_the_manifests_of_swift_versions() {
+        for (path, manifest) in [
+            ("Package.swift", true),
+            ("Package@swift-5.9.swift", true),
+            ("Package@swift-6.swift", true),
+            ("a/Package.swift", false),
+            ("Package@swift-6/a.swift", false),
+            ("Package.resolved", false),
+        ] {
+            assert_eq!(is_manifest(path.as_bytes()), manifest, "{path}");
+        }
     }
 
     #[test]
