@@ -20,6 +20,9 @@ use std::fmt;
 const REFERENCE: Error = Error::Unsupported(
     "builtins.getFlake expects a pinned github:OWNER/REPO/REV, or an HTTPS tarball or path:/nix/store/ source with ?narHash=",
 );
+const HOST: Error = Error::Unsupported(
+    "builtins.getFlake of github://HOST/OWNER/REPO/REV with a host other than github.com",
+);
 const NOT_HELD: Error = Error::Unsupported(
     "builtins.getFlake of a store path that is not the root of a source this evaluation holds",
 );
@@ -423,13 +426,20 @@ impl Reference {
             });
         }
         let commit = |rev: &str| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit());
-        let Some(path) = path.strip_prefix("github:") else {
-            // Other pinned references are only unsupported.
-            let forge = path.starts_with("gitlab:") || path.starts_with("sourcehut:");
-            let locked = params.contains_key("rev")
-                || params.contains_key("narHash")
-                || forge && path.split('/').nth(2).is_some_and(commit);
-            return Err(if locked { REFERENCE } else { unlocked() });
+        let forge = path.split_once(':').and_then(|(forge, path)| {
+            locked_inputs::forge_host(forge)?;
+            Some((forge, locked_inputs::forge_path(forge, path)))
+        });
+        let path = match forge {
+            Some(("github", path)) => path.map_err(|_| HOST)?,
+            other => {
+                // Other pinned references are only unsupported.
+                let named = other.and_then(|(_, path)| path.ok()?.get(2).copied());
+                let locked = params.contains_key("rev")
+                    || params.contains_key("narHash")
+                    || named.is_some_and(commit);
+                return Err(if locked { REFERENCE } else { unlocked() });
+            }
         };
         if params
             .keys()
@@ -438,16 +448,16 @@ impl Reference {
         {
             return Err(REFERENCE);
         }
-        let mut path = path.strip_suffix('/').unwrap_or(path).splitn(3, '/');
-        let (Some(owner), Some(repo)) = (path.next(), path.next()) else {
+        let [owner, repo, named @ ..] = path.as_slice() else {
             return Err(REFERENCE);
         };
+        let named = (!named.is_empty()).then(|| named.join("/"));
         if !valid_name(owner) || !valid_name(repo) {
             return Err(REFERENCE);
         }
         // The last component is a commit or the name of a branch or tag.
         let rev = match (
-            path.next(),
+            named.as_deref(),
             params.get("rev").copied(),
             params.contains_key("ref"),
         ) {
@@ -459,8 +469,8 @@ impl Reference {
         };
         Ok(Self {
             source: Source::GitHub {
-                owner: owner.into(),
-                repo: repo.into(),
+                owner: (*owner).into(),
+                repo: (*repo).into(),
                 rev: rev.to_ascii_lowercase(),
                 nar_hash: nar_hash?,
             },

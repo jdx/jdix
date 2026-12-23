@@ -56,14 +56,81 @@ fn encoded(text: &[u8]) -> String {
     out
 }
 
-/// A URL of a tarball or a file with its query as Nix 2.36 locks and sends it: the
-/// parameters in the order of their names, the first of each name, and in the
-/// encoding of Nix. The rest of the URL stays as it is. None for an invalid escape,
-/// and for two different hashes or commits.
+// The scheme with the host, and the components of the path without their encoding.
+// None for a path that Nix refuses.
+fn address(url: &str) -> Option<(&str, Vec<Vec<u8>>)> {
+    let start = url.find("://")? + 3;
+    let (host, path) = url.split_at(start + url[start..].find('/')?);
+    let path = &path[1..];
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/@!$&'()*+,;=%".contains(&b);
+    if !path.bytes().all(plain) {
+        return None;
+    }
+    let path = path.split('/').map(decoded).collect::<Option<_>>()?;
+    Some((host, path))
+}
+
+/// A URL without its query, with its path in the encoding of Nix. An encoded `/`
+/// stays encoded. A URL that Nix refuses stays as it is. So does one with an encoded
+/// `.` or `..`, since decoding those could make a transport request another path.
+fn canonical_address(url: &str) -> String {
+    let Some((host, path)) = address(url) else {
+        return url.into();
+    };
+    let dots = |part: &[u8]| matches!(part, b"." | b"..");
+    let written = url[host.len() + 1..].split('/');
+    if path
+        .iter()
+        .zip(written)
+        .any(|(part, written)| dots(part) && !dots(written.as_bytes()))
+    {
+        return url.into();
+    }
+    let path = path
+        .iter()
+        .map(|part| encoded(part).replace('/', "%2F").replace('?', "%3F"));
+    format!("{host}/{}", path.collect::<Vec<_>>().join("/"))
+}
+
+/// Whether Nix reads a plain URL as a tarball by the name in its path. The declared
+/// `flake` flag decides for any other path: a tarball for a flake, else a file. A
+/// query or fragment is not part of the path. These are all the extensions Nix 2.36
+/// knows, in lower case only. It decodes the path first, as in `.tar%2Egz`.
+pub fn names_archive(url: &str) -> bool {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let url = &canonical_address(url);
+    // A host such as `example.zip` is not part of the path either.
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => url,
+    };
+    [
+        ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+    ]
+    .iter()
+    .any(|extension| path.ends_with(extension))
+}
+
+/// The text with a letter for each escape that Nix writes for harmless punctuation, to
+/// check the rest of it. Any other escape stays: a server could read an encoded `%`,
+/// `\\` or control character in its own way.
+pub(super) fn without_punctuation(text: &str) -> String {
+    b" !$&'()*+,;=[]"
+        .iter()
+        .fold(text.to_owned(), |text, byte| {
+            text.replace(&format!("%{byte:02X}"), "x")
+        })
+}
+
+/// A URL of a tarball or a file as Nix 2.36 locks and sends it: the path and the
+/// query in the encoding of Nix, and the parameters in the order of their names, the
+/// first of each name. None for an invalid escape in the query, and for two different
+/// hashes or commits.
 pub fn canonical_download_url(url: &str) -> Option<String> {
     let Some((base, query)) = url.split_once('?') else {
-        return Some(url.into());
+        return Some(canonical_address(url));
     };
+    let base = canonical_address(base);
     let mut sent = BTreeMap::new();
     for (_, name, value) in parameters(query)? {
         let pin = matches!(name.as_slice(), b"narHash" | b"rev");
@@ -77,7 +144,7 @@ pub fn canonical_download_url(url: &str) -> Option<String> {
         .map(|(name, value)| format!("{}={}", encoded(name), encoded(value)))
         .collect();
     Some(match sent.as_slice() {
-        [] => base.to_owned(),
+        [] => base,
         sent => format!("{base}?{}", sent.join("&")),
     })
 }
@@ -88,14 +155,9 @@ pub fn canonical_download_url(url: &str) -> Option<String> {
 pub fn same_download_url(a: &str, b: &str) -> bool {
     let parts = |url: &str| {
         let url = canonical_download_url(url)?;
-        let (address, query) = url.split_once('?').unwrap_or((&url, ""));
-        let (scheme, rest) = address.split_once("://")?;
-        let (host, path) = rest.split_once('/')?;
-        // Nix refuses the other characters.
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/[]@!$'()*+,;=%".contains(&b);
-        let path = Some(path).filter(|path| path.bytes().all(plain))?;
-        let path: Vec<_> = path.split('/').map(decoded).collect::<Option<_>>()?;
-        Some((scheme.to_owned(), host.to_owned(), path, query.to_owned()))
+        let (base, query) = url.split_once('?').unwrap_or((&url, ""));
+        let (host, path) = address(base)?;
+        Some((host.to_owned(), path, query.to_owned()))
     };
     a == b || parts(a).is_some_and(|a| Some(a) == parts(b))
 }
@@ -267,7 +329,7 @@ pub(super) fn drop_empty_dir(attrs: &mut wire::Attrs) {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_download_url, same_download_url};
+    use super::{canonical_download_url, names_archive, same_download_url};
 
     const URL: &str = "https://example.org/a.tar.gz";
 
@@ -349,6 +411,139 @@ mod tests {
             ("a.org/x?narHash=1&narHash=1", "a.org/x?narHash=1"),
         ] {
             assert!(same(a, b), "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn only_the_url_path_names_an_archive() {
+        for name in [
+            "x.zip",
+            "x.tar",
+            "x.tgz",
+            "x.tar.gz",
+            "x.tar.xz",
+            "x.tar.bz2",
+            "x.tar.zst",
+        ] {
+            for suffix in ["", "?dir=sub", "?a=b.json", "#part"] {
+                let url = format!("https://example.org/{name}{suffix}");
+                assert!(names_archive(&url), "{url}");
+            }
+        }
+        for name in [
+            "",
+            "x",
+            "x.json",
+            "x.gz",
+            "x.txz",
+            "x.tbz2",
+            "x.tar.lz4",
+            "x.TAR.GZ",
+            "tar.gz",
+            "x.tar.gz/",
+            "x.tar.gz/file",
+        ] {
+            for suffix in ["", "?dir=a.zip", "?a=b.tar.gz", "#part.tar.gz"] {
+                let url = format!("https://example.org/{name}{suffix}");
+                assert!(!names_archive(&url), "{url}");
+            }
+        }
+        // Official Nix 2.36.1 locks these as `file` if they are not flakes.
+        for url in [
+            "http://example.zip",
+            "https://example.zip",
+            "http://example.zip?y=1",
+            "http://example.zip/",
+            "http://example.zip/x",
+            "http://example.org/x?y=.zip",
+            "http://example.org/x.TAR.GZ",
+        ] {
+            assert!(!names_archive(url), "{url}");
+        }
+        // Nix 2.36.0 decodes the path first.
+        for path in ["x.tar%2Egz", "x%2etar%2Egz", "x.tar.g%7A", "a%2Fx.zi%70"] {
+            assert!(
+                names_archive(&format!("https://example.org/{path}")),
+                "{path}"
+            );
+        }
+        for path in ["x.tar.gz%2F", "x.tar%252Egz", "x%2Etxt", "x?a=.tar%2Egz"] {
+            assert!(
+                !names_archive(&format!("https://example.org/{path}")),
+                "{path}"
+            );
+        }
+        // And these as `tarball`. A `file` URL has an empty host.
+        for url in [
+            "http://example.org/x.tar.gz?y=1",
+            "http://example.zip/x.tar.gz",
+            "file:///x.zip",
+        ] {
+            assert!(names_archive(url), "{url}");
+        }
+    }
+
+    // Each pair is what Nix 2.36.0 wrote into a lock.
+    #[test]
+    fn a_path_is_written_as_nix_locks_it() {
+        for (declared, locked) in [
+            ("data.tar%2Egz", "data.tar.gz"),
+            ("data.tar%2egz", "data.tar.gz"),
+            ("da%74a", "data"),
+            ("a%7Eb", "a~b"),
+            ("a%7eb", "a~b"),
+            ("a%5Fb", "a_b"),
+            ("a%40b", "a@b"),
+            ("a%3Ab", "a:b"),
+            ("a+b", "a%2Bb"),
+            ("a%2bb", "a%2Bb"),
+            ("a%2fb", "a%2Fb"),
+            ("a%3fb", "a%3Fb"),
+            ("a%20b", "a%20b"),
+            ("a%25b", "a%25b"),
+            ("a%23b", "a%23b"),
+            ("a%2Cb", "a%2Cb"),
+            ("a%28b", "a%28b"),
+            ("a*b", "a%2Ab"),
+            (
+                "a!b$c&d'e(f)g,h;i=j",
+                "a%21b%24c%26d%27e%28f%29g%2Ch%3Bi%3Dj",
+            ),
+            // Nix refuses these.
+            ("a[b]", "a[b]"),
+            ("a%zz", "a%zz"),
+        ] {
+            for query in ["", "?x=1"] {
+                let url = format!("https://example.org/{declared}{query}");
+                let locked = format!("https://example.org/{locked}{query}");
+                assert_eq!(canonical_download_url(&url), Some(locked.clone()), "{url}");
+                assert!(same_download_url(&url, &locked), "{url}");
+            }
+        }
+        // Nix decodes these too, but a transport could then drop them.
+        for path in ["x/%2E%2E/b", "x/%2e/b", "x/%2E./b"] {
+            let url = format!("https://example.org/{path}");
+            assert_eq!(canonical_download_url(&url), Some(url));
+        }
+        // The path is never decoded twice, and the host not at all.
+        for (a, b) in [
+            ("https://example.org/a%252Fb", "https://example.org/a%2Fb"),
+            ("https://example.org/a%2Fb", "https://example.org/a/b"),
+            ("https://example.org/a%3Fb", "https://example.org/a?b"),
+            ("https://example.org/a%7Eb", "https://example.org/a%7eB"),
+            ("https://ex%61mple.org/a", "https://example.org/a"),
+            ("https://Example.org/a", "https://example.org/a"),
+            ("https://example.org:443/a", "https://example.org/a"),
+            ("http://example.org/a", "https://example.org/a"),
+            ("https://example.org/a/", "https://example.org/a"),
+            ("https://example.org//a", "https://example.org/a"),
+        ] {
+            assert!(!same_download_url(a, b), "{a} {b}");
+            assert_ne!(
+                canonical_download_url(a),
+                canonical_download_url(b),
+                "{a} {b}"
+            );
         }
     }
 }

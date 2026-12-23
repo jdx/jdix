@@ -82,19 +82,25 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
             Some((path, query)) => (path, Some(query)),
             None => (rest, None),
         };
-        let mut parts = path.splitn(3, '/');
-        let owner = parts.next().unwrap_or_default();
-        let repo = parts.next().unwrap_or_default();
-        if owner.is_empty() || repo.is_empty() {
+        // What is before an `@` can be a secret, so the message leaves it out.
+        let parts = jdix_nix_eval::locked_inputs::forge_path("github", path).map_err(|host| {
+            Error::msg(format!(
+                "'{}' is not a valid flake reference: '{}' after '//' is a host; write \
+                 'github:OWNER/REPO', or use the host 'github.com'",
+                shown(text),
+                host.rsplit('@').next().unwrap_or(host)
+            ))
+        })?;
+        let [owner, repo, named @ ..] = parts.as_slice() else {
             return Err(Error::msg(format!(
                 "'{}' is not a valid flake reference",
                 shown(text)
             )));
-        }
+        };
         return Ok(FlakeRef::GitHub {
-            owner: owner.into(),
-            repo: repo.into(),
-            reference: parts.next().map(str::to_owned),
+            owner: (*owner).into(),
+            repo: (*repo).into(),
+            reference: (!named.is_empty()).then(|| named.join("/")),
             // Resolving the reference checks them.
             params: params(raw_query.unwrap_or_default()),
             raw_query: raw_query.map(str::to_owned),
@@ -357,6 +363,37 @@ mod tests {
             parse_flake("gitlab:a/b", None).unwrap(),
             FlakeRef::Other(_)
         ));
+    }
+
+    // As Nix 2.36.0 reads them.
+    #[test]
+    fn empty_components_of_a_github_path_are_ignored() {
+        let url = |text: &str| parse_flake(text, None).unwrap().remote_url().unwrap();
+        for (text, plain) in [
+            ("github:/o/r/main", "github:o/r/main"),
+            ("github:o//r//main/", "github:o/r/main"),
+            ("github:///o/r", "github:o/r"),
+            ("github://github.com/o/r/a//b?dir=x", "github:o/r/a/b?dir=x"),
+            ("github:o/r/?ref=main", "github:o/r?ref=main"),
+        ] {
+            assert_eq!(url(text).as_deref(), Some(plain), "{text}");
+        }
+        for text in ["github:", "github:o", "github:o/", "github://github.com/o"] {
+            assert!(parse_flake(text, None).is_err(), "{text}");
+        }
+        for (text, host) in [
+            ("github://o/r", "o"),
+            ("github://example.org/o/r", "example.org"),
+            ("github://github.com:443/o/r", "github.com:443"),
+            ("github://user:pw@github.com/o/r", "github.com"),
+        ] {
+            let err = parse_flake(text, None).unwrap_err().to_string();
+            assert!(!err.contains("pw"), "{err}");
+            assert!(
+                err.contains(&format!("'{host}' after '//' is a host")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

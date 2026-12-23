@@ -17,6 +17,7 @@ mod declarations;
 mod download;
 mod fetch;
 mod file;
+mod forge;
 mod git;
 mod release;
 mod source;
@@ -38,12 +39,13 @@ use std::fmt;
 pub use declarations::reconcile;
 #[cfg(feature = "verified-sources")]
 pub(crate) use declarations::requests_submodules;
-pub use download::{canonical_download_url, same_download_url};
+pub use download::{canonical_download_url, names_archive, same_download_url};
 #[cfg(feature = "verified-sources")]
 pub use fetch::{AvailablePins, fetch_available_pins};
 pub use fetch::{FetchPin, Location, fetch_pins};
 #[cfg(feature = "verified-sources")]
 pub(crate) use fetch::{KeptHash, KeptSource, kept_hashes};
+pub use forge::{forge_host, forge_path};
 pub use release::nixos_release_path;
 #[cfg(feature = "verified-sources")]
 pub(crate) use source::sha256_sri as valid_nar_hash;

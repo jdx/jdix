@@ -3,17 +3,13 @@
 
 use super::super::notice::printable_text;
 use crate::BuildError;
-use jdix_nix_eval::locked_inputs::canonical_download_url;
+use jdix_nix_eval::locked_inputs::{canonical_download_url, forge_host, forge_path, names_archive};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The attributes of a flake reference, keyed as in a lock's `original`
 /// and `locked` sets. JSON objects keep their keys sorted.
 pub(super) type Attrs = Map<String, Value>;
-
-const ARCHIVE_EXTENSIONS: [&str; 7] = [
-    ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
-];
 
 /// The null device as a file input: the two spellings Nix 2.36 keeps as they
 /// are. Match them literally. The input is always one empty file, so nothing
@@ -115,7 +111,9 @@ pub(super) fn unread_parameters(original: &Attrs) -> Vec<String> {
 /// Parse a flake reference URL into its `original` attributes.
 pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
     let mut attrs = parse_named(reference, NamedBy::Command)?;
-    drop_empty_dir(&mut attrs);
+    if attrs.get("dir").and_then(Value::as_str) == Some("") {
+        attrs.remove("dir");
+    }
     Ok(attrs)
 }
 
@@ -141,20 +139,19 @@ pub(super) fn parse_named(reference: &str, named_by: NamedBy) -> Result<Attrs, B
         None => Vec::new(),
     };
     let mut attrs = Attrs::new();
-    if let Some((forge, path)) = [
-        ("github", "github.com"),
-        ("gitlab", "gitlab.com"),
-        ("sourcehut", "git.sr.ht"),
-    ]
-    .iter()
-    .find_map(|(forge, own_host)| {
-        let path = base.strip_prefix(forge)?.strip_prefix(':')?;
-        Some((*forge, forge_path(path, own_host)))
-    }) {
-        let path = path.ok_or_else(|| invalid(reference, "expected no host or the forge's own"))?;
-        // Nix ignores empty segments anywhere in the path. Those after the
-        // repository name one ref, as in `github:NixOS/nixpkgs/pull/357207/head`.
-        let mut parts = path.split('/').filter(|part| !part.is_empty());
+    if let Some((forge, path)) = base.split_once(':')
+        && let Some(own_host) = forge_host(forge)
+    {
+        let parts = forge_path(forge, path).map_err(|host| {
+            let reason = format!(
+                "'{}' after '//' is a host; write '{forge}:OWNER/REPO', or use the host '{own_host}'",
+                without_user(host)
+            );
+            invalid(reference, &reason)
+        })?;
+        // The segments after the repository name one ref, as in
+        // `github:NixOS/nixpkgs/pull/357207/head`.
+        let mut parts = parts.into_iter();
         let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
             return Err(invalid(reference, "expected OWNER/REPO[/REF-OR-REV]"));
         };
@@ -182,6 +179,7 @@ pub(super) fn parse_named(reference: &str, named_by: NamedBy) -> Result<Attrs, B
         if attrs.contains_key("ref") && attrs.contains_key("rev") {
             return Err(invalid(reference, "a ref or rev is given twice"));
         }
+        check_names(reference, &attrs)?;
         check_rev(reference, &attrs)?;
         return Ok(attrs);
     }
@@ -205,6 +203,7 @@ pub(super) fn parse_named(reference: &str, named_by: NamedBy) -> Result<Attrs, B
             };
             insert_once(reference, &mut attrs, key, value)?;
         }
+        check_names(reference, &attrs)?;
         check_rev(reference, &attrs)?;
         return Ok(attrs);
     }
@@ -249,7 +248,11 @@ pub(super) fn parse_named(reference: &str, named_by: NamedBy) -> Result<Attrs, B
         }
     }
     if reference.starts_with("https://") || reference.starts_with("http://") {
-        let kind = if is_archive(base) { "tarball" } else { "file" };
+        let kind = if names_archive(base) {
+            "tarball"
+        } else {
+            "file"
+        };
         attrs.insert("type".into(), kind.into());
         pinned_url(reference, reference, named_by, &mut attrs)?;
         return Ok(attrs);
@@ -289,20 +292,11 @@ pub(super) fn parse_named(reference: &str, named_by: NamedBy) -> Result<Attrs, B
     Err(unsupported(reference, "unknown reference type"))
 }
 
-/// The path of a forge URL without its host. Nix drops any host after `//`.
-/// Accept only none and the one it then uses.
-fn forge_path<'a>(path: &'a str, own_host: &str) -> Option<&'a str> {
-    let Some(rest) = path.strip_prefix("//") else {
-        return Some(path);
-    };
-    let (host, path) = rest.split_once('/')?;
-    (host.is_empty() || host == own_host).then_some(path)
-}
-
 /// Store a tarball or file URL. `dir`, the pins `narHash` and `rev`, `revCount`
 /// and `lastModified` are attributes, as in Nix. So Nix also ignores a count or a
 /// time that is no number, and the parameters `name`, `unpack` and `url`. The rest
-/// stay in the URL, in the order and the encoding of Nix, for the server. So does a `rev` that is no commit,
+/// stay in the URL, in the order and the encoding of Nix, for the server. The path has
+/// that encoding too. So does a `rev` that is no commit,
 /// which Nix refuses: a flake can work without that input, so it is locked with a
 /// warning. Beside a `type`, the whole URL stays, as in Nix.
 fn pinned_url(
@@ -312,7 +306,9 @@ fn pinned_url(
     attrs: &mut Attrs,
 ) -> Result<(), BuildError> {
     let Some((base, query)) = url.split_once('?') else {
-        attrs.insert("url".into(), url.into());
+        let canonical =
+            canonical_download_url(url).filter(|_| !matches!(named_by, NamedBy::TypedInput { .. }));
+        attrs.insert("url".into(), canonical.unwrap_or_else(|| url.into()).into());
         return Ok(());
     };
     let mut kept = Vec::new();
@@ -543,7 +539,51 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
             return Err(invalid(name, "a rev must name a commit"));
         }
     }
+    // Nix drops it, but the evaluator would refuse the lock.
+    if forge_host(kind).is_some() && attrs.get("dir").and_then(Value::as_str) == Some("") {
+        return Err(BuildError::Unsupported(format!(
+            "input '{name}': an empty 'dir'; leave it out"
+        )));
+    }
+    if matches!(kind, "github" | "gitlab" | "sourcehut" | "git") {
+        check_names(name, attrs)?;
+    }
     check_rev(name, attrs)
+}
+
+/// A host for a message. What is before an `@` can be a secret.
+fn without_user(host: &str) -> &str {
+    host.rsplit('@').next().unwrap_or(host)
+}
+
+/// Refuse a branch, tag or host that Nix refuses, before anything is requested.
+fn check_names(reference: &str, attrs: &Attrs) -> Result<(), BuildError> {
+    let text = |key| attrs.get(key).and_then(Value::as_str);
+    if let Some(name) = text("ref").filter(|name| !is_ref(name)) {
+        let reason = format!("'{name}' is not a valid branch or tag name");
+        return Err(invalid(reference, &reason));
+    }
+    let host = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
+    if let Some(name) = text("host").filter(|name| name.is_empty() || !name.chars().all(host)) {
+        let reason = format!("'{}' is not a valid host", without_user(name));
+        // The query repeats the host as it was given.
+        let reference = reference.split('?').next().unwrap_or(reference);
+        return Err(invalid(reference, &reason));
+    }
+    Ok(())
+}
+
+/// The rules of `git check-ref-format --allow-onelevel`. As in Nix, a name also does
+/// not start with `-`.
+fn is_ref(name: &str) -> bool {
+    !name.starts_with('-')
+        && !name.ends_with('.')
+        && name != "@"
+        && !["..", "@{"].iter().any(|part| name.contains(part))
+        && !name.contains(|c: char| c.is_ascii_control() || " ~^:?*[\\".contains(c))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 fn check_rev(reference: &str, attrs: &Attrs) -> Result<(), BuildError> {
@@ -594,10 +634,6 @@ pub(super) fn is_rev(text: &str) -> bool {
 /// A revision that can name a commit. No object has the ID zero.
 fn is_commit(text: &str) -> bool {
     is_rev(text) && !text.bytes().all(|b| b == b'0')
-}
-
-fn is_archive(url: &str) -> bool {
-    ARCHIVE_EXTENSIONS.iter().any(|ext| url.ends_with(ext))
 }
 
 /// Whether the evaluator can read the options of a declared Git URL. It compares
@@ -738,7 +774,7 @@ pub(super) fn to_url(attrs: &Attrs) -> String {
         "tarball" | "file" => {
             let url = redact_url(text("url"));
             let url = url.as_str();
-            let prefix = match (kind, is_archive(url.split('?').next().unwrap_or(url))) {
+            let prefix = match (kind, names_archive(url)) {
                 ("tarball", false) => "tarball+",
                 ("file", true) => "file+",
                 _ => "",
@@ -882,6 +918,72 @@ mod tests {
         ] {
             assert!(parse(url).is_err(), "{url}");
         }
+        for (url, host) in [("github://o/r", "o"), ("github://user:pw@x/o/r", "x")] {
+            let err = parse(url).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("'{host}' after '//' is a host")),
+                "{err}"
+            );
+            assert!(err.contains("'github:OWNER/REPO'") && err.contains("'github.com'"));
+            assert!(!err.contains("pw"), "{err}");
+        }
+    }
+
+    /// Nix 2.36.0 refuses each of these names before it requests anything.
+    #[test]
+    fn names_that_nix_refuses_are_refused() {
+        let refs = [
+            "main/",
+            "a//b",
+            "/main",
+            "..",
+            "a..b",
+            "main.lock",
+            ".a",
+            "a/.b",
+            "-a",
+            "@",
+            "a@%7Bb",
+            "a.",
+            "a%20b",
+            "a:b",
+            "",
+        ];
+        for name in refs {
+            for url in ["github:o/r", "gitlab:o/r", "git+https://example.org/r"] {
+                let err = parse(&format!("{url}?ref={name}")).unwrap_err().to_string();
+                assert!(err.contains("not a valid branch or tag name"), "{err}");
+            }
+        }
+        for name in [
+            "main",
+            "HEAD",
+            "refs/pull/1/head",
+            "a_b",
+            "a+b",
+            "a%23b",
+            "v1.0",
+            "a@b",
+            "a-",
+        ] {
+            parse(&format!("github:o/r?ref={name}")).unwrap();
+        }
+        for host in ["", "//x", "x:443", "u@x", "x%2Fy"] {
+            let url = format!("github:o/r?host={host}");
+            let err = parse(&url).unwrap_err().to_string();
+            assert!(err.contains("not a valid host"), "{err}");
+            let mut given = attrs(json!({"type": "github", "owner": "o", "repo": "r"}));
+            given.insert("host".into(), host.replace("%2F", "/").into());
+            assert!(check_attrs("t", &given).is_err());
+        }
+        parse("github:o/r?host=git.example.org").unwrap();
+        // Nix drops an empty directory. In a flake, evaluation could not read the lock.
+        assert_eq!(
+            parse("github:o/r?dir=").unwrap(),
+            parse("github:o/r").unwrap()
+        );
+        let empty = attrs(json!({"type": "github", "owner": "o", "repo": "r", "dir": ""}));
+        assert!(check_attrs("t", &empty).is_err());
     }
 
     /// Each pair has the same `original` in a lock by Nix 2.36.0.
