@@ -17,6 +17,8 @@ use std::time::Duration;
 
 /// Rename `from` to `to` unless something is there already, which is
 /// AlreadyExists. A sealed directory keeps its mode at the new name.
+/// An error can also follow the move, if the directory could not be sealed
+/// again at the new name.
 pub fn rename_noreplace(
     from_dir: impl AsFd,
     from: &Path,
@@ -68,11 +70,18 @@ fn unsealed(
     if mode.contains(Mode::WUSR) {
         return None;
     }
-    // Whoever else holds the lock keeps waiters out just as well.
-    let _ = flock(&opened, FlockOperation::NonBlockingLockExclusive);
+    // Without the lock a verifier could read the mode while it is opened up,
+    // so give up instead. A waiter holds its shared lock only for a moment.
+    if !lock_within_a_second(&opened, FlockOperation::NonBlockingLockExclusive) {
+        return None;
+    }
     fchmod(&opened, mode | Mode::WUSR).ok()?;
     let renamed = rename();
-    let sealed = fchmod(&opened, mode).map_err(io::Error::from);
+    // A directory that cannot be sealed again is an error even if it moved:
+    // no caller may take it for published.
+    let sealed = fchmod(&opened, mode)
+        .and_then(|()| fsync(&opened))
+        .map_err(io::Error::from);
     Some(renamed.and(sealed))
 }
 
@@ -86,12 +95,18 @@ pub fn wait_until_sealed(path: &Path) {
     if !mode_of(&opened).is_some_and(|mode| mode.contains(Mode::WUSR)) {
         return;
     }
+    lock_within_a_second(&opened, FlockOperation::NonBlockingLockShared);
+}
+
+/// Take the lock `operation` asks for, giving up after a second.
+fn lock_within_a_second(file: impl AsFd, operation: FlockOperation) -> bool {
     for _ in 0..100 {
-        match flock(&opened, FlockOperation::NonBlockingLockShared) {
+        match flock(&file, operation) {
             Err(rustix::io::Errno::WOULDBLOCK) => std::thread::sleep(Duration::from_millis(10)),
-            _ => return,
+            taken => return taken.is_ok(),
         }
     }
+    false
 }
 
 /// Seal `name` in `dir` again if it is a directory that a [rename_noreplace]
@@ -161,6 +176,18 @@ mod tests {
         fs::write(dir.path().join("file"), "").unwrap();
         reseal(&held, Path::new("file")).unwrap();
         reseal(&held, Path::new("absent")).unwrap();
+    }
+
+    #[test]
+    fn a_directory_someone_else_keeps_locked_is_not_opened_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sealed");
+        sealed(&path);
+        let holder = std::fs::File::open(&path).unwrap();
+        flock(&holder, FlockOperation::LockShared).unwrap();
+        let renamed = unsealed(CWD, &path, || unreachable!("renamed without the lock"));
+        assert!(renamed.is_none());
+        assert_eq!(mode(&path), 0o555);
     }
 
     #[test]
