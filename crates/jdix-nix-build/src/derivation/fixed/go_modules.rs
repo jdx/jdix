@@ -45,7 +45,7 @@ mod walk;
 
 const HOOK: &str = "buildGoModule";
 
-// The phases of nixpkgs since October 2020, with one space for all blanks.
+// The phases of nixpkgs since October 2020, as `one_line` writes them.
 const CONFIGURE: &str = "runHook preConfigure export GOCACHE=$TMPDIR/go-cache \
     export GOPATH=\"$TMPDIR/go\" cd \"";
 const DELETE_VENDOR: &str = "if [ ! -d vendor ]; then \
@@ -91,7 +91,11 @@ macro_rules! install {
 const PLAIN_INSTALL: &str = "runHook preInstall cp -r --reflink=auto vendor $out \
     runHook postInstall";
 
-const PHASES: [Phases; 5] = [
+const COMMENTED_INSTALL: &str = "runHook preInstall \
+    # remove cached lookup results and tiles\n cp -r --reflink=auto vendor $out \
+    runHook postInstall";
+
+const PHASES: [Phases; 6] = [
     // 0ba51a51f8 (2023-05-26), 23.11 and later.
     Phases {
         no_vendor: no_vendor!("'vendorHash = null;'"),
@@ -120,11 +124,18 @@ const PHASES: [Phases; 5] = [
         install: PLAIN_INSTALL,
         current: false,
     },
-    // 092aa94ca7 (2020-10-27), 21.05 to 22.05.
+    // a4461b97c6 (2021-08-05), 21.11 and 22.05.
     Phases {
         no_vendor: no_vendor!("'vendorSha256 = null;'"),
         vendor: PLAIN_VENDOR,
         install: PLAIN_INSTALL,
+        current: false,
+    },
+    // 092aa94ca7 (2020-10-27), 21.05.
+    Phases {
+        no_vendor: no_vendor!("'vendorSha256 = null;'"),
+        vendor: PLAIN_VENDOR,
+        install: COMMENTED_INSTALL,
         current: false,
     },
 ];
@@ -200,10 +211,7 @@ fn parse(
     if method != Method::Nar {
         return Err(format!("{HOOK} requires a recursive output"));
     }
-    let phase = |key: &str| {
-        let text = attrs.get(key)?;
-        Ok::<_, String>(text.split_whitespace().collect::<Vec<_>>().join(" "))
-    };
+    let phase = |key: &str| Ok::<_, String>(one_line(&attrs.get(key)?));
     let build = phase("buildPhase")?;
     if build.contains("go mod download") {
         return Err(format!("{HOOK} proxyVendor is unsupported"));
@@ -301,6 +309,24 @@ fn parse(
         go,
         hooks,
     })
+}
+
+/// A phase with one space for all blanks, except that a comment keeps the end of
+/// its line.
+fn one_line(phase: &str) -> String {
+    let mut text = String::new();
+    for line in phase.lines() {
+        for word in line.split_whitespace() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
+        if line.trim_start().starts_with('#') {
+            text.push('\n');
+        }
+    }
+    text
 }
 
 /// The minor version of the first `go-1.N.P` among store paths.

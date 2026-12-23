@@ -1367,6 +1367,70 @@ runHook postConfigure
     assert!(older(&sha256(&plain), "").contains("unknown version of Go"));
 }
 
+/// What `buildGoModule` of nixos-21.05 has for its defaults, blanks included.
+#[test]
+fn recognizes_the_phases_of_nixos_21_05() {
+    let configure = "runHook preConfigure
+
+export GOCACHE=$TMPDIR/go-cache
+export GOPATH=\"$TMPDIR/go\"
+cd \"./\"
+runHook postConfigure
+";
+    let build = "runHook preBuild
+  if [ -d vendor ]; then
+    echo \"vendor folder exists, please set 'vendorSha256 = null;' in your expression\"
+    exit 10
+  fi
+
+go mod vendor
+
+
+  mkdir -p vendor
+
+  runHook postBuild
+";
+    let install = "runHook preInstall
+
+# remove cached lookup results and tiles
+cp -r --reflink=auto vendor $out
+
+runHook postInstall
+";
+    let parse = |build: &str, install: &str| {
+        parse_with(&[
+            ("configurePhase", configure),
+            ("buildPhase", build),
+            ("installPhase", install),
+            (
+                "nativeBuildInputs",
+                "/nix/store/33333333333333333333333333333333-go-1.16.10",
+            ),
+        ])
+    };
+    let modules = parse(build, install).unwrap();
+    assert_eq!((modules.dir.as_str(), modules.go), ("", Some(16)));
+
+    let flags = build.replace(
+        "go mod vendor\n",
+        "if (( \"${NIX_DEBUG:-0}\" >= 1 )); then\n  goModVendorFlags+=(-v)\nfi
+go mod vendor \"${goModVendorFlags[@]}\"\n",
+    );
+    for (build, install) in [
+        // Only later phases have the flags, and they lack the comment.
+        (flags.as_str(), install),
+        (PACKAGE, install),
+        // The comment would hide the command.
+        (build, &install.replace("tiles\n", "tiles ")),
+        (build, &install.replace("cached", "all")),
+    ] {
+        let error = parse(build, install).unwrap_err();
+        assert!(error.contains("installPhase"), "{error}");
+    }
+    let plain = install.replace("# remove cached lookup results and tiles\n", "");
+    assert!(parse(&flags, &plain).is_ok());
+}
+
 #[test]
 fn recognizes_the_phases_of_build_go_module() {
     let modules = parse_with(&[]).unwrap();
