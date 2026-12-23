@@ -858,6 +858,8 @@ fn project_caches(
             super::trust::caches_allowed(
                 &root,
                 ".",
+                // Canonical like the root, so that it is seen to be in it.
+                &project.dir.canonicalize()?,
                 &format!("{}", project.file.display()),
                 &requested,
             )?
@@ -894,7 +896,8 @@ fn project_caches(
                 // The command looks for project config files at or above its path.
                 super::trust::allow_command(
                     &root,
-                    &project.dir,
+                    // Canonical like the root, so that it is seen to be in it.
+                &project.dir.canonicalize()?,
                     &jdix_trust::Grant::NixConfig(requested),
                 )?
             ));

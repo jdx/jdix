@@ -326,3 +326,16 @@ pub fn trust_now(
     println!("trusted exactly the current code of {}", code.shown());
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_digest_is_for_one_kind_and_contents() {
+        let of = |kind, contents| digest(kind, &json!(contents));
+        assert_eq!(of("app", "/a"), of("app", "/a"));
+        assert_ne!(of("app", "/a"), of("shell", "/a"));
+        assert_ne!(of("app", "/a"), of("app", "/b"));
+    }
+}

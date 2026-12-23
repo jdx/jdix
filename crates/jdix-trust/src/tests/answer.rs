@@ -1922,11 +1922,18 @@ fn a_grant_after_a_no_brings_nothing_back() {
 fn a_project_grant_after_a_broken_yes_brings_nothing_back() {
     let env = |name| Grant::env(name).unwrap();
     type End = fn(&Fixture);
-    let ends: [(End, &[&str]); 6] = [
+    let ends: [(End, &[&str]); 7] = [
         (|f| assert!(f.set(Trusted)), &["project"]),
         (|f| assert!(f.trust_contents(B)), &["project"]),
         (|f| assert!(f.store.clear_revoked(&f.root).unwrap()), &[]),
         (|f| drop(change(f, Change::Trust)), &["project"]),
+        (
+            |f| {
+                let new = Contents::new(".", ATTR, B).unwrap();
+                drop(change(f, Change::AllowContents(new)));
+            },
+            &["project"],
+        ),
         (
             |f| drop(change(f, Change::Allow(Grant::Project))),
             &["project"],

@@ -119,8 +119,12 @@ pub(super) fn ignored_or_not(store: &TrustStore, source: &Path) -> Result<Option
 /// It changes nothing about what is asked or refused. `flake` is the flake's
 /// directory below `root`, or `.`.
 pub(super) fn foreign(root: &Path, flake: &str) -> Option<String> {
+    foreign_in(root, &root.join(if flake == "." { "" } else { flake }))
+}
+
+/// The same for `dir`, at or below `root`, which has the flake or a `jdix.toml`.
+fn foreign_in(root: &Path, dir: &Path) -> Option<String> {
     let mut files = Vec::new();
-    let dir = root.join(if flake == "." { "" } else { flake });
     for dir in dir.ancestors().take_while(|dir| dir.starts_with(root)) {
         files.extend(super::settings::PROJECT_FILENAMES.map(|name| dir.join(name)));
     }
@@ -656,10 +660,12 @@ fn granted<'a>(
 /// terminal, ask about those that no grant covers, and `y` records a grant
 /// pinned to exactly the set shown. A cache whose host is not certain is left
 /// out with a warning. `what` names who asks, as in "flake 'path:/src'". The
-/// flake is in `flake` of the source `root`, `.` for the top.
+/// flake is in `flake` of the source `root`, `.` for the top, and the file that
+/// asks in `dir`.
 pub fn caches_allowed(
     root: &Path,
     flake: &str,
+    dir: &Path,
     what: &str,
     requested: &NixConfig,
 ) -> Result<Option<NixConfig>> {
@@ -674,15 +680,14 @@ pub fn caches_allowed(
     } else {
         None
     };
-    caches_allowed_in(&store()?, root, flake, what, requested, ask)
+    caches_allowed_in(&store()?, (root, flake, dir), what, requested, ask)
 }
 
 type Ask<'a> = &'a mut dyn FnMut(&str) -> Result<bool>;
 
 fn caches_allowed_in(
     store: &TrustStore,
-    root: &Path,
-    flake: &str,
+    (root, flake, dir): (&Path, &str, &Path),
     what: &str,
     requested: &NixConfig,
     ask: Option<Ask>,
@@ -701,7 +706,7 @@ fn caches_allowed_in(
     }
     let ask = ask.filter(|_| standing.ignored().is_none());
     let (Some(certain), Some(ask)) = (certain, ask) else {
-        if let Some(foreign) = foreign(root, flake) {
+        if let Some(foreign) = foreign_in(root, dir) {
             super::warn(&format!(
                 "{foreign}, and {} asks for caches or keys",
                 visible(what)
@@ -710,7 +715,7 @@ fn caches_allowed_in(
         return Ok(None);
     };
     let list = reviewed(&certain)?;
-    let foreign = foreign(root, flake).map_or_else(String::new, |foreign| foreign + "\n");
+    let foreign = foreign_in(root, dir).map_or_else(String::new, |foreign| foreign + "\n");
     if !ask(&visible(&format!(
         "{what} asks to use these caches and keys:\n{list}\n{foreign}"
     )))? {
@@ -1715,7 +1720,8 @@ mod tests {
                     Ok(yes)
                 };
                 let used =
-                    caches_allowed_in(&store, &root, ".", "x", &caches, Some(&mut ask)).unwrap();
+                    caches_allowed_in(&store, (&root, ".", &root), "x", &caches, Some(&mut ask))
+                        .unwrap();
                 (asked, used.is_some())
             };
             let variables = || {
@@ -2052,11 +2058,23 @@ mod tests {
         let good = NixConfig::new(["https://a.example"], ["k:1"]).unwrap();
         let requested = all(&["https://a.example"]);
         let allowed = |requested: &NixConfig, ask: Option<Ask>| {
-            caches_allowed_in(&store, &root, ".", "x", requested, ask).unwrap()
+            caches_allowed_in(&store, (&root, ".", &root), "x", requested, ask).unwrap()
         };
 
         assert_eq!(allowed(&requested, None), None);
         assert_eq!(allowed(&requested, Some(&mut |_| Ok(false))), None);
+        // The question names a project that others can change.
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o777);
+        let mut theirs = |list: &str| {
+            assert!(list.contains("other accounts can write to"), "{list}");
+            Ok(false)
+        };
+        assert_eq!(allowed(&requested, Some(&mut theirs)), None);
+        mode(0o700);
         let mut shown = String::new();
         let mut yes = |list: &str| {
             shown = list.to_owned();

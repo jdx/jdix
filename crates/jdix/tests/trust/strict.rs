@@ -40,6 +40,7 @@ mod shells {
 
     fn variables() -> Value {
         json!({
+            "BASH": { "type": "var", "value": "/bin/bash" },
             "PATH": exported("/s/bin"),
             "PYTHONPATH": exported("/s/python"),
             "GOPROXY": exported("off"),
@@ -84,7 +85,7 @@ mod shells {
             let out = run(fx, args);
             assert_success(&out);
             let (text, err) = (stdout(&out), stderr(&out));
-            for name in ["PYTHONPATH", "GOPROXY", "echo captured"] {
+            for name in ["PYTHONPATH", "GOPROXY", "echo captured", "\"BASH\""] {
                 assert!(!text.contains(name), "{args:?}: {text}");
             }
             assert!(text.contains("version"), "{args:?}: {text}");
@@ -103,6 +104,7 @@ mod shells {
             assert_eq!(stderr(&out), "", "{args:?}");
             assert!(stdout(&out).contains("PYTHONPATH"), "{args:?}");
         }
+        assert!(stdout(&run(fx, DATA[2])).contains("\"BASH\""));
         for args in [WHOLE[0], WHOLE[2], WHOLE[4]] {
             assert!(stdout(&run(fx, args)).contains("hook-ran\n"), "{args:?}");
         }
@@ -247,6 +249,17 @@ mod shells {
     /// `jdix` with `args` on a terminal: all it prints, after typing `answer` to
     /// the question. Without a question the answer is None. `after` is shell.
     fn typed(fx: &Fixture, args: &str, after: &str, answer: Option<&str>) -> Option<String> {
+        typed_while(fx, args, after, answer, || {})
+    }
+
+    /// The same, with `meanwhile` between the question and the answer.
+    fn typed_while(
+        fx: &Fixture,
+        args: &str,
+        after: &str,
+        answer: Option<&str>,
+        meanwhile: impl Fn(),
+    ) -> Option<String> {
         if !Path::new("/usr/bin/script").exists() {
             eprintln!("skipped: no script(1)");
             return None;
@@ -278,6 +291,7 @@ mod shells {
             let question = String::from_utf8_lossy(&all).contains("Trust exactly this?");
             if question && !asked {
                 asked = true;
+                meanwhile();
                 input.write_all(answer.unwrap_or("n").as_bytes()).unwrap();
             }
         }
@@ -297,6 +311,10 @@ mod shells {
             };
             assert!(text.contains("left out"), "{text}");
         }
+        let jdix = format!("DIRENV_IN_ENVRC=1 '{}'", env!("CARGO_BIN_EXE_jdix"));
+        let text = typed(&fx, "--version", &format!("; {jdix} env"), None).unwrap();
+        assert!(text.contains("left out"), "{text}");
+        typed(&fx, "env", "", Some("n")).unwrap();
         let text = typed(&fx, "dev -- /bin/echo entered", "", Some("n")).unwrap();
         for shown in [
             "echo hook-ran",
@@ -316,6 +334,20 @@ mod shells {
         done(&fx, &["--ignore"]);
         let text = typed(&fx, "dev -- /bin/echo entered", "", None).unwrap();
         assert!(text.contains("is ignored"), "{text}");
+    }
+
+    /// A yes to a question doesn't undo a `--ignore` that came before it.
+    #[test]
+    fn an_answer_never_ends_an_ignore() {
+        let fx = project();
+        let args = "dev -- /bin/echo entered";
+        let ignore = || drop(done(&fx, &["--ignore"]));
+        let Some(text) = typed_while(&fx, args, "", Some("y"), ignore) else {
+            return;
+        };
+        assert!(!text.contains("hook-ran\r\nentered"), "{text}");
+        let answer = store(&fx).answer(&fx.flake).unwrap();
+        assert_eq!(answer, Some(Answer::Declined));
     }
 
     /// Another account's files change what is said, and nothing else.
@@ -356,14 +388,55 @@ mod shells {
                 stderr(&theirs)
             );
         }
-        // An explicit yes counts.
+        // So it is for the flake itself.
+        mode(0o600);
+        let flake = fx.flake.join("flake.nix");
+        fs::set_permissions(&flake, fs::Permissions::from_mode(0o666)).unwrap();
+        let err = stderr(&run(&fx, WHOLE[0]));
+        let named = format!("other accounts can write to {}", flake.display());
+        assert!(err.contains(&named), "{err}");
+        // An explicit yes counts, and then there is nothing to say.
         let hook = jdix_trust::sha256_hex(b"echo hook-ran");
         let pin = format!("hook:.#{}=sha256:{hook}", attribute());
         done(&fx, &["--allow", "project", "--allow", &pin]);
         let out = run(&fx, WHOLE[0]);
         assert_success(&out);
         assert!(stdout(&out).contains("hook-ran"));
+        done(
+            &fx,
+            &["--allow", "env:PYTHONPATH", "--allow", "env:GOPROXY"],
+        );
+        for args in DATA {
+            assert_eq!(stderr(&run(&fx, args)), "", "{args:?}");
+        }
     }
+}
+
+/// A yes to the contents of a source in a repository doesn't beat the no of the
+/// repository.
+#[test]
+fn a_repository_that_refuses_stops_known_contents() {
+    let fx = Fixture::cached();
+    let source = fx.flake.join("N");
+    fs::create_dir(&source).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
+    assert_success(&fx.command("git").args(["init", "-q"]).output().unwrap());
+    strict(&fx);
+    let reference = format!("path:{}", source.display());
+    let hello = format!("{reference}#hello");
+    let ran = || run(&fx, &["run", &hello]);
+    assert!(stderr(&ran()).contains("strict trust is on"));
+    let app = format!("apps.{}.hello", system());
+    done(&fx, &["--attribute", &app, &reference]);
+    assert_success(&ran());
+    done(&fx, &["--untrust", "."]);
+    let out = ran();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("strict trust is on"));
+    done(&fx, &["--ignore", "."]);
+    let out = ran();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("is ignored"));
 }
 
 /// `run` and `x` with references run only the program or package that was

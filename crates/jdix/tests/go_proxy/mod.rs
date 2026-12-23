@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Output;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -414,6 +415,21 @@ fn modules_are_fetched_only_with_a_grant_for_this_go_sum() {
         assert!(err.contains("No module name was sent"), "{err}");
         assert_eq!(err.contains("is ignored: you chose"), flag == "--ignore");
         assert_eq!(go.sent(), [""; 0]);
+    }
+    // Whose project it is matters to whoever reads that.
+    let flake = go.fx.flake.join("flake.nix");
+    let mode = |mode| fs::set_permissions(&flake, fs::Permissions::from_mode(mode)).unwrap();
+    for (bits, named) in [(0o666, true), (0o600, false)] {
+        mode(bits);
+        let out = go
+            .command(env!("CARGO_BIN_EXE_jdix"))
+            .env("JDIX_ROOT", go.fx.base.join("refused"))
+            .args(["build", ".#one"])
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert_eq!(err.contains("other accounts can write to"), named, "{err}");
     }
     assert_success(&go.jdix(&["trust"]));
 

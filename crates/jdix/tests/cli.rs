@@ -1499,6 +1499,7 @@ fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
 /// A build from `dir` ignores the caches of its `jdix.toml` and prints the
 /// commands that grant them; after running those, the build uses them.
 fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     other_cache_in_jdix_toml(fx, dir);
     let build = || {
         let mut command = fx.jdix();
@@ -1520,6 +1521,16 @@ fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
         .unwrap_or_else(|| panic!("{err}"));
     assert!(line.starts_with("jdix trust "), "{line}");
     assert!(line.ends_with(&format!(" {}", dir.display())), "{line}");
+    // Another account's project is named, and that changes nothing else.
+    let file = dir.join("jdix.toml");
+    let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    let named = format!("other accounts can write to {}", file.display());
+    assert!(!err.contains(&named), "{err}");
+    mode(0o666);
+    let theirs = build();
+    assert_eq!(theirs.status.code(), Some(1));
+    assert!(stderr(&theirs).contains(&named), "{}", stderr(&theirs));
+    mode(0o600);
     run_printed(fx, line);
 
     let out = build();
