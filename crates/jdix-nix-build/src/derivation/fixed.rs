@@ -1177,9 +1177,13 @@ impl Fixed {
                 if raw.len() as u64 > MAX_PATCH {
                     return Err(self.failed("download exceeds patch limit"));
                 }
-                let normalized = patch
-                    .normalize(&raw)
-                    .map_err(|reason| self.failed(&reason))?;
+                let normalized = patch.normalize(&raw).map_err(|err| {
+                    if err.kind() == io::ErrorKind::Unsupported {
+                        Unsupported(format!("fixed-output derivation {}: {err}", self.drv))
+                    } else {
+                        self.failed(&err.to_string())
+                    }
+                })?;
                 let mut file = fs::File::create_new(&path)?;
                 file.write_all(&normalized)?;
                 file.sync_all()?;
