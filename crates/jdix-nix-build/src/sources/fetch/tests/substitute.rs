@@ -283,3 +283,170 @@ fn a_git_conflict_is_refused_before_any_other_tree_is_downloaded() {
         assert!(cache.0.borrow().is_empty());
     }
 }
+
+type Reasons = std::collections::BTreeMap<String, String>;
+
+/// Substitute what can be had, then fetch the same way without a network.
+fn available(
+    lock: &str,
+    cache: &MemoryCache,
+    fetch: impl FnMut(&str) -> io::Result<Box<dyn io::Read>>,
+) -> Result<(Reasons, FetchedSources), BuildError> {
+    let reasons =
+        FetchedSources::substitute_available(lock, digest(lock), cache, &client(), fetch)?;
+    let mut sources = FetchedSources::fetch_available(lock, digest(lock), cache, |_| {
+        Err::<io::Empty, _>(io::Error::other("offline"))
+    })?;
+    sources.explain(reasons.clone());
+    Ok((reasons, sources))
+}
+
+fn serve(remote: &Remote, key: &str) -> io::Result<Box<dyn io::Read>> {
+    let bytes = match key.starts_with("nar/") {
+        true => remote.file.clone(),
+        false => remote.info.clone().into_bytes(),
+    };
+    Ok(Box::new(io::Cursor::new(bytes)))
+}
+
+/// Fails after the first bytes of a response.
+struct Cut(bool);
+
+impl io::Read for Cut {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if std::mem::replace(&mut self.0, true) {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        buf[0] = 0;
+        Ok(1)
+    }
+}
+
+#[test]
+fn a_store_path_that_cannot_be_had_leaves_the_others() {
+    let (nar, gone) = (tree(), expected_nar());
+    let remote = Remote::new(&nar, &nar, KEY);
+    let lost = Remote::new(&gone, &gone, KEY);
+    // The signed size is far over the limit.
+    let mut huge = Remote::sized(&gone, &gone, KEY, 2 << 30);
+    huge.info = huge
+        .info
+        .replace(&format!("FileSize: {}", 2u32 << 30), "FileSize: 9")
+        .replace("Compression: none", "Compression: xz")
+        .replace(".nar\n", ".nar.xz\n");
+    let mut lock = lock(&nar);
+
+    lock["nodes"]["gone"] = self::lock(&gone)["nodes"]["src"].take();
+    lock["nodes"]["hg"] = json!({
+        "locked":{"type":"hg","url":"https://example.com/r","narHash":nar_hash(&nar)},
+        "original":{"type":"hg","url":"https://example.com/r"}
+    });
+    lock["nodes"]["root"]["inputs"] = json!({"nixpkgs":"src","gone":"gone","hg":"hg"});
+    let lock = lock.to_string();
+    let info = format!(
+        "{}.narinfo",
+        &store_path(&gone)["/nix/store/".len()..][..32]
+    );
+    let gone_nar = format!("nar/{}.nar", nix32(&Sha256::digest(&gone)));
+
+    type Answer<'a> = &'a dyn Fn(&str) -> io::Result<Box<dyn io::Read>>;
+    let cases: [(Answer<'_>, &str); 5] = [
+        (
+            &|_| Err(io::ErrorKind::NotFound.into()),
+            "locked store path is not in the binary cache",
+        ),
+        (&|_| Err(io::ErrorKind::TimedOut.into()), "timed out"),
+        (
+            &|key| match key.starts_with("nar/") {
+                true => Err(io::ErrorKind::NotFound.into()),
+                false => serve(&lost, key),
+            },
+            "entity not found",
+        ),
+        (
+            &|key| match key.starts_with("nar/") {
+                true => Ok(Box::new(Cut(false))),
+                false => serve(&lost, key),
+            },
+            "connection reset",
+        ),
+        (&|key| serve(&huge, key), "limit"),
+    ];
+    for (answer, expected) in cases {
+        let cache = MemoryCache::default();
+        let (reasons, sources) = available(&lock, &cache, |key| match key {
+            key if key == info || key == gone_nar => answer(key),
+            key => serve(&remote, key),
+        })
+        .unwrap();
+        assert_eq!(reasons.keys().collect::<Vec<_>>(), ["gone"]);
+        let reason = &sources.unavailable()["gone"];
+        assert!(reason.contains(expected), "{expected}: {reason}");
+        assert!(sources.unavailable()["hg"].contains("hg"));
+        assert_eq!(sources.labels().collect::<Vec<_>>(), ["src"]);
+        assert_eq!(
+            cache.0.borrow().keys().collect::<Vec<_>>(),
+            [&nar_hash(&nar)]
+        );
+        // The strict call still refuses the whole lock.
+        assert!(remote.substitute(&lock, &MemoryCache::default()).is_err());
+    }
+}
+
+#[test]
+fn a_wrong_store_path_is_never_only_missing() {
+    let nar = tree();
+    let good = lock(&nar);
+    let mut disputed = good.clone();
+    disputed["nodes"]["root"]["inputs"]["lib"] = json!("lib");
+    disputed["nodes"]["lib"] = json!({"locked":{
+        "type":"git","url":"https://example.com/r.git","lastModified":1,
+        "rev":"0123456789abcdef0123456789abcdef01234567","narHash":nar_hash(&nar)
+    }});
+    let other = expected_nar();
+    for (remote, lock, expected) in [
+        (
+            Remote::new(&nar, &nar, [8; 32]),
+            &good,
+            "no valid trusted signature",
+        ),
+        (
+            Remote::new(&other, &other, KEY),
+            &good,
+            "store path mismatch",
+        ),
+        (Remote::new(&nar, &other, KEY), &good, "signed size"),
+        (
+            Remote::new(&nar, &vec![0; nar.len()], KEY),
+            &good,
+            "substituted source node \"src\"",
+        ),
+        (
+            Remote::sized(&nar, &nar, KEY, nar.len() + 8),
+            &good,
+            "NAR is shorter than its signed size",
+        ),
+        (
+            Remote::new(&nar, &nar, KEY),
+            &disputed,
+            "checks of git node \"lib\"",
+        ),
+    ] {
+        let cache = MemoryCache::default();
+        let result = available(&lock.to_string(), &cache, |key| serve(&remote, key));
+        let err = result.err().unwrap().to_string();
+        assert!(err.contains(expected), "{expected}: {err}");
+        assert!(cache.0.borrow().is_empty());
+    }
+}
+
+#[test]
+fn a_reason_never_makes_an_input_unavailable() {
+    let nar = tree();
+    let lock = lock(&nar).to_string();
+    let cache = MemoryCache::default();
+    cache.0.borrow_mut().insert(nar_hash(&nar), nar.clone());
+    let mut sources = offline(&lock, &cache).unwrap();
+    sources.explain([("src".to_owned(), "gone".to_owned())].into());
+    assert!(sources.unavailable().is_empty());
+}

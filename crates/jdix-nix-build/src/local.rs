@@ -343,6 +343,19 @@ impl LocalFlake {
         FetchedSources::substitute_paths(&self.lock, digest, cache, client, fetch)
     }
 
+    /// Like [Self::substitute_paths], but only report a path that cannot be
+    /// had, as described by [FetchedSources::substitute_available]. Call this
+    /// before [Self::fetch_available].
+    pub fn substitute_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        client: &jdix_store::Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<std::collections::BTreeMap<String, String>, BuildError> {
+        let digest = Sha256::digest(&self.lock).into();
+        FetchedSources::substitute_available(&self.lock, digest, cache, client, fetch)
+    }
+
     /// Like [Self::fetch_with], but only record an input that cannot be had,
     /// as described by [FetchedSources::fetch_available]. Evaluation fails
     /// once it needs that input.

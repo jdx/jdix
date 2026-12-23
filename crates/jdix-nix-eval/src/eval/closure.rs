@@ -66,6 +66,9 @@ pub(crate) struct Inputs<'s, 'a> {
     pub root: &'s str,
     /// Lock labels without an archive, each with the reason.
     pub unavailable: &'s BTreeMap<String, String>,
+    /// The hashes the lock gives for `unavailable` sources. A request for
+    /// such a source must still match them.
+    pub kept: &'s [crate::locked_inputs::KeptHash],
     /// The number of archives mounted for the root and `nodes`. A relative
     /// input shares one.
     pub archives: usize,
@@ -92,7 +95,7 @@ pub(crate) fn evaluate<'a>(
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher, inputs.kept);
     eval.realize = inputs.realize;
     eval.environment = inputs.environment;
     // Extras follow the graph archives in the bundle. Register only their
@@ -140,7 +143,7 @@ pub(crate) fn print<'a>(
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher, inputs.kept);
     eval.realize = inputs.realize;
     eval.environment = request.environment;
     for (offset, extra) in inputs.extras.iter().enumerate() {

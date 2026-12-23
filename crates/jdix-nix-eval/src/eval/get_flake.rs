@@ -10,7 +10,7 @@ use super::closure::{LockedNode, Meta};
 use super::fetch_tree::{full_rev, https, sri, valid_name};
 use super::{Eval, Head, Id, MAYBE_ABSENT, MAYBE_ABSENT_FIELDS};
 use crate::bundle::TreeId;
-use crate::locked_inputs::{self, Forge, Location, RootTree, Spelling};
+use crate::locked_inputs::{self, Forge, KeptSource, Location, RootTree, Spelling};
 use crate::verified::LockedFetch;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -269,6 +269,7 @@ impl<'a> Eval<'a> {
 
     // A GitHub tree with its sourceInfo fields. A tree from the root lock
     // keeps its identity and lock metadata, and also has a sourceInfo value.
+    // The lock's hash also applies if its input has no tree.
     // Only a missing tree may be fetched. Ambiguous pins and exhausted
     // budgets stay errors.
     pub(super) fn github_source(
@@ -279,6 +280,11 @@ impl<'a> Eval<'a> {
         hash: Option<String>,
         mismatch: Error,
     ) -> Result<(TreeId, Info, Option<Id>)> {
+        let same = |source: &KeptSource| {
+            matches!(source, KeptSource::GitHub { owner: o, repo: r, rev: commit }
+                if o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo) && commit == rev)
+        };
+        let hash = self.required_hash(hash, same, &mismatch)?;
         let mut pinned = None;
         if let Some((pin, found)) = self.github_tree(owner, repo, rev)? {
             if hash.as_deref().is_some_and(|given| given != pin.nar_hash) {

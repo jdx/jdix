@@ -1,7 +1,7 @@
 //! Parse `.gitattributes` files and apply `eol=crlf` checkout line-ending
 //! conversion for native `fetchgit` checkouts.
 
-use super::{invalid, too_large};
+use super::too_large;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

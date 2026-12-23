@@ -1,6 +1,8 @@
 //! Locked inputs without a verified archive.
 use super::*;
-use jdix_nix_eval::verified::{SourceOptions, resolve_installable_at_with_sources};
+use jdix_nix_eval::verified::{
+    FetchedArchive, LockedFetch, LockedFetcher, SourceOptions, resolve_installable_at_with_sources,
+};
 
 const CHILD: &str = r#"{ outputs = { self }: { name = "child"; }; }"#;
 const PARENT: &str = r#"{
@@ -663,4 +665,219 @@ fn a_lock_cannot_place_a_relative_input_in_a_missing_flake() {
             assert!(matches!(err.root(), Error::Inputs(_)), "{owner}: {err}");
         }
     }
+}
+
+/// Answers every request with one tree, as a server with other contents would.
+struct Server<'a> {
+    tree: &'a Archive,
+    calls: std::sync::Mutex<Vec<LockedFetch>>,
+}
+
+impl LockedFetcher for Server<'_> {
+    fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+        self.calls.lock().unwrap().push(request.clone());
+        Ok(FetchedArchive {
+            nar: &self.tree.nar,
+            nar_hash: &self.tree.hash,
+            last_modified: 1_700_000_000,
+        })
+    }
+}
+
+/// Evaluate `name` with `parent` locked as given and unavailable, and with a
+/// fetcher that serves `tree`. Also return the requests it got.
+fn request(
+    locked: Value,
+    tree: &Archive,
+    name: &str,
+) -> (Result<FlakeClosure, Error>, Vec<LockedFetch>) {
+    // An override can lock an input of any kind, whatever flake.nix declares.
+    let mut original = locked.clone();
+    for key in ["narHash", "rev", "lastModified"] {
+        original.as_object_mut().unwrap().remove(key);
+    }
+    let nodes = json!({ "parent": { "locked": locked, "original": original } });
+    let lock = lock(nodes, json!({ "parent": "parent" }));
+    let flake = format!(
+        r#"{{ inputs.parent.url = "github:example/parent";
+        outputs = inputs: {{ packages.x86_64-linux.default = derivation {{
+            name = {name}; system = "x86_64-linux"; builder = "/never";
+        }}; }}; }}"#
+    );
+    let root = archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+    let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let server = Server {
+        tree,
+        calls: Default::default(),
+    };
+    let missing = [("parent".to_owned(), "host is gone".to_owned())].into();
+    let overridden = ["parent".to_owned()];
+    let options = SourceOptions {
+        unavailable: Some(&missing),
+        fetcher: Some(&server),
+        overridden_inputs: &overridden,
+        ..Default::default()
+    };
+    let package = Installable::Package("default");
+    let none = BTreeMap::new();
+    let found =
+        resolve_installable_at_with_sources(&lock, &root, "", &none, SYSTEM, package, options)
+            .map(|found| found.closure);
+    (found, server.calls.into_inner().unwrap())
+}
+
+#[test]
+fn the_hash_of_a_missing_input_binds_every_request_for_its_source() {
+    let good = archive(&[("flake.nix", CHILD), ("name", "good")]);
+    let evil = archive(&[("flake.nix", CHILD), ("name", "evil")]);
+    let hash = good.hash.as_str();
+    let github = |owner: &str, hash: &str| {
+        format!(
+            r#"fetchTree {{ type = "github"; owner = "{owner}"; repo = "parent"; rev = "{REV}"; {hash} }}"#
+        )
+    };
+    let flake = |hash: &str| {
+        format!(r#"(builtins.getFlake "github:example/parent/{REV}{hash}").sourceInfo"#)
+    };
+    let git = |url: &str, hash: &str| {
+        format!(
+            r#"fetchTree {{ type = "git"; url = "https://{url}"; rev = "{REV}"; ref = "HEAD"; shallow = true; {hash} }}"#
+        )
+    };
+    let fetch_git = |options: &str| {
+        format!(
+            r#"builtins.fetchGit {{ url = "https://github.com/example/parent"; rev = "{REV}"; {options} }}"#
+        )
+    };
+    let archives = [github("example", ""), github("Example", ""), flake("")];
+    let commits = [
+        git("github.com/example/parent", ""),
+        git("github.com/example/parent.git", ""),
+        git("gitlab.com/example/mirror", ""),
+        fetch_git(""),
+        fetch_git(r#"name = "other";"#),
+    ];
+    let with_submodules = [fetch_git("submodules = true;")];
+    let locked = |fields: Value| {
+        let mut locked = json!({ "rev": REV, "narHash": hash });
+        let fields = fields.as_object().unwrap().clone();
+        locked.as_object_mut().unwrap().extend(fields);
+        locked
+    };
+    let hub = |fields: Value| {
+        let mut locked = locked(json!({ "type": "github", "owner": "example", "repo": "parent" }));
+        let fields = fields.as_object().unwrap().clone();
+        locked.as_object_mut().unwrap().extend(fields);
+        locked
+    };
+    let repository = "https://github.com/example/parent";
+    let tarball = format!("{repository}/archive/{REV}.tar.gz");
+    for (locked, requests) in [
+        (hub(json!({ "lastModified": 1 })), &archives[..]),
+        // These nodes are not supported, but they name the same archive.
+        (hub(json!({ "host": "github.com" })), &archives),
+        (hub(json!({ "treeHash": "x" })), &archives),
+        (
+            json!({ "type": "tarball", "url": tarball, "narHash": hash }),
+            &archives,
+        ),
+        (
+            locked(json!({ "type": "git", "url": repository })),
+            &commits,
+        ),
+        (
+            locked(json!({ "type": "git", "url": "ssh://git@github.com/example/parent" })),
+            &commits,
+        ),
+        (
+            locked(json!({ "type": "git", "url": repository, "submodules": true })),
+            &with_submodules,
+        ),
+    ] {
+        for source in requests {
+            let name = format!(r#"builtins.readFile "${{{source}}}/name""#);
+            let (found, calls) = request(locked.clone(), &evil, &name);
+            let err = found.unwrap_err().to_string();
+            assert!(
+                err.contains("NAR hash mismatch"),
+                "{locked} {source}: {err}"
+            );
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].nar_hash(), Some(hash), "{locked} {source}");
+            // The locked contents are still accepted.
+            let (found, _) = request(locked.clone(), &good, &name);
+            assert_eq!(names(&found.unwrap()), ["good"], "{locked} {source}");
+        }
+    }
+
+    // A request with another hash is refused before it is sent.
+    let other = format!(r#"narHash = "{}";"#, evil.hash);
+    let query = format!("?narHash={}", evil.hash.replace('+', "%2B"));
+    for (kind, source) in [
+        ("github", github("example", &other)),
+        ("github", flake(&query)),
+        ("git", git("github.com/example/parent", &other)),
+        ("git", fetch_git(&other)),
+    ] {
+        let locked = match kind {
+            "git" => locked(json!({ "type": "git", "url": repository })),
+            _ => hub(json!({})),
+        };
+        let name = format!(r#"builtins.readFile "${{{source}}}/name""#);
+        let (found, calls) = request(locked, &evil, &name);
+        let err = found.unwrap_err().to_string();
+        assert!(err.contains("narHash mismatch"), "{source}: {err}");
+        assert!(calls.is_empty(), "{source}");
+    }
+
+    // Another commit, repository or host is another source.
+    for (locked, source) in [
+        (hub(json!({ "repo": "other" })), &archives[0]),
+        (hub(json!({ "rev": "1".repeat(40) })), &archives[0]),
+        (hub(json!({ "host": "github.example.com" })), &archives[0]),
+        (hub(json!({})), &commits[0]),
+        (
+            locked(json!({ "type": "git", "url": repository, "rev": "1".repeat(40) })),
+            &commits[0],
+        ),
+        (
+            locked(json!({ "type": "git", "url": repository, "submodules": true })),
+            &commits[0],
+        ),
+    ] {
+        let name = format!(r#"builtins.readFile "${{{source}}}/name""#);
+        let (found, calls) = request(locked.clone(), &evil, &name);
+        assert_eq!(names(&found.unwrap()), ["evil"], "{locked} {source}");
+        assert_eq!(calls[0].nar_hash(), None, "{locked} {source}");
+    }
+}
+
+#[test]
+fn an_input_below_a_missing_flake_keeps_its_hash_too() {
+    let data = Fixture::new();
+    let lock = data.lock(json!({ "lib": "lib", "parent": "parent" }));
+    let fetch = format!(
+        r#"(fetchTree {{ type = "github"; owner = "example"; repo = "child"; rev = "{REV}"; }}).rev"#
+    );
+    let run = |lock: &str| {
+        let inputs = [("lib", &data.lib)];
+        data.run(&root("", &fetch), lock, &inputs, &["parent"])
+    };
+    // Without a fetcher, the refused request is reported.
+    let err = run(&lock).unwrap_err();
+    assert!(matches!(err.root(), Error::FetchUnavailable(_)), "{err}");
+
+    // A present input cannot serve the source under another hash.
+    let mut same: Value = serde_json::from_str(&lock).unwrap();
+    same["nodes"]["lib"]["locked"]["repo"] = json!("child");
+    same["nodes"]["lib"]["original"]["repo"] = json!("child");
+    let flake = root("", &fetch).replace("example/lib", "example/child");
+    let run = |lock: &Value| {
+        let inputs = [("lib", &data.lib)];
+        data.run(&flake, &lock.to_string(), &inputs, &["parent"])
+    };
+    let err = run(&same).unwrap_err().to_string();
+    assert!(err.contains("narHash mismatch"), "{err}");
+    same["nodes"]["child"]["locked"]["narHash"] = json!(data.lib.hash);
+    assert_eq!(names(&run(&same).unwrap()), [REV]);
 }

@@ -641,6 +641,7 @@ fn run_locked(
     let unavailable = options.unavailable.unwrap_or(&none);
     let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
     let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
+    let kept = locked_inputs::kept_hashes(lock, withheld.keys()).map_err(invalid)?;
     let locks = |label: &String| graph.nodes.get(label).is_some_and(|n| n.source.is_some());
     // An archive below an unavailable input may be left out, no other.
     let missing = |label: &String| !inputs.contains_key(label) && !withheld.contains_key(label);
@@ -787,6 +788,7 @@ fn run_locked(
             nodes: &nodes,
             root: &graph.root,
             unavailable: &withheld,
+            kept: &kept,
             archives: sources.len(),
             extras: options.fetch_trees,
             fetcher: options.fetcher,

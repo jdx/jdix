@@ -217,6 +217,81 @@ pub fn fetch_available_pins(lock: &str) -> Result<AvailablePins, Error> {
     Ok(found)
 }
 
+/// A source that evaluated code can also request, with the hash its lock node
+/// gives. The node itself has no archive that evaluation may read.
+#[cfg(feature = "verified-sources")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeptHash {
+    pub source: KeptSource,
+    /// The text of the lock. A request for a hash that is not canonical fails.
+    pub nar_hash: String,
+}
+
+#[cfg(feature = "verified-sources")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeptSource {
+    /// The archive of a commit on github.com.
+    GitHub {
+        owner: String,
+        repo: String,
+        rev: String,
+    },
+    /// The tree of a Git commit. Its ID names the same tree at every URL.
+    Git { rev: String, submodules: bool },
+}
+
+/// The hashes that `labels` of a lock give for sources which a request without
+/// a hash can name. Every other request has a hash of its own. This includes
+/// nodes that this crate does not support otherwise.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn kept_hashes<'l>(
+    lock: &str,
+    labels: impl Iterator<Item = &'l String>,
+) -> Result<Vec<KeptHash>, Error> {
+    let raw = wire::parse(lock)?;
+    Ok(labels
+        .filter_map(|label| raw.nodes.get(label)?.locked.as_ref())
+        .filter_map(kept_hash)
+        .collect())
+}
+
+#[cfg(feature = "verified-sources")]
+fn kept_hash(attrs: &wire::Attrs) -> Option<KeptHash> {
+    let text = |key| attrs.get(key).and_then(|v| v.as_str());
+    let set = |key| attrs.get(key).is_some_and(|v| v.as_bool() != Some(false));
+    let github = |owner: &str, repo: &str, rev: &str| KeptSource::GitHub {
+        owner: owner.into(),
+        repo: repo.into(),
+        rev: rev.into(),
+    };
+    let source = match text("type")? {
+        "github" if !attrs.contains_key("host") || text("host") == Some("github.com") => {
+            github(text("owner")?, text("repo")?, text("rev")?)
+        }
+        // The URL that a `github` request downloads.
+        "tarball" => {
+            let path = text("url")?.strip_prefix("https://github.com/")?;
+            let mut parts = path.split('/');
+            let (owner, repo) = (parts.next()?, parts.next()?);
+            let rev = match (parts.next()?, parts.next()?, parts.next()) {
+                ("archive", file, None) => file.strip_suffix(".tar.gz")?,
+                _ => return None,
+            };
+            github(owner, repo, rev)
+        }
+        // These options select another tree of the same commit.
+        "git" if !set("lfs") && !set("exportIgnore") => KeptSource::Git {
+            rev: text("rev")?.into(),
+            submodules: set("submodules"),
+        },
+        _ => return None,
+    };
+    Some(KeptHash {
+        source,
+        nar_hash: text("narHash")?.into(),
+    })
+}
+
 fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     let invalid = || Error::InvalidSource(id.into());
     let unlocked = || Error::Unlocked(id.into());

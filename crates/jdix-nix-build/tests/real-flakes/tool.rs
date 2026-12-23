@@ -697,20 +697,24 @@ fn fetch(args: &[String]) -> Value {
         Err(err) => return error_json("snapshot", &err),
     };
     // As the CLI does with its default substituter and key.
-    let substituted = root.substitute_paths(&cache, &jdix_store::Client::default(), |key| {
+    let substituted = root.substitute_available(&cache, &jdix_store::Client::default(), |key| {
         curl_url(&format!("{}{key}", realize::CACHE), &[], None, None)
     });
-    if let Err(err) = substituted {
-        return error_json("fetch", &err);
-    }
+    let missing = match substituted {
+        Ok(missing) => missing,
+        Err(err) => return error_json("fetch", &err),
+    };
     match root.fetch_available(&cache, curl) {
-        Ok(inputs) => json!({
-            "status": "ok",
-            "root_nar_hash": root.nar_hash(),
-            "downloads": inputs.downloads(),
-            "inputs": inputs.labels().collect::<Vec<_>>(),
-            "unavailable": inputs.unavailable(),
-        }),
+        Ok(mut inputs) => {
+            inputs.explain(missing);
+            json!({
+                "status": "ok",
+                "root_nar_hash": root.nar_hash(),
+                "downloads": inputs.downloads(),
+                "inputs": inputs.labels().collect::<Vec<_>>(),
+                "unavailable": inputs.unavailable(),
+            })
+        }
         Err(err) => error_json("fetch", &err),
     }
 }

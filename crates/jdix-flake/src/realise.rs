@@ -166,14 +166,16 @@ impl Session {
                 .snapshot
                 .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
         }
-        flake
-            .snapshot
-            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
-                self.substitute(key)
-            })?;
-        let inputs = flake
+        let missing =
+            flake
+                .snapshot
+                .substitute_available(&self.cache, &self.client.borrow(), |key| {
+                    self.substitute(key)
+                })?;
+        let mut inputs = flake
             .snapshot
             .fetch_available(&self.cache, |request| send(request))?;
+        inputs.explain(missing);
         for (input, reason) in inputs.unavailable() {
             self.report
                 .debug(&format!("flake input '{input}' is unavailable: {reason}"));

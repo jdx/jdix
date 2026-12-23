@@ -1,10 +1,11 @@
 //! Fill the source cache with locked nixpkgs store paths from a binary cache.
-use super::{FetchedSources, MAX_ENTRIES, MAX_NAR_BYTES, SourceCache};
+use super::{FetchedSources, MAX_ENTRIES, MAX_NAR_BYTES, Received, SourceCache};
 use super::{authenticated_pins, cache, input_limits};
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::Location;
 use jdix_store::source::ReadNarError;
 use jdix_store::{Client, derivation::FixedHash};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
@@ -37,54 +38,105 @@ impl FetchedSources {
         lock_sha256: [u8; 32],
         cache: &dyn SourceCache,
         client: &Client,
-        mut fetch: impl FnMut(&str) -> io::Result<R>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<usize, BuildError> {
-        let (pins, _) = authenticated_pins(lock, lock_sha256, false)?;
-        let mut paths: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (label, pin) in &pins {
-            // Reading the pins checked that the path is the narHash's.
-            if matches!(pin.location, Location::CachedPath) {
-                paths.entry(&pin.nar_hash).or_default().push(label);
+        Ok(substitute(lock, lock_sha256, cache, client, false, fetch)?.0)
+    }
+
+    /// Like [Self::substitute_paths], but keep going past a path that cannot
+    /// be had: the binary cache lacks it, a transfer fails, or it is over a
+    /// size or entry limit. Return the reason for each, by node label. A lock
+    /// may also hold nodes that this crate does not support.
+    ///
+    /// Everything else is still an error: a narinfo without a trusted
+    /// signature or for another tree, bytes that do not match the `narHash`,
+    /// a conflict with a `git` node, a malformed lock and a cache failure.
+    /// Nothing unverified is stored.
+    ///
+    /// Call this before [Self::fetch_available], which then finds no source
+    /// for these labels either. [Self::explain] gives it their reasons.
+    pub fn substitute_available<R: Read>(
+        lock: &str,
+        lock_sha256: [u8; 32],
+        cache: &dyn SourceCache,
+        client: &Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<BTreeMap<String, String>, BuildError> {
+        Ok(substitute(lock, lock_sha256, cache, client, true, fetch)?.1)
+    }
+
+    /// Replace the reason of each input that is [unavailable](Self::unavailable)
+    /// and has one in `reasons`, as [Self::substitute_available] returns.
+    /// Other labels are ignored, so this never makes an input unavailable.
+    pub fn explain(&mut self, reasons: BTreeMap<String, String>) {
+        for (label, reason) in reasons {
+            if let Some(known) = self.unavailable.get_mut(&label) {
+                *known = reason;
             }
         }
-        // Refuse every conflict before the first download.
-        let mut missing = Vec::new();
-        for (nar_hash, labels) in paths {
-            // The fetch verifies an existing entry and refuses a damaged one.
-            if cache::open(cache, nar_hash, false, false)?.is_some() {
-                continue;
-            }
-            let label = labels[0];
-            if let Some((git, _)) = pins
-                .iter()
-                .find(|(_, pin)| pin.nar_hash == nar_hash && super::claims_metadata(&pin.location))
-            {
-                return Err(BuildError::Unsupported(format!(
-                    "source node {label:?}: substituting it would skip the lastModified and revCount checks of git node {git:?}"
-                )));
-            }
-            missing.push((nar_hash, labels));
+    }
+}
+
+// Store the missing paths. Return how many were stored and, with `set_aside`,
+// why each other label has none. Else such a path is an error.
+fn substitute<R: Read>(
+    lock: &str,
+    lock_sha256: [u8; 32],
+    cache: &dyn SourceCache,
+    client: &Client,
+    set_aside: bool,
+    mut fetch: impl FnMut(&str) -> io::Result<R>,
+) -> Result<(usize, BTreeMap<String, String>), BuildError> {
+    let (pins, _) = authenticated_pins(lock, lock_sha256, set_aside)?;
+    let mut paths: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (label, pin) in &pins {
+        // Reading the pins checked that the path is the narHash's.
+        if matches!(pin.location, Location::CachedPath) {
+            paths.entry(&pin.nar_hash).or_default().push(label);
         }
-        let (mut nar_bytes, mut entries) = (MAX_NAR_BYTES, MAX_ENTRIES);
-        let mut stored = 0;
-        for (nar_hash, labels) in missing {
-            let label = labels[0];
-            let invalid = |err: &dyn std::fmt::Display| {
-                BuildError::Invalid(format!("substituted source node {label:?}: {err}"))
-            };
-            let digest = match FixedHash::parse_sha256(nar_hash, None, Some("recursive")) {
-                Ok(FixedHash::Nar(digest)) => digest,
-                _ => return Err(invalid(&"unexpected narHash")),
-            };
-            let limits = input_limits(nar_bytes, entries, labels.len());
-            let nar = client
-                .open_source_nar(digest, limits.nar_bytes as u64, &mut fetch)?
-                .ok_or_else(|| {
-                    BuildError::Unsupported(format!(
-                        "source node {label:?}: locked store path is not in the binary cache"
-                    ))
-                })?;
-            let archive = limits.read_nar(nar, nar_hash).map_err(|err| match err {
+    }
+    // Refuse every conflict before the first download.
+    let mut missing = Vec::new();
+    for (nar_hash, labels) in paths {
+        // The fetch verifies an existing entry and refuses a damaged one.
+        if cache::open(cache, nar_hash, false, false)?.is_some() {
+            continue;
+        }
+        let label = labels[0];
+        if let Some((git, _)) = pins
+            .iter()
+            .find(|(_, pin)| pin.nar_hash == nar_hash && super::claims_metadata(&pin.location))
+        {
+            return Err(BuildError::Unsupported(format!(
+                "source node {label:?}: substituting it would skip the lastModified and revCount checks of git node {git:?}"
+            )));
+        }
+        missing.push((nar_hash, labels));
+    }
+    let (mut nar_bytes, mut entries) = (MAX_NAR_BYTES, MAX_ENTRIES);
+    let mut stored = 0;
+    let mut unavailable = BTreeMap::new();
+    // Bytes of the current path's responses.
+    let received = Cell::new(0);
+    let mut fetch = |key: &str| {
+        fetch(key).map(|inner| Received {
+            inner,
+            bytes: &received,
+        })
+    };
+    for (nar_hash, labels) in missing {
+        let label = labels[0];
+        let invalid = |err: &dyn std::fmt::Display| {
+            BuildError::Invalid(format!("substituted source node {label:?}: {err}"))
+        };
+        let digest = match FixedHash::parse_sha256(nar_hash, None, Some("recursive")) {
+            Ok(FixedHash::Nar(digest)) => digest,
+            _ => return Err(invalid(&"unexpected narHash")),
+        };
+        let limits = input_limits(nar_bytes, entries, labels.len());
+        received.set(0);
+        let found = match client.open_source_nar(digest, limits.nar_bytes as u64, &mut fetch) {
+            Ok(Some(nar)) => limits.read_nar(nar, nar_hash).map_err(|err| match err {
                 // The archive has the wrong length or cannot be decompressed.
                 ReadNarError::Read(source) if source.kind() == io::ErrorKind::InvalidData => {
                     invalid(&source)
@@ -93,13 +145,53 @@ impl FetchedSources {
                     url: format!("source node {label:?}"),
                     source,
                 },
+                ReadNarError::Invalid(err) if err.kind() == io::ErrorKind::FileTooLarge => {
+                    BuildError::SourceLimit(format!("substituted source node {label:?}: {err}"))
+                }
                 ReadNarError::Invalid(err) => invalid(&err),
-            })?;
-            nar_bytes -= archive.nar_size() * labels.len();
-            entries -= archive.entries() * labels.len();
-            cache.store(nar_hash, &archive.nar()?)?;
-            stored += 1;
-        }
-        Ok(stored)
+            }),
+            Ok(None) => Err(BuildError::Unsupported(format!(
+                "source node {label:?}: locked store path is not in the binary cache"
+            ))),
+            Err(err) => Err(err.into()),
+        };
+        let archive = match found {
+            Ok(archive) => archive,
+            Err(err) if set_aside && cannot_be_had(&err) => {
+                // As for a download. The signed size of a tree over the
+                // limit is known before its transfer.
+                let spent = match &err {
+                    BuildError::SourceLimit(_) => received.get().max(limits.nar_bytes),
+                    _ => received.get(),
+                };
+                nar_bytes = nar_bytes.saturating_sub(spent);
+                let reason = match err {
+                    BuildError::Unsupported(reason) => reason,
+                    BuildError::Cache(err) => format!("source node {label:?}: {err}"),
+                    err => err.to_string(),
+                };
+                for label in labels {
+                    unavailable.insert(label.to_owned(), reason.clone());
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        nar_bytes -= archive.nar_size() * labels.len();
+        entries -= archive.entries() * labels.len();
+        cache.store(nar_hash, &archive.nar()?)?;
+        stored += 1;
+    }
+    Ok((stored, unavailable))
+}
+
+// Whether a path is only missing. Any other error says that something is wrong.
+fn cannot_be_had(err: &BuildError) -> bool {
+    match err {
+        BuildError::Unsupported(_) | BuildError::SourceLimit(_) => true,
+        BuildError::Cache(jdix_store::Error::Limit) => true,
+        BuildError::Cache(jdix_store::Error::Fetch { source, .. })
+        | BuildError::Fetch { source, .. } => source.kind() != io::ErrorKind::InvalidData,
+        _ => false,
     }
 }

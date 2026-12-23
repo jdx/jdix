@@ -2266,7 +2266,11 @@ fn an_input_that_follows_its_own_flake_is_lazy_as_in_nix_2_36() {
         let error = run(&loops, nested, path).unwrap_err();
         assert_eq!(error.root(), &Error::Recursion);
         // Only an alias can lead back, never a second copy of the node.
-        assert!(run(child, nested, json!("child")).is_err());
+        let error = run(child, nested, json!("child")).unwrap_err();
+        let Error::Inputs(error) = error.root() else {
+            panic!("{error}");
+        };
+        assert_eq!(**error, jdix_nix_eval::locked_inputs::Error::Cycle);
     }
     // The declaration names the flake itself, not the one around it. Nix 2.36
     // uses such an edited lock as written, but jdix checks it against flake.nix.
