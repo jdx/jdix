@@ -48,7 +48,8 @@ pub(super) fn renames(input: &Path, names: &[OsString], paths: &Paths) -> io::Re
 
 /// The new target of the link `input` to `target`, if that is the name of a
 /// cache next to it that changes. Refuses any other link to such a name,
-/// because it can lead through other links and objects.
+/// because it can lead through other links and objects. Fontconfig links to
+/// the cache itself, never to another link.
 pub(super) fn link(input: &Path, target: &Path, paths: &Paths) -> io::Result<Option<PathBuf>> {
     let Some(name) = target.file_name().filter(|name| is_cache_name(name)) else {
         return Ok(None);
@@ -59,7 +60,11 @@ pub(super) fn link(input: &Path, target: &Path, paths: &Paths) -> io::Result<Opt
     if target.as_os_str() != name {
         return Err(unsupported("symlink to a Fontconfig cache elsewhere"));
     }
-    let Some(new) = renamed(&input.with_file_name(name), paths)? else {
+    let cache = input.with_file_name(name);
+    if cache.is_symlink() {
+        return Err(unsupported("symlink to a link to a Fontconfig cache"));
+    }
+    let Some(new) = renamed(&cache, paths)? else {
         return Ok(None);
     };
     let own = input.file_name().filter(|name| is_cache_name(name));

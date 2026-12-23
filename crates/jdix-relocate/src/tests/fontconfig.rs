@@ -74,7 +74,7 @@ fn files(version: u32, root: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 struct Relocated {
-    prefix: Temp,
+    _prefix: Temp,
     report: Report,
 }
 
@@ -98,7 +98,10 @@ fn relocated_into(
     report.verify_at(prefix.path())?;
     let again = crate::verify_relocated(source.path(), prefix.path(), &objects)?;
     assert_eq!(again, report);
-    Ok(Relocated { prefix, report })
+    Ok(Relocated {
+        _prefix: prefix,
+        report,
+    })
 }
 
 fn relocated(
@@ -165,21 +168,41 @@ fn links_with_older_versions_follow_a_font_cache() {
 }
 
 #[test]
-fn an_object_with_a_short_name_keeps_the_current_time() {
-    // Another prefix could use the name for other fonts, and Fontconfig would
-    // take the user's cache for these as valid.
-    let prefix = private_prefix(fonts().store_path.len() - 5);
-    let copy = relocated_into(prefix, &files(9, &fonts().store_path), &[]).unwrap();
-    let root = copy.root(&fonts());
-    assert!(
-        root.strip_prefix(copy.prefix.path())
-            .unwrap()
-            .as_os_str()
-            .len()
-            < 26
-    );
-    assert_eq!(copy.files(), files(9, root.to_str().unwrap()));
-    assert!(root.join("share/fonts").metadata().unwrap().mtime() > 1);
+fn one_short_name_keeps_the_current_time_in_the_whole_prefix() {
+    // Two closures, one after the other at the same path. The object that
+    // leads to the fonts is named by its rank, so it has the same name in
+    // both. If the fonts had the same time too, Fontconfig would take the
+    // user's cache for the first directory as valid for the second.
+    let (parent, linked) = (private(), object("s", "path"));
+    let prefix = parent.path().join("prefix12");
+    let mut seen = Vec::new();
+    for (letter, name) in [
+        ("a", "first-demo-fonts-1.0"),
+        ("g", "second-demo-fonts-1.0"),
+    ] {
+        let objects = [caches(), object(letter, name), linked.clone()];
+        let source = private();
+        let [root, fonts, link] = objects.each_ref().map(|o| input(source.path(), o));
+        let dir = &objects[1].store_path;
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(file(9, dir)), cache(9, dir, name)).unwrap();
+        fs::create_dir_all(fonts.join("share/fonts")).unwrap();
+        fs::create_dir_all(link.join("share")).unwrap();
+        symlink(format!("{dir}/share/fonts"), link.join("share/fonts")).unwrap();
+        fs::create_dir(&prefix).unwrap();
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+        let report = relocate(source.path(), &prefix, &prefix, &objects).unwrap();
+        let [.., fonts, link] = &report.objects[..] else {
+            panic!("three objects");
+        };
+        assert!(fonts.path.file_name().unwrap().len() >= 26);
+        assert!(link.path.file_name().unwrap().len() < 26);
+        let used = link.path.join("share/fonts");
+        assert!(used.metadata().unwrap().mtime() > 1);
+        seen.push(used);
+        crate::remove_tree(&prefix).unwrap();
+    }
+    assert_eq!(seen[0], seen[1]);
 }
 
 #[test]
@@ -302,6 +325,12 @@ fn other_links_to_a_font_cache_are_refused() {
         &[(file(9, "/usr/share/fonts"), name.clone())],
         "Fontconfig cache of another directory",
     );
+    // Fontconfig finds the cache through this chain, but never writes one.
+    let chain = [
+        (file(9, &source), file(11, &source)),
+        (file(11, &source), name.clone()),
+    ];
+    refused(&files, &chain, "symlink to a link to a Fontconfig cache");
     // Any other name next to it can stay.
     let copy = relocated(&files, &[("link".to_owned(), name)]).unwrap();
     let target = file(12, copy.root(&fonts()).to_str().unwrap());
