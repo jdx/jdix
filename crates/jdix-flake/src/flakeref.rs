@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 pub enum FlakeRef {
     /// A local directory. `git` is None to detect a Git worktree, Some(false)
     /// for `path:` and Some(true) for `git+file:`. `params` is the query of
-    /// a `path:` or `git+file:` URL, such as `ref` and `rev`, as written.
+    /// a `path:` or `git+file:` URL, such as `ref` and `rev`, as written, or
+    /// that of a plain path, such as `.?dir=sub`.
     Local {
         path: PathBuf,
         git: Option<bool>,
@@ -86,7 +87,13 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
             raw_query: raw_query.map(str::to_owned),
         });
     }
-    if text.starts_with('.') || text.starts_with('/') || text.starts_with('~') {
+    if text.starts_with(['.', '/', '~']) || text.starts_with("?dir=") {
+        // Without a value it is part of a file name.
+        let (text, query) = match text.split_once('?') {
+            Some((path, query)) if query.contains('=') => (path, query),
+            _ => (text, ""),
+        };
+        let text = if text.is_empty() { "." } else { text };
         let path = match text.strip_prefix('~') {
             Some(rest) => {
                 let rest = match rest.strip_prefix('/') {
@@ -110,7 +117,7 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
         return Ok(FlakeRef::Local {
             path,
             git: None,
-            params: BTreeMap::new(),
+            params: params(query),
         });
     }
     if [
@@ -210,13 +217,15 @@ impl FlakeRef {
     }
 }
 
+// As in Nix, the first value counts, and a name without a value is ignored.
 fn params(query: &str) -> BTreeMap<String, String> {
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| p.split_once('='))
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect()
+    let mut params = BTreeMap::new();
+    for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
+        params
+            .entry(key.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    params
 }
 
 /// Parse `flake#attr^outputs` or a store path. A bare path or flake
@@ -246,7 +255,7 @@ pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable>
     })
 }
 
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -328,6 +337,29 @@ mod tests {
             parse_flake("gitlab:a/b", None).unwrap(),
             FlakeRef::Other(_)
         ));
+    }
+
+    #[test]
+    fn local_paths_can_have_a_query() {
+        let parse = |text| match parse_flake(text, Some(Path::new("/home/u"))).unwrap() {
+            FlakeRef::Local { path, git, params } => {
+                (path, git, params.get("dir").cloned().unwrap_or_default())
+            }
+            other => panic!("{other:?}"),
+        };
+        for (text, path, git, dir) in [
+            (".?dir=sub", ".", None, "sub"),
+            ("?dir=sub", ".", None, "sub"),
+            ("./a?dir=sub", "./a", None, "sub"),
+            ("/a?dir=sub&dir=other", "/a", None, "sub"),
+            ("~/a?dir=sub", "/home/u/a", None, "sub"),
+            ("path:/a?dir=sub", "/a", Some(false), "sub"),
+            ("git+file:///a?dir=sub", "/a", Some(true), "sub"),
+            // Not a query: such a directory can exist.
+            ("./a?b", "./a?b", None, ""),
+        ] {
+            assert_eq!(parse(text), (path.into(), git, dir.into()), "{text}");
+        }
     }
 
     #[test]

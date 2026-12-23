@@ -2041,6 +2041,78 @@ fn a_new_lock_file_follows_the_umask() {
     assert_eq!(mode & 0o777, 0o640);
 }
 
+// `dir` selects the flake for every command, also where a lock is written.
+#[test]
+fn commands_use_the_flake_that_dir_selects() {
+    let fx = Fixture::new();
+    let top = fx.base.join("project");
+    let dep = fx.base.join("dep");
+    fs::create_dir_all(top.join("sub")).unwrap();
+    fs::create_dir(&dep).unwrap();
+    fs::write(dep.join("flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    for (dir, name) in [("", "top"), ("sub", "sub")] {
+        let text = format!(
+            "{{ description = \"{name}\"; inputs.dep.url = \"path:{}\"; outputs = _: {{ v = \"{name}\"; }}; }}\n",
+            dep.display()
+        );
+        fs::write(top.join(dir).join("flake.nix"), text).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = fx.jdix().current_dir(&top).args(args).output().unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&top)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let check = |reference: &str| {
+        for command in ["lock", "update"] {
+            let mut args = vec![command];
+            if command == "update" {
+                args.push("--flake");
+            }
+            args.push(reference);
+            let _ = fs::remove_file(top.join("sub/flake.lock"));
+            run(&args);
+            assert!(top.join("sub/flake.lock").is_file(), "{args:?}");
+            assert!(!top.join("flake.lock").exists(), "{args:?}");
+        }
+        assert_eq!(run(&["eval", "--raw", &format!("{reference}#v")]), "sub");
+        let info: serde_json::Value =
+            serde_json::from_str(&run(&["info", "--json", reference])).unwrap();
+        assert_eq!(info["description"], "sub", "{info}");
+        assert_eq!(info["locked"]["dir"], "sub", "{info}");
+        let prefetched: serde_json::Value =
+            serde_json::from_str(&run(&["prefetch", "--json", reference])).unwrap();
+        assert_eq!(prefetched["locked"]["dir"], "sub", "{prefetched}");
+    };
+    let path = format!("path:{}?dir=sub", top.display());
+    check(&path);
+    check(".?dir=sub");
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    check(&path);
+    check(".?dir=sub");
+    check(&format!("git+file://{}?dir=sub", top.display()));
+
+    // Another revision is refused here too, not replaced by the worktree.
+    let url = format!("git+file://{}?ref=main", top.display());
+    let out = fx.jdix().args(["lock", &url]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(!top.join("flake.lock").exists());
+}
+
 #[test]
 fn lock_commands_warn_about_a_dirty_tree() {
     let fx = Fixture::new();

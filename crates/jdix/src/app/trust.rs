@@ -287,11 +287,20 @@ pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
 
 fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<Vec<String>> {
     // Where `jdix trust` records grants. A `path:` flake inside a Git
-    // worktree has its own directory as root.
+    // worktree has its own directory as root. Outside one, the root may have
+    // no `flake.nix` itself, and a project around it is not the same project.
     let root = captured
         .origin
         .as_ref()
-        .map(|origin| source::project_root(&origin.root))
+        .map(|origin| {
+            source::project_root(&origin.root).map(|project| {
+                if project.join(".git").exists() {
+                    project
+                } else {
+                    origin.root.clone()
+                }
+            })
+        })
         .transpose()?;
     let grants = store
         .zip(root.as_deref())

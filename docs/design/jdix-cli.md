@@ -355,9 +355,9 @@ that the link still exists and still points into the store.
 
 | Form | Support |
 |---|---|
-| `.`, `./sub`, `/abs/path` | Local. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
-| `path:<dir>` | Local, every file. |
-| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. `ref` and `rev` are honored by `flake prefetch` and by lock inputs; an installable or `flake metadata`, which read the worktree, refuses them rather than ignoring them. |
+| `.`, `./sub`, `/abs/path`, each with `[?dir=]` | Local. `dir` starts from the flake that is found without it, which has to be at the top of its Git worktree. Other parameters are refused. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
+| `path:<dir>[?dir=]` | Local, every file. |
+| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. `ref` and `rev` are honored by `flake prefetch` and by lock inputs; an installable or `flake metadata`, which read the worktree, refuses them rather than ignoring them, and so do `lock` and `update`. With `dir`, `<dir>` is the top of the worktree. |
 | `github:<owner>/<repo>[/<ref-or-rev>][?dir=]` | Remote, through the GitHub archive endpoint. The ref may contain slashes, as in the manual's `github:NixOS/nixpkgs/pull/357207/head`. |
 | `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
 | `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. A `narHash` query parameter is the pin. |
