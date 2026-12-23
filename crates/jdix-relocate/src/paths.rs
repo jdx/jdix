@@ -613,7 +613,10 @@ impl Paths {
             // such as /nix//store/./<object>. Keep the suffix byte-for-byte:
             // trailing slashes and /. require a directory.
             let Ok(relative) = target.strip_prefix(STORE) else {
-                if depth > 0 && allowed_external(target) {
+                if depth > 0
+                    && (allowed_external(target)
+                        || jdix_core::is_system_link(target.as_os_str().as_bytes()))
+                {
                     return Ok(target.to_path_buf());
                 }
                 return Err(unsupported(format!(
