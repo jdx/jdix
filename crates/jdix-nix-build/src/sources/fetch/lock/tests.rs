@@ -10,6 +10,9 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 
+mod local_inputs;
+mod relative_flakes;
+
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const REV_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -1094,6 +1097,34 @@ fn fetches_local_git_input_and_rejects_mismatches() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("revCount mismatch"), "{err}");
+}
+
+#[test]
+fn a_local_commit_over_a_limit_is_not_a_corrupt_repository() {
+    use crate::sources::fetch::git::local::{Selector, read};
+    use jdix_store::source::TarballLimits;
+    let repo = GitRepo::new();
+    let files: [(&str, &[u8]); 3] = [("a", b"a"), ("b", b"b"), ("c", b"c")];
+    let small = repo.commit(&files, 1_797_707_685);
+    let large = repo.commit(&[("a", &vec![0; 17 << 20])], 1_797_707_686);
+    let fetch = |rev: &str, nar_bytes, entries| {
+        let limits = TarballLimits { nar_bytes, entries };
+        read(&repo.path(), Selector::Rev(rev), false, limits, "dep")
+    };
+    assert!(fetch(&small, 4096, 4).is_ok());
+    // Objects are counted and their bytes added up while they are read, and
+    // again when the archive is written.
+    for (rev, nar_bytes, entries) in [
+        (&small, 4096, 1),
+        (&small, 4096, 3),
+        (&small, 64, 4),
+        (&large, 4096, 4),
+    ] {
+        let err = fetch(rev, nar_bytes, entries).err().unwrap();
+        assert!(err.is_limit(), "{err:?}");
+    }
+    let absent = BuildError::from(fetch(&"0".repeat(40), 4096, 4).err().unwrap());
+    assert!(matches!(absent, BuildError::Invalid(_)), "{absent}");
 }
 
 #[test]

@@ -55,7 +55,7 @@ impl<'a> Eval<'a> {
     /// as in Nix's pure mode. Others resolve like a pinned Git `fetchTree`
     /// and return its attributes without `sourceInfo`.
     pub(in crate::eval) fn fetch_git_builtin(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let request = match self.force(arg, depth)?.without_context() {
+        let mut request = match self.force(arg, depth)?.without_context() {
             Head::String(url) => {
                 let url = url.to_string();
                 self.charge(url.len())?;
@@ -87,6 +87,9 @@ impl<'a> Eval<'a> {
             )));
         }
         let url = repository_url(url);
+        let mismatch = Error::Unsupported("builtins.fetchGit narHash mismatch");
+        request.nar_hash =
+            self.required_git_hash(request.nar_hash, &rev, request.submodules, &mismatch)?;
         // Keep arbitrary locations out of typed requests and diagnostics.
         FetchPin::shallow_request(&url, &rev, request.nar_hash.as_deref()).ok_or_else(|| {
             if FetchPin::unsupported_git_host(&url, &rev, request.nar_hash.as_deref()) {
@@ -121,7 +124,7 @@ impl<'a> Eval<'a> {
                 .as_deref()
                 .is_some_and(|given| given != hash.as_str())
         {
-            return Err(Error::Unsupported("builtins.fetchGit narHash mismatch"));
+            return Err(mismatch);
         }
         let (tree, modified) = match granted {
             Some((tree, modified, _)) if name == "source" => (tree, modified),

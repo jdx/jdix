@@ -3,7 +3,7 @@
 //! compiler that prints a path inside the tool.
 
 use crate::derivation::host_system;
-use crate::derivation::store::nix32;
+use crate::derivation::store::{STORE, nix32};
 use crate::{BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -303,6 +303,71 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
     let text = fs::read_to_string(&attrs.path).unwrap();
     assert!(text.contains(&format!("\"multi\":\"{OUT}\"")), "{text}");
     assert!(attrs.references.contains(OUT));
+}
+
+/// Each build has private directories of its own, so two run at the same time.
+#[test]
+fn independent_builds_overlap_and_keep_their_logs_apart() {
+    use jdix_core::progress::{Event, Recorder};
+
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let sh = format!("{TOOL}/bin/sh");
+    let dep = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    let node = |name: &str, out: &str, script: String, needs: &[&str]| {
+        let mut drvs = serde_json::Map::new();
+        for need in [TOOL_DRV, PROBE_DRV].iter().chain(needs) {
+            drvs.insert((*need).to_owned(), dep.clone());
+        }
+        json!({
+            "version": 4,
+            "name": name,
+            "system": host_system(),
+            "builder": sh,
+            "args": ["-eu", "-c", script],
+            "env": { "builder": sh, "name": name, "system": host_system(), "out": out },
+            "inputs": { "srcs": [], "drvs": drvs },
+            "outputs": { "out": { "path": &out[STORE.len()..] } },
+        })
+    };
+    let drv = |c: &str, name: &str| format!("{}-{name}.drv", c.repeat(32));
+    let out = |c: &str, name: &str| format!("{STORE}{}-{name}", c.repeat(32));
+    let (left, right, root) = (drv("3", "left"), drv("4", "right"), drv("5", "root"));
+    let (left_out, right_out) = (out("v", "left"), out("w", "right"));
+    let side = |name: &str| {
+        format!(
+            "echo {name} begins; {PROBE}/bin/probe -sleep 2; echo {name} ends; echo {name} > $out"
+        )
+    };
+    let both = format!("read -r a < {left_out}; read -r b < {right_out}; echo \"$a $b\" > $out");
+    let doc = json!({
+        "version": 4,
+        "derivations": {
+            &left: node("left", &left_out, side("left"), &[]),
+            &right: node("right", &right_out, side("right"), &[]),
+            &root: node("root", &out("x", "root"), both, &[&left, &right]),
+        },
+    });
+    let graph = BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), &root, &builds, &inputs)
+        .unwrap()
+        .with_max_jobs(crate::MaxJobs::Limit(std::num::NonZeroU32::new(2).unwrap()));
+    let (built, events) = Recorder::record(|| graph.execute_trusted(&mut BuildCache::default()));
+    let output = &built.unwrap()["out"].object.path;
+    assert_eq!(fs::read_to_string(output).unwrap(), "left right\n");
+    let lines: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { id, line } => Some((*id, line.as_str())),
+            _ => None,
+        })
+        .collect();
+    let line = |text: &str| lines.iter().position(|(_, line)| *line == text).unwrap();
+    assert!(line("left begins") < line("right ends"), "{lines:?}");
+    assert!(line("right begins") < line("left ends"), "{lines:?}");
+    // Each builder's lines belong to its own task.
+    assert_eq!(lines[line("left begins")].0, lines[line("left ends")].0);
+    assert_ne!(lines[line("left begins")].0, lines[line("right begins")].0);
 }
 
 /// The builder sees the private paths, and the graph it saves names the store

@@ -7,10 +7,13 @@
 //! package code.
 use crate::flakeref::{FlakeRef, Installable};
 use crate::realise::{MARKER, Marker, Prefix, Runtime, Session};
+use crate::source::Flake;
 use crate::{Error, Result, store};
 #[cfg(target_os = "linux")]
 use jdix_nix_build::ShellVariable;
-use jdix_nix_build::{DevShellPlan, DevShellReceipt, Installable as Select, check_sandbox};
+use jdix_nix_build::{
+    DevShellPlan, DevShellReceipt, FetchedSources, Installable as Select, check_sandbox,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
@@ -563,38 +566,64 @@ fn function_body(declared: &str) -> String {
     body.to_owned()
 }
 
-/// Evaluate and capture the development environment of an installable.
+/// Evaluate and capture the development environment of an installable. Fails
+/// if one of the flake's locked inputs cannot be had.
 pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
-    // Before anything is fetched or built for it.
-    if cfg!(not(target_os = "linux")) {
-        return Err(unsupported());
-    }
-    let text = text.unwrap_or(".");
-    let Installable::Flake { flake, attr, .. } = session.installable(text)? else {
-        return Err(Error::Unsupported(
-            "store paths as development shells".into(),
-        ));
-    };
-    capture_flake(session, &flake, &attr)
+    let (flake, attr) = shell(session, text)?;
+    capture_opened(session, session.open(&flake)?, &attr)
+}
+
+/// Like [capture], but go on without inputs that cannot be had unless
+/// evaluation needs one.
+pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captured> {
+    let (flake, attr) = shell(session, text)?;
+    capture_opened(session, session.open_available(&flake)?, &attr)
 }
 
 /// [capture] of `attr` (empty for the default shell) in the flake in `dir`.
 /// `dir` is a path, never parsed as a reference, so a `#` or `?` in it stays
 /// part of the path.
 pub fn capture_dir(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
+    let flake = flake_in(dir)?;
+    capture_opened(session, session.open(&flake)?, attr)
+}
+
+/// [capture_available] for a directory, as [capture_dir].
+pub fn capture_dir_available(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
+    let flake = flake_in(dir)?;
+    capture_opened(session, session.open_available(&flake)?, attr)
+}
+
+// The flake and attribute that `text` selects.
+fn shell(session: &Session, text: Option<&str>) -> Result<(FlakeRef, String)> {
+    // Before anything is fetched or built for it.
     if cfg!(not(target_os = "linux")) {
         return Err(unsupported());
     }
-    let flake = FlakeRef::Local {
+    match session.installable(text.unwrap_or("."))? {
+        Installable::Flake { flake, attr, .. } => Ok((flake, attr)),
+        _ => Err(Error::Unsupported(
+            "store paths as development shells".into(),
+        )),
+    }
+}
+
+fn flake_in(dir: &Path) -> Result<FlakeRef> {
+    if cfg!(not(target_os = "linux")) {
+        return Err(unsupported());
+    }
+    Ok(FlakeRef::Local {
         path: dir.to_owned(),
         git: None,
         params: BTreeMap::new(),
-    };
-    capture_flake(session, &flake, attr)
+    })
 }
 
-fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Captured> {
-    let (flake, inputs) = session.open(flake)?;
+fn capture_opened(
+    session: &Session,
+    (flake, inputs): (Flake, FetchedSources),
+    attr: &str,
+) -> Result<Captured> {
     let fetches = session.fetches();
     let selected = (!attr.is_empty()).then_some(attr);
     let resolved = session.resolve(&flake, &inputs, Select::DevShell(selected), &fetches)?;
@@ -728,7 +757,7 @@ fn local_plan(
 ) -> Result<DevShellPlan> {
     if session.no_build {
         return Err(Error::msg(format!(
-            "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
+            "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
             closure.drv_path
         )));
     }
@@ -752,6 +781,9 @@ fn local_plan(
         .with_fetches(fetches);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
+    }
+    if let Some(max_jobs) = session.max_jobs {
+        options = options.with_max_jobs(max_jobs);
     }
     let substituter = session.substituter();
     let recorded = snapshot.plan_dev_shell_recorded_concurrent(

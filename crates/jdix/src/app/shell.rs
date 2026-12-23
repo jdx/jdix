@@ -45,7 +45,7 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>) -> Result<(
             ));
         }
     };
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let selected = (!attr.is_empty()).then_some(attr.as_str());
     let resolved = session.resolve(&flake, &inputs, Select::App(selected), &fetches)?;
@@ -72,7 +72,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
                 attr,
                 outputs,
             } => {
-                let (flake, inputs) = session.open(&flake)?;
+                let (flake, inputs) = session.open_available(&flake)?;
                 let fetches = session.fetches();
                 let resolved =
                     session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
@@ -158,7 +158,7 @@ pub struct Enter {
 /// interactive shell without one.
 pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result<()> {
     let session = ctx.session()?;
-    let mut captured = devenv::capture(&session, enter.installable.as_deref())?;
+    let mut captured = devenv::capture_available(&session, enter.installable.as_deref())?;
     if let Some(profile) = &enter.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
@@ -268,7 +268,7 @@ fn exec_line(words: &[OsString]) -> Vec<u8> {
 
 pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
     let session = ctx.session()?;
-    let captured = devenv::capture(&session, cmd.installable.as_deref())?;
+    let captured = devenv::capture_available(&session, cmd.installable.as_deref())?;
     if let Some(profile) = &cmd.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
@@ -317,7 +317,7 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
         ));
     }
     let session = ctx.session()?;
-    let mut captured = devenv::capture(&session, cmd.flake.as_deref())?;
+    let mut captured = devenv::capture_available(&session, cmd.flake.as_deref())?;
     let hook = cmd.hook && super::trust::hook_allowed(&captured)?;
     if !hook {
         data_only(ctx, &mut captured)?;

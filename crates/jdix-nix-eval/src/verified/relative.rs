@@ -14,7 +14,8 @@ pub(super) struct Place {
 }
 
 /// Locate every relative input and add its tree and `flake.nix` to `trees`,
-/// which already holds the root and all pinned inputs.
+/// which already holds the root and all pinned inputs that are not `withheld`.
+/// Nothing inside a withheld flake can be placed, and `withheld` names it all.
 ///
 /// A path leaving the archive fails, even if later components would return
 /// to it. So does a flake directory reached through a link. Like Nix, leave
@@ -23,10 +24,14 @@ pub(super) fn bind(
     graph: &Graph,
     root_dir: &str,
     sources: &[&LargeSource<'_>],
+    withheld: &BTreeMap<String, String>,
     trees: &mut BTreeMap<String, (TreeId, String)>,
 ) -> Result<BTreeMap<String, Place>, Error> {
     let mut places = BTreeMap::<String, Place>::new();
     for start in graph.nodes.keys() {
+        if withheld.contains_key(start) {
+            continue;
+        }
         // Place the declaring flakes first. The graph rejects cycles.
         let mut pending = Vec::new();
         let mut label = start;

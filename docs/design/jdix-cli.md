@@ -259,7 +259,7 @@ not in this table are refused with upstream's usage error,
 | `--no-warn-dirty` | Suppresses the dirty Git tree warning. |
 | `--override-input <input> <ref>` | Replaces a locked input for this command. The lock file is not written, except by `flake lock`. |
 | `--keep-going`, `-k` | Continue with other installables after a failed build. In `develop`, `-k <name>` is `--keep <name>`. |
-| `-j`, `--max-jobs <n>`, `--cores <n>` | Parallelism limits. `--max-jobs 0` is refused, also through `--option`, since there are no remote builders; otherwise the value is a number or `auto`. `--cores` must be a number, and a value other than 1 warns that builders still see `NIX_BUILD_CORES=1` (jdx/jdix#534). Value options also accept `--name=value`. |
+| `-j`, `--max-jobs <n>`, `--cores <n>` | How many derivations build at once, and `NIX_BUILD_CORES` for each. `--max-jobs` is a number or `auto`, one build per CPU. `--max-jobs 0` is refused, also through `--option`, since there are no remote builders. `--cores` is a number, and `0` means every CPU. Without them, see [parallelism](#parallelism). Value options also accept `--name=value`. |
 | `-h`, `--help` | Prints jdix's own help to stdout, exit 0. The text is jdix's, not upstream's. |
 | `--version` | See [`--version`](#--version). |
 
@@ -829,6 +829,20 @@ jdix flake update [input...] [--flake <flake-ref>]
 - Removing a nested override (`inputs.dep.inputs.child.url`) keeps its pin until
   `flake update dep`, as Nix 2.36.1 does: the v7 lock cannot tell an overridden pin from
   the input's own.
+- An absolute `path:` or `git+file:` input is resolved only if the user names it: in the
+  top-level local flake, in a flake that this one names by a local path, or with
+  `--override-input`. A flake at a relative path belongs to the flake that names it.
+  One that a downloaded flake or its `flake.lock` names is refused
+  before the path is opened. Nix 2.36.0 accepts it. An entry that the current lock of the
+  user's own flake already has is kept until that input or one above it is updated:
+  updating `mid` also resolves `mid/x` again, and can refuse it.
+- Every command that evaluates a flake named by URL refuses it if its own `flake.lock` has
+  an absolute local path, also in a complete and pinned entry, unless `--override-input`
+  replaces that input. The check comes before anything opens that path. With
+  `--override-input`, other inputs may be fetched first. The
+  exception is nixpkgs as the exact `/nix/store/<hash>-source` path that its `narHash`
+  gives: its contents come from the source cache or a signed binary cache, and the path is
+  never opened.
 - jdix never fetches the global registry (see [Flake references](#flake-references)).
   Upstream's `flake prefetch` did, and failed offline even for a `git+file` reference.
 
@@ -959,13 +973,38 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
 | `accept-flake-config` | The nixConfig trust decision. |
 | `experimental-features`, `extra-experimental-features` | Ignored. |
-| `max-jobs`, `cores` | Parallelism. |
+| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does. A flake's package that only a local build can provide is refused, even if an earlier run built it. Anything that needs no build still works, such as a download from a cache or by pinned hash, a store path named directly, or a development environment that jdix kept. |
 | `warn-dirty` | `false` suppresses the dirty warning. |
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
 | `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `jdix-flake` uses the first host entry whose host equals the request URL's host exactly, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. The token goes to its configured host and port even when the lockfile chose the URL, so a locked plain `https` file or tarball on that host gets it too. The same holds for a URL that evaluated code chose, as with `builtins.fetchTarball`, so an untrusted flake can make requests to that host with the token. Hosts on a private network are not blocked. Path scopes are not implemented yet, and an entry whose scope has a path is ignored. Once they are, the entry whose path is the longest whole-segment prefix of the request's repository path is to win. Never sent to another host or port, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
 | `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
+
+#### Parallelism
+
+`max-jobs` limits how many derivations build at once, and `cores` is what each builder
+gets as `NIX_BUILD_CORES`. A derivation starts once everything it depends on is built.
+Fixed-output downloads are not builds: they run one at a time, and beside the builds when
+several of those can run at once. With one job, or a single build, everything runs in
+graph order. After a failure no other build starts, and those already running finish.
+
+Upstream defaults to `max-jobs = 1` and `cores = 0`, one build with every CPU. jdix
+shares the same CPUs between several builds. Without either setting, jobs times cores is
+never more than the CPUs. A setting is always used as it is, so either one can ask for
+more than that:
+
+| Set | Jobs | Cores |
+|---|---|---|
+| Neither | Half the CPUs, at least 1 and at most 8 | CPUs / jobs |
+| `max-jobs` | As set | CPUs / jobs, at least 1 |
+| `cores` | CPUs / cores, at least 1 and at most 8 | As set |
+| Both | As set | As set |
+
+There are never more jobs than derivations to build, so a lone build gets every CPU
+unless `cores` is set. The limit of 8 bounds memory and disk use on large hosts. Neither
+setting is part of a derivation, a recipe ID or a receipt, so changing one never causes a
+rebuild. Builds without a sandbox always run one at a time.
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
 `-v` and above, so a shared `nix.conf` does not spam every command.
@@ -1153,8 +1192,10 @@ Measured with the differential suite and the recorded cases. Each one is listed 
   `noBrokenSymlinksHookInstalled` is extra. None of these changes the shell.
 - Dev shells are Linux-only in phase 1. On macOS, `print-dev-env` and `develop` report
   an unsupported environment capture.
-- Local `git+file` and `path:` inputs of a flake are not fetched yet; only the flake
-  itself may be local. Remote inputs are fetched over HTTPS.
+- A downloaded flake cannot name an absolute local path as an input, as
+  [`flake lock` and `flake update`](#flake-lock-and-flake-update) describes. An absolute
+  `path:` input of the user's own flake can be locked but not evaluated yet. Remote inputs
+  are fetched over HTTPS.
 - Substitution is quiet: jdix does not print upstream's `these N paths will be fetched
   (...)` and `copying path '...' from '...'...` progress lines, in `build` or in
   `path-info` of an output that is not realised.

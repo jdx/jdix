@@ -61,7 +61,7 @@ impl TarballLimits {
     pub fn pin_file(self, bytes: &[u8], nar_hash: &str) -> io::Result<PinnedArchive> {
         let max = self.nar_bytes.min(super::super::MAX_NAR);
         if bytes.len() > max {
-            return Err(nar::invalid("file exceeds NAR budget"));
+            return Err(nar::too_large("file exceeds NAR budget"));
         }
         let out = encode_file_nar(bytes)?;
         let digest = VerifiedSource::check_digest(&out, nar_hash, max)?;
@@ -78,7 +78,7 @@ impl TarballLimits {
     ) -> io::Result<(PinnedArchive, String, [u8; 32])> {
         let max = self.nar_bytes.min(super::super::MAX_NAR);
         if bytes.len() > max {
-            return Err(nar::invalid("file exceeds NAR budget"));
+            return Err(nar::too_large("file exceeds NAR budget"));
         }
         let flat_digest: [u8; 32] = Sha256::digest(bytes).into();
         let actual = BASE64_STANDARD.encode(flat_digest);
@@ -90,7 +90,7 @@ impl TarballLimits {
         }
         let out = encode_file_nar(bytes)?;
         if out.len() > max {
-            return Err(nar::invalid("file exceeds NAR budget"));
+            return Err(nar::too_large("file exceeds NAR budget"));
         }
         let nar_digest: [u8; 32] = Sha256::digest(&out).into();
         let nar_hash = format!("sha256-{}", BASE64_STANDARD.encode(nar_digest));
@@ -123,7 +123,7 @@ impl TarballLimits {
         digest: [u8; 32],
     ) -> io::Result<PinnedArchive> {
         if scan.entries.len() > self.entries.min(nar::MAX_NODES) {
-            return Err(nar::invalid("source archive exceeds entry limit"));
+            return Err(nar::too_large("source archive exceeds entry limit"));
         }
         Ok(PinnedArchive {
             data,

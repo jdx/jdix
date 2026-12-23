@@ -1,0 +1,57 @@
+use std::io;
+
+/// Inside an [io::Error], says that a source is over a size or entry limit
+/// and not malformed. The error's kind is [io::ErrorKind::InvalidData], as for
+/// a malformed source.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{reason}")]
+#[non_exhaustive]
+pub struct LimitExceeded {
+    reason: &'static str,
+}
+
+impl LimitExceeded {
+    pub fn new(reason: &'static str) -> Self {
+        Self { reason }
+    }
+
+    /// Whether `err` holds this error, or another [io::Error] that does.
+    pub fn is_in(err: &io::Error) -> bool {
+        let mut next = err
+            .get_ref()
+            .map(|err| err as &(dyn std::error::Error + 'static));
+        while let Some(err) = next {
+            if err.is::<Self>() {
+                return true;
+            }
+            // An io::Error skips the error it holds in its own source().
+            next = match err.downcast_ref::<io::Error>() {
+                Some(err) => err.get_ref().map(|err| err as _),
+                None => err.source(),
+            };
+        }
+        false
+    }
+}
+
+impl From<LimitExceeded> for io::Error {
+    fn from(err: LimitExceeded) -> Self {
+        Self::new(io::ErrorKind::InvalidData, err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_found_below_other_errors() {
+        let limit = || io::Error::from(LimitExceeded::new("too large"));
+        assert_eq!(limit().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(limit().to_string(), "too large");
+        assert!(LimitExceeded::is_in(&limit()));
+        assert!(LimitExceeded::is_in(&io::Error::other(limit())));
+        assert!(!LimitExceeded::is_in(&io::ErrorKind::FileTooLarge.into()));
+        assert!(!LimitExceeded::is_in(&io::Error::other("too large")));
+    }
+}

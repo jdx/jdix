@@ -10,7 +10,7 @@ use super::closure::{LockedNode, Meta};
 use super::fetch_tree::{full_rev, https, sri, valid_name};
 use super::{Eval, Head, Id, MAYBE_ABSENT, MAYBE_ABSENT_FIELDS};
 use crate::bundle::TreeId;
-use crate::locked_inputs::{self, Forge, Location, RootTree, Spelling};
+use crate::locked_inputs::{self, Forge, KeptSource, Location, RootTree, Spelling};
 use crate::verified::LockedFetch;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -208,20 +208,23 @@ impl<'a> Eval<'a> {
             .as_ref()
             .ok_or(Error::InvalidSourcePath)?
             .bundle;
+        // Every input was fetched and verified above, so none is unavailable.
+        let none = BTreeMap::new();
         // Like Nix, never apply the flake's nixConfig. The check still
         // rejects a setting that would be rejected in a locked input.
-        let checked = locked_inputs::check_archives(lock, bundle, &trees, RootTree::Archive, &[])
-            .map_err(|err| {
-            // Declared, or only named by the arguments of `outputs`.
-            let undeclared = matches!(&err, locked_inputs::Error::AtNode { error, .. }
+        let checked =
+            locked_inputs::check_archives(lock, bundle, &trees, RootTree::Archive, &[], &none)
+                .map_err(|err| {
+                    // Declared, or only named by the arguments of `outputs`.
+                    let undeclared = matches!(&err, locked_inputs::Error::AtNode { error, .. }
                 if matches!(**error, locked_inputs::Error::DeclarationMismatch(_)
                     | locked_inputs::Error::Flake(Error::Unsupported("implicit flake inputs"))));
-            if text.is_none() && undeclared {
-                UNLOCKED_INPUTS
-            } else {
-                invalid(err)
-            }
-        })?;
+                    if text.is_none() && undeclared {
+                        UNLOCKED_INPUTS
+                    } else {
+                        invalid(err)
+                    }
+                })?;
         let mut nodes = BTreeMap::new();
         for (label, (dir, info)) in bound {
             let node = &graph.nodes[label];
@@ -246,7 +249,7 @@ impl<'a> Eval<'a> {
                 },
             );
         }
-        self.locked_graph(&nodes, &graph.root)
+        self.locked_graph(&nodes, &none, &graph.root)
     }
 
     // The tree of one input that the fetched flake's lock pins by hash.
@@ -266,6 +269,7 @@ impl<'a> Eval<'a> {
 
     // A GitHub tree with its sourceInfo fields. A tree from the root lock
     // keeps its identity and lock metadata, and also has a sourceInfo value.
+    // The lock's hash also applies if its input has no tree.
     // Only a missing tree may be fetched. Ambiguous pins and exhausted
     // budgets stay errors.
     pub(super) fn github_source(
@@ -276,6 +280,11 @@ impl<'a> Eval<'a> {
         hash: Option<String>,
         mismatch: Error,
     ) -> Result<(TreeId, Info, Option<Id>)> {
+        let same = |source: &KeptSource| {
+            matches!(source, KeptSource::GitHub { owner: o, repo: r, rev: commit }
+                if o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo) && commit == rev)
+        };
+        let hash = self.required_hash(hash, same, &mismatch)?;
         let mut pinned = None;
         if let Some((pin, found)) = self.github_tree(owner, repo, rev)? {
             if hash.as_deref().is_some_and(|given| given != pin.nar_hash) {

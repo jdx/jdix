@@ -80,7 +80,7 @@ fn attribute(
         ));
     };
     let session = ctx.session()?;
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let mut request = AttributeRequest::new(Attribute::Fragment(&attr));
     request.apply = cmd.apply.as_deref();
@@ -90,6 +90,7 @@ fn attribute(
         .snapshot
         .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
         .map_err(|err| session.flake_error(&flake, err))?;
+    session.warn_skipped(&flake, &inputs);
     Ok(evaluated.value)
 }
 

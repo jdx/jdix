@@ -20,12 +20,15 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod beneath;
 mod cargo_vendor;
 mod composer_deps;
+mod composer_vendor;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
 mod nupkg;
+mod php;
 mod pnpm_deps;
 mod pypi;
 mod tar;
@@ -36,6 +39,7 @@ mod yarn_classic;
 mod yarn_deps;
 use cargo_vendor::CargoVendorStaging;
 use composer_deps::ComposerDeps;
+use composer_vendor::ComposerVendor;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
@@ -229,6 +233,8 @@ enum Kind {
     YarnDeps(YarnDeps),
     /// nixpkgs `mkComposerRepository` package repository.
     ComposerDeps(ComposerDeps),
+    /// nixpkgs `mkComposerVendor` vendor directory.
+    ComposerVendor(Box<ComposerVendor>),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -244,6 +250,7 @@ impl Kind {
             Kind::YarnClassic(deps) => vec![&deps.src],
             Kind::YarnDeps(deps) => deps.sources(),
             Kind::ComposerDeps(deps) => deps.sources(),
+            Kind::ComposerVendor(vendor) => vendor.sources(),
             _ => Vec::new(),
         }
     }
@@ -917,6 +924,10 @@ impl Fixed {
                 Kind::ComposerDeps(deps) => {
                     composer_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
+                Kind::ComposerVendor(vendor) => {
+                    let matches = |path: &Path| self.matches(path);
+                    composer_vendor::realize(&self.drv, vendor, pool, &path, &matches, upstream)?;
+                }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
@@ -1071,7 +1082,15 @@ impl Fixed {
 
     /// Check a local tree against the pinned output hash.
     fn verify(&self, path: &Path) -> Result<(), BuildError> {
-        let matches = match (self.method, self.hash) {
+        if !self.matches(path)? {
+            return Err(self.mismatch());
+        }
+        Ok(())
+    }
+
+    /// Whether a local tree has the pinned output hash.
+    fn matches(&self, path: &Path) -> Result<bool, BuildError> {
+        Ok(match (self.method, self.hash) {
             (Method::Nar, Hash::Sha256(h)) => nar_digest::<Sha256>(path)?[..] == h,
             (Method::Nar, Hash::Sha512(h)) => nar_digest::<Sha512>(path)?[..] == h,
             (_, Hash::Sha1(_) | Hash::Md5(_)) => {
@@ -1092,11 +1111,7 @@ impl Fixed {
                     Hash::Sha1(_) | Hash::Md5(_) => unreachable!(),
                 }
             }
-        };
-        if !matches {
-            return Err(self.mismatch());
-        }
-        Ok(())
+        })
     }
 
     fn download(
@@ -1196,7 +1211,8 @@ impl Fixed {
             | Kind::PnpmDeps(_)
             | Kind::YarnClassic(_)
             | Kind::YarnDeps(_)
-            | Kind::ComposerDeps(_) => {
+            | Kind::ComposerDeps(_)
+            | Kind::ComposerVendor(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -2187,6 +2203,7 @@ fn dependencies(
         yarn_classic::recipe,
         yarn_deps::recipe,
         composer_deps::recipe,
+        composer_vendor::recipe,
     ]
     .into_iter()
     .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))

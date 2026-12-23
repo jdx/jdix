@@ -299,6 +299,19 @@ impl LocalFlake {
         self.snapshot.index()
     }
 
+    /// Refuse a downloaded flake whose lock has an input with a local path, in any
+    /// spelling and whether or not it is pinned. Call this before
+    /// [Self::substitute_paths] and the fetch methods, which cannot tell that the
+    /// snapshot was downloaded and read a pinned local repository. A relative path
+    /// is part of a source and is fine, and so is nixpkgs as the exact store path
+    /// that its `narHash` gives, since nothing opens that path. This opens nothing.
+    ///
+    /// To replace such inputs, use [FlakeLocker](crate::FlakeLocker) with
+    /// `downloaded_root()` instead, which makes the same check for the others.
+    pub fn refuse_local_inputs(&self) -> Result<(), BuildError> {
+        crate::sources::check_downloaded_lock(&self.lock)
+    }
+
     /// Resolve the snapshot's own lock. The caller must authorize the root
     /// and apply transport restrictions as described by [FetchedSources::fetch].
     pub fn fetch<R: Read>(
@@ -341,6 +354,35 @@ impl LocalFlake {
     ) -> Result<usize, BuildError> {
         let digest = Sha256::digest(&self.lock).into();
         FetchedSources::substitute_paths(&self.lock, digest, cache, client, fetch)
+    }
+
+    /// Like [Self::substitute_paths], but only report a path that cannot be
+    /// had, as described by [FetchedSources::substitute_available]. Call this
+    /// before [Self::fetch_available], and [Self::refuse_local_inputs] before
+    /// both if the flake was downloaded.
+    pub fn substitute_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        client: &jdix_store::Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<crate::MissingPaths, BuildError> {
+        let digest = Sha256::digest(&self.lock).into();
+        FetchedSources::substitute_available(&self.lock, digest, cache, client, fetch)
+    }
+
+    /// Like [Self::fetch_with], but only record an input that cannot be had,
+    /// as described by [FetchedSources::fetch_available]. Evaluation fails
+    /// once it needs that input.
+    ///
+    /// Call [Self::refuse_local_inputs] first if the flake was downloaded. This
+    /// cannot tell, and reads a pinned local repository or records another
+    /// local path as unavailable.
+    pub fn fetch_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<FetchedSources, BuildError> {
+        FetchedSources::fetch_available(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
     }
 
     /// Check this snapshot's input declarations against its lock using only

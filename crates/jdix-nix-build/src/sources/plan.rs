@@ -49,6 +49,7 @@ impl LocalFlake {
                 public_go_proxy: options.public_go_proxy,
                 sandboxed: true,
                 cores: options.cores,
+                max_jobs: options.max_jobs,
             },
             fetch,
         )

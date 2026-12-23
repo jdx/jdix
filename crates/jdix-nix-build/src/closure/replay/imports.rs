@@ -2,7 +2,7 @@
 use super::{LocalBuildReceipt, RecordedPlan, Resolved, Target};
 use crate::{
     BuildCache, BuildDirs, BuildError, FetchedSources, LocalFlake, LockedFetcher, LockedFetches,
-    PlanOptions, Request,
+    MaxJobs, PlanOptions, Request,
 };
 use jdix_nix_eval::verified::{FetchedArchive, FlakeClosure, LockedFetch};
 use jdix_store::{Client, source::SourceSnapshot};
@@ -118,6 +118,8 @@ pub struct DerivationImports<'a> {
     mode: Mode<'a>,
     fetches: Option<&'a dyn Fetched>,
     receipts: Vec<LocalBuildReceipt>,
+    /// The parallelism of producers' builds.
+    limits: PlanOptions<'a>,
 }
 
 impl<'a> DerivationImports<'a> {
@@ -204,7 +206,24 @@ impl<'a> DerivationImports<'a> {
             mode,
             fetches: None,
             receipts: Vec::new(),
+            limits: PlanOptions::new(),
         }
+    }
+
+    /// Set `NIX_BUILD_CORES` for the builders of producers, as
+    /// [PlanOptions::with_cores] does.
+    #[must_use]
+    pub fn with_cores(mut self, cores: u32) -> Self {
+        self.limits = self.limits.with_cores(cores);
+        self
+    }
+
+    /// Build at most this many of a producer's derivations at the same
+    /// time, as [PlanOptions::with_max_jobs] does.
+    #[must_use]
+    pub fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
+        self.limits = self.limits.with_max_jobs(max_jobs);
+        self
     }
 
     /// Let evaluation fetch the sources it locks itself, as
@@ -278,7 +297,7 @@ impl<'a> DerivationImports<'a> {
                     store.client,
                     BuildDirs::new(store.store, store.builds),
                     Resolved {
-                        options: PlanOptions::new(),
+                        options: self.limits,
                         fetched: &fetched,
                     },
                     |key| cache(key),
@@ -318,7 +337,7 @@ impl<'a> DerivationImports<'a> {
                             store.client,
                             BuildDirs::new(store.store, store.builds),
                             Resolved {
-                                options: PlanOptions::new(),
+                                options: self.limits,
                                 fetched: &fetched,
                             },
                         )
