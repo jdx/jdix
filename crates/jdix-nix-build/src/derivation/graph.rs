@@ -96,6 +96,9 @@ struct Node {
     kept: BTreeSet<String>,
     /// Other fixed-output .drv keys realized by this node: same output path.
     aliases: Vec<String>,
+    /// Those of [Self::aliases] that can fetch the output from the same
+    /// inputs if this fixed output's recipe refuses them, best first.
+    alternatives: Vec<Fixed>,
 }
 
 /// A node's .drv key and outputs, with a fixed output's source.
@@ -249,7 +252,7 @@ impl BuildGraph {
                     if f.required_inputs().iter().all(|(input, _)| inputs.bindings.contains_key(input)))
             };
             let rank = |name: &&String| match &drvs[*name] {
-                Recipe::Fixed(fixed) => (fixed.fallback(), fixed.reads_src()),
+                Recipe::Fixed(fixed) => fixed.rank(),
                 Recipe::Build(_) => unreachable!("grouped as a fixed output"),
             };
             let canonical = names
@@ -566,6 +569,18 @@ impl BuildGraph {
                     .collect(),
             };
             let kept = kept.remove(&name).unwrap_or_default();
+            let mut alternatives = Vec::new();
+            if let Recipe::Fixed(fixed) = &recipe {
+                let inputs = fixed.required_inputs().into_iter();
+                let inputs = inputs
+                    .filter(|(input, _)| edges.contains(input))
+                    .map(|(_, name)| name)
+                    .collect();
+                let replaces =
+                    |other: &mut Fixed| other.out == fixed.out && other.can_replace(&inputs);
+                alternatives.extend(aliased.extract_if(.., replaces));
+                alternatives.sort_by_key(Fixed::rank);
+            }
             let aliases = aliases
                 .iter()
                 .filter(|(_, canonical)| **canonical == name)
@@ -577,6 +592,7 @@ impl BuildGraph {
                 edges,
                 kept,
                 aliases,
+                alternatives,
             });
         }
         Ok(Self {

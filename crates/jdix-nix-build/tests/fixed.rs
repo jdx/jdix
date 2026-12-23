@@ -930,6 +930,41 @@ fn older_fetchzip_scripts_unpack_their_archives() {
     }
 }
 
+/// The script takes a root called `-n` for an option, which is only known once
+/// the archive is there. Then the other URL of the same output is not tried.
+#[test]
+fn a_refusal_after_a_download_is_final() {
+    const SECOND_DRV: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-hello.drv";
+    let script = old_fetchzip("a.tar", false, OLD_FETCHZIP_END);
+    let [first, second] = ["https://one.invalid/a", "https://two.invalid/a"].map(|url| {
+        let env = [
+            ("urls", url),
+            ("downloadToTemp", "1"),
+            ("outputHashMode", "recursive"),
+            ("postFetch", &script),
+        ];
+        unstructured(&env, tree_of("f")).0["derivations"][HELLO_DRV].clone()
+    });
+    let doc = json!({ "version": 4, "derivations": { HELLO_DRV: first, SECOND_DRV: second } });
+    let server = Server::new(&[
+        ("https://one.invalid/a", &tar_of(&["-n/f"])),
+        ("https://two.invalid/a", &tar_of(&["root/f"])),
+    ]);
+    let s = scratch();
+    let error = plan(&doc, SECOND_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("option of echo")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), ["https://one.invalid/a"]);
+}
+
 #[test]
 fn older_fetchzip_scripts_do_not_see_hidden_entries() {
     let old = old_fetchzip("a.tar", false, OLD_FETCHZIP_END);
