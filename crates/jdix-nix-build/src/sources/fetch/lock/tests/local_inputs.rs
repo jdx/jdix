@@ -492,7 +492,17 @@ fn an_override_can_name_a_local_path() {
         // A new resolution needs the option again, since a lock does not say
         // who named the path.
         let update = FlakeLocker::new(&user(""), Some(nested.lock())).update_inputs(["dep/x"]);
-        assert_refused(&refusal(&fake, &update), "dep/x", "dep");
+        let err = refusal(&fake, &update);
+        assert!(
+            err.contains(&format!("cannot update the local path '{url}'")),
+            "{err}"
+        );
+        for step in [
+            "set inputs.dep.inputs.x.url in your flake.nix",
+            "pass --override-input dep/x REFERENCE again",
+        ] {
+            assert!(err.contains(step), "{err}");
+        }
         update
             .override_input("dep/x", &url)
             .resolve(|request| fake.send(request))
@@ -573,7 +583,63 @@ fn a_complete_lock_is_kept_without_opening_its_local_paths() {
             let mut fake = Fake::default();
             fake.github("o", "mid", REV_B, &[("flake.nix", mid.as_bytes())]);
             let locker = FlakeLocker::new(&flake, Some(&lock)).update_inputs([update]);
-            assert_refused(&refusal(&fake, &locker), "mid/x", "mid");
+            let err = refusal(&fake, &locker);
+            if update == "mid" {
+                assert_refused(&err, "mid/x", "mid");
+            } else {
+                assert!(
+                    err.contains("input 'mid/x': cannot update the local path"),
+                    "{err}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn evaluation_needs_the_pins_of_a_locked_local_repository() {
+    let local = Local::new();
+    let url = format!("git+file://{}", local.repo());
+    let own = FlakeLocker::new(&declare(&format!(r#"{{ url = "{url}"; }}"#)), None)
+        .resolve(offline)
+        .unwrap();
+    let fetch = |lock: &Value| {
+        let lock = lock.to_string();
+        let digest = Sha256::digest(&lock).into();
+        crate::FetchedSources::fetch_with(
+            &lock,
+            digest,
+            &crate::sources::fetch::cache::Disabled,
+            offline,
+        )
+    };
+    let own = json(own.lock());
+    fetch(&own).unwrap();
+    let wrong = format!("sha256-{}=", "A".repeat(43));
+    let head = local.repo.head_ref();
+    for (key, value) in [
+        ("narHash", Value::Null),
+        ("narHash", "".into()),
+        ("narHash", wrong.into()),
+        ("rev", Value::Null),
+        ("rev", "".into()),
+        ("rev", "HEAD".into()),
+        ("rev", head.into()),
+        ("rev", "0".repeat(40).into()),
+    ] {
+        let mut lock = own.clone();
+        let locked = lock["nodes"]["x"]["locked"].as_object_mut().unwrap();
+        let label = format!("{key} {value}");
+        match value {
+            Value::Null => locked.remove(key),
+            value => locked.insert(key.to_owned(), value),
+        };
+        assert!(fetch(&lock).is_err(), "{label}");
+    }
+    // An absolute directory is never read, whatever its hash.
+    let mut lock = own.clone();
+    lock["nodes"]["x"]["original"] = serde_json::json!({ "type": "path", "path": local.dir() });
+    lock["nodes"]["x"]["locked"] = serde_json::json!({ "type": "path", "path": local.dir(),
+        "narHash": own["nodes"]["x"]["locked"]["narHash"], "lastModified": 1 });
+    assert!(fetch(&lock).is_err());
 }

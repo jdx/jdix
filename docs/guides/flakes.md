@@ -113,17 +113,23 @@ jdix eval --expr '1 + 2' --json
 
 ### Local inputs
 
-Your own flakes can name a Git repository (`git+file:///work/lib`) or a directory (`path:/work/lib`) on your machine as an input. So can a flake that one of your flakes names this way. `jdix` can lock an absolute `path:` input, but cannot evaluate it yet.
+Your own flakes can name a Git repository (`git+file:///work/lib`) or a directory (`path:/work/lib`) on your machine as an input. So can a flake that one of your flakes names this way. Any flake in a local directory counts as yours, including a repository that you cloned, so read the inputs of a clone before you lock it. `jdix` can lock an absolute `path:` input, but cannot evaluate it yet.
 
 A flake that `jdix` downloaded cannot. When `jdix lock`, `jdix update` or `--override-input` creates or updates a lock, an absolute local path that comes from a downloaded flake or its `flake.lock` is refused before `jdix` opens it. This is stricter than Nix 2.36.0, which accepts such an input. Relative inputs inside the downloaded source are not affected.
 
-The error names the input and the flake that declares it. To supply a local path yourself, set it in your `flake.nix`, for example with `inputs.dep.inputs.lib.url = "git+file:///work/lib"`, or pass it on the command line:
+The error names the input and the flake that declares it. To supply a local path yourself, set it in your `flake.nix`, for example with `inputs.dep.inputs.lib.url = "git+file:///work/lib"`. To use it for one command only, pass it on the command line:
 
 ```sh
-jdix lock --override-input dep/lib git+file:///work/lib
+jdix build --override-input dep/lib git+file:///work/lib
 ```
 
-An existing `flake.lock` that already has such an input keeps working until you update that input. A lock does not record who named the path, so pass `--override-input` again to update an input that you overrode on the command line.
+`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, `jdix build`, `jdix run` and `jdix x` need the option too, and commands without it, such as `jdix eval`, fail. Setting the path in your `flake.nix` works for every command.
+
+An existing `flake.lock` that already has such an input is kept until you update that input. A lock does not record who named the path. If you wrote it with `jdix lock --override-input`, `jdix lock` keeps it, but `jdix update dep/lib` needs the option again:
+
+```sh
+jdix update dep/lib --override-input dep/lib git+file:///work/lib
+```
 
 ## Offline & checkout guarantees
 

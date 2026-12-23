@@ -695,7 +695,17 @@ where
         if let Some(flake) = &declared_by
             && names_local_path(&original)
         {
-            return Err(refuse_local(path, &original, flake));
+            // An update that takes the reference from the current lock.
+            let recorded = !parent_real
+                && previous.is_some_and(|(lock, node)| {
+                    let old = &self.olds[lock];
+                    !old.downloaded && same_declaration(&old.graph.nodes[node].original, &original)
+                });
+            return Err(if recorded {
+                refuse_recorded(path, &original)
+            } else {
+                refuse_local(path, &original, flake)
+            });
         }
         if declared_by.is_some() || !is_local(&original) {
             self.downloaded.insert(path.to_vec());
@@ -968,17 +978,37 @@ fn is_local(attrs: &Attrs) -> bool {
 }
 
 fn refuse_local(path: &[String], attrs: &Attrs, flake: &[String]) -> BuildError {
-    let flake = match flake {
-        [] => "the downloaded flake itself".to_owned(),
-        path => format!("the downloaded flake of input '{}'", path.join("/")),
-    };
     let input = path.join("/");
+    // The user cannot edit a flake.nix that was downloaded.
+    let (flake, instead) = match flake {
+        [] => ("the downloaded flake itself".to_owned(), String::new()),
+        path => (
+            format!("the downloaded flake of input '{}'", path.join("/")),
+            format!("set {} in your flake.nix or ", override_option(&input)),
+        ),
+    };
     BuildError::Invalid(format!(
         "input '{input}': the local path '{}' comes from {flake}, and only your own flakes can \
-         name local paths; to use it anyway, override '{input}' in your flake.nix or with \
-         --override-input",
+         name local paths; to use it anyway, {instead}pass --override-input {input} REFERENCE",
         reference::to_url(attrs)
     ))
+}
+
+// The user may have named this path with an override on the command line.
+fn refuse_recorded(path: &[String], attrs: &Attrs) -> BuildError {
+    let input = path.join("/");
+    let url = reference::to_url(attrs);
+    BuildError::Invalid(format!(
+        "input '{input}': cannot update the local path '{url}' from flake.lock, which does not \
+         record whether you or a downloaded flake named it; to use it, set {} in your flake.nix \
+         or pass --override-input {input} REFERENCE again",
+        override_option(&input)
+    ))
+}
+
+// `inputs.dep.inputs.lib.url` for the input `dep/lib`.
+fn override_option(input: &str) -> String {
+    format!("inputs.{}.url", input.replace('/', ".inputs."))
 }
 
 fn in_input(path: &[String], err: BuildError) -> BuildError {
