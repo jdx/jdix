@@ -306,7 +306,7 @@ fn single(text: &str) -> Option<Bound> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Links, php::Value};
+    use super::super::{Links, autoload::Rules};
     use super::*;
 
     /// The checks that Composer 2.7.7 and 2.8.11 write for these constraints.
@@ -353,8 +353,6 @@ mod tests {
 
     #[test]
     fn leaves_out_the_extensions_that_packages_provide() {
-        let json: Value = serde_json::from_str("{}").expect("an object");
-        let json = json.as_object().expect("an object");
         let links = |links: &[(&str, &str)]| -> BTreeMap<String, String> {
             let links = links.iter();
             links.map(|(a, b)| ((*a).into(), (*b).into())).collect()
@@ -369,7 +367,7 @@ mod tests {
         };
         let check = |requires: &[(&str, &str)]| {
             let package = |name, links, requires| {
-                Package::new(name, None, json, links, requires, false, false).expect("a package")
+                Package::new(name, None, Rules::default(), links, requires, false)
             };
             let packages = [
                 package("a/one", &one, links(requires)),

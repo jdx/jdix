@@ -121,7 +121,7 @@ fn plugins_first(order: Vec<&Entry>) -> Vec<&Entry> {
 #[cfg(test)]
 mod tests {
     use super::super::super::composer_deps;
-    use super::super::{ComposerVendor, Installed};
+    use super::super::{Budget, ComposerVendor, Installed};
     use serde_json::{Value, json};
 
     /// The order of packages given as `(name, more of its entry)`.
@@ -139,7 +139,8 @@ mod tests {
         let vendor = ComposerVendor::for_tests();
         let packages = composer_deps::packages(lock.as_bytes(), true, &Value::Null)
             .expect("packages of the lock");
-        let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
+        let installed =
+            Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new()).expect("a lock");
         let order = super::installed(&installed.packages).expect("few links");
         order.iter().map(|package| package.name.clone()).collect()
     }

@@ -18,6 +18,11 @@ pub(super) struct Syntax {
     pub(super) checks_backslash: bool,
 }
 
+/// What a class takes in memory and in the class map besides its name.
+pub(super) const CLASS: usize = 64;
+/// Strings and code in each other. More than a few are unusual.
+const MAX_NESTED: usize = 10_000;
+
 const TYPES: [&[u8]; 4] = [b"class", b"interface", b"trait", b"enum"];
 
 impl Syntax {
@@ -25,18 +30,25 @@ impl Syntax {
         if self.enums { &TYPES } else { &TYPES[..3] }
     }
 
-    /// The names of the classes in `text`, with their namespaces.
-    pub(super) fn classes(self, text: &[u8]) -> Vec<Vec<u8>> {
-        let text = self.strip(text);
+    /// The names of the classes in `text`, with their namespaces. Each name and
+    /// [`CLASS`] are taken from the bytes that are `left`. The error is the reason
+    /// why the file is unsupported.
+    pub(super) fn classes(
+        self,
+        text: &[u8],
+        left: &mut usize,
+    ) -> Result<Vec<Vec<u8>>, &'static str> {
+        let text = self.strip(text)?;
         let declarations = self.count(&text);
         if declarations == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.find(&self.clean(&text, declarations == 1))
+        self.find(&self.clean(&text, declarations == 1), left)
+            .ok_or("the class map exceeds 64 MiB")
     }
 
     /// `php_strip_whitespace`: drop comments, and make each whitespace a space.
-    fn strip(self, text: &[u8]) -> Vec<u8> {
+    fn strip(self, text: &[u8]) -> Result<Vec<u8>, &'static str> {
         enum Mode {
             /// Between `<?php` and `?>`.
             Script,
@@ -49,6 +61,9 @@ impl Syntax {
         let mut modes = Vec::new();
         let mut at = 0;
         while at < text.len() {
+            if modes.len() > MAX_NESTED {
+                return Err("a PHP file has more than 10,000 strings in each other");
+            }
             let rest = &text[at..];
             let Some(mode) = modes.last_mut() else {
                 let end = memchr::memmem::find(rest, b"<?").map_or(rest.len(), |start| start + 2);
@@ -122,7 +137,7 @@ impl Syntax {
             out.extend_from_slice(&rest[..copy]);
             at += copy;
         }
-        out
+        Ok(out)
     }
 
     /// How many declarations there could be.
@@ -194,8 +209,10 @@ impl Syntax {
         out
     }
 
-    /// The classes in cleaned `text`.
-    fn find(self, text: &[u8]) -> Vec<Vec<u8>> {
+    /// The classes in cleaned `text`. Nothing if they need more than what is `left`.
+    /// A long namespace is in the name of each class, so a small file can have
+    /// names of any size: they count before they are copied.
+    fn find(self, text: &[u8], left: &mut usize) -> Option<Vec<Vec<u8>>> {
         let mut classes = Vec::new();
         let mut namespace = Vec::new();
         let mut next = 0;
@@ -211,7 +228,10 @@ impl Syntax {
             if keyword.eq_ignore_ascii_case(b"namespace") {
                 if let Some((name, end)) = namespace_of(text, word.end) {
                     namespace = name;
-                    namespace.push(b'\\');
+                    // Names have no backslash at their start.
+                    if !namespace.is_empty() {
+                        namespace.push(b'\\');
+                    }
                     next = end;
                 }
                 continue;
@@ -228,32 +248,38 @@ impl Syntax {
             if name == b"extends" || name == b"implements" {
                 continue;
             }
-            let mut class = namespace.clone();
-            if name[0] == b':' {
-                // XHP, an extension of the syntax.
-                class.extend_from_slice(b"xhp");
-                let mut mangled = Vec::new();
-                for b in name {
+            // XHP, an extension of the syntax.
+            let xhp = name[0] == b':';
+            let mut len = namespace.len() + name.len();
+            if xhp {
+                // `xhp_` for the first colon, and `__` for each other one.
+                len += 3 + name[1..].iter().filter(|b| **b == b':').count();
+            } else if kind == b"enum"
+                && let Some(colon) = name.iter().rposition(|b| *b == b':')
+            {
+                // The type after an enum's name.
+                len -= name.len() - colon;
+                name = &name[..colon];
+            }
+            *left = left.checked_sub(len + CLASS)?;
+            let mut class = Vec::with_capacity(len);
+            class.extend_from_slice(&namespace);
+            if xhp {
+                class.extend_from_slice(b"xhp_");
+                for b in &name[1..] {
                     match b {
-                        b'-' => mangled.push(b'_'),
-                        b':' => mangled.extend_from_slice(b"__"),
-                        b => mangled.push(*b),
+                        b'-' => class.push(b'_'),
+                        b':' => class.extend_from_slice(b"__"),
+                        b => class.push(*b),
                     }
                 }
-                class.extend_from_slice(&mangled[1..]);
             } else {
-                // The type after an enum's name.
-                if kind == b"enum"
-                    && let Some(colon) = name.iter().rposition(|b| *b == b':')
-                {
-                    name = &name[..colon];
-                }
                 class.extend_from_slice(name);
             }
-            let start = class.iter().position(|b| *b != b'\\');
-            classes.push(class.split_off(start.unwrap_or(class.len())));
+            debug_assert_eq!(class.len(), len);
+            classes.push(class);
         }
-        classes
+        Some(classes)
     }
 }
 
@@ -416,8 +442,8 @@ mod tests {
     };
 
     fn classes(syntax: Syntax, text: &str) -> Vec<String> {
-        let classes = syntax.classes(text.as_bytes());
-        let text = classes.into_iter().map(String::from_utf8);
+        let classes = syntax.classes(text.as_bytes(), &mut usize::MAX.clone());
+        let text = classes.unwrap().into_iter().map(String::from_utf8);
         text.collect::<Result<_, _>>().unwrap()
     }
 
@@ -479,7 +505,8 @@ mod tests {
     #[test]
     fn keeps_names_that_are_not_text() {
         let text = b"<?php namespace \xff; class \xa9 {} class A {}";
-        assert_eq!(PHP8.classes(text), [&b"\xff\\\xa9"[..], b"\xff\\A"]);
+        let classes = PHP8.classes(text, &mut 1000).unwrap();
+        assert_eq!(classes, [&b"\xff\\\xa9"[..], b"\xff\\A"]);
     }
 
     #[test]
@@ -502,6 +529,51 @@ mod tests {
     fn reads_long_words_once() {
         let text = format!("<?php $a = {}; class A {{}}", "a".repeat(8 << 20));
         assert_eq!(classes(PHP8, &text), ["A"]);
+    }
+
+    /// Each name is a copy of the namespace. So names count one by one, and not
+    /// when all of them are there.
+    #[test]
+    fn counts_names_before_they_are_copied() {
+        let text = format!(
+            "<?php namespace {}; {}",
+            "N".repeat(1000),
+            "class A ".repeat(500)
+        );
+        let size = 1000 + r"\A".len() + CLASS;
+        for (spare, fits) in [(0, true), (7, true), (-1, false)] {
+            let mut left = (500 * size).strict_add_signed(spare);
+            let found = PHP8.classes(text.as_bytes(), &mut left);
+            assert_eq!(found.is_ok(), fits);
+            assert_eq!(left, (size.strict_add_signed(spare)) % size);
+        }
+        let mut left = 3 * size + 5;
+        let error = PHP8.classes(text.as_bytes(), &mut left).unwrap_err();
+        assert_eq!((error, left), ("the class map exceeds 64 MiB", 5));
+
+        // Only what is in the name counts.
+        for (text, name) in [
+            ("namespace { class A ", "A"),
+            ("class :a:b-c ", "xhp_a__b_c"),
+            ("enum A:int ", "A"),
+        ] {
+            let mut left = 1000;
+            let classes = PHP8.classes(format!("<?php {text}").as_bytes(), &mut left);
+            assert_eq!(classes.unwrap(), [name.as_bytes()]);
+            assert_eq!(left, 1000 - CLASS - name.len());
+        }
+    }
+
+    #[test]
+    fn limits_strings_in_each_other() {
+        // Each has a string and the code in it, besides the script.
+        let classes = |count: usize| {
+            let text = format!("<?php class A {{}} {}", "\"{$".repeat(count));
+            PHP8.classes(text.as_bytes(), &mut 1000)
+        };
+        assert_eq!(classes(MAX_NESTED / 2 - 1).unwrap(), [b"A"]);
+        let error = classes(MAX_NESTED / 2 + 1).unwrap_err();
+        assert!(error.contains("strings in each other"), "{error}");
     }
 
     #[test]

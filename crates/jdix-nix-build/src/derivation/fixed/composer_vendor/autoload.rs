@@ -3,10 +3,10 @@
 
 use super::super::beneath::{Beneath, Found};
 use super::super::composer_deps::Context;
-use super::classes::Syntax;
+use super::classes::{CLASS, Syntax};
 use super::platform::{self, Check};
 use super::templates::{self, fill};
-use super::{Links, LockError, Object, Value, export_string, natural_order};
+use super::{Budget, ITEM, Links, LockError, Object, Value, export_string, natural_order};
 use crate::BuildError;
 use LockError::Unsupported;
 use md5::{Digest, Md5};
@@ -23,9 +23,13 @@ const MAX_VISITED: usize = 2_000_000;
 /// files make a long path for each of them each time.
 const MAX_PATHS: usize = 256 << 20;
 const MAX_FILE: u64 = 64 << 20;
-/// The names of all classes, and their lines in the class map.
+/// The names of all classes, and their lines in the class map, with [`CLASS`] for
+/// each of both. A whole project with Magento has 7.8 MB, and the largest package
+/// known, `google/apiclient-services`, 12.7 MB.
 const MAX_CLASSES: usize = 64 << 20;
-/// Comparisons with the patterns of `exclude-from-classmap`.
+/// Comparisons with the patterns of `exclude-from-classmap`, and of the bytes of
+/// classes with the paths that autoload rules have for them. A whole project with
+/// Magento takes 35,000,000.
 const MAX_STEPS: u64 = 4_000_000_000;
 
 /// What an installed package, or the project, has for the autoloader.
@@ -35,62 +39,97 @@ pub(super) struct Package<'a> {
     /// Its directory from the project's, which has an empty path. A metapackage
     /// has none.
     path: Option<String>,
-    rules: Rules,
-    include_paths: Vec<String>,
+    rules: Rules<'a>,
     pub(super) requires: BTreeMap<String, String>,
     pub(super) links: &'a Links,
     pub(super) dev: bool,
 }
 
-/// The `autoload` section of a `composer.json`.
+/// The `autoload` section and `include-path` of a `composer.json`.
 #[derive(Debug, Default)]
-struct Rules {
+pub(super) struct Rules<'a> {
     /// Namespaces with their directories.
-    psr_0: Vec<(String, String)>,
-    psr_4: Vec<(String, String)>,
-    classmap: Vec<String>,
-    files: Vec<String>,
-    exclude: Vec<String>,
+    psr_0: Vec<(&'a str, &'a str)>,
+    psr_4: Vec<(&'a str, &'a str)>,
+    classmap: Vec<&'a str>,
+    files: Vec<&'a str>,
+    exclude: Vec<&'a str>,
+    include_paths: Vec<&'a str>,
 }
 
-impl Rules {
-    fn add(&mut self, autoload: &Object) -> Result<(), String> {
+/// The items of an array and their keys, if it has any.
+fn items(value: &Value) -> impl Iterator<Item = (Option<&str>, &Value)> {
+    let (list, object) = match value {
+        Value::List(items) => (Some(items), None),
+        Value::Object(object) => (None, Some(object)),
+        _ => (None, None),
+    };
+    let list = list.into_iter().flatten().map(|item| (None, item));
+    let object = object.into_iter().flat_map(Object::iter);
+    list.chain(object.map(|(key, item)| (Some(key), item)))
+}
+
+impl<'a> Rules<'a> {
+    /// `json` is the `composer.json` of the package with this `name`, or its entry
+    /// in a lockfile. Those of the project's `autoload-dev` only count `with_dev`.
+    pub(super) fn parse(
+        name: &str,
+        json: &'a Object,
+        with_dev: bool,
+        budget: &Budget,
+    ) -> Result<Self, LockError> {
+        let mut rules = Self::default();
+        for (key, used) in [("autoload", true), ("autoload-dev", with_dev)] {
+            if used && let Some(autoload) = json.get(key).and_then(Value::as_object) {
+                rules.add(name, autoload, budget)?;
+            }
+        }
+        if let Some(Value::List(paths)) = json.get("include-path") {
+            for path in paths {
+                let path = path
+                    .as_str()
+                    .ok_or_else(|| unsupported(name, "include-path is not a list of strings"))?;
+                budget.keep(ITEM + path.len())?;
+                rules.include_paths.push(path);
+            }
+        }
+        Ok(rules)
+    }
+
+    /// The package's `name` is for errors.
+    fn add(
+        &mut self,
+        package: &str,
+        autoload: &'a Object,
+        budget: &Budget,
+    ) -> Result<(), LockError> {
+        let unsupported = |reason: String| unsupported(package, &reason);
         for (name, value) in autoload.iter() {
-            let items: Vec<(Option<&str>, &Value)> = match value {
-                Value::List(items) => items.iter().map(|item| (None, item)).collect(),
-                Value::Object(object) => {
-                    object.iter().map(|(key, item)| (Some(key), item)).collect()
-                }
-                // Composer skips it.
-                _ => continue,
-            };
-            for (key, item) in items {
-                let paths = match item {
-                    Value::List(items) => items.iter().collect(),
-                    Value::Object(object) => object.iter().map(|(_, item)| item).collect(),
-                    item => vec![item],
-                };
-                for path in paths {
+            // Composer skips what is not an array.
+            for (key, item) in items(value) {
+                let single = (!item.is_array()).then_some((None, item));
+                for (_, path) in items(item).chain(single) {
                     let path = path
                         .as_str()
-                        .ok_or_else(|| format!("path in {name} is not a string"))?;
+                        .ok_or_else(|| unsupported(format!("path in {name} is not a string")))?;
                     let list = match name {
                         "psr-0" | "psr-4" => {
-                            let namespace =
-                                key.ok_or_else(|| format!("{name} without namespaces"))?;
+                            let namespace = key
+                                .ok_or_else(|| unsupported(format!("{name} without namespaces")))?;
                             if name == "psr-4"
                                 && !namespace.is_empty()
                                 && !namespace.ends_with('\\')
                             {
-                                return Err(format!("{name} namespace {namespace:?}"));
+                                return Err(unsupported(format!("{name} namespace {namespace:?}")));
                             }
-                            let namespace = namespace.trim_start_matches('\\').to_owned();
+                            // The namespace is compared again for each of its paths.
+                            budget.keep(ITEM + namespace.len() + path.len())?;
                             let list = if name == "psr-0" {
                                 &mut self.psr_0
                             } else {
                                 &mut self.psr_4
                             };
-                            list.push((namespace, path.to_owned()));
+                            list.push((namespace.trim_start_matches('\\'), path));
                             continue;
                         }
                         "classmap" => &mut self.classmap,
@@ -98,7 +137,8 @@ impl Rules {
                         "exclude-from-classmap" => &mut self.exclude,
                         _ => continue,
                     };
-                    list.push(path.to_owned());
+                    budget.keep(ITEM + path.len())?;
+                    list.push(path);
                 }
             }
         }
@@ -106,43 +146,27 @@ impl Rules {
     }
 }
 
+fn unsupported(package: &str, reason: &str) -> LockError {
+    Unsupported(format!("has an autoload of {package}: {reason}"))
+}
+
 impl<'a> Package<'a> {
-    /// `json` is its `composer.json`, or its entry in a lockfile. Those of the
-    /// project's `autoload-dev` only count `with_dev`.
     pub(super) fn new(
         name: &'a str,
         path: Option<String>,
-        json: &Object,
+        rules: Rules<'a>,
         links: &'a Links,
         requires: BTreeMap<String, String>,
         dev: bool,
-        with_dev: bool,
-    ) -> Result<Self, LockError> {
-        let unsupported =
-            |reason: String| Unsupported(format!("has an autoload of {name}: {reason}"));
-        let mut rules = Rules::default();
-        for (key, used) in [("autoload", true), ("autoload-dev", with_dev)] {
-            if used && let Some(autoload) = json.get(key).and_then(Value::as_object) {
-                rules.add(autoload).map_err(unsupported)?;
-            }
-        }
-        let include_paths = match json.get("include-path") {
-            Some(Value::List(paths)) => paths
-                .iter()
-                .map(|path| path.as_str().map(str::to_owned))
-                .collect::<Option<_>>()
-                .ok_or_else(|| unsupported("include-path is not a list of strings".into()))?,
-            _ => Vec::new(),
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             name,
             path,
             rules,
-            include_paths,
             requires,
             links,
             dev,
-        })
+        }
     }
 
     /// The name of the package and of each that it replaces or provides.
@@ -228,6 +252,7 @@ pub(super) fn dump(
     packages: &[Package<'_>],
     filter: bool,
     settings: &Settings,
+    budget: &Budget,
     src: &Beneath,
     out: &Beneath,
 ) -> Result<Vec<(&'static str, Vec<u8>)>, BuildError> {
@@ -237,6 +262,10 @@ pub(super) fn dump(
     let (root, installed) = packages
         .split_first()
         .ok_or_else(|| context.unsupported("no project"))?;
+    let resolve = |directory: &str, path: &str| resolve(context, budget, directory, path);
+    // It is in the names of the generated classes, about 20 times.
+    let keep = |len| budget.keep(len).map_err(|error| context.lock_error(error));
+    keep(32 * suffix.len())?;
     let mut installed: Vec<_> = installed.iter().collect();
     if filter {
         installed = required(root, installed);
@@ -252,8 +281,8 @@ pub(super) fn dump(
     } else {
         reversed.clone()
     };
-    let psr_0 = namespaces(context, &psr_order, |rules| &rules.psr_0)?;
-    let psr_4 = namespaces(context, &psr_order, |rules| &rules.psr_4)?;
+    let psr_0 = namespaces(context, budget, &psr_order, |rules| &rules.psr_0)?;
+    let psr_4 = namespaces(context, budget, &psr_order, |rules| &rules.psr_4)?;
     let forward = || sorted.iter().copied().chain([root]);
 
     let mut files: Vec<(String, String)> = Vec::new();
@@ -272,12 +301,13 @@ pub(super) fn dump(
         };
         for path in &package.rules.files {
             let identifier = hex::encode(Md5::digest(format!("{}:{path}", package.name)));
-            let path = resolve(context, directory, path)?;
+            let path = resolve(directory, path)?;
             if identifiers.insert(identifier.clone()) {
                 files.push((identifier, path));
             }
         }
         for pattern in &package.rules.exclude {
+            keep(Exclusion::size(directory, pattern))?;
             excluded.extend(Exclusion::parse(&tree, directory, pattern));
         }
     }
@@ -289,7 +319,7 @@ pub(super) fn dump(
         steps: 0,
         parsed: HashMap::new(),
         scanned: HashSet::new(),
-        size: 0,
+        left: MAX_CLASSES,
         classes: BTreeMap::new(),
     };
     for package in reversed {
@@ -297,7 +327,7 @@ pub(super) fn dump(
             continue;
         };
         for path in &package.rules.classmap {
-            scan.classmap(&resolve(context, directory, path)?)?;
+            scan.classmap(&resolve(directory, path)?)?;
         }
     }
     let names: BTreeSet<_> = psr_0.keys().chain(psr_4.keys()).collect();
@@ -317,7 +347,7 @@ pub(super) fn dump(
     let code = Code {
         phar_name: *composer >= [2, 8, 7],
     };
-    let namespace_lines = |namespaces: &BTreeMap<String, Vec<String>>| -> String {
+    let namespace_lines = |namespaces: &BTreeMap<&str, Vec<String>>| -> String {
         let namespaces = namespaces.iter().rev().map(|(namespace, paths)| {
             let paths: Vec<_> = paths.iter().map(|path| code.of(path)).collect();
             format!(
@@ -349,8 +379,8 @@ pub(super) fn dump(
         let Some(directory) = &package.path else {
             continue;
         };
-        for path in &package.include_paths {
-            let path = resolve(context, directory, path.trim_matches('/'))?;
+        for path in &package.rules.include_paths {
+            let path = resolve(directory, path.trim_matches('/'))?;
             include_lines += &format!("    {},\n", code.of(&path));
         }
     }
@@ -512,8 +542,8 @@ impl Code {
         &self,
         suffix: &str,
         files: &[(String, String)],
-        psr_4: &BTreeMap<String, Vec<String>>,
-        psr_0: &BTreeMap<String, Vec<String>>,
+        psr_4: &BTreeMap<&str, Vec<String>>,
+        psr_0: &BTreeMap<&str, Vec<String>>,
         classes: &BTreeMap<Vec<u8>, Rc<str>>,
     ) -> Vec<u8> {
         // `var_export` of an array at a level of indentation.
@@ -533,18 +563,18 @@ impl Code {
             )
         };
         // The namespaces but the empty one, by their first letter.
-        let letters = |namespaces: &BTreeMap<String, Vec<String>>| {
+        fn letters<'a>(namespaces: &BTreeMap<&'a str, Vec<String>>) -> Vec<(char, Vec<&'a str>)> {
             let names = namespaces.keys().rev().filter(|name| !name.is_empty());
-            let mut letters: Vec<(char, Vec<String>)> = Vec::new();
+            let mut letters: Vec<(char, Vec<&str>)> = Vec::new();
             for name in names {
                 let letter = name.chars().next().unwrap_or_default();
                 match letters.last_mut() {
-                    Some((last, names)) if *last == letter => names.push(name.clone()),
-                    _ => letters.push((letter, vec![name.clone()])),
+                    Some((last, names)) if *last == letter => names.push(name),
+                    _ => letters.push((letter, vec![name])),
                 }
             }
             letters
-        };
+        }
         let mut values = Vec::new();
         if !files.is_empty() {
             let files = files
@@ -633,7 +663,16 @@ pub(super) fn normalize(path: &str) -> Option<String> {
 }
 
 /// A path of an autoload rule from the project's directory.
-fn resolve(context: &Context<'_>, directory: &str, path: &str) -> Result<String, BuildError> {
+fn resolve(
+    context: &Context<'_>,
+    budget: &Budget,
+    directory: &str,
+    path: &str,
+) -> Result<String, BuildError> {
+    let size = ITEM + directory.len() + path.len();
+    budget
+        .keep(size)
+        .map_err(|error| context.lock_error(error))?;
     let resolved = if directory.is_empty() {
         (!path.starts_with(['/', '\\']))
             .then(|| normalize(path))
@@ -647,11 +686,12 @@ fn resolve(context: &Context<'_>, directory: &str, path: &str) -> Result<String,
 }
 
 /// The directories of each namespace.
-fn namespaces(
+fn namespaces<'a>(
     context: &Context<'_>,
-    packages: &[&Package<'_>],
-    rules: impl Fn(&Rules) -> &Vec<(String, String)>,
-) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+    budget: &Budget,
+    packages: &[&Package<'a>],
+    rules: impl for<'r> Fn(&'r Rules<'a>) -> &'r [(&'a str, &'a str)],
+) -> Result<BTreeMap<&'a str, Vec<String>>, BuildError> {
     let mut namespaces = BTreeMap::<_, Vec<_>>::new();
     for package in packages {
         let Some(directory) = &package.path else {
@@ -662,9 +702,9 @@ fn namespaces(
                 return Err(context.unsupported(&format!("autoload namespace {namespace:?}")));
             }
             namespaces
-                .entry(namespace.clone())
+                .entry(*namespace)
                 .or_default()
-                .push(resolve(context, directory, path)?);
+                .push(resolve(context, budget, directory, path)?);
         }
     }
     Ok(namespaces)
@@ -930,6 +970,14 @@ enum Token {
 }
 
 impl Exclusion {
+    /// About the bytes that it takes.
+    fn size(directory: &str, pattern: &str) -> usize {
+        let wildcards = pattern.bytes().filter(|b| *b == b'*').count();
+        // Each can have text after it, which is allocated.
+        let tokens = 2 * wildcards + 1;
+        ITEM + directory.len() + pattern.len() + tokens * 2 * size_of::<Token>()
+    }
+
     /// Nothing for a pattern in a directory that is not there.
     fn parse(tree: &Tree<'_>, directory: &str, pattern: &str) -> Option<Self> {
         let pattern = pattern.replace('\\', "/");
@@ -967,35 +1015,47 @@ impl Exclusion {
             path.strip_prefix(self.directory.as_str())
                 .and_then(|rest| rest.strip_prefix('/'))
         };
-        *steps += 1;
+        // For long texts what a comparison takes depends on their length.
+        let compare = |len: usize| 1 + (len / 32) as u64;
+        *steps += compare(self.directory.len().min(path.len()));
         let Some(rest) = rest.map(str::as_bytes) else {
             return false;
         };
+        // Most patterns end here, before anything is allocated.
+        let (start, tokens) = match self.pattern.as_slice() {
+            [Token::Text(text), tokens @ ..] => {
+                *steps += compare(text.len().min(rest.len()));
+                if !rest.starts_with(text.as_bytes()) {
+                    return false;
+                }
+                (text.len(), tokens)
+            }
+            tokens => (0, tokens),
+        };
         // Where what is matched so far can end, in order.
-        let mut ends = vec![0];
-        for token in &self.pattern {
-            *steps += ends.len() as u64;
-            let mut next = Vec::new();
+        let mut ends = vec![start];
+        for token in tokens {
             match token {
                 Token::Text(text) => {
+                    *steps += ends.len() as u64 * compare(text.len().min(rest.len()));
                     ends.retain(|end| rest[*end..].starts_with(text.as_bytes()));
-                    next.extend(ends.iter().map(|end| end + text.len()));
+                    ends.iter_mut().for_each(|end| *end += text.len());
                 }
                 Token::Name | Token::Path => {
+                    *steps += ends.len() as u64;
                     let stop = if *token == Token::Name { b'/' } else { b'\n' };
+                    let mut next = Vec::new();
                     for end in ends {
+                        // Up to the last match from an earlier end there is no `stop`,
+                        // so each byte is only looked at once.
                         let from = next.last().map_or(end, |last| end.max(*last));
-                        // A longer match from an earlier end covers this one.
-                        if from > end && rest[end..from].contains(&stop) {
-                            continue;
-                        }
                         let run = rest[from..].iter().take_while(|b| **b != stop).count();
                         next.extend(from + 1..=from + run);
                         *steps += run as u64;
                     }
+                    ends = next;
                 }
             }
-            ends = next;
             if ends.is_empty() {
                 return false;
             }
@@ -1029,7 +1089,11 @@ fn complies(class: &[u8], namespace: &str, name: &str, psr_4: bool) -> bool {
 }
 
 /// The names of the classes in a file.
-type Names = Rc<[Vec<u8>]>;
+struct Names {
+    names: Vec<Vec<u8>>,
+    /// What comparing all of them once takes.
+    steps: u64,
+}
 
 /// The class map while it is generated.
 struct Scan<'a, 'b> {
@@ -1038,10 +1102,11 @@ struct Scan<'a, 'b> {
     excluded: Vec<Exclusion>,
     steps: u64,
     /// The classes in each file, by its path without links.
-    parsed: HashMap<String, Names>,
+    parsed: HashMap<String, Rc<Names>>,
     /// The files that no other rule applies to.
     scanned: HashSet<String>,
-    size: usize,
+    /// What is left of [`MAX_CLASSES`].
+    left: usize,
     classes: BTreeMap<Vec<u8>, Rc<str>>,
 }
 
@@ -1062,7 +1127,7 @@ impl Scan<'_, '_> {
                 continue;
             };
             self.scanned.insert(real);
-            self.add(&file, &classes)?;
+            self.add(&file, classes.names.iter())?;
         }
         Ok(())
     }
@@ -1086,14 +1151,15 @@ impl Scan<'_, '_> {
             }
             let name = file[directory.len()..].trim_start_matches('/');
             let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
-            let classes = classes.iter();
-            let classes: Vec<_> = classes
+            // Another rule for the file compares what doesn't comply again.
+            self.work(classes.steps, "the autoload rules take too long")?;
+            let classes = classes.names.iter();
+            let mut classes = classes
                 .filter(|class| complies(class, namespace, name, psr_4))
-                .cloned()
-                .collect();
-            if !classes.is_empty() {
+                .peekable();
+            if classes.peek().is_some() {
                 self.scanned.insert(real);
-                self.add(&file, &classes)?;
+                self.add(&file, classes)?;
             }
         }
         Ok(())
@@ -1101,7 +1167,7 @@ impl Scan<'_, '_> {
 
     /// The path without links and the classes of a file, unless an earlier rule
     /// had it or it is excluded.
-    fn candidates(&mut self, file: &str) -> Result<Option<(String, Names)>, BuildError> {
+    fn candidates(&mut self, file: &str) -> Result<Option<(String, Rc<Names>)>, BuildError> {
         let context = self.tree.context;
         let Some((real, Node::File(text))) = self.tree.find(file)? else {
             return Ok(None);
@@ -1111,12 +1177,13 @@ impl Scan<'_, '_> {
         }
         for path in [real.as_str(), file] {
             for exclusion in &self.excluded {
-                if exclusion.matches(path, &mut self.steps) {
+                let matches = exclusion.matches(path, &mut self.steps);
+                if self.steps > MAX_STEPS {
+                    return Err(context.unsupported("exclude-from-classmap takes too long"));
+                }
+                if matches {
                     return Ok(None);
                 }
-            }
-            if self.steps > MAX_STEPS {
-                return Err(context.unsupported("exclude-from-classmap takes too long"));
             }
             if real == file {
                 break;
@@ -1134,21 +1201,26 @@ impl Scan<'_, '_> {
         if bytes.len() as u64 > MAX_FILE {
             return Err(too_large());
         }
-        let classes = self.syntax.classes(&bytes);
-        self.spend(classes.iter().map(Vec::len).sum())?;
+        let names = self.syntax.classes(&bytes, &mut self.left);
+        let names = names.map_err(|reason| context.unsupported(reason))?;
         // Here and in `scanned`. It can be much longer than `file`.
         self.tree.keep(2 * real.len())?;
-        let classes: Names = classes.into();
+        let steps = names.iter().map(|name| 1 + name.len() as u64).sum();
+        let classes = Rc::new(Names { names, steps });
         self.parsed.insert(real.clone(), classes.clone());
         Ok(Some((real, classes)))
     }
 
     /// The first file with a class has it.
-    fn add(&mut self, file: &str, classes: &[Vec<u8>]) -> Result<(), BuildError> {
+    fn add<'n>(
+        &mut self,
+        file: &str,
+        classes: impl Iterator<Item = &'n Vec<u8>>,
+    ) -> Result<(), BuildError> {
         let file: Rc<str> = file.into();
         for class in classes {
             if !self.classes.contains_key(class) {
-                self.spend(class.len() + file.len())?;
+                self.spend(CLASS + class.len() + file.len())?;
                 self.classes.insert(class.clone(), file.clone());
             }
         }
@@ -1156,10 +1228,17 @@ impl Scan<'_, '_> {
     }
 
     fn spend(&mut self, size: usize) -> Result<(), BuildError> {
-        self.size += size;
-        if self.size > MAX_CLASSES {
-            let context = self.tree.context;
-            return Err(context.unsupported("the class map exceeds 64 MiB"));
+        let context = self.tree.context;
+        let left = self.left.checked_sub(size);
+        self.left = left.ok_or_else(|| context.unsupported("the class map exceeds 64 MiB"))?;
+        Ok(())
+    }
+
+    /// Count comparisons before they are made.
+    fn work(&mut self, steps: u64, reason: &str) -> Result<(), BuildError> {
+        self.steps += steps;
+        if self.steps > MAX_STEPS {
+            return Err(self.tree.context.unsupported(reason));
         }
         Ok(())
     }
@@ -1349,10 +1428,118 @@ mod tests {
                 steps: 0,
                 parsed: HashMap::new(),
                 scanned: HashSet::new(),
-                size: 0,
+                left: MAX_CLASSES,
                 classes: BTreeMap::new(),
             };
             assert_eq!(scan.classmap("vendor/a/b").is_ok(), expected);
+        }
+    }
+
+    /// Classes that no rule applies to are compared again for each rule.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn limits_the_comparisons_of_all_rules() {
+        let context = Context {
+            drv: "a.drv",
+            hook: "hook",
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.php"), "<?php class A {} class Bcd {}").unwrap();
+        let src = &Beneath::open(dir.path()).unwrap();
+        let mut tree = Tree {
+            context: &context,
+            src,
+            out: src,
+            visited: 0,
+            paths: 0,
+        };
+        let mut scan = Scan {
+            tree: &mut tree,
+            syntax: Syntax {
+                attributes: true,
+                enums: true,
+                checks_backslash: true,
+            },
+            excluded: vec![Exclusion {
+                directory: String::new(),
+                pattern: vec![Token::Text("y".into())],
+            }],
+            steps: 0,
+            parsed: HashMap::new(),
+            scanned: HashSet::new(),
+            left: MAX_CLASSES,
+            classes: BTreeMap::new(),
+        };
+        // Both names with one more for each, and the pattern.
+        let once = 1 + 1 + 3 + 1 + 2;
+        for round in 1..=3 {
+            scan.namespace("", "", round == 1).unwrap();
+            assert_eq!(scan.steps, round * once);
+        }
+        let mut fails = |steps: u64, reason: &str| {
+            scan.steps = MAX_STEPS - steps;
+            let error = scan.namespace("", "", true).unwrap_err();
+            assert!(matches!(&error, BuildError::Unsupported(text) if text.contains(reason)));
+        };
+        fails(once - 1, "the autoload rules take too long");
+        fails(1, "exclude-from-classmap takes too long");
+        scan.steps = MAX_STEPS - once;
+        scan.namespace("", "", true).unwrap();
+        assert_eq!(scan.left, MAX_CLASSES - 2 * CLASS - 1 - 3);
+
+        // One pattern too many is the last one that is compared.
+        let pattern = || Exclusion {
+            directory: String::new(),
+            pattern: vec![Token::Text("y".into())],
+        };
+        scan.excluded = (0..100).map(|_| pattern()).collect();
+        scan.steps = MAX_STEPS;
+        scan.namespace("", "", true).unwrap_err();
+        assert_eq!(scan.steps, MAX_STEPS + 2);
+    }
+
+    /// All short patterns and paths, against a matcher that tries everything.
+    #[test]
+    fn matches_like_a_simple_matcher() {
+        fn simple(pattern: &[Token], path: &[u8]) -> bool {
+            let any = |stop: u8, rest: &[Token]| {
+                let run = path.iter().take_while(|b| **b != stop).count();
+                (1..=run).any(|len| simple(rest, &path[len..]))
+            };
+            match pattern {
+                [] => path.first().is_none_or(|b| *b == b'/'),
+                [Token::Text(text), rest @ ..] => path
+                    .strip_prefix(text.as_bytes())
+                    .is_some_and(|path| simple(rest, path)),
+                [Token::Name, rest @ ..] => any(b'/', rest),
+                [Token::Path, rest @ ..] => any(b'\n', rest),
+            }
+        }
+        let words = |count: usize, len: u32| {
+            (0..=len).flat_map(move |len| {
+                (0..count.pow(len))
+                    .map(move |word| (0..len).map(move |at| word / count.pow(at) % count))
+            })
+        };
+        let paths: Vec<String> = words(3, 5)
+            .map(|path| path.map(|index| ['a', '/', '\n'][index]).collect())
+            .collect();
+        for pattern in words(4, 4) {
+            let token = |index| match index {
+                0 => Token::Name,
+                1 => Token::Path,
+                2 => Token::Text("a".into()),
+                _ => Token::Text("/".into()),
+            };
+            let exclusion = Exclusion {
+                directory: String::new(),
+                pattern: pattern.map(token).collect(),
+            };
+            for path in &paths {
+                let expected = simple(&exclusion.pattern, path.as_bytes());
+                let found = exclusion.matches(path, &mut 0);
+                assert_eq!(found, expected, "{exclusion:?} {path:?}");
+            }
         }
     }
 
@@ -1405,8 +1592,8 @@ mod tests {
             ..Links::default()
         };
         let package = |name, links, requires| {
-            let json = Object::default();
-            Package::new(name, None, &json, links, names(requires), false, false).unwrap()
+            let requires = names(requires);
+            Package::new(name, None, Rules::default(), links, requires, false)
         };
         let root = package("acme/app", &none, &["virtual/a", "virtual/b"]);
         let packages = [

@@ -604,6 +604,26 @@ fn bounds_the_paths_that_links_make() {
     );
 }
 
+/// A namespace with many directories was copied for each of them.
+#[test]
+fn bounds_what_a_lockfile_repeats() {
+    let rules = r#""autoload": { "psr-4": { "Acme\\One\\": "src/", "": [] }, "files": [] }"#;
+    assert!(VENDOR_LOCK.contains(rules));
+    let autoload = json!({ format!("{}\\", "N".repeat(100_000)): vec!["a"; 1000] });
+    let autoload = format!(r#""autoload": {{ "psr-4": {autoload} }}"#);
+    let lock = VENDOR_LOCK.replace(rules, &autoload);
+    let dirs = Dirs::new();
+    let files = [("composer.json", PROJECT), ("composer.lock", &*lock)];
+    let inputs = dirs.source(&files, None);
+    let error = dirs.realize(&vendor(vendor_hash(false)), &inputs, vendor_get);
+    let error = error.unwrap_err();
+    let reason = "needs over 64 MiB for links, binaries and autoload rules";
+    assert!(
+        matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+        "{error}"
+    );
+}
+
 /// The path in a proxy, without the link before the `..`, is of another file
 /// than the one that the kernel finds. That one must not be opened, whatever it is.
 #[test]
