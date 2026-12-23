@@ -313,6 +313,8 @@ pub enum Error {
         path: String,
         /// The root of the worktree.
         repository: std::path::PathBuf,
+        /// Whether an ignore rule covers it, so `git add` needs `-f`.
+        ignored: bool,
     },
     /// A verified source file could not be read again, for example because
     /// its cache file changed after verification.
@@ -394,10 +396,15 @@ impl fmt::Display for Error {
             ),
             Self::InvalidSourcePath => f.write_str("invalid virtual source path"),
             Self::MissingSource(path) => write!(f, "missing source file {path:?}"),
-            Self::UntrackedSource { path, repository } => write!(
+            Self::UntrackedSource {
+                path,
+                repository,
+                ignored,
+            } => write!(
                 f,
                 "Path '{path}' in the repository \"{root}\" is not tracked by Git.\n\
-                 To make it visible to Nix, run:\n\ngit -C \"{root}\" add -N \"{path}\"",
+                 To make it visible to Nix, run:\n\ngit -C \"{root}\" add {force}-N \"{path}\"",
+                force = if *ignored { "-f " } else { "" },
                 root = repository.display()
             ),
             Self::SourceRead(reason) => write!(f, "reading a verified source: {reason}"),

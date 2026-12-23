@@ -399,6 +399,12 @@ fn a_changed_local_flake_is_updated_before_what_is_below_it() {
     for name in ["l", "l/sub", "l/sub/x"] {
         assert_eq!(update(Some(&old), name).unwrap(), old, "{name}");
     }
+    // Another spelling of the hash is the same hash.
+    let mut spelled = old.clone();
+    let hash = &mut spelled["nodes"]["l"]["locked"]["narHash"];
+    *hash = hash.as_str().unwrap().trim_end_matches('=').into();
+    let new = update(Some(&spelled), "l/sub").unwrap();
+    assert_eq!(entry(&new, "l/sub/x"), entry(&old, "l/sub/x"));
 
     let changes = [
         input("x", "z"),

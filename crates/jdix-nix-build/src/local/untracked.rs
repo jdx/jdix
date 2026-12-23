@@ -3,7 +3,6 @@ use super::{EMPTY_LOCK, LocalFlake};
 use crate::{BuildError, FetchedSources};
 use jdix_nix_eval::Error;
 use jdix_store::source::{LargeSource, SourceTrace};
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -44,67 +43,57 @@ impl LocalFlake {
         let Some(checkout) = &self.checkout else {
             return err;
         };
-        let path = match err.root() {
-            Error::MissingSource(path) => self.missed(checkout, trace, path),
+        let found = match (err.root(), &err) {
+            // The error does not say whose file it is, and an input's source
+            // can lack one of the same name.
+            (Error::MissingSource(path), _) if trace.missing().as_ref() == Some(path) => self
+                .absent(path)
+                .and_then(|absent| untracked(checkout, path, &absent)),
             // Without a lock, the inputs that flake.nix declares match nothing.
-            Error::Inputs(_) if !self.lock_override && self.lock == EMPTY_LOCK => {
+            // The error is not in an expression, so this is not getFlake's.
+            (_, Error::Inputs(inputs))
+                if !self.lock_override && self.lock == EMPTY_LOCK && inputs.is_undeclared() =>
+            {
                 let lock = if self.flake_dir.is_empty() {
                     "flake.lock".to_owned()
                 } else {
                     format!("{}/flake.lock", self.flake_dir)
                 };
                 self.absent(&lock)
-                    .and_then(|absent| untracked(checkout, &lock, &absent.path))
+                    .and_then(|absent| untracked(checkout, &lock, &absent))
             }
             _ => None,
         };
-        match path {
-            Some(path) => at_root(
+        match found {
+            Some((path, ignored)) => at_root(
                 err,
                 Error::UntrackedSource {
                     path,
                     repository: checkout.clone(),
+                    ignored,
                 },
             ),
             None => err,
         }
     }
 
-    /// The untracked file behind a missing `path`. The error does not say
-    /// whose file it is, and an input's source can lack one of the same name,
-    /// so the evaluation must have looked for it in this snapshot.
-    fn missed(&self, checkout: &Path, trace: &SourceTrace, path: &str) -> Option<String> {
-        let absent = self.absent(path)?;
-        absent
-            .lookups
-            .is_subset(&trace.reads().entries)
-            .then(|| untracked(checkout, path, &absent.path))?
-    }
-
-    /// Look up `path` in the snapshot. None if it is there.
-    fn absent(&self, path: &str) -> Option<Absent> {
+    /// Look up `path` in the snapshot, for the first part of it that is
+    /// missing, with links resolved. None if all of it is there.
+    fn absent(&self, path: &str) -> Option<String> {
         let trace = SourceTrace::new();
         let source = self.source().ok()?;
         let err = self.source().ok()?.traced(&trace).resolve(path).err()?;
         if err.kind() != std::io::ErrorKind::NotFound {
             return None;
         }
-        let lookups = trace.reads().entries;
         // The lookup ended at the one path that is not there.
-        let mut missing = lookups.clone();
+        let mut missing = trace.reads().entries;
         missing.remove(b"".as_slice());
         for (present, _) in source.entries() {
             missing.remove(present);
         }
-        let path = String::from_utf8(missing.pop_first()?).ok()?;
-        Some(Absent { path, lookups })
+        String::from_utf8(missing.pop_first()?).ok()
     }
-}
-
-struct Absent {
-    /// The first part of the path that is missing, with links resolved.
-    path: String,
-    lookups: BTreeSet<Vec<u8>>,
 }
 
 fn at_root(err: Error, root: Error) -> Error {
@@ -125,9 +114,9 @@ fn at_root(err: Error, root: Error) -> Error {
 }
 
 /// What to `git add` so that the snapshot of `checkout` gets `path`, of which
-/// it lacks `missing`. None if the worktree does not have it either, or if
+/// it lacks `missing`, and whether Git ignores it. None if the worktree does not have it either, or if
 /// it belongs to another repository, such as a submodule.
-fn untracked(checkout: &Path, path: &str, missing: &str) -> Option<String> {
+fn untracked(checkout: &Path, path: &str, missing: &str) -> Option<(String, bool)> {
     checkout.join(path).symlink_metadata().ok()?;
     let below = |rest: &str| rest.is_empty() || rest.starts_with('/');
     // Below a tracked link, Git knows the file by the link's target.
@@ -165,5 +154,27 @@ fn untracked(checkout: &Path, path: &str, missing: &str) -> Option<String> {
             return None;
         }
     }
-    Some(found)
+    let repo = gix::open_opts(checkout, gix::open::Options::isolated()).ok()?;
+    let index = repo.index_or_empty().ok()?;
+    // A submodule that is not checked out can still hold files.
+    let mut parent = found.as_str();
+    while let Some((above, _)) = parent.rsplit_once('/') {
+        if index.entry_by_path(above.into()).is_some() {
+            return None;
+        }
+        parent = above;
+    }
+    let mode = if host.is_symlink() || !host.is_dir() {
+        gix::index::entry::Mode::FILE
+    } else {
+        gix::index::entry::Mode::DIR
+    };
+    let source = gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped;
+    let ignored = repo
+        .excludes(&index, None, source)
+        .ok()?
+        .at_path(&found, Some(mode))
+        .ok()?
+        .is_excluded();
+    Some((found, ignored))
 }

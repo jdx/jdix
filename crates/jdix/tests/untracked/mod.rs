@@ -171,7 +171,8 @@ fn a_missing_file_that_git_does_not_track_is_named() {
 #[test]
 fn a_file_that_git_add_would_not_provide_is_not_suggested() {
     let project = Project::locked(
-        "dep = dep.missing; sub = import ./sub/extra.nix; own = import ./.git/extra.nix; \
+        "dep = dep.missing; probed = if builtins.pathExists ./extra.nix then 0 else dep.missing; \
+         gone = import ./gone/extra.nix; sub = import ./sub/extra.nix; own = import ./.git/extra.nix; \
          link = import ./link.nix; through = import ./linked/extra.nix; case = import ./EXTRA.nix;",
     );
     project.write("extra.nix", "1\n");
@@ -180,6 +181,11 @@ fn a_file_that_git_add_would_not_provide_is_not_suggested() {
     project.write("sub/extra.nix", "3\n");
     project.git_in(&project.dir.join("sub"), &["init", "-q"]);
     project.write(".git/extra.nix", "4\n");
+    // A submodule that is not checked out, but has a file.
+    project.write("gone/extra.nix", "5\n");
+    let head = project.git(&["rev-parse", "HEAD"]);
+    let link = format!("160000,{},gone", head.trim());
+    project.git(&["update-index", "--add", "--cacheinfo", &link]);
     // Links that Git tracks, to files that it does not.
     symlink("extra.nix", project.dir.join("link.nix")).unwrap();
     symlink("real", project.dir.join("linked")).unwrap();
@@ -188,6 +194,8 @@ fn a_file_that_git_add_would_not_provide_is_not_suggested() {
     // `dep` has no extra.nix. The one here is not the file it needs.
     for (attribute, path) in [
         ("dep", "extra.nix"),
+        ("probed", "extra.nix"),
+        ("gone", "gone/extra.nix"),
         ("sub", "sub/extra.nix"),
         ("own", ".git/extra.nix"),
         ("case", "EXTRA.nix"),
@@ -208,6 +216,42 @@ fn a_file_that_git_add_would_not_provide_is_not_suggested() {
         );
         project.git(&["add", "-N", path]);
         assert_success(&project.eval(&format!(".#{attribute}")));
+    }
+}
+
+#[test]
+fn an_ignored_file_needs_force() {
+    let project = Project::new("v = import ./extra.nix;");
+    project.write(".gitignore", "extra.nix\nflake.lock\n");
+    let root = project.dir.display();
+    let hint = format!("  git -C {root} add -f flake.lock\n");
+    let out = project.jdix(&["lock"]);
+    assert_success(&out);
+    assert!(stderr(&out).ends_with(&hint), "{}", stderr(&out));
+
+    project.write("extra.nix", "1\n");
+    for path in ["flake.lock", "extra.nix"] {
+        let named = project.untracked(path).replace("add -N", "add -f -N");
+        let out = project.eval(".#v");
+        assert!(stderr(&out).starts_with(&named), "{}", stderr(&out));
+        project.git(&["add", "-f", "-N", path]);
+    }
+    assert_eq!(stdout(&project.eval(".#v")), "1\n");
+}
+
+#[test]
+fn an_untracked_lock_file_is_not_blamed_for_other_errors() {
+    let project = Project::new("");
+    assert_success(&project.jdix(&["lock"]));
+    for flake in [
+        "{ nixConfig = 5; outputs = _: { v = 1; }; }",
+        "{ outputs = _: { v = builtins.getFlake \"github:a/b\"; }; }",
+        "{ outputs = _: { v = throw \"no\"; }; }",
+    ] {
+        project.write("flake.nix", flake);
+        let out = project.eval(".#v");
+        assert_eq!(out.status.code(), Some(1), "{flake}");
+        assert!(!stderr(&out).contains("tracked"), "{}", stderr(&out));
     }
 }
 

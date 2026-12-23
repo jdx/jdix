@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 /// such as directory copies and filtered views, are not traced: creating
 /// them records the bytes they can expose.
 #[derive(Debug, Default)]
-pub struct SourceTrace(Mutex<SourceReads>);
+pub struct SourceTrace(Mutex<SourceReads>, Mutex<Option<String>>);
 
 /// A snapshot of the reads recorded in a [SourceTrace]. Paths are canonical
 /// archive paths as raw bytes, never host paths. The empty path is the root.
@@ -48,6 +48,18 @@ impl SourceTrace {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The path that [super::LargeSource::record_missing] noted last.
+    pub fn missing(&self) -> Option<String> {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn miss(&self, path: &str) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.to_owned());
     }
 
     fn with(&self, f: impl FnOnce(&mut SourceReads)) {
