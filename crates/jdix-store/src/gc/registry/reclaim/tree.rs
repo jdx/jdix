@@ -79,6 +79,7 @@ pub(super) fn opened_up_root(
                 io::ErrorKind::InvalidData
                     | io::ErrorKind::NotFound
                     | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::CrossesDevices
             ) =>
         {
             Ok(false)
