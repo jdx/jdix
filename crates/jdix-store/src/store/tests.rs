@@ -2044,6 +2044,50 @@ fn staging_verifies_the_extracted_tree() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+// Staged objects wait for their batch with their snapshots in memory. Past a
+// shared budget an object goes without one, but never without its full check.
+#[test]
+fn staged_snapshots_share_a_budget() {
+    use super::fingerprint::{Budget, STAGED};
+    static BUDGET: Budget = Budget::new(1000);
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let _activity = install_lock(&store, false).unwrap();
+    let links = nar::Links {
+        store: &store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+        check_root_reference: true,
+        fingerprinted: false,
+    };
+    let bytes = tree("bin", "bin");
+    let other = tree("bin", "other");
+    let hash = nix_hash(&Sha256::digest(&bytes).into());
+    let expected = (bytes.len() as u64, hash.as_str());
+    let stage = |nar: &[u8]| stage_archive(&links, NAME, expected, true, || Ok(nar));
+
+    let shared = STAGED.replace(&BUDGET);
+    let mut held = Vec::new();
+    loop {
+        let staged = stage(&bytes).unwrap();
+        let recorded = staged.fingerprint.is_some();
+        held.push(staged);
+        if !recorded {
+            break;
+        }
+    }
+    assert!(held.len() > 1, "the first snapshot must fit");
+    let left = BUDGET.left();
+    assert!(stage(&other).is_err());
+    assert_eq!(BUDGET.left(), left, "a refused snapshot returns its share");
+
+    held.remove(0);
+    assert!(stage(&bytes).unwrap().fingerprint.is_some());
+    held.clear();
+    assert_eq!(BUDGET.left(), 1000);
+    STAGED.set(shared);
+}
+
 #[test]
 fn install_source_verbatim_preserves_interior_links_and_rejects_root_links() {
     let temp = tempfile::tempdir().unwrap();
