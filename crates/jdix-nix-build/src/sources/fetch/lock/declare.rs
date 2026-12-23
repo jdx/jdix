@@ -54,9 +54,7 @@ pub(super) fn self_request(flake_nix: &str) -> Result<Option<&'static str>, Buil
 }
 
 fn evaluate(flake_nix: &str) -> Result<BTreeMap<String, Value>, BuildError> {
-    // The newline keeps a trailing line comment from swallowing the paren.
-    let expression = format!("let flake = (\n{flake_nix}\n); in flake.inputs or {{ }}");
-    let value = jdix_nix_eval::evaluate(&expression).map_err(invalid)?;
+    let value = jdix_nix_eval::evaluate_flake_inputs(flake_nix).map_err(invalid)?;
     let Value::Attrs(inputs) = value else {
         return Err(invalid("'inputs' is not an attribute set"));
     };

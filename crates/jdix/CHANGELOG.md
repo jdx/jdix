@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/jdx/jdix/compare/jdix-v1.1.0...jdix-v1.2.0) - 2026-12-23
+
+### Added
+
+- *(nix)* substitute locked nixpkgs store paths from a binary cache ([#766](https://github.com/jdx/jdix/pull/766))
+
+### Fixed
+
+- *(deps)* update gix to 0.91 to pick up the .git protection fix ([#718](https://github.com/jdx/jdix/pull/718))
+
 ## [1.1.0](https://github.com/jdx/jdix/compare/jdix-v1.0.0...jdix-v1.1.0) - 2026-12-20
 
 ### Added

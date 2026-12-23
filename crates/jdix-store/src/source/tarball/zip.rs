@@ -25,7 +25,8 @@ use std::io::{self, Read};
 /// names are invalid in every source archive and fail with
 /// [io::ErrorKind::InvalidData] instead. Local and central headers that
 /// disagree, overlapping entries and data after the end record are rejected
-/// too. Bound the compressed transfer separately.
+/// too, overlaps before anything is unpacked. Bound the compressed transfer
+/// separately.
 pub fn nar_from_zip(
     archive: &[u8],
     nar_hash: &str,
@@ -56,21 +57,59 @@ pub(super) fn read(archive: &[u8], limits: TarballLimits) -> io::Result<Tree> {
     if entries > tree.limits.entries {
         return Err(invalid("source archive exceeds entry limit"));
     }
-    let mut used = Vec::new();
+    let mut listed = Vec::new();
     for _ in 0..entries {
-        let mut entry = Entry::read(&mut records)?;
-        let data = entry.locate(contents)?;
-        used.push(data.span);
-        entry.unpack(data.bytes, &mut tree)?;
+        listed.push(Entry::read(&mut records)?);
     }
     if !records.0.is_empty() {
         return Err(malformed());
     }
-    used.sort_unstable();
-    if used.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err(invalid("overlapping ZIP entries"));
+    locate(&mut listed, contents)?;
+    let mut work = Work {
+        compressed: contents.len(),
+        unpacked: tree.limits.nar_bytes,
+    };
+    for entry in listed {
+        entry.unpack(&mut tree, &mut work)?;
     }
     Ok(tree)
+}
+
+// Find the data of all entries before any is unpacked. Entries that share
+// bytes would let a small archive cause any amount of work. In the order of
+// their places, an overlap shows before the shared bytes are read again, so
+// this also reads each local header once.
+fn locate<'a>(entries: &mut [Entry<'a>], contents: &'a [u8]) -> io::Result<()> {
+    let mut placed: Vec<_> = entries.iter_mut().collect();
+    placed.sort_unstable_by_key(|entry| entry.offset);
+    let mut end = 0;
+    for entry in placed {
+        if entry.offset < end {
+            return Err(invalid("overlapping ZIP entries"));
+        }
+        end = entry.locate(contents)?;
+    }
+    Ok(())
+}
+
+/// The bytes that unpacking the remaining entries may still take in and put
+/// out. Counted from what is really read, whatever the headers declare.
+struct Work {
+    compressed: usize,
+    unpacked: usize,
+}
+
+impl Work {
+    fn charge(&mut self, compressed: usize, unpacked: usize) -> io::Result<()> {
+        let left = |budget: usize, used| {
+            budget
+                .checked_sub(used)
+                .ok_or_else(|| invalid("ZIP contents exceed size limit"))
+        };
+        self.compressed = left(self.compressed, compressed)?;
+        self.unpacked = left(self.unpacked, unpacked)?;
+        Ok(())
+    }
 }
 
 fn malformed() -> io::Error {
@@ -245,12 +284,8 @@ struct Entry<'a> {
     offset: usize,
     /// Whether both headers have extra fields.
     extra: bool,
-}
-
-struct Data<'a> {
-    bytes: &'a [u8],
-    /// The entry's place in the archive, including its headers.
-    span: (usize, usize),
+    /// The compressed contents, empty until [Entry::locate] finds them.
+    data: &'a [u8],
 }
 
 impl<'a> Entry<'a> {
@@ -300,11 +335,13 @@ impl<'a> Entry<'a> {
             size,
             offset,
             extra: !extra.is_empty(),
+            data: &[],
         })
     }
 
-    // Check the local header and return the data after it.
-    fn locate(&mut self, contents: &'a [u8]) -> io::Result<Data<'a>> {
+    // Check the local header and find the data after it. Return where the
+    // entry ends, including a data descriptor.
+    fn locate(&mut self, contents: &'a [u8]) -> io::Result<usize> {
         let inconsistent = || invalid("inconsistent ZIP headers");
         let mut fields = Fields::at(contents, self.offset)?;
         fields.signature(b"PK\x03\x04")?;
@@ -329,7 +366,7 @@ impl<'a> Entry<'a> {
         if shared != self.shared || sizes != expected && !(deferred && sizes == (0, 0, 0)) {
             return Err(inconsistent());
         }
-        let bytes = fields.take(self.compressed)?;
+        self.data = fields.take(self.compressed)?;
         if deferred {
             // Its signature is optional.
             if fields.0.starts_with(b"PK\x07\x08") {
@@ -339,13 +376,10 @@ impl<'a> Entry<'a> {
                 return Err(inconsistent());
             }
         }
-        Ok(Data {
-            bytes,
-            span: (self.offset, contents.len() - fields.0.len()),
-        })
+        Ok(contents.len() - fields.0.len())
     }
 
-    fn unpack(&self, bytes: &[u8], tree: &mut Tree) -> io::Result<()> {
+    fn unpack(&self, tree: &mut Tree, work: &mut Work) -> io::Result<()> {
         let kind = self.kind()?;
         let parts = self.name()?;
         if let Kind::Directory = kind
@@ -361,11 +395,12 @@ impl<'a> Entry<'a> {
         }
         tree.charge(self.size)?;
         let mut data = CrcReader::new(match self.shared.method {
-            STORED => Contents::Stored(bytes),
+            STORED => Contents::Stored(self.data, work),
             _ => Contents::Deflated(Inflate {
                 stream: Decompress::new(false),
-                input: bytes,
+                input: self.data,
                 ended: false,
+                work,
             }),
         });
         // Read one byte more than declared, to notice longer contents.
@@ -484,14 +519,18 @@ fn check_extra(mut fields: Fields<'_>) -> io::Result<()> {
 }
 
 enum Contents<'a> {
-    Stored(&'a [u8]),
+    Stored(&'a [u8], &'a mut Work),
     Deflated(Inflate<'a>),
 }
 
 impl Read for Contents<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Stored(bytes) => bytes.read(buf),
+            Self::Stored(bytes, work) => {
+                let read = bytes.read(buf)?;
+                work.charge(read, read)?;
+                Ok(read)
+            }
             Self::Deflated(stream) => stream.read(buf),
         }
     }
@@ -503,6 +542,7 @@ struct Inflate<'a> {
     stream: Decompress,
     input: &'a [u8],
     ended: bool,
+    work: &'a mut Work,
 }
 
 impl Read for Inflate<'_> {
@@ -516,6 +556,7 @@ impl Read for Inflate<'_> {
             // Both are at most the length of a slice.
             let read = (self.stream.total_in() - read) as usize;
             let written = (self.stream.total_out() - written) as usize;
+            self.work.charge(read, written)?;
             self.input = &self.input[read..];
             self.ended = status == Status::StreamEnd;
             if self.ended && !self.input.is_empty() || !self.ended && read == 0 && written == 0 {

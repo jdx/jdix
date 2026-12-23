@@ -343,9 +343,22 @@ fn dirty(
     if staged != committed {
         return Ok(true);
     }
+    let mut directories = HashSet::new();
     for (path, tracked) in &staged {
-        let file = workdir
-            .join(std::str::from_utf8(path).map_err(|_| invalid("Git index path is not UTF-8"))?);
+        let path = std::str::from_utf8(path).map_err(|_| invalid("Git index path is not UTF-8"))?;
+        // Git takes everything below a linked directory for deleted, so never
+        // look there.
+        for (end, _) in path.match_indices('/') {
+            if directories.insert(&path[..end])
+                && !workdir
+                    .join(&path[..end])
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
+            {
+                return Ok(true);
+            }
+        }
+        let file = workdir.join(path);
         let Ok(meta) = file.symlink_metadata() else {
             return Ok(true);
         };

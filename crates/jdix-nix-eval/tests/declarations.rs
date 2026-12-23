@@ -423,6 +423,11 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "2.6.0",
         // NixOS/nix maintenance branches.
         "2.36-maintenance",
+        // Tags and branches that start with a capital.
+        "V3.0",
+        "V3",
+        "Release-24.05",
+        "Main",
         // Dated snapshots.
         "2026-09-23",
         "refs/tags/v0.5.0.0",
@@ -816,7 +821,10 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
     for name in [
         "",
         "HEAD",
+        "FETCH_HEAD",
         "deadbeef",
+        "DEADBEEF",
+        "Deadbeef12",
         ".hidden",
         "1234567",
         "1deadbeef-cafe",
@@ -1774,4 +1782,44 @@ fn github_names_ignore_case_only_between_the_halves_of_a_lock_node() {
         ),
         Err(Error::InvalidSource("helpers_2".into()))
     );
+}
+
+// Nix 2.36.1 stores each of these as `original.ref`, unchanged.
+#[test]
+fn capitalised_refs_match_exactly_on_every_forge_and_in_the_registry() {
+    for name in ["Main", "V3", "Release-24.05"] {
+        for (original, url) in [
+            (
+                json!({"type":"gitlab", "owner":"tools", "repo":"helpers"}),
+                "gitlab:tools/helpers",
+            ),
+            (
+                json!({"type":"sourcehut", "owner":"~tools", "repo":"helpers"}),
+                "sourcehut:~tools/helpers",
+            ),
+            (json!({"type":"indirect", "id":"nixpkgs"}), "nixpkgs"),
+        ] {
+            let mut data = lock();
+            let node = &mut data["nodes"]["helpers_2"];
+            if original["type"] == "indirect" {
+                node["locked"]["owner"] = json!("NixOS");
+                node["locked"]["repo"] = json!("nixpkgs");
+            } else {
+                for key in ["type", "owner"] {
+                    node["locked"][key] = original[key].clone();
+                }
+            }
+            node["original"] = original;
+            node["original"]["ref"] = json!(name);
+            let raw = data.to_string();
+            let declared = |name: &str| flake(&format!(r#"lib.url = "{url}/{name}";"#));
+            assert_eq!(
+                reconcile(&declared(name), &raw).expect(url),
+                resolve(&raw).unwrap()
+            );
+            for other in [&name.to_lowercase(), "HEAD", "Other"] {
+                assert!(reconcile(&declared(other), &raw).is_err(), "{url}/{other}");
+            }
+        }
+    }
 }

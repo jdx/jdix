@@ -203,7 +203,7 @@ impl<'a> Eval<'a> {
                 {
                     return self.equal_item(x, y, depth + 1);
                 }
-                if a.len() != b.len() {
+                if !self.same_size(&a, &b)? {
                     return Ok(false);
                 }
                 if Rc::ptr_eq(&a, &b) && self.cached_fields_equal(&a)? {
@@ -303,7 +303,7 @@ impl<'a> Eval<'a> {
         if self.is_derivation(left, depth)? && self.is_derivation(right, depth)? {
             return Err(Error::Unsupported("flake derivation comparison"));
         }
-        let mut minimum = declared.len();
+        let mut minimum = declared.len() - self.optional_count(declared)?;
         for key in ["_type", "inputs", "outputs"] {
             if self.lookup(declared, key)?.is_none() {
                 minimum += 1;
