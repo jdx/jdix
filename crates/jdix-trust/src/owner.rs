@@ -207,7 +207,11 @@ impl<'a, A: Look> Check<'a, A> {
         };
         let mut pending: VecDeque<OsString> = names(rest);
         let mut links = 0;
+        // How many of the pending names are from a link.
+        let mut linked = 0usize;
         while let Some(name) = pending.pop_front() {
+            let from_link = linked > 0;
+            linked = linked.saturating_sub(1);
             if Path::new(&name).is_absolute() || Path::new(&name).has_root() {
                 current.push(name);
                 continue;
@@ -226,7 +230,7 @@ impl<'a, A: Look> Check<'a, A> {
             let unknown =
                 |why: &dyn fmt::Display| NotOwned::new(&next, Why::Unknown(why.to_string()));
             match self.accounts.node(&next).map_err(|err| unknown(&err))? {
-                Node::Absent if links == 0 => return Ok(()),
+                Node::Absent if !from_link => return Ok(()),
                 Node::Absent => return Err(unknown(&"a link leads to nothing")),
                 Node::Link(target) => {
                     links += 1;
@@ -239,6 +243,7 @@ impl<'a, A: Look> Check<'a, A> {
                     };
                     self.accounts.own(&next, place)?;
                     for name in names(&target).into_iter().rev() {
+                        linked += 1;
                         pending.push_front(name);
                     }
                 }

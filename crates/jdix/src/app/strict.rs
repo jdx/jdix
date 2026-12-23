@@ -10,6 +10,19 @@ use jdix_nix_build::{Installable as Select, ResolvedInstallable};
 use jdix_trust::{Change, Contents, TrustStore, sha256_hex};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Tell messages whether strict trust is on, since that decides which commands
+/// they can name.
+pub fn tell(ctx: &Context) {
+    ON.store(ctx.config.strict_trust, Ordering::Relaxed);
+}
+
+pub fn is_on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
 
 /// Something of a project that would run.
 pub struct Code {
@@ -117,7 +130,8 @@ fn installable(flake: &Flake, resolved: &ResolvedInstallable) -> Option<Code> {
         return None;
     }
     let closure = &resolved.closure;
-    let app = closure.attribute.starts_with("apps.");
+    let kind = kind_of(&closure.attribute);
+    let app = matches!(kind, Some(Kind::App));
     let (sha256, text) = match &resolved.program {
         Some(program) if app => (digest("app", &json!(program)), format!("{program}\n")),
         _ => {
@@ -134,7 +148,7 @@ fn installable(flake: &Flake, resolved: &ResolvedInstallable) -> Option<Code> {
         },
         attribute: closure.attribute.clone(),
         kind: if app { "app" } else { "package" },
-        name: match kind_of(&closure.attribute) {
+        name: match kind {
             Some(Kind::App) => resolved.program.is_some(),
             Some(Kind::Package) => true,
             Some(Kind::Shell) | None => false,
@@ -212,21 +226,21 @@ impl Code {
             Some(foreign) => format!(" {foreign}."),
             None => String::new(),
         };
-        let how = match &self.name {
-            Some(name) => format!(
-                "Review it, then run:\n  {}",
-                Named::flake(&self.root, &self.flake, path_source).trust(&format!(
-                    "--attribute {} --digest {} ",
-                    trust::shell_word(name),
-                    self.sha256
-                ))
-            ),
+        let how = match self.command(path_source) {
+            Some(command) => format!("Review it, then run:\n  {command}"),
             None => "Run the same command on a terminal to review it".into(),
         };
         Ok(Some(format!(
             "strict trust is on, and the code of {} is new or has changed.{foreign} {how}",
             self.shown(),
         )))
+    }
+
+    /// The command that allows exactly this.
+    fn command(&self, path_source: bool) -> Option<String> {
+        let name = trust::shell_word(self.name.as_ref()?);
+        let args = format!("--attribute {name} --digest {} ", self.sha256);
+        Some(Named::flake(&self.root, &self.flake, path_source).trust(&args))
     }
 
     fn check(&self, path_source: bool) -> Result<()> {
@@ -339,14 +353,16 @@ pub fn data_only(
 }
 
 /// `jdix trust` with strict trust: a yes to `attribute` as it is now, or to the
-/// default dev shell. With a digest, only to that code. On a terminal it asks.
-/// Returns false after a no.
+/// default dev shell. With a digest, only to that code. On a terminal it asks,
+/// and without one it needs the digest: nobody else sees that something is
+/// trusted that no message showed. Returns false after a no.
 pub fn trust_now(
     ctx: &Context,
     store: &TrustStore,
     (root, flake): (&Path, &jdix_flake::flakeref::FlakeRef),
     attribute: Option<&str>,
     digest: Option<&str>,
+    path_source: bool,
 ) -> Result<bool> {
     let session = ctx.session()?;
     let attribute = attribute.unwrap_or_default();
@@ -368,7 +384,8 @@ pub fn trust_now(
             installable(&evaluation.flake, &evaluation.resolved)
         }
         None => {
-            let captured = devenv::capture_flake_available(&session, flake, &exact)?;
+            let captured = devenv::capture_flake_available(&session, flake, &exact)
+                .map_err(|err| trust::strict_hint(attribute, err.into()))?;
             shell(ctx, &captured)?
         }
     }
@@ -390,17 +407,28 @@ pub fn trust_now(
             visible(digest)
         )));
     }
-    if super::prompter().can_ask() {
-        if code.trusted(store)? {
-            println!("exactly this code of {} was already trusted", code.shown());
-            return Ok(true);
-        }
+    let asks = super::prompter().can_ask();
+    if (asks || digest.is_none()) && code.trusted(store)? {
+        println!("exactly this code of {} was already trusted", code.shown());
+        return Ok(true);
+    }
+    if asks {
         if !code.ask(store, Change::Contents)? {
             println!("nothing was recorded for {}", code.shown());
             return Ok(false);
         }
-    } else {
+    } else if digest.is_some() {
         trust::change(store, root, Change::Contents(code.contents()?))?;
+    } else {
+        eprintln!("{}:\n{}", code.shown(), visible(code.text.trim_end()));
+        let how = match code.command(path_source) {
+            Some(command) => format!("run:\n  {command}"),
+            None => "run the same command on a terminal".into(),
+        };
+        return Err(Error::msg(format!(
+            "nothing was recorded: strict trust is on, and without a terminal it needs the digest of the code. Review the code of {} above, then {how}",
+            code.shown()
+        )));
     }
     println!("trusted exactly the current code of {}", code.shown());
     Ok(true)

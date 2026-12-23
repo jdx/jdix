@@ -8,7 +8,7 @@ use jdix_trust::{Answer, TrustStore};
 use std::fs;
 use std::path::Path;
 
-fn store(fx: &Fixture) -> TrustStore {
+pub(crate) fn store(fx: &Fixture) -> TrustStore {
     TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap()
 }
 

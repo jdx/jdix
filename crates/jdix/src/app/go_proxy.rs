@@ -2,7 +2,7 @@
 //! their names, so each project needs a `go-proxy` grant in the shared store:
 //! for one exact `go.sum`, for one version of a module, or for module paths.
 //! Without one, the user's own Go settings can refuse a module unasked.
-use super::trust::{Named, fail, foreign, record, shell_word, standing, store, visible};
+use super::trust::{Named, base_args, fail, foreign, record, shell_word, standing, store, visible};
 use super::{Error, Result, dirs};
 use jdix_flake::http::redact_url;
 use jdix_flake::source::{self, Flake};
@@ -578,7 +578,7 @@ fn allow_commands(
             .or_default()
             .push(grant);
     }
-    let mut commands: Vec<String> = first.iter().map(|named| named.trust("")).collect();
+    let mut commands: Vec<String> = first.iter().map(|named| named.trust(base_args())).collect();
     for (dir, grants) in by_dir {
         let grants: String = grants
             .iter()

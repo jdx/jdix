@@ -2052,4 +2052,24 @@ fn contents_that_were_asked_about_end_no_decline() {
     fs::write(&refusal, "{}").unwrap();
     assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
     assert!(!trusted(A));
+
+    // Nor an answer in the project's own file that isn't.
+    fs::remove_file(&refusal).unwrap();
+    let maybe = json!({ "kind": "trust", "answer": "maybe", "granted": T1, "via": VIA });
+    f.put_entries(&[project(T1, VIA), maybe]);
+    let before = fs::read(f.file()).unwrap();
+    assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(fs::read(f.file()).unwrap(), before);
+    assert!(!trusted(A));
+    // An explicit yes replaces it, and an answer that is understood ends.
+    assert!(matches!(
+        run(Change::Contents(contents(A))),
+        Outcome::Done(_)
+    ));
+    assert!(trusted(A));
+    f.put_entries(&[trust(T1, VIA)]);
+    assert_eq!(f.answer(), Some(Revoked));
+    let done = run(Change::AllowContents(contents(B)));
+    assert!(matches!(done, Outcome::Done(_)), "{done:?}");
+    assert!(trusted(B));
 }

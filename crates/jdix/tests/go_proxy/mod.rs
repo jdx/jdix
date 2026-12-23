@@ -676,3 +676,42 @@ fn a_flake_below_its_source_gets_a_command_that_works() {
         assert!(go.sent().iter().any(|url| url.ends_with(".zip")));
     }
 }
+
+/// With strict trust, the commands about modules allow those and no code, also
+/// after a no and for an answer on a terminal.
+#[test]
+fn a_message_about_go_modules_allows_no_code() {
+    let go = Go::new(&[LIB]);
+    let config = go.fx.config.join("jdix");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "strict-trust = true\n").unwrap();
+    let store = crate::trust::store(&go.fx);
+    let base = format!("jdix trust --allow project {}", go.root());
+    let no_code = || {
+        let grants = store.load(&go.fx.flake).unwrap();
+        assert!(grants.project().is_some());
+        assert_eq!(store.answer(&go.fx.flake).unwrap(), None);
+    };
+    for untrusted in [false, true] {
+        if untrusted {
+            assert_success(&go.jdix(&["trust", "--untrust"]));
+        }
+        let (_, command) = go.refused(&["build", ".#one"]);
+        assert!(command.starts_with(&base), "{command}");
+        go.run_printed(&command);
+        no_code();
+    }
+    assert_success(&go.jdix(&["trust", "--untrust"]));
+    if let Some(out) = go.terminal("build .#one", "y\n") {
+        let text = stdout(&out) + &stderr(&out);
+        let (_, command) = text
+            .split_once("once the project is trusted: ")
+            .expect(&text);
+        go.run_printed(command.lines().next().unwrap());
+        no_code();
+    } else {
+        let (_, command) = go.refused(&["build", ".#one"]);
+        go.run_printed(&command);
+    }
+    assert_success(&go.jdix(&["build", ".#one"]));
+}

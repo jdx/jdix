@@ -431,21 +431,23 @@ impl TrustStore {
         })
     }
 
-    /// Whether a refusal file, if there is one, is a [Answer::Revoked] that this
-    /// version understands.
+    /// Whether the [Answer::Revoked] that stands is one that this version
+    /// understands, from its refusal file or from the project's own.
     pub(super) fn clear_no_in(
         &self,
         locked: &sys::Locked,
         name: &str,
         root: &Path,
     ) -> Result<bool> {
-        let Some(refusals) = locked.refusals(self, false)? else {
-            return Ok(true);
+        let no = match locked.refusals(self, false)? {
+            Some(refusals) => sys::read_in(&refusals, name, MAX_REFUSAL)?,
+            None => None,
         };
-        let no = sys::read_in(&refusals, name, MAX_REFUSAL)?;
-        Ok(no.is_none_or(|no| {
-            parse_refusal(root, &no).is_some_and(|no| no.answer == Answer::Revoked)
-        }))
+        if let Some(no) = no {
+            return Ok(parse_refusal(root, &no).is_some_and(|no| no.answer == Answer::Revoked));
+        }
+        // As in [Self::allow_anew_in].
+        Ok(read_project(locked, name, root)?.is_some_and(|mut project| project.clear_broken()))
     }
 
     fn record_yes_in(

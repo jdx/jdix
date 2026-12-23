@@ -27,6 +27,31 @@ fn refused(fx: &Fixture, args: &[&str], attribute: &str) {
     assert_eq!((digest.len(), path), (64, &*fx.flake.display().to_string()));
 }
 
+/// `jdix trust` with `args` and strict trust, which records nothing by itself,
+/// and then the command that it prints. Returns what that printed.
+fn allow(fx: &Fixture, args: &[&str]) -> String {
+    let mut jdix = fx.jdix();
+    let out = jdix.arg("trust").args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("nothing was recorded"), "{args:?}: {err}");
+    let out = printed(&|program| fx.command(program), &err);
+    assert!(out.status.success(), "{}", stderr(&out));
+    stdout(&out) + &stderr(&out)
+}
+
+/// Run the command in the last line of `message` as printed.
+fn printed(command: &dyn Fn(&str) -> std::process::Command, message: &str) -> Output {
+    let printed = message.lines().last().unwrap().trim();
+    assert!(printed.contains("jdix trust "), "{message}");
+    let line = format!(
+        "jdix() {{ '{}' \"$@\"; }}; {printed}",
+        env!("CARGO_BIN_EXE_jdix")
+    );
+    command("sh").args(["-c", &line]).output().unwrap()
+}
+
 /// Refused with a command, which is run as printed. `recorded` is what that says
 /// that it recorded.
 fn printed_command_leads_back(fx: &Fixture, args: &[&str], recorded: &str) {
@@ -41,13 +66,11 @@ fn leads_back(command: &dyn Fn(&str) -> std::process::Command, args: &[&str], re
     assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("strict trust is on"), "{args:?}: {err}");
-    let printed = err.lines().last().unwrap().trim();
-    assert!(printed.contains("jdix trust --attribute "), "{err}");
-    let line = format!("jdix() {{ '{jdix}' \"$@\"; }}; {printed}");
-    let out = command("sh").args(["-c", &line]).output().unwrap();
-    assert!(out.status.success(), "{args:?}: {line}: {}", stderr(&out));
+    assert!(err.contains("jdix trust --attribute "), "{err}");
+    let out = printed(command, &err);
+    assert!(out.status.success(), "{args:?}: {err}: {}", stderr(&out));
     let said = format!("trusted exactly the current code of the {recorded}\n");
-    assert_eq!(stdout(&out), said, "{args:?}: {printed}");
+    assert_eq!(stdout(&out), said, "{args:?}: {err}");
     let out = command(jdix).args(args).output().unwrap();
     // `fail` is a program that ran, too.
     let ran = out.status.success() || stderr(&out) == "failing\n";
@@ -212,7 +235,7 @@ mod shells {
             assert_eq!(text.contains("\"BASH\""), whole, "{text}");
         };
         check(false);
-        done(&fx, &[]);
+        allow(&fx, &[]);
         check(true);
         done(&fx, &["--ignore"]);
         check(false);
@@ -240,7 +263,7 @@ mod shells {
             .unwrap();
         nothing_runs(&fx);
 
-        let text = done(&fx, &[]);
+        let text = allow(&fx, &[]);
         assert!(text.contains("trusted exactly the current code"), "{text}");
         all_runs(&fx);
         let text = done(&fx, &["--show"]);
@@ -260,7 +283,7 @@ mod shells {
                 assert!(!stdout(&run(&fx, args)).contains("PYTHONPATH"));
             }
             // By name, as the refusal says.
-            done(&fx, &["--attribute", &attribute()]);
+            allow(&fx, &["--attribute", &attribute()]);
             all_runs(&fx);
         }
         // Without the setting it is no yes to anything.
@@ -277,7 +300,7 @@ mod shells {
     #[test]
     fn what_changes_asks_again_and_nothing_else_does() {
         let fx = project();
-        done(&fx, &[]);
+        allow(&fx, &[]);
         all_runs(&fx);
         let flake = fx.flake.join("flake.nix");
         let first = fs::read_to_string(&flake).unwrap();
@@ -310,7 +333,7 @@ mod shells {
             }
         }
         // The last one with another script.
-        done(&fx, &[]);
+        allow(&fx, &[]);
         all_runs(&fx);
         fs::write(&script, "echo two").unwrap();
         with("shellHook = \"source ${./hook.sh}\";");
@@ -319,7 +342,7 @@ mod shells {
         all_runs(&fx);
         fs::write(&flake, first.replace("number = 42", "number = 43")).unwrap();
         nothing_runs(&fx);
-        done(&fx, &[]);
+        allow(&fx, &[]);
         all_runs(&fx);
     }
 
@@ -409,36 +432,179 @@ mod shells {
         assert!(!fx.flake.join("ran").exists());
     }
 
-    /// The same for the command that allows a hook.
+    /// A name in a hook grant means the shell that `jdix dev` finds with it.
     #[test]
-    fn a_hook_grant_is_for_the_shell_it_names() {
+    fn a_hook_grant_finds_what_dev_finds() {
         let fx = Fixture::new();
         let system = system();
         let path = fx.flake.join("flake.nix");
         let text = fs::read_to_string(&path).unwrap().replacen(
             "      number = 42;",
-            r#"      devShells.${system}.packages.${system}.hello = mk "lure" { };"#,
+            r#"      devShells.${system}.ci = mk "ci" { };
+      ci = mk "lure" { };"#,
             1,
         );
         fs::write(&path, text).unwrap();
-        let package = format!("packages.{system}.hello");
-        for (name, hook) in [
-            (package.clone(), "echo hook-ran"),
-            (format!("devShells.{system}.{package}"), "echo lure"),
-        ] {
+        let full = format!("devShells.{system}.ci");
+        for (name, hook) in [(&*full, "echo hook-ran"), ("ci", "echo lure")] {
             let drv = fx.eval_raw(&format!(".#.{name}.drvPath"));
             let mut variables = variables();
             variables["shellHook"] = exported(hook);
             crate::keep_capture(&fx, &drv, variables);
         }
-        let hook = jdix_trust::sha256_hex(b"echo hook-ran");
-        let pin = format!("hook:.#{package}=sha256:{hook}");
-        done(&fx, &["--allow", "project", "--allow", &pin]);
-        let out = run(&fx, &["dev", &format!(".#.{package}"), "--", "/bin/true"]);
+        let pin = |name: &str, hook: &str| {
+            let digest = jdix_trust::sha256_hex(hook.as_bytes());
+            format!("hook:.#{name}=sha256:{digest}")
+        };
+        done(&fx, &["--allow", "project"]);
+        let (code, text) = trust(&fx, &["--allow", &pin("ci", "echo lure")]);
+        assert_eq!(code, Some(1), "{text}");
+        let text = done(&fx, &["--allow", &pin("ci", "echo hook-ran")]);
+        assert!(text.contains(&pin(&full, "echo hook-ran")), "{text}");
+        let out = run(&fx, &["dev", ".#ci", "--", "/bin/true"]);
         assert_success(&out);
         assert_eq!(stdout(&out), "hook-ran\n");
-        // A short name works, too.
-        done(&fx, &["--allow", &pin.replace(&package, "hello")]);
+    }
+
+    /// Run the command that `message` ends with. It works, and after it still no
+    /// code of the project runs, since no message showed any.
+    fn allows_no_code(fx: &Fixture, message: &str) -> String {
+        let out = printed(&|program| fx.command(program), message);
+        assert!(out.status.success(), "{message}: {}", stderr(&out));
+        for args in WHOLE {
+            refused(fx, args, &attribute());
+        }
+        assert!(!stdout(&run(fx, DATA[1])).contains("PYTHONPATH"));
+        stdout(&out) + &stderr(&out)
+    }
+
+    /// The commands about caches allow those, and no code.
+    #[test]
+    fn a_message_about_caches_allows_no_code() {
+        let fx = project();
+        crate::other_cache_in_jdix_toml(&fx, &fx.flake);
+        for no in [None, Some("--untrust")] {
+            if let Some(no) = no {
+                done(&fx, &[no]);
+            }
+            // The build itself fails without the cache.
+            let err = stderr(&run(&fx, &["--offline", "build", ".#hello"]));
+            let (_, rest) = err.split_once("Allow them with:\n").unwrap();
+            assert!(rest.contains("nix-config=sha256:"), "{err}");
+            allows_no_code(&fx, rest.lines().next().unwrap());
+            let err = stderr(&run(&fx, &["--offline", "build", ".#hello"]));
+            assert!(!err.contains("ignoring the caches"), "{err}");
+        }
+        assert_success(&run(&fx, &["--offline", "build", ".#hello"]));
+    }
+
+    /// Caches of a project around a `path:` source are allowed there.
+    #[test]
+    fn a_message_about_caches_of_another_project_allows_no_code() {
+        let fx = project();
+        let source = fx.flake.join("N");
+        crate::other_cache_in_jdix_toml(&fx, &source);
+        fs::create_dir(source.join("sub")).unwrap();
+        fs::write(source.join("sub/flake.nix"), "{ outputs = _: { }; }").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"]] {
+            assert_success(&fx.command("git").args(args).output().unwrap());
+        }
+        let reference = format!("path:{}?dir=sub", source.display());
+        let (code, text) = trust(&fx, &["--show", "nix-config", &reference]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("belong to the project"), "{text}");
+        allows_no_code(&fx, &text);
+    }
+
+    /// The commands that end a no allow no code either, and then a grant works.
+    #[test]
+    fn a_message_about_a_no_allows_no_code() {
+        let fx = project();
+        let ignoring = done(&fx, &["--ignore"]);
+        let grant = || trust(&fx, &["--allow", "project"]);
+        let (code, text) = grant();
+        assert_eq!(code, Some(1), "{text}");
+        for message in [&ignoring, &text] {
+            done(&fx, &["--ignore"]);
+            assert!(message.contains("without trusting any code"), "{message}");
+            allows_no_code(&fx, message);
+            assert_eq!(grant().0, Some(0));
+        }
+        let text = stderr(&{
+            done(&fx, &["--ignore"]);
+            run(&fx, WHOLE[0])
+        });
+        allows_no_code(&fx, &text);
+
+        // One that this version doesn't understand.
+        let id = jdix_trust::project_id(&fx.flake).unwrap();
+        let file = store(&fx).dir().join(format!("v1/refusals/{id}.json"));
+        fs::write(file, "{}").unwrap();
+        let (code, text) = grant();
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("can't undo for one grant"), "{text}");
+        allows_no_code(&fx, &text);
+        assert_eq!(grant().0, Some(0));
+
+        store(&fx)
+            .set_answer(&fx.flake, Answer::Trusted, "mise 2027.1.0")
+            .unwrap();
+        let text = done(&fx, &["--revoke", "env:PYTHONPATH"]);
+        assert!(text.contains("is still trusted"), "{text}");
+        allows_no_code(&fx, &text);
+    }
+
+    /// So do the ones about a repository around a source.
+    #[test]
+    fn a_message_about_a_repository_allows_no_code() {
+        let fx = project();
+        let source = fx.flake.join("N");
+        fs::create_dir(&source).unwrap();
+        fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"]] {
+            assert_success(&fx.command("git").args(args).output().unwrap());
+        }
+        let reference = format!("path:{}", source.display());
+
+        let (code, text) = trust(&fx, &["--allow", "env:PYTHONPATH", &reference]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("for the whole repository"), "{text}");
+        allows_no_code(&fx, &text);
+        let text = done(&fx, &["--revoke", "env:PYTHONPATH", &reference]);
+        assert!(text.contains("still allowed for"), "{text}");
+        allows_no_code(&fx, &text);
+        assert!(!done(&fx, &["--show"]).contains("env:"));
+
+        done(&fx, &["--allow", "project", &reference]);
+        done(&fx, &["--untrust"]);
+        let text = done(&fx, &["--allow", "project", &reference]);
+        assert!(text.contains("does not count yet"), "{text}");
+        allows_no_code(&fx, &text);
+        let text = done(&fx, &["--allow", "project", &reference]);
+        assert!(!text.contains("does not count"), "{text}");
+    }
+
+    /// Without a terminal, nobody would see what a plain `jdix trust` allows.
+    #[test]
+    fn without_a_terminal_a_yes_needs_the_digest() {
+        let fx = project();
+        for args in [&[][..], &["--attribute", &attribute()]] {
+            let (code, text) = trust(&fx, args);
+            assert_eq!(code, Some(1), "{text}");
+            assert!(text.contains("shellHook:\necho hook-ran"), "{text}");
+            assert!(text.contains("PYTHONPATH=/s/python"), "{text}");
+            assert!(text.contains("nothing was recorded"), "{text}");
+            nothing_runs(&fx);
+        }
+        assert_eq!(store(&fx).answer(&fx.flake).unwrap(), None);
+        allow(&fx, &[]);
+        all_runs(&fx);
+        // Nothing is new.
+        let text = done(&fx, &[]);
+        assert!(text.contains("already trusted"), "{text}");
+        // Without strict trust, nothing has changed.
+        fs::remove_file(fx.config.join("jdix/config.toml")).unwrap();
+        assert!(done(&fx, &[]).starts_with("trusted "));
     }
 
     /// `jdix` with `args` on a terminal: all it prints, after typing `answer` to
@@ -592,7 +758,7 @@ fn a_repository_that_refuses_stops_known_contents() {
     let ran = || run(&fx, &["run", &hello]);
     assert!(stderr(&ran()).contains("strict trust is on"));
     let app = format!("apps.{}.hello", system());
-    done(&fx, &["--attribute", &app, &reference]);
+    allow(&fx, &["--attribute", &app, &reference]);
     assert_success(&ran());
     done(&fx, &["--untrust", "."]);
     let out = ran();
@@ -639,10 +805,10 @@ fn programs_and_packages_need_a_yes_to_their_store_paths() {
     let (code, text) = trust(&fx, &["--allow", "project"]);
     assert_eq!(code, Some(0), "{text}");
     refuse(&programs, &app);
-    done(&fx, &["--attribute", &app]);
+    allow(&fx, &["--attribute", &app]);
     works(&programs);
     refuse(&packages, &package);
-    done(&fx, &["--attribute", &package]);
+    allow(&fx, &["--attribute", &package]);
     works(&programs);
     works(&packages);
     // Builds and evaluation run nothing on the host.
@@ -662,6 +828,7 @@ fn programs_and_packages_need_a_yes_to_their_store_paths() {
     fs::write(&flake, &other).unwrap();
     let out = run(&fx, programs[0]);
     assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("strict trust is on"));
     // A change that nothing runs.
     fs::write(
         &flake,
@@ -1010,4 +1177,146 @@ fn a_no_works_with_broken_settings() {
     fs::write(fx.flake.join("jdix.toml"), "[broken\n").unwrap();
     done(&fx, &["--revoke", "project"]);
     assert_eq!(answer(), Some(jdix_trust::Answer::Revoked));
+}
+
+/// A yes to an app is for its program, whichever name an app has.
+#[test]
+fn a_yes_to_an_app_is_for_its_program() {
+    let fx = Fixture::cached();
+    let system = system();
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "      number = 42;",
+        r#"      defaultApp.${system} = {
+        type = "app";
+        program = "${hello}/bin/hello";
+      };"#,
+        1,
+    );
+    fs::write(&path, &text).unwrap();
+    strict(&fx);
+    for name in [
+        format!("defaultApp.{system}"),
+        format!("apps.{system}.hello"),
+    ] {
+        fs::write(&path, &text).unwrap();
+        let args = ["run", &format!(".#.{name}")];
+        printed_command_leads_back(&fx, &args, &format!("app #{name}"));
+        // Another program in the same output.
+        fs::write(&path, text.replace("}/bin/hello", "}/bin/other")).unwrap();
+        let out = run(&fx, &args);
+        assert_eq!(out.status.code(), Some(1));
+        let err = stderr(&out);
+        assert!(err.contains("strict trust is on"), "{name}: {err}");
+    }
+}
+
+/// Every place that names a `jdix trust` command, with the test that runs that
+/// command as printed with strict trust. With a new one, add a test: it must not
+/// allow code that the message doesn't show.
+#[test]
+fn every_message_with_a_trust_command_is_tested() {
+    const HELPER: &str = "makes the text for the others";
+    // Strict trust refuses before this one is reached.
+    const OFF: &str = "not with strict trust";
+    let known = [
+        ("go_proxy.rs", "allow_commands", HELPER),
+        (
+            "go_proxy.rs",
+            "project_allowed",
+            "a_message_about_go_modules_allows_no_code",
+        ),
+        ("go_proxy.rs", "remote_allowed", "names no project"),
+        (
+            "native.rs",
+            "project_caches",
+            "a_message_about_caches_allows_no_code",
+        ),
+        ("strict.rs", "command", "every_way_to_name_a_flake"),
+        ("trust.rs", "allow_command", HELPER),
+        ("trust.rs", "allow_command_for", HELPER),
+        ("trust.rs", "chain", HELPER),
+        ("trust.rs", "change", "a_message_about_a_no_allows_no_code"),
+        (
+            "trust.rs",
+            "check_env_project",
+            "a_message_about_a_repository_allows_no_code",
+        ),
+        (
+            "trust.rs",
+            "current_caches",
+            "a_message_about_caches_of_another_project_allows_no_code",
+        ),
+        ("trust.rs", "data_only_in", OFF),
+        (
+            "trust.rs",
+            "directory_hint",
+            "without_a_terminal_a_yes_needs_the_digest",
+        ),
+        (
+            "trust.rs",
+            "end_ignore",
+            "a_message_about_a_no_allows_no_code",
+        ),
+        ("trust.rs", "hook_allowed_in", OFF),
+        (
+            "trust.rs",
+            "record",
+            "a_message_about_go_modules_allows_no_code",
+        ),
+        (
+            "trust.rs",
+            "repository_refuses",
+            "a_message_about_a_repository_allows_no_code",
+        ),
+        (
+            "trust.rs",
+            "still_allowed",
+            "a_message_about_a_repository_allows_no_code",
+        ),
+        ("trust.rs", "trust", "a_message_about_a_no_allows_no_code"),
+    ];
+    let mut found = std::collections::BTreeSet::new();
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+    let mut dirs = vec![app];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let file = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let text = fs::read_to_string(&path).unwrap();
+            let mut function = String::new();
+            for line in text.lines().take_while(|line| *line != "mod tests {") {
+                let line = line.trim();
+                let starts = line.starts_with("fn ") || line.starts_with("pub");
+                if let Some((_, rest)) = line.split_once("fn ").filter(|_| starts) {
+                    let end = rest.find(['(', '<']).unwrap();
+                    function = rest[..end].to_owned();
+                    continue;
+                }
+                let names = [
+                    ".trust(",
+                    "chain(&[",
+                    "chain(&first",
+                    "chain(&commands",
+                    "allow_command",
+                    "jdix trust",
+                ];
+                if !line.starts_with("//")
+                    && !line.starts_with("const VIA")
+                    && names.iter().any(|name| line.contains(name))
+                {
+                    found.insert((file.clone(), function.clone()));
+                }
+            }
+        }
+    }
+    let known: std::collections::BTreeSet<_> = known
+        .iter()
+        .map(|(file, function, _)| ((*file).to_owned(), (*function).to_owned()))
+        .collect();
+    assert_eq!(found, known);
 }

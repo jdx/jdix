@@ -1501,6 +1501,7 @@ fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
 fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     other_cache_in_jdix_toml(fx, dir);
+    support::private(&[dir, &dir.join("jdix.toml")]);
     let build = || {
         let mut command = fx.jdix();
         command

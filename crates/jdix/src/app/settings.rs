@@ -1373,6 +1373,7 @@ mod tests {
             ("[broken\nstrict_trust = true # on\n", None),
             ("# a comment\rstrict-trust = true\r", None),
             ("[broken\n\"strict\\u002dtrust\" = true\n", None),
+            ("\"strict\\u002dtrust\" = true\noffline = 3\n", None),
             ("[broken\n\"strict\\U0000002Dtrust\" = true\n", None),
             ("[broken\n\"\\x73trict-trust\" = true\n", None),
             ("\"strict\\u002dtrust\" = true\n", Some(true)),

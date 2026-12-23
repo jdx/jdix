@@ -412,6 +412,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         globals: split.globals,
         config,
     };
+    strict::tell(&ctx);
     let trailing = split.trailing;
     match cli.command {
         Command::Build(cmd) => build::build(&ctx, cmd),

@@ -24,7 +24,11 @@ impl Look for Pretend {
     }
 }
 
-const OTHER: u32 = 4242;
+/// An account that isn't the one these tests run as.
+fn other() -> u32 {
+    rustix::process::geteuid().as_raw() ^ 1
+}
+
 const FILES: [&str; 3] = ["sub/flake.nix", "sub/flake.lock", "jdix.toml"];
 
 struct Project {
@@ -89,13 +93,17 @@ fn every_file_and_directory_must_be_the_users() {
     for path in ["", ".git", "sub", "sub/flake.nix", "sub/flake.lock"] {
         // `join("")` ends in a slash.
         let path: PathBuf = p.root.join(path).components().collect();
-        let theirs = p.check_with(&[(&path, (OTHER, 0, 0o100_644))]);
+        let theirs = p.check_with(&[(&path, (other(), 0, 0o100_644))]);
         assert_eq!(
             reason(theirs),
-            format!("{} belongs to another account (uid 4242)", path.display())
+            format!(
+                "{} belongs to another account (uid {})",
+                path.display(),
+                other()
+            )
         );
         for bits in [0o002, 0o020] {
-            let shared = p.check_with(&[(&path, (p.me.uid, OTHER, 0o100_644 | bits))]);
+            let shared = p.check_with(&[(&path, (p.me.uid, other(), 0o100_644 | bits))]);
             assert_eq!(shared.unwrap_err().why, Why::Writable, "{path:?} {bits:o}");
             // The real mode, too.
             let before = path.metadata().unwrap().mode();
@@ -115,7 +123,7 @@ fn every_file_and_directory_must_be_the_users() {
         assert!(p.check_with(&[(&flake, (0, 0, 0o100_644))]).is_err());
     }
     // Above the project nothing is looked at.
-    let above = [(p.base.as_path(), (OTHER, 0, 0o040_777))];
+    let above = [(p.base.as_path(), (other(), 0, 0o040_777))];
     assert_eq!(p.check_with(&above), Ok(()));
     assert_eq!(p.check(), Ok(()));
 }
@@ -197,7 +205,7 @@ fn a_link_and_all_it_leads_through_must_be_the_users() {
         ] {
             let link = path == &flake || path == &hop;
             let mode = if link { 0o120_777 } else { 0o100_644 };
-            let theirs = p.check_with(&[(path, (OTHER, 0, mode))]);
+            let theirs = p.check_with(&[(path, (other(), 0, mode))]);
             assert_eq!(theirs.is_err(), matters, "{to:?} {path:?}");
         }
         // Root may own the way, but not what is read.
@@ -222,7 +230,7 @@ fn a_link_and_all_it_leads_through_must_be_the_users() {
     fs::remove_dir(&git).unwrap();
     symlink(&away, &git).unwrap();
     assert_eq!(p.check(), Ok(()));
-    assert!(p.check_with(&[(&away, (OTHER, 0, 0o040_755))]).is_err());
+    assert!(p.check_with(&[(&away, (other(), 0, 0o040_755))]).is_err());
 }
 
 #[test]
@@ -285,4 +293,42 @@ fn a_repository_in_a_shared_directory_is_no_project() {
     let tmp = Path::new("/tmp").canonicalize().unwrap();
     let err = check_owner(&tmp, None, ["app/flake.nix"]).unwrap_err();
     assert_eq!(err.path(), tmp);
+}
+
+/// A file that a tool would read, but that isn't there, is no reason. A link
+/// that leads to nothing is.
+#[test]
+fn an_absent_file_behind_a_link_is_skipped() {
+    let p = Project::new();
+    let real = p.root.join("sub/real");
+    fs::create_dir(&real).unwrap();
+    mode(&real, 0o755);
+    symlink("sub/real", p.root.join("settings")).unwrap();
+    symlink("settings", p.root.join("again")).unwrap();
+    symlink("sub/gone", p.root.join("dangling")).unwrap();
+    symlink("sub/gone/deep", p.root.join("deep")).unwrap();
+    symlink("settings/gone", p.root.join("through")).unwrap();
+    let check = |file: &str| Check::new(p.me, &p.root).run(None, [file]);
+    for file in [
+        "settings/none.toml",
+        "again/none/none.toml",
+        "none/none.toml",
+    ] {
+        assert_eq!(check(file), Ok(()), "{file}");
+    }
+    for file in [
+        "dangling",
+        "dangling/x.toml",
+        "deep",
+        "through",
+        "through/x.toml",
+    ] {
+        assert!(
+            matches!(check(file).unwrap_err().why, Why::Unknown(_)),
+            "{file}"
+        );
+    }
+    // What is there is looked at, also when the file isn't.
+    mode(&real, 0o777);
+    assert_eq!(check("again/none.toml").unwrap_err().why, Why::Writable);
 }

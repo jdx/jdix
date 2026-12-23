@@ -668,6 +668,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         ..Globals::default()
     };
     let mut ctx = Context { globals, config };
+    super::strict::tell(&ctx);
     // Untrusting reads no grants, so an unreadable project file can go.
     // Passive commands inspect state without prompting to modify grants.
     if !matches!(

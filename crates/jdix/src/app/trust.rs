@@ -169,10 +169,29 @@ impl Standing {
 
 fn ignored(root: &Path) -> String {
     format!(
-        "{} is ignored: you chose not to trust it. To change that, run:\n  {}",
+        "{} is ignored: you chose not to trust it. {}",
         shown(root),
-        Named::path(root).trust("")
+        end_ignore(root)
     )
+}
+
+/// How to end the ignore of `root`. With strict trust, this trusts nothing.
+fn end_ignore(root: &Path) -> String {
+    let (what, args) = match strict::is_on() {
+        true => ("To end that without trusting any code", "--untrust "),
+        false => ("To change that", ""),
+    };
+    format!("{what}, run:\n  {}", Named::path(root).trust(args))
+}
+
+/// The arguments that let single grants of a project count. With strict trust,
+/// plain `jdix trust` is a yes to the code of a dev shell, which a message about
+/// something else doesn't show.
+pub(super) fn base_args() -> &'static str {
+    match strict::is_on() {
+        true => "--allow project ",
+        false => "",
+    }
 }
 
 /// A word for a shell command line, quoted only when it needs it.
@@ -393,7 +412,8 @@ pub fn allow_command(root: &Path, dir: &Path, grant: &Grant) -> Result<String> {
 
 fn allow_command_for(named: &Named, grant: &Grant, first: &[Named]) -> String {
     let allow = format!("--allow {} ", shell_word(&grant.to_string()));
-    let mut commands: Vec<(&Named, &str)> = first.iter().map(|named| (named, "")).collect();
+    let base = base_args();
+    let mut commands: Vec<(&Named, &str)> = first.iter().map(|named| (named, base)).collect();
     commands.push((named, &allow));
     chain(&commands)
 }
@@ -563,11 +583,17 @@ pub(super) fn change(store: &TrustStore, root: &Path, change: Change) -> Result<
     {
         Outcome::Done(done) => Ok(done),
         Outcome::Declined(root) => Err(Error::msg(ignored(&root))),
-        _ => Err(Error::msg(format!(
-            "the trust record of {} says no in a way this version of jdix can't undo for one grant. To trust the project, run:\n  {}",
-            shown(root),
-            Named::path(root).trust("")
-        ))),
+        _ => {
+            let (what, args) = match strict::is_on() {
+                true => ("To replace it with a no that can be undone", "--untrust "),
+                false => ("To trust the project", ""),
+            };
+            Err(Error::msg(format!(
+                "the trust record of {} says no in a way this version of jdix can't undo for one grant. {what}, run:\n  {}",
+                shown(root),
+                Named::path(root).trust(args)
+            )))
+        }
     }
 }
 
@@ -591,7 +617,7 @@ fn grant(store: &TrustStore, root: &Path, grant: Grant) -> Result<bool> {
 pub(super) fn record(store: &TrustStore, root: &Path, new: Grant, first: &[Named]) -> Result<()> {
     grant(store, root, new)?;
     if !first.is_empty() {
-        let first: Vec<_> = first.iter().map(|named| (named, "")).collect();
+        let first: Vec<_> = first.iter().map(|named| (named, base_args())).collect();
         eprintln!(
             "recorded; it applies on later runs once the project is trusted: {}",
             chain(&first)
@@ -1118,10 +1144,7 @@ fn refused(root: &Path, done: &Changed, declined: bool) {
         println!("{name} had no grants");
     }
     match declined {
-        true if done.changed() => println!(
-            "ignoring {name}: {IGNORE_STOPS}. To change that, run:\n  {}",
-            Named::path(root).trust("")
-        ),
+        true if done.changed() => println!("ignoring {name}: {IGNORE_STOPS}. {}", end_ignore(root)),
         true => println!("{name} was ignored already"),
         false if done.before() == Some(Answer::Declined) => {
             println!("{name} is no longer ignored, but still not trusted");
@@ -1159,10 +1182,19 @@ fn check_ignored(store: &TrustStore, root: &Path) -> Result<()> {
 /// because the Git repository around it isn't trusted.
 fn repository_refuses(store: &TrustStore, root: &Path) -> Result<()> {
     if let Some(no) = refusals(store, root)?.iter().find(|no| no.root != root) {
+        let named = Named::path(&no.root);
+        let (what, command) = match strict::is_on() {
+            // This trusts none of the repository's code.
+            true if no.declined => (
+                "Let what you allow count with",
+                chain(&[(&named, "--untrust "), (&named, base_args())]),
+            ),
+            true => ("Let what you allow count with", named.trust(base_args())),
+            false => ("Trust that with", named.trust("")),
+        };
         println!(
-            "it does not count yet: the Git repository {} around it is not trusted. Trust that with:\n  {}",
+            "it does not count yet: the Git repository {} around it is not trusted. {what}:\n  {command}",
             shown(&no.root),
-            Named::path(&no.root).trust("")
         );
     }
     Ok(())
@@ -1237,9 +1269,8 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
             (&root, &flake),
             attribute,
             cmd.digest.as_deref(),
-        )
-        .map_err(|err| strict_hint(attribute, err))?
-        {
+            project.source,
+        )? {
             repository_refuses(&store, &root)?;
         }
         return Ok(());
@@ -1358,9 +1389,9 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
 
 /// Say what else plain `jdix trust` can do when strict trust is on and there is
 /// no default dev shell to trust.
-fn strict_hint(attribute: Option<&str>, err: Error) -> Error {
+pub(super) fn strict_hint(attribute: &str, err: Error) -> Error {
     match (attribute, err) {
-        (None, Error::Msg(text)) => Error::Msg(format!(
+        ("", Error::Msg(text)) => Error::Msg(format!(
             "strict trust is on, so this trusts the current code of the default dev shell: {text}\nName something else with --attribute, or use '--allow project' if only caches or Go modules need it"
         )),
         (_, err) => err,
@@ -1580,13 +1611,7 @@ fn current_hook(
 ) -> Result<Option<(Grant, String)>> {
     let root = &project.root;
     let session = ctx.session()?;
-    let flake = project.flake(dir);
-    let captured = match attribute {
-        "" => devenv::capture_flake_available(&session, &flake, "")?,
-        // A grant has the full attribute, which a short name could hide.
-        name => devenv::capture_flake_available(&session, &flake, &format!(".{name}"))
-            .or_else(|_| devenv::capture_flake_available(&session, &flake, name))?,
-    };
+    let captured = devenv::capture_flake_available(&session, &project.flake(dir), attribute)?;
     let target = if attribute.is_empty() {
         dir.display().to_string()
     } else {

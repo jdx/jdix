@@ -133,8 +133,8 @@ jdix trust --show go-proxy         # list the Go modules a build may ask the pub
 jdix trust --allow go-proxy        # review those and pin the SHA-256 of their go.sum
 jdix trust --allow 'go-proxy:module=github.com/acme/*'  # allow Go modules by path, in any version (or one: path@version)
 jdix trust --allow env:PYTHONPATH  # allow a specific code-bearing env var on data-only paths
-jdix trust --attribute hello        # with strict-trust: trust the current code of one attribute
-jdix trust --attribute hello --digest <SHA256>  # the same, but only that code
+jdix trust --attribute hello        # with strict-trust: show the current code of one attribute, and ask
+jdix trust --attribute hello --digest <SHA256>  # trust only that code, also without a terminal
 jdix trust --revoke hook           # revoke one grant
 jdix trust --untrust               # take trust back, with all grants for the project
 jdix trust --ignore                # the same, and never ask about the project again
