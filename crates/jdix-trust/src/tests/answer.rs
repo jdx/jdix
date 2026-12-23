@@ -1633,6 +1633,7 @@ fn a_change_never_acts_on_what_stood_before_it_had_the_lock() {
     let env = |name| Grant::env(name).unwrap();
     let commands = [
         Change::Trust,
+        Change::AllowAll,
         Change::Allow(Grant::Project),
         Change::Allow(env("A")),
         Change::Revoke(Revoke::Grant(Grant::Project)),
@@ -1791,6 +1792,7 @@ fn a_change_that_fails_leaves_nothing_looser() {
     let mut runs: Vec<(String, Run)> = Vec::new();
     for new in [
         Change::Trust,
+        Change::AllowAll,
         Change::Allow(Grant::Project),
         Change::Allow(env("B")),
         Change::Revoke(Revoke::Grant(Grant::Project)),
@@ -1922,11 +1924,12 @@ fn a_grant_after_a_no_brings_nothing_back() {
 fn a_project_grant_after_a_broken_yes_brings_nothing_back() {
     let env = |name| Grant::env(name).unwrap();
     type End = fn(&Fixture);
-    let ends: [(End, &[&str]); 7] = [
+    let ends: [(End, &[&str]); 8] = [
         (|f| assert!(f.set(Trusted)), &["project"]),
         (|f| assert!(f.trust_contents(B)), &["project"]),
         (|f| assert!(f.store.clear_revoked(&f.root).unwrap()), &[]),
         (|f| drop(change(f, Change::Trust)), &["project"]),
+        (|f| drop(change(f, Change::AllowAll)), &["project"]),
         (
             |f| {
                 let new = Contents::new(".", ATTR, B).unwrap();
@@ -2007,6 +2010,33 @@ fn contents(sha256: &str) -> crate::Contents {
     crate::Contents::new(".", ATTR, sha256).unwrap()
 }
 
+/// A yes that no `jdix trust` gave can't end an ignore, also not one of the
+/// repository around it, and brings no grant from before a no back.
+#[test]
+fn a_yes_without_the_command_ends_no_decline() {
+    let f = fixture();
+    let run = |new: Change| change(&f, new);
+    assert!(matches!(run(Change::AllowAll), Outcome::Done(done) if done.changed()));
+    assert_eq!(f.answer(), Some(Trusted));
+    run(Change::Allow(Grant::env("A").unwrap()));
+    run(Change::Untrust);
+    run(Change::AllowAll);
+    assert_eq!(recorded(&f), (Some(Trusted), vec!["project".into()]));
+    run(Change::Ignore);
+    let declined = Outcome::Declined(f.root.clone());
+    assert_eq!(run(Change::AllowAll), declined);
+    assert_eq!(recorded(&f), (Some(Declined), vec![]));
+
+    let around = f.root.parent().unwrap().to_owned();
+    run(Change::Untrust);
+    f.store.set_answer(&around, Declined, VIA).unwrap();
+    let all = f
+        .store
+        .change(&f.root, Some(&around), Change::AllowAll, VIA);
+    assert_eq!(all.unwrap(), Outcome::Declined(around));
+    assert_eq!(f.answer(), Some(Revoked));
+}
+
 /// A question can't end a no that the user recorded while it was open.
 #[test]
 fn contents_that_were_asked_about_end_no_decline() {
@@ -2051,6 +2081,7 @@ fn contents_that_were_asked_about_end_no_decline() {
         .join(f.file().file_name().unwrap());
     fs::write(&refusal, "{}").unwrap();
     assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(run(Change::AllowAll), Outcome::Unclear);
     assert!(!trusted(A));
 
     // Nor an answer in the project's own file that isn't.
@@ -2059,6 +2090,7 @@ fn contents_that_were_asked_about_end_no_decline() {
     f.put_entries(&[project(T1, VIA), maybe]);
     let before = fs::read(f.file()).unwrap();
     assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(run(Change::AllowAll), Outcome::Unclear);
     assert_eq!(fs::read(f.file()).unwrap(), before);
     assert!(!trusted(A));
     // An explicit yes replaces it, and an answer that is understood ends.

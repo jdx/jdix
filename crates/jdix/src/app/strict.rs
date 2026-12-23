@@ -17,7 +17,12 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// Tell messages whether strict trust is on, since that decides which commands
 /// they can name.
 pub fn tell(ctx: &Context) {
-    ON.store(ctx.config.strict_trust, Ordering::Relaxed);
+    ON.store(undecided(ctx), Ordering::Relaxed);
+}
+
+/// The same when nobody can tell.
+pub fn assume() {
+    ON.store(true, Ordering::Relaxed);
 }
 
 pub fn is_on() -> bool {
@@ -198,14 +203,12 @@ impl Code {
     }
 
     /// Whether the user said yes to exactly this. A no of the project or of the
-    /// repository around it beats that.
+    /// repository around it beats that, also one that came just now.
     fn trusted(&self, store: &TrustStore) -> Result<bool> {
-        if trust::ignored_or_not(store, &self.root)?.is_some() {
-            return Ok(false);
-        }
-        store
+        let trusted = store
             .contents_trusted(&self.root, &self.flake, &self.attribute, &self.sha256)
-            .map_err(trust::fail)
+            .map_err(trust::fail);
+        Ok(trust::ignored_or_not(store, &self.root)?.is_none() && trusted?)
     }
 
     /// Why this may not run, or None when it may.
@@ -213,14 +216,20 @@ impl Code {
         if self.trusted(store)? {
             return Ok(None);
         }
-        if let Some(Some(ignored)) = trust::ignored_or_not(store, &self.root)? {
+        let ignored = || Ok::<_, Error>(trust::ignored_or_not(store, &self.root)?.flatten());
+        if let Some(ignored) = ignored()? {
             return Ok(Some(ignored));
         }
         if ask == Ask::Person
-            && super::prompter().can_ask()
+            && super::asks_about_code()
             && self.ask(store, Change::AllowContents)?
         {
-            return Ok(None);
+            if self.trusted(store)? {
+                return Ok(None);
+            }
+            if let Some(ignored) = ignored()? {
+                return Ok(Some(ignored));
+            }
         }
         let foreign = match trust::foreign(&self.root, &self.flake) {
             Some(foreign) => format!(" {foreign}."),
@@ -269,7 +278,7 @@ pub fn check_shell(ctx: &Context, captured: &Captured, reference: Option<&str>) 
 }
 
 /// Whether strict trust is on, or can't be known.
-fn undecided(ctx: &Context) -> bool {
+pub fn undecided(ctx: &Context) -> bool {
     ctx.config.strict_trust || ctx.config.strict_trust_unknown.is_some()
 }
 
@@ -295,6 +304,28 @@ pub fn check(ctx: &Context, flake: &Flake, resolved: &ResolvedInstallable) -> Re
     code.check(flake.git.is_none())
 }
 
+pub fn copy(captured: &Captured) -> Captured {
+    Captured {
+        env: captured.env.clone(),
+        outputs: captured.outputs.clone(),
+        prefix: captured.prefix.clone(),
+        origin: captured.origin.clone(),
+    }
+}
+
+/// Leave out the dev shell's own Bash and its functions. Returns whether it had
+/// any functions.
+pub fn without_bash(captured: &mut Captured) -> bool {
+    if let Some(vars) = captured.env["variables"].as_object_mut() {
+        vars.remove("BASH");
+    }
+    let had = captured.env["bashFunctions"]
+        .as_object()
+        .is_some_and(|functions| !functions.is_empty());
+    captured.env["bashFunctions"] = json!({});
+    had
+}
+
 /// Without a yes to the dev shell, leave out its Bash, its functions and the
 /// variables that carry code or steer, whatever grants there are. Returns a
 /// warning if there are any, or None when strict trust doesn't decide.
@@ -311,25 +342,14 @@ pub fn data_only(
         return Ok(None);
     };
     known(ctx)?;
-    let mut data = Captured {
-        env: captured.env.clone(),
-        outputs: captured.outputs.clone(),
-        prefix: captured.prefix.clone(),
-        origin: captured.origin.clone(),
-    };
+    let mut data = copy(captured);
     let mut left_out = data.data_only(&[]);
-    if let Some(vars) = data.env["variables"].as_object_mut() {
-        vars.remove("BASH");
-    }
-    if data.env["bashFunctions"]
-        .as_object()
-        .is_some_and(|functions| !functions.is_empty())
-    {
-        data.env["bashFunctions"] = json!({});
+    if without_bash(&mut data) {
         left_out.push("its functions".into());
     }
     let why = match left_out.is_empty() {
-        // Only `BASH` and `SHELL`, which nobody is asked or told about.
+        // Only `BASH`, `SHELL` and `XDG_DATA_DIRS`, which nobody is asked or told
+        // about.
         true if trust::store().is_ok_and(|store| code.trusted(&store).unwrap_or(false)) => {
             return Ok(Some(Vec::new()));
         }
@@ -407,7 +427,7 @@ pub fn trust_now(
             visible(digest)
         )));
     }
-    let asks = super::prompter().can_ask();
+    let asks = super::asks_about_code();
     if (asks || digest.is_none()) && code.trusted(store)? {
         println!("exactly this code of {} was already trusted", code.shown());
         return Ok(true);

@@ -21,21 +21,26 @@ Because `jdix` is a single user-space binary with a self-contained store under `
 Or with standalone `jdix`:
 
 ```sh
-jdix trust --allow project
-jdix dev --no-hook -- cargo test
+jdix dev -- cargo test
 ```
 
 Cache `~/.local/share/jdix/store` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
 
 ### Non-interactive trust grants
 
-In non-interactive shells and CI, `jdix` never prompts and always fails closed if a required grant (`project`, `hook`, `nix-config`, or `go-proxy`) is missing, printing the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed. Without an `env:<VAR>` grant, `jdix env` and `jdix x` leave that variable out, print the command that allows it, and go on.
+With `CI` set, `jdix` trusts the project of a command for that run: its `shellHook` runs and its variables apply. It prints a line that says so and records nothing. This doesn't apply to
+
+- a project that you ignored with `jdix trust --ignore`,
+- a checkout that belongs to another account, as in some container jobs, or in the home directory itself: run `jdix trust <DIR>` in the job first, or make the checkout the job's own,
+- [`strict-trust`](../architecture/security.md#strict-trust).
+
+In other non-interactive shells, `jdix dev` fails until the project is trusted, and prints the `jdix trust <DIR>` command. `jdix env` and `jdix x` leave out variables that carry code, name them, and go on. In both, `jdix` never prompts, and fails closed if a `nix-config` or `go-proxy` grant is missing, printing the exact `jdix trust --allow <grant>` command needed.
 
 A project with Go dependencies needs a `go-proxy` grant, because `proxy.golang.org` and, for large modules, `storage.googleapis.com` learn the names of its modules. The error prints the command for the current `go.sum`, for example `jdix trust --allow go-proxy=sha256:<digest> .`, and the digest changes with that file. To keep one command in CI, allow the module paths instead: `jdix trust --allow 'go-proxy:module=github.com/acme/*'`. A remote flake cannot get this grant: clone it and build the clone. If the job sets `GOPRIVATE`, `GONOPROXY` or `GOPROXY`, the build also stops for a module without a grant that these keep from the public proxy ([details](../architecture/security.md#go-modules)).
 
 With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers only the current code, so a job needs a new one after each change to its dev shell. For CI, leave it off, unless that is what you want.
 
-`jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. No variable ever approves a trust question. In CI and for agents, progress is printed as plain lines instead of spinners.
+`jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. No variable answers a question about caches or Go modules. In CI and for agents, progress is printed as plain lines instead of spinners.
 
 ### Linux containers & Bubblewrap
 

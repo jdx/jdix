@@ -108,7 +108,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_EXTRA_SUBSTITUTERS` | Comma-separated binary cache URLs appended after `substituters` |
 | `JDIX_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys (`name:base64`), replacing lower-precedence keys |
 | `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys appended after `trusted-public-keys` |
-| `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store |
+| `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store. It must be an absolute path: with any other, `jdix` starts no program of a project, since it could not tell whether you ignore it |
 | `JDIX_STRICT_TRUST` | Set to `1` or `true` to turn on [strict trust](/architecture/security#strict-trust). It can't turn off `strict-trust` in `config.toml` |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |
@@ -124,9 +124,9 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 `jdix` and `mise` share one persistent per-project trust store outside your repositories. Manage grants anytime with `jdix trust` (or `mise trust`):
 
 ```sh
-jdix trust                         # trust the project; a hook, variables and caches still need grants
+jdix trust                         # trust the project; caches and Go modules still need grants
 jdix trust --show                  # inspect the answer, grants and pinned digests
-jdix trust --allow project         # base trust (eval, realization, stdenv env capture)
+jdix trust --allow project         # let single grants count, without trusting the project
 jdix trust --allow hook            # pin current shellHook SHA-256
 jdix trust --allow nix-config      # approve flake.nix or project TOML substituters & public keys
 jdix trust --show go-proxy         # list the Go modules a build may ask the public Go proxy for
@@ -136,8 +136,8 @@ jdix trust --allow env:PYTHONPATH  # allow a specific code-bearing env var on da
 jdix trust --attribute hello        # with strict-trust: show the current code of one attribute, and ask
 jdix trust --attribute hello --digest <SHA256>  # trust only that code, also without a terminal
 jdix trust --revoke hook           # revoke one grant
-jdix trust --untrust               # take trust back, with all grants for the project
-jdix trust --ignore                # the same, and never ask about the project again
+jdix trust --untrust               # take trust back, until you type jdix dev there or CI runs it
+jdix trust --ignore                # take trust back for good
 ```
 
 A no from `--untrust` or `--ignore` beats every grant. See [one answer for each project](/architecture/security#one-answer-for-each-project).

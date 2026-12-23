@@ -181,8 +181,8 @@ cmd trust help="Trust a project, take trust back, ignore it, or show its answer 
     flag --revoke help="Remove matching grants" var=#true {
         arg <REVOKE>
     }
-    flag --untrust help="Take trust back, with every grant for the project" effect=destructive
-    flag --ignore help="Remove every grant for the project, let none count from now on, and never ask about it" effect=destructive
+    flag --untrust help="Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again" effect=destructive
+    flag --ignore help="Take trust back for good: remove every grant, never ask, and let neither a typed command nor CI trust it" effect=destructive
     flag --attribute help="With strict-trust, trust the current code of this attribute (default: the default dev shell)" {
         arg <ATTR>
     }

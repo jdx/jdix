@@ -629,37 +629,58 @@ fn flake_files(
 
 /// The name that the index of the Git repository at `root` has for `file`, a path
 /// below it. On a file system that ignores case it can be spelled differently.
-/// An index that cannot be read, or that leaves out files, is an error.
+/// A missing index is an error.
 fn tracked_name(root: &Path, file: &Path) -> Result<Option<PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+    let wanted = root.join(file);
+    let place = |path: &Path| {
+        let found = std::fs::symlink_metadata(path).ok()?;
+        Some((found.dev(), found.ino()))
+    };
+    let mut other = None;
+    for path in index_files(root, false)? {
+        if path.as_os_str() == wanted.as_os_str() {
+            return Ok(Some(file.to_owned()));
+        }
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.eq_ignore_ascii_case(wanted.as_os_str().as_bytes())
+            && place(&path).is_some_and(|found| place(&wanted) == Some(found))
+        {
+            other = path.strip_prefix(root).ok().map(Path::to_owned);
+        }
+    }
+    Ok(other)
+}
+
+/// Every file that the Git repository at `root` tracks. None before its first
+/// `git add`, which makes the index.
+pub fn git_files(root: &Path) -> Result<Vec<PathBuf>> {
+    index_files(root, true)
+}
+
+/// An index that cannot be read, or that leaves out files, is an error.
+fn index_files(root: &Path, may_miss: bool) -> Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
     let context = |err: &dyn std::fmt::Display| {
         Error::msg(format!("reading Git index at {}: {err}", root.display()))
     };
     let repo = gix::open_opts(root, gix::open::Options::isolated()).map_err(|e| context(&e))?;
-    let index = repo.index().map_err(|e| context(&e))?;
+    let index = match may_miss {
+        true => repo.index_or_empty(),
+        false => repo.index(),
+    };
+    let index = index.map_err(|e| context(&e))?;
     if index.is_sparse() {
         return Err(Error::Unsupported("sparse Git indexes".into()));
     }
-    let wanted = file.as_os_str().as_bytes();
-    let place = |path: &Path| {
-        let found = std::fs::symlink_metadata(root.join(path)).ok()?;
-        Some((found.dev(), found.ino()))
-    };
-    let mut other = None;
-    for entry in index.entries() {
-        let path: &[u8] = entry.path(&index).as_ref();
-        if path == wanted {
-            return Ok(Some(file.to_owned()));
-        }
-        if path.eq_ignore_ascii_case(wanted) {
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
-            if place(&path).is_some_and(|found| place(file) == Some(found)) {
-                other = Some(path);
-            }
-        }
-    }
-    Ok(other)
+    let entries = index.entries().iter();
+    Ok(entries
+        .map(|entry| {
+            let path: &[u8] = entry.path(&index).as_ref();
+            root.join(std::ffi::OsStr::from_bytes(path))
+        })
+        .collect())
 }
 
 /// Open `dir` and hold an exclusive `flock` on it until the file is

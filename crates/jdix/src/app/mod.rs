@@ -8,6 +8,7 @@ use std::process::ExitCode;
 mod args;
 mod build;
 mod config;
+mod decide;
 mod dirs;
 mod doctor;
 mod eval;
@@ -144,6 +145,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Context {
     pub globals: Globals,
     pub config: config::Config,
+    /// The command of jdix itself that can trust a project when a person types
+    /// it. None for the Nix-compatible commands and all others.
+    pub typed: Option<&'static str>,
 }
 
 impl Context {
@@ -233,6 +237,12 @@ pub fn prompter() -> jdix_ui::prompt::Prompter {
     } else {
         jdix_ui::prompt::Prompter::from_env()
     }
+}
+
+/// Whether somebody can answer a question about code that would run. Entering a
+/// directory asks none, although all three are terminals in an `.envrc`.
+pub fn asks_about_code() -> bool {
+    prompter().can_ask() && std::env::var_os("DIRENV_IN_ENVRC").is_none()
 }
 
 pub fn warn(message: &str) {
@@ -411,6 +421,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
     let ctx = Context {
         globals: split.globals,
         config,
+        typed: None,
     };
     strict::tell(&ctx);
     let trailing = split.trailing;

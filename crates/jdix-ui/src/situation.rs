@@ -90,6 +90,18 @@ pub fn ci_value(value: Option<&OsStr>) -> bool {
     })
 }
 
+/// Whether a variable that tells who runs the command is there but turned off:
+/// empty, or a false value. [Situation::detect] sees no agent and no CI then.
+/// But a person's shell doesn't have such a variable, and a project may have set
+/// it to hide one. So it is a reason not to take the command for a person's own
+/// decision, and nothing else.
+pub fn signs_turned_off(env: impl Fn(&str) -> Option<OsString>) -> bool {
+    let signs = jdix_core::AGENT_SIGNS.iter().chain(&["CI"]);
+    signs.chain(&PROMPT_VARS).any(|name| {
+        env(name).is_some_and(|value| value.to_string_lossy().trim().is_empty() || is_false(&value))
+    })
+}
+
 /// Whether one of [PROMPT_VARS] turns prompts off.
 pub fn prompt_opt_out(env: impl Fn(&str) -> Option<OsString>) -> bool {
     PROMPT_VARS
@@ -183,6 +195,60 @@ pub(crate) mod tests {
         assert!(agent.agent && !agent.can_ask());
         let agent = Situation::detect_with(true, true, env(&[("AI_AGENT", "codex")]));
         assert!(agent.agent && !agent.can_ask());
+    }
+
+    /// `jdix env` leaves these out of a project without a yes. So a new release of
+    /// the detection must not read one that is on no list.
+    #[test]
+    fn every_variable_that_shows_an_agent_is_listed() {
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        let read = RefCell::new(BTreeSet::new());
+        let values = [
+            None,
+            Some("x"),
+            Some("0"),
+            Some("agent-exec"),
+            Some("assistant"),
+            Some("claude"),
+            Some("head -n 10000 | cat"),
+        ];
+        // Some are read only if another one has a value.
+        loop {
+            let before: BTreeSet<String> = read.borrow().clone();
+            let names = before.iter().map(String::as_str).chain([""]);
+            for name in names {
+                for value in values {
+                    mise_agent_env::detect_with_env(|asked: &str| {
+                        read.borrow_mut().insert(asked.to_owned());
+                        value.filter(|_| asked == name).map(OsString::from)
+                    });
+                }
+            }
+            if *read.borrow() == before {
+                break;
+            }
+        }
+        let read = read.into_inner();
+        for name in &read {
+            let listed = jdix_core::AGENT_SIGNS.contains(&name.as_str());
+            assert!(listed || jdix_core::is_code_bearing(name), "{name}");
+        }
+        for name in jdix_core::AGENT_SIGNS {
+            assert!(read.contains(*name), "{name} is not read any more");
+        }
+    }
+
+    #[test]
+    fn a_sign_that_is_turned_off_is_no_person() {
+        assert!(!signs_turned_off(env(&[])));
+        assert!(!signs_turned_off(env(&[("HOME", ""), ("PAGER", "")])));
+        for name in ["CLAUDECODE", "AI_AGENT", "CODEX_CI", "CI", "MISE_PROMPT"] {
+            for off in ["", " ", "0", "false", "False", "no", "off"] {
+                assert!(signs_turned_off(env(&[(name, off)])), "{name}={off:?}");
+            }
+            assert!(!signs_turned_off(env(&[(name, "1")])), "{name}");
+        }
     }
 
     #[test]

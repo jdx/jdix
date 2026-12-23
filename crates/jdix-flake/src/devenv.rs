@@ -7,6 +7,7 @@
 //! package code.
 use crate::flakeref::{FlakeRef, Installable};
 use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
+use crate::source::Flake;
 use crate::{Error, Result, store};
 #[cfg(target_os = "linux")]
 use jdix_nix_build::ShellVariable;
@@ -150,8 +151,10 @@ impl Captured {
 
     /// Remove the variables that carry code or steer jdix, mise, Nix or Go,
     /// except those in `accepted`, and return the names removed, sorted.
-    /// `SHELL` is removed too but not returned: stdenv sets it in every shell
-    /// to its own Bash, and `jdix dev` and mise start what it names. A caller that applies or prints the
+    /// `SHELL` and `XDG_DATA_DIRS` are removed too but not returned. stdenv sets
+    /// the first in every shell to its own Bash, and `jdix dev` and mise start
+    /// what it names. Shells load completions from the second, which stdenv
+    /// sets in most shells. A caller that applies or prints the
     /// shell without running its approved hook does this first, whatever
     /// form it uses. `accepted` holds the user's `env:<VAR>` grants, never
     /// names a project chose.
@@ -168,8 +171,10 @@ impl Captured {
             for name in &removed {
                 vars.remove(name);
             }
-            if !accepted.iter().any(|n| n.eq_ignore_ascii_case("SHELL")) {
-                vars.remove("SHELL");
+            for name in ["SHELL", "XDG_DATA_DIRS"] {
+                if !accepted.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    vars.remove(name);
+                }
             }
         }
         removed
@@ -192,9 +197,12 @@ impl Captured {
     /// every captured variable: call [Self::data_only] first to leave out
     /// those that carry code or steer the user's tools.
     pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
-        let mut out = String::from(
-            "unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n",
-        );
+        let mut out = String::from("unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\n");
+        // Without a value to put before it, the caller's stays as it is.
+        let data_dirs = hook || self.env["variables"]["XDG_DATA_DIRS"].is_object();
+        if data_dirs {
+            out += "XDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n";
+        }
         // The caller's own `mktemp`, as it was before any of this.
         out += "export NIX_BUILD_TOP=\"$(command mktemp -d -t nix-shell.XXXXXX)\"\n";
         for name in ["TMP", "TMPDIR", "TEMP", "TEMPDIR"] {
@@ -237,7 +245,9 @@ impl Captured {
             }
         }
         out += "PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n";
-        out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
+        if data_dirs {
+            out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
+        }
         // Without the hook, a function called `builtin` is left out: the
         // script, and much shell integration, relies on that command to get
         // past functions.
@@ -619,12 +629,18 @@ fn function_body(declared: &str) -> String {
 /// if one of the flake's locked inputs cannot be had.
 pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
     let (flake, attr) = shell(session, text)?;
-    capture_flake(session, &flake, &attr, Missing::Refuse)
+    Ok(capture_flake(session, &flake, &attr, Missing::Refuse)?.0)
 }
 
 /// Like [capture], but go on without inputs that cannot be had unless
 /// evaluation needs one.
 pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captured> {
+    Ok(capture_source(session, text)?.0)
+}
+
+/// [capture_available], also returning the flake that the shell comes from, for
+/// a caller that looks at its files before it runs any of the shell.
+pub fn capture_source(session: &Session, text: Option<&str>) -> Result<(Captured, Flake)> {
     let (flake, attr) = shell(session, text)?;
     capture_flake(session, &flake, &attr, Missing::Record)
 }
@@ -634,13 +650,13 @@ pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captur
 /// part of the path.
 pub fn capture_dir(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
     let flake = flake_in(dir)?;
-    capture_flake(session, &flake, attr, Missing::Refuse)
+    Ok(capture_flake(session, &flake, attr, Missing::Refuse)?.0)
 }
 
 /// [capture_available] for a directory, as [capture_dir].
 pub fn capture_dir_available(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
     let flake = flake_in(dir)?;
-    capture_flake(session, &flake, attr, Missing::Record)
+    Ok(capture_flake(session, &flake, attr, Missing::Record)?.0)
 }
 
 /// [capture_available] for a parsed reference.
@@ -652,7 +668,7 @@ pub fn capture_flake_available(
     if cfg!(not(target_os = "linux")) {
         return Err(unsupported());
     }
-    capture_flake(session, flake, attr, Missing::Record)
+    Ok(capture_flake(session, flake, attr, Missing::Record)?.0)
 }
 
 // The flake and attribute that `text` selects.
@@ -685,7 +701,7 @@ fn capture_flake(
     flake: &FlakeRef,
     attr: &str,
     missing: Missing,
-) -> Result<Captured> {
+) -> Result<(Captured, Flake)> {
     let fetches = session.fetches();
     let selected = Select::DevShell((!attr.is_empty()).then_some(attr));
     let evaluation = session.evaluate_with(flake, selected, &fetches, missing)?;
@@ -729,14 +745,16 @@ fn capture_flake(
     {
         drop(runtime);
         session.maybe_auto_gc();
-        return Ok(with_origin(saved));
+        let saved = with_origin(saved);
+        return Ok((saved, evaluation.flake));
     }
 
     let plan = dev_shell_plan(session, &evaluation, &runtime, &fetches)?;
     let captured = capture_plan(session, &plan, closure.drv_path.as_str(), &runtime)?;
     drop(runtime);
     session.maybe_auto_gc();
-    Ok(with_origin(captured))
+    let captured = with_origin(captured);
+    Ok((captured, evaluation.flake))
 }
 
 /// Whether kept prefix `id` still holds the capture of `drv_path`. After

@@ -80,7 +80,7 @@ pub struct Fixture {
     pub cache: PathBuf,
     /// The key trusted through NIX_CONFIG.
     pub trusted: SigningKey,
-    home: PathBuf,
+    pub home: PathBuf,
     pub config: PathBuf,
 }
 

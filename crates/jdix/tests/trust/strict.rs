@@ -639,6 +639,10 @@ mod shells {
         let jdix = format!("DIRENV_IN_ENVRC=1 '{}'", env!("CARGO_BIN_EXE_jdix"));
         let text = typed(&fx, "--version", &format!("; {jdix} env"), None).unwrap();
         assert!(text.contains("left out"), "{text}");
+        for args in ["dev -- /bin/true", "env --hook"] {
+            let text = typed(&fx, "--version", &format!("; {jdix} {args}"), None).unwrap();
+            assert!(text.contains("strict trust is on"), "{args}: {text}");
+        }
         typed(&fx, "env", "", Some("n")).unwrap();
         let text = typed(&fx, "dev -- /bin/echo entered", "", Some("n")).unwrap();
         for shown in [
@@ -720,12 +724,12 @@ mod shells {
         let err = stderr(&run(&fx, WHOLE[0]));
         let named = format!("other accounts can write to {}", flake.display());
         assert!(err.contains(&named), "{err}");
-        // The user's own project is not named, not even in the home directory.
+        // The home directory is no project that jdix trusts by itself.
         fs::set_permissions(&flake, fs::Permissions::from_mode(0o600)).unwrap();
         let mut jdix = fx.jdix();
         let out = jdix.env("HOME", &fx.flake).args(WHOLE[0]).output();
         let err = stderr(&out.unwrap());
-        assert!(err.contains("it is not trusted.\n"), "{err}");
+        assert!(err.contains("is or holds your home directory"), "{err}");
         // An explicit yes counts, and then there is nothing to say.
         let hook = jdix_trust::sha256_hex(b"echo hook-ran");
         let pin = format!("hook:.#{}=sha256:{hook}", attribute());
@@ -1164,13 +1168,21 @@ fn a_no_works_with_broken_settings() {
     for args in [&[][..], &["--allow", "project"], &["--show", "hook"]] {
         assert_ne!(trust(&fx, args).0, Some(0), "{args:?}");
     }
+    // Only the kinds that `--show` knows are none of a path.
+    fs::create_dir(fx.flake.join("project")).unwrap();
+    let (code, text) = trust(&fx, &["--show", "project"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("answer: trusted"), "{text}");
     let answer = || super::store(&fx).answer(&fx.flake).unwrap();
     for (flag, expected) in [
         (&["--ignore"][..], jdix_trust::Answer::Declined),
         (&["--untrust"], jdix_trust::Answer::Revoked),
     ] {
-        done(&fx, flag);
+        let text = done(&fx, flag);
         assert_eq!(answer(), Some(expected));
+        // Strict trust could be on, so no message may name a plain yes.
+        let plain = format!("jdix trust {}", fx.flake.display());
+        assert!(!text.contains(&plain), "{text}");
     }
     fs::write(fx.config.join("jdix/config.toml"), "").unwrap();
     done(&fx, &[]);
@@ -1233,6 +1245,8 @@ fn every_message_with_a_trust_command_is_tested() {
             "a_message_about_caches_allows_no_code",
         ),
         ("strict.rs", "command", "every_way_to_name_a_flake"),
+        ("decide.rs", "command", OFF),
+        ("decide.rs", "record_typed", OFF),
         ("trust.rs", "allow_command", HELPER),
         ("trust.rs", "allow_command_for", HELPER),
         ("trust.rs", "chain", HELPER),
@@ -1247,7 +1261,6 @@ fn every_message_with_a_trust_command_is_tested() {
             "current_caches",
             "a_message_about_caches_of_another_project_allows_no_code",
         ),
-        ("trust.rs", "data_only_in", OFF),
         (
             "trust.rs",
             "directory_hint",
@@ -1258,12 +1271,12 @@ fn every_message_with_a_trust_command_is_tested() {
             "end_ignore",
             "a_message_about_a_no_allows_no_code",
         ),
-        ("trust.rs", "hook_allowed_in", OFF),
         (
             "trust.rs",
             "record",
             "a_message_about_go_modules_allows_no_code",
         ),
+        ("trust.rs", "refused", OFF),
         (
             "trust.rs",
             "repository_refuses",
