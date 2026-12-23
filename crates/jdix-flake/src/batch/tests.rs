@@ -59,6 +59,44 @@ fn jobs_that_do_not_fit_wait_but_one_always_runs() {
 }
 
 #[test]
+fn nothing_runs_during_a_pause() {
+    let queue = Queue::new((0..40).collect::<VecDeque<_>>(), |_| true);
+    let running = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while queue.next().is_some() {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(1));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    queue.done();
+                }
+            });
+        }
+        for _ in 0..5 {
+            queue.pause();
+            for _ in 0..3 {
+                assert_eq!(running.load(Ordering::SeqCst), 0);
+                thread::sleep(Duration::from_millis(1));
+            }
+            queue.resume();
+        }
+    });
+    assert!(queue.next().is_none());
+}
+
+#[test]
+fn a_paused_queue_can_stop() {
+    let queue = Queue::new(VecDeque::from([0]), |_| true);
+    thread::scope(|scope| {
+        queue.pause();
+        let waiting = scope.spawn(|| queue.next());
+        queue.stop();
+        assert_eq!(waiting.join().unwrap(), None);
+    });
+}
+
+#[test]
 fn a_stopped_queue_starts_nothing_more() {
     let queue = Queue::new(VecDeque::from([0, 1, 2]), |_| false);
     assert_eq!(queue.next(), Some(0));

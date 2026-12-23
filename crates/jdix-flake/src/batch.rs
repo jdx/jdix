@@ -50,9 +50,11 @@ impl Session {
     /// package's flake applied, as after [Session::open]. `None` marks a place
     /// in the order that has nothing to evaluate, and `finish` gets `None`.
     ///
-    /// An error from `finish` stops: nothing after it is reported and no
-    /// further evaluation starts, but this returns only when those already
-    /// running have ended. To go on after a failed evaluation, return `Ok`.
+    /// `finish` can build: it is called once the running evaluations have
+    /// ended, and no other starts until it returns.
+    ///
+    /// An error from `finish` stops: nothing after it is evaluated or
+    /// reported. To go on after a failed evaluation, return `Ok`.
     pub fn evaluate_packages<E>(
         &self,
         packages: &[Option<Package>],
@@ -185,7 +187,11 @@ impl Session {
                     fetches: &fetches,
                     resolved,
                 });
+                // It may build, and nothing here knows how much memory that
+                // takes. After an error the queue stops instead.
+                queue.pause();
                 finish(base + offset, Some(evaluated))?;
+                queue.resume();
             }
             Ok(count)
         })
@@ -355,12 +361,17 @@ struct Queue<J, A> {
 struct State<J> {
     jobs: VecDeque<J>,
     running: usize,
+    paused: bool,
 }
 
 impl<J, A: Fn(usize) -> bool> Queue<J, A> {
     fn new(jobs: VecDeque<J>, admits: A) -> Self {
         Self {
-            state: Mutex::new(State { jobs, running: 0 }),
+            state: Mutex::new(State {
+                jobs,
+                running: 0,
+                paused: false,
+            }),
             changed: Condvar::new(),
             admits,
         }
@@ -374,7 +385,7 @@ impl<J, A: Fn(usize) -> bool> Queue<J, A> {
             if state.jobs.is_empty() {
                 return None;
             }
-            if state.running == 0 || (self.admits)(state.running) {
+            if !state.paused && (state.running == 0 || (self.admits)(state.running)) {
                 state.running += 1;
                 return state.jobs.pop_front();
             }
@@ -387,6 +398,23 @@ impl<J, A: Fn(usize) -> bool> Queue<J, A> {
 
     fn done(&self) {
         lock(&self.state).running -= 1;
+        self.changed.notify_all();
+    }
+
+    /// Start no job until [Self::resume], and wait for the running ones.
+    fn pause(&self) {
+        let mut state = lock(&self.state);
+        state.paused = true;
+        while state.running > 0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn resume(&self) {
+        lock(&self.state).paused = false;
         self.changed.notify_all();
     }
 
