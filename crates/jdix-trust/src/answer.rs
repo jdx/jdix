@@ -159,8 +159,9 @@ impl TrustStore {
     ///   written, as on a full disk, the project file is deleted all the same,
     ///   unless it already shows a yes that was taken back.
     ///
-    /// An error never leaves more trusted than before: a no that a yes would
-    /// have ended still stands. But **an earlier yes may still stand** after a
+    /// An error leaves no more trusted than before: a no that a yes would have
+    /// ended still stands. The one exception is a disk that fails after a file
+    /// was replaced and then doesn't let it be put back. But **an earlier yes may still stand** after a
     /// no that failed. Report the error, and don't tell the user that the
     /// project is no longer trusted. Calling this again is safe.
     /// Whether the user said so is the caller's job. Record a yes only from an

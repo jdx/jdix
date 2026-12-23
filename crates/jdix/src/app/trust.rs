@@ -101,8 +101,9 @@ fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
         });
     }
     match failed {
-        // The no of the other one decides.
-        Some(err) if nos.is_empty() => Err(fail(err)),
+        // The one that can't be read could be declined too, so nothing may be
+        // asked, unless the other one is.
+        Some(err) if !nos.iter().any(|no| no.declined) => Err(fail(err)),
         _ => Ok(nos),
     }
 }

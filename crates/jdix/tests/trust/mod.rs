@@ -210,8 +210,14 @@ fn a_repository_that_refuses_does_so_for_a_source_in_it() {
     assert!(text.contains("is ignored"), "{text}");
     // To end a no, the answer of the repository has to be known.
     done(&fx, &["--untrust", &reference]);
-    let (code, text) = trust(&fx, &["--allow", "project", &reference]);
-    assert_eq!(code, Some(1), "{text}");
+    for args in [
+        &["--allow", "project", &reference][..],
+        &["--show", &reference],
+    ] {
+        let (code, text) = trust(&fx, args);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(&id), "{text}");
+    }
     fs::write(&file, grants).unwrap();
     assert!(!done(&fx, &[&reference]).contains("does not count"));
 }
