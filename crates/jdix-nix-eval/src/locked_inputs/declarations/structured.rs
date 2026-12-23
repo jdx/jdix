@@ -34,6 +34,9 @@ pub(super) fn valid(declaration: &Fields) -> Result<bool, Error> {
             ("git", "shallow" | "submodules" | "allRefs") => {
                 matches!(value(binding)?, Expr::Var(flag, _) if flag == "true" || flag == "false")
             }
+            ("file" | "tarball", "revCount" | "lastModified") => {
+                matches!(value(binding)?, Expr::Int(number) if *number >= 0)
+            }
             (_, key) => attribute(kind, key, literal(declaration, key)?),
         };
         if !valid {

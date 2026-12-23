@@ -81,15 +81,19 @@ pub(super) enum NamedBy {
     /// A flake, as the URL of an input.
     Input,
     /// A flake, as an input's URL beside a `type`. Nix reads no parameter there.
-    TypedInput,
+    TypedInput {
+        /// Whether the type is a tarball or a file, whose URL stays as it is.
+        download: bool,
+    },
 }
 
-/// The parameters of a download that Nix reads from the URL of an input and
-/// that jdix cannot use.
+/// The parameters of a download that Nix reads from the URL of an input, besides
+/// `narHash` and `dir`. On the command line, jdix refuses them.
 const UNREAD: [&str; 6] = ["rev", "revCount", "lastModified", "name", "unpack", "url"];
 
-/// Those of [UNREAD] in the URL of a tarball or file input. They are in the lock
-/// and sent to the server, and evaluation refuses the input.
+/// Those of [UNREAD] in the URL of a tarball or file input, among them a `rev`
+/// that is no commit. They are in the lock and sent to the server, and
+/// evaluation refuses the input.
 pub(super) fn unread_parameters(original: &Attrs) -> Vec<String> {
     let text = |key| original.get(key).and_then(Value::as_str);
     let Some(url) = text("url").filter(|_| matches!(text("type"), Some("tarball" | "file"))) else {
@@ -294,10 +298,12 @@ fn forge_path<'a>(path: &'a str, own_host: &str) -> Option<&'a str> {
     (host.is_empty() || host == own_host).then_some(path)
 }
 
-/// Store a tarball or file URL. `dir` and the pin `narHash` are attributes, as
-/// [to_url] renders them. The rest stay in the URL as written, for the server.
-/// Beside a `type`, `dir` does too, as in Nix. [UNREAD] is refused on the command
-/// line. A flake that has such an input can work without it, so it is locked.
+/// Store a tarball or file URL. `dir`, the pins `narHash` and `rev`, `revCount`
+/// and `lastModified` are attributes, as in Nix. So Nix also ignores a count or a
+/// time that is no number, and the parameters `name`, `unpack` and `url`. The rest
+/// stay in the URL as written, for the server. So does a `rev` that is no commit,
+/// which Nix refuses: a flake can work without that input, so it is locked with a
+/// warning. Beside a `type`, the whole URL stays, as in Nix.
 fn pinned_url(
     reference: &str,
     url: &str,
@@ -310,20 +316,30 @@ fn pinned_url(
     };
     let mut kept = Vec::new();
     for Parameter { name, value, part } in parameters(reference, query)? {
-        match name.as_str() {
-            "dir" if named_by == NamedBy::TypedInput => kept.push(part),
-            "narHash" | "dir" => {
-                let value = decode(reference, value)?;
-                insert_once(reference, attrs, name, value.into())?;
-            }
-            _ if named_by == NamedBy::Command && UNREAD.contains(&name.as_str()) => {
+        let value = match (name.as_str(), named_by) {
+            ("narHash" | "dir", NamedBy::TypedInput { download: true })
+            | ("dir", NamedBy::TypedInput { .. }) => None,
+            ("narHash" | "dir", _) => Some(decode(reference, value)?.into()),
+            (name, NamedBy::Command) if UNREAD.contains(&name) => {
                 return Err(unsupported(reference, &format!("parameter '{name}'")));
             }
-            _ => kept.push(part),
+            ("rev", NamedBy::Input) => {
+                let rev = decode(reference, value)?;
+                is_commit(&rev).then(|| rev.into())
+            }
+            (name, NamedBy::Input) if ignored(name, &decode(reference, value)?) => continue,
+            ("revCount" | "lastModified", NamedBy::Input) => decode(reference, value)?
+                .parse::<i64>()
+                .ok()
+                .map(Value::from),
+            _ => None,
+        };
+        match value {
+            Some(value) => insert_once(reference, attrs, name, value)?,
+            None => kept.push(part),
         }
     }
-    // Beside a `type`, Nix and the evaluator take the URL as it is.
-    let written = named_by == NamedBy::TypedInput && !attrs.contains_key("narHash");
+    let written = matches!(named_by, NamedBy::TypedInput { .. }) && !attrs.contains_key("narHash");
     let url = if written {
         url.to_owned()
     } else if kept.is_empty() {
@@ -333,6 +349,51 @@ fn pinned_url(
     };
     attrs.insert("url".into(), url.into());
     Ok(())
+}
+
+/// Whether Nix reads this parameter of a download and then ignores it: a count or
+/// a time that is no number, and names that have no meaning there.
+fn ignored(name: &str, value: &str) -> bool {
+    match name {
+        "revCount" | "lastModified" => {
+            value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit())
+        }
+        "name" | "unpack" | "url" => true,
+        _ => false,
+    }
+}
+
+/// The parameters in the URL of a tarball or file input that [pinned_url] leaves
+/// out, for a warning.
+pub(super) fn ignored_parameters(url: &str) -> Vec<String> {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    let mut names: Vec<_> = parameters(url, query)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|param| decode(url, param.value).is_ok_and(|value| ignored(&param.name, &value)))
+        .map(|param| param.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The hashes that a reference pins: its attribute, and for a download also
+/// those in its URL. Nix sends the latter to the server and does not check them.
+pub(super) fn pins(original: &Attrs) -> Result<Vec<String>, BuildError> {
+    let text = |key| original.get(key).and_then(Value::as_str);
+    let mut pins: Vec<_> = text("narHash").map(str::to_owned).into_iter().collect();
+    if matches!(text("type"), Some("tarball" | "file"))
+        && let Some(url) = text("url")
+        && let Some((_, query)) = url.split_once('?')
+    {
+        for param in parameters(url, query)? {
+            if param.name == "narHash" {
+                pins.push(decode(url, param.value)?);
+            }
+        }
+    }
+    Ok(pins)
 }
 
 /// Check how a declaration spells the null device. `beside` holds the
@@ -401,6 +462,24 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
             "input '{name}': 'lastModified' must be an integer that is not negative"
         )));
     }
+    if matches!(kind, "tarball" | "file") {
+        // The evaluator reads no other numbers.
+        for key in ["revCount", "lastModified"] {
+            let number = |value: &Value| value.as_i64().is_some_and(|number| number >= 0);
+            if attrs.get(key).is_some_and(|value| !number(value)) {
+                return Err(BuildError::Invalid(format!(
+                    "input '{name}': '{key}' must be an integer that is not negative"
+                )));
+            }
+        }
+        if attrs
+            .get("rev")
+            .and_then(Value::as_str)
+            .is_some_and(|rev| is_rev(rev) && !is_commit(rev))
+        {
+            return Err(invalid(name, "a rev must name a commit"));
+        }
+    }
     check_rev(name, attrs)
 }
 
@@ -447,6 +526,11 @@ pub(super) fn is_rev(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A revision that can name a commit. No object has the ID zero.
+fn is_commit(text: &str) -> bool {
+    is_rev(text) && !text.bytes().all(|b| b == b'0')
 }
 
 fn is_archive(url: &str) -> bool {

@@ -1,5 +1,5 @@
-use super::source::{component, github_owner, revision, sha256_sri};
-use super::{Error, Forge, Source, fetch, wire};
+use super::source::{component, github_owner, revision, sha256_sri, subdirectory};
+use super::{Error, Forge, Source, download, fetch, file, wire};
 
 const GH: &str = "https://github.com/";
 const HUB: &str = "https://api.flakehub.com/f/pinned/";
@@ -98,7 +98,8 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     let (forge, owner, repo, rev, last_modified, rev_count) =
         if let Some((owner, repo, rev)) = url.strip_prefix(GH).and_then(github) {
             let last_modified = modified()?;
-            if attrs.len() != 3 + usize::from(last_modified.is_some()) {
+            let fields = 3 + usize::from(last_modified.is_some());
+            if attrs.len() != fields + usize::from(attrs.contains_key("dir")) {
                 return Err(unsupported());
             }
             (Forge::GithubTarball, owner, repo, rev, last_modified, None)
@@ -145,9 +146,20 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         nar_hash: hash.into(),
         last_modified,
         rev_count,
-        dir: None,
+        dir: directory(id, attrs)?,
         submodules: false,
     })
+}
+
+/// The directory of the flake below the archive. Only a declaration names one.
+fn directory(id: &str, attrs: &wire::Attrs) -> Result<Option<String>, Error> {
+    let Some(dir) = attrs.get("dir") else {
+        return Ok(None);
+    };
+    match dir.as_str() {
+        Some(dir) if subdirectory(dir) => Ok(Some(dir.into())),
+        _ => Err(Error::UnsupportedSource(id.into())),
+    }
 }
 
 /// A plain HTTPS archive URL on a host without rules of its own. Nix records
@@ -206,7 +218,7 @@ fn linked(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     if attrs.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "type" | "url" | "narHash" | "lastModified" | "rev" | "revCount"
+            "type" | "url" | "narHash" | "lastModified" | "rev" | "revCount" | "dir"
         )
     }) {
         return Err(unsupported());
@@ -250,8 +262,11 @@ fn linked(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     // Nix records the link without its query, but locks in use keep it. Nix
     // 2.36 evaluates them when the store has the tree or the server repeats no
     // link, and otherwise asks for the lock to be rewritten. Here the query can
-    // only repeat the lock's own attributes, each at most once.
-    if let Some(query) = query {
+    // only repeat the lock's own attributes, each at most once. Without a link,
+    // the query is the declared one, which `declaration` checks.
+    if let Some(query) = query
+        && !download::sent_query(query, hash)
+    {
         let mut seen = Vec::new();
         for pair in query.split('&') {
             let (key, value) = pair.split_once('=').ok_or_else(unsupported)?;
@@ -259,7 +274,8 @@ fn linked(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
                 "rev" => rev == Some(value),
                 "revCount" => rev_count.is_some_and(|n| n.to_string() == value),
                 "lastModified" => last_modified.is_some_and(|n| n.to_string() == value),
-                "narHash" => decoded_hash(value) == hash,
+                "narHash" => file::percent_decoded(value)
+                    .is_some_and(|value| download::same_hash(&value, hash)),
                 _ => false,
             };
             if !repeats || seen.contains(&key) {
@@ -277,20 +293,9 @@ fn linked(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         nar_hash: hash.into(),
         last_modified,
         rev_count,
-        dir: None,
+        dir: directory(id, attrs)?,
         submodules: false,
     })
-}
-
-// The only characters of an SRI hash that a query has to encode.
-fn decoded_hash(value: &str) -> String {
-    [("%2B", "+"), ("%2F", "/"), ("%3D", "=")].into_iter().fold(
-        value.to_owned(),
-        |text, (code, plain)| {
-            text.replace(code, plain)
-                .replace(&code.to_ascii_lowercase(), plain)
-        },
-    )
 }
 
 pub(super) fn declaration(
@@ -299,7 +304,11 @@ pub(super) fn declaration(
     original: &wire::Attrs,
 ) -> Result<String, Error> {
     let text = |key| original.get(key).and_then(|x| x.as_str());
-    if original.len() == 2 {
+    let archive = text("type") == Some("tarball");
+    if archive {
+        download::check_attributes(id, source, original)?;
+    }
+    if archive || original.len() == 2 {
         match (source.forge, text("type")) {
             (Forge::GithubTarball, Some("tarball")) => {
                 let expected = format!(
@@ -313,12 +322,24 @@ pub(super) fn declaration(
             // Without a link, the lock repeats the declared URL exactly, and
             // only `narHash` pins the contents. Any other locked URL is a link.
             (Forge::Tarball, Some("tarball")) => {
-                let locked = source.repo.split('?').next().unwrap_or_default();
+                let (locked, query) = match source.repo.split_once('?') {
+                    Some((locked, query)) => (locked, Some(query)),
+                    None => (&*source.repo, None),
+                };
                 if let Some(url) = text("url")
-                    && if url == locked {
-                        source.repo == url && static_archive(url)
+                    && if url == source.repo {
+                        static_archive(locked)
+                            && query.is_none_or(|q| download::sent_query(q, &source.nar_hash))
                     } else {
-                        plain_archive(url) && plain_archive(locked)
+                        // Of the parameters, a link has only the lock's own.
+                        let own = |option: &str| {
+                            let name = option.split('=').next().unwrap_or_default();
+                            download::PINS.contains(&name)
+                        };
+                        url != locked
+                            && plain_archive(url)
+                            && plain_archive(locked)
+                            && query.is_none_or(|q| q.split('&').all(own))
                     }
                 {
                     return Ok(url.into());

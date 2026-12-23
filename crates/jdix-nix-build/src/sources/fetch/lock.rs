@@ -300,6 +300,7 @@ impl FlakeLocker {
             warnings: Vec::new(),
             flake_nix: &self.flake_nix,
             parent_bytes: 0,
+            ignored: Vec::new(),
             fetched: HashMap::new(),
             remaining: TarballLimits {
                 nar_bytes: MAX_NAR_BYTES,
@@ -683,6 +684,9 @@ struct Resolver<'a, S> {
     flake_nix: &'a str,
     // The length of what [Resolver::reuse] put before the `parent` of nodes.
     parent_bytes: usize,
+    // The references that were declared with parameters that the lock leaves out,
+    // and their names.
+    ignored: Vec<(Attrs, String)>,
     fetched: HashMap<String, Rc<Fetched<'a>>>,
     remaining: TarballLimits,
 }
@@ -705,6 +709,7 @@ where
         for (name, declaration) in declarations {
             let path = [prefix, std::slice::from_ref(&name)].concat();
             self.collect_overrides(&path, &declaration.inputs, prefix, origin.downloaded);
+            self.note_ignored(&declaration);
             let want = match declaration.follows {
                 Some(follows) => Want::Follows([prefix, &follows].concat()),
                 None => Want::Input {
@@ -719,6 +724,15 @@ where
         wants
     }
 
+    fn note_ignored(&mut self, declaration: &Declaration) {
+        if let Some(reference) = &declaration.reference
+            && !declaration.ignored.is_empty()
+        {
+            let names = declaration.ignored.join("', '");
+            self.ignored.push((reference.clone(), names));
+        }
+    }
+
     fn collect_overrides(
         &mut self,
         path: &[String],
@@ -729,6 +743,7 @@ where
         for (name, declaration) in nested {
             let path = [path, std::slice::from_ref(name)].concat();
             let incoming = Override::declared(declaration, base, downloaded);
+            self.note_ignored(declaration);
             self.overrides
                 .entry(path.clone())
                 .or_default()
@@ -827,8 +842,11 @@ where
         {
             let old = &self.olds[lock].graph.nodes[node];
             // A pin that the old entry does not have is checked again.
-            let pinned = optional(&old.original, "narHash").is_none_or(|pin| {
-                optional(&old.locked, "narHash").is_some_and(|locked| same_nar_hash(pin, locked))
+            let pinned = reference::pins(&old.original).is_ok_and(|pins| {
+                pins.iter().all(|pin| {
+                    optional(&old.locked, "narHash")
+                        .is_some_and(|locked| same_nar_hash(pin, locked))
+                })
             });
             if same_declaration(&old.original, &original)
                 && old.flake == flake
@@ -872,6 +890,13 @@ where
             return self.reuse(path, 0, node, origin, parent_real);
         }
         let fetched = self.fetch(path, &original, flake)?;
+        if let Some((_, names)) = self.ignored.iter().find(|(from, _)| *from == original) {
+            self.warnings.push(format!(
+                "input '{}': like Nix, jdix ignores '{}' in its URL",
+                printable_text(&path.join("/")),
+                printable_text(names)
+            ));
+        }
         let unread = reference::unread_parameters(&original);
         if !unread.is_empty() {
             self.warnings.push(format!(
@@ -2065,14 +2090,29 @@ fn same_nar_hash(a: &str, b: &str) -> bool {
 }
 
 fn check_pin(original: &Attrs, nar_hash: &str, label: &str) -> Result<(), BuildError> {
-    match optional(original, "narHash") {
-        Some(pinned) if !same_nar_hash(pinned, nar_hash) => Err(BuildError::Invalid(format!(
+    match reference::pins(original)?
+        .iter()
+        .find(|pinned| !same_nar_hash(pinned, nar_hash))
+    {
+        Some(pinned) => Err(BuildError::Invalid(format!(
             "input '{label}': NAR hash mismatch: expected {}, got {nar_hash}",
             printable_text(pinned)
         ))),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
+
+// The attributes of a tarball or file input, and those that the lock repeats.
+const DOWNLOAD: [&str; 7] = [
+    "type",
+    "url",
+    "narHash",
+    "dir",
+    "rev",
+    "revCount",
+    "lastModified",
+];
+const DOWNLOAD_NAMED: [&str; 4] = ["dir", "rev", "revCount", "lastModified"];
 
 // Resolve an unlocked reference to a locked source.
 fn resolve_source<R: Read>(
@@ -2086,16 +2126,17 @@ fn resolve_source<R: Read>(
         "git" => git_source(send, original, limits, label)?,
         "path" => path_source(original, limits, label)?,
         "tarball" => {
-            only(original, &["type", "url", "narHash", "dir"], label)?;
+            only(original, &DOWNLOAD, label)?;
             let url = text(original, "url", label)?;
             let bytes = download(send, url, limits, false, label)?;
             let (archive, nar_hash, last_modified) =
                 unpack(&bytes, optional(original, "narHash"), limits, label)?;
             let mut locked = Attrs::new();
-            copy(original, &mut locked, &["dir"]);
             if last_modified > 0 {
                 locked.insert("lastModified".into(), last_modified.into());
             }
+            // As in Nix, a declared time replaces that of the archive.
+            copy(original, &mut locked, &DOWNLOAD_NAMED);
             locked.insert("narHash".into(), nar_hash.clone().into());
             locked.insert("type".into(), "tarball".into());
             locked.insert("url".into(), url.into());
@@ -2106,7 +2147,7 @@ fn resolve_source<R: Read>(
             }
         }
         "file" => {
-            only(original, &["type", "url", "narHash", "dir"], label)?;
+            only(original, &DOWNLOAD, label)?;
             let url = text(original, "url", label)?;
             let bytes = if reference::is_null_device(url) {
                 Vec::new()
@@ -2119,7 +2160,7 @@ fn resolve_source<R: Read>(
                 .pin_file(&bytes, &nar_hash)
                 .map_err(|err| BuildError::Invalid(format!("input '{label}': {err}")))?;
             let mut locked = Attrs::new();
-            copy(original, &mut locked, &["dir"]);
+            copy(original, &mut locked, &DOWNLOAD_NAMED);
             locked.insert("narHash".into(), nar_hash.clone().into());
             locked.insert("type".into(), "file".into());
             locked.insert("url".into(), url.into());

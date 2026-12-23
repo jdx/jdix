@@ -1431,6 +1431,225 @@ fn a_url_nar_hash_pins_a_tarball() {
     assert!(matches!(err, BuildError::Invalid(_)), "{err}");
 }
 
+// `jdix lock` records what Nix 2.36.0 does, and evaluation reads that lock.
+#[test]
+fn the_parameters_of_a_download_are_recorded_and_evaluated() {
+    use crate::FlakeSources;
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
+    let archive = github_tarball(REV_A, &[("data", b"x\n"), ("sub/data", b"y\n")], TIME);
+    let tar = "https://example.com/a.tar.gz";
+    let data = "https://example.com/data";
+    let mut fake = Fake::default();
+    fake.bodies.insert(data.into(), b"x\n".to_vec());
+    fake.bodies.insert(tar.into(), archive.clone());
+    // The hashes of the same inputs without a pin.
+    let hash = |fake: &Fake, url: &str| {
+        let flake =
+            format!("{{ inputs.t = {{ url = \"{url}\"; flake = false; }}; outputs = _: {{ }}; }}");
+        let lock = FlakeLocker::new(&flake, None)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        json(lock.lock())["nodes"]["t"]["locked"]["narHash"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (tree_hash, file_hash) = (hash(&fake, tar), hash(&fake, data));
+    for (base, kind, hash) in [(tar, "tarball", tree_hash), (data, "file", file_hash)] {
+        let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+        let bare = hash.trim_end_matches('=');
+        let mut cases = vec![
+            // The input, the URL in the lock and the other declared attributes.
+            (
+                format!("url = \"{base}?narHash={encoded}\";"),
+                base.to_owned(),
+                serde_json::json!({"narHash": hash}),
+            ),
+            (
+                format!("url = \"{base}?narHash={bare}\";"),
+                base.into(),
+                serde_json::json!({"narHash": bare}),
+            ),
+            (
+                format!("url = \"{kind}+{base}?%6EarHash={encoded}&\";"),
+                base.into(),
+                serde_json::json!({"narHash": hash}),
+            ),
+            (
+                format!("url = \"{base}?rev={REV_A}&revCount=05&x=1\";"),
+                format!("{base}?x=1"),
+                serde_json::json!({"rev": REV_A, "revCount": 5}),
+            ),
+            (
+                format!("url = \"{base}?lastModified=0\";"),
+                base.into(),
+                serde_json::json!({"lastModified": 0}),
+            ),
+            (
+                format!("url = \"{base}?name=a&unpack=0&url=b&revCount=-1&lastModified=\";"),
+                base.into(),
+                serde_json::json!({}),
+            ),
+            (
+                format!("url = \"{base}\"; narHash = \"{hash}\"; rev = \"{REV_A}\";"),
+                base.into(),
+                serde_json::json!({"narHash": hash, "rev": REV_A}),
+            ),
+            (
+                format!(
+                    "type = \"{kind}\"; url = \"{base}\"; narHash = \"{hash}\"; rev = \"{REV_A}\"; revCount = 3; lastModified = 9;"
+                ),
+                base.into(),
+                serde_json::json!({"narHash": hash, "rev": REV_A, "revCount": 3, "lastModified": 9}),
+            ),
+            // Nix reads nothing in the URL beside a type.
+            (
+                format!("type = \"{kind}\"; url = \"{base}?narHash={encoded}\";"),
+                format!("{base}?narHash={encoded}"),
+                serde_json::json!({}),
+            ),
+            (
+                format!(
+                    "type = \"{kind}\"; url = \"{base}?narHash={encoded}\"; narHash = \"{bare}\";"
+                ),
+                format!("{base}?narHash={encoded}"),
+                serde_json::json!({"narHash": bare}),
+            ),
+        ];
+        if kind == "tarball" {
+            cases.extend([
+                (
+                    format!("url = \"{base}?dir=sub\";"),
+                    base.into(),
+                    serde_json::json!({"dir": "sub"}),
+                ),
+                (
+                    format!("url = \"{base}?x=1&dir=/sub\";"),
+                    format!("{base}?x=1"),
+                    serde_json::json!({"dir": "/sub"}),
+                ),
+                (
+                    format!("type = \"tarball\"; url = \"{base}\"; dir = \"sub\";"),
+                    base.into(),
+                    serde_json::json!({"dir": "sub"}),
+                ),
+            ]);
+        }
+        for (input, url, attrs) in cases {
+            let bytes = if kind == "tarball" {
+                archive.clone()
+            } else {
+                b"x\n".to_vec()
+            };
+            let mut fake = Fake::default();
+            fake.bodies.insert(url.clone(), bytes);
+            let flake = format!(
+                "{{ inputs.t = {{ {input} flake = false; }}; outputs = {{ self, t }}: {{ }}; }}"
+            );
+            let outcome = FlakeLocker::new(&flake, None)
+                .resolve(|request| fake.send(request))
+                .unwrap_or_else(|err| panic!("{input}: {err}"));
+            let ignored = "input 't': like Nix, jdix ignores 'lastModified', 'name', \
+                'revCount', 'unpack', 'url' in its URL";
+            let warnings: &[&str] = match input.contains("name=a") {
+                true => &[ignored],
+                false => &[],
+            };
+            assert_eq!(outcome.warnings(), warnings, "{input}");
+            let entry = &json(outcome.lock())["nodes"]["t"];
+            let mut original = serde_json::json!({"type": kind, "url": url});
+            for (key, value) in attrs.as_object().unwrap() {
+                original[key] = value.clone();
+            }
+            assert_eq!(entry["original"], original, "{input}");
+            let mut locked = original.clone();
+            if kind == "tarball" && locked.get("lastModified").is_none() {
+                locked["lastModified"] = TIME.into();
+            }
+            locked["narHash"] = hash.clone().into();
+            assert_eq!(entry["locked"], locked, "{input}");
+            // The entry is kept without a download.
+            let kept = FlakeLocker::new(&flake, Some(outcome.lock()))
+                .resolve(|request| Fake::default().send(request))
+                .unwrap();
+            assert_eq!(kept.lock(), outcome.lock());
+            assert!(kept.warnings().is_empty());
+
+            let digest: [u8; 32] = Sha256::digest(outcome.lock()).into();
+            let fetched =
+                FetchedSources::fetch_with(outcome.lock(), digest, &Disabled, |request| {
+                    fake.send(request)
+                })
+                .unwrap_or_else(|err| panic!("{input}: {err}"));
+            assert!(fetched.unavailable().is_empty(), "{input}");
+            let archives = fetched.archives().unwrap();
+            let archives = archives.iter().map(|(k, v)| (k.clone(), &**v)).collect();
+            let root = [("flake.nix".to_owned(), flake.clone())].into();
+            let root_digest = crate::LockedFlakeBundle::digest(&root).unwrap();
+            FlakeSources::verify(outcome.lock(), digest, &archives)
+                .unwrap()
+                .check_declarations(&root, root_digest)
+                .unwrap_or_else(|err| panic!("{input}: {err}"));
+        }
+        // Every pin is checked, whatever else the input has.
+        let wrong = sri(b"other");
+        let wrong_url = wrong.replace('+', "%2B").replace('=', "%3D");
+        let pinned = format!("{base}?narHash={wrong_url}");
+        for input in [
+            format!("url = \"{pinned}\";"),
+            format!("url = \"{pinned}&rev={REV_A}&name=x\";"),
+            format!("type = \"{kind}\"; url = \"{pinned}\";"),
+            format!("type = \"{kind}\"; url = \"{base}?%6earHash={wrong_url}\";"),
+            format!("type = \"{kind}\"; url = \"{pinned}\"; narHash = \"{hash}\";"),
+            format!(
+                "type = \"{kind}\"; url = \"{base}?narHash={encoded}\"; narHash = \"{wrong}\";"
+            ),
+        ] {
+            let bytes = if kind == "tarball" {
+                archive.clone()
+            } else {
+                b"x\n".to_vec()
+            };
+            let flake =
+                format!("{{ inputs.t = {{ {input} flake = false; }}; outputs = _: {{ }}; }}");
+            let mut fake = Fake::default();
+            for url in [
+                base.to_owned(),
+                pinned.clone(),
+                format!("{base}?%6earHash={wrong_url}"),
+                format!("{base}?narHash={encoded}"),
+            ] {
+                fake.bodies.insert(url, bytes.clone());
+            }
+            // Also if the lock has an entry for it.
+            let original = declare::inputs(&flake, "").unwrap()["t"]
+                .reference
+                .clone()
+                .unwrap();
+            let old = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"t": "t"}},
+                "t": {"flake": false, "original": original,
+                    "locked": {"type": kind, "url": original["url"], "narHash": hash}}}})
+            .to_string();
+            for old in [None, Some(&*old)] {
+                let err = FlakeLocker::new(&flake, old)
+                    .resolve(|request| fake.send(request))
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("mismatch"), "{input}: {err}");
+            }
+        }
+        let flake = format!(
+            "{{ inputs.t = {{ url = \"{base}?rev={REV_A}\"; rev = \"{REV_B}\"; flake = false; }}; outputs = _: {{ }}; }}"
+        );
+        let err = FlakeLocker::new(&flake, None)
+            .resolve(|request| Fake::default().send(request))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'rev' differs"), "{err}");
+    }
+}
+
 // An input that a flake may never use must not stop its lock.
 #[test]
 fn a_download_with_unread_parameters_is_locked_with_a_warning() {
@@ -1439,9 +1658,19 @@ fn a_download_with_unread_parameters_is_locked_with_a_warning() {
         let flake = format!("{{ inputs.t = {{ {input} flake = false; }}; outputs = _: {{ }}; }}");
         FlakeLocker::new(&flake, old).resolve(|request| fake.send(request))
     };
-    for name in ["rev", "revCount", "lastModified", "name", "unpack", "url"] {
+    // Nix refuses these, except for a revision in capitals and one of zeros.
+    let (capitals, zero) = (REV_A.to_uppercase(), "0".repeat(40));
+    for (name, value) in [
+        ("rev", "1"),
+        ("rev", ""),
+        ("rev", "main"),
+        ("rev", &capitals),
+        ("rev", &zero),
+        ("revCount", "99999999999999999999"),
+        ("lastModified", "9223372036854775808"),
+    ] {
         for file in ["a.tar.gz", "data.json"] {
-            let url = format!("https://example.com/{file}?{name}=1&b=2");
+            let url = format!("https://example.com/{file}?{name}={value}&b=2");
             let mut fake = Fake::default();
             fake.bodies.insert(url.clone(), archive.clone());
             let input = format!("url = \"{url}\";");

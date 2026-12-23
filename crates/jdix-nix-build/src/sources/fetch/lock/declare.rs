@@ -17,6 +17,8 @@ pub(super) struct Declaration {
     pub reference: Option<Attrs>,
     /// The reference is a Git URL whose options the evaluator does not read.
     pub unread_options: bool,
+    /// The parameters in the URL of a download that the lock leaves out.
+    pub ignored: Vec<String>,
     /// An input path relative to the declaring flake. Empty for the flake
     /// itself.
     pub follows: Option<Vec<String>>,
@@ -335,19 +337,24 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         }
         declaration.reference = Some(relative);
     } else if let Some(url) = url {
-        let named_by = if attrs.contains_key("type") {
-            reference::NamedBy::TypedInput
-        } else {
-            reference::NamedBy::Input
+        let named_by = match attrs.get("type") {
+            Some(kind) => reference::NamedBy::TypedInput {
+                download: kind == "tarball" || kind == "file",
+            },
+            None => reference::NamedBy::Input,
         };
         let mut parsed = reference::parse_named(url, named_by)
             .map_err(|err| super::in_input(&[name.to_owned()], err))?;
         declaration.unread_options = !reference::plain_git_options(url);
+        let kind = parsed.get("type").and_then(|kind| kind.as_str());
+        if named_by == reference::NamedBy::Input && matches!(kind, Some("tarball" | "file")) {
+            declaration.ignored = reference::ignored_parameters(url);
+        }
         reference::check_null_device(name, url, &parsed, &attrs)?;
         // Attributes beside a URL refine it, as in `{ url = …; dir = …; }`.
         for (key, value) in attrs {
             // Neither of two pins may be dropped.
-            if key == "narHash"
+            if (key == "narHash" || key == "rev")
                 && parsed.get(&key).is_some_and(|given| {
                     *given != value
                         && !given
@@ -357,7 +364,7 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
                 })
             {
                 return Err(invalid(format!(
-                    "input '{name}': 'narHash' differs from the one in 'url'"
+                    "input '{name}': '{key}' differs from the one in 'url'"
                 )));
             }
             parsed.insert(key, value);

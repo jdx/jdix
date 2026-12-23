@@ -14,6 +14,7 @@ mod archives;
 #[cfg(feature = "verified-sources")]
 mod cached_path;
 mod declarations;
+mod download;
 mod fetch;
 mod file;
 mod git;

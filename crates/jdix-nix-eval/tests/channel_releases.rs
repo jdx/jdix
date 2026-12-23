@@ -699,3 +699,20 @@ fn omitted_locked_rev_omits_rev_and_short_rev_from_source_info() {
         );
     }
 }
+
+#[test]
+fn a_channel_url_can_pin_its_release() {
+    let hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let mut lock = lock(CHANNEL, RELEASE);
+    let pinned = flake(&format!("{CHANNEL}?narHash={}", hash.replace('=', "%3D")));
+    assert!(reconcile(&pinned, &lock.to_string()).is_err());
+    let original = &mut lock["nodes"]["source"]["original"];
+    original["narHash"] = json!(hash);
+    reconcile(&pinned, &lock.to_string()).unwrap();
+    assert!(reconcile(&flake(CHANNEL), &lock.to_string()).is_err());
+    // Both the declaration and its record differ from the release.
+    let other = hash.replace("AAAAAAA=", "AAAAAAE=");
+    lock["nodes"]["source"]["original"]["narHash"] = json!(other);
+    let pinned = flake(&format!("{CHANNEL}?narHash={}", other.replace('=', "%3D")));
+    assert!(reconcile(&pinned, &lock.to_string()).is_err());
+}

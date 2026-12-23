@@ -3,8 +3,8 @@
 //! The null device is the one local file accepted. It is always empty, so
 //! its contents are known without opening it.
 use super::fetch::hostname;
-use super::source::{component, github_owner, revision, sha256_sri};
-use super::{Error, Forge, Source, wire};
+use super::source::{commit, component, github_owner, revision, sha256_sri};
+use super::{Error, Forge, Source, download, wire};
 
 const GITHUB_PREFIX: &str = "https://github.com/";
 const RAW_GITHUB_PREFIX: &str = "https://raw.githubusercontent.com/";
@@ -18,13 +18,19 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     let original = node.original.as_ref().ok_or_else(unsupported)?;
     let locked = node.locked.as_ref().ok_or_else(unsupported)?;
     // A declaration may pin the file itself. Nix then records the pin in
-    // `original` too.
+    // `original` too. The other attributes are in both, and Nix locks no time of
+    // its own.
     let pin = original.get("narHash");
+    let named = ["rev", "revCount", "lastModified"]
+        .iter()
+        .filter(|key| original.contains_key(**key))
+        .count();
     if node.flake
-        || original.len() != 2 + usize::from(pin.is_some())
-        || locked.len() != 3
-        || original.get("type") != locked.get("type")
-        || original.get("url") != locked.get("url")
+        || original.len() != 2 + usize::from(pin.is_some()) + named
+        || locked.len() != 3 + named
+        || original
+            .iter()
+            .any(|(key, value)| key != "narHash" && locked.get(key) != Some(value))
     {
         return Err(unsupported());
     }
@@ -36,8 +42,14 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     };
     let url = text("url")?;
     if NULL_DEVICE.contains(&url) {
+        if named > 0 {
+            return Err(unsupported());
+        }
         if text("narHash")? != EMPTY_FILE_NAR
-            || pin.is_some_and(|hash| !hash.as_str().is_some_and(is_empty_file))
+            || pin.is_some_and(|hash| !{
+                hash.as_str()
+                    .is_some_and(|hash| download::same_hash(hash, EMPTY_FILE_NAR))
+            })
         {
             return Err(Error::InvalidSource(id.into()));
         }
@@ -54,29 +66,42 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
             submodules: false,
         });
     }
-    if pin.is_some() {
-        return Err(unsupported());
-    }
-    if !valid_url(url) {
-        return Err(unsupported());
-    }
     let (forge, owner, repo_path) = match github_commit(url) {
         Some((owner, path)) => (Forge::GithubFile, owner, path),
         None => (Forge::File, "", url),
     };
     let hash = text("narHash")?;
-    if !sha256_sri(hash) {
+    if !sha256_sri(hash)
+        || pin.is_some_and(|pin| {
+            !pin.as_str()
+                .is_some_and(|pin| download::same_hash(pin, hash))
+        })
+    {
         return Err(Error::InvalidSource(id.into()));
+    }
+    if !valid_url(url, hash) {
+        return Err(unsupported());
+    }
+    let number = |key| {
+        let value = locked.get(key);
+        value
+            .map(|v| v.as_u64().filter(|n| i64::try_from(*n).is_ok()))
+            .map(|n| n.ok_or_else(unsupported))
+            .transpose()
+    };
+    let rev = locked.get("rev").map(|_| text("rev")).transpose()?;
+    if rev.is_some_and(|rev| !commit(rev)) {
+        return Err(unsupported());
     }
     Ok(Source {
         forge,
         host: None,
         owner: owner.into(),
         repo: repo_path.into(),
-        rev: String::new(),
+        rev: rev.unwrap_or_default().into(),
         nar_hash: hash.into(),
-        last_modified: None,
-        rev_count: None,
+        last_modified: number("lastModified")?,
+        rev_count: number("revCount")?,
         dir: None,
         submodules: false,
     })
@@ -149,18 +174,6 @@ pub(super) fn null_device_matches(
         && recorded("narHash") == pin.as_deref()
 }
 
-// `original` has a pin as it was declared, so compare its digest.
-#[cfg(feature = "verified-sources")]
-fn is_empty_file(pin: &str) -> bool {
-    jdix_store::source::canonical_nar_hash(pin).as_deref() == Some(EMPTY_FILE_NAR)
-}
-
-// Nothing decodes a hash without that feature, so accept only the usual text.
-#[cfg(not(feature = "verified-sources"))]
-fn is_empty_file(pin: &str) -> bool {
-    pin == EMPTY_FILE_NAR
-}
-
 pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
     let text = |key: &str| original.get(key).and_then(|v| v.as_str());
     text("type") == Some("file") && text("url").is_some_and(|url| NULL_DEVICE.contains(&url))
@@ -213,7 +226,7 @@ fn github_commit(url: &str) -> Option<(&str, &str)> {
 }
 
 // HTTPS with no port, credentials or fragment.
-fn valid_url(url: &str) -> bool {
+fn valid_url(url: &str, hash: &str) -> bool {
     let (locator, query) = match url.split_once('?') {
         Some((locator, query)) => (locator, Some(query)),
         None => (url, None),
@@ -223,14 +236,21 @@ fn valid_url(url: &str) -> bool {
             .strip_prefix("https://")
             .and_then(|locator| locator.split_once('/'))
             .is_some_and(|(host, path)| hostname(host) && valid_path(path))
-        && query.is_none_or(valid_query)
+        && query.is_none_or(|query| ordered(query) && download::sent_query(query, hash))
 }
 
-// A query as Nix locks it: every option has a value, and the names are unique
-// and in byte order. Values Nix would encode are left out. So are the options
-// that it reads itself instead of sending them, and those that may hold a
-// secret.
-fn valid_query(query: &str) -> bool {
+// Nix locks the names of a query in byte order.
+fn ordered(query: &str) -> bool {
+    query
+        .split('&')
+        .map(|option| option.split('=').next())
+        .is_sorted()
+}
+
+/// An option that Nix sends and locks as it is written. Values Nix would encode
+/// are left out. So are the options that it reads itself instead of sending them,
+/// and those that may hold a secret.
+pub(super) fn valid_option(name: &str, value: &str) -> bool {
     const NIX: [&str; 8] = [
         "dir",
         "lastModified",
@@ -250,23 +270,16 @@ fn valid_query(query: &str) -> bool {
         "sig",
         "token",
     ];
-    let mut last = "";
-    query.split('&').all(|option| {
-        let Some((name, value)) = option.split_once('=') else {
-            return false;
-        };
-        let lower = name.to_ascii_lowercase();
-        // The empty start also refuses an empty name.
-        std::mem::replace(&mut last, name) < name
-            && !NIX.contains(&name)
-            && !SECRET.iter().any(|secret| lower.contains(secret))
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~:@/".contains(&b))
-    })
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && !NIX.contains(&name)
+        && !SECRET.iter().any(|secret| lower.contains(secret))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:@/".contains(&b))
 }
 
 // The characters Nix locks unchanged. It rewrites the others, such as `+` to

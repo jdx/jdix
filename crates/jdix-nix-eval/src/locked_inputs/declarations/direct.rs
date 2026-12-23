@@ -2,7 +2,7 @@ use super::{
     Error, Expr, Fields, Forge, github_archive_ref, github_ref, gitlab_ref, literal, revision,
     take_dir, unsupported, value, wire,
 };
-use crate::locked_inputs::file::percent_decoded;
+use crate::locked_inputs::download;
 use std::borrow::Cow;
 
 pub(super) fn direct_matches(
@@ -37,6 +37,10 @@ pub(super) fn direct_matches(
         if declaration.contains_key("type") {
             return typed_url_matches(declaration, original);
         }
+        let kind = original.get("type").and_then(|v| v.as_str());
+        if let Some(kind @ ("tarball" | "file")) = kind {
+            return download_matches(declaration, declared_flake, kind, url, original);
+        }
         if declaration
             .keys()
             .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
@@ -44,38 +48,11 @@ pub(super) fn direct_matches(
             return Err(unsupported("unsupported direct input option"));
         }
         let declared = &*forge_url(literal(declaration, "url")?);
-        // Nix records an archive without the prefix that names its type.
-        let kind = original.get("type").and_then(|v| v.as_str());
-        let named = declared
-            .strip_prefix("tarball+")
-            .filter(|_| kind == Some("tarball"));
-        let declared = named.unwrap_or(declared);
-        // Read an equal FlakeHub range in the lock's own spelling.
-        let same_range = super::super::archives::same_range(declared, url);
-        let declared = if same_range { url } else { declared };
-        // Nix does not record the empty parts of a download's query.
-        let download = matches!(
-            original.get("type").and_then(|v| v.as_str()),
-            Some("tarball" | "file")
-        );
-        let recorded = if download && declared != url {
-            without_empty_parts(declared)
-        } else {
-            None
-        };
-        let declared = recorded.as_deref().unwrap_or(declared);
-        if original.get("type").and_then(|v| v.as_str()) == Some("file") {
-            return Ok(declared.strip_prefix("file+") == Some(url)
-                || (declared == url && !declared_flake && !names_archive(url)));
-        }
-        if original.get("type").and_then(|v| v.as_str()) == Some("tarball") {
-            return Ok(declared == url && (named.is_some() || declared_flake || names_archive(url)));
-        }
-        if original.get("type").and_then(|v| v.as_str()) == Some("git") {
+        if kind == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));
         }
         // `flake:nixpkgs` is the full spelling of `nixpkgs`.
-        if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
+        if kind == Some("indirect") {
             return Ok(declared.strip_prefix("flake:").unwrap_or(declared) == url);
         }
         return Ok(declared == url
@@ -86,21 +63,65 @@ pub(super) fn direct_matches(
     fields_match(declaration, original)
 }
 
-// A URL without the empty parts of its query, among them an empty `dir`. None if
-// it has no query, or names `dir` twice: no such URL can be locked.
-fn without_empty_parts(url: &str) -> Option<String> {
-    let (base, query) = url.split_once('?')?;
-    let directory = |name: &str| percent_decoded(name).as_deref() == Some("dir");
-    let name = |part: &str| part.split('=').next().is_some_and(directory);
-    if query.split('&').filter(|part| name(part)).count() > 1 {
-        return None;
+// Compare a plain URL of a tarball or a file with the lock. Nix records it
+// without the prefix that names its type.
+fn download_matches(
+    declaration: &Fields,
+    declared_flake: bool,
+    kind: &str,
+    url: &str,
+    original: &wire::Attrs,
+) -> Result<bool, Error> {
+    let beside = attributes(declaration, &["url", "flake", "inputs"])?;
+    let declared = literal(declaration, "url")?;
+    let prefixed = declared
+        .strip_prefix(kind)
+        .and_then(|rest| rest.strip_prefix('+'));
+    let named = match (kind, prefixed) {
+        (_, Some(_)) => true,
+        ("file", None) => !declared_flake && !names_archive(declared),
+        _ => declared_flake || names_archive(declared),
+    };
+    let declared = prefixed.unwrap_or(declared);
+    let Some((address, mut attrs)) = download::recorded(declared).filter(|_| named) else {
+        return Ok(false);
+    };
+    for (key, value) in beside {
+        // Neither of two pins may be dropped.
+        if matches!(key.as_str(), "narHash" | "rev")
+            && let Some(text) = attrs.get(&key).and_then(|v| v.as_str())
+            && !value
+                .as_str()
+                .is_some_and(|value| value == text || download::same_hash(value, text))
+        {
+            return Ok(false);
+        }
+        attrs.insert(key, value);
     }
-    let empty = |part: &str| part.is_empty() || part.strip_suffix('=').is_some_and(directory);
-    let parts: Vec<_> = query.split('&').filter(|part| !empty(part)).collect();
-    Some(match parts.as_slice() {
-        [] => base.to_owned(),
-        parts => format!("{base}?{}", parts.join("&")),
-    })
+    // Read an equal FlakeHub range in the lock's own spelling.
+    Ok(
+        (address == url || super::super::archives::same_range(&address, url))
+            && download::attributes_match(&attrs, original),
+    )
+}
+
+// The pins and the directory that a declaration has beside its URL. Nix leaves
+// an empty directory out.
+fn attributes(declaration: &Fields, others: &[&str]) -> Result<wire::Attrs, Error> {
+    let mut attrs = wire::Attrs::new();
+    for (key, binding) in declaration {
+        if others.contains(&key.as_str()) {
+            continue;
+        }
+        let attribute = match (key.as_str(), value(binding)?) {
+            ("dir", Expr::String(text)) if text.is_empty() => continue,
+            ("narHash" | "rev" | "dir", Expr::String(text)) => text.to_string().into(),
+            ("revCount" | "lastModified", Expr::Int(number)) => (*number).into(),
+            _ => return Err(unsupported("unsupported direct input option")),
+        };
+        attrs.insert(key.clone(), attribute);
+    }
+    Ok(attrs)
 }
 
 // The caller checked that this flake is the one recorded as the parent.
@@ -205,20 +226,30 @@ pub(super) fn forge_url(url: &str) -> Cow<'_, str> {
 // alone, whose scheme and extension choose the type. So compare both with the
 // original as they are, without a `file+` or `tarball+` prefix.
 fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
-    if declaration
-        .keys()
-        .any(|k| !matches!(k.as_str(), "type" | "url" | "flake" | "inputs"))
-        || !matches!(literal(declaration, "type")?, "file" | "tarball")
-    {
+    let kind = literal(declaration, "type")?;
+    if !matches!(kind, "file" | "tarball") {
         return Err(unsupported("unsupported direct input option"));
     }
-    for key in ["type", "url"] {
-        let recorded = original.get(key).and_then(|v| v.as_str());
-        if recorded != Some(literal(declaration, key)?) {
-            return Ok(false);
-        }
+    let mut attrs = attributes(declaration, &["type", "url", "flake", "inputs"])?;
+    let declared = literal(declaration, "url")?;
+    let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
+    if recorded("type") != Some(kind) {
+        return Ok(false);
     }
-    Ok(original.len() == 2)
+    if recorded("url") == Some(declared) {
+        return Ok(download::attributes_match(&attrs, original));
+    }
+    // An older jdix recorded a hash in the URL as an attribute here too.
+    let Some((url, hash)) = download::without_hash(declared) else {
+        return Ok(false);
+    };
+    if let Some(other) = attrs.get("narHash").and_then(|v| v.as_str())
+        && !download::same_hash(other, &hash)
+    {
+        return Ok(false);
+    }
+    attrs.entry("narHash".into()).or_insert(hash.into());
+    Ok(recorded("url") == Some(&url) && download::attributes_match(&attrs, original))
 }
 
 // direct_urls already validated the original against the resolved source.
