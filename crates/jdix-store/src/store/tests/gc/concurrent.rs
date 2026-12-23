@@ -184,6 +184,8 @@ fn it_matches_a_sequential_install_whatever_order_archives_arrive_in() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_batch_shares_one_flush_and_reports_only_durable_objects() {
+    // One batch, unless this process may only open few files.
+    let batch = StagingShare::new(&AtomicUsize::new(0)).batch();
     for len in [3, 12] {
         let chain = Chain::new(len);
         let (_temp, store, registry) = setup();
@@ -193,11 +195,14 @@ fn a_batch_shares_one_flush_and_reports_only_durable_objects() {
         DEVICE_FLUSHES.with(|n| n.set(0));
         SYNC_LOG.with(|log| log.borrow_mut().clear());
         drop(chain.install(&registry).unwrap());
-        assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+        assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), len.div_ceil(batch));
         // The trees, then every rename, dependencies first, then one sync.
-        let mut expected = vec!["sync".to_owned()];
-        expected.extend((0..len).rev().map(|i| format!("rename {}", name(i))));
-        expected.push("sync".to_owned());
+        let mut expected = Vec::new();
+        for objects in (0..len).rev().collect::<Vec<_>>().chunks(batch) {
+            expected.push("sync".to_owned());
+            expected.extend(objects.iter().map(|&i| format!("rename {}", name(i))));
+            expected.push("sync".to_owned());
+        }
         assert_eq!(SYNC_LOG.with(|log| log.take()), expected);
     }
 }
@@ -610,4 +615,44 @@ fn proofs_before_a_failed_report_are_made_durable() {
         .unwrap();
     assert!(error.to_string().contains("conflicting record"), "{error}");
     assert_eq!(events, [path(3), path(2), "reported".to_owned()]);
+}
+
+#[test]
+fn an_alias_published_during_the_downloads_stops_only_its_object() {
+    let chain = Chain::new(4);
+    let (_temp, store, registry) = setup();
+    let alias = format!("{}-alias", name(1).split_once('-').unwrap().0);
+    assert!(
+        registry
+            .install_concurrent(chain.client(), &path(0), 8, |key| {
+                if chain.archive(key) == Some(3) {
+                    fs::write(store.join(&alias), "")?;
+                }
+                chain.fetch(key)
+            })
+            .is_err()
+    );
+    assert_eq!(chain.installed(&store), [2, 3]);
+    assert_eq!(proofs(&store).len(), 2);
+}
+
+#[test]
+fn a_refused_batch_still_records_what_was_reused() {
+    let chain = Chain::new(2);
+    let (_temp, store, registry) = setup();
+    chain
+        .client()
+        .install(&path(1), &store, |key| chain.fetch(key))
+        .unwrap();
+    let wrong = conflicting(0);
+    let claimed = Mutex::new(None);
+    let result = registry.install_concurrent(chain.client(), &path(0), 8, |key| {
+        if chain.archive(key) == Some(0) {
+            *claimed.lock().unwrap() = Some(registry.lease(&wrong).unwrap());
+        }
+        chain.fetch(key)
+    });
+    assert!(result.is_err());
+    assert_eq!(chain.installed(&store), [1]);
+    assert_eq!(proofs(&store).len(), 1);
 }

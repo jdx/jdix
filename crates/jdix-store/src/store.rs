@@ -977,7 +977,7 @@ impl Client {
                 task.advance(1);
             }
         }
-        flush_staged_batch(
+        let flushed: Result<(), E> = flush_staged_batch(
             &mut staged_batch,
             &store_dir,
             &install_ctx,
@@ -985,9 +985,13 @@ impl Client {
             &mut unsynced,
             &mut verified,
             &mut check,
-        )?;
+        );
         staged_paths.clear();
-        settle_unsynced(&mut unsynced, &store_dir, &install_ctx, &mut check)?;
+        // A refused batch does not concern the objects still waiting. After a
+        // failed sync none are.
+        let settled = settle_unsynced(&mut unsynced, &store_dir, &install_ctx, &mut check);
+        flushed?;
+        settled?;
         task.finish();
         let installed = objects
             .into_iter()
@@ -1238,8 +1242,7 @@ fn flush_staged_batch<'a, E: From<Error>>(
     let mut synced_before = true;
     while !batch.as_slice().is_empty() {
         let objects: Vec<_> = batch.as_slice().iter().map(|entry| entry.0).collect();
-        let names = objects.iter().map(|o| &o.store_path[PREFIX.len()..]);
-        let lock = crate::gc::lock_publication(ctx.store, names).map_err(store_error)?;
+        let lock = crate::gc::lock_registry(ctx.store).map_err(store_error)?;
         let Some(lock) = lock else {
             // Without a registry nothing serializes publications.
             let Some((object, path, links, staged)) = batch.next() else {
@@ -1340,11 +1343,16 @@ fn publish_locked<'a, 'l>(
     // The lock keeps every other claim on these names out until it is
     // released, so one check covers the batch. Only after a failure look for
     // the first object it concerns.
+    let mut admit = |objects: &[&Object]| {
+        let names = objects.iter().map(|o| &o.store_path[PREFIX.len()..]);
+        crate::gc::missing_names(ctx.store, names)?;
+        check(InstallEvent::Publishing(objects))
+    };
     let mut admitted = objects.len();
     let mut stopped = Ok(None);
-    if let Err(source) = check(InstallEvent::Publishing(objects)) {
+    if let Err(source) = admit(objects) {
         let refused = objects.iter().enumerate().find_map(|(index, object)| {
-            let refusal = check(InstallEvent::Publishing(&[object])).err()?;
+            let refusal = admit(&[object]).err()?;
             Some((index, object.store_path.clone(), refusal))
         });
         // Trust none of them if each passes by itself.
@@ -1649,14 +1657,13 @@ fn install_plan_concurrent<'a, R: Read, E: From<Error>>(
     if result.is_err() {
         // What is left holds only verified objects that precede the failed
         // one. Its failure is the one to report.
-        let _ = commit.flush_batch::<E>().and_then(|()| {
-            settle_unsynced(
-                commit.unsynced,
-                commit.store_dir,
-                commit.ctx,
-                &mut *commit.check,
-            )
-        });
+        let _ = commit.flush_batch::<E>();
+        let _ = settle_unsynced::<E>(
+            commit.unsynced,
+            commit.store_dir,
+            commit.ctx,
+            &mut *commit.check,
+        );
     }
     result
 }
@@ -2165,7 +2172,7 @@ fn publish_staged(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
-    let publication = crate::gc::lock_publication(links.store, [basename])?;
+    let publication = crate::gc::lock_publication(links.store, basename)?;
     admit()?;
     if !rename_staged(&mut staged, path, links)? {
         drop(publication);
