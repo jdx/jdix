@@ -225,8 +225,11 @@ Grants belong to the project root: the Git worktree around the flake, else the f
 own directory. A `path:` flake in a subdirectory of a worktree uses the worktree's root
 too, so its hook grant names that subdirectory (`hook:sub#…`). jdix 1.3 and earlier
 recorded such a flake's hook and cache grants under the subdirectory itself. Those
-still count, with the same pins, once either place has the `project` grant. `jdix trust
---show`, `--revoke` and `--untrust` include them when given the flake's directory.
+still count, with the same pins, once either place has the `project` grant, until the
+hook or the caches are approved again. `jdix trust --show`, `--revoke` and `--untrust`
+include them when given the flake's directory. Given only the Git root, `--untrust` and a
+bare `--revoke hook` or `--revoke nix-config` leave them: they apply again when the root is
+trusted again, or at once if the subdirectory has its own `project` grant.
 
 ### Sandboxing
 

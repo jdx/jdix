@@ -3102,25 +3102,25 @@ fn the_printed_hook_grant_works_for_a_path_flake_in_a_worktree() {
     }
 }
 
-/// `y` at the prompt records the grant that the printed command does.
+/// `script` from util-linux, which gives a command a terminal.
 #[cfg(target_os = "linux")]
-#[test]
-fn an_answered_hook_prompt_records_the_grant_at_the_git_root() {
+fn script() -> Option<&'static str> {
+    ["/usr/bin/script", "/bin/script"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+}
+
+/// [env_hook] on a terminal, with `y` typed at its prompt.
+#[cfg(target_os = "linux")]
+fn env_hook_answering_yes(fx: &Fixture) {
     use std::io::Write;
-    // From util-linux; gives jdix a terminal.
-    if !Path::new("/usr/bin/script").is_file() {
-        return;
-    }
-    let fx = Fixture::new();
-    keep_dev_shell(&fx, Some("echo hook-ran"));
-    git_in(&fx, &fx.base, &["init", "-q"]);
     let run = format!(
         "{} env --hook {}",
         env!("CARGO_BIN_EXE_jdix"),
         fx.flake_url()
     );
     let mut child = fx
-        .command("/usr/bin/script")
+        .command(script().unwrap())
         .args(["-qec", &run, "/dev/null"])
         .env("TERM", "dumb")
         .stdin(std::process::Stdio::piped())
@@ -3131,6 +3131,20 @@ fn an_answered_hook_prompt_records_the_grant_at_the_git_root() {
     child.stdin.take().unwrap().write_all(b"y\n").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+}
+
+/// `y` at the prompt records the grant that the printed command does.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answered_hook_prompt_records_the_grant_at_the_git_root() {
+    if script().is_none() {
+        eprintln!("skipped: no script(1)");
+        return;
+    }
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, Some("echo hook-ran"));
+    git_in(&fx, &fx.base, &["init", "-q"]);
+    env_hook_answering_yes(&fx);
     let recorded = trust_store(&fx).load(&fx.base).unwrap();
     assert_eq!(
         recorded.grants().collect::<Vec<_>>(),
@@ -3140,6 +3154,71 @@ fn an_answered_hook_prompt_records_the_grant_at_the_git_root() {
 
     assert_success(&fx.jdix().arg("trust").output().unwrap());
     assert_success(&env_hook(&fx));
+}
+
+/// Approving a hook again, by either way, also replaces the pin that jdix
+/// 1.3 or earlier recorded, and no other attribute's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_hook_grant_replaces_one_recorded_under_the_flake() {
+    use jdix_trust::Grant;
+    for prompt in [true, false] {
+        if prompt && script().is_none() {
+            eprintln!("skipped the prompt: no script(1)");
+            continue;
+        }
+        let fx = Fixture::new();
+        keep_dev_shell(&fx, Some("echo hook-ran"));
+        git_in(&fx, &fx.base, &["init", "-q"]);
+        let store = trust_store(&fx);
+        let sha256 = "0".repeat(64);
+        let other = Grant::hook(".", "devShells.x.other", &sha256).unwrap();
+        for grant in [
+            Grant::Project,
+            hook_grant(".", "echo former"),
+            other.clone(),
+        ] {
+            store.allow(&fx.flake, grant, "test").unwrap();
+        }
+        if prompt {
+            env_hook_answering_yes(&fx);
+        } else {
+            let grant = hook_grant("flake", "echo hook-ran").to_string();
+            let args = ["trust", "--allow", &grant];
+            assert_success(&fx.jdix().args(args).output().unwrap());
+        }
+        let left = store.load(&fx.flake).unwrap();
+        assert_eq!(
+            left.grants().collect::<Vec<_>>(),
+            [&Grant::Project, &other],
+            "prompt: {prompt}"
+        );
+    }
+}
+
+/// `--revoke hook:<flake>#...` names a flake of this project: not one in a
+/// Git repository of its own below it, and with `.` only the one at the root.
+#[cfg(target_os = "linux")]
+#[test]
+fn revoking_a_hook_leaves_other_projects_alone() {
+    let fx = Fixture::new();
+    git_in(&fx, &fx.base, &["init", "-q"]);
+    let store = trust_store(&fx);
+    let grant = hook_grant(".", "echo hi");
+    store.allow(&fx.flake, grant.clone(), "test").unwrap();
+    let base = fx.base.display().to_string();
+    let revoke = |flake: &str, path: &str| {
+        let arg = format!("hook:{flake}#devShells.{}.default", system());
+        let args = ["trust", "--revoke", &arg, path];
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    assert!(revoke(".", ".").starts_with("revoked 0 "));
+    git_in(&fx, &fx.flake, &["init", "-q"]);
+    assert!(revoke("flake", &base).starts_with("revoked 0 "));
+    fs::remove_dir_all(fx.flake.join(".git")).unwrap();
+    assert!(revoke("flake", &base).starts_with("revoked 1 "));
 }
 
 /// jdix 1.3 and earlier recorded a `path:` flake's hook under the flake's
@@ -3165,10 +3244,13 @@ fn hook_grants_recorded_under_a_nested_path_flake_still_work() {
     assert_success(&out);
     let shown = stdout(&out);
     assert!(shown.starts_with(&format!("{}\n", fx.base.display())));
+    // Shown as in force, by the name that `--revoke` takes.
+    let name = hook_grant("flake", "echo hook-ran");
     assert!(
-        shown.contains(&format!("\n{}\n", fx.flake.display())) && shown.contains(&old.to_string()),
+        shown.contains(&format!("\n{}\n  {name}", fx.flake.display())),
         "{shown}"
     );
+    assert!(!shown.contains("not trusted"), "{shown}");
 
     // Trusted only there, before the Git repository existed.
     let base = fx.base.display().to_string();
@@ -3197,7 +3279,7 @@ fn hook_grants_recorded_under_a_nested_path_flake_still_work() {
         trust.current_dir(&inner).arg("trust").args(args);
         let out = trust.output().unwrap();
         assert_success(&out);
-        assert!(!stdout(&out).contains(&old.to_string()), "{args:?}");
+        assert!(!stdout(&out).contains("hook:"), "{args:?}");
         assert_eq!(store.show(&fx.flake).unwrap(), kept, "{args:?}");
     }
     fs::remove_dir_all(&inner).unwrap();
@@ -3227,16 +3309,14 @@ fn flake_cache_grants_work_for_a_path_flake_in_a_worktree() {
     let fx = Fixture::new();
     other_cache_in_nix_config(&fx);
     git_in(&fx, &fx.base, &["init", "-q"]);
-    let url = format!("{}#hello", fx.flake_url());
-    // Each root is its own store, so nothing is there from another build.
-    let build = |root: &str| {
-        fx.shim()
-            .env("JDIX_ROOT", fx.base.join(root))
-            .args(["build", &url, "--no-link", "--offline"])
-            .output()
-            .unwrap()
+    let url = format!("{}#number", fx.flake_url());
+    let granted = || {
+        let out = fx.shim().args(["eval", &url]).output().unwrap();
+        assert_success(&out);
+        !stderr(&out)
+            .contains("ignoring untrusted flake configuration setting 'extra-substituters'")
     };
-    assert_eq!(build("first").status.code(), Some(1));
+    assert!(!granted());
     let show = ["trust", "--show", "nix-config"];
     let out = fx.jdix().args(show).output().unwrap();
     assert_success(&out);
@@ -3248,15 +3328,19 @@ fn flake_cache_grants_work_for_a_path_flake_in_a_worktree() {
     run_printed(&fx, &format!("jdix trust && jdix trust --allow {current}"));
     let store = trust_store(&fx);
     let recorded = store.load(&fx.base).unwrap();
-    assert_success(&build("first"));
+    assert!(granted());
 
     let caches = recorded
         .grants()
         .find(|grant| matches!(grant, jdix_trust::Grant::NixConfig(_)))
         .unwrap();
+    // Granting them again replaces the older grant.
+    store.allow(&fx.flake, caches.clone(), "test").unwrap();
+    run_printed(&fx, &format!("jdix trust --allow {current}"));
+    assert_eq!(store.load(&fx.flake).unwrap().grants().count(), 0);
     let args = ["trust", "--revoke", "nix-config"];
     assert_success(&fx.jdix().args(args).output().unwrap());
-    assert_eq!(build("second").status.code(), Some(1));
+    assert!(!granted());
     store.allow(&fx.flake, caches.clone(), "test").unwrap();
-    assert_success(&build("second"));
+    assert!(granted());
 }

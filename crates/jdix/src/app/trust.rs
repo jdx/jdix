@@ -106,8 +106,8 @@ fn reorders(c: char) -> bool {
 }
 
 /// Record a grant the user just agreed to, saying when it cannot apply yet.
-fn record(store: &TrustStore, root: &Path, grant: Grant, project: bool) -> Result<()> {
-    store.allow(root, grant, VIA).map_err(fail)?;
+fn record(store: &TrustStore, root: &Path, dir: &Path, grant: Grant, project: bool) -> Result<()> {
+    approve(store, root, dir, grant)?;
     if !project {
         eprintln!(
             "recorded; it applies on later runs once the project is trusted: jdix trust {}",
@@ -171,6 +171,47 @@ fn granted_below(
     Ok(trusted && below.grants().any(matches))
 }
 
+/// Where jdix 1.3 or earlier recorded the hook grant of a `path:` flake
+/// named `flake` below `root`. None for the flake at the root, and for one
+/// in a Git repository of its own, whose grants are not this project's.
+fn older_place(root: &Path, flake: &str) -> Option<PathBuf> {
+    if flake == "." {
+        return None;
+    }
+    let dir = root.join(flake);
+    match source::project_root(&dir) {
+        Ok(owner) if owner != root => None,
+        // Also a directory that is gone: its grants would apply again if it
+        // came back.
+        _ => Some(dir),
+    }
+}
+
+/// Record `grant` at `root`, and remove the grant it replaces from where
+/// [granted_below] would still find it. `dir` is the flake's directory, which
+/// can be the root. Returns false if `grant` was already recorded.
+fn approve(store: &TrustStore, root: &Path, dir: &Path, grant: Grant) -> Result<bool> {
+    let replaced = match &grant {
+        Grant::Hook {
+            flake, attribute, ..
+        } => older_place(root, flake).map(|dir| {
+            let revoke = Revoke::Hook {
+                flake: ".".into(),
+                attribute: attribute.clone(),
+                sha256: None,
+            };
+            (dir, revoke)
+        }),
+        Grant::NixConfig(_) if dir != root => Some((dir.to_owned(), Revoke::AllNixConfig)),
+        _ => None,
+    };
+    let added = store.allow(root, grant, VIA).map_err(fail)?;
+    if let Some((dir, revoke)) = replaced {
+        store.revoke(&dir, &revoke).map_err(fail)?;
+    }
+    Ok(added)
+}
+
 /// Whether the project's grants cover `requested`. On a terminal, ask,
 /// and `y` records a grant pinned to exactly this set. `dir` is the project
 /// root, or the directory of a `path:` flake in it. `what` names who asks,
@@ -208,7 +249,7 @@ pub fn caches_allowed(dir: &Path, what: &str, requested: &NixConfig) -> Result<b
         return Ok(false);
     }
     let grant = Grant::NixConfig(requested.clone());
-    record(&store, root, grant, grants.project().is_some())?;
+    record(&store, root, dir, grant, grants.project().is_some())?;
     Ok(true)
 }
 
@@ -320,7 +361,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
             .confirm_trust("Allow it for this project?", false)?
             .is_yes()
         {
-            record(store, &root, grant, grants.project().is_some())?;
+            record(store, &root, &dir, grant, grants.project().is_some())?;
             return Ok(true);
         }
     }
@@ -434,27 +475,30 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         return Ok(());
     }
     if !changes && !show {
-        return allow(&store, &root, Grant::Project);
+        return allow(&store, &root, &root, Grant::Project);
     }
     for arg in &cmd.revoke {
         let revoke = Revoke::parse(arg).map_err(fail)?;
         let mut removed = store.revoke(&root, &revoke).map_err(fail)?;
-        if let Some(dir) = below {
-            removed += store.revoke(dir, &revoke).map_err(fail)?;
-        }
-        if let Revoke::Hook {
-            flake,
-            attribute,
-            sha256,
-        } = revoke
-            && flake != "."
-        {
-            let revoke = Revoke::Hook {
-                flake: ".".into(),
+        // A hook is named by its flake's place below the root, wherever the
+        // command runs.
+        let older = match revoke {
+            Revoke::Hook {
+                flake,
                 attribute,
                 sha256,
-            };
-            removed += store.revoke(&root.join(flake), &revoke).map_err(fail)?;
+            } => older_place(&root, &flake).map(|dir| {
+                let revoke = Revoke::Hook {
+                    flake: ".".into(),
+                    attribute,
+                    sha256,
+                };
+                (dir, revoke)
+            }),
+            revoke => below.map(|dir| (dir.to_owned(), revoke)),
+        };
+        if let Some((dir, revoke)) = older {
+            removed += store.revoke(&dir, &revoke).map_err(fail)?;
         }
         println!("revoked {removed} grant(s) matching {arg}");
     }
@@ -487,14 +531,14 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
                 }
             },
         };
-        allow(&store, &root, grant)?;
+        allow(&store, &root, below.unwrap_or(&root), grant)?;
     }
     if show {
-        list(&store, &root)?;
+        list(&store, &root, &root)?;
         if let Some(dir) = below
             && store.show(dir).map_err(fail)?.is_some()
         {
-            list(&store, dir)?;
+            list(&store, &root, dir)?;
         }
     }
     if let Some(kind) = kind {
@@ -505,9 +549,9 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     Ok(())
 }
 
-fn allow(store: &TrustStore, root: &Path, grant: Grant) -> Result<()> {
+fn allow(store: &TrustStore, root: &Path, dir: &Path, grant: Grant) -> Result<()> {
     let text = grant.to_string();
-    if store.allow(root, grant, VIA).map_err(fail)? {
+    if approve(store, root, dir, grant)? {
         println!("allowed {text} for {}", root.display());
     } else {
         println!("{text} was already allowed for {}", root.display());
@@ -515,20 +559,35 @@ fn allow(store: &TrustStore, root: &Path, grant: Grant) -> Result<()> {
     Ok(())
 }
 
-fn list(store: &TrustStore, root: &Path) -> Result<()> {
-    let Some(grants) = store.show(root).map_err(fail)? else {
-        println!("{} has no grants", root.display());
+/// Print the grants recorded under `dir`: the project's `root`, or a flake's
+/// directory below it (see [granted_below]), where trust in the root counts
+/// and hooks are shown by the name `--revoke` takes.
+fn list(store: &TrustStore, root: &Path, dir: &Path) -> Result<()> {
+    let Some(grants) = store.show(dir).map_err(fail)? else {
+        println!("{} has no grants", dir.display());
         return Ok(());
     };
-    println!("{}", root.display());
-    if grants.project().is_none() && !grants.entries().is_empty() {
+    println!("{}", dir.display());
+    let trusted = grants.project().is_some()
+        || dir != root && store.load(root).map_err(fail)?.project().is_some();
+    if !trusted && !grants.entries().is_empty() {
         println!("  (not trusted: these grants apply once 'project' is allowed)");
     }
     for entry in grants.entries() {
-        let what = entry.grant().map_or_else(
-            || format!("{} (unknown to jdix)", entry.kind()),
-            Grant::to_string,
-        );
+        let what = match (entry.grant(), dir.strip_prefix(root)) {
+            (None, _) => format!("{} (unknown to jdix)", entry.kind()),
+            (
+                Some(Grant::Hook {
+                    flake,
+                    attribute,
+                    sha256,
+                }),
+                Ok(below),
+            ) if dir != root && flake == "." => {
+                format!("hook:{}#{attribute}=sha256:{sha256}", below.display())
+            }
+            (Some(grant), _) => grant.to_string(),
+        };
         let mut line = format!("  {what}");
         if let Some(granted) = entry.granted() {
             line += &format!("  granted {granted}");
