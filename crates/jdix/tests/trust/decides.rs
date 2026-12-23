@@ -350,6 +350,17 @@ fn the_directory_that_a_git_file_names_must_be_the_users() {
     }
     let out = run_in(&fx, Ci, "env --hook", None).unwrap();
     assert_eq!(out.code, "0", "{}", out.err);
+
+    // One that is gone says nothing about whose the files are.
+    fs::rename(&real, fx.base.join("moved.git")).unwrap();
+    let args = format!("env --hook path:{}", fx.flake.display());
+    let out = run_in(&fx, Ci, &args, None).unwrap();
+    assert_eq!(out.code, "1", "{}", out.text);
+    assert!(
+        out.err.contains("its Git directory is missing"),
+        "{}",
+        out.err
+    );
 }
 
 /// Answers of releases before 1.4 keep their meaning, and none becomes more by
@@ -475,7 +486,7 @@ fn a_store_that_cannot_be_used_is_no_yes() {
     fs::create_dir_all(&state).unwrap();
     mode(&state, 0o500);
     let run = |place, args| run_in(&fx, place, args, None);
-    if rustix_root() {
+    if is_root() {
         eprintln!("skipped: root can write everywhere");
     } else if let Some(out) = run(Typed, "run .#hello") {
         assert!(out.text.contains(HELLO), "{}", out.text);
@@ -505,7 +516,96 @@ fn a_store_that_cannot_be_used_is_no_yes() {
     assert_eq!(run(Piped, "run .#hello").unwrap().code, "1");
 }
 
-fn rustix_root() -> bool {
+/// The store can be one that this process may not use, as under `sudo`. An
+/// ignore in it still counts.
+#[test]
+fn an_ignore_in_a_store_of_others_counts() {
+    let fx = project();
+    done(&fx, &["--ignore"]);
+    mode(store(&fx).dir(), 0o777);
+    assert!(store(&fx).answer(&fx.flake).is_err());
+    for args in [
+        "run .#hello",
+        "dev --no-hook -- /bin/true",
+        "nix run .#hello",
+    ] {
+        let out = run_in(&fx, Piped, args, None).unwrap();
+        assert_eq!(out.code, "1", "{args}: {}", out.text);
+        assert!(
+            out.err.contains("is ignored: you chose"),
+            "{args}: {}",
+            out.err
+        );
+    }
+}
+
+/// An ignore from another terminal, while the command gets an input, comes
+/// before anything runs.
+#[test]
+fn an_ignore_during_the_evaluation_counts() {
+    let fx = project();
+    let path = fx.flake.join("flake.nix");
+    let flake = fs::read_to_string(&path).unwrap();
+    let (head, tail) = flake.split_once("outputs =").unwrap();
+    let input = "inputs.f = { url = \"https://flakes.example/f.tar.gz\"; flake = false; };";
+    fs::write(
+        &path,
+        format!("{head}{input}\n  outputs ={tail}").replace("{ self }:", "{ self, ... }:"),
+    )
+    .unwrap();
+    let _ = fs::remove_file(fx.flake.join("flake.lock"));
+    let ca = fx.base.join("ca.pem");
+    let archive = crate::inputs::archive(&[("a", "a")]);
+    let files = [("/f.tar.gz".to_owned(), archive)].into();
+    let (proxy, _requests) = crate::inputs::serve_as(&["flakes.example"], files, &ca);
+    let jdix = |proxy: &str, args: &[&str]| {
+        let mut jdix = fx.jdix();
+        let jdix = jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+        jdix.args(args).output().unwrap()
+    };
+    assert_success(&jdix(&proxy, &["lock"]));
+    for args in [
+        &["run", ".#hello"][..],
+        &["x", ".#hello", "--", "hello"],
+        &["dev", "--no-hook", "--", "/bin/echo", "started"],
+        &["dev", "--", "/bin/echo", "started"],
+        &["nix", "print-dev-env"],
+        &["nix", "shell", ".#hello", "-c", "hello"],
+    ] {
+        let _ = fs::remove_dir_all(store(&fx).dir());
+        let _ = fs::remove_dir_all(fx.base.join("xdg-cache"));
+        // In front of the proxy, so that it is recorded before the answer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = format!("http://{}", listener.local_addr().unwrap());
+        let to = proxy.strip_prefix("http://").unwrap().to_owned();
+        let (records, root) = (store(&fx), fx.flake.clone());
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                records.set_answer(&root, Answer::Declined, "test").unwrap();
+                let mut server = std::net::TcpStream::connect(&to).unwrap();
+                let mut back = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut back.0, &mut back.1));
+                let _ = std::io::copy(&mut client, &mut server);
+            }
+        });
+        let out = jdix(&front, args);
+        assert_eq!(
+            answer(&fx),
+            Some(Answer::Declined),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+        assert!(
+            stderr(&out).contains("is ignored: you chose"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "", "{args:?}");
+    }
+}
+
+fn is_root() -> bool {
     use std::os::unix::fs::MetadataExt;
     fs::metadata("/proc/self").unwrap().uid() == 0
 }

@@ -416,9 +416,6 @@ pub fn variables(
     vars: Vars,
 ) -> Result<Option<String>> {
     let Some(source) = Source::new(flake) else {
-        if vars == Vars::Command && !strict::undecided(ctx) {
-            return Ok(None);
-        }
         let left_out = captured.data_only(&[]);
         return Ok(warning(
             &left_out,

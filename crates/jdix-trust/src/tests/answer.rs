@@ -2081,6 +2081,7 @@ fn contents_that_were_asked_about_end_no_decline() {
         .join(f.file().file_name().unwrap());
     fs::write(&refusal, "{}").unwrap();
     assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(run(Change::AllowAll), Outcome::Unclear);
     assert!(!trusted(A));
 
     // Nor an answer in the project's own file that isn't.
@@ -2089,6 +2090,7 @@ fn contents_that_were_asked_about_end_no_decline() {
     f.put_entries(&[project(T1, VIA), maybe]);
     let before = fs::read(f.file()).unwrap();
     assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(run(Change::AllowAll), Outcome::Unclear);
     assert_eq!(fs::read(f.file()).unwrap(), before);
     assert!(!trusted(A));
     // An explicit yes replaces it, and an answer that is understood ends.

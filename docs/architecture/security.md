@@ -133,7 +133,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 
 `jdix trust` lets all of them through, and `jdix trust --allow project --allow env:<VAR>` only one. `jdix x` also doesn't use the Bash and the shell functions of a project without a yes.
 
-`jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook`: in a shell without one it changes nothing. A flake that is not a local project has nowhere to record an answer. `jdix env` always leaves its code-bearing variables out, and `jdix x` applies them for that run, unless strict trust is on.
+`jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook`: in a shell without one it changes nothing. A flake that is not a local project has nowhere to record an answer, so `jdix env` always leaves its code-bearing variables out.
 
 `jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment.
 
