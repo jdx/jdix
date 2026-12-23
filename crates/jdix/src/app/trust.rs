@@ -259,6 +259,16 @@ pub(super) fn visible(text: &str) -> String {
     out
 }
 
+/// The name of a project, for a message.
+fn shown(path: &Path) -> String {
+    one_line(&path.display().to_string())
+}
+
+/// [visible] text that cannot start another line or column either.
+fn one_line(text: &str) -> String {
+    visible(text).replace('\n', "\\n").replace('\t', "\\t")
+}
+
 /// The marks and embedding, override and isolate controls of bidirectional
 /// text.
 fn reorders(c: char) -> bool {
@@ -566,8 +576,8 @@ fn check_env_project(store: &TrustStore, root: &Path, grant: &Grant) -> Result<(
     let trusted = store.load(&project).map_err(fail)?.project().is_some();
     Err(Error::msg(format!(
         "{grant} cannot be allowed for {} alone: it belongs to the Git repository {}. Allow it for the whole repository with:\n  {}",
-        root.display(),
-        project.display(),
+        shown(root),
+        shown(&project),
         allow_command(&project, grant, trusted)
     )))
 }
@@ -593,8 +603,8 @@ fn still_allowed(store: &TrustStore, root: &Path, name: Option<&str>) -> Result<
         .collect();
     println!(
         "still allowed for {} by the grants of the Git repository {}: {}. Revoke it for the whole repository with:\n  {cd}jdix trust{revoke} {word}",
-        root.display(),
-        project.display(),
+        shown(root),
+        shown(&project),
         names.join(", "),
     );
     Ok(())
@@ -661,10 +671,36 @@ fn show_args(
     }
 }
 
+/// Make the error of [Project::find] safe to show, since it can repeat the
+/// reference. If that is also the name of a directory, add the way out.
+fn directory_hint(path: &Path, err: Error) -> Error {
+    let err = match err {
+        Error::Msg(text) => Error::Msg(one_line(&text)),
+        Error::Unsupported(text) => Error::Unsupported(one_line(&text)),
+        err => err,
+    };
+    let name = path.display().to_string();
+    let reference = name.contains('?')
+        || ["path:", "git+file:", "~"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+    if !reference || !path.is_dir() {
+        return err;
+    }
+    let hint = format!(
+        "'{}' is read as a flake reference; to use the directory with that name, go into it and run 'jdix trust .'",
+        one_line(&name)
+    );
+    match err {
+        Error::Unsupported(what) => Error::Unsupported(format!("{what}\n{hint}")),
+        err => Error::msg(format!("{err}\n{hint}")),
+    }
+}
+
 pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     let (show, kind, path) = show_args(cmd.show, cmd.path)?;
     let path = path.as_deref().unwrap_or(Path::new("."));
-    let project = Project::find(path)?;
+    let project = Project::find(path).map_err(|err| directory_hint(path, err))?;
     let root = project.root.clone();
     let store = store()?;
     let changes = !cmd.allow.is_empty() || !cmd.revoke.is_empty();
@@ -673,9 +709,9 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     if cmd.untrust {
         if store.untrust(&root).map_err(fail)? {
-            println!("removed every grant for {}", root.display());
+            println!("removed every grant for {}", shown(&root));
         } else {
-            println!("{} had no grants", root.display());
+            println!("{} had no grants", shown(&root));
         }
         still_allowed(&store, &root, None)?;
         return Ok(());
@@ -716,7 +752,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
                     None => {
                         return Err(Error::msg(format!(
                             "nix-config=sha256:{digest} is not what {} asks for now{}",
-                            root.display(),
+                            shown(&root),
                             sets.iter()
                                 .map(|(_, certain)| format!(
                                     "\n  current: nix-config=sha256:{}",
@@ -761,21 +797,21 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
 }
 
 fn allow(store: &TrustStore, root: &Path, grant: Grant) -> Result<()> {
-    let text = grant.to_string();
+    let text = visible(&grant.to_string());
     if store.allow(root, grant, VIA).map_err(fail)? {
-        println!("allowed {text} for {}", root.display());
+        println!("allowed {text} for {}", shown(root));
     } else {
-        println!("{text} was already allowed for {}", root.display());
+        println!("{text} was already allowed for {}", shown(root));
     }
     Ok(())
 }
 
 fn list(store: &TrustStore, root: &Path) -> Result<()> {
     let Some(grants) = store.show(root).map_err(fail)? else {
-        println!("{} has no grants", root.display());
+        println!("{} has no grants", shown(root));
         return Ok(());
     };
-    println!("{}", root.display());
+    println!("{}", shown(root));
     if grants.project().is_none() && !grants.entries().is_empty() {
         println!("  (not trusted: these grants apply once 'project' is allowed)");
     }
@@ -791,7 +827,7 @@ fn list(store: &TrustStore, root: &Path) -> Result<()> {
         if let Some(via) = entry.via() {
             line += &format!(" via {via}");
         }
-        println!("{line}");
+        println!("{}", visible(&line));
     }
     Ok(())
 }

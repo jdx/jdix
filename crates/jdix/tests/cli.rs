@@ -1651,6 +1651,37 @@ fn trust_reads_a_reference_as_other_commands_do() {
         assert!(!out.status.success(), "{reference}");
     }
     assert!(store.show(&base.join("src")).unwrap().is_none());
+    // If a directory has the name of a failed reference, the error says how to
+    // use it.
+    let absolute = format!("{}/a?b=c", base.display());
+    for (reference, dir) in [
+        ("./a?b=c", Some("a?b=c")),
+        (absolute.as_str(), Some("a?b=c")),
+        ("path:gone", Some("path:gone")),
+        ("~x", Some("~x")),
+        ("./e?b=c", None),
+        ("path:e", None),
+        ("missing", None),
+    ] {
+        if let Some(dir) = dir {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let trust = |cwd: &Path, word: &str| {
+            fx.jdix()
+                .current_dir(cwd)
+                .args(["trust", word])
+                .output()
+                .unwrap()
+        };
+        let out = trust(&base, reference);
+        assert!(!out.status.success(), "{reference}");
+        let err = stderr(&out);
+        assert_eq!(err.contains("run 'jdix trust .'"), dir.is_some(), "{err}");
+        if let Some(dir) = dir {
+            assert_success(&trust(&base.join(dir), "."));
+            assert!(store.load(&base.join(dir)).unwrap().project().is_some());
+        }
+    }
 }
 
 /// `--untrust` reads no grants, so it can remove a project file this
@@ -2306,9 +2337,27 @@ fn commands_use_the_flake_that_dir_selects() {
             assert_eq!(out["original"]["dir"], recorded, "{out}");
             assert_eq!(out["locked"]["dir"], recorded, "{out}");
         }
+        let bad = fx
+            .jdix()
+            .current_dir(&top)
+            .args(["prefetch", &format!("{form}?dir=%zz")])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        assert!(stderr(&bad).contains("percent"), "{}", stderr(&bad));
         for dir in ["", "."] {
             run(&["prefetch", &format!("{form}?dir={dir}")]);
         }
+        // A name is decoded once. This one is not `dir`.
+        let unknown = format!("{form}?%2564ir=sub");
+        let out = fx
+            .jdix()
+            .current_dir(&top)
+            .args(["prefetch", &unknown])
+            .output();
+        let out = out.unwrap();
+        assert!(!out.status.success(), "{unknown}");
+        assert!(stderr(&out).contains("%64ir"), "{}", stderr(&out));
     };
     let path = format!("path:{}?dir=sub", top.display());
     check(&path);
@@ -2325,11 +2374,141 @@ fn commands_use_the_flake_that_dir_selects() {
     spellings(&format!("git+file://{}", top.display()));
     spellings(".");
 
+    // A wrong hash stops every command before it reads or writes anything.
+    let _ = fs::remove_file(top.join("sub/flake.lock"));
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "no lock"]);
+    let wrong = format!("narHash=sha256-{}=", "A".repeat(43));
+    for reference in [
+        format!("path:{}?{wrong}&dir=sub", top.display()),
+        format!("git+file://{}?dir=sub&{wrong}", top.display()),
+        format!(".?dir=sub&{wrong}"),
+        format!(".?{wrong}"),
+    ] {
+        for args in [
+            &["lock"][..],
+            &["update", "--flake"],
+            &["eval"],
+            &["info"],
+            &["ls"],
+            &["build"],
+            &["run"],
+            &["x"],
+            &["env"],
+            &["prefetch"],
+        ] {
+            // It stops before it reads anything where it has no support.
+            if args == ["env"] && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let out = fx
+                .jdix()
+                .current_dir(&top)
+                .args(args)
+                .arg(&reference)
+                .args(
+                    (args == ["x"])
+                        .then_some(["--", "true"])
+                        .into_iter()
+                        .flatten(),
+                )
+                .output()
+                .unwrap();
+            let error = stderr(&out);
+            assert!(!out.status.success(), "{args:?} {reference}");
+            assert!(
+                error.contains("NAR hash mismatch"),
+                "{args:?} {reference}: {error}"
+            );
+        }
+    }
+    assert!(!top.join("flake.lock").exists() && !top.join("sub/flake.lock").exists());
+
     // Another revision is refused here too, not replaced by the worktree.
     let url = format!("git+file://{}?ref=main", top.display());
     let out = fx.jdix().args(["lock", &url]).output().unwrap();
     assert!(!out.status.success());
     assert!(!top.join("flake.lock").exists());
+}
+
+// The hash of the source at `reference`, from the error for a wrong one.
+fn source_hash(fx: &Fixture, reference: &str) -> String {
+    let wrong = format!("{reference}?narHash=sha256-{}=", "A".repeat(43));
+    let out = fx.jdix().args(["info", &wrong]).output().unwrap();
+    let error = stderr(&out);
+    let hash = error.split("got '").nth(1).expect(&error);
+    hash.split('\'').next().unwrap().replace('+', "%2B")
+}
+
+// The hash is the one of the flake above, so it says nothing about the directory
+// that the reference names.
+#[test]
+fn a_lock_with_a_hash_is_written_beside_the_flake_that_was_checked() {
+    let fx = Fixture::new();
+    let top = fx.base.join("above");
+    let child = top.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir(top.join("dep")).unwrap();
+    fs::write(top.join("dep/flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    fs::write(
+        top.join("flake.nix"),
+        "{ inputs.dep.url = \"path:./dep\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], reference: &str| {
+        let out = fx.jdix().args(args).arg(reference).output().unwrap();
+        (out.status.success(), stderr(&out))
+    };
+    let check = |form: &str| {
+        let hash = source_hash(&fx, &format!("{form}{}", top.display()));
+        for args in [&["lock"][..], &["update", "--flake"]] {
+            let reference = format!("{form}{}?narHash={hash}", child.display());
+            let (fine, error) = run(args, &reference);
+            assert!(!fine, "{args:?} {reference}");
+            assert!(error.contains("flake.nix"), "{args:?} {reference}: {error}");
+            assert!(!child.join("flake.lock").exists(), "{args:?} {reference}");
+            assert!(!top.join("flake.lock").exists(), "{args:?} {reference}");
+        }
+    };
+    check("path:");
+    check("");
+    let git = |args: &[&str]| {
+        let mut command = fx.command("git");
+        assert_success(&command.current_dir(&top).args(args).output().unwrap());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    check("git+file://");
+    check("");
+}
+
+// Git leaves out the new lock, so the second run has the same hash.
+#[test]
+fn a_lock_with_a_hash_can_be_repeated_before_the_first_commit() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("unborn");
+    fs::create_dir_all(dir.join("dep")).unwrap();
+    fs::write(dir.join("dep/flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    fs::write(
+        dir.join("flake.nix"),
+        "{ inputs.dep.url = \"path:./dep\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    for args in [&["init", "-q"][..], &["add", "-A"]] {
+        let mut command = fx.command("git");
+        assert_success(&command.current_dir(&dir).args(args).output().unwrap());
+    }
+    for form in ["", "git+file://"] {
+        let _ = fs::remove_file(dir.join("flake.lock"));
+        let reference = format!("{form}{}", dir.display());
+        let pinned = format!("{reference}?narHash={}", source_hash(&fx, &reference));
+        let mut texts = Vec::new();
+        for args in [&["lock"][..], &["lock"], &["update", "--flake"]] {
+            assert_success(&fx.jdix().args(args).arg(&pinned).output().unwrap());
+            texts.push(fs::read_to_string(dir.join("flake.lock")).unwrap());
+        }
+        assert!(texts.iter().all(|text| *text == texts[0]));
+    }
 }
 
 #[test]
@@ -3890,6 +4069,118 @@ fn no_missing_path_shows_the_secret_of_a_url() {
                 assert!(text.contains("No such file"), "{command}: {text}");
             }
         }
+    }
+}
+
+/// The same for a URL as the `dir` of a source that exists.
+#[test]
+fn no_missing_dir_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let source = fx.flake.display();
+    fs::create_dir(fx.flake.join("sub")).unwrap();
+    std::os::unix::fs::symlink("sub", fx.flake.join("https:")).unwrap();
+    for (dir, reason) in [
+        ("http://user:SECRET@h.example/x", "does not contain"),
+        (
+            "http%3A%2F%2Fuser%3ASECRET%40h.example/x",
+            "does not contain",
+        ),
+        ("https://user:SECRET@h.example/x", "symbolic link"),
+    ] {
+        for form in ["path:", "git+file://", ""] {
+            let reference = format!("{form}{source}?dir={dir}");
+            for command in ["trust", "lock", "info"] {
+                let out = fx.jdix().args([command, &reference]).output().unwrap();
+                assert!(!out.status.success(), "{command} {reference}");
+                let text = stdout(&out) + &stderr(&out);
+                assert!(!text.contains("SECRET"), "{command}: {text}");
+                if form != "git+file://" {
+                    assert!(text.contains(reason), "{command}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// The name of a project cannot change what the terminal shows.
+#[test]
+fn trust_shows_control_characters_in_a_project_name_as_escapes() {
+    let fx = Fixture::new();
+    let project = fx.base.join("a\u{1b}[2Kb");
+    let source = project.join("source\u{1b}[2K");
+    fs::create_dir_all(&source).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
+    let init = fx
+        .command("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&project)
+        .output();
+    assert_success(&init.unwrap());
+    let run = |dir: &Path, args: &[&str]| {
+        let mut command = fx.jdix();
+        command.current_dir(dir).arg("trust").args(args);
+        let out = command.output().unwrap();
+        // Only the variable for a part of the repository is refused.
+        let refused = dir == source && args[0] == "--allow";
+        assert_eq!(out.status.success(), !refused, "{args:?}: {out:?}");
+        let text = stdout(&out) + &stderr(&out);
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+        assert!(text.contains("b"), "{args:?}: {text:?}");
+        text
+    };
+    let reference = format!("path:{}", source.display());
+    let allow = ["--allow", "project", "--allow", "env:A"];
+    for text in [
+        run(&project, &allow),
+        run(&project, &allow),
+        run(&project, &["--show"]),
+        run(&source, &["--allow", "env:A", &reference]),
+        run(&source, &["--show", &reference]),
+        run(&source, &["--untrust", &reference]),
+        run(&project, &["--untrust"]),
+        run(&project, &["--untrust"]),
+    ] {
+        assert!(text.contains("\\u{1b}[2K"), "{text}");
+    }
+}
+
+/// Nor can it add a line to what `jdix trust` prints, and neither can a reference
+/// in an error.
+#[test]
+fn trust_shows_a_project_name_on_one_line() {
+    let fx = Fixture::new();
+    let project = fx.base.join("a\nFORGED\tb");
+    fs::create_dir(&project).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), project.join("flake.nix")).unwrap();
+    for args in [&[][..], &["--show"], &["--untrust"], &["--untrust"]] {
+        let mut command = fx.jdix();
+        let out = command.current_dir(&project).arg("trust").args(args);
+        let out = out.output().unwrap();
+        assert_success(&out);
+        let text = stdout(&out) + &stderr(&out);
+        assert!(text.contains("a\\nFORGED\\tb"), "{args:?}: {text:?}");
+        assert!(!text.contains("\nFORGED"), "{args:?}: {text:?}");
+    }
+    for (name, there) in [
+        ("~a\u{1b}[2K\nFORGED\tb", true),
+        ("~c\u{1b}[2K\nFORGED\tb", false),
+        ("path:x\u{1b}[2K\nFORGED\tb", true),
+        ("./a?dir=x\u{1b}[2K\nFORGED\tb", true),
+        ("./a?x\u{1b}[2K\nFORGED\tb=1", true),
+    ] {
+        if there {
+            fs::create_dir(fx.base.join(name)).unwrap();
+        }
+        let mut command = fx.jdix();
+        let out = command.current_dir(&fx.base).args(["trust", name]);
+        let out = out.output().unwrap();
+        assert!(!out.status.success(), "{name:?}");
+        let text = stderr(&out);
+        assert!(!text.contains(['\u{1b}', '\t']), "{name:?}: {text:?}");
+        assert!(!text.contains("\nFORGED"), "{name:?}: {text:?}");
+        let hint = "use the directory with that name";
+        assert_eq!(text.contains(hint), there, "{name:?}: {text:?}");
     }
 }
 
