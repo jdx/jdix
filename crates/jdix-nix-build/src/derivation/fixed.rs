@@ -892,7 +892,8 @@ impl Fixed {
     /// Whether it can take the place of a recipe with the same output that
     /// refuses its input. Only one that reads nothing except `inputs`, the
     /// store base names of what the refusing one has, as nothing else was
-    /// planned for.
+    /// planned for. One whose mirrors list is an input is left out: recipes
+    /// that refuse a lockfile have no such list.
     pub(super) fn can_replace(&self, inputs: &BTreeSet<&str>) -> bool {
         let Ok(recipe) = &self.recipe else {
             return false;
