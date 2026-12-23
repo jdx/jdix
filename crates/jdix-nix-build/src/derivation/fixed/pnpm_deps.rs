@@ -16,7 +16,7 @@
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_lock, write_file};
 use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, TarRules, decompress, invalid, walk_tar};
-use super::yaml::Yaml;
+use super::yaml::{TOO_MANY_FLOWS, Yaml};
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
     stdenv_script,
@@ -685,7 +685,10 @@ pub(super) fn realize(
     }
     let bad_lock = |reason: String| failed(format!("invalid {PNPM_LOCK}: {reason}"));
     let lock = String::from_utf8(lock).map_err(|_| bad_lock("not UTF-8".into()))?;
-    let lock = Yaml::parse(&lock).map_err(bad_lock)?;
+    let lock = Yaml::parse(&lock).map_err(|reason| match reason.as_str() {
+        TOO_MANY_FLOWS => unsupported(format!("lockfile {reason}")),
+        _ => bad_lock(reason),
+    })?;
     let whole = deps.whole
         | check_settings(&src, deps.workspace_settings).map_err(|error| match error {
             Failure::Lock(BadLock(reason) | UnsupportedLock(reason)) => unsupported(reason),
