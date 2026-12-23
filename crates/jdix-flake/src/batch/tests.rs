@@ -397,13 +397,16 @@ fn a_flake_waits_for_its_turn_when_files_are_scarce() {
             .unwrap();
         found
     };
-    assert_eq!(second("early"), "early-a.drv");
     let open = std::fs::read_dir("/dev/fd").unwrap().count();
-    let limit = Rlimit {
-        current: Some(u64::try_from(open * 3).unwrap()),
-        maximum: getrlimit(Resource::Nofile).maximum,
+    let limit = |files: usize| {
+        let maximum = getrlimit(Resource::Nofile).maximum;
+        let files = u64::try_from(files).unwrap();
+        let current = Some(maximum.map_or(files, |maximum| files.min(maximum)));
+        setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
     };
-    setrlimit(Resource::Nofile, limit).unwrap();
+    limit(open * 16);
+    assert_eq!(second("early"), "early-a.drv");
+    limit(open * 3);
     assert_eq!(second("late"), "changed.drv");
 }
 
