@@ -17,6 +17,10 @@ Yes. By default `jdix` stores everything under `$HOME` and never touches `/nix` 
 
 No. `jdix` targets **developer workflows and CI** — flakes, dev shells, packages, apps, and native libraries on Linux and macOS. It can evaluate a NixOS system closure (`jdix build --dry-run .#nixosConfigurations.<host>.config.system.build.toplevel`). It cannot build a complete one yet, and it does not install, activate or switch to one. Operating-system management (`nixos-rebuild`), multi-user build daemons, and legacy `nix-env` profiles are currently out of scope.
 
+## Why does a graphical program fail with `eglInitialize failed`?
+
+Programs from nixpkgs look for GPU drivers where only NixOS puts them. Run the program with `--gpu`, for example `jdix run --gpu nixpkgs#alacritty`, to supply Mesa. See [OpenGL and Vulkan programs on Linux](/guides/flakes#opengl-and-vulkan-programs-on-linux).
+
 ## Does it work with `direnv` and `devenv`?
 
 Yes. Install the opt-in `nix` symlink (`jdix shim install`), or invoke `jdix nix <args...>`. In strict Nix-compatibility mode (`argv[0] == "nix"`), `direnv`'s `use flake` (as well as `nix-direnv` and `devenv`) runs directly against `jdix` via `nix print-dev-env`, `nix flake metadata`, and `nix profile wipe-history`.

@@ -84,6 +84,18 @@
             }
           },
           {
+            "name": "gpu",
+            "usage": "--gpu",
+            "help": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "help_first_line": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "short": [],
+            "long": [
+              "gpu"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "deny-net",
             "usage": "--deny-net",
             "help": "Block all network access",
@@ -186,6 +198,18 @@
             "short": [],
             "long": [
               "hook"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "gpu",
+            "usage": "--gpu",
+            "help": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "help_first_line": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "short": [],
+            "long": [
+              "gpu"
             ],
             "hide": false,
             "global": false
@@ -336,6 +360,18 @@
           }
         ],
         "flags": [
+          {
+            "name": "gpu",
+            "usage": "--gpu",
+            "help": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "help_first_line": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "short": [],
+            "long": [
+              "gpu"
+            ],
+            "hide": false,
+            "global": false
+          },
           {
             "name": "print-build-logs",
             "usage": "-L --print-build-logs",
@@ -3156,6 +3192,38 @@
         "bindings": {},
         "help": "Minimum hours between routine automatic GC checks.",
         "long_help": "Minimum hours between routine automatic GC checks.\n\nGlobal/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "gpu": {
+        "default": false,
+        "default_note": null,
+        "data_type": "boolean",
+        "value_type": {
+          "kind": "base",
+          "of": "bool"
+        },
+        "env": "JDIX_GPU",
+        "envs": [
+          "JDIX_GPU"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.",
+        "long_help": "Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.\n\nLinux only; ignored elsewhere. Global/operator only.",
         "help_heading": null,
         "choices": [],
         "merge": "replace",

@@ -5,6 +5,8 @@
 
 mod evaluations;
 mod go_proxy;
+#[cfg(target_os = "linux")]
+mod gpu;
 mod inputs;
 mod support;
 mod trust;
@@ -3186,7 +3188,8 @@ fn native_completion_schema_sponsors_and_doctor_json() {
     let doctor = fx.jdix().args(["doctor", "--json"]).output().unwrap();
     let doc_json: serde_json::Value = serde_json::from_str(&stdout(&doctor)).unwrap();
     assert!(doc_json["healthy"].is_boolean());
-    assert_eq!(doc_json["checks"].as_array().unwrap().len(), 5);
+    let count = 5 + usize::from(cfg!(target_os = "linux"));
+    assert_eq!(doc_json["checks"].as_array().unwrap().len(), count);
 }
 
 #[test]
