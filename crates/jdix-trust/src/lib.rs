@@ -1,6 +1,7 @@
 //! The trust and grant store that mise and jdix share.
 //!
-//! One store holds five kinds of approval for a project: `project`, `hook`,
+//! One store holds one shared answer for each project (see below), and grants of
+//! five narrower kinds: `project`, `hook`,
 //! `nix-config`, `go-proxy` and `env:<VAR>` (see [Grant]). Each project has
 //! one JSON file, `v1/projects/<id>.json` under the trust directory, where
 //! `<id>` is the lowercase SHA-256 of the canonical project root.
@@ -15,7 +16,10 @@
 //! error as "no grant applies".
 //!
 //! - [trust_dir] and [trust_dir_from_env] resolve the directory.
+//! - [canonical_root] gives the form of a project's path that all others need.
 //! - [TrustStore] loads, allows, revokes, untrusts and shows a project.
+//! - [TrustStore::answer] and [TrustStore::set_answer] read and record the one
+//!   answer to whether the project is trusted (see below).
 //! - [ProjectGrants] matches requests against a project's grants.
 //! - [AllowRequest] and [Revoke] parse the `trust --allow` and `--revoke`
 //!   arguments.
@@ -25,26 +29,104 @@
 //! at `%LOCALAPPDATA%\jdix\state\trust` (overridable with `JDIX_TRUST_DIR`),
 //! checks owner-SID ownership instead of Unix modes, and refuses reparse
 //! points where Unix refuses symlinks.
+//!
+//! # The shared answer
+//!
+//! Beside the grants, the store holds one answer per project, which every tool
+//! that uses this crate shares. This is its format. Read and write it through
+//! this crate only: the rules below are part of it.
+//!
+//! | Answer | File under the trust directory | Content |
+//! |---|---|---|
+//! | [Answer::Trusted] | `v1/projects/<id>.json` | two entries with the same `granted` and `via`: `{"kind":"project"}` and `{"kind":"trust","answer":"trusted"}` |
+//! | [Answer::ContentsOnly] | `v1/projects/<id>.json` | an entry `{"kind":"contents","flake","attribute","sha256"}` with `granted` and `via` for each approved digest, and one `project` entry before all of them |
+//! | [Answer::Declined], [Answer::Revoked] | `v1/refusals/<id>.json` | `{"format":1,"root","answer","granted","via"}`, where `answer` is `declined` or `revoked` |
+//!
+//! The files are JSON with a trailing newline. `granted` is an RFC 3339 time in
+//! UTC and `via` the tool and version, such as `jdix 1.4.0`.
+//!
+//! - **The exact directory.** An answer covers the project whose canonical root
+//!   is `root`. [TrustStore] looks at no parent or child directory, and not at
+//!   the project itself: it takes the path as text. So trust can be taken back
+//!   when the directory is gone, by a caller that kept the canonical path.
+//!   Whatever is at the same path later has the same answer, and a second path
+//!   to one directory, as through a bind mount, has its own.
+//! - **A no wins** over every yes, whichever tool holds it and whatever the
+//!   times say. Beside a refusal, nothing in the project file counts. Only an
+//!   explicit yes ends it, or [TrustStore::clear_revoked] for a revoked one.
+//! - **A `project` entry alone is not a yes.** Releases up to 1.3.0 write it
+//!   for a narrower permission.
+//! - **A `trust` entry needs its partner.** Those releases keep the entry but
+//!   don't know it, and can remove only the `project` entry. Without a partner
+//!   with the same `granted` and `via`, the project is [Answer::Revoked]. What
+//!   they add later has the `via` `jdix trust`, so no yes may have that.
+//! - **`contents` entries need a partner too:** one `project` entry whose `via`
+//!   isn't `jdix trust`, shared by all of them and standing before them. Without
+//!   it none counts, and the project is [Answer::Revoked]. Entries are added at
+//!   the end, so a later `project` entry can't become their partner.
+//! - **What was taken back stays so.** Grants without a `project` entry count
+//!   for nothing. A yes that finds none removes them, except entries of kinds
+//!   it doesn't know, instead of bringing them back. So does
+//!   [TrustStore::clear_revoked]. Only these two end a [Answer::Revoked]. The one
+//!   exception is `--untrust` of releases up to 1.3.0, which deletes the project
+//!   file with the trace of a yes that was taken back in it.
+//! - **What isn't understood is never a yes.** A refusal file that is damaged,
+//!   too large or in an unknown format, or has an unknown field or answer, is
+//!   [Answer::Revoked]. So is a `trust` entry with an unknown field or answer,
+//!   more than one of them, or one in a file with an unknown top-level field.
+//!   A damaged project file is an error. A file in which an object has a key
+//!   twice is damaged.
+//! - **For later versions:** an entry of a new kind can't limit a yes, since
+//!   this version ignores it. A limit needs a new field in the entry or at the
+//!   top level, or a new format.
+//! - **Two files, one order.** Both change under `v1/lock`. A no writes the
+//!   refusal and then deletes the project file. A yes writes the project file
+//!   and then deletes the refusal. Readers look at the refusal last. A crash or
+//!   a race between the two therefore never ends in a yes.
+//! - **Grants stay separate.** Beside a standing `project` entry,
+//!   [Answer::Trusted] leaves a `nix-config` grant alone. It never stands for
+//!   one: caches and keys are a question of their
+//!   own. The functions that read grants, such as [TrustStore::load], don't
+//!   look at the refusal. Ask [TrustStore::answer] first.
+//! - **An entry only one tool needs** has the kind `mise:<name>` or
+//!   `jdix:<name>`. Don't store settings, environment values, tokens or cache
+//!   keys.
+//!
+//! [TrustStore::refusal] reads only the refusal file and skips the owner and
+//! mode checks, so it opens paths that another account may control. On Linux
+//! and macOS it opens each component from the trust directory down relative to
+//! its parent with `O_NOFOLLOW`, without blocking, and reads at most 64 KiB of
+//! what `fstat` says is a regular file. On Windows it refuses reparse points on
+//! the open handles, which are held so that no directory can be replaced
+//! meanwhile. It opens them by path there, not relative to the parent, and
+//! nothing keeps a file on a network drive from being slow. On every system,
+//! links in the directories above the trust directory are followed.
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
+mod answer;
 mod file;
 mod grant;
+mod json;
 mod spec;
 mod store;
 #[cfg(test)]
 mod tests;
 
+pub use answer::{Answer, Answered};
 pub use file::{Entry, ProjectGrants};
 pub use grant::{Grant, NixConfig, grants_digest};
 pub use spec::{AllowRequest, BareKind, Revoke};
-pub use store::{TrustStore, project_id};
+pub use store::{TrustStore, canonical_root, project_id};
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// How the reason starts when a component has another owner.
+const FOREIGN_OWNER: &str = "owned by ";
 
 /// A failure. Callers treat every error from a read as "untrusted".
 #[derive(Debug)]
@@ -73,6 +155,41 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether this project's own record exists but can't be read or
+    /// understood. The project is not trusted then, whatever else the caller
+    /// knows.
+    ///
+    /// False for every other error, and then nothing follows about this
+    /// project. See [Error::is_foreign_owner] for the one case in which records
+    /// kept elsewhere may still count.
+    pub fn is_unreadable_record(&self) -> bool {
+        match self {
+            Self::UnknownFormat { .. } | Self::Malformed { .. } => true,
+            Self::Io { path, .. } | Self::Insecure { path, .. } => store::is_record_path(path),
+            Self::Invalid(_) | Self::PinMismatch { .. } => false,
+        }
+    }
+
+    /// Whether a directory of the store belongs to another account and nothing
+    /// else is wrong, as for root under `sudo -E`.
+    ///
+    /// No yes comes from such a store. But a caller with records of its own may
+    /// use those once [TrustStore::refusal] says, without an error, that there is
+    /// no refusal. That holds only for a yes that was never in this store: for
+    /// one that was, the store can't say here whether it still stands. For every
+    /// other error the caller must not use its records: where a mode lets others
+    /// write, they could have deleted a refusal.
+    ///
+    /// False for a wrong mode, a link or anything else that isn't what it should
+    /// be, and an I/O error, also when the owner is wrong as well. False too when
+    /// only the project's own record has another owner; that is an
+    /// [Error::is_unreadable_record]. On Windows only the owner is checked, not
+    /// whether others may write.
+    pub fn is_foreign_owner(&self) -> bool {
+        matches!(self, Self::Insecure { path, reason }
+            if reason.starts_with(FOREIGN_OWNER) && !store::is_record_path(path))
+    }
+
     fn io(path: impl Into<PathBuf>, source: impl Into<io::Error>) -> Self {
         Self::Io {
             path: path.into(),

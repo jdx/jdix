@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "grants": [
+    {
+      "attribute": "devShells.x86_64-linux.default",
+      "flake": ".",
+      "granted": "2026-12-23T15:15:29Z",
+      "kind": "contents",
+      "sha256": "3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a",
+      "via": "jdix 1.4.0"
+    },
+    {
+      "attribute": "devShells.x86_64-linux.default",
+      "flake": "sub",
+      "granted": "2026-12-23T15:15:29Z",
+      "kind": "contents",
+      "sha256": "3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a",
+      "via": "jdix 1.4.0"
+    }
+  ],
+  "root": "/home/u/src/app"
+}

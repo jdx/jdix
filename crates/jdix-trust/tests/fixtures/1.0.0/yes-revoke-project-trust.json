@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "grants": [
+    {
+      "answer": "trusted",
+      "granted": "2026-12-23T14:56:27Z",
+      "kind": "trust",
+      "via": "jdix 1.4.0"
+    },
+    {
+      "granted": "2026-12-23T14:56:27Z",
+      "kind": "project",
+      "via": "jdix trust"
+    }
+  ],
+  "root": "/home/u/src/app"
+}
