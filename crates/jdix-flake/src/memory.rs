@@ -138,7 +138,12 @@ mod tests {
 
     #[test]
     fn this_system_says() {
-        assert!(available().is_some_and(|bytes| bytes > 0));
+        // Not all of `available`: a sandbox may hide its cgroup limits.
+        #[cfg(target_os = "linux")]
+        let bytes = meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap());
+        #[cfg(target_os = "macos")]
+        let bytes = available();
+        assert!(bytes.is_some_and(|bytes| bytes > 0));
     }
 
     #[test]
