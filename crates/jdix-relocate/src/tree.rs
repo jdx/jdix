@@ -149,16 +149,64 @@ impl CopyState {
         Ok(copied)
     }
 
+    /// Compare the existing file at `output` with `data`, in which relocation
+    /// recorded checksums again, or with the one other form that jdix 1.2 and
+    /// 1.3 wrote: the same bytes with every one of those fields as it was,
+    /// signed alike. Returns the digest of the form that is there.
+    fn compare_checksums(
+        &mut self,
+        existing: Existing,
+        input: &Path,
+        output: &Path,
+        executable: bool,
+        mut data: Vec<u8>,
+        rewritten: binary::Rewritten,
+    ) -> io::Result<Copied> {
+        let mode = sealed_mode(executable);
+        // The bytes decide the digest, so this does not wait in the queue.
+        let at = self.checks.as_mut().map(Checks::reserve);
+        let compare = |data: &[u8]| -> io::Result<io::Result<Copied>> {
+            let signed = match rewritten.sign {
+                true => Some(signed(input, output, data)?),
+                false => None,
+            };
+            let expected = signed.as_deref().unwrap_or(data);
+            let compared = existing.file(input, output, mode, expected);
+            Ok(compared.map(|()| Copied::file(executable, expected)))
+        };
+        let error = match compare(&data)? {
+            Ok(copied) => return Ok(copied),
+            Err(error) => error,
+        };
+        for checksum in &rewritten.checksums {
+            checksum.undo(&mut data);
+        }
+        if let Ok(copied) = compare(&data)? {
+            return Ok(copied);
+        }
+        // Report it in walk order with the queued comparisons.
+        Err(match (at, &self.checks) {
+            (Some(at), Some(checks)) => checks.fail(at, error),
+            _ => error,
+        })
+    }
+
     fn finish_file(
         &mut self,
         input: &Path,
         output: &Path,
         mut data: Vec<u8>,
         executable: bool,
-        binary::Rewritten { sign, words, .. }: binary::Rewritten,
+        rewritten: binary::Rewritten,
     ) -> io::Result<Copied> {
+        let binary::Rewritten { sign, words, .. } = rewritten;
         // Cheap: a mount ID and a shared label.
         if let Some(existing) = self.existing.clone() {
+            if !rewritten.checksums.is_empty() {
+                self.report.macho_files_signed += usize::from(sign);
+                return self
+                    .compare_checksums(existing, input, output, executable, data, rewritten);
+            }
             if sign {
                 let name = output
                     .file_name()
@@ -712,6 +760,21 @@ fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+/// `data` signed as relocation signs the image it writes to `output`.
+fn signed(input: &Path, output: &Path, data: &[u8]) -> io::Result<Vec<u8>> {
+    let name = output
+        .file_name()
+        .ok_or_else(|| invalid("expected a named Mach-O image"))?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut signed = data.to_vec();
+        if binary::sign_in_place(input, &mut signed)? {
+            return Ok(signed);
+        }
+    }
+    binary::signed_copy(input, name, data)
 }
 
 fn sealed_mode(executable: bool) -> u32 {

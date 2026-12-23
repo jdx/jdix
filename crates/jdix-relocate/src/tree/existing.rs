@@ -363,8 +363,6 @@ impl Checks {
 
     /// Take the next number in walk order for a comparison made elsewhere,
     /// whose failure is passed to [Self::fail].
-    // Only staged Mach-O images, on macOS, compare outside the queue.
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn reserve(&mut self) -> usize {
         self.next += 1;
         self.next - 1
@@ -372,8 +370,6 @@ impl Checks {
 
     /// Record the failure of the comparison numbered `at` by [Self::reserve].
     /// [Self::finish] reports it if nothing earlier in walk order failed.
-    // Only staged Mach-O images, on macOS, compare outside the queue.
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn fail(&self, at: usize, error: io::Error) -> io::Error {
         self.shared.fail(at, error);
         io::Error::other("an existing file did not match")
