@@ -7,7 +7,7 @@ use super::super::go_proxy::{GoModule, MAX_MOD_BYTES, PROXY, Pins, PublicGoProxy
 use super::super::tar::invalid;
 use super::super::unzip;
 use super::budget::{Budget, MAX_PATH, STEP, check_length};
-use super::embed::{is_module, join};
+use super::embed::join;
 use super::gomod::{GoMod, Version, compare};
 use super::source;
 use super::tree::{Archive, Directory, Kind, Section, Tree};
@@ -473,7 +473,7 @@ impl<'a, 'b> Loader<'a, 'b> {
                 }
                 self.budget.step(ignore)?;
                 if self.main.ignore.iter().any(|ignore| ignores(ignore, &path))
-                    || is_module(tree, &path)?
+                    || tree.is_module(&path)?
                 {
                     continue;
                 }
@@ -603,8 +603,7 @@ fn is_import_path(path: &str) -> bool {
 fn has_package(tree: &Tree, dir: &str) -> Result<bool, Stop> {
     let mut parent = dir;
     while !parent.is_empty() {
-        // An archive has no other modules in it.
-        if matches!(tree, Tree::Directory(_)) && is_module(tree, parent)? {
+        if tree.is_module(parent)? {
             return Ok(false);
         }
         parent = parent.rsplit_once('/').map_or("", |(parent, _)| parent);

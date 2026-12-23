@@ -49,8 +49,7 @@ impl Work {
     /// The entries of the directory `path`, or none if it is not one.
     fn list(&mut self, tree: &Tree, path: &str) -> Result<Entries, Stop> {
         let entries = tree.list(path)?.unwrap_or_default();
-        // To resolve a path, the system looks up each of its parents from the
-        // root again. Each entry gets its path.
+        // Each of its parents is looked up. Each entry gets its path.
         let depth = path.split('/').count() as u64;
         let names = entries.keys().map(|name| name.len() as u64);
         let each = ENTRY_WORK + path.len() as u64;
@@ -252,11 +251,6 @@ pub(super) fn join(dir: &str, name: &str) -> String {
         ("", path) | (path, "") => path.to_owned(),
         _ => format!("{dir}/{name}"),
     }
-}
-
-/// Whether `dir` is the root of another module.
-pub(super) fn is_module(tree: &Tree, dir: &str) -> Result<bool, Stop> {
-    Ok(has_go_mod(&tree.list(dir)?.unwrap_or_default()))
 }
 
 fn has_go_mod(entries: &Entries) -> bool {

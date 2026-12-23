@@ -16,6 +16,8 @@ pub(super) const ITEM: usize = 128;
 const MAX_STEPS: u64 = 1 << 33;
 /// The least for a small thing, such as an import or an entry of a directory.
 pub(super) const STEP: u64 = 64;
+/// What it takes to open a file, besides its contents.
+pub(super) const OPEN: u64 = 4096;
 /// The longest path of a package, a module or a directory, and the longest
 /// version. The proxy and the system have the same limit for a path.
 pub(super) const MAX_PATH: usize = 4096;
@@ -63,11 +65,9 @@ impl Budget {
         Ok(())
     }
 
-    /// Count a lookup of a path with `depth` names. To resolve it, the system
-    /// looks up each of its parents from the root again.
-    pub(super) fn look_up(&self, depth: usize) -> Result<(), Stop> {
-        let depth = depth as u64;
-        self.step(8 * STEP + 8 * depth * depth)
+    /// Count a lookup of a path, or that of one name in it.
+    pub(super) fn look_up(&self) -> Result<(), Stop> {
+        self.step(8 * STEP)
     }
 }
 

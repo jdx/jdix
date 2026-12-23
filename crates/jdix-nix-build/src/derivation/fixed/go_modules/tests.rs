@@ -1,4 +1,4 @@
-use super::budget::{Budget, ITEM, MAX_PATH, STEP};
+use super::budget::{Budget, ITEM, MAX_PATH, OPEN, STEP};
 use super::*;
 use crate::derivation::fixed::Upstream;
 use crate::derivation::fixed::go_proxy::GoModule;
@@ -1062,7 +1062,7 @@ fn counts_what_a_source_can_repeat() {
     let deep = vec!["p"; 100].join("/");
     let mut case = base("", &format!("\"a.b/a/{deep}\"\n"), plain);
     case.write(&format!("dep/{deep}/a.go"), plain);
-    let work = 100 * 8 * 100 * 100 / 3;
+    let work = 100 * 100 / 2 * 8 * STEP;
     check("parents", &mut case, 100 * (ITEM + deep.len() / 2), work);
 
     // The file of a link can be deeper than the link.
@@ -1073,7 +1073,7 @@ fn counts_what_a_source_can_repeat() {
         let link = case.source().join(format!("l{i}.go"));
         std::os::unix::fs::symlink(&target, link).unwrap();
     }
-    check("links", &mut case, 0, 2 * 20 * 8 * 100 * 100);
+    check("links", &mut case, 0, 2 * 20 * 100 * 8 * STEP);
 }
 
 /// `modules.txt` has the path of the replacement for each version.
@@ -1269,4 +1269,25 @@ if [ -d vendor ]",
         let error = parse_with(&[(key, value)]).unwrap_err();
         assert!(error.contains(reason), "{key}: {error}");
     }
+}
+
+/// To find out that a package is not in another module takes as long with any
+/// number of packages next to it, and a small file more than its bytes.
+#[test]
+fn siblings_do_not_count_for_each_package() {
+    let steps = |count: usize| {
+        let mut case = only(&[
+            ("go.mod", DEP.to_owned()),
+            ("main.go", "package a\nimport _ \"a.b/a\"\n".to_owned()),
+            ("dep/go.mod", "module a.b/a\n".to_owned()),
+            ("dep/a.go", "package a\n".to_owned()),
+        ]);
+        for i in 0..count {
+            case.write(&format!("d/s{i:03}/a.go"), "package a\n");
+        }
+        cost(&mut case).1
+    };
+    let (none, some, more) = (steps(0), steps(50), steps(200));
+    let (first, next) = ((some - none) / 50, (more - some) / 150);
+    assert!(next <= first && next > 2 * OPEN, "{first} {next}");
 }

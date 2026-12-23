@@ -40,6 +40,8 @@ mod tests;
 mod tree;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod vendor;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod walk;
 
 const HOOK: &str = "buildGoModule";
 
