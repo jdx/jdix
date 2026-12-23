@@ -256,6 +256,21 @@ mod tests {
         assert!(Beneath::open(&root.join("l")).is_err());
     }
 
+    /// Whether Linux follows all links of `path`, which leads to a file.
+    ///
+    /// Linux starts a lookup again if, for example, something is mounted
+    /// meanwhile, anywhere on the machine. It then also counts the links from
+    /// before, so more than 20 can already be too many. It never counts too few,
+    /// so a single success is enough.
+    #[cfg(target_os = "linux")]
+    fn kernel_follows(path: &std::path::Path) -> bool {
+        (0..1000).any(|_| match rustix::fs::stat(path) {
+            Ok(_) => true,
+            Err(rustix::io::Errno::LOOP) => false,
+            Err(err) => panic!("{}: {err}", path.display()),
+        })
+    }
+
     /// As many links as Linux follows, and all paths share a limit on the work.
     #[test]
     fn limits_links_and_steps() {
@@ -270,7 +285,11 @@ mod tests {
             assert_eq!(describe(beneath.find(path).unwrap()), expected);
             // macOS itself follows fewer.
             #[cfg(target_os = "linux")]
-            assert_eq!(tmp.path().join(path).exists(), expected != "Missing");
+            assert_eq!(
+                kernel_follows(&tmp.path().join(path)),
+                expected != "Missing",
+                "{path}"
+            );
         }
         // A step for each name, and one to open `d`.
         *beneath.steps.get_mut() = 10;
