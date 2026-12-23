@@ -459,6 +459,15 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
 fn local_dir(text: Option<&str>) -> Result<(PathBuf, flakeref::FlakeRef)> {
     let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
     if let Some(selected) = source::selected_dir(&flake)? {
+        // Open what was selected, also if a link in the reference changes.
+        let mut flake = flake;
+        if let flakeref::FlakeRef::Local { path, git, params } = &mut flake {
+            let dir = selected.dir.strip_prefix(&selected.root);
+            let dir = dir.unwrap_or(&selected.dir).display().to_string();
+            params.insert("dir".into(), source::encode_dir(&dir));
+            *path = selected.root;
+            *git = Some(selected.git);
+        }
         return Ok((selected.dir, flake));
     }
     match flake {
@@ -667,6 +676,39 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `jdix lock` opens the flake after it chose where to write the lock. Both
+    /// have to be the same checkout.
+    #[test]
+    fn a_link_that_changes_does_not_split_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        for path in ["old", "old/s ub", "new", "new/s ub"] {
+            let path = dir.join(path);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        }
+        let link = dir.join("link");
+        let point_to = |name: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(dir.join(name), &link).unwrap();
+        };
+        for (form, query, sub) in [
+            ("path:", "?dir=s%20ub", "s ub"),
+            ("path:", "?dir=x/..", ""),
+            ("", "?dir=x/../s%20ub", "s ub"),
+            ("", "", ""),
+        ] {
+            point_to("old");
+            let text = format!("{form}{}{query}", link.display());
+            let (chosen, reference) = local_dir(Some(&text)).unwrap();
+            point_to("new");
+            let flake = source::open(&jdix_flake::Quiet, false, &reference).unwrap();
+            assert_eq!(flake.root, dir.join("old"), "{text}");
+            assert_eq!(flake.flake_dir, sub, "{text}");
+            assert_eq!(chosen, flake.root.join(sub), "{text}");
+        }
+    }
 
     #[test]
     fn locked_urls() {

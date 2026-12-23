@@ -565,6 +565,34 @@ fn check_env_project(store: &TrustStore, root: &Path, grant: &Grant) -> Result<(
     )))
 }
 
+/// Name the variables that are allowed for the source at `root` by the grants
+/// of the Git repository around it, all or only `name`, and the command that
+/// revokes them. A revoke for the source alone does not touch them.
+fn still_allowed(store: &TrustStore, root: &Path, name: Option<&str>) -> Result<()> {
+    let project = env_project(root)?;
+    if project == root {
+        return Ok(());
+    }
+    let grants = store.load(&project).map_err(fail)?;
+    let mut names = grants.env_names();
+    names.retain(|allowed| name.is_none_or(|name| allowed.eq_ignore_ascii_case(name)));
+    if names.is_empty() {
+        return Ok(());
+    }
+    let Named { cd, word } = Named::path(&project);
+    let revoke: String = names
+        .iter()
+        .map(|name| format!(" --revoke {}", shell_word(&format!("env:{name}"))))
+        .collect();
+    println!(
+        "still allowed for {} by the grants of the Git repository {}: {}. Revoke it for the whole repository with:\n  {cd}jdix trust{revoke} {word}",
+        root.display(),
+        project.display(),
+        names.join(", "),
+    );
+    Ok(())
+}
+
 fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<Vec<String>> {
     let root = captured
         .origin
@@ -642,6 +670,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         } else {
             println!("{} had no grants", root.display());
         }
+        still_allowed(&store, &root, None)?;
         return Ok(());
     }
     if !changes && !show {
@@ -657,6 +686,11 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         let revoke = Revoke::parse(arg).map_err(fail)?;
         let removed = store.revoke(&root, &revoke).map_err(fail)?;
         println!("revoked {removed} grant(s) matching {arg}");
+        match &revoke {
+            Revoke::Grant(Grant::Env { name }) => still_allowed(&store, &root, Some(name))?,
+            Revoke::Grant(Grant::Project) => still_allowed(&store, &root, None)?,
+            _ => {}
+        }
     }
     for arg in &cmd.allow {
         let grant = match AllowRequest::parse(arg).map_err(fail)? {
@@ -698,6 +732,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     if show {
         list(&store, &root)?;
+        still_allowed(&store, &root, None)?;
     }
     if let Some(kind) = kind {
         for (text, grant) in current(ctx, &project, kind)? {

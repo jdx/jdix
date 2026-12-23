@@ -3623,10 +3623,38 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
 
     // The grants of the source and of the repository stay apart.
     assert_success(&trust(&[]));
-    assert!(!stdout(&trust(&["--show"])).contains("NODE_OPTIONS"));
-    assert_success(&trust(&["--untrust"]));
+    let own = store.load(&source).unwrap();
+    assert!(own.project().is_some() && own.env_names().is_empty());
+    // Nothing that is removed from the source changes what the repository
+    // allows, so the output says so, with the command that does.
+    let mut line = String::new();
+    for args in [
+        &["--show"][..],
+        &["--revoke", "env:node_options"],
+        &["--revoke", "project"],
+        &["--untrust"],
+        &["--untrust"],
+    ] {
+        let out = trust(args);
+        assert_success(&out);
+        let text = stdout(&out);
+        let (what, command) = text
+            .split_once("with:\n  ")
+            .unwrap_or_else(|| panic!("{args:?}: {text}"));
+        let owner = format!("the Git repository {}: NODE_OPTIONS.", fx.flake.display());
+        assert!(what.contains(&owner), "{args:?}: {text}");
+        assert!(env().contains("NODE_OPTIONS="));
+        line = command.to_owned();
+    }
     assert!(store.show(&source).unwrap().is_none());
-    assert!(env().contains("NODE_OPTIONS="));
+    // Not for a variable or a kind that the repository does not allow.
+    for grant in ["env:OTHER", "hook"] {
+        assert!(!stdout(&trust(&["--revoke", grant])).contains("repository"));
+    }
+    run_in_shell(&fx, &line);
+    assert!(!env().contains("NODE_OPTIONS="));
+    assert!(store.load(&fx.flake).unwrap().project().is_some());
+    assert!(!stdout(&trust(&["--untrust"])).contains("repository"));
 
     // The same for caches that a configuration file asks for.
     let config = "extra_substituters = [\"https://cache.example.invalid\"]\n";
