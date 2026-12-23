@@ -53,7 +53,7 @@
 //!   to one directory, as through a bind mount, has its own.
 //! - **A no wins** over every yes, whichever tool holds it and whatever the
 //!   times say. Beside a refusal, nothing in the project file counts. Only an
-//!   explicit yes ends it.
+//!   explicit yes ends it, or [TrustStore::clear_revoked] for a revoked one.
 //! - **A `project` entry alone is not a yes.** Releases up to 1.3.0 write it
 //!   for a narrower permission.
 //! - **A `trust` entry needs its partner.** Those releases keep the entry but
@@ -175,7 +175,9 @@ impl Error {
     ///
     /// No yes comes from such a store. But a caller with records of its own may
     /// use those once [TrustStore::refusal] says, without an error, that there is
-    /// no refusal. For every other error it must not: where a mode lets others
+    /// no refusal. That holds only for a yes that was never in this store: for
+    /// one that was, the store can't say here whether it still stands. For every
+    /// other error the caller must not use its records: where a mode lets others
     /// write, they could have deleted a refusal.
     ///
     /// False for a wrong mode, a link or anything else that isn't what it should
