@@ -32,7 +32,7 @@ for dir in "${dirs[@]}"; do
 done
 export PATH=$path
 
-mise_version=2026.12.10
+mise_version=2026.12.15
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -68,7 +68,7 @@ missing() {
 case $(uname -sm) in
   'Linux x86_64')
     mise_platform=linux-x64
-    mise_checksum=05e5e54d05d5babc491f7eae3173a55d73a17101c0391d0d9102b09578db1119
+    mise_checksum=9dc994017cf6af3c8f73cd9ab06539bc76282561259d6b34af4577e36a08eaec
     rust_target=x86_64-unknown-linux-gnu
     rustup_checksum=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
     # Native tests need pkg-config and a C toolchain. Install only what the
@@ -83,7 +83,7 @@ case $(uname -sm) in
     ;;
   'Darwin arm64')
     mise_platform=macos-arm64
-    mise_checksum=45d5e43764a2382a7e8eb32341d38b5d1fd7269eb3208ded959fdf02a6c06c50
+    mise_checksum=faabf95980a7394b976e059c09f95d33cc25ea2f7f896950e3d80103bc8520e4
     rust_target=aarch64-apple-darwin
     rustup_checksum=63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f
     export PATH="/opt/homebrew/bin:$PATH"
