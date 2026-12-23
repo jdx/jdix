@@ -788,6 +788,16 @@ impl Tree<'_> {
         Some(self.find(path).ok()??.0)
     }
 
+    fn visit(&mut self, count: usize) -> Result<(), BuildError> {
+        self.visited += count;
+        if self.visited > MAX_VISITED {
+            return Err(self
+                .context
+                .unsupported("the autoloader covers more than 2,000,000 files"));
+        }
+        Ok(())
+    }
+
     /// The PHP files in a directory, also through links, as `symfony/finder`
     /// finds them.
     fn files(&mut self, directory: &str, with_vendor: bool) -> Result<Vec<String>, BuildError> {
@@ -802,16 +812,11 @@ impl Tree<'_> {
             ".git",
             ".hg",
         ];
+        self.visit(1)?;
         let mut files = Vec::new();
         // Whether the directory that a path is in has it as a regular file.
         let mut open = vec![(directory.to_owned(), false)];
         while let Some((path, regular)) = open.pop() {
-            self.visited += 1;
-            if self.visited > MAX_VISITED {
-                return Err(self
-                    .context
-                    .unsupported("the autoloader covers more than 2,000,000 files"));
-            }
             let directory = match regular {
                 true => None,
                 false => match self.find(&path)? {
@@ -827,7 +832,10 @@ impl Tree<'_> {
                 continue;
             };
             let mut names = Vec::new();
-            for (name, regular) in list(&directory)? {
+            let entries = list(&directory)?;
+            // Also those that are not followed, since a link can lead to them again.
+            self.visit(entries.len())?;
+            for (name, regular) in entries {
                 let name = String::from_utf8(name).map_err(|_| {
                     self.context
                         .unsupported(&format!("file name in {path:?} is not UTF-8"))
@@ -1246,6 +1254,16 @@ mod tests {
             let found = tree.canonical(&format!("vendor/a/b/{file}"));
             assert_eq!(found.as_deref(), real, "{file}");
         }
+
+        // `a/b` with its 10 names, `c` with 1 and `d` twice with 1.
+        tree.visited = MAX_VISITED - 14;
+        tree.files("vendor/a/b", false).unwrap();
+        assert_eq!(tree.visited, MAX_VISITED);
+        // A directory counts before its names are followed.
+        tree.visited = MAX_VISITED - 3;
+        let error = tree.files("vendor/a/b", false).unwrap_err();
+        assert!(error.to_string().contains("2,000,000 files"), "{error}");
+        assert_eq!(tree.visited, MAX_VISITED + 8);
     }
 
     #[test]

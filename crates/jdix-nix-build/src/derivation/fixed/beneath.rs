@@ -5,6 +5,7 @@
 //! changes the directory meanwhile: what it returns is an open file, and not a
 //! path that has to be opened again.
 
+use std::cell::Cell;
 use std::fs::File;
 
 /// What is at a path, with its path from the directory without links.
@@ -24,12 +25,14 @@ pub(super) enum Found {
 
 /// A directory that no path leads out of.
 #[derive(Debug)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "only read where there is `openat`")
+)]
 pub(super) struct Beneath {
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        expect(dead_code, reason = "only read where there is `openat`")
-    )]
     root: File,
+    /// What is left of the work for all paths together.
+    steps: Cell<u64>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -37,15 +40,18 @@ mod imp {
     use super::{Beneath, Found};
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
+    use std::cell::Cell;
     use std::fs::File;
     use std::io;
     use std::path::Path;
 
     /// The links that a path may lead through, as on Linux.
     const MAX_LINKS: usize = 40;
-    /// The directories to open for one path. A path of 256 names with 40 links
-    /// that all go up from there takes 10,496.
-    const MAX_OPENED: usize = 16_384;
+    /// The names to follow and directories to open for all paths together. The
+    /// largest project known, with Drupal, has 32,470 files, and each takes two
+    /// for a name in its path. With links that go up and down again, a single path
+    /// can take more than 10,000.
+    const MAX_STEPS: u64 = 100_000_000;
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
@@ -61,7 +67,18 @@ mod imp {
         /// `root` itself is trusted, but must not be a link.
         pub(in super::super) fn open(root: &Path) -> io::Result<Self> {
             let root = rustix::fs::open(root, DIRECTORY, Mode::empty())?;
-            Ok(Self { root: root.into() })
+            Ok(Self {
+                root: root.into(),
+                steps: Cell::new(MAX_STEPS),
+            })
+        }
+
+        fn step(&self) -> io::Result<()> {
+            let left = self.steps.get().checked_sub(1).ok_or_else(|| {
+                io::Error::other("paths lead through too many links and directories")
+            })?;
+            self.steps.set(left);
+            Ok(())
         }
 
         /// What is at `path`.
@@ -78,14 +95,8 @@ mod imp {
             let mut names = Vec::<Vec<u8>>::new();
             let mut dir = self.root.try_clone()?;
             let mut links = 0;
-            let mut opened = 0;
-            let mut enter = |dir: &File, name: &[u8]| {
-                opened += 1;
-                if opened > MAX_OPENED {
-                    return Err(io::Error::other(
-                        "a path leads through too many directories",
-                    ));
-                }
+            let enter = |dir: &File, name: &[u8]| -> io::Result<File> {
+                self.step()?;
                 Ok(File::from(rustix::fs::openat(
                     dir,
                     name,
@@ -94,6 +105,7 @@ mod imp {
                 )?))
             };
             while let Some(name) = rest.pop() {
+                self.step()?;
                 match name.as_slice() {
                     b"" | b"." => continue,
                     b".." => {
@@ -242,6 +254,32 @@ mod tests {
             assert_eq!(describe(found), expected, "{path}");
         }
         assert!(Beneath::open(&root.join("l")).is_err());
+    }
+
+    /// As many links as Linux follows, and all paths share a limit on the work.
+    #[test]
+    fn limits_links_and_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("d")).unwrap();
+        fs::write(tmp.path().join("l0"), "end").unwrap();
+        for n in 1..=41 {
+            symlink(format!("d/../l{}", n - 1), tmp.path().join(format!("l{n}"))).unwrap();
+        }
+        let mut beneath = Beneath::open(tmp.path()).unwrap();
+        for (path, expected) in [("l40", "file l0: end"), ("l41", "Missing")] {
+            assert_eq!(describe(beneath.find(path).unwrap()), expected);
+            // macOS itself follows fewer.
+            #[cfg(target_os = "linux")]
+            assert_eq!(tmp.path().join(path).exists(), expected != "Missing");
+        }
+        // A step for each name, and one to open `d`.
+        *beneath.steps.get_mut() = 10;
+        for left in [5, 0] {
+            assert_eq!(describe(beneath.find("l1").unwrap()), "file l0: end");
+            assert_eq!(beneath.steps.get(), left);
+        }
+        let error = beneath.find("l0").unwrap_err();
+        assert!(error.to_string().contains("too many links"), "{error}");
     }
 
     /// Neither a file nor a directory in the path can become a link to outside
