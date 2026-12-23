@@ -2386,6 +2386,10 @@ fn commands_use_the_flake_that_dir_selects() {
             &["env"],
             &["prefetch"],
         ] {
+            // It stops before it reads anything where it has no support.
+            if args == ["env"] && !cfg!(target_os = "linux") {
+                continue;
+            }
             let out = fx
                 .jdix()
                 .current_dir(&top)
@@ -4026,6 +4030,9 @@ fn trust_shows_control_characters_in_a_project_name_as_escapes() {
         let mut command = fx.jdix();
         command.current_dir(dir).arg("trust").args(args);
         let out = command.output().unwrap();
+        // Only the variable for a part of the repository is refused.
+        let refused = dir == source && args[0] == "--allow";
+        assert_eq!(out.status.success(), !refused, "{args:?}: {out:?}");
         let text = stdout(&out) + &stderr(&out);
         assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
         assert!(text.contains("b"), "{args:?}: {text:?}");
