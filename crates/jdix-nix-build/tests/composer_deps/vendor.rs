@@ -575,6 +575,35 @@ fn rejects_other_archives_and_sources_of_composer() {
     }
 }
 
+/// Links that lead back to a directory give each of its files 41 paths of up to
+/// 20 KB, 400 MB in all. The directory's own path is short enough for macOS.
+#[test]
+fn bounds_the_paths_that_links_make() {
+    let deep = [["d"; 250].concat().as_str(); 2].join("/");
+    let link = format!("one/{deep}/l");
+    let mut entries = vec![(&*link, 0o120_777, "../..")];
+    let files: Vec<_> = (0..1000).map(|n| format!("one/{n}.php")).collect();
+    entries.extend(files.iter().map(|file| (&**file, 0o644, "")));
+    let archive = zip(&entries);
+    let rules = r#""autoload": { "psr-4": { "Acme\\One\\": "src/", "": [] }, "files": [] }"#;
+    assert!(VENDOR_LOCK.contains(rules));
+    let lock = VENDOR_LOCK.replace(rules, r#""autoload": { "classmap": [""] }"#);
+    let dirs = Dirs::new();
+    let files = [("composer.json", PROJECT), ("composer.lock", &*lock)];
+    let inputs = dirs.source(&files, None);
+    let drv = vendor(vendor_hash(false));
+    let error = dirs.realize(&drv, &inputs, |url| match url {
+        ONE_URL => Ok(Cursor::new(archive.clone())),
+        _ => vendor_get(url),
+    });
+    let error = error.unwrap_err();
+    let reason = "the paths of the files for the autoloader exceed 256 MiB";
+    assert!(
+        matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+        "{error}"
+    );
+}
+
 /// The path in a proxy, without the link before the `..`, is of another file
 /// than the one that the kernel finds. That one must not be opened, whatever it is.
 #[test]

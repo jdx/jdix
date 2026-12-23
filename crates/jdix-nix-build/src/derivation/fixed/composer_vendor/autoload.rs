@@ -19,6 +19,9 @@ use std::rc::Rc;
 /// Files and directories to visit in all scans together. The largest project
 /// known, with Drupal, has 32,470.
 const MAX_VISITED: usize = 2_000_000;
+/// The paths of all scans together. A few links back to a directory with many
+/// files make a long path for each of them each time.
+const MAX_PATHS: usize = 256 << 20;
 const MAX_FILE: u64 = 64 << 20;
 /// The names of all classes, and their lines in the class map.
 const MAX_CLASSES: usize = 64 << 20;
@@ -261,6 +264,7 @@ pub(super) fn dump(
         src,
         out,
         visited: 0,
+        paths: 0,
     };
     for package in forward() {
         let Some(directory) = &package.path else {
@@ -765,6 +769,8 @@ struct Tree<'a> {
     src: &'a Beneath,
     out: &'a Beneath,
     visited: usize,
+    /// The bytes in the paths of what is visited.
+    paths: usize,
 }
 
 impl Tree<'_> {
@@ -788,12 +794,25 @@ impl Tree<'_> {
         Some(self.find(path).ok()??.0)
     }
 
-    fn visit(&mut self, count: usize) -> Result<(), BuildError> {
-        self.visited += count;
+    /// Count a file or directory with a path of `len` bytes, before the path is
+    /// stored.
+    fn visit(&mut self, len: usize) -> Result<(), BuildError> {
+        self.visited += 1;
         if self.visited > MAX_VISITED {
             return Err(self
                 .context
                 .unsupported("the autoloader covers more than 2,000,000 files"));
+        }
+        self.keep(len)
+    }
+
+    /// Count the bytes of paths before they are stored.
+    fn keep(&mut self, len: usize) -> Result<(), BuildError> {
+        self.paths += len;
+        if self.paths > MAX_PATHS {
+            return Err(self
+                .context
+                .unsupported("the paths of the files for the autoloader exceed 256 MiB"));
         }
         Ok(())
     }
@@ -812,7 +831,7 @@ impl Tree<'_> {
             ".git",
             ".hg",
         ];
-        self.visit(1)?;
+        self.visit(directory.len())?;
         let mut files = Vec::new();
         // Whether the directory that a path is in has it as a regular file.
         let mut open = vec![(directory.to_owned(), false)];
@@ -831,30 +850,28 @@ impl Tree<'_> {
                 }
                 continue;
             };
-            let mut names = Vec::new();
-            let entries = list(&directory)?;
-            // Also those that are not followed, since a link can lead to them again.
-            self.visit(entries.len())?;
-            for (name, regular) in entries {
+            let prefix = match path.as_str() {
+                "" => String::new(),
+                path => format!("{path}/"),
+            };
+            let mut paths = Vec::new();
+            for entry in list(&directory)? {
+                let (name, regular) = entry?;
+                // Also those that are not followed, since a link can lead to them again.
+                self.visit(prefix.len() + name.len())?;
                 let name = String::from_utf8(name).map_err(|_| {
                     self.context
                         .unsupported(&format!("file name in {path:?} is not UTF-8"))
                 })?;
                 if !name.starts_with('.') && !VERSION_CONTROL.contains(&name.as_str()) {
-                    names.push((name, regular));
+                    paths.push((format!("{prefix}{name}"), regular));
                 }
             }
             if path.is_empty() && with_vendor {
-                names.push(("vendor".into(), false));
+                paths.push(("vendor".into(), false));
             }
-            names.sort_unstable();
-            open.extend(names.into_iter().rev().map(|(name, regular)| {
-                if path.is_empty() {
-                    (name, regular)
-                } else {
-                    (format!("{path}/{name}"), regular)
-                }
-            }));
+            paths.sort_unstable();
+            open.extend(paths.into_iter().rev());
         }
         Ok(files)
     }
@@ -868,21 +885,21 @@ enum Node {
 
 /// The names in a directory, and whether each is a regular file.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn list(directory: &File) -> io::Result<Vec<(Vec<u8>, bool)>> {
-    let mut names = Vec::new();
-    for entry in rustix::fs::Dir::read_from(directory)? {
-        let entry = entry?;
+fn list(directory: &File) -> io::Result<impl Iterator<Item = io::Result<(Vec<u8>, bool)>>> {
+    let entries = rustix::fs::Dir::read_from(directory)?;
+    Ok(entries.filter_map(|entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => return Some(Err(err.into())),
+        };
         let name = entry.file_name().to_bytes();
-        if !matches!(name, b"." | b"..") {
-            let regular = entry.file_type() == rustix::fs::FileType::RegularFile;
-            names.push((name.to_vec(), regular));
-        }
-    }
-    Ok(names)
+        let regular = entry.file_type() == rustix::fs::FileType::RegularFile;
+        (!matches!(name, b"." | b"..")).then(|| Ok((name.to_vec(), regular)))
+    }))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn list(_: &File) -> io::Result<Vec<(Vec<u8>, bool)>> {
+fn list(_: &File) -> io::Result<std::iter::Empty<io::Result<(Vec<u8>, bool)>>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -1119,6 +1136,8 @@ impl Scan<'_, '_> {
         }
         let classes = self.syntax.classes(&bytes);
         self.spend(classes.iter().map(Vec::len).sum())?;
+        // Here and in `scanned`. It can be much longer than `file`.
+        self.tree.keep(2 * real.len())?;
         let classes: Names = classes.into();
         self.parsed.insert(real.clone(), classes.clone());
         Ok(Some((real, classes)))
@@ -1235,6 +1254,7 @@ mod tests {
             src: &Beneath::open(&path("src")).unwrap(),
             out: &Beneath::open(&path("out")).unwrap(),
             visited: 0,
+            paths: 0,
         };
         let files = tree.files("vendor/a/b", false).unwrap();
         // The FIFO is not opened, which would block.
@@ -1259,11 +1279,81 @@ mod tests {
         tree.visited = MAX_VISITED - 14;
         tree.files("vendor/a/b", false).unwrap();
         assert_eq!(tree.visited, MAX_VISITED);
-        // A directory counts before its names are followed.
+        // The names of a directory count before they are followed.
         tree.visited = MAX_VISITED - 3;
         let error = tree.files("vendor/a/b", false).unwrap_err();
         assert!(error.to_string().contains("2,000,000 files"), "{error}");
-        assert_eq!(tree.visited, MAX_VISITED + 8);
+        assert_eq!(tree.visited, MAX_VISITED + 1);
+    }
+
+    /// Each link back to a directory gives all its files another, longer path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn limits_the_bytes_of_paths() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let context = Context {
+            drv: "a.drv",
+            hook: "hook",
+        };
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let package = dir.path().join("out/vendor/a/b");
+        fs::create_dir_all(package.join("long")).unwrap();
+        for file in ["x.php", "y.php"] {
+            fs::write(package.join(file), "<?php class A {}").unwrap();
+        }
+        symlink("..", package.join("long/l")).unwrap();
+        let src = &Beneath::open(&dir.path().join("src")).unwrap();
+        let out = &Beneath::open(&dir.path().join("out")).unwrap();
+        let tree = |paths| Tree {
+            context: &context,
+            src,
+            out,
+            visited: 0,
+            paths,
+        };
+
+        // A path can lead through 40 links. The last `l` counts, but leads nowhere.
+        let mut all = tree(0);
+        let files = all.files("vendor/a/b", false).unwrap();
+        assert_eq!(files.len(), 41 * 2);
+        let base = "vendor/a/b".len();
+        let paths =
+            |round: usize| 4 * (base + round * "/long/l".len()) + "/long/long/l/x.php/y.php".len();
+        let size = base + (0..=40).map(paths).sum::<usize>();
+        assert_eq!(all.paths, size);
+
+        let reason = "the paths of the files for the autoloader exceed 256 MiB";
+        tree(MAX_PATHS - size).files("vendor/a/b", false).unwrap();
+        let mut limited = tree(MAX_PATHS - size + 1);
+        let error = limited.files("vendor/a/b", false).unwrap_err();
+        assert!(matches!(&error, BuildError::Unsupported(text) if text.contains(reason)));
+        // Nothing is listed after the path that is too much.
+        let mut limited = tree(MAX_PATHS - base);
+        limited.files("vendor/a/b", false).unwrap_err();
+        assert_eq!(limited.visited, 2);
+
+        // The class map keeps the paths without links as well.
+        let real = 2 * 2 * "vendor/a/b/x.php".len();
+        for (paths, expected) in [(size + real, true), (size + real - 1, false)] {
+            let mut tree = tree(MAX_PATHS - paths);
+            let mut scan = Scan {
+                tree: &mut tree,
+                syntax: Syntax {
+                    attributes: true,
+                    enums: true,
+                    checks_backslash: true,
+                },
+                excluded: Vec::new(),
+                steps: 0,
+                parsed: HashMap::new(),
+                scanned: HashSet::new(),
+                size: 0,
+                classes: BTreeMap::new(),
+            };
+            assert_eq!(scan.classmap("vendor/a/b").is_ok(), expected);
+        }
     }
 
     #[test]

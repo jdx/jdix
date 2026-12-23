@@ -38,6 +38,7 @@ use crate::{BuildError, Input};
 use LockError::{Invalid as BadLock, Unsupported as UnsupportedLock};
 use serde::Deserialize;
 use serde_json::Map;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
@@ -268,8 +269,9 @@ fn is_executable(meta: &fs::Metadata) -> bool {
 struct Binary {
     /// Its path in `vendor`, as Composer writes it in the proxy.
     path: String,
-    /// The file's own path in the output, without links.
-    real: Vec<u8>,
+    /// The SHA-256 of the file's own path in the output, without links. Links
+    /// can lead many binaries to a file with a long path.
+    real: [u8; 32],
 }
 
 /// The binaries of all packages, by their name in `vendor/bin`. Composer makes
@@ -311,6 +313,7 @@ fn binaries(
                 make_executable(&file)?;
                 let path = format!("{package}/{path}");
                 let name = name.to_owned();
+                let real = Sha256::digest(&real).into();
                 binaries.insert(name, Binary { path, real });
             }
         }
@@ -346,7 +349,7 @@ fn write_proxies(
     for (name, Binary { path, real }) in binaries {
         // With a link before a `..`, the path in the proxy can be of another file.
         let file = match out.find(&format!("vendor/{path}"))? {
-            Found::File(found, file) if found == *real => file,
+            Found::File(found, file) if Sha256::digest(&found)[..] == real[..] => file,
             _ => {
                 return Err(context.unsupported(&format!(
                     "{COMPOSER_LOCK} has a binary that is not the file at {path:?}"
