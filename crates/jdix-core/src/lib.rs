@@ -16,7 +16,7 @@ pub use env_code::{
 };
 pub use env_steering::{STEERING, STEERING_PREFIXES, is_steering, steers};
 pub use file_lock::FileLock;
-pub use links::is_null_device_link;
+pub use links::{is_null_device_link, is_system_link};
 pub use policy::{GroupPolicy, SelectionReason};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

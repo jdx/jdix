@@ -553,6 +553,13 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// The directory of the flake that a plain path names: the nearest one at or
+/// above `path` with a `flake.nix`, up to the Git root as [open] searches.
+pub fn find_flake_dir(path: &Path) -> Result<PathBuf> {
+    let start = canonical(path)?;
+    search_up(&start, git_root(&start).as_deref())
+}
+
 // Upstream searches parent directories for flake.nix, up to the Git root.
 fn search_up(start: &Path, repo_root: Option<&Path>) -> Result<PathBuf> {
     start

@@ -604,3 +604,26 @@ fn a_saved_evaluation_does_not_skip_the_parameters_of_a_reference() {
         assert_eq!(project.dry_run(&[&at(time)]), (expected, true));
     }
 }
+
+/// An update from a directory below the flake writes the lock that a build there
+/// reads, so the evaluation saved before it no longer counts.
+#[test]
+fn an_update_from_below_the_flake_evaluates_again() {
+    let project = Project::new();
+    let deep = project.dir.join("deep/er");
+    fs::create_dir_all(&deep).unwrap();
+    let below = |args: &[&str]| project.command(args).current_dir(&deep).output().unwrap();
+    let build = || built(&below(&["-v", "build", "--dry-run", "--json"]));
+    assert_eq!(project.dry_run(&[]), ("dep-one".into(), false));
+    assert_eq!(build(), ("dep-one".into(), true));
+
+    let dep = project.fx.base.join("dep");
+    let text = "{ outputs = { self }: { tag = \"new\"; }; }";
+    fs::write(dep.join("flake.nix"), text).unwrap();
+    git(&project.fx.base, &dep, &["commit", "-qam", "new"]);
+    assert_eq!(build(), ("dep-one".into(), true));
+    assert_success(&below(&["update"]));
+    assert!(!deep.join("flake.lock").exists());
+    assert_eq!(build(), ("new-one".into(), false));
+    assert_eq!(project.dry_run(&[]), ("new-one".into(), true));
+}

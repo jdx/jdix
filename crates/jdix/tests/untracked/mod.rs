@@ -220,6 +220,31 @@ fn a_file_that_git_add_would_not_provide_is_not_suggested() {
 }
 
 #[test]
+fn a_lock_file_above_the_current_directory_is_tracked() {
+    let project = Project::new("v = dep.v;");
+    project.write("a/b/file", "");
+    let below = |args: &[&str]| {
+        let mut command = project.fx.jdix();
+        command.current_dir(project.dir.join("a/b")).args(args);
+        let out = command.output().unwrap();
+        assert_success(&out);
+        out
+    };
+    let hint = format!("  git -C {} add flake.lock\n", project.dir.display());
+    let out = below(&["lock"]);
+    assert!(stderr(&out).ends_with(&hint), "{}", stderr(&out));
+    assert_eq!(
+        project.git(&["status", "--short"]),
+        "?? a/\n?? flake.lock\n"
+    );
+    below(&["nix", "flake", "lock"]);
+    assert_eq!(
+        project.git(&["status", "--short"]),
+        " A flake.lock\n?? a/\n"
+    );
+}
+
+#[test]
 fn an_ignored_file_needs_force() {
     let project = Project::new("v = import ./extra.nix;");
     project.write(".gitignore", "extra.nix\nflake.lock\n");

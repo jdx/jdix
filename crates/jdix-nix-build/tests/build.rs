@@ -191,13 +191,16 @@ fn hashes_contents_and_accepts_links_into_staged_inputs() {
     let f = Fixture::new(r#"/bin/mkdir "$out"; /bin/ln -s "$DEP/bin/sh" "$out/tool""#);
     f.plan().unwrap().execute_trusted().unwrap();
     drop(f);
-    let f = Fixture::new(r#"/bin/mkdir "$out"; /bin/ln -s /dev/null "$out/unit""#);
-    let built = f.plan().unwrap().execute_trusted().unwrap();
-    assert_eq!(
-        fs::read_link(built.path.join("unit")).unwrap(),
-        std::path::Path::new("/dev/null")
-    );
-    drop(f);
+    for target in ["/dev/null", "/proc/mounts", "/etc/zoneinfo/UTC"] {
+        let f = Fixture::new(&format!(
+            r#"/bin/mkdir "$out"; /bin/ln -s {target} "$out/link""#
+        ));
+        let built = f.plan().unwrap().execute_trusted().unwrap();
+        assert_eq!(
+            fs::read_link(built.path.join("link")).unwrap(),
+            std::path::Path::new(target)
+        );
+    }
     for script in [
         r#"/bin/ln -s "$DEP/bin/sh" "$out""#,
         r#"/bin/ln -s "$DEP" "$out""#,

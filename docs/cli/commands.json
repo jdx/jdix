@@ -1078,8 +1078,8 @@
           {
             "name": "FLAKE",
             "usage": "[FLAKE]",
-            "help": "Flake reference",
-            "help_first_line": "Flake reference",
+            "help": "Flake reference (default: the flake here or in the nearest directory above)",
+            "help_first_line": "Flake reference (default: the flake here or in the nearest directory above)",
             "required": false,
             "double_dash": "Optional",
             "hide": false
@@ -1163,8 +1163,8 @@
           {
             "name": "flake",
             "usage": "--flake <FLAKE>",
-            "help": "The flake (default: the one here)",
-            "help_first_line": "The flake (default: the one here)",
+            "help": "The flake (default: the one here or in the nearest directory above)",
+            "help_first_line": "The flake (default: the one here or in the nearest directory above)",
             "short": [],
             "long": [
               "flake"

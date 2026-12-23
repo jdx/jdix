@@ -472,6 +472,10 @@ fn local_dir(text: Option<&str>) -> Result<(PathBuf, flakeref::FlakeRef)> {
         *path = selected.root;
         *git = Some(selected.git);
         selected.dir
+    } else if git.is_none() {
+        // As in Nix, only a plain path searches upward.
+        *path = source::find_flake_dir(path)?;
+        path.clone()
     } else {
         *path = path.canonicalize().map_err(|err| {
             Error::msg(format!(
