@@ -2,7 +2,9 @@
 //! values, and `-c` or `--` before a command's own arguments. Strip those
 //! here, then let usage-rs parse the command tree.
 use super::Error;
+use jdix_nix_build::MaxJobs;
 use std::ffi::OsString;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use usage_rs::{Args, Cli, Subcommands};
 
@@ -24,6 +26,8 @@ pub struct Globals {
     pub keep_going: bool,
     /// `--cores`, or `--option cores`. `0` means every available CPU, as in Nix.
     pub cores: Option<u32>,
+    /// `--max-jobs`, `-j`, or `--option max-jobs`.
+    pub max_jobs: Option<MaxJobs>,
     pub help: bool,
     pub version: bool,
 }
@@ -159,7 +163,7 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
                 let name = next(&mut i, s)?;
                 let value = next(&mut i, s)?;
                 match name.as_str() {
-                    "max-jobs" => max_jobs(&value)?,
+                    "max-jobs" => g.max_jobs = Some(max_jobs(&value)?),
                     "cores" => g.cores = Some(cores(&value)?),
                     _ => g.options.push((name, value)),
                 }
@@ -190,7 +194,7 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
             }
             "-k" | "--keep-going" => g.keep_going = true,
             "--system" => g.system = Some(value(&mut i)?),
-            "-j" | "--max-jobs" => max_jobs(&value(&mut i)?)?,
+            "-j" | "--max-jobs" => g.max_jobs = Some(max_jobs(&value(&mut i)?)?),
             "--cores" => g.cores = Some(cores(&value(&mut i)?)?),
             "--help" => g.help = true,
             "--version" => g.version = true,
@@ -229,20 +233,28 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
     Ok(out)
 }
 
-/// Check a `max-jobs` value. jdix builds one derivation at a time, which
-/// any limit of one or more allows. 0 would forbid local builds, and jdix
-/// has no remote builders to take them.
-fn max_jobs(value: &str) -> Result<(), Error> {
-    match value.parse::<u32>() {
-        Ok(0) => Err(Error::Unsupported(
+/// Read a `max-jobs` flag. 0 would forbid local builds, and jdix has no
+/// remote builders to take them.
+fn max_jobs(value: &str) -> Result<MaxJobs, Error> {
+    match parse_max_jobs(value) {
+        Some(Some(max_jobs)) => Ok(max_jobs),
+        Some(None) => Err(Error::Unsupported(
             "'max-jobs = 0': it forbids local builds, and jdix has no remote builders".into(),
         )),
-        Ok(_) => Ok(()),
-        Err(_) if value == "auto" => Ok(()),
-        Err(_) => Err(Error::Usage(format!(
+        None => Err(Error::Usage(format!(
             "invalid value '{value}' for 'max-jobs'"
         ))),
     }
+}
+
+/// A `max-jobs` value, `auto` or a number: `Some(None)` for 0, and `None`
+/// for anything else.
+pub fn parse_max_jobs(value: &str) -> Option<Option<MaxJobs>> {
+    if value == "auto" {
+        return Some(Some(MaxJobs::Auto));
+    }
+    let jobs = value.parse::<u32>().ok()?;
+    Some(NonZeroU32::new(jobs).map(MaxJobs::Limit))
 }
 
 fn cores(value: &str) -> Result<u32, Error> {
@@ -616,9 +628,20 @@ mod tests {
             Err(Error::Usage(_))
         ));
         for value in ["1", "8", "auto"] {
-            let parts = split(&words(&["build", "--max-jobs", value, "."])).unwrap();
-            assert_eq!(parts.words, words(&["build", "."]));
-            assert!(parts.globals.options.is_empty());
+            for argv in [
+                &["build", "--max-jobs", value, "."][..],
+                &["build", "-j", value, "."],
+                &["build", "--option", "max-jobs", value, "."],
+            ] {
+                let parts = split(&words(argv)).unwrap();
+                assert_eq!(parts.words, words(&["build", "."]));
+                assert!(parts.globals.options.is_empty());
+                let expected = match value.parse() {
+                    Ok(jobs) => MaxJobs::Limit(jobs),
+                    Err(_) => MaxJobs::Auto,
+                };
+                assert_eq!(parts.globals.max_jobs, Some(expected), "{argv:?}");
+            }
         }
     }
 
@@ -667,6 +690,10 @@ mod tests {
         .unwrap();
         assert_eq!(parts.globals.system.as_deref(), Some("aarch64-linux"));
         assert_eq!(parts.globals.cores, Some(4));
+        assert_eq!(
+            parts.globals.max_jobs,
+            Some(MaxJobs::Limit(NonZeroU32::new(2).unwrap()))
+        );
         assert_eq!(parts.words, words(&["build", "."]));
         assert!(matches!(
             split(&words(&["build", "--max-jobs=0"])),

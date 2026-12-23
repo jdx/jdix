@@ -75,8 +75,9 @@ pub struct StoreInputs {
     /// reserved.
     pub sandbox_paths: BTreeMap<String, String>,
     /// Parallelism exposed to builders as `NIX_BUILD_CORES`. `0` means every
-    /// available CPU, as in Nix. `None` defaults to `1`. Not part of the
-    /// recipe ID or build directory.
+    /// available CPU, as in Nix. With `None`, a [crate::BuildGraph] shares
+    /// the available CPUs between the builds it runs at once, and a single
+    /// [StorePlan] gets `1`. Not part of the recipe ID or build directory.
     pub cores: Option<u32>,
 }
 
@@ -146,10 +147,11 @@ pub struct StoreOutput {
     /// The output first, then every object reachable from its references,
     /// including other outputs of the same derivation.
     pub runtime_closure: Vec<LocalObject>,
-    /// Store paths the output mentions that name no input or output. Like
-    /// Nix, the audit treats them as text: they are never references and
-    /// never enter the runtime closure. Relocation points them at paths
-    /// that never exist and lists them in its report.
+    /// Store paths the output mentions that name no input or output. They
+    /// never enter the runtime closure. Like Nix, the audit looks only at the
+    /// hash part: another name with the hash of an input or output references
+    /// that object, and any other path is text. Relocation points them at
+    /// paths that never exist and lists them in its report.
     pub dangling: BTreeSet<String>,
 }
 
@@ -807,8 +809,9 @@ impl StorePlan {
     /// An existing build directory is never reused or deleted. After the build,
     /// every output must be a regular file or directory. Each one's NAR is
     /// scanned for the hash parts of the mounted closure and of every output,
-    /// as Nix does. Any other complete store reference fails the build, and
-    /// so do references that make outputs refer to each other in a cycle.
+    /// as Nix does. Any other store path is listed in
+    /// [StoreOutput::dangling]. References that make outputs refer to each
+    /// other in a cycle fail the build.
     /// Returns each output by name.
     pub fn execute_trusted(self) -> Result<StoreOutputs, BuildError> {
         Ok(self.execute_built()?.outputs)

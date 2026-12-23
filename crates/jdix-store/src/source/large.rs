@@ -6,7 +6,7 @@ pub use trace::{SourceReads, SourceTrace};
 
 use super::{
     Entry, HEADER, Limited, MAX_PATH, Node, Raw, RawKind, VerifiedSource, Window, invalid, io,
-    validate_path,
+    too_large, validate_path,
 };
 use crate::nar;
 use sha2::{Digest, Sha256};
@@ -546,7 +546,7 @@ struct Digesting {
 impl Write for Digesting {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.len + buf.len() > self.max {
-            return Err(invalid("source NAR exceeds size limit"));
+            return Err(too_large("source NAR exceeds size limit"));
         }
         self.hash.update(buf);
         self.len += buf.len();

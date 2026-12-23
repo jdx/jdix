@@ -7,6 +7,130 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.2.0...jdix-nix-build-v1.3.0) - 2026-12-23
+
+### Added
+
+- *(nix-build)* fetch Composer vendor directories natively ([#830](https://github.com/jdx/jdix/pull/830))
+
+### Fixed
+
+- *(nix-build)* refuse local inputs that a downloaded flake names ([#901](https://github.com/jdx/jdix/pull/901))
+- *(nix-eval)* ignore extra slashes in a forge URL's path ([#910](https://github.com/jdx/jdix/pull/910))
+- *(nix-build)* lock flakes whose outputs contain path literals ([#902](https://github.com/jdx/jdix/pull/902))
+
+## [1.2.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.1.0...jdix-nix-build-v1.2.0) - 2026-12-23
+
+### Added
+
+- *(nix-eval)* accept store-path locks under nixpkgs channel names ([#892](https://github.com/jdx/jdix/pull/892))
+- *(nix-build)* realize fetchNupkg without its signature natively ([#775](https://github.com/jdx/jdix/pull/775))
+- *(nix-build)* realize mkComposerRepository natively ([#774](https://github.com/jdx/jdix/pull/774))
+- *(nix-eval)* accept escaped hash characters in tarball URLs ([#825](https://github.com/jdx/jdix/pull/825))
+- *(nix-eval)* accept file inputs from any HTTPS host ([#796](https://github.com/jdx/jdix/pull/796))
+- *(nix-build)* realize fetchYarnBerryDeps natively ([#762](https://github.com/jdx/jdix/pull/762))
+- *(nix-eval)* accept a channel name locked to its own release archive ([#888](https://github.com/jdx/jdix/pull/888))
+- *(nix-build)* realize fetchPnpmDeps natively ([#755](https://github.com/jdx/jdix/pull/755))
+- *(nix-build)* fetch Yarn 1 dependencies of fetchYarnDeps ([#866](https://github.com/jdx/jdix/pull/866))
+- *(nix-eval)* accept tarball locks that repeat the declared URL ([#883](https://github.com/jdx/jdix/pull/883))
+- *(nix-build)* recognize the fetchpatch scripts of older nixpkgs ([#877](https://github.com/jdx/jdix/pull/877))
+- *(nix-eval)* accept tarball inputs locked to an immutable link ([#878](https://github.com/jdx/jdix/pull/878))
+- *(nix-build)* recognize fetchzip scripts of older nixpkgs ([#873](https://github.com/jdx/jdix/pull/873))
+- *(nix)* apply inputs.self options only to Git trees ([#806](https://github.com/jdx/jdix/pull/806))
+- *(eval)* select directories in locked git inputs ([#826](https://github.com/jdx/jdix/pull/826))
+- *(nix-eval)* bind relative path inputs to their flake's verified tree ([#763](https://github.com/jdx/jdix/pull/763))
+- *(nix-build)* support .zip files in fetchzip ([#836](https://github.com/jdx/jdix/pull/836))
+- *(nix-eval)* read files in the closure of a built output ([#844](https://github.com/jdx/jdix/pull/844))
+- *(nix-build)* accept the system features Nix grants by default ([#768](https://github.com/jdx/jdix/pull/768))
+- *(nix)* substitute locked nixpkgs store paths from a binary cache ([#766](https://github.com/jdx/jdix/pull/766))
+- *(nix-build)* support exportReferencesGraph ([#821](https://github.com/jdx/jdix/pull/821))
+- *(nix-build)* accept the fetchgit preFetch of zon2nix ([#852](https://github.com/jdx/jdix/pull/852))
+- *(build)* build i686-linux derivations on x86_64 Linux ([#838](https://github.com/jdx/jdix/pull/838))
+- *(nix-build)* support fetchgit without structured attributes ([#812](https://github.com/jdx/jdix/pull/812))
+- *(build)* accept nixpkgs' TeX Live attributes ([#843](https://github.com/jdx/jdix/pull/843))
+- *(store)* unpack bzip2-compressed source tarballs ([#834](https://github.com/jdx/jdix/pull/834))
+- *(nix-eval)* accept the small and Darwin channels of a stable release ([#818](https://github.com/jdx/jdix/pull/818))
+- *(nix-build)* realize fetchNpmDeps natively ([#746](https://github.com/jdx/jdix/pull/746))
+- *(nix-eval)* support builtins.trace ([#788](https://github.com/jdx/jdix/pull/788))
+- *(relocate)* stream files over 512 MiB into a prefix ([#743](https://github.com/jdx/jdix/pull/743))
+- *(nix-eval)* support builtins.fetchGit with submodules ([#741](https://github.com/jdx/jdix/pull/741))
+- *(nix-build)* enforce allowedReferences and allowedRequisites on ordinary derivations ([#742](https://github.com/jdx/jdix/pull/742))
+- *(nix)* support submodules and multi-option queries on locked git inputs ([#738](https://github.com/jdx/jdix/pull/738))
+- *(nix-eval)* support locked release tarballs, github archives without lastModified, and raw.githubusercontent.com JSON files ([#733](https://github.com/jdx/jdix/pull/733))
+- *(nix)* support `type = "sourcehut"` locked flake inputs ([#732](https://github.com/jdx/jdix/pull/732))
+- *(nix-build)* support .gitattributes eol=crlf in fetchgit checkouts ([#727](https://github.com/jdx/jdix/pull/727))
+- *(nix-eval,nix-build)* preserve and stage builtins.toFile generated texts ([#725](https://github.com/jdx/jdix/pull/725))
+- *(relocate)* raise per-file input limit to 512 MiB ([#730](https://github.com/jdx/jdix/pull/730))
+- *(store,eval)* support sha1 and md5 fixed-output hashes ([#722](https://github.com/jdx/jdix/pull/722))
+- *(nix-build)* support fetch-from-pypi.sh fixed outputs ([#717](https://github.com/jdx/jdix/pull/717))
+- *(nix-build)* support __structuredAttrs in fetchCargoVendor staging ([#715](https://github.com/jdx/jdix/pull/715))
+
+### Fixed
+
+- *(nix-build)* do not follow links to a mirrors list or out of a worktree ([#899](https://github.com/jdx/jdix/pull/899))
+- *(nix-build)* read mirror lists from NixOS 24.05 to 25.11 writeText ([#882](https://github.com/jdx/jdix/pull/882))
+- *(nix-build)* keep timestamps in fetchpatch file headers ([#884](https://github.com/jdx/jdix/pull/884))
+- *(nix-build)* accept the older zig2nix fetch script ([#875](https://github.com/jdx/jdix/pull/875))
+- *(store)* let captured outputs hold more link text ([#874](https://github.com/jdx/jdix/pull/874))
+- *(nix-eval)* accept flake directories with extra slashes ([#872](https://github.com/jdx/jdix/pull/872))
+- *(http)* retry temporary download errors ([#868](https://github.com/jdx/jdix/pull/868))
+- *(nix-eval)* accept an empty output hash with an explicit algorithm ([#865](https://github.com/jdx/jdix/pull/865))
+- *(nix-build)* accept a cargo-vendor src inside a store object ([#859](https://github.com/jdx/jdix/pull/859))
+- *(nix-eval)* ignore slashes after a github URL's path ([#765](https://github.com/jdx/jdix/pull/765))
+- *(relocate)* rename the store directory where scripts name it alone ([#779](https://github.com/jdx/jdix/pull/779))
+- *(nix-build)* key saved activations by modification time and lock override ([#857](https://github.com/jdx/jdix/pull/857))
+- *(nix-eval)* ignore other top-level attributes of a locked input ([#793](https://github.com/jdx/jdix/pull/793))
+- *(nix-eval)* accept a child's follows path that its parent replaces ([#750](https://github.com/jdx/jdix/pull/750))
+- *(nix-eval)* accept channel archive URLs that repeat the locked revision ([#800](https://github.com/jdx/jdix/pull/800))
+- *(nix-build)* satisfy Clippy's drop_non_drop lint on macOS ([#855](https://github.com/jdx/jdix/pull/855))
+- *(develop)* find sh in macOS dev shells ([#784](https://github.com/jdx/jdix/pull/784))
+- *(nix-eval)* accept the null device as an empty file input ([#782](https://github.com/jdx/jdix/pull/782))
+- *(nix-build)* follow a redirected git repository for the POSTs ([#795](https://github.com/jdx/jdix/pull/795))
+- *(nix-eval)* ignore stale follows overrides that rename an input ([#756](https://github.com/jdx/jdix/pull/756))
+- *(nix-eval)* accept dated, qualified and slashed GitHub refs in locked inputs ([#764](https://github.com/jdx/jdix/pull/764))
+- *(build)* accept outputs their owner cannot write to ([#841](https://github.com/jdx/jdix/pull/841))
+- *(real-flakes)* leave quoted source out of stored errors ([#811](https://github.com/jdx/jdix/pull/811))
+- *(nix-eval)* accept every source form in a replaced input ([#798](https://github.com/jdx/jdix/pull/798))
+- *(nix-eval)* accept the full spellings of an indirect input ([#792](https://github.com/jdx/jdix/pull/792))
+- *(nix-build)* pass a derivation's HOME to its store build ([#781](https://github.com/jdx/jdix/pull/781))
+- *(nix-eval)* accept a directory and a ref in one forge URL query ([#769](https://github.com/jdx/jdix/pull/769))
+- *(nix-build)* wait for processes a macOS shell left writing ([#760](https://github.com/jdx/jdix/pull/760))
+- *(nix-eval)* accept GitHub names that differ in case within a lock node ([#749](https://github.com/jdx/jdix/pull/749))
+- *(nix-build)* derive the macOS signal rule from observed behavior ([#810](https://github.com/jdx/jdix/pull/810))
+- *(nix-build)* reimplement derivation fields from documented behavior ([#813](https://github.com/jdx/jdix/pull/813))
+- *(nix-eval)* accept recursive sets in flake input declarations ([#819](https://github.com/jdx/jdix/pull/819))
+- *(nix-build)* unpack fetchFromGitLab archives ([#814](https://github.com/jdx/jdix/pull/814))
+- *(nix)* accept a forge URL that names the forge's own host ([#801](https://github.com/jdx/jdix/pull/801))
+- *(nix-eval)* resolve empty and dot components in paths into a built output ([#794](https://github.com/jdx/jdix/pull/794))
+- *(nix-eval)* accept file and tarball inputs that declare their type ([#776](https://github.com/jdx/jdix/pull/776))
+- *(nix-build)* accept a git tree ID as a fetchgit rev ([#767](https://github.com/jdx/jdix/pull/767))
+- *(nix-eval)* ignore empty components in follows paths ([#757](https://github.com/jdx/jdix/pull/757))
+- *(nix-eval)* accept indirect flake-parts pinned to its official repository ([#753](https://github.com/jdx/jdix/pull/753))
+- *(nix-eval)* accept percent-encoded FlakeHub version ranges ([#752](https://github.com/jdx/jdix/pull/752))
+- *(nix-eval)* evaluate an input under its locked flake flag ([#751](https://github.com/jdx/jdix/pull/751))
+- *(nix-eval)* accept GitLab inputs on another host ([#747](https://github.com/jdx/jdix/pull/747))
+- *(nix-eval)* accept registry names in replaced input declarations ([#748](https://github.com/jdx/jdix/pull/748))
+- *(nix-build)* reimplement output checks from documented behavior ([#797](https://github.com/jdx/jdix/pull/797))
+- *(nix-build)* derive the macOS version file rule from observed behavior ([#807](https://github.com/jdx/jdix/pull/807))
+- *(nix-eval)* reimplement readFile references from documented behavior ([#804](https://github.com/jdx/jdix/pull/804))
+- *(nix-eval)* accept a flake flag next to follows ([#777](https://github.com/jdx/jdix/pull/777))
+- *(nix-eval)* accept GitLab refs written in a flake URL ([#754](https://github.com/jdx/jdix/pull/754))
+- *(nix-build)* support 2-arg stdenv_script and mirror forwarding in unstructured fetchurl ([#737](https://github.com/jdx/jdix/pull/737))
+- *(nix-build)* ignore HOME in devShell root derivations ([#736](https://github.com/jdx/jdix/pull/736))
+- *(nix-eval)* attach verified store references as Opaque context in IFD readFile ([#734](https://github.com/jdx/jdix/pull/734))
+- *(nix-build)* support nixpkgs fetchpatch decode quoting and unquoted args ([#728](https://github.com/jdx/jdix/pull/728))
+- *(deps)* update gix to 0.91 to pick up the .git protection fix ([#718](https://github.com/jdx/jdix/pull/718))
+- *(nix-build)* normalize local and fixed output mtime to store epoch ([#713](https://github.com/jdx/jdix/pull/713))
+
+### Other
+
+- *(nix-eval)* continue evaluation after an import from a derivation ([#880](https://github.com/jdx/jdix/pull/880))
+- *(nix-build)* correct what a locked Git fetch reads locally ([#861](https://github.com/jdx/jdix/pull/861))
+- *(nix-build)* expect a reference from an input's hash under another name ([#856](https://github.com/jdx/jdix/pull/856))
+- *(nix-build)* review Go modules outside a cohort project's go.sum ([#824](https://github.com/jdx/jdix/pull/824))
+- *(real-flakes)* refresh the aarch64-darwin scoreboard ([#761](https://github.com/jdx/jdix/pull/761))
+- *(real-flakes)* read workspace version dynamically and allow COHORT override ([#739](https://github.com/jdx/jdix/pull/739))
+
 ## [1.1.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.0.0...jdix-nix-build-v1.1.0) - 2026-12-20
 
 ### Other

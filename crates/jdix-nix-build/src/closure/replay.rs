@@ -613,6 +613,7 @@ impl RecordedPlan {
                 public_go_proxy: options.public_go_proxy,
                 sandboxed: true,
                 cores: options.cores,
+                max_jobs: options.max_jobs,
             },
             transport,
         )?;
@@ -1117,6 +1118,7 @@ impl LocalBuildReceipt {
             public_go_proxy: restricted.as_ref(),
             shallow_git: options.shallow_git,
             cores: options.cores,
+            max_jobs: options.max_jobs,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };

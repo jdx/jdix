@@ -1,0 +1,94 @@
+//! Why an input has no source, in more detail than the public [BuildError].
+use crate::BuildError;
+use jdix_store::source::LimitExceeded;
+use std::io;
+
+/// A public error, and what jdix has to know about it to decide whether to
+/// carry on without the input.
+#[derive(Debug)]
+pub(super) struct Failure {
+    error: BuildError,
+    cause: Option<Cause>,
+}
+
+#[derive(Debug)]
+enum Cause {
+    /// The source is over a size or entry limit.
+    Limit,
+    /// The server refused the request, so there is nothing to verify.
+    Refused(String),
+}
+
+impl Failure {
+    pub(super) fn limit(error: BuildError) -> Self {
+        Self {
+            error,
+            cause: Some(Cause::Limit),
+        }
+    }
+
+    pub(super) fn refused(error: BuildError, reason: String) -> Self {
+        Self {
+            error,
+            cause: Some(Cause::Refused(reason)),
+        }
+    }
+
+    /// Classify a failure to decode a fetched archive.
+    pub(super) fn archive(err: &io::Error, message: String) -> Self {
+        let error = match err.kind() {
+            io::ErrorKind::Unsupported => BuildError::Unsupported(message),
+            _ => BuildError::Invalid(message),
+        };
+        if LimitExceeded::is_in(err) {
+            Self::limit(error)
+        } else {
+            error.into()
+        }
+    }
+
+    pub(super) fn error(&self) -> &BuildError {
+        &self.error
+    }
+
+    pub(super) fn is_limit(&self) -> bool {
+        matches!(self.cause, Some(Cause::Limit))
+    }
+
+    /// Whether the input is of a kind that jdix does not support.
+    pub(super) fn is_unsupported(&self) -> bool {
+        self.cause.is_none() && matches!(self.error, BuildError::Unsupported(_))
+    }
+
+    /// Why the input cannot be had. `None` if something is wrong instead,
+    /// which must stop the whole flake.
+    pub(super) fn reason(&self) -> Option<String> {
+        match (&self.cause, &self.error) {
+            (Some(Cause::Refused(reason)), _) => Some(reason.clone()),
+            (Some(Cause::Limit), BuildError::Invalid(reason))
+            | (_, BuildError::Unsupported(reason)) => Some(reason.clone()),
+            (Some(Cause::Limit), err) | (None, err @ BuildError::Fetch { .. }) => {
+                Some(err.to_string())
+            }
+            (None, _) => None,
+        }
+    }
+}
+
+impl From<BuildError> for Failure {
+    fn from(error: BuildError) -> Self {
+        Self { error, cause: None }
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(err: io::Error) -> Self {
+        BuildError::from(err).into()
+    }
+}
+
+impl From<Failure> for BuildError {
+    fn from(failure: Failure) -> Self {
+        failure.error
+    }
+}

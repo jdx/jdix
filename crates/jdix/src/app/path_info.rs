@@ -82,7 +82,7 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
                 attr,
                 outputs,
             } => {
-                let (flake, inputs) = session.open(&flake)?;
+                let (flake, inputs) = session.open_available(&flake)?;
                 let fetches = session.fetches();
                 let resolved =
                     session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;

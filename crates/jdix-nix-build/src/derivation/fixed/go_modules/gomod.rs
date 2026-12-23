@@ -4,9 +4,11 @@
 //! compared as <https://go.dev/ref/mod#versions> and
 //! <https://go.dev/ref/mod#go-mod-file-go> say.
 
+use super::Stop;
+use super::budget::{Budget, STEP, check_length};
 use super::source::unquote;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A module at a version, or a directory if the version is empty.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,56 +31,75 @@ pub(super) struct GoMod {
     pub(super) go: Option<String>,
     pub(super) require: Vec<Version>,
     pub(super) replace: Vec<Replace>,
+    /// Where in `replace` the first directive for each module is.
+    replaced: BTreeMap<Version, usize>,
     pub(super) exclude: BTreeSet<Version>,
     pub(super) tool: Vec<String>,
     pub(super) ignore: Vec<String>,
 }
 
+/// Whose `go.mod` file is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Main,
+    /// Whether the versions that it requires are needed.
+    Dependency(bool),
+}
+
 impl GoMod {
     /// The main module's file.
-    pub(super) fn parse(text: &[u8]) -> Result<Self, String> {
-        Self::read(text, true)
+    pub(super) fn parse(text: &[u8], budget: &Budget) -> Result<Self, Stop> {
+        Self::read(text, Of::Main, budget)
     }
 
-    /// The file of a dependency, of which only `module`, `go` and `require`
-    /// matter. A newer Go may have written lines that nobody here knows.
-    pub(super) fn parse_dependency(text: &[u8]) -> Result<Self, String> {
-        Self::read(text, false)
+    /// The file of a dependency, of which only `module`, `go` and, if `require`
+    /// is set, what it requires matter. A newer Go may have written lines that
+    /// nobody here knows.
+    pub(super) fn parse_dependency(
+        text: &[u8],
+        require: bool,
+        budget: &Budget,
+    ) -> Result<Self, Stop> {
+        Self::read(text, Of::Dependency(require), budget)
     }
 
-    fn read(text: &[u8], main: bool) -> Result<Self, String> {
-        let text = std::str::from_utf8(text).map_err(|_| "is not UTF-8")?;
+    fn read(text: &[u8], of: Of, budget: &Budget) -> Result<Self, Stop> {
+        let text = std::str::from_utf8(text).map_err(|_| "is not UTF-8".to_owned())?;
         let mut file = Self::default();
-        let mut block: Option<String> = None;
+        let mut block: Option<&str> = None;
         for (index, line) in text.lines().enumerate() {
-            let mut add = || -> Result<(), String> {
-                let tokens = tokens(line)?;
-                let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
-                match (&block, words.as_slice()) {
+            budget.step(STEP + line.len() as u64)?;
+            let mut add = || -> Result<(), Stop> {
+                match (block, tokens(line)?.as_slice()) {
                     (_, []) => {}
                     (Some(_), [")"]) => block = None,
-                    (Some(verb), words) => file.add(verb, words, main)?,
+                    (Some(verb), words) => file.add(verb, words, of, budget)?,
                     (None, [_, "(", ")"]) => {}
-                    (None, [verb, "("]) => block = Some((*verb).to_owned()),
-                    (None, [verb, words @ ..]) => file.add(verb, words, main)?,
+                    (None, [verb, "("]) => block = Some(*verb),
+                    (None, [verb, words @ ..]) => file.add(verb, words, of, budget)?,
                 }
                 Ok(())
             };
-            add().map_err(|reason| format!("line {}: {reason}", index + 1))?;
+            add().map_err(|stop| stop.in_file(format_args!("line {}:", index + 1)))?;
         }
         match block {
-            Some(verb) => Err(format!("the {verb} block has no end")),
+            Some(verb) => Err(format!("the {verb} block has no end").into()),
             None => Ok(file),
         }
     }
 
-    fn add(&mut self, verb: &str, words: &[&str], main: bool) -> Result<(), String> {
-        let bad = || format!("unsupported {verb} directive");
+    fn add(&mut self, verb: &str, words: &[&str], of: Of, budget: &Budget) -> Result<(), Stop> {
+        let bad = || Stop::from(format!("unsupported {verb} directive"));
+        let main = of == Of::Main;
         match (verb, words) {
             ("module", &[path]) if self.module.is_none() => {
-                self.module = Some(string(path)?);
+                let path = string(path)?;
+                budget.keep(1, path.len())?;
+                self.module = Some(path);
             }
             ("go", &[version]) if self.go.is_none() => {
+                check_length(version)?;
+                budget.keep(1, version.len())?;
                 let version = if is_go_version(version) {
                     Some(version)
                 } else if main {
@@ -88,11 +109,19 @@ impl GoMod {
                 };
                 self.go = Some(version.ok_or_else(bad)?.to_owned());
             }
-            ("require", &[path, version]) => self.require.push(module(path, version)?),
+            ("require", &[path, version]) => {
+                let module = module(path, version)?;
+                if of != Of::Dependency(false) {
+                    budget.keep_version(&module, 1)?;
+                    self.require.push(module);
+                }
+            }
             ("module" | "go" | "require", _) => return Err(bad()),
             _ if !main => {}
             ("exclude", &[path, version]) => {
-                self.exclude.insert(module(path, version)?);
+                let module = module(path, version)?;
+                budget.keep_version(&module, 1)?;
+                self.exclude.insert(module);
             }
             ("replace", words) => {
                 let at = words.iter().position(|word| *word == "=>");
@@ -108,36 +137,48 @@ impl GoMod {
                     _ => return Err(bad()),
                 };
                 if new.version.is_empty() && !is_directory(&new.path) {
-                    return Err(format!("the replacement {} has no version", new.path));
+                    return Err(format!("the replacement {} has no version", new.path).into());
                 }
                 if !new.version.is_empty() && is_directory(&new.path) {
-                    return Err(format!("the directory {} has a version", new.path));
+                    return Err(format!("the directory {} has a version", new.path).into());
                 }
-                match self.replace.iter().find(|known| known.old == old) {
-                    Some(known) if known.new != new => {
-                        return Err(format!("another replacement of {}", old.path));
+                budget.keep_version(&old, 2)?;
+                budget.keep_version(&new, 1)?;
+                match self.replaced.get(&old) {
+                    Some(known) if self.replace[*known].new != new => {
+                        return Err(format!("another replacement of {}", old.path).into());
                     }
-                    _ => self.replace.push(Replace { old, new }),
+                    Some(_) => {}
+                    None => _ = self.replaced.insert(old.clone(), self.replace.len()),
                 }
+                self.replace.push(Replace { old, new });
             }
-            ("tool", &[path]) => self.tool.push(string(path)?),
-            ("ignore", &[path]) => self.ignore.push(string(path)?),
+            ("tool" | "ignore", &[path]) => {
+                let path = string(path)?;
+                budget.keep(1, path.len())?;
+                let list = if verb == "tool" {
+                    &mut self.tool
+                } else {
+                    &mut self.ignore
+                };
+                list.push(path);
+            }
             ("exclude" | "tool" | "ignore", _) => return Err(bad()),
             ("retract" | "toolchain" | "godebug", _) => {}
-            _ => return Err(format!("unknown directive {verb:?}")),
+            _ => return Err(format!("unknown directive {verb:?}").into()),
         }
         Ok(())
     }
 
     /// What `replace` directives put in the place of `module`.
     pub(super) fn replacement(&self, module: &Version) -> Option<&Version> {
-        let of = |version: &str| {
-            self.replace
-                .iter()
-                .find(|known| known.old.path == module.path && known.old.version == version)
-                .map(|known| &known.new)
+        let any = || Version {
+            path: module.path.clone(),
+            version: String::new(),
         };
-        of(&module.version).or_else(|| of(""))
+        let known = self.replaced.get(module);
+        let known = known.or_else(|| self.replaced.get(&any()))?;
+        Some(&self.replace[*known].new)
     }
 
     /// Whether the main module's `go` directive is for at least Go 1.`minor`.
@@ -164,22 +205,24 @@ fn is_directory(path: &str) -> bool {
     path == "." || path == ".." || ["./", "../", "/"].iter().any(|dots| path.starts_with(dots))
 }
 
-fn string(word: &str) -> Result<String, String> {
-    if word.starts_with(['"', '`']) {
-        unquote(word).ok_or_else(|| format!("invalid string {word}"))
+fn string(word: &str) -> Result<String, Stop> {
+    let word = if word.starts_with(['"', '`']) {
+        unquote(word).ok_or_else(|| format!("invalid string {word}"))?
     } else {
-        Ok(word.to_owned())
-    }
+        word.into()
+    };
+    check_length(&word)?;
+    Ok(word.into_owned())
 }
 
-fn directory(path: &str) -> Result<Version, String> {
+fn directory(path: &str) -> Result<Version, Stop> {
     Ok(Version {
         path: string(path)?,
         version: String::new(),
     })
 }
 
-fn module(path: &str, version: &str) -> Result<Version, String> {
+fn module(path: &str, version: &str) -> Result<Version, Stop> {
     let version = string(version)?;
     Ok(Version {
         path: string(path)?,
@@ -187,9 +230,12 @@ fn module(path: &str, version: &str) -> Result<Version, String> {
     })
 }
 
-/// The words of a line without its comment.
-fn tokens(line: &str) -> Result<Vec<String>, String> {
+/// The words of a line without its comment. Of a line with more words than any
+/// directive that matters can have, only the first.
+fn tokens(line: &str) -> Result<Vec<&str>, String> {
     const PUNCTUATION: [char; 7] = ['(', ')', '[', ']', '{', '}', ','];
+    // `replace old v1 => new v2` has 6.
+    const MAX_WORDS: usize = 8;
     let mut tokens = Vec::new();
     let mut rest = line.trim();
     while !rest.is_empty() && !rest.starts_with("//") {
@@ -211,7 +257,9 @@ fn tokens(line: &str) -> Result<Vec<String>, String> {
                 rest[..end].find("//").unwrap_or(end)
             }
         };
-        tokens.push(rest[..end].to_owned());
+        if tokens.len() < MAX_WORDS {
+            tokens.push(&rest[..end]);
+        }
         rest = rest[end..].trim_start();
     }
     Ok(tokens)
@@ -337,6 +385,21 @@ pub(super) fn compare(a: &str, b: &str) -> Ordering {
 mod tests {
     use super::*;
 
+    fn text(stop: Stop) -> String {
+        match stop {
+            Stop::Reason(reason) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn parse(file: &[u8]) -> Result<GoMod, String> {
+        GoMod::parse(file, &Budget::new()).map_err(text)
+    }
+
+    fn parse_dependency(file: &[u8]) -> Result<GoMod, String> {
+        GoMod::parse_dependency(file, true, &Budget::new()).map_err(text)
+    }
+
     fn version(path: &str, version: &str) -> Version {
         Version {
             path: path.into(),
@@ -346,7 +409,7 @@ mod tests {
 
     #[test]
     fn reads_every_form_of_a_directive() {
-        let file = GoMod::parse(
+        let file = parse(
             br#"// A comment.
 module "example.org/app" // another
 
@@ -400,8 +463,8 @@ ignore ./static
     #[test]
     fn only_a_dependency_may_have_unknown_lines() {
         let text = b"module example.org/a\nfuture (\n\tx y z\n)\ngo 1.18.x\n";
-        assert!(GoMod::parse(text).unwrap_err().contains("line 3"));
-        let file = GoMod::parse_dependency(text).unwrap();
+        assert!(parse(text).unwrap_err().contains("line 3"));
+        let file = parse_dependency(text).unwrap();
         assert_eq!(file.go.as_deref(), Some("1.18"));
         for text in [
             "require example.org/a master",
@@ -414,8 +477,36 @@ ignore ./static
             "require (",
             "module \"example.org",
         ] {
-            assert!(GoMod::parse(text.as_bytes()).is_err(), "{text}");
+            assert!(parse(text.as_bytes()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn finds_the_replacement_of_a_version_first() {
+        let repeated = "replace example.org/a => ../any\n";
+        let text = format!(
+            "{repeated}replace example.org/a v1.0.0 => ../one\n\
+             replace example.org/b v1.0.0 => ../b\n{repeated}"
+        );
+        let file = parse(text.as_bytes()).unwrap();
+        for (path, number, new) in [
+            ("example.org/a", "v1.0.0", Some("../one")),
+            ("example.org/a", "v1.1.0", Some("../any")),
+            ("example.org/a", "", Some("../any")),
+            ("example.org/b", "v1.0.0", Some("../b")),
+            ("example.org/b", "v1.1.0", None),
+            ("example.org", "v1.0.0", None),
+        ] {
+            let found = file.replacement(&version(path, number));
+            assert_eq!(found, new.map(|new| version(new, "")).as_ref());
+        }
+        // A repeated directive stays in the list.
+        assert_eq!(file.replace.len(), 4);
+        assert_eq!(file.replace[3], file.replace[0]);
+
+        let text = format!("{text}replace example.org/a v1.0.0 => ../two\n");
+        let err = parse(text.as_bytes()).unwrap_err();
+        assert_eq!(err, "line 5: another replacement of example.org/a");
     }
 
     #[test]

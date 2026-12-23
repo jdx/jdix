@@ -8,12 +8,14 @@ mod retry;
 mod shallow;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::GitDemands;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use fetch::check_downloaded_lock;
 pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(test)]
 pub(crate) use retry::MAX_IMPORTED_OUTPUTS;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use retry::retry;
+pub(crate) use retry::{Narrow, Sources, retry};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{
@@ -26,7 +28,8 @@ pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 pub use shallow::ShallowGitSources;
 
 pub use fetch::{
-    FetchedSources, GitSourceInfo, LockedFetchPolicy, LockedFetches, Request, SourceCache,
+    FetchedSources, GitSourceInfo, LockedFetchPolicy, LockedFetches, MissingPaths, Request,
+    SourceCache,
 };
 
 use crate::BuildError;
@@ -71,7 +74,7 @@ impl<'a> FlakeSources<'a> {
         // public fields and may no longer describe the pinned lock.
         let graph = locked_inputs::resolve(lock)
             .map_err(|err| BuildError::Invalid(format!("flake lock: {err}")))?;
-        if archives.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+        if archives.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(BuildError::Invalid(
                 "expected one NAR per non-root node".into(),
             ));
@@ -153,17 +156,17 @@ impl<'a> BoundSource<'a> {
         flake: bool,
         budget: &mut IndexBudget,
     ) -> io::Result<Self> {
-        let file = pin.forge == locked_inputs::Forge::GithubFile;
+        let file = pin.forge.is_file();
         let tree = if file {
             VerifiedSource::verify_file(nar, &pin.nar_hash)?
         } else {
             VerifiedSource::verify(nar, &pin.nar_hash)?
         };
-        let dir = pin.dir.as_deref().unwrap_or_default();
-        budget.check(&tree, dir, file)?;
+        let dir = pin.directory();
+        budget.check(&tree, &dir, file)?;
         let mut source = BoundSource {
             tree,
-            dir: dir.into(),
+            dir,
             flake: None,
         };
         if flake {

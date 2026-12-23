@@ -12,16 +12,18 @@
 //! the packages that may have some.
 
 use super::composer_deps::Context;
+use super::mix_deps::Counted;
 use super::npm_deps::{Attributes, read_lock, write_file};
 use super::php::{Object, Value};
 use super::{
-    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, Upstream, downloadable,
-    materialize, set_mode, source_input, source_root, stdenv_script,
+    Json, Kind, Method, Recipe, RequestTransport, STDENV_HOOKS, STORE, SourceInput, Upstream,
+    downloadable, materialize, set_mode, source_input, source_root, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
-use jdix_store::source::{Entry, TarballLimits};
+use jdix_store::source::{Entry, PinnedArchive, TarballLimits};
 use serde_json::Map;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -81,6 +83,8 @@ prefetch-swiftpm-deps Package.resolved "$out"
 runHook postBuild"#;
 
 const MAX_PACKAGES: usize = 10_000;
+/// All that the servers send, also what no checkout needs.
+const MAX_DOWNLOADS: u64 = 4 << 30;
 /// All checkouts together, as archives. Each is also within the limits of
 /// `fetchgit`.
 const MAX_UNPACKED: usize = if usize::BITS < 64 {
@@ -245,8 +249,9 @@ pub(super) fn realize(
         nar_bytes: MAX_UNPACKED,
         entries: MAX_ENTRIES,
     };
+    let downloads = Cell::new(MAX_DOWNLOADS);
     let mut binaries = Vec::new();
-    for (name, Pin { url, rev }) in &lock.pins {
+    for (name, pin) in &lock.pins {
         let Upstream::Send(send) = &mut *upstream else {
             return Err(context.unsupported("requires Fetcher::with_requests for Git"));
         };
@@ -255,16 +260,7 @@ pub(super) fn realize(
             nar_bytes: most.nar_bytes.min(left.nar_bytes),
             entries: most.entries.min(left.entries),
         };
-        // The commit ID pins the files.
-        let archive = crate::sources::fetch_git_fixed(
-            &mut |request| send(request),
-            url,
-            rev,
-            true,
-            None,
-            limits,
-            drv,
-        )?;
+        let archive = fetch(send, pin, limits, &downloads, drv)?;
         left.nar_bytes = left.nar_bytes.saturating_sub(archive.nar_size());
         left.entries = left.entries.saturating_sub(archive.entries());
         let tree = archive
@@ -292,6 +288,32 @@ pub(super) fn realize(
         let names = binaries.join(", ");
         format!("{FETCHER} may have fetched binary targets of {names}, which is unsupported")
     }))
+}
+
+/// Fetch the checkout of `pin`. Its commit ID pins the files. All responses count
+/// towards the `downloads` that are left.
+fn fetch(
+    send: &mut RequestTransport<'_>,
+    Pin { url, rev }: &Pin,
+    limits: TarballLimits,
+    downloads: &Cell<u64>,
+    drv: &str,
+) -> Result<PinnedArchive, BuildError> {
+    crate::sources::fetch_git_fixed(
+        &mut |request| {
+            let response = send(request)?;
+            Ok(Counted {
+                response,
+                left: downloads,
+            })
+        },
+        url,
+        rev,
+        true,
+        None,
+        limits,
+        drv,
+    )
 }
 
 fn executable(meta: &fs::Metadata) -> bool {
@@ -456,6 +478,7 @@ fn quote(text: &str) -> Result<String, LockError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, Read};
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -508,6 +531,29 @@ mod tests {
             empty.converted.unwrap(),
             "{\n  \"pins\": [],\n  \"version\": 2\n}\n"
         );
+    }
+
+    #[test]
+    fn checkouts_share_the_downloads() {
+        let pin = Pin {
+            url: "https://example.invalid/a".into(),
+            rev: REV.into(),
+        };
+        let downloads = Cell::new(1000);
+        let fetch = |size: u64| {
+            let mut send: RequestTransport<'_> =
+                Box::new(|_| Ok(Box::new(io::repeat(b'x').take(size))));
+            let limits = TarballLimits::default();
+            let error = super::fetch(&mut send, &pin, limits, &downloads, "a.drv");
+            (error.unwrap_err().to_string(), downloads.get())
+        };
+        let limit = "exceeds the download size limit";
+        // Not a response of Git, but within the limit.
+        let (error, left) = fetch(600);
+        assert!(!error.contains(limit), "{error}");
+        assert_eq!(left, 400);
+        let (error, _) = fetch(600);
+        assert!(error.contains(limit), "{error}");
     }
 
     #[test]

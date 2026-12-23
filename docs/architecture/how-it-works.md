@@ -52,6 +52,7 @@ flake.nix + flake.lock
 Evaluates Nix expressions lazily on a dedicated large-stack worker thread with strict memory and depth bounds:
 
 - Supports Nix's full expression syntax, attribute sets, overlays, string context tracking, builtins, regex matching/splitting, flake lock graphs, `follows`, Git/tarball/FlakeHub fetchers, and import-from-derivation (IFD).
+- Evaluates the packages of one `jdix build` concurrently, each in its own evaluator, as far as CPUs and available memory allow. A NixOS system needs over 1 GB. Results keep the order of the command line.
 - Emits deterministic `.drv` graphs whose hashes and logical `/nix/store` output paths match upstream Nix 2.36.
 - Records a fine-grained **read trace** (exact files, directory entries, and forced Git metadata fields) so subsequent runs skip evaluation whenever inputs the flake actually inspected are unchanged.
 
@@ -66,7 +67,7 @@ When a derivation output is absent from your configured binary caches, `jdix` bu
 ### Private store & binary relocator (`jdix-store`, `jdix-relocate`)
 
 - **Upstream vs. local separation:** Verified upstream NAR extracts remain untouched in the store. Local transformed copies are published atomically via exclusive rename into private prefixes, and upstream identities are never mixed with machine-local paths in lockfiles.
-- **Fixed-width rewriting:** Rewrites `/nix/store/<32>-<name>` references into same-length aliases under `$HOME` across ELF, Mach-O, `ar`, CPython `.pyc`, zsh wordcode, terminfo, and UTF-8 scripts, then signs changed Mach-O binaries in-process and verifies them with Apple's `codesign --verify`.
+- **Fixed-width rewriting:** Rewrites `/nix/store/<32>-<name>` references into same-length aliases under `$HOME` across ELF, Mach-O, `ar`, CPython `.pyc`, zsh wordcode, compiled OCaml files, compiled Erlang modules, terminfo, and UTF-8 scripts, then signs changed Mach-O binaries in-process and verifies them with Apple's `codesign --verify`.
 - **Fast warm reuse:** Uses `lstat`/`ctime` fingerprints over sealed prefixes and store objects, falling back to full cryptographic NAR verification on any discrepancy.
 - **Opt-in `/nix/store`:** Bypasses relocation completely when a user-owned single-user `/nix/store` is configured, using the same verification, claims, leases, and GC registry.
 

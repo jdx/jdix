@@ -4,6 +4,7 @@ use crate::gc::{Inventory, Registry};
 use crate::store::{StoreLock, open_private};
 use std::ffi::CStr;
 use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -947,7 +948,9 @@ fn a_published_copy_is_never_moved_again() {
 /// Before the rename, swap the copy for a substitute, as a writer in the
 /// destination's directory could.
 fn substitute(parent: &File, name: &CStr) {
-    rustix::fs::renameat(parent, name, parent, "moved-away").unwrap();
+    // The copy is sealed by now, which macOS 15 does not let a plain rename move.
+    let copy = std::path::Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    jdix_core::sealed::rename_noreplace(parent, copy, parent, "moved-away".as_ref()).unwrap();
     rustix::fs::mkdirat(parent, name, rustix::fs::Mode::RWXU).unwrap();
 }
 

@@ -10,6 +10,11 @@ use super::{Error, Forge, Source, wire};
 ///
 /// This checks syntax only. Use a fixed HTTPS origin with no redirects,
 /// authenticate the lock independently and verify the unpacked NAR.
+///
+/// A lock can also record a release URL with a query that repeats its own
+/// `lastModified` and `rev`. Only the whole lock can show that they agree, so
+/// take that key from [resolve](super::resolve): it is the `repo` of a source
+/// whose `forge` is [Forge::NixosReleases].
 pub fn nixos_release_path(url: &str) -> Option<&str> {
     release(url).map(|release| release.path)
 }
@@ -90,7 +95,13 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .and_then(|v| v.as_str())
             .ok_or_else(unsupported)
     };
-    let release = release(text("url")?).ok_or_else(unsupported)?;
+    // Some Nix versions keep the query of the channel's immutable link.
+    let url = text("url")?;
+    let (url, query) = match url.split_once('?') {
+        Some((url, query)) => (url, Some(query)),
+        None => (url, None),
+    };
+    let release = release(url).ok_or_else(unsupported)?;
     let nar_hash = text("narHash")?;
     if !sha256_sri(nar_hash) {
         return Err(Error::InvalidSource(id.into()));
@@ -113,6 +124,15 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         .and_then(|v| v.as_u64())
         .filter(|time| i64::try_from(*time).is_ok())
         .ok_or_else(unsupported)?;
+    // It can only repeat the lock's own attributes, and the whole URL has
+    // to be one that can be fetched.
+    if query.is_some_and(|q| {
+        rev.is_empty()
+            || q != format!("lastModified={modified}&rev={rev}")
+            || url.len() + 1 + q.len() > 4096
+    }) {
+        return Err(unsupported());
+    }
     Ok(Source {
         forge: Forge::NixosReleases,
         host: None,
@@ -125,6 +145,14 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         dir: None,
         submodules: false,
     })
+}
+
+/// The channels whose names can also be registry IDs.
+pub(super) fn unstable_channel(name: &str) -> bool {
+    matches!(
+        name,
+        "nixpkgs-unstable" | "nixos-unstable" | "nixos-unstable-small"
+    )
 }
 
 pub(super) fn declaration(
@@ -161,6 +189,15 @@ pub(super) fn declaration(
                 && text("ref") == Some(channel) =>
         {
             Ok(format!("nixpkgs/{channel}"))
+        }
+        // A registry entry named after its channel. The public registry has
+        // none, so a user registry decided what the name meant. The locked URL
+        // shows that it was this channel. An ID has no dots, so it cannot be
+        // the name of a stable channel.
+        Some("indirect")
+            if original.len() == 2 && text("id") == Some(channel) && unstable_channel(channel) =>
+        {
+            Ok(channel.into())
         }
         _ => Err(Error::UnsupportedSource(id.into())),
     }

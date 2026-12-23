@@ -8,7 +8,7 @@
 //! environment variable. The exact rendering below was matched against the
 //! official 2.36 binary with probe derivations.
 
-use super::{NIXPKGS_ATTRS, STORE, darwin_host_dep, references};
+use super::{STORE, check_system_features, darwin_host_dep, plain_attr, references};
 use crate::BuildError;
 use crate::derivation::store::Placeholders;
 use BuildError::{Invalid, Unsupported};
@@ -25,12 +25,11 @@ pub(super) const SH_FILE: &str = ".attrs.sh";
 /// be unset, `null`, `false` or empty. `passAsFile` is not one of them: with
 /// structured attributes Nix 2.36 writes no `.attr-*` file and sets no
 /// `<name>Path`, and keeps it as an ordinary attribute in `.attrs.json`.
-const UNSUPPORTED: [&str; 6] = [
+const UNSUPPORTED: [&str; 5] = [
     "impureEnvVars",
     "outputHash",
     "outputHashAlgo",
     "outputHashMode",
-    "requiredSystemFeatures",
     "unsafeDiscardReferences",
 ];
 
@@ -94,6 +93,15 @@ pub(super) fn validate(
                     super::OutputChecks::parse(attrs, outputs)?;
                 }
             }
+            // Unlike the variable, each entry is one name, spaces included,
+            // and Nix accepts no other type.
+            "requiredSystemFeatures" => {
+                let features = value
+                    .as_array()
+                    .and_then(|names| names.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| Invalid(key.clone()))?;
+                check_system_features(features)?;
+            }
             // Darwin stdenv lists an empty profile, which adds no rules.
             "__sandboxProfile" | "__propagatedSandboxProfile"
                 if value
@@ -112,7 +120,7 @@ pub(super) fn validate(
             references::ATTRIBUTE => {
                 references::parse_structured(attrs)?;
             }
-            key if NIXPKGS_ATTRS.contains(&key) => (),
+            key if plain_attr(key) => (),
             key if (UNSUPPORTED.contains(&key) || key.starts_with("__")) && !empty(value) => {
                 return Err(Unsupported(key.to_owned()));
             }

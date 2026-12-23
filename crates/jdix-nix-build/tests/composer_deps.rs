@@ -415,6 +415,23 @@ fn realizes_a_repository() {
 }
 
 #[test]
+fn accepts_a_slash_after_a_directory_only() {
+    let mut drv = deps(repository(false));
+    drv["env"]["src"] = json!(format!("{STORE}{SRC}/"));
+    let dirs = Dirs::new();
+    dirs.realize(&drv, &dirs.inputs(&lock(), None), get)
+        .unwrap();
+
+    // A file, which cannot be opened by such a path.
+    let mut drv = with_lock_file(deps(repository(false)));
+    drv["env"]["composerLock"] = json!(format!("{STORE}{LOCK_FILE}/"));
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs("{}", Some(&lock()));
+    let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+    assert!(error.to_string().contains("composerLock among"), "{error}");
+}
+
+#[test]
 fn rejects_wrong_archives_and_outputs() {
     let dirs = Dirs::new();
     let inputs = dirs.inputs(&lock(), None);
@@ -674,14 +691,19 @@ fn knows_the_versions_that_composer_calls_development_versions() {
         }
     }
     // Composer goes by the normalized version of a lockfile that has one.
-    for (normalized, reason) in [
-        (json!("dev-main"), "whose source composer.json prefers"),
-        (json!("2.0.0.0-dev"), "whose source composer.json prefers"),
-        (json!("2.0.0.0"), "hash mismatch"),
-        (json!(2), "hash mismatch"),
+    let (source, dist) = ("whose source composer.json prefers", "hash mismatch");
+    for (version, normalized, reason) in [
+        ("2.0", json!("dev-main"), source),
+        ("2.0", json!("2.0.0.0-dev"), source),
+        ("2.0", json!("2.0.0.0"), dist),
+        ("2.0", json!(2), dist),
+        ("dev-main", json!("1.0.0.0"), dist),
+        ("dev-main", json!(2), source),
+        ("dev-main", json!("9999999-dev"), source),
+        ("2.0", json!("9999999-dev"), dist),
     ] {
-        let error = realize_as("2.0", normalized.clone(), &auto[0]);
-        assert!(error.contains(reason), "{normalized}: {error}");
+        let error = realize_as(version, normalized.clone(), &auto[0]);
+        assert!(error.contains(reason), "{version}, {normalized}: {error}");
     }
 }
 
@@ -702,15 +724,57 @@ fn bounds_the_directories_of_packages() {
         json!({ "packages": packages, "packages-dev": [], "plugin-api-version": "2.6.0" })
             .to_string()
     };
-    for (count, depth, reason) in [
-        (4_000, 100, "too many files and directories"),
-        (1, 255, "more than 256 deep in the output"),
+    let archives = |count: usize, url: &str| {
+        let packages: Vec<_> = (0..count)
+            .map(|n| {
+                json!({
+                    "name": format!("acme/p{n}"),
+                    "version": "1",
+                    "dist": { "type": "zip", "url": url },
+                })
+            })
+            .collect();
+        json!({ "packages": packages }).to_string()
+    };
+    let url = "https://example.invalid/";
+    // Few bytes in the lockfile, and many with the package filled in.
+    let name = format!("acme/{}", "p".repeat(250));
+    let long_url = archives(1, &format!("{url}{}", "%package%".repeat(17)));
+    let long_url = long_url.replace("acme/p0", &name);
+    let long_version = archives(1, &format!("{url}{}", "%prettyVersion%".repeat(17)));
+    let long_version = long_version.replace("\"1\"", &format!("\"{}\"", "1".repeat(255)));
+    let long_name = packages(1, 1).replace("acme/p0", &format!("acme/{}", "p".repeat(251)));
+    for (lock, reason) in [
+        (packages(4_000, 100), "too many files and directories"),
+        (
+            packages(1, 127),
+            "a version of acme/p0 with more than 255 bytes",
+        ),
+        (long_name, "a package name with more than 255 bytes"),
+        (long_url, "with more than 4096 bytes"),
+        (long_version, "with more than 4096 bytes"),
+        (
+            archives(1, &format!("{url}{}", "a".repeat(4096))),
+            "a URL of acme/p0 with more than 4096 bytes",
+        ),
+        (archives(10_001, url), "more than 10000 packages"),
     ] {
         let dirs = Dirs::new();
-        let inputs = dirs.inputs(&packages(count, depth), None);
+        let inputs = dirs.inputs(&lock, None);
         let error = dirs
             .realize(&deps(repository(false)), &inputs, no_download)
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
     }
+}
+
+/// A URL of the longest size is requested.
+#[test]
+fn accepts_long_urls_of_archives() {
+    let url = format!("https://example.invalid/{}", "a".repeat(4096 - 24));
+    assert_eq!(url.len(), 4096);
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs(&lock().replace(TWO_URL, &url), None);
+    let result = dirs.realize(&deps(repository(false)), &inputs, get);
+    assert!(matches!(result, Err(BuildError::Fetch { url: requested, .. }) if requested == url));
 }

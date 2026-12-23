@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/jdx/jdix/compare/jdix-http-v1.1.0...jdix-http-v1.2.0) - 2026-12-23
+
+### Fixed
+
+- *(http)* retry temporary download errors ([#868](https://github.com/jdx/jdix/pull/868))
+- *(nix-build)* follow a redirected git repository for the POSTs ([#795](https://github.com/jdx/jdix/pull/795))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-http-v0.0.4...jdix-http-v1.0.0) - 2026-12-20
 
 ### Added

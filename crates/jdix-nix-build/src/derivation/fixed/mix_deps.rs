@@ -79,7 +79,13 @@ const FETCHED: &str = ".fetch";
 const MAX_PACKAGES: usize = 10_000;
 const MAX_DOWNLOADS: u64 = 4 << 30;
 const MAX_UNPACKED: u64 = 16 << 30;
+/// The contents of all packages' archives, before anything is left out.
+const MAX_ARCHIVES: u64 = 16 << 30;
 const MAX_ENTRIES: usize = 400_000;
+/// The bytes of `sparse` and `subdir`, like those of a path on Linux.
+const MAX_PATH: usize = 4096;
+/// What reading `mix.lock` and every `mix.exs` takes, see [`elixir::ITEM`].
+const MAX_READ: usize = 128 << 20;
 
 /// What `fetchMixDeps` reads.
 #[derive(Debug)]
@@ -194,10 +200,16 @@ pub(super) fn realize(
     if !fs::symlink_metadata(&src)?.is_dir() {
         return Err(context.unsupported("requires a directory src"));
     }
-    let bad_lock = |reason| context.failed(format!("invalid {MIX_LOCK}: {reason}"));
+    let read = elixir::Budget::new(MAX_READ, "is too large, or all files of Mix together are");
+    let bad_lock = |reason| {
+        if read.exceeded() {
+            return context.unsupported(&format!("{MIX_LOCK} {reason}"));
+        }
+        context.failed(format!("invalid {MIX_LOCK}: {reason}"))
+    };
     let lock = String::from_utf8(read_lock(&src, &[MIX_LOCK], drv)?)
         .map_err(|_| bad_lock("it is not UTF-8".into()))?;
-    let lock = project::lock(&lock).map_err(bad_lock)?;
+    let lock = project::lock(&lock, &read).map_err(bad_lock)?;
     if lock.len() > MAX_PACKAGES {
         let reason = format!("{MIX_LOCK} has more than {MAX_PACKAGES} packages");
         return Err(context.unsupported(&reason));
@@ -216,19 +228,16 @@ pub(super) fn realize(
         budget: Budget {
             bytes: MAX_UNPACKED,
             entries: MAX_ENTRIES,
+            archives: MAX_ARCHIVES,
         },
+        read: &read,
         projects: Vec::new(),
-        manifests: Vec::new(),
     };
     let packages = resolve::resolve(&context, &lock, deps.env.as_deref(), &mut fetch)?;
     for (app, package) in &packages {
         fetch.package(app, package)?;
     }
-    let Fetch {
-        projects,
-        manifests,
-        ..
-    } = fetch;
+    let projects = fetch.projects;
     if matches(out_path)? {
         return Ok(());
     }
@@ -243,8 +252,8 @@ pub(super) fn realize(
     if matches(out_path)? {
         return Ok(());
     }
-    for (path, manifest) in &manifests {
-        hex::set_manifest(path, manifest)?;
+    for (app, package) in &packages {
+        hex::set_old_manifest(&out_path.join(app), package)?;
     }
     if matches(out_path)? {
         return Ok(());
@@ -264,10 +273,10 @@ struct Fetch<'a, 'b> {
     /// The bytes that may still be downloaded, from hex.pm and Git servers.
     downloads: u64,
     budget: Budget,
+    /// What reading the files of Mix may still take.
+    read: &'a elixir::Budget,
     /// The directory of each fetched project.
     projects: Vec<PathBuf>,
-    /// The packages, with their manifest as old versions of Erlang write it.
-    manifests: Vec<(PathBuf, Vec<u8>)>,
 }
 
 impl Fetch<'_, '_> {
@@ -289,6 +298,9 @@ impl Fetch<'_, '_> {
             {
                 self.context.failed(format!("{url}: {err}"))
             }
+            BuildError::Io(err) if err.kind() == io::ErrorKind::Unsupported => {
+                self.context.unsupported(&format!("{url}: {err}"))
+            }
             err => err,
         })
     }
@@ -309,10 +321,9 @@ impl Fetch<'_, '_> {
             return Err(super::tar::invalid("exceeds the download size limit").into());
         }
         self.downloads -= size;
-        let manifest = hex::unpack(&tarball, package, &scratch, path, &mut self.budget)?;
+        hex::unpack(&tarball, package, &scratch, path, &mut self.budget)?;
         fs::remove_file(&tarball)?;
         self.projects.push(path.to_owned());
-        self.manifests.push((path.to_owned(), manifest));
         Ok(())
     }
 
@@ -332,7 +343,7 @@ impl Fetch<'_, '_> {
     fn parse(&self, name: &str, text: &[u8]) -> Result<Project, BuildError> {
         std::str::from_utf8(text)
             .map_err(|_| "is not UTF-8".to_owned())
-            .and_then(Project::parse)
+            .and_then(|text| Project::parse(text, self.read))
             .map_err(|reason| self.context.unsupported(&format!("{name} {reason}")))
     }
 }
@@ -377,6 +388,15 @@ impl Projects for Fetch<'_, '_> {
         let refused = |reason: String| context.unsupported(&format!("{MIX_LOCK} {reason}"));
         if !normal_url(&source.url) || !downloadable(&source.url) {
             return Err(refused(format!("has the URL {:?} for {app}", source.url)));
+        }
+        for key in ["sparse", "subdir"] {
+            if source
+                .options
+                .get(key)
+                .is_some_and(|path| path.len() > MAX_PATH)
+            {
+                return Err(refused(format!("has a too long {key} for {app}")));
+            }
         }
         let selected = match source.options.get("sparse") {
             None => None,
@@ -560,9 +580,9 @@ impl<'a> Sparse<'a> {
 }
 
 /// A response whose bytes count towards the downloads that are `left`.
-struct Counted<'a, R> {
-    response: R,
-    left: &'a Cell<u64>,
+pub(super) struct Counted<'a, R> {
+    pub(super) response: R,
+    pub(super) left: &'a Cell<u64>,
 }
 
 impl<R: Read> Read for Counted<'_, R> {
@@ -592,6 +612,7 @@ mod tests {
         let mut budget = Budget {
             bytes: 0,
             entries: 4,
+            archives: 0,
         };
         let mut create = |path: &str| create_parents(&directory.path().join(path), &mut budget);
         create("a/b").unwrap();
@@ -617,6 +638,7 @@ mod tests {
         let mut budget = Budget {
             bytes: 0,
             entries: 1,
+            archives: 0,
         };
         create_parents(&path("link"), &mut budget).unwrap();
         write_file(&path("link/file"), b"").unwrap();

@@ -12,6 +12,15 @@ const ARCHIVE_EXTENSIONS: [&str; 7] = [
     ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
 ];
 
+/// The null device as a file input: the two spellings Nix 2.36 keeps as they
+/// are. Match them literally. The input is always one empty file, so nothing
+/// opens the path.
+const NULL_DEVICE: [&str; 2] = ["file:///dev/null", "file:/dev/null"];
+
+pub(super) fn is_null_device(url: &str) -> bool {
+    NULL_DEVICE.contains(&url)
+}
+
 fn invalid(reference: &str, reason: &str) -> BuildError {
     BuildError::Invalid(format!(
         "flake reference '{}': {reason}",
@@ -75,32 +84,28 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
     };
     let mut attrs = Attrs::new();
     if let Some((forge, path)) = [
-        ("github", "//github.com/"),
-        ("gitlab", "//gitlab.com/"),
-        ("sourcehut", "//git.sr.ht/"),
+        ("github", "github.com"),
+        ("gitlab", "gitlab.com"),
+        ("sourcehut", "git.sr.ht"),
     ]
     .iter()
-    .find_map(|(forge, host)| {
+    .find_map(|(forge, own_host)| {
         let path = base.strip_prefix(forge)?.strip_prefix(':')?;
-        // Nix drops any host here. Accept only the one it then uses.
-        Some((*forge, path.strip_prefix(host).unwrap_or(path)))
+        Some((*forge, forge_path(path, own_host)))
     }) {
-        // Path segments after the repository name one ref, as in
-        // `github:NixOS/nixpkgs/pull/357207/head`.
-        let mut parts = path.splitn(3, '/');
-        let owner = parts.next().unwrap_or_default();
-        let repo = parts.next().unwrap_or_default();
-        let named = parts.next();
-        if owner.is_empty()
-            || repo.is_empty()
-            || named.is_some_and(|named| named.split('/').any(str::is_empty))
-        {
+        let path = path.ok_or_else(|| invalid(reference, "expected no host or the forge's own"))?;
+        // Nix ignores empty segments anywhere in the path. Those after the
+        // repository name one ref, as in `github:NixOS/nixpkgs/pull/357207/head`.
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
             return Err(invalid(reference, "expected OWNER/REPO[/REF-OR-REV]"));
-        }
+        };
+        let named = parts.collect::<Vec<_>>().join("/");
+        let named = (!named.is_empty()).then_some(named);
         attrs.insert("type".into(), forge.into());
         attrs.insert("owner".into(), decode(reference, owner)?.into());
         attrs.insert("repo".into(), decode(reference, repo)?.into());
-        if let Some(named) = named {
+        if let Some(named) = &named {
             let named = decode(reference, named)?;
             let key = if is_rev(&named) { "rev" } else { "ref" };
             attrs.insert(key.into(), named.into());
@@ -162,6 +167,16 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
         }
         return Ok(attrs);
     }
+    if is_null_device(base.strip_prefix("file+").unwrap_or(base)) {
+        let url = reference.strip_prefix("file+").unwrap_or(reference);
+        attrs.insert("type".into(), "file".into());
+        pinned_url(reference, url, &mut attrs)?;
+        // Only the pin may follow the path.
+        if !attrs["url"].as_str().is_some_and(is_null_device) {
+            return Err(unsupported(reference, "null device parameters"));
+        }
+        return Ok(attrs);
+    }
     for (prefix, kind) in [("tarball+", "tarball"), ("file+", "file")] {
         if let Some(url) = reference.strip_prefix(prefix) {
             if !url.starts_with("https://") && !url.starts_with("http://") {
@@ -213,6 +228,16 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
     Err(unsupported(reference, "unknown reference type"))
 }
 
+/// The path of a forge URL without its host. Nix drops any host after `//`.
+/// Accept only none and the one it then uses.
+fn forge_path<'a>(path: &'a str, own_host: &str) -> Option<&'a str> {
+    let Some(rest) = path.strip_prefix("//") else {
+        return Some(path);
+    };
+    let (host, path) = rest.split_once('/')?;
+    (host.is_empty() || host == own_host).then_some(path)
+}
+
 /// Store a tarball or file URL. Its `narHash` parameter is the pin, as
 /// [to_url] renders it; the other parameters stay in the URL.
 fn pinned_url(reference: &str, url: &str, attrs: &mut Attrs) -> Result<(), BuildError> {
@@ -243,6 +268,28 @@ fn pinned_url(reference: &str, url: &str, attrs: &mut Attrs) -> Result<(), Build
     Ok(())
 }
 
+/// Check how a declaration spells the null device. `beside` holds the
+/// attributes next to its URL. With a type, Nix takes the URL as it is, so a
+/// `file+` prefix or a parameter would be part of it. Without one, Nix refuses
+/// other attributes.
+pub(super) fn check_null_device(
+    name: &str,
+    url: &str,
+    parsed: &Attrs,
+    beside: &Attrs,
+) -> Result<(), BuildError> {
+    let null = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(is_null_device);
+    if !null || beside.is_empty() || (beside.contains_key("type") && is_null_device(url)) {
+        return Ok(());
+    }
+    Err(BuildError::Unsupported(format!(
+        "input '{name}': these attributes beside the null device's URL"
+    )))
+}
+
 /// Check the attribute-set form of an input declaration.
 pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
     let kind = attrs
@@ -260,6 +307,18 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
             )));
         }
     };
+    // An explicit type replaces the one its URL implies. The null device is
+    // never opened, so no fetcher that would read it may take it.
+    if kind != "file"
+        && attrs
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(is_null_device)
+    {
+        return Err(BuildError::Unsupported(format!(
+            "input '{name}': the null device as input type '{kind}'"
+        )));
+    }
     // A pin of another type would read as no pin at all.
     let present = attrs.contains_key("narHash").then_some("narHash");
     for key in required.iter().copied().chain(present) {
@@ -319,6 +378,21 @@ pub(super) fn is_rev(text: &str) -> bool {
 
 fn is_archive(url: &str) -> bool {
     ARCHIVE_EXTENSIONS.iter().any(|ext| url.ends_with(ext))
+}
+
+/// Whether the evaluator can read the options of a declared Git URL. It compares
+/// them with the lock entry as written, while [parse] decodes them. True for
+/// other references, and for options that locking refuses by name.
+pub(super) fn plain_git_options(reference: &str) -> bool {
+    let Some((base, query)) = reference.split_once('?') else {
+        return true;
+    };
+    !base.starts_with("git+")
+        || query.split('&').all(|option| match option.split_once('=') {
+            None | Some(("narHash", _)) => false,
+            Some(("shallow" | "submodules", value)) => value == "1",
+            Some(_) => !option.contains('%'),
+        })
 }
 
 fn params(reference: &str, query: &str) -> Result<Vec<(String, String)>, BuildError> {
@@ -502,8 +576,7 @@ mod tests {
         for url in [
             "github:o",
             "github:/r",
-            "github:o/r/",
-            "github:o/r/a//b",
+            "github:/r/",
             "github:o/r/main?ref=x",
             "github:o/r?rev=abc",
             "git+ftp://x",
@@ -540,13 +613,58 @@ mod tests {
             "github://example.org/o/r",
             "github://user@github.com/o/r",
             "github://github.com:443/o/r",
-            "github://github.com//o/r",
+            "github://github.com",
             "github://github.com/o",
-            "github:///o/r",
+            "github://o/r",
+            "github://o/r/main",
             "gitlab://github.com/o/r",
             "sourcehut://hg.sr.ht/~o/r",
         ] {
             assert!(parse(url).is_err(), "{url}");
+        }
+    }
+
+    /// Each pair has the same `original` in a lock by Nix 2.36.0.
+    #[test]
+    fn empty_segments_of_a_forge_path_are_ignored() {
+        for (forge, owner, host) in [
+            ("github", "o", "github.com"),
+            ("gitlab", "o", "gitlab.com"),
+            ("sourcehut", "~o", "git.sr.ht"),
+        ] {
+            for path in [
+                format!("/{owner}/r"),
+                format!("///{owner}/r"),
+                format!("////{owner}/r"),
+                format!("{owner}//r"),
+                format!("{owner}/r/"),
+                format!("/{owner}//r//"),
+                format!("//{host}//{owner}/r"),
+            ] {
+                for (rest, plain) in [
+                    ("", ""),
+                    ("/main", "/main"),
+                    ("//main/", "/main"),
+                    ("/a//b", "/a/b"),
+                    ("?ref=main", "/main"),
+                    ("?dir=sub", "?dir=sub"),
+                    ("?dir=sub&ref=main", "/main?dir=sub"),
+                ] {
+                    let url = format!("{forge}:{path}{rest}");
+                    let plain = format!("{forge}:{owner}/r{plain}");
+                    assert_eq!(parse(&url).unwrap(), parse(&plain).unwrap(), "{url}");
+                }
+                let rev = "0123456789abcdef0123456789abcdef01234567";
+                let pinned = parse(&format!("{forge}:{path}//{rev}/")).unwrap();
+                assert_eq!(pinned["rev"], rev);
+                assert!(!pinned.contains_key("ref"));
+                assert!(parse(&format!("{forge}:{path}/main?ref=main")).is_err());
+            }
+            // Without `//` before it, the host would be the owner.
+            assert_eq!(
+                parse(&format!("{forge}:/{host}/{owner}/r")).unwrap(),
+                attrs(json!({"owner": host, "ref": "r", "repo": owner, "type": forge}))
+            );
         }
     }
 
@@ -576,6 +694,39 @@ mod tests {
             assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{url}");
         }
         assert!(parse("https://example.com/a.tar.gz?narHash=x&narHash=y").is_err());
+    }
+
+    #[test]
+    fn the_null_device_is_the_only_local_file() {
+        for url in ["file:///dev/null", "file:/dev/null"] {
+            for (query, expected) in [
+                ("", json!({"type": "file", "url": url})),
+                (
+                    "?narHash=sha256-AAAA%2BA%3D%3D",
+                    json!({"narHash": "sha256-AAAA+A==", "type": "file", "url": url}),
+                ),
+            ] {
+                for prefix in ["", "file+"] {
+                    let reference = format!("{prefix}{url}{query}");
+                    let parsed = parse(&reference).unwrap();
+                    assert_eq!(parsed, attrs(expected.clone()), "{reference}");
+                    assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{reference}");
+                }
+            }
+        }
+        for url in [
+            "file:///dev/null?x=1",
+            "file:///dev/null/",
+            "file:///dev/./null",
+            "file://localhost/dev/null",
+            "file:///etc/hostname",
+            "file:dev/null",
+            "tarball+file:///dev/null",
+        ] {
+            for prefix in ["", "file+"] {
+                assert!(parse(&format!("{prefix}{url}")).is_err(), "{prefix}{url}");
+            }
+        }
     }
 
     #[test]

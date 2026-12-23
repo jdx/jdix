@@ -1,5 +1,5 @@
 //! Evaluate any attribute of a locked flake for display, as `nix eval` does.
-use super::{Job, Outcome, SourceOptions, run_locked};
+use super::{AvailableInputs, Job, Outcome, SourceOptions, run_locked};
 use crate::{Printed, Result};
 use jdix_store::source::LargeSource;
 use std::collections::BTreeMap;
@@ -79,14 +79,31 @@ pub struct EvaluatedAttribute {
 ///
 /// Printing forces every attribute and list item of the result. A set whose
 /// `type` is `"derivation"` is not entered: only its `drvPath` and
-/// `outPath` are forced. No derivation is built and no output is read
-/// unless an [super::ImportedOutput] authorizes it. Evaluation errors
-/// carry the innermost known binding position in [crate::Error::At].
+/// `outPath` are forced. No derivation is built. An output is read only
+/// if [SourceOptions::imports] holds it or [SourceOptions::realizer]
+/// supplies it. Evaluation errors carry the innermost known binding
+/// position in [crate::Error::At].
 pub fn evaluate_attribute(
     lock: &str,
     root: &LargeSource<'_>,
     root_dir: &str,
     inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    request: AttributeRequest<'_>,
+    options: SourceOptions<'_>,
+) -> Result<EvaluatedAttribute> {
+    let none = BTreeMap::new();
+    let inputs = AvailableInputs::new(inputs, &none);
+    evaluate_attribute_with_available(lock, root, root_dir, inputs, system, request, options)
+}
+
+/// Like [evaluate_attribute], but go on without the inputs that
+/// [AvailableInputs::unavailable] names unless evaluation needs one.
+pub fn evaluate_attribute_with_available(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: AvailableInputs<'_>,
     system: &str,
     request: AttributeRequest<'_>,
     options: SourceOptions<'_>,

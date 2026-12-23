@@ -1,13 +1,14 @@
 mod storage;
 
 use super::*;
+use crate::source::LimitExceeded;
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use tar::EntryType;
 
-const ANY_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+pub(super) const ANY_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 // Write raw header fields so tests can describe entries a well-behaved
 // builder would refuse, such as traversal and absolute paths.
@@ -42,7 +43,7 @@ fn gzip(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-fn sri(bytes: &[u8]) -> String {
+pub(super) fn sri(bytes: &[u8]) -> String {
     format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(bytes)))
 }
 
@@ -95,7 +96,7 @@ fn github_style() -> Vec<u8> {
 
 // Assembled token by token from the published NAR grammar, independently of
 // the encoder under test.
-fn nar(tokens: &[&[u8]]) -> Vec<u8> {
+pub(super) fn nar(tokens: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for token in tokens {
         out.extend_from_slice(&(token.len() as u64).to_le_bytes());
@@ -105,7 +106,7 @@ fn nar(tokens: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn expected_nar() -> Vec<u8> {
+pub(super) fn expected_nar() -> Vec<u8> {
     nar(&[
         b"nix-archive-1",
         b"(",
@@ -707,6 +708,7 @@ fn enforces_limits() {
         entries: 10,
     };
     let err = nar_from_tarball(&big, ANY_HASH, limits).unwrap_err();
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(
         err.to_string()
             .contains("archive content exceeds size limit"),
@@ -718,6 +720,7 @@ fn enforces_limits() {
         entries: 10,
     };
     let err = nar_from_tarball(&big, ANY_HASH, limits).unwrap_err();
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(
         err.to_string().contains("source NAR exceeds size limit"),
         "{err}"
@@ -733,6 +736,7 @@ fn enforces_limits() {
         entries: 4,
     };
     let err = nar_from_tarball(&many, ANY_HASH, limits).unwrap_err();
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(err.to_string().contains("entry limit"), "{err}");
 
     let err = nar_from_tarball(b"PK\x03\x04", ANY_HASH, TarballLimits::default()).unwrap_err();
@@ -1248,6 +1252,53 @@ fn file_data_spools_to_tempfile_past_threshold_and_preserves_nar_encoding() {
     let err = mem
         .read_entry_with_threshold(&mut [0u8; 32].as_slice(), 32, 20, 16)
         .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(matches!(mem, FileData::Memory(_)));
+}
+
+#[test]
+fn fetchzip_counts_and_keeps_only_the_entries_it_lists() {
+    let archive = gzip(|t| {
+        raw(t, ".hidden", EntryType::Regular, 0o644, b"x");
+        raw(t, "root/a", EntryType::Regular, 0o644, b"x");
+    });
+    let root = gzip(|t| raw(t, "root/a", EntryType::Regular, 0o644, b"x"));
+    let (_, hash) = nar_from_unpinned_tarball(&root, TarballLimits::default()).unwrap();
+    let run = |archive: &[u8], skip_hidden| {
+        let zip = false;
+        Fetchzip { zip, skip_hidden }.unpack(archive, &hash, TarballLimits::default())
+    };
+    assert_eq!(run(&root, false).unwrap().top_level, 1);
+    assert_eq!(run(&archive, true).unwrap().archive.entries(), 2);
+    let hidden = gzip(|t| raw(t, ".root/a", EntryType::Regular, 0o644, b"x"));
+    run(&hidden, false).unwrap();
+    for (archive, skip_hidden) in [(&archive, false), (&hidden, true)] {
+        let error = run(archive, skip_hidden).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exactly one top-level entry"));
+    }
+}
+
+#[test]
+fn old_fetchzip_scripts_refuse_names_that_echo_takes_as_options() {
+    for (name, option) in [
+        ("-n", true),
+        ("-neE", true),
+        ("-", false),
+        ("-nx", false),
+        ("n", false),
+    ] {
+        let archive = gzip(|t| raw(t, &format!("{name}/f"), EntryType::Regular, 0o644, b"x"));
+        let (_, hash) = nar_from_unpinned_tarball(&archive, TarballLimits::default()).unwrap();
+        for skip_hidden in [false, true] {
+            let zip = false;
+            let result =
+                Fetchzip { zip, skip_hidden }.unpack(&archive, &hash, TarballLimits::default());
+            if option && skip_hidden {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }

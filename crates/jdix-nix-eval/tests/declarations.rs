@@ -314,7 +314,7 @@ fn a_url_and_a_follows_declaration_are_not_interchangeable() {
 }
 
 #[test]
-fn an_https_archive_still_requires_a_parent_follows_override() {
+fn an_https_archive_needs_a_matching_tarball_lock() {
     let lock = lock();
     let url = "https://example.org/helpers.tar.zst";
     let source = flake(&format!(r#"lib.url = "{url}";"#));
@@ -327,11 +327,15 @@ fn an_https_archive_still_requires_a_parent_follows_override() {
     let pin = &mut tarball_lock["nodes"]["helpers_2"];
     let hash = pin["locked"]["narHash"].clone();
     pin["original"] = json!({"type": "tarball", "url": url});
-    pin["locked"] = json!({"type": "tarball", "url": url, "narHash": hash});
+    // The lock can repeat a plain URL, but not one with a query.
+    let queried = format!("{url}?x=1");
+    pin["locked"] = json!({"type": "tarball", "url": queried, "narHash": hash});
     assert_eq!(
         reconcile(&source, &tarball_lock.to_string()),
         Err(Error::UnsupportedSource("helpers_2".into()))
     );
+    tarball_lock["nodes"]["helpers_2"]["locked"]["url"] = json!(url);
+    reconcile(&source, &tarball_lock.to_string()).unwrap();
 }
 
 #[test]
@@ -419,6 +423,11 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "2.6.0",
         // NixOS/nix maintenance branches.
         "2.36-maintenance",
+        // Tags and branches that start with a capital.
+        "V3.0",
+        "V3",
+        "Release-24.05",
+        "Main",
         // Dated snapshots.
         "2026-09-23",
         "refs/tags/v0.5.0.0",
@@ -614,6 +623,66 @@ fn github_ref_query_requires_one_matching_name_and_repository() {
 }
 
 #[test]
+fn slashes_after_a_github_path_change_nothing_else_about_the_declaration() {
+    let source = |url: &str| ROOT.replace("github:tools/helpers", url);
+    let locked = |fields: &[(&str, &str, &str)]| {
+        let mut lock = lock();
+        for (kind, key, text) in fields {
+            lock["nodes"]["helpers_2"][kind][key] = json!(text);
+        }
+        lock.to_string()
+    };
+    let dir = [("original", "dir", "sub"), ("locked", "dir", "sub")];
+    let bare = locked(&[]);
+    let named = locked(&[("original", "ref", "main")]);
+    let pinned = locked(&[("original", "rev", REV)]);
+    let subdir = locked(&dir);
+    let named_subdir = locked(&[dir[0], dir[1], ("original", "ref", "main")]);
+    let rev = format!("github:tools/helpers/{REV}");
+    for (lock, base, query) in [
+        (&bare, "github:tools/helpers", ""),
+        (&named, "github:tools/helpers/main", ""),
+        (&named, "github:tools/helpers", "?ref=main"),
+        (&pinned, rev.as_str(), ""),
+        (&subdir, "github:tools/helpers", "?dir=sub"),
+        (&named_subdir, "github:tools/helpers/main", "?dir=sub"),
+    ] {
+        for slashes in ["/", "//"] {
+            let url = format!("{base}{slashes}{query}");
+            assert_eq!(
+                reconcile(&source(&url), lock).unwrap(),
+                resolve(lock).unwrap(),
+                "{url}"
+            );
+        }
+    }
+    // The rest of the URL must still match the lock entry.
+    for (lock, url) in [
+        (&bare, "github:tools/helpers/?dir=sub"),
+        (&bare, "github:tools/helpers/main/"),
+        (&bare, "github:tools/other/"),
+        (&bare, "github:tools/"),
+        (&bare, "github:tools/helpers/%2F"),
+        (&bare, "github:tools/helpers/#"),
+        (&bare, "gitlab:tools/helpers/"),
+        (&subdir, "github:tools/helpers/"),
+        (&subdir, "github:tools/helpers/?dir=other"),
+        (&subdir, "github:tools/helpers/?dir=sub/"),
+        (&named, "github:tools/helpers/"),
+        (&named, "github:tools/helpers/other/"),
+        (&named, "github:tools/helpers/main/?dir=sub"),
+        (&pinned, "github:tools/helpers/"),
+        (&pinned, "github:tools/helpers/a0324d87021b/"),
+    ] {
+        assert_eq!(
+            reconcile(&source(url), lock),
+            Err(Error::DeclarationMismatch("lib".into())),
+            "{url}"
+        );
+    }
+}
+
+#[test]
 fn a_github_ref_with_slashes_never_stands_for_another_source_part() {
     let source = |url: &str| ROOT.replace("github:tools/helpers", url);
     let named = |name: &str, dir: Option<&str>| {
@@ -752,7 +821,10 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
     for name in [
         "",
         "HEAD",
+        "FETCH_HEAD",
         "deadbeef",
+        "DEADBEEF",
+        "Deadbeef12",
         ".hidden",
         "1234567",
         "1deadbeef-cafe",
@@ -1214,6 +1286,93 @@ fn git_declarations_bind_the_transport_and_explicit_options() {
 }
 
 #[test]
+fn git_declarations_select_a_locked_directory() {
+    let base = "https://github.com/tools/helpers/";
+    let root = |query: &str| {
+        ROOT.replace("github:tools/helpers", &format!("git+{base}{query}"))
+            .to_string()
+    };
+    // `named` is the option that older Nix releases leave in both URLs.
+    let locked = |named: &str, original: Value, locked: Value| {
+        let mut graph = git_lock(&format!("{base}{named}"));
+        for (record, dir) in [("original", original), ("locked", locked)] {
+            let record = &mut graph["nodes"]["helpers_2"][record];
+            record["submodules"] = json!(true);
+            if !dir.is_null() {
+                record["dir"] = dir;
+            }
+        }
+        graph.to_string()
+    };
+    let dir = json!("packaging/nix");
+    for named in ["", "?dir=packaging/nix"] {
+        let graph = locked(named, dir.clone(), dir.clone());
+        for query in [
+            "?dir=packaging/nix&submodules=1",
+            "?submodules=1&dir=packaging/nix",
+            // Nix strings drop the backslash of an unknown escape.
+            "?dir=packaging\\/nix&submodules=1",
+        ] {
+            let plan = reconcile(&root(query), &graph).unwrap();
+            let source = plan.nodes["helpers_2"].source.as_ref().unwrap();
+            assert_eq!(source.dir.as_deref(), Some("packaging/nix"));
+            assert_eq!(source.repo, base);
+            assert!(source.submodules);
+        }
+        for query in [
+            "?submodules=1",
+            "?dir=packaging/nix",
+            "?dir=packaging&submodules=1",
+            "?dir=packaging/nix/&submodules=1",
+            "?dir=packaging%2Fnix&submodules=1",
+            "?dir=packaging/nix&dir=packaging/nix&submodules=1",
+            "?dir=packaging/nix&submodules=1&x=1",
+        ] {
+            assert!(reconcile(&root(query), &graph).is_err(), "{query}");
+        }
+    }
+    // Every record has to name the one directory.
+    let declared = root("?dir=packaging/nix&submodules=1");
+    let other = json!("other");
+    for (named, original, pinned) in [
+        ("?dir=other", &dir, &dir),
+        ("?dir=packaging/nix", &other, &other),
+        ("?dir=packaging/nix", &dir, &other),
+        ("?dir=packaging/nix", &other, &dir),
+        ("?dir=packaging/nix", &dir, &Value::Null),
+        ("?dir=packaging/nix", &Value::Null, &dir),
+        ("?dir=packaging/nix", &Value::Null, &Value::Null),
+        ("", &dir, &other),
+        ("", &dir, &Value::Null),
+        ("", &Value::Null, &dir),
+        ("?dir=packaging/nix&x=1", &dir, &dir),
+        ("?x=1&dir=packaging/nix", &dir, &dir),
+        ("?x=1", &dir, &dir),
+    ] {
+        let graph = locked(named, original.clone(), pinned.clone());
+        assert!(
+            reconcile(&declared, &graph).is_err(),
+            "{named} {original} {pinned}"
+        );
+    }
+    // The spelling is free, but it is part of the declaration.
+    for spelled in ["/a", "a/", "a//b", "./a"] {
+        let graph = locked("", json!(spelled), json!(spelled));
+        let plan = reconcile(&root(&format!("?dir={spelled}&submodules=1")), &graph).unwrap();
+        let source = plan.nodes["helpers_2"].source.as_ref().unwrap();
+        assert_eq!(source.dir.as_deref(), Some(spelled));
+        let plain = spelled.trim_matches(['.', '/']).replace("//", "/");
+        let declared = root(&format!("?dir={plain}&submodules=1"));
+        assert!(reconcile(&declared, &graph).is_err(), "{spelled:?}");
+    }
+    for bad in ["", "..", "../x", "a/../b", "/../a", "a/..", "a b"] {
+        let graph = locked("", json!(bad), json!(bad));
+        let declared = root(&format!("?dir={bad}&submodules=1"));
+        assert!(reconcile(&declared, &graph).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
     for path in [
         "user@github.com/tools/helpers",
@@ -1258,7 +1417,7 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
         ("url", json!("https://github.com/tools/other")),
         ("rev", json!("0".repeat(40))),
         ("dir", json!("sub")),
-        ("submodules", json!(true)),
+        ("submodules", json!(false)),
         ("shallow", json!(true)),
         ("allRefs", json!(true)),
     ] {
@@ -1266,6 +1425,21 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
         graph["nodes"]["helpers_2"]["locked"][key] = value;
         assert!(reconcile(&root, &graph.to_string()).is_err(), "{key}");
     }
+    // Only the input's own flake can explain submodules that the URL omits, so
+    // evaluation checks that flake. A source without a flake cannot.
+    let mut graph = git_lock(url);
+    graph["nodes"]["helpers_2"]["locked"]["submodules"] = json!(true);
+    reconcile(&root, &graph.to_string()).unwrap();
+    graph["nodes"]["helpers_2"]["flake"] = json!(false);
+    let declared = format!("inputs.lib.url = \"git+{url}\";");
+    let source_only = root.replace(&declared, &format!("{declared} inputs.lib.flake = false;"));
+    assert_ne!(source_only, root);
+    assert!(reconcile(&source_only, &graph.to_string()).is_err());
+    graph["nodes"]["helpers_2"]["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("submodules");
+    reconcile(&source_only, &graph.to_string()).unwrap();
 }
 
 #[test]
@@ -1464,8 +1638,7 @@ fn a_forge_url_can_name_only_the_default_host() {
                 format!("//{other}/{owner}/helpers{suffix}"),
                 format!("//user@{host}/{owner}/helpers{suffix}"),
                 format!("//{host}:443/{owner}/helpers{suffix}"),
-                format!("///{owner}/helpers{suffix}"),
-                format!("//{host}//{owner}/helpers{suffix}"),
+                format!("//{other}//{owner}/helpers{suffix}"),
                 format!("//{host}//{host}/{owner}/helpers{suffix}"),
                 format!("//{host}/{owner}/other{suffix}"),
                 format!("//{host}/{owner}/helpers{suffix}/extra"),
@@ -1483,6 +1656,147 @@ fn a_forge_url_can_name_only_the_default_host() {
             let source = url(&format!("//{host}/{owner}/helpers{suffix}"));
             assert!(reconcile(&source, &plain).is_err(), "{forge}{suffix}");
         }
+    }
+}
+
+/// Nix 2.36.0 keeps the lock of `FORGE:OWNER/REPO` for every spelling accepted
+/// here, and for the refused ones reports an invalid URL, changes the lock or
+/// asks the forge for something else.
+#[test]
+fn empty_components_of_a_forge_path_are_ignored() {
+    for (forge, owner, host) in [
+        ("github", "tools", "github.com"),
+        ("gitlab", "tools", "gitlab.com"),
+        ("sourcehut", "~tools", "git.sr.ht"),
+    ] {
+        let locked = |fields: &[(&str, &str)]| {
+            let mut lock = lock();
+            for section in ["original", "locked"] {
+                let node = &mut lock["nodes"]["helpers_2"][section];
+                node["type"] = json!(forge);
+                node["owner"] = json!(owner);
+                for (key, text) in fields {
+                    if section == "original" || *key == "dir" {
+                        node[key] = json!(text);
+                    }
+                }
+            }
+            lock.to_string()
+        };
+        let check = |locator: &str, lock: &str| {
+            reconcile(&flake(&format!(r#"lib.url = "{forge}:{locator}";"#)), lock)
+        };
+        let bare = locked(&[]);
+        let named = locked(&[("ref", "main")]);
+        let pinned = locked(&[("rev", REV)]);
+        let subdir = locked(&[("dir", "sub")]);
+        let both = locked(&[("dir", "sub"), ("ref", "main")]);
+        let paths = [
+            format!("/{owner}/helpers"),
+            format!("///{owner}/helpers"),
+            format!("////{owner}/helpers"),
+            format!("{owner}//helpers"),
+            format!("{owner}///helpers"),
+            format!("{owner}/helpers/"),
+            format!("/{owner}//helpers//"),
+            format!("//{host}//{owner}/helpers"),
+            format!("//{host}/{owner}//helpers/"),
+        ];
+        for path in &paths {
+            for (lock, rest) in [
+                (&bare, String::new()),
+                (&named, "/main".into()),
+                (&named, "//main/".into()),
+                (&named, "?ref=main".into()),
+                (&pinned, format!("/{REV}")),
+                (&pinned, format!("//{REV}//")),
+                (&pinned, format!("?rev={REV}")),
+                (&subdir, "?dir=sub".into()),
+                (&both, "/main?dir=sub".into()),
+                (&both, "?dir=sub&ref=main".into()),
+            ] {
+                let locator = format!("{path}{rest}");
+                assert_eq!(
+                    check(&locator, lock).unwrap(),
+                    resolve(lock).unwrap(),
+                    "{forge}:{locator}"
+                );
+            }
+            // The rest must still match the lock entry.
+            for (lock, rest) in [
+                (&bare, "/main"),
+                (&bare, "?ref=main"),
+                (&bare, "?dir=sub"),
+                (&bare, "/."),
+                (&bare, "/%2F"),
+                (&bare, "#"),
+                (&named, ""),
+                (&named, "/other"),
+                (&named, "/main/extra"),
+                (&named, "?ref=/main"),
+                (&named, "?ref=main/"),
+                (&named, "/main?ref=main"),
+                (&pinned, ""),
+                (&pinned, "/main"),
+                (&subdir, ""),
+                (&subdir, "?dir=/sub"),
+                (&subdir, "?dir=sub/"),
+                (&both, "?dir=sub"),
+                (&both, "/main"),
+            ] {
+                let locator = format!("{path}{rest}");
+                assert_eq!(
+                    check(&locator, lock),
+                    Err(Error::DeclarationMismatch("lib".into())),
+                    "{forge}:{locator}"
+                );
+            }
+        }
+        for (lock, locator) in [
+            // The owner is in the place of a host.
+            (&bare, format!("//{owner}/helpers")),
+            (&named, format!("//{owner}/helpers/main")),
+            (&bare, format!("//{owner}/{owner}/helpers")),
+            // Only two slashes come before a host.
+            (&bare, format!("/{host}/{owner}/helpers")),
+            (&bare, format!("///{host}/{owner}/helpers")),
+            (&bare, format!("{owner}/./helpers")),
+            (&bare, format!("{owner}/%2Fhelpers")),
+            (&bare, format!("%2F{owner}/helpers")),
+            (&bare, format!("/{owner}/other")),
+            (&bare, "/other/helpers".into()),
+            (&bare, format!("/{owner}/")),
+            (&bare, format!("//{host}")),
+            (&bare, "/".into()),
+            (&bare, "//".into()),
+        ] {
+            assert_eq!(
+                check(&locator, lock),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{forge}:{locator}"
+            );
+        }
+    }
+    // Slashes stay significant in any other URL.
+    let lock = lock().to_string();
+    assert!(reconcile(&flake(r#"lib.url = "/github:tools/helpers";"#), &lock).is_err());
+}
+
+#[test]
+fn a_slashed_ref_is_read_without_its_empty_components() {
+    let mut lock = lock();
+    lock["nodes"]["helpers_2"]["original"]["ref"] = json!("user/topic");
+    let lock = lock.to_string();
+    for (rest, same) in [
+        ("/user//topic", true),
+        ("//user/topic/", true),
+        ("?ref=user/topic", true),
+        ("?ref=user//topic", false),
+        ("/user%2Ftopic", false),
+        ("/usertopic", false),
+    ] {
+        let source = flake(&format!(r#"lib.url = "github:tools/helpers{rest}";"#));
+        assert_eq!(reconcile(&source, &lock).is_ok(), same, "{rest}");
     }
 }
 
@@ -1608,4 +1922,44 @@ fn github_names_ignore_case_only_between_the_halves_of_a_lock_node() {
         ),
         Err(Error::InvalidSource("helpers_2".into()))
     );
+}
+
+// Nix 2.36.1 stores each of these as `original.ref`, unchanged.
+#[test]
+fn capitalised_refs_match_exactly_on_every_forge_and_in_the_registry() {
+    for name in ["Main", "V3", "Release-24.05"] {
+        for (original, url) in [
+            (
+                json!({"type":"gitlab", "owner":"tools", "repo":"helpers"}),
+                "gitlab:tools/helpers",
+            ),
+            (
+                json!({"type":"sourcehut", "owner":"~tools", "repo":"helpers"}),
+                "sourcehut:~tools/helpers",
+            ),
+            (json!({"type":"indirect", "id":"nixpkgs"}), "nixpkgs"),
+        ] {
+            let mut data = lock();
+            let node = &mut data["nodes"]["helpers_2"];
+            if original["type"] == "indirect" {
+                node["locked"]["owner"] = json!("NixOS");
+                node["locked"]["repo"] = json!("nixpkgs");
+            } else {
+                for key in ["type", "owner"] {
+                    node["locked"][key] = original[key].clone();
+                }
+            }
+            node["original"] = original;
+            node["original"]["ref"] = json!(name);
+            let raw = data.to_string();
+            let declared = |name: &str| flake(&format!(r#"lib.url = "{url}/{name}";"#));
+            assert_eq!(
+                reconcile(&declared(name), &raw).expect(url),
+                resolve(&raw).unwrap()
+            );
+            for other in [&name.to_lowercase(), "HEAD", "Other"] {
+                assert!(reconcile(&declared(other), &raw).is_err(), "{url}/{other}");
+            }
+        }
+    }
 }

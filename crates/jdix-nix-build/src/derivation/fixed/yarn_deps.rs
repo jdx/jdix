@@ -16,10 +16,10 @@
 use super::npm_deps::{Attributes, Integrity, normal_url, read_file, read_lock, write_file};
 use super::pnpm_deps::is_package_name;
 use super::tar::{MAX_NAMES, TarKind, TarRules, decompress, invalid, walk_tar};
-use super::yaml::Yaml;
+use super::yaml::{TOO_MANY_FLOWS, Yaml};
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, set_mode,
-    source_input, stdenv_script,
+    source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -141,7 +141,11 @@ fn parse(
         if path.is_empty() {
             return Ok(None);
         }
-        source_input(&path, inputs, input_outputs)
+        let path = match key {
+            "src" => source_directory(&path),
+            _ => &path,
+        };
+        source_input(path, inputs, input_outputs)
             .map(Some)
             .ok_or_else(|| format!("fetchYarnBerryDeps requires {key} among the inputs"))
     };
@@ -343,7 +347,10 @@ pub(super) fn realize(
     };
     let bad_lock = |reason: String| failed(format!("invalid {YARN_LOCK}: {reason}"));
     let lock = std::str::from_utf8(&lock_text).map_err(|_| bad_lock("not UTF-8".into()))?;
-    let lock = Yaml::parse(lock).map_err(bad_lock)?;
+    let lock = Yaml::parse(lock).map_err(|reason| match reason.as_str() {
+        TOO_MANY_FLOWS => unsupported(format!("lockfile {reason}")),
+        _ => bad_lock(reason),
+    })?;
     let packages = packages(&lock, &missing).map_err(|error| match error {
         UnsupportedLock(reason) => unsupported(format!("lockfile {reason}")),
         BadLock(reason) => bad_lock(reason),

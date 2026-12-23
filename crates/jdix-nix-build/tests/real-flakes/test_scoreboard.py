@@ -1,3 +1,8 @@
+import contextlib
+import hashlib
+import io
+import json
+import subprocess
 import sys
 import tempfile
 import types
@@ -7,7 +12,175 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import nixpkgs  # noqa: E402
+import report  # noqa: E402
+import run  # noqa: E402
 import scoreboard  # noqa: E402
+
+
+def git(directory, *args):
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-C", str(directory), *args],
+        check=True, capture_output=True, env=scoreboard.git_env())
+
+
+def repository(path, submodule=None):
+    """A repository with one file and maybe a submodule whose edits it hides."""
+    path.mkdir(parents=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "file").write_text("content\n")
+    if submodule:
+        git(path, "submodule", "add", str(submodule), "sub")
+        git(path, "config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+    git(path, "add", "-A")
+    git(path, "commit", "-qm", "test")
+
+
+class CheckProjectTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        repository(root / "nested")
+        repository(root / "sub", root / "nested")
+        repository(root / "project", root / "sub")
+        (root / "data" / "git").mkdir(parents=True)
+        self.project = root / "data" / "git" / "01"
+        git(root, "clone", "-q", str(root / "project"), str(self.project))
+        git(self.project, "submodule", "update", "--init", "--recursive")
+        for hook in self.project.glob(".git/hooks/*"):
+            hook.unlink()
+
+        def output(*args):
+            return subprocess.run(["git", "-C", str(self.project), *args], check=True,
+                                  capture_output=True, env=scoreboard.git_env()).stdout
+
+        listing = output("ls-files", "-s", "-z", "--recurse-submodules")
+        self.assertIn(b"\tsub/sub/file\0", listing)
+        self.assertNotIn(b"160000 ", listing)
+        (root / "data" / "git" / "01.tracked").write_bytes(listing)
+        commit = output("rev-parse", "HEAD").decode().strip()
+        self.ctx = types.SimpleNamespace(data=root / "data", cohort={"01": ("01", "o/r", commit)})
+
+    def check(self):
+        return scoreboard.check_project(self.ctx, "01")
+
+    def test_unchanged_submodules(self):
+        self.assertEqual(self.check(), {"status": "ok", "problems": []})
+
+    def test_changes_that_gitmodules_hides(self):
+        for path in ("file", "sub/file", "sub/sub/file", "sub/extra", "sub/sub/extra"):
+            with self.subTest(path):
+                file = self.project / path
+                before = file.read_bytes() if file.exists() else None
+                file.write_text("edited\n")
+                self.assertEqual(self.check()["status"], "error")
+                if before is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(before)
+        self.assertEqual(self.check()["status"], "ok")
+
+
+class MissingInputTest(unittest.TestCase):
+    """`fetch` reports success without an input that it cannot have."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.data = Path(temporary.name)
+        project = self.data / "git" / "01"
+        for directory in (project, self.data / "nars", self.data / "fetch"):
+            directory.mkdir(parents=True)
+        (project / "flake.lock").write_text(json.dumps({"root": "root", "nodes": {
+            "root": {"inputs": {"a": "a", "b": "b", "c": "c"}},
+            "a": {"locked": {"narHash": "sha256-a"}},
+            "b": {"locked": {"narHash": "sha256-b"}},
+            # As for seeding, an input without a narHash is not looked for.
+            "c": {"locked": {"type": "path"}},
+        }}))
+        self.add("sha256-a")
+        (self.data / "fetch" / "01.json").write_text(
+            '{"status":"ok","inputs":["a"],"unavailable":{"b":"HTTP 404"}}\n')
+
+    def add(self, sri):
+        (self.data / "nars" / f"{hashlib.sha256(sri.encode()).hexdigest()}.nar").write_bytes(b"")
+
+    def compare(self):
+        return run.compare_project(self.data, self.data / "results", None, types.SimpleNamespace(ifd=None),
+                                   "01", "o/r", ["package", "shell"], "x86_64-linux")
+
+    def test_offline_comparison_is_not_ready(self):
+        with mock.patch.object(run, "seed", side_effect=AssertionError("seeded")):
+            rows = self.compare()
+        self.assertEqual([row["kind"] for row in rows], ["package", "shell"])
+        for row in rows:
+            self.assertEqual(row["verdict"], "not-ready")
+            self.assertEqual(row["native"], {"status": "skipped", "error": "not ready: missing input b: HTTP 404"})
+            self.assertEqual(row["nix"], {"status": "skipped"})
+            self.assertIn("started", row)
+        self.assertIn("**not ready**", report.table(rows, {}))
+        self.assertIn("HTTP 404", report.table(rows, {}))
+
+    def test_complete_project_is_seeded(self):
+        self.add("sha256-b")
+        with mock.patch.object(run, "seed", return_value="stop here"):
+            rows = self.compare()
+        self.assertEqual({row["verdict"] for row in rows}, {"setup-error"})
+        self.assertIn("stop here", rows[0]["native"]["error"])
+
+    def test_input_without_a_recorded_reason(self):
+        (self.data / "fetch" / "01.json").unlink()
+        self.assertEqual(self.compare()[0]["native"]["error"], "not ready: missing input b: never fetched")
+
+    def test_recorded_run_keeps_the_reason(self):
+        reason = "not ready: missing input b: HTTP 404"
+        results = self.data / "results"
+        results.mkdir()
+        (self.data / "cohort.tsv").write_text("01\to/r\trev\n")
+        (self.data / "tool").write_text("")
+        argv = ["run.py", str(self.data), str(self.data / "tool"), "--recorded-nix", "--jobs", "1"]
+        for native in ({"status": "ok", "derivations": 3, "seconds": 1, "rss_mib": 1},
+                       {"status": "error", "error": "jdix failed", "seconds": 1, "rss_mib": 1}):
+            with self.subTest(native["status"]):
+                (results / "results.json").write_text(json.dumps(self.compare()))
+                # The second run reads what the first one published.
+                for _ in range(2):
+                    printed = io.StringIO()
+                    with mock.patch.object(sys, "argv", argv), \
+                            mock.patch.object(run, "native_eval", return_value=native), \
+                            mock.patch.object(run.signal, "signal"), \
+                            contextlib.redirect_stderr(printed):
+                        run.main()
+                    self.assertIn(f"01 {reason}\n", printed.getvalue())
+                    self.assertNotIn("jdix failed", printed.getvalue())
+                    rows = json.loads((results / "results.json").read_text())
+                    self.assertEqual([row["verdict"] for row in rows], ["not-ready"] * 2)
+                    self.assertEqual(rows[0]["native"], native)
+                    self.assertIn(reason, report.table(rows, {}))
+        # A row without the reason, as an earlier version published it.
+        old = [{key: value for key, value in row.items() if key != "not_ready"} for row in rows]
+        with mock.patch.object(run, "native_eval", return_value=native):
+            again = run.recorded_project(self.data, results, None, old, "x86_64-linux")
+        self.assertEqual(again[0]["not_ready"], "not ready: no recorded reason")
+
+    def prepare(self, script):
+        binary = self.data / "tool"
+        binary.write_text("#!/bin/sh\n" + script)
+        binary.chmod(0o755)
+        nixpkgs.prepare(self.data, binary)
+
+    def test_nixpkgs_prepare_needs_its_archive(self):
+        success = """echo '{"status":"ok","unavailable":%s}'\n"""
+        with self.assertRaises(SystemExit) as stopped:
+            self.prepare(success % '{"nixpkgs":"HTTP 404"}')
+        self.assertEqual(str(stopped.exception), "the pinned nixpkgs is not in the cache: nixpkgs: HTTP 404")
+        # Nothing but the archive itself counts.
+        with self.assertRaises(SystemExit):
+            self.prepare(success % "{}")
+        self.add(nixpkgs.NAR_HASH)
+        self.prepare(success % "{}")
 
 
 class FragmentQuotingTest(unittest.TestCase):

@@ -1,7 +1,7 @@
 //! The part of YAML that package managers write in lockfiles: block mappings and
 //! sequences, one-line flow collections and one-line scalars. Anything else, such
-//! as anchors, tags, several documents or scalars that span lines, is an error
-//! and never read as something it is not.
+//! as anchors, tags, merge keys, several documents or scalars that span lines, is
+//! an error and never read as something it is not.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +13,14 @@ const MAX_DEPTH: usize = 32;
 /// Lockfiles of large projects have one in every 33 bytes, which is half of this
 /// in the largest file that is read.
 const MAX_VALUES: usize = 1 << 20;
+
+/// Most opening brackets and braces in a document. The first value of a flow
+/// collection follows one, and a collection takes more memory than a scalar. The
+/// densest lockfile of a large project would have half of this in the largest file
+/// that is read.
+const MAX_FLOWS: usize = 1 << 18;
+/// The error for a document with more of them. It may be valid all the same.
+pub(super) const TOO_MANY_FLOWS: &str = "has too many flow collections";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Yaml {
@@ -30,6 +38,10 @@ impl Yaml {
         let values = text.bytes().filter(|byte| matches!(byte, b'\n' | b','));
         if values.count() > MAX_VALUES {
             return Err("too many values".into());
+        }
+        let flows = text.bytes().filter(|byte| matches!(byte, b'{' | b'['));
+        if flows.count() > MAX_FLOWS {
+            return Err(TOO_MANY_FLOWS.into());
         }
         let mut lines = Vec::new();
         for (number, line) in text.lines().enumerate() {
@@ -168,9 +180,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.value(line, rest, depth)?
             };
-            if fields.insert(key, value).is_some() {
-                return Err(line.error("duplicate key"));
-            }
+            insert(&mut fields, key, value).map_err(|e| line.error(e))?;
         }
         Ok(Yaml::Map(fields))
     }
@@ -191,6 +201,23 @@ impl<'a> Parser<'a> {
             return Err(line.error("unexpected text after a value"));
         }
         Ok(value)
+    }
+}
+
+/// Add a field to a mapping. A merge key, whose value is a mapping that adds its
+/// own fields, is refused. In quotes it would be an ordinary key, but no lockfile
+/// has one.
+fn insert(
+    fields: &mut BTreeMap<String, Yaml>,
+    key: String,
+    value: Yaml,
+) -> Result<(), &'static str> {
+    if key == "<<" {
+        return Err("unsupported merge key");
+    }
+    match fields.insert(key, value) {
+        Some(_) => Err("duplicate key"),
+        None => Ok(()),
     }
 }
 
@@ -314,9 +341,7 @@ impl Flow<'_> {
                     return Err("expected ':' in a flow mapping".into());
                 }
                 let value = self.value(true)?;
-                if fields.insert(key, value).is_some() {
-                    return Err("duplicate key".into());
-                }
+                insert(&mut fields, key, value)?;
                 self.separator('}')?;
             }
             self.depth -= 1;
@@ -385,6 +410,24 @@ mod tests {
             assert!(Yaml::parse(&document(MAX_VALUES)).is_ok(), "{first}");
             let error = Yaml::parse(&document(MAX_VALUES + 1)).unwrap_err();
             assert_eq!(error, "too many values");
+        }
+    }
+
+    #[test]
+    fn bounds_the_flow_collections_of_a_document() {
+        for (open, close) in [("{a: ", "}"), ("[", "]")] {
+            let document = |others: usize| {
+                let line = format!(": {}b{}\n", open.repeat(16), close.repeat(16));
+                let lines = (0..others / 16).map(|key| format!("k{key}{line}"));
+                format!(
+                    "{}last: {}",
+                    lines.collect::<String>(),
+                    &"[]"[..others % 16 * 2]
+                )
+            };
+            assert!(Yaml::parse(&document(MAX_FLOWS)).is_ok(), "{open}");
+            let error = Yaml::parse(&document(MAX_FLOWS + 1)).unwrap_err();
+            assert_eq!(error, TOO_MANY_FLOWS);
         }
     }
 
@@ -504,6 +547,9 @@ packages:
             "- - a",
             "? a\n: b",
             "a: @b",
+            "a:\n  <<: {b: 1}",
+            "a: {<<: {b: 1}}",
+            "a:\n  '<<': {b: 1}",
         ] {
             assert!(Yaml::parse(lock).is_err(), "{lock:?}");
         }

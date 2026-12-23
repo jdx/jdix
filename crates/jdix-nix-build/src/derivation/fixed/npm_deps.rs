@@ -12,7 +12,7 @@
 
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, decode, downloadable,
-    file_digest, set_mode, source_input, stdenv_script,
+    file_digest, set_mode, source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -130,12 +130,16 @@ runHook postBuild"#,
 
 /// Maximum lockfile size read from `src`.
 const MAX_LOCK: u64 = 16 << 20;
+/// Maximum number of opening brackets and braces in a lockfile, since an object or
+/// array takes much more memory than its text. The densest lockfile of a large
+/// project would have half of this in 16 MiB.
+const MAX_COLLECTIONS: usize = 1 << 18;
 /// Maximum size of one package tarball.
-const MAX_TARBALL: u64 = 256 << 20;
+pub(super) const MAX_TARBALL: u64 = 256 << 20;
 /// Maximum aggregate size of all tarballs in one output.
-const MAX_TOTAL: u64 = 1 << 30;
+pub(super) const MAX_TOTAL: u64 = 1 << 30;
 /// Maximum number of distinct tarball URLs in one lockfile.
-const MAX_PACKAGES: usize = 10_000;
+pub(super) const MAX_PACKAGES: usize = 10_000;
 
 /// A bound `src` input and how `fetchNpmDeps` reads its lockfile.
 #[derive(Clone, Debug)]
@@ -317,7 +321,7 @@ fn parse(
     ) {
         return Err("fetchNpmDeps npmRegistryOverrides is unsupported".into());
     }
-    let src = source_input(&attrs.get("src")?, inputs, input_outputs)
+    let src = source_input(source_directory(&attrs.get("src")?), inputs, input_outputs)
         .ok_or("fetchNpmDeps requires src among the inputs")?;
     Ok(Recipe {
         urls: Vec::new(),
@@ -374,7 +378,7 @@ impl Integrity {
 
     /// The preferred one of two hashes of the same tarball. Two different ones
     /// from the same algorithm cannot both be right.
-    fn stronger(self, other: Self) -> Result<Self, String> {
+    pub(super) fn stronger(self, other: Self) -> Result<Self, String> {
         if self.algo() == other.algo() && self != other {
             return Err(format!("conflicting {} integrity values", self.algo()));
         }
@@ -584,6 +588,12 @@ use LockError::{Invalid as BadLock, Unsupported as UnsupportedLock};
 
 /// Every tarball URL an npm lockfile pins, with its strongest integrity.
 fn tarballs(lock: &[u8]) -> Result<BTreeMap<String, Integrity>, LockError> {
+    let collections = lock.iter().filter(|byte| matches!(byte, b'{' | b'['));
+    if collections.count() > MAX_COLLECTIONS {
+        return Err(UnsupportedLock(format!(
+            "has more than {MAX_COLLECTIONS} objects and arrays"
+        )));
+    }
     let lock: Value = serde_json::from_slice(lock).map_err(|err| BadLock(err.to_string()))?;
     let mut found = BTreeMap::new();
     match lock.get("lockfileVersion").and_then(Value::as_u64) {
@@ -759,6 +769,19 @@ mod tests {
             .into_iter()
             .map(|(url, integrity)| (url, integrity.sri()))
             .collect())
+    }
+
+    #[test]
+    fn bounds_the_collections_of_a_lockfile() {
+        let parse = |others: usize| {
+            let others = vec![Value::Array(Vec::new()); others];
+            parse(&serde_json::json!({ "lockfileVersion": 3, "packages": {}, "": others }))
+        };
+        assert_eq!(parse(MAX_COLLECTIONS - 3), Ok(Vec::new()));
+        assert!(matches!(
+            parse(MAX_COLLECTIONS - 2),
+            Err(UnsupportedLock(reason)) if reason.contains("objects and arrays")
+        ));
     }
 
     #[test]

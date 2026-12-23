@@ -667,6 +667,84 @@ fn an_interrupted_removal_keeps_the_record_of_an_identical_reimport() -> io::Res
 }
 
 #[test]
+fn a_detach_that_stopped_before_its_rename_is_resealed() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    INTERRUPT.set(|now| match now {
+        "prepared" => Err(io::Error::other("interrupted")),
+        _ => Ok(()),
+    });
+    let interrupted = registry.reclaim(&cache.client, 1, 0, 10, || Ok(vec![]));
+    INTERRUPT.set(|_| Ok(()));
+    assert!(interrupted.is_err());
+    // As left on macOS 15 when the process dies with the entry opened up.
+    let path = store.join(name_of(&object.store_path));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    registry.reclaim(&cache.client, 1, 0, 0, || Ok(vec![]))?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o555);
+    assert_eq!(registry.objects(&cache.client)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn recovery_leaves_the_same_inode_with_other_contents_as_it_is() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    INTERRUPT.set(|now| match now {
+        "prepared" => Err(io::Error::other("interrupted")),
+        _ => Ok(()),
+    });
+    let interrupted = registry.reclaim(&cache.client, 1, 0, 10, || Ok(vec![]));
+    INTERRUPT.set(|_| Ok(()));
+    assert!(interrupted.is_err());
+    // Stands in for a later directory that was given the freed inode.
+    let path = store.join(name_of(&object.store_path));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    fs::write(path.join("new"), "being built")?;
+    // What the live snapshot makes of it is not under test.
+    let _ = registry.reclaim(&cache.client, 1, 0, 0, || Ok(vec![]));
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o755);
+    // Recovery got as far as retiring the journal.
+    assert!(!store.join(".mise-pkg-roots-v1/reclaim-v1").exists());
+    Ok(())
+}
+
+#[test]
+fn recovery_leaves_a_later_directory_at_the_name_as_it_is() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    INTERRUPT.set(|now| match now {
+        "purged" => Err(io::Error::other("interrupted")),
+        _ => Ok(()),
+    });
+    let interrupted = registry.reclaim(&cache.client, 1, 0, 10, || Ok(vec![]));
+    INTERRUPT.set(|_| Ok(()));
+    assert!(interrupted.is_err());
+    // A build that claimed the vacated name is writing there.
+    let path = store.join(name_of(&object.store_path));
+    fs::create_dir(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    // What the live snapshot makes of it is not under test.
+    let _ = registry.reclaim(&cache.client, 1, 0, 0, || Ok(vec![]));
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o755);
+    // Recovery got as far as retiring the journal.
+    assert!(!store.join(".mise-pkg-roots-v1/reclaim-v1").exists());
+    Ok(())
+}
+
+#[test]
 fn a_record_the_reader_would_refuse_is_never_written() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
