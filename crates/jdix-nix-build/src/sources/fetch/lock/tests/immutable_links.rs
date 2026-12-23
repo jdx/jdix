@@ -166,6 +166,7 @@ fn a_link_sets_only_the_attributes_that_it_names() {
         .replace('+', "%2B")
         .replace('/', "%2f")
         .replace('=', "%3D");
+    let bare = encoded.trim_end_matches("%3D");
     for (query, extra) in [
         (String::new(), serde_json::json!({})),
         (
@@ -175,6 +176,11 @@ fn a_link_sets_only_the_attributes_that_it_names() {
         (
             format!("?lastModified=7&narHash={encoded}"),
             serde_json::json!({"lastModified": 7}),
+        ),
+        // Names count decoded and a hash by its digest, as in a reference.
+        (
+            format!("?%72ev={REV_A}&narHash={bare}"),
+            serde_json::json!({"rev": REV_A}),
         ),
     ] {
         let found = lock(FORGE, &[&immutable(&format!("{FIXED}{query}"))]);
@@ -223,6 +229,8 @@ fn a_link_that_evaluation_refuses_is_not_recorded() {
         (FORGE, format!("{FIXED}?rev=main")),
         (FORGE, format!("{FIXED}?rev={}", "0".repeat(40))),
         (FORGE, format!("{FIXED}?rev={REV_A}&rev={REV_B}")),
+        (FORGE, format!("{FIXED}?rev={REV_A}&%72ev={REV_A}")),
+        (FORGE, format!("{FIXED}?rev")),
         (FORGE, format!("{FIXED}?lastModified=soon")),
         (FORGE, format!("{FIXED}?revCount=-1")),
         (FORGE, format!("{FIXED}?narHash=sha256:00")),

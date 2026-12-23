@@ -1,5 +1,5 @@
 use crate::BuildError;
-use jdix_core::is_null_device_link;
+use jdix_core::is_system_link;
 use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,8 +45,8 @@ pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildE
             pending.extend(children);
         } else if meta.is_symlink() {
             let target = fs::read_link(&path)?;
-            let null = path != root && is_null_device_link(target.as_os_str().as_encoded_bytes());
-            if !null {
+            let kept = path != root && is_system_link(target.as_os_str().as_encoded_bytes());
+            if !kept {
                 crate::paths::resolve(&path, &roots)
                     .map_err(|_| BuildError::Output(path.clone()))?;
             }
@@ -442,9 +442,10 @@ impl<'a> Nar<'a> {
     /// object, relative links with exactly enough parents to reach the store
     /// and continue into a candidate, or relative links that stay inside this
     /// object. A root link must be an absolute link into a candidate. Any
-    /// other link may be exactly `/dev/null`, as in a disabled systemd unit.
+    /// other link may name one of the files of the system that NixOS links to
+    /// ([is_system_link]).
     fn link_allowed(&self, target: &Path, depth: usize) -> bool {
-        if depth > 0 && is_null_device_link(target.as_os_str().as_encoded_bytes()) {
+        if depth > 0 && is_system_link(target.as_os_str().as_encoded_bytes()) {
             return true;
         }
         if target.is_absolute() {
@@ -1452,6 +1453,81 @@ mod tests {
             symlink(target, &link).unwrap();
             assert!(audit_store(&root, &candidates).is_err(), "{target}");
             assert!(digest(&root, &[]).is_err(), "{target}");
+        }
+    }
+    #[test]
+    fn audit_keeps_the_links_nixos_makes_to_system_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let candidates = candidates();
+        for target in [
+            "/proc/mounts",
+            "/etc/fonts/fonts.conf",
+            "/etc/zoneinfo/UTC",
+            "/etc/zoneinfo/Europe/Berlin",
+        ] {
+            let root = tmp.path().join("out");
+            fs::create_dir(&root).unwrap();
+            let link = root.join("link");
+            symlink(target, &link).unwrap();
+            // Would fail, or change a file of the system, through the link.
+            open_up(&root, 0).unwrap();
+            canonicalize(&root, 0).unwrap();
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
+            let mut nar = Vec::new();
+            for t in [
+                "nix-archive-1",
+                "(",
+                "type",
+                "directory",
+                "entry",
+                "(",
+                "name",
+                "link",
+                "node",
+                "(",
+                "type",
+                "symlink",
+                "target",
+                target,
+                ")",
+                ")",
+                ")",
+            ] {
+                token(&mut nar, t.as_bytes());
+            }
+            let audit = audit_store(&root, &candidates).unwrap();
+            assert_eq!(audit.nar_sha256, <[u8; 32]>::from(Sha256::digest(&nar)));
+            assert!(audit.references.is_empty() && audit.dangling.is_empty());
+            digest(&root, &[]).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+
+            // The output itself must not be such a link.
+            let link = tmp.path().join(&SELF[11..]);
+            symlink(target, &link).unwrap();
+            assert!(audit_store(&link, &candidates).is_err(), "{target}");
+            assert!(digest(&link, &[]).is_err(), "{target}");
+            fs::remove_file(&link).unwrap();
+        }
+        let root = tmp.path().join("out");
+        fs::create_dir(&root).unwrap();
+        for target in [
+            "/proc/mounts/",
+            "/proc/self/mounts",
+            "../../proc/mounts",
+            "/etc/fonts/local.conf",
+            "/etc/fonts//fonts.conf",
+            "/etc/zoneinfo",
+            "/etc/zoneinfo/",
+            "/etc/zoneinfo/../passwd",
+            "/etc/zoneinfo/UTC/",
+            "/etc/zoneinfo/UTC\n",
+            "/etc/passwd",
+        ] {
+            let link = root.join("link");
+            symlink(target, &link).unwrap();
+            assert!(audit_store(&root, &candidates).is_err(), "{target:?}");
+            assert!(digest(&root, &[]).is_err(), "{target:?}");
+            fs::remove_file(&link).unwrap();
         }
     }
 }

@@ -59,9 +59,11 @@ pub(crate) use lock::downloaded::check_lock as check_downloaded_lock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use lock::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake,
+    locked_flake_url, prefetch_flake, reference::reference_parameters,
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use notice::printable_text;
 pub use substitute::MissingPaths;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,

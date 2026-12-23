@@ -1339,6 +1339,34 @@ fn locks_the_null_device_without_opening_it() {
             assert_eq!(lock["nodes"]["n"]["original"]["narHash"], hash);
             jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
         }
+        // The evaluator reads a pin and a query as this does.
+        let bare = hash.trim_end_matches('=');
+        for (declared, pin) in [
+            (format!(r#"url = "{url}?";"#), None),
+            (format!(r#"url = "{url}?&narHash={encoded}&";"#), Some(hash)),
+            (format!(r#"url = "{url}?n%61rHash={encoded}";"#), Some(hash)),
+            (
+                format!(r#"type = "file"; url = "{url}"; narHash = "{bare}";"#),
+                Some(bare),
+            ),
+        ] {
+            let flake =
+                format!(r#"{{ inputs.n = {{ {declared} flake = false; }}; outputs = _: {{ }}; }}"#);
+            let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+            let mut lock = json(outcome.lock());
+            assert_eq!(lock["nodes"]["n"]["locked"]["narHash"], hash);
+            assert_eq!(
+                lock["nodes"]["n"]["original"]
+                    .get("narHash")
+                    .and_then(Value::as_str),
+                pin
+            );
+            jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
+            jdix_nix_eval::locked_inputs::resolve(outcome.lock()).unwrap();
+            // Another digest is refused.
+            lock["nodes"]["n"]["original"]["narHash"] = sri(b"other").into();
+            assert!(jdix_nix_eval::locked_inputs::resolve(&lock.to_string()).is_err());
+        }
         for kind in ["git", "tarball"] {
             let flake = format!(
                 r#"{{ inputs.n = {{ type = "{kind}"; url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#
@@ -1402,6 +1430,322 @@ fn a_url_nar_hash_pins_a_tarball() {
         .resolve(|request| fake.send(request))
         .unwrap_err();
     assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+}
+
+// An input that a flake may never use must not stop its lock.
+#[test]
+fn a_download_with_unread_parameters_is_locked_with_a_warning() {
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    let lock = |fake: &mut Fake, input: &str, old: Option<&str>| {
+        let flake = format!("{{ inputs.t = {{ {input} flake = false; }}; outputs = _: {{ }}; }}");
+        FlakeLocker::new(&flake, old).resolve(|request| fake.send(request))
+    };
+    for name in ["rev", "revCount", "lastModified", "name", "unpack", "url"] {
+        for file in ["a.tar.gz", "data.json"] {
+            let url = format!("https://example.com/{file}?{name}=1&b=2");
+            let mut fake = Fake::default();
+            fake.bodies.insert(url.clone(), archive.clone());
+            let input = format!("url = \"{url}\";");
+            let outcome = lock(&mut fake, &input, None).unwrap();
+            let entry: Value = serde_json::from_str(outcome.lock()).unwrap();
+            assert_eq!(entry["nodes"]["t"]["locked"]["url"], url);
+            assert_eq!(entry["nodes"]["t"]["original"]["url"], url);
+            let [warning] = outcome.warnings() else {
+                panic!("{:?}", outcome.warnings());
+            };
+            assert!(warning.starts_with(&format!("input 't': jdix sends '{name}'")));
+            // A kept entry needs no download and no second warning.
+            let again = lock(&mut Fake::default(), &input, Some(outcome.lock())).unwrap();
+            assert!(!again.should_write() && again.warnings().is_empty());
+            // A pin is checked all the same.
+            let pinned = format!("url = \"{url}&narHash={}\";", sri(b"other"));
+            let err = lock(&mut fake, &pinned, None).unwrap_err().to_string();
+            assert!(err.contains("mismatch"), "{err}");
+            // The user can correct a reference on the command line.
+            assert!(fetch_flake(&url, |request| fake.send(request)).is_err());
+        }
+    }
+}
+
+// As in Nix, `dir` belongs to jdix in a reference, and to the server beside a
+// `type`.
+#[test]
+fn the_directory_of_a_download_depends_on_the_type() {
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    for (kind, file) in [("tarball", "a.tar.gz"), ("file", "data.json")] {
+        let base = format!("https://example.com/{file}");
+        let url = format!("{base}?dir=sub");
+        for (input, sent, dir) in [
+            (format!("url = \"{url}\";"), &base, Some("sub")),
+            (format!("type = \"{kind}\"; url = \"{url}\";"), &url, None),
+        ] {
+            let mut fake = Fake::default();
+            fake.bodies.insert(sent.clone(), archive.clone());
+            let flake =
+                format!("{{ inputs.t = {{ {input} flake = false; }}; outputs = _: {{ }}; }}");
+            let outcome = FlakeLocker::new(&flake, None)
+                .resolve(|request| fake.send(request))
+                .unwrap();
+            let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+            for entry in ["locked", "original"] {
+                let entry = &lock["nodes"]["t"][entry];
+                assert_eq!(entry["url"], *sent);
+                assert_eq!(entry["type"], kind);
+                assert_eq!(entry.get("dir").and_then(Value::as_str), dir);
+            }
+            assert!(outcome.warnings().is_empty());
+        }
+    }
+}
+
+// An edited entry does not keep a source that its own pin excludes.
+#[test]
+fn an_entry_that_differs_from_its_pin_is_resolved_again() {
+    let url = "https://example.com/a.tar.gz";
+    let mut fake = Fake::default();
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    fake.bodies.insert(url.into(), archive);
+    let hash = sri(&flat_nar(&[("data", b"x\n")]));
+    let flake = format!(
+        "{{ inputs.t = {{ type = \"tarball\"; url = \"{url}\"; narHash = \"{hash}\"; flake = false; }}; outputs = _: {{ }}; }}"
+    );
+    let first = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let mut edited: Value = serde_json::from_str(first.lock()).unwrap();
+    edited["nodes"]["t"]["locked"]["narHash"] = sri(b"other").into();
+    let edited = edited.to_string();
+    let second = FlakeLocker::new(&flake, Some(&edited))
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(second.lock(), first.lock());
+}
+
+// Nix records a pin as it is written, and the hash in its own form.
+#[test]
+fn a_pin_is_compared_by_its_digest() {
+    let url = "https://example.com/a.tar.gz";
+    let mut fake = Fake::default();
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    fake.bodies.insert(url.into(), archive);
+    let hash = sri(&flat_nar(&[("data", b"x\n")]));
+    let bare = hash.trim_end_matches('=');
+    let input = |query: &str, attrs: &str| {
+        format!(
+            "{{ inputs.t = {{ url = \"{url}{query}\"; {attrs} flake = false; }}; outputs = _: {{ }}; }}"
+        )
+    };
+    let pinned = |pin: &str| input("", &format!("type = \"tarball\"; narHash = \"{pin}\";"));
+    for pin in [bare.to_owned(), format!("{hash}=")] {
+        let new = FlakeLocker::new(&pinned(&pin), None)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        let lock: Value = serde_json::from_str(new.lock()).unwrap();
+        assert_eq!(lock["nodes"]["t"]["original"]["narHash"], pin);
+        assert_eq!(lock["nodes"]["t"]["locked"]["narHash"], hash);
+        // The entry is kept, so nothing is downloaded.
+        let kept = FlakeLocker::new(&pinned(&pin), Some(new.lock()))
+            .resolve(|request| Fake::default().send(request))
+            .unwrap();
+        assert_eq!(kept.lock(), new.lock());
+    }
+    let first = FlakeLocker::new(&pinned(bare), None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let wrong = sri(b"other");
+    for pin in [wrong.trim_end_matches('='), "sha256-xx", "", &hash[7..]] {
+        // Also if an old entry has this pin.
+        let mut old: Value = serde_json::from_str(first.lock()).unwrap();
+        old["nodes"]["t"]["original"]["narHash"] = pin.into();
+        for locked in [&hash, pin] {
+            old["nodes"]["t"]["locked"]["narHash"] = locked.into();
+            // A wrong but valid entry that agrees with its pin is kept, and
+            // evaluation checks it.
+            if locked == pin && pin == wrong.trim_end_matches('=') {
+                continue;
+            }
+            for old in [None, Some(old.to_string())] {
+                let err = FlakeLocker::new(&pinned(pin), old.as_deref())
+                    .resolve(|request| fake.send(request))
+                    .unwrap_err();
+                assert!(err.to_string().contains("mismatch"), "{pin}: {err}");
+            }
+        }
+    }
+    // Two pins of one input have to agree in the same way.
+    let query = format!("?narHash={}", hash.replace('+', "%2B"));
+    for (pin, fine) in [(bare, true), (&wrong, false), ("sha256-xx", false)] {
+        let flake = input(&query, &format!("narHash = \"{pin}\";"));
+        let outcome = FlakeLocker::new(&flake, None).resolve(|request| fake.send(request));
+        assert_eq!(outcome.is_ok(), fine, "{pin}");
+    }
+}
+
+// Nix leaves an empty directory out of the lock.
+#[test]
+fn an_empty_directory_is_not_recorded() {
+    use crate::FlakeSources;
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    let mut fake = Fake::default();
+    fake.bodies
+        .insert("https://example.com/a.tar.gz".into(), archive);
+    fake.bodies
+        .insert("https://example.com/data".into(), b"x\n".to_vec());
+    fake.bodies
+        .insert("https://example.com/data?x=1".into(), b"x\n".to_vec());
+    for input in [
+        "url = \"https://example.com/a.tar.gz?dir=\";",
+        "url = \"https://example.com/data?dir=\";",
+        "url = \"https://example.com/data?x=1&dir=\";",
+        "url = \"https://example.com/data?dir=&x=1\";",
+        "url = \"https://example.com/data?x=1&%64ir=&\";",
+        "url = \"https://example.com/data?&\";",
+        "url = \"file+https://example.com/data?dir=\";",
+        "url = \"file+https://example.com/data?dir=&x=1\";",
+        "url = \"https://example.com/a.tar.gz?&dir=\";",
+        "type = \"tarball\"; url = \"https://example.com/a.tar.gz\"; dir = \"\";",
+    ] {
+        let flake = format!(
+            "{{ inputs.t = {{ {input} flake = false; }}; outputs = {{ self, t }}: {{ }}; }}"
+        );
+        let outcome = FlakeLocker::new(&flake, None)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        assert!(!outcome.lock().contains("\"dir\""), "{}", outcome.lock());
+        assert!(!outcome.lock().contains("?dir"), "{}", outcome.lock());
+        // The lock is read again, and nothing is downloaded.
+        let kept = FlakeLocker::new(&flake, Some(outcome.lock()))
+            .resolve(|request| Fake::default().send(request))
+            .unwrap();
+        assert_eq!(kept.lock(), outcome.lock());
+        // The evaluator reads such a declaration only without a type.
+        if input.starts_with("type") {
+            continue;
+        }
+        let digest: [u8; 32] = Sha256::digest(outcome.lock()).into();
+        let fetched = FetchedSources::fetch_with(outcome.lock(), digest, &Disabled, |request| {
+            fake.send(request)
+        })
+        .unwrap();
+        let archives = fetched.archives().unwrap();
+        let archives = archives.iter().map(|(k, v)| (k.clone(), &**v)).collect();
+        let check = |flake: &str| {
+            let root = [("flake.nix".to_owned(), flake.to_owned())].into();
+            let root_digest = crate::LockedFlakeBundle::digest(&root).unwrap();
+            FlakeSources::verify(outcome.lock(), digest, &archives)
+                .unwrap()
+                .check_declarations(&root, root_digest)
+        };
+        check(&flake).unwrap();
+        // Anything else in the query is another input.
+        for other in ["?dir=sub&", "?y=&", "?x=2&"] {
+            let changed = flake.replacen('?', other, 1);
+            assert!(check(&changed).is_err(), "{changed}");
+        }
+        // So is one that names `dir` twice, which cannot be locked.
+        if flake.contains("dir=") || flake.contains("%64ir=") {
+            for other in ["?dir=&", "?%64ir=&", "?dir&"] {
+                let changed = flake.replacen('?', other, 1);
+                assert!(check(&changed).is_err(), "{changed}");
+            }
+        }
+    }
+}
+
+// Beside a type, the URL is recorded as it is.
+#[test]
+fn a_typed_input_keeps_its_url() {
+    let mut fake = Fake::default();
+    for query in ["?", "?x=1&", "?dir=", "?a=1&&dir=sub"] {
+        let url = format!("https://example.com/data{query}");
+        fake.bodies.insert(url.clone(), b"x\n".to_vec());
+        let flake = format!(
+            r#"{{ inputs.t = {{ type = "file"; url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#
+        );
+        let lock = FlakeLocker::new(&flake, None).resolve(|request| fake.send(request));
+        let lock = json(lock.unwrap().lock());
+        for part in ["original", "locked"] {
+            assert_eq!(lock["nodes"]["t"][part]["url"], url);
+            assert!(lock["nodes"]["t"][part].get("dir").is_none());
+        }
+    }
+}
+
+// The lock keeps the time that a declaration gives, so it has to be one.
+#[test]
+fn the_time_of_a_directory_is_an_integer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let path = path.display();
+    for (time, fine) in [
+        ("5", true),
+        ("\"5\"", false),
+        ("true", false),
+        ("(-5)", false),
+    ] {
+        for input in [
+            format!("type = \"path\"; path = \"{path}\"; lastModified = {time};"),
+            format!("url = \"path:{path}\"; lastModified = {time};"),
+        ] {
+            let flake = format!("{{ inputs.t = {{ {input} }}; outputs = _: {{ }}; }}");
+            let result = FlakeLocker::new(&flake, None)
+                .resolve(|_| -> io::Result<io::Empty> { unreachable!() });
+            match result {
+                Ok(outcome) => {
+                    assert!(fine, "{input}");
+                    let time = &json(outcome.lock())["nodes"]["t"]["locked"]["lastModified"];
+                    assert_eq!(time, 5, "{input}");
+                }
+                Err(err) => {
+                    assert!(!fine, "{input}: {err}");
+                    assert!(err.to_string().contains("'lastModified' must be"), "{err}");
+                }
+            }
+        }
+    }
+}
+
+// Every spelling of a directory that can be locked can also be opened.
+#[test]
+fn a_flake_is_opened_in_every_spelling_of_its_directory() {
+    let files = [("flake.nix", LEAF), ("sub/flake.nix", LEAF)];
+    let archive = github_tarball(REV_A, &files, TIME);
+    let mut fake = Fake::default();
+    let url = "https://example.com/a.tar.gz";
+    fake.bodies.insert(url.into(), archive);
+    for (dir, found) in [
+        ("sub", "sub"),
+        ("./sub", "sub"),
+        ("/sub/./", "sub"),
+        (".", ""),
+    ] {
+        let reference = format!("{url}?dir={dir}");
+        let fetched = fetch_flake(&reference, |request| fake.send(request)).unwrap();
+        assert_eq!(fetched.flake.flake_dir(), found, "{dir}");
+        assert_eq!(fetched.locked["dir"], dir);
+    }
+    for dir in ["../sub", "sub/../sub", "missing"] {
+        let reference = format!("{url}?dir={dir}");
+        assert!(fetch_flake(&reference, |request| fake.send(request)).is_err());
+    }
+}
+
+#[test]
+fn messages_show_control_characters_as_escapes() {
+    for reference in [
+        "github:o/r?%1b%5b31mX=1",
+        "https://example.com/a\u{1b}?name=1",
+        "path:/p?\u{202e}=1",
+    ] {
+        let err = fetch_flake(reference, |_| -> io::Result<io::Empty> { unreachable!() })
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("\\u{"), "{err}");
+        assert!(!err.contains(['\u{1b}', '\u{202e}']), "{err:?}");
+    }
 }
 
 #[test]

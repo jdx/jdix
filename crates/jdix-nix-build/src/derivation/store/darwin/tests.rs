@@ -1464,9 +1464,9 @@ fn outputs_may_be_unwritable_or_unreadable() {
     assert_eq!(outputs["dev"].object.path.read_dir().unwrap().count(), 0);
 }
 
-/// NixOS disables a systemd unit with such a link.
+/// A disabled systemd unit and `/etc/mtab`.
 #[test]
-fn links_to_the_null_device_are_kept_and_relocated() {
+fn links_nixos_makes_are_kept_and_relocated() {
     let _serial = serial();
     let _placed = Placed::claim();
     let tmp = tempfile::tempdir().unwrap();
@@ -1481,6 +1481,8 @@ fn links_to_the_null_device_are_kept_and_relocated() {
         "$run" -ln TARGET "$out/getty.service"
         "$run" -mkdir "$dev"
         "$run" -ln TARGET "$dev/getty.service"
+        "$run" -ln /proc/mounts "$out/mtab"
+        "$run" -ln /proc/mounts "$dev/mtab"
         "#;
         doc["derivations"][MULTI]["args"][2] = json!(script.replace("TARGET", target));
         let json = serde_json::to_vec(&doc).unwrap();
@@ -1507,6 +1509,10 @@ fn links_to_the_null_device_are_kept_and_relocated() {
         assert_eq!(
             fs::read_link(path.join("getty.service")).unwrap(),
             Path::new("/dev/null")
+        );
+        assert_eq!(
+            fs::read_link(path.join("mtab")).unwrap(),
+            Path::new("/proc/mounts")
         );
     }
     assert!(outputs["out"].object.references.is_empty());

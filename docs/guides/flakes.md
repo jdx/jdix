@@ -97,8 +97,9 @@ jdix eval --expr '1 + 2' --json
 - **Dirty metadata:** Clean checkouts receive exact `self.rev`, `self.shortRev`, `self.lastModified`, and `self.revCount`; modified checkouts receive dirty metadata matching Nix.
 - **Subdirectory flakes:** `jdix build ./dev` reads `dev/flake.nix` and `dev/flake.lock` while allowing access to tracked files in the repository.
 - **Selecting a subdirectory with `dir`:** `path:/src?dir=dev`, `git+file:///src?dir=dev` and `.?dir=dev` read the flake in `dev`, and `jdix lock` writes `dev/flake.lock`. A missing `dev/flake.nix` is an error.
+- **Parameters:** `jdix` never ignores a parameter of a flake reference. It uses it, sends it to the server of a download, or refuses it by name. A `narHash` is always checked, also for local flakes, before anything is evaluated or written. A parameter may be given only once. If the URL of a tarball or file input has a parameter that `jdix` cannot use, `jdix lock` warns and evaluation fails only if it needs that input.
 - **Explicit `path:` references:** `jdix build path:.` includes untracked files and omits Git metadata.
-- **Submodules:** Handled identically to upstream Nix, including `?submodules=1`, replaced checkouts, and missing submodules. A local checkout whose flake sets `inputs.self.submodules = true` is refused, because `jdix` does not collect its submodule files yet.
+- **Submodules:** For flake inputs, handled identically to upstream Nix, including `?submodules=1`, replaced checkouts, and missing submodules. A local checkout that is opened with `?submodules=1`, or whose flake sets `inputs.self.submodules = true`, is refused, because `jdix` does not collect its submodule files yet.
 
 ## Supported flake inputs
 

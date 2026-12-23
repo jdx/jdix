@@ -4,9 +4,12 @@
 //! on the way to the archive counts, and the lock has its URL without the
 //! attributes.
 
-use super::reference::{Attrs, decode, redact_url};
+use super::super::notice::printable_text;
+use super::reference::{Attrs, Parameter, decode, parameters, redact_url};
+use super::{optional, same_nar_hash};
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::reconcile;
+use jdix_store::source::canonical_nar_hash;
 use serde_json::{Value, json};
 
 /// Replace the declared URL and the archive's time in `locked` with what the
@@ -26,18 +29,18 @@ pub(super) fn apply(
     let Some(link) = links.iter().rev().find_map(|(_, value)| target(value)) else {
         return Ok(None);
     };
-    let linked = attributes(link);
-    let hash = |attrs: &Attrs| attrs.get("narHash")?.as_str().map(str::to_owned);
-    // The evaluator reads no other spelling of a hash.
-    if let Some(claimed) = linked.as_ref().and_then(hash)
-        && claimed.starts_with("sha256-")
-        && let Some(actual) = hash(locked)
-        && claimed != actual
-    {
-        return Err(BuildError::Invalid(format!(
-            "input '{label}': NAR hash mismatch: the server's immutable link has {claimed}, \
-             got {actual}"
-        )));
+    let mut linked = attributes(link);
+    // The entry keeps the hash of the archive, however the server spells its own.
+    if let Some(claimed) = linked.as_mut().and_then(|attrs| attrs.remove("narHash")) {
+        let claimed = claimed.as_str().unwrap_or_default();
+        let actual = optional(locked, "narHash").unwrap_or_default();
+        if !same_nar_hash(claimed, actual) {
+            return Err(BuildError::Invalid(format!(
+                "input '{label}': NAR hash mismatch: the server's immutable link has {}, \
+                 got {actual}",
+                printable_text(claimed)
+            )));
+        }
     }
     if let Some(linked) = linked {
         let mut entry = locked.clone();
@@ -48,9 +51,9 @@ pub(super) fn apply(
         }
     }
     Ok(Some(format!(
-        "input '{label}': the lock has the declared URL, because jdix does not support the \
-         immutable link '{}' that the server sent",
-        redact_url(link)
+        "input '{label}': the lock has the declared URL, because jdix cannot evaluate this \
+         input with the immutable link '{}' that the server sent",
+        printable_text(&redact_url(link))
     )))
 }
 
@@ -70,17 +73,21 @@ fn attributes(link: &str) -> Option<Attrs> {
     let (base, query) = link.split_once('?').unwrap_or((link, ""));
     let mut attrs = Attrs::new();
     let mut kept = Vec::new();
-    for part in query.split('&').filter(|part| !part.is_empty()) {
-        let (key, value) = part.split_once('=').unwrap_or((part, ""));
-        let value: Value = match key {
-            "rev" | "narHash" => decode(link, value).ok()?.into(),
+    for Parameter { name, value, part } in parameters(link, query).ok()? {
+        let value: Value = match name.as_str() {
+            "rev" => decode(link, value).ok()?.into(),
+            "narHash" => {
+                let hash = decode(link, value).ok()?;
+                canonical_nar_hash(&hash)?;
+                hash.into()
+            }
             "revCount" | "lastModified" => value.parse::<u64>().ok()?.into(),
             _ => {
                 kept.push(part);
                 continue;
             }
         };
-        if attrs.insert(key.into(), value).is_some() {
+        if attrs.insert(name, value).is_some() {
             return None;
         }
     }
