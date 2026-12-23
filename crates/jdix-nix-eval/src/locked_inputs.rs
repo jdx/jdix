@@ -197,8 +197,9 @@ impl std::error::Error for Error {
 /// file in the source tree of the flake at that input path. This checks
 /// syntax only. The complete NAR containing the declaring flake is required
 /// to bind the input. Paths may use ASCII letters, digits and `+-._/`.
-/// A resolved `follows` can refer back to the root or a direct ancestor
-/// along an unambiguous parent chain. Other cycles are rejected.
+/// A `follows` path must lead to an input without passing through itself.
+/// The flakes it connects may refer to each other or to themselves, as each
+/// is one lazy value. A cycle of direct inputs is rejected.
 ///
 /// ```
 /// use jdix_nix_eval::locked_inputs::resolve;
@@ -403,44 +404,17 @@ impl Graph {
         Ok(())
     }
 
-    // Alias loops above are distinct from cycles in the resulting graph.
+    // Only direct edges can form a cycle here. Evaluation binds each label to
+    // one lazy value, so flakes may follow each other, as devenv and cachix
+    // do, or themselves. Outputs that demand each other fail when they are
+    // forced, as in Nix. A follows path crosses direct edges only, so it adds
+    // no node that they do not reach.
     fn check_connected(&self, raw: &wire::Lock) -> Result<(), Error> {
-        // A nested flake's empty follows is stored as the root-relative
-        // path to that flake. Its child can reuse the enclosing lazy value.
-        // Only direct inputs establish parentage. Never infer an ancestor
-        // through another alias or choose between multiple parents.
-        let mut parents = BTreeMap::new();
-        for (id, node) in &raw.nodes {
-            for link in node.inputs.values() {
-                if let wire::Input::Direct(child) = link {
-                    parents
-                        .entry(child.as_str())
-                        .and_modify(|parent| {
-                            if *parent != Some(id.as_str()) {
-                                *parent = None;
-                            }
-                        })
-                        .or_insert(Some(id.as_str()));
-                }
-            }
-        }
-        let ancestor = |parent, target: &str| {
-            // Direct cycles have not yet been ruled out.
-            std::iter::successors(parent, |current| parents.get(current).copied().flatten())
-                .take(self.nodes.len())
-                .any(|parent| parent == target)
-        };
         let edges = |id: &str| {
-            let node = &raw.nodes[id];
-            let parent = parents.get(id).copied().flatten();
-            self.nodes[id]
-                .inputs
-                .iter()
-                .filter_map(move |(name, target)| {
-                    let alias = matches!(&node.inputs[name], wire::Input::Follows(_))
-                        && (target == &self.root || ancestor(parent, target));
-                    (!alias).then_some(target)
-                })
+            raw.nodes[id].inputs.values().filter_map(|link| match link {
+                wire::Input::Direct(child) => Some(child),
+                wire::Input::Follows(_) => None,
+            })
         };
         let mut incoming: BTreeMap<_, usize> = self.nodes.keys().map(|id| (id, 0)).collect();
         for edge in self.nodes.keys().flat_map(|id| edges(id)) {

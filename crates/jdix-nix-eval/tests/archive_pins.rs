@@ -59,14 +59,50 @@ fn indirect_archive_checks_embedded_metadata() {
 
 #[cfg(feature = "verified-sources")]
 #[test]
-fn cache_only_pins_require_the_nixpkgs_registry_entry() {
+fn cache_only_pins_require_a_nixpkgs_registry_entry() {
     let locked = json!({"type":"path","path":"/nix/store/mwh7s9s7dvpagmjyzjshi6b09lrny18z-source","narHash":HASH,"lastModified":0});
     let original = json!({"type":"indirect","id":"nixpkgs"});
     assert!(accepts(original.clone(), locked.clone()));
-    assert!(!accepts(
-        json!({"type":"indirect","id":"other"}),
-        locked.clone()
-    ));
+    // Without a `url`, the input `nixpkgs` declares the registry ID `nixpkgs`.
+    for id in ["other", "nixpkgs-unstable"] {
+        assert!(!accepts(json!({"type":"indirect","id":id}), locked.clone()));
+    }
+    let declares = |url: &str, original: Value| {
+        let flake =
+            format!(r#"{{ inputs.nixpkgs.url = "{url}"; outputs = {{ self, nixpkgs }}: {{}}; }}"#);
+        let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"nixpkgs":"src"}},"src":{"original":original,"locked":locked}}}).to_string();
+        let pins = fetch_pins(&lock).is_ok_and(|pins| {
+            matches!(pins["src"].location, Location::CachedPath) && pins["src"].nar_hash == HASH
+        });
+        let graph = reconcile(&flake, &lock);
+        // Both readers of the lock accept the same names.
+        assert!(pins || graph.is_err(), "{url}");
+        graph.is_ok()
+    };
+    for id in ["nixpkgs-unstable", "nixos-unstable", "nixos-unstable-small"] {
+        let original = json!({"type":"indirect","id":id});
+        assert!(declares(id, original.clone()), "{id}");
+        assert!(declares(&format!("flake:{id}"), original.clone()), "{id}");
+        // The declaration still has to name the locked ID.
+        for url in [
+            "nixpkgs",
+            "nixpkgs/nixpkgs-unstable",
+            "github:NixOS/nixpkgs",
+        ] {
+            assert!(!declares(url, original.clone()), "{id}: {url}");
+        }
+        assert!(
+            !declares(id, json!({"type":"indirect","id":"nixpkgs"})),
+            "{id}"
+        );
+        let mut pinned = original;
+        pinned["ref"] = json!("master");
+        assert!(!declares(&format!("{id}/master"), pinned), "{id}");
+    }
+    // Any other name could stand for any flake.
+    for id in ["other", "nixpkgs-stable", "nixos-26.05", "Nixpkgs"] {
+        assert!(!declares(id, json!({"type":"indirect","id":id})), "{id}");
+    }
     for (field, value) in [
         ("rev", json!("0".repeat(40))),
         ("dir", json!("sub")),

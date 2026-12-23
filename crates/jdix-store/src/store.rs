@@ -7,7 +7,7 @@ use crate::{
     metadata::{MAX_CLOSURE_SIZE, MAX_FILE_SIZE, PREFIX},
 };
 use jdix_core::progress::Task;
-use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
+use rustix::fs::fsync;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -1814,7 +1814,7 @@ fn publish_staged(
         verify(&staged.tree)?;
         publication = crate::gc::lock_publication(links.store, basename)?;
         admit()?;
-        renameat_with(CWD, &staged.tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+        jdix_core::sealed::rename_path_noreplace(&staged.tree, path)
     })();
     if let Err(error) = published {
         drop(publication);
