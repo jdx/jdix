@@ -10,7 +10,7 @@ mod shallow;
 pub(crate) use fetch::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::check_downloaded_lock;
-pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
+pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed, fetch_git_tree};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(test)]
 pub(crate) use retry::MAX_IMPORTED_OUTPUTS;

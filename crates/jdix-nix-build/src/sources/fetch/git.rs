@@ -579,10 +579,40 @@ pub(crate) fn fetch_fixed<R: Read>(
     limits: TarballLimits,
     drv: &str,
 ) -> Result<PinnedArchive, BuildError> {
+    let nar = checkout_nar(send, url, rev, checkout.into(), limits, drv)?;
+    limits
+        .verify_nar(nar, nar_hash)
+        .map_err(|err| fixed_failure(drv, err))
+}
+
+/// Like [`fetch_fixed`] with submodules, for the commit `rev` that a lockfile
+/// pins without a hash of its files. Its ID authenticates the tree.
+pub(crate) fn fetch_tree<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    rev: &str,
+    limits: TarballLimits,
+    drv: &str,
+) -> Result<PinnedArchive, BuildError> {
+    let nar = checkout_nar(send, url, rev, true.into(), limits, drv)?;
+    let hash = jdix_store::source::nar_hash(&nar);
+    limits
+        .verify_nar(nar, &hash)
+        .map_err(|err| fixed_failure(drv, err))
+}
+
+fn checkout_nar<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    rev: &str,
+    checkout: Checkout,
+    limits: TarballLimits,
+    drv: &str,
+) -> Result<Vec<u8>, BuildError> {
     let Checkout {
         submodules: fetch_submodules,
         attributes,
-    } = checkout.into();
+    } = checkout;
     let fail = |err| fixed_failure(drv, err);
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
     let mut budget = FetchBudget::new(limits, fetch_submodules);
@@ -613,8 +643,7 @@ pub(crate) fn fetch_fixed<R: Read>(
         };
         serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?
     };
-    drop(objects);
-    limits.verify_nar(nar, nar_hash).map_err(fail)
+    Ok(nar)
 }
 
 /// Fetch `rev` and return its objects and root tree. With `bare_tree`, `rev`

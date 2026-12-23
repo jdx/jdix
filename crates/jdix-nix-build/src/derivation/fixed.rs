@@ -646,8 +646,6 @@ impl Fixed {
                         } else {
                             Err("custom fetchgit env is unsupported".into())
                         }
-                    } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
-                        cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
                         dependencies(&json, Some(attrs), method, &inputs, input_outputs)
                             .unwrap_or_else(|| {
@@ -2198,6 +2196,7 @@ fn dependencies(
     input_outputs: &BTreeMap<Input, String>,
 ) -> Option<Result<Recipe, String>> {
     [
+        cargo_vendor::recipe,
         npm_deps::recipe,
         pnpm_deps::recipe,
         yarn_classic::recipe,
