@@ -173,8 +173,8 @@ pub struct AvailablePins {
     pub unavailable: BTreeMap<String, Error>,
 }
 
-/// Like [fetch_pins], but set aside each node whose fetch this crate does not
-/// support, with the reason. So is a node that locks a `rev` without a
+/// Like [fetch_pins], but set aside each node that this crate cannot fetch or
+/// cannot evaluate, with the reason. So is a node that locks a `rev` without a
 /// `narHash`, because nothing could verify its source. Any other malformed or
 /// unlocked node still fails the whole lock.
 ///
@@ -204,7 +204,9 @@ pub fn fetch_available_pins(lock: &str) -> Result<AvailablePins, Error> {
             };
             continue;
         }
-        match parse(id, node) {
+        // Some sources can be fetched, but evaluation does not support them.
+        let usable = || super::declarations::supported(id, node);
+        match parse(id, node).and_then(|pin| usable().map(|()| pin)) {
             Ok(pin) => {
                 found.pins.insert(id.clone(), pin);
             }

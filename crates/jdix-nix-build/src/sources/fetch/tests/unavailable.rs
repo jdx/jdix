@@ -270,6 +270,34 @@ fn oversized_inputs_spend_the_aggregate_budget() {
 }
 
 #[test]
+fn a_source_that_evaluation_does_not_support_is_never_requested() {
+    let url = "https://gone.example/repo.tar.gz?token=1";
+    let tarball = json!({
+        "locked": {"type": "tarball", "url": url, "narHash": flake_hash(GONE_FLAKE)},
+        "original": {"type": "tarball", "url": url},
+    });
+    let mut forge = github(&flake_hash(GONE_FLAKE), json!({}));
+    forge["locked"]["host"] = json!("github.example.com");
+    let tarball_declared = format!("url = {url:?};");
+    for (node, declared) in [
+        (tarball, tarball_declared.as_str()),
+        (forge, r#"url = "github:demo/lib?host=github.example.com";"#),
+    ] {
+        let lock = lock_with(node);
+        let requested = || -> Response { panic!("request for an unsupported source") };
+        let cache = MemoryCache::default();
+        let inputs =
+            FetchedSources::fetch_available(&lock, digest(&lock), &cache, serve(requested))
+                .unwrap();
+        let reason = &inputs.unavailable()["gone"];
+        assert!(reason.contains("unsupported locked source"), "{reason}");
+        evaluate(&inputs, declared, "inputs.lib.name").unwrap();
+        let err = evaluate(&inputs, declared, "inputs.gone.name").unwrap_err();
+        assert!(err.to_string().contains("unavailable"), "{err}");
+    }
+}
+
+#[test]
 fn a_node_without_a_hash_is_never_requested() {
     let git = json!({
         "locked": {"type": "git", "url": "https://gone.example/repo", "rev": REV},

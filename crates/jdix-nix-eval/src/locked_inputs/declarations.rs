@@ -934,6 +934,16 @@ fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Er
 
 // Work with the original edges. Resolving follows loses both the spelling
 // of an alias and the distinction between an alias and a shared direct node.
+/// Whether evaluation supports the node's source. Report no other problem,
+/// as the check of the whole lock does.
+#[cfg(feature = "verified-sources")]
+pub(super) fn supported(id: &str, node: &wire::Node) -> Result<(), Error> {
+    match Source::parse(id, node).and_then(|source| canonical_url(id, &source, node)) {
+        Err(err) if err.is_unsupported() => Err(err),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn direct_urls<'a>(
     raw: &'a Lock,
     graph: &Graph,
