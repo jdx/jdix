@@ -15,5 +15,6 @@ Print a dev shell's environment as shell code or JSON
 - **`--fish`** — fish exports
 - **`--json`** — JSON
 - **`--hook`** — Include the shellHook (Bash only)
+- **`--impure`** — Let builtins.getEnv read the environment
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`-h --help`** — Print help

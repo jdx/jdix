@@ -117,6 +117,9 @@ pub struct BuildFlags {
     /// Substitute from binary caches only; fail rather than building locally
     #[usage(long)]
     pub no_build: bool,
+    /// Let builtins.getEnv read the environment
+    #[usage(long)]
+    pub impure: bool,
     /// Override a flake input for this command
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
@@ -131,6 +134,7 @@ impl BuildFlags {
         if self.no_build {
             ctx.globals.no_build = true;
         }
+        ctx.globals.impure = self.impure;
         override_inputs(ctx, &self.override_input)
     }
 }
@@ -164,6 +168,9 @@ pub struct Dev {
     /// Do not run the dev shell's shellHook
     #[usage(long)]
     pub no_hook: bool,
+    /// Let builtins.getEnv read the environment
+    #[usage(long)]
+    pub impure: bool,
     /// Override a flake input for this command
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
@@ -230,6 +237,9 @@ pub struct Env {
     /// Include the shellHook (Bash only)
     #[usage(long)]
     pub hook: bool,
+    /// Let builtins.getEnv read the environment
+    #[usage(long)]
+    pub impure: bool,
     /// Override a flake input for this command
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
@@ -313,6 +323,9 @@ pub struct Ls {
     /// Every system, not only this one
     #[usage(long)]
     pub all_systems: bool,
+    /// Let builtins.getEnv read the environment
+    #[usage(long)]
+    pub impure: bool,
     /// Override a flake input for this command
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
@@ -436,6 +449,9 @@ pub struct StoreInfo {
     /// Print JSON
     #[usage(long)]
     pub json: bool,
+    /// Let builtins.getEnv read the environment
+    #[usage(long)]
+    pub impure: bool,
     /// Flake references or store paths
     #[usage(arg)]
     pub refs: Vec<String>,
@@ -651,6 +667,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
     match cli.command {
         Verb::Dev(cmd) => {
             cmd.deny.check()?;
+            ctx.globals.impure = cmd.impure;
             override_inputs(&mut ctx, &cmd.override_input)?;
             let enter = Enter {
                 installable: cmd.flake,
@@ -706,6 +723,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             shell::run(&ctx, run, None)
         }
         Verb::Env(cmd) => {
+            ctx.globals.impure = cmd.impure;
             override_inputs(&mut ctx, &cmd.override_input)?;
             shell::env(&ctx, cmd)
         }
@@ -750,6 +768,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             },
         ),
         Verb::Ls(cmd) => {
+            ctx.globals.impure = cmd.impure;
             override_inputs(&mut ctx, &cmd.override_input)?;
             flake::show(
                 &ctx,
@@ -790,18 +809,21 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     max: cmd.max,
                 },
             ),
-            StoreVerb::Info(cmd) => path_info::path_info(
-                &ctx,
-                args::PathInfo {
-                    recursive: cmd.recursive,
-                    size: false,
-                    closure_size: false,
-                    human_readable: false,
-                    json: cmd.json,
-                    json_format: cmd.json.then(|| "2".to_owned()),
-                    installables: cmd.refs,
-                },
-            ),
+            StoreVerb::Info(cmd) => {
+                ctx.globals.impure = cmd.impure;
+                path_info::path_info(
+                    &ctx,
+                    args::PathInfo {
+                        recursive: cmd.recursive,
+                        size: false,
+                        closure_size: false,
+                        human_readable: false,
+                        json: cmd.json,
+                        json_format: cmd.json.then(|| "2".to_owned()),
+                        installables: cmd.refs,
+                    },
+                )
+            }
             StoreVerb::Setup(cmd) => super::system::setup(&ctx, cmd.dry_run, cmd.yes),
             StoreVerb::Status(_) => super::system::status(&ctx),
             StoreVerb::Teardown(cmd) => super::system::teardown(&ctx, cmd.dry_run, cmd.yes),

@@ -38,6 +38,14 @@ When invoked with `--json`, `jdix` emits:
 [{"drvPath":"/nix/store/...-app.drv","outputs":{"out":"/nix/store/...-app"}}]
 ```
 
+Evaluation is pure, so `builtins.getEnv` reads every variable as empty. Pass `--impure` to let it read your environment, for example to use an unfree package from nixpkgs:
+
+```sh
+NIXPKGS_ALLOW_UNFREE=1 jdix build --impure nixpkgs#vscode
+```
+
+`build`, `x`, `run`, `dev`, `env`, `eval`, `ls` and `store info` accept `--impure`. Such an evaluation is never saved.
+
 *(Need upstream `nix build` behavior including automatic `./result` symlinks? Use `jdix nix build` or the `nix` symlink.)*
 
 ## Executing tools & running flake apps

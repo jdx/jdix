@@ -16,5 +16,6 @@ Build outputs and print their paths
 - **`-k --keep-going`** — Continue after a failed build
 - **`-L --print-build-logs`** — Stream builder logs to stderr
 - **`--no-build`** — Substitute from binary caches only; fail rather than building locally
+- **`--impure`** — Let builtins.getEnv read the environment
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`-h --help`** — Print help
