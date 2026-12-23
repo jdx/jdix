@@ -4,6 +4,8 @@
 use super::Workspace;
 #[cfg(target_os = "linux")]
 mod snapshot;
+#[cfg(target_os = "linux")]
+mod view;
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan, StorePlan};
 use std::ffi::OsStr;
@@ -17,6 +19,10 @@ use std::time::{Duration, Instant};
 pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
 pub(super) const LAUNCH_ADVICE: &str = " (install Bubblewrap to build locally)";
+
+/// Bubblewrap refuses more arguments than this. The sandboxed command counts,
+/// and so does every argument read through `--args`.
+const MAX_ARGUMENTS: usize = 9000;
 
 /// Namespaces and mounts shared by every build and by [super::check_sandbox]. Like
 /// Nix's sandbox, every build runs in a new user namespace as uid 1000 and
@@ -305,6 +311,23 @@ fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxErro
     Ok(())
 }
 
+/// Refuse a command with more than [MAX_ARGUMENTS] before it starts. `more`
+/// counts arguments passed through `--args` or added later.
+fn check_arguments(command: &Command, more: usize, paths: usize) -> Result<(), BuildError> {
+    let mut args = command.get_args();
+    if command.get_program() != OsStr::new(LAUNCHER) {
+        args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER));
+    }
+    let count = args.count() + more;
+    if count > MAX_ARGUMENTS {
+        return Err(BuildError::Unsupported(format!(
+            "a sandbox with {paths} store paths that takes {count} Bubblewrap arguments, \
+             more than its limit of {MAX_ARGUMENTS}"
+        )));
+    }
+    Ok(())
+}
+
 /// How many operands a Bubblewrap option takes, from bwrap(1) in
 /// Bubblewrap 0.11, or None for an option it doesn't have.
 fn operands(option: &str) -> Option<usize> {
@@ -405,6 +428,40 @@ fn sandbox_command() -> Command {
     guarded_sandbox(Command::new(LAUNCHER))
 }
 
+/// [sandbox_command], started inside a [view::View] if there is one.
+#[cfg(target_os = "linux")]
+fn view_command(view: bool) -> Command {
+    if !view {
+        return sandbox_command();
+    }
+    let mut sandbox = guarded_sandbox(view::View::command(&[LAUNCHER]));
+    sandbox.arg("--clearenv");
+    sandbox
+}
+
+/// The mounts of `objects` if they need more arguments than Bubblewrap takes
+/// with `other` ones. Each object takes three.
+#[cfg(target_os = "linux")]
+fn view_for<'a>(
+    directory: Option<&Path>,
+    objects: impl ExactSizeIterator<Item = (&'a str, &'a Path)>,
+    other: usize,
+) -> Result<Option<view::View>, BuildError> {
+    // Room for the options every sandbox passes.
+    const FIXED: usize = 100;
+    if objects.len() * 3 + other + FIXED <= MAX_ARGUMENTS {
+        return Ok(None);
+    }
+    view::View::new(directory, objects).map(Some)
+}
+
+/// Bind the objects of a view without a directory of its own. The caller
+/// makes `/nix/store` read-only after adding the last mount.
+#[cfg(target_os = "linux")]
+fn bind_view(sandbox: &mut Command) {
+    sandbox.args(["--bind", view::SCRATCH, "/nix/store"]);
+}
+
 fn guarded_sandbox(mut command: Command) -> Command {
     command.env_clear().args(ISOLATION);
     // Mark ambient descriptors before adding any explicit mount mappings.
@@ -454,6 +511,7 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
         .arg("--")
         .arg(builder.get_program())
         .args(builder.get_args());
+    check_arguments(&sandbox, 0, plan.inputs.len())?;
     require_options(&sandbox, &[])?;
     Ok(sandbox)
 }
@@ -462,8 +520,18 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
 pub(crate) fn program_command(
     executable: &Path,
     objects: &[crate::LocalObject],
+    args: &[impl AsRef<OsStr>],
 ) -> Result<Command, BuildError> {
-    let mut sandbox = sandbox_command();
+    use command_fds::CommandFdExt;
+    let named = objects
+        .iter()
+        .map(|object| {
+            let name = crate::derivation::store::store_name(&object.store_path)?;
+            Ok((name, object.path.as_path()))
+        })
+        .collect::<Result<Vec<_>, BuildError>>()?;
+    let view = view_for(None, named.into_iter(), args.len())?;
+    let mut sandbox = view_command(view.is_some());
     sandbox.args([
         "--clearenv",
         "--remount-ro",
@@ -481,10 +549,20 @@ pub(crate) fn program_command(
         "TMPDIR",
         "/tmp",
     ]);
-    mount_verified_objects(&mut sandbox, objects)?;
+    if let Some(view) = view {
+        bind_view(&mut sandbox);
+        sandbox.args(["--remount-ro", "/nix/store"]);
+        sandbox
+            .fd_mappings(view.mappings().into())
+            .map_err(io::Error::other)?;
+    } else {
+        mount_verified_objects(&mut sandbox, objects)?;
+    }
     sandbox
         .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
-        .arg(executable);
+        .arg(executable)
+        .args(args);
+    check_arguments(&sandbox, 0, objects.len())?;
     require_options(&sandbox, &[])?;
     Ok(sandbox)
 }
@@ -622,6 +700,7 @@ pub(crate) fn go_vendor_command(
             },
         ])
         .map_err(io::Error::other)?;
+    check_arguments(&sandbox, 0, objects.len())?;
     require_options(&sandbox, &[])?;
     Ok((
         sandbox,
@@ -708,37 +787,76 @@ fn dev_file(child_fd: i32, contents: &[u8], terminate: bool) -> io::Result<comma
 impl StorePlan {
     /// The sandbox for this plan's builder, with the personality Nix gives
     /// it. Bubblewrap and everything it starts inherit the personality.
-    fn builder_sandbox(&self) -> Command {
-        #[cfg(target_os = "linux")]
-        if self.linux32 {
-            return guarded_sandbox(linux32(LAUNCHER));
+    #[cfg(target_os = "linux")]
+    fn builder_sandbox(&self, view: bool) -> Command {
+        match (self.linux32, view) {
+            (false, view) => view_command(view),
+            (true, false) => guarded_sandbox(linux32(LAUNCHER)),
+            (true, true) => {
+                let mut sandbox =
+                    guarded_sandbox(view::View::command(&[SETARCH, "i686", LAUNCHER]));
+                sandbox.arg("--clearenv");
+                sandbox
+            }
         }
-        sandbox_command()
+    }
+
+    /// The closure's mounts if they don't fit with `more` other arguments.
+    #[cfg(target_os = "linux")]
+    fn view(
+        &self,
+        directory: Option<&Path>,
+        more: usize,
+    ) -> Result<Option<view::View>, BuildError> {
+        let triples = self.sandbox_paths.len() + self.env.len() + self.build_files.len();
+        let objects = self
+            .closure
+            .iter()
+            .map(|(name, object)| (name.as_str(), object.path.as_path()));
+        view_for(directory, objects, triples * 3 + self.args.len() + more)
     }
 
     /// Mount the closure read-only at its original store paths, over a
     /// writable private `/nix/store` that receives the output. Bubblewrap
-    /// creates empty mount points for the objects in that directory.
+    /// creates empty mount points for the objects in that directory, and so
+    /// does [view::View] for a large closure.
     pub(crate) fn isolate(
         &self,
         store: &Path,
         build: &Path,
         etc: &Path,
     ) -> Result<Command, BuildError> {
-        let mut sandbox = self.builder_sandbox();
+        #[cfg(target_os = "linux")]
+        let view = self.view(Some(store), 0)?;
+        #[cfg(target_os = "linux")]
+        let (mut sandbox, mounted) = (self.builder_sandbox(view.is_some()), view.is_some());
+        #[cfg(not(target_os = "linux"))]
+        let (mut sandbox, mounted) = (sandbox_command(), false);
         sandbox.arg("--bind").arg(store).arg("/nix/store");
         // Provide a private writable /tmp before mounting sandbox_paths so
         // any caller-configured path under /tmp mounts on top of it, matching
         // Nix's Linux sandbox and preventing ENOENT for builders/tests that
         // hardcode /tmp instead of $TMPDIR.
         sandbox.args(["--tmpfs", "/tmp"]);
-        self.mount_inputs(&mut sandbox)?;
+        if !mounted {
+            self.mount_closure(&mut sandbox)?;
+        }
+        self.mount_sandbox_paths(&mut sandbox);
         sandbox.arg("--bind").arg(build).arg("/build");
+        #[cfg(target_os = "linux")]
+        if let Some(view) = view {
+            use command_fds::CommandFdExt;
+            sandbox
+                .fd_mappings(view.mappings().into())
+                .map_err(io::Error::other)?;
+        }
         let command = self.command(sandbox, etc);
+        check_arguments(&command, 0, self.closure.len())?;
         require_options(&command, &[])?;
         Ok(command)
     }
 
+    /// The caller may add up to `more` arguments to the command.
     #[cfg(target_os = "linux")]
     pub(crate) fn dev_command(
         &self,
@@ -746,12 +864,32 @@ impl StorePlan {
         checkout: Option<Workspace<'_>>,
         hook: Option<&str>,
         libraries: Option<&crate::DevShellLibraries>,
+        more: usize,
     ) -> Result<(Command, Option<snapshot::Lower>), BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
-        let mut sandbox = sandbox_command();
+        // Library mounts take at most 512 descriptors, and a small snapshot
+        // has at most 512 entries besides its root.
+        let more = match &checkout {
+            Some(Workspace::Snapshot(source)) => {
+                more + source.entries().take(512 + 1).count() * snapshot::ENTRY_ARGUMENTS
+            }
+            _ => more,
+        };
+        let library_mounts = if libraries.is_some() { 512 * 3 } else { 0 };
+        let view = self.view(None, more + library_mounts)?;
+        let mut sandbox = view_command(view.is_some());
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
-        self.mount_inputs(&mut sandbox)?;
         let mut mappings = Vec::new();
+        let mut first_file = 5;
+        let mounted = view.is_some();
+        if let Some(view) = view {
+            bind_view(&mut sandbox);
+            mappings.extend(view.mappings());
+            first_file = view::FREE_FD;
+        } else {
+            self.mount_closure(&mut sandbox)?;
+        }
+        self.mount_sandbox_paths(&mut sandbox);
         let mut hidden: &[&str] = &[];
         if let Some(code) = hook {
             // Hook and library mounts are mutually exclusive.
@@ -760,11 +898,13 @@ impl StorePlan {
         }
         // Copy into the sandbox's fresh tmpfs before setup. Only the
         // hashed names and descriptor numbers appear in launcher argv.
-        for (index, (name, text)) in self.build_files.iter().enumerate() {
-            let fd = i32::try_from(index + 5)
-                .map_err(|_| BuildError::Unsupported("too many development files".into()))?;
+        let mut fd = first_file;
+        for (name, text) in &self.build_files {
             mappings.push(dev_file(fd, text.as_bytes(), false)?);
             sandbox.args(["--file", &fd.to_string(), &format!("/build/{name}")]);
+            fd = fd
+                .checked_add(1)
+                .ok_or_else(|| BuildError::Unsupported("too many development files".into()))?;
         }
         let mut lower = None;
         match checkout {
@@ -790,19 +930,24 @@ impl StorePlan {
             }
             // A small snapshot passes --perms inside its --args blob.
             Some(Workspace::Snapshot(source)) => {
-                let perms =
-                    snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)?;
+                let perms = snapshot::mount(source, fd, &mut sandbox, &mut mappings)?;
                 hidden = if perms { &["--perms"] } else { &[] };
             }
             None => {}
+        }
+        if mounted {
+            sandbox.args(["--remount-ro", "/nix/store"]);
         }
         if !mappings.is_empty() {
             sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
         }
         let command = self.command(sandbox, etc);
-        if let Err(refusal) = require_options(&command, hidden) {
-            // Bubblewrap was replaced since the check before staging. Remove
-            // the staged tree as the caller would, and report what is left.
+        let refusal = check_arguments(&command, more, self.closure.len())
+            .and_then(|()| Ok(require_options(&command, hidden)?));
+        if let Err(refusal) = refusal {
+            // The command has too many arguments, or Bubblewrap was replaced
+            // since the check before staging. Remove the staged tree as the
+            // caller would, and report what is left.
             drop(command);
             if let Some(lower) = lower {
                 let directory = lower.path().to_owned();
@@ -816,7 +961,7 @@ impl StorePlan {
                     .into());
                 }
             }
-            return Err(refusal.into());
+            return Err(refusal);
         }
         Ok((command, lower))
     }
@@ -863,7 +1008,7 @@ impl StorePlan {
         Ok(sandbox)
     }
 
-    fn mount_inputs(&self, sandbox: &mut Command) -> io::Result<()> {
+    fn mount_closure(&self, sandbox: &mut Command) -> io::Result<()> {
         for (name, object) in &self.closure {
             match object.path.symlink_metadata() {
                 Ok(meta) if meta.is_symlink() => {
@@ -880,10 +1025,13 @@ impl StorePlan {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn mount_sandbox_paths(&self, sandbox: &mut Command) {
         for (target, source) in &self.sandbox_paths {
             sandbox.arg("--ro-bind").arg(source).arg(target);
         }
-        Ok(())
     }
 
     fn command(&self, mut sandbox: Command, etc: &Path) -> Command {
@@ -964,7 +1112,7 @@ mod tests {
         ]));
     }
 
-    fn store_plan(name: &str) -> StorePlan {
+    pub(super) fn store_plan(name: &str) -> StorePlan {
         StorePlan {
             id: "fixture".into(),
             directory: "/private/builds/fixture".into(),
@@ -1000,7 +1148,7 @@ mod tests {
         let plan = store_plan("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool");
         for hook in [None, Some("echo private-hook-marker")] {
             let (command, _lower) = plan
-                .dev_command(Path::new("/etc"), None, hook, None)
+                .dev_command(Path::new("/etc"), None, hook, None, 0)
                 .unwrap();
             assert_eq!(command.get_envs().count(), 0);
             assert!(
@@ -1036,6 +1184,17 @@ mod tests {
         assert_eq!(args.next().unwrap(), LAUNCHER);
         assert!(args.eq(native.get_args()));
         assert_eq!(wrapped.get_envs().count(), 0);
+        let mut plan = store_plan(name);
+        plan.linux32 = true;
+        let view: Vec<_> = plan
+            .builder_sandbox(true)
+            .get_args()
+            .map(OsStr::to_owned)
+            .collect();
+        assert!(
+            view.windows(4)
+                .any(|args| args == ["sh", SETARCH, "i686", LAUNCHER])
+        );
     }
 
     #[test]
