@@ -281,6 +281,9 @@ queue_cache mbx "$mbx_changed"
 # rustup is shared across all steps on an OS. Skip saving it completely when
 # the restored toolchain was unchanged; when a new stable arrives, let one
 # primary step per OS force-replace it while other steps only populate misses.
+# A task can add to the toolchain, such as lint's FreeBSD target, after
+# bootstrap compared it.
+[[ $(rustup_fingerprint "$ci_dir/rustup") == "$rustup_after" ]] || CI_RUSTUP_CHANGED=1
 if ((${CI_RUSTUP_CHANGED:-1})); then
   rustup_primary=0
   case "$(uname -s):$task" in
