@@ -200,6 +200,39 @@ fn context_databases_that_do_not_add_up_are_refused() {
     );
 }
 
+/// The MD5 of the tree's path ignores case, so it still fits then.
+#[test]
+fn context_databases_of_a_tree_in_another_case_are_refused() {
+    let source = store().store_path;
+    let files = cache(&source, "luatex", ".luc");
+    let tree = format!("{source}/{}", TREES[0]);
+    let file = format!("{}.lua", md5(&tree));
+    let name = files.keys().find(|name| name.ends_with(&file)).unwrap();
+    for (at, letter) in tree.char_indices().filter(|(_, c)| c.is_ascii_lowercase()) {
+        let mut other = tree.clone();
+        other.replace_range(at..=at, &letter.to_ascii_uppercase().to_string());
+        let mut files = files.clone();
+        let text = table(&tree).replace(
+            &format!("[\"root\"]=\"{tree}\""),
+            &format!("[\"root\"]=\"{other}\""),
+        );
+        files.insert(name.clone(), text.into_bytes());
+        let result = relocated(&files);
+        if at < source.len() {
+            let error = result.err().unwrap_or_else(|| panic!("{other}"));
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            let message = "ConTeXt file database of another tree";
+            assert!(error.to_string().contains(message), "{error}");
+        } else {
+            // The rest of the path stays as it is, so the name fits.
+            let (_prefix, report) = result.unwrap();
+            let root = &report.objects[0].path;
+            let names = cache(root.to_str().unwrap(), "luatex", "");
+            assert!(read(root).keys().eq(names.keys()), "{other}");
+        }
+    }
+}
+
 /// Relocates the files with a link, each entry as sealed as in the store so
 /// that macOS clones what doesn't change, and a second object that is or has
 /// a link to the first.

@@ -27,6 +27,7 @@ mod settings_cli;
 mod shell;
 mod shim;
 mod sponsors;
+mod strict;
 mod system;
 mod trust;
 mod update_check;
@@ -411,6 +412,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         globals: split.globals,
         config,
     };
+    strict::tell(&ctx);
     let trailing = split.trailing;
     match cli.command {
         Command::Build(cmd) => build::build(&ctx, cmd),

@@ -30,15 +30,16 @@ pub(super) enum Yes<'a> {
 }
 
 /// What a yes to exact contents is for, in normalized form.
-#[derive(PartialEq)]
-pub(super) struct Contents {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contents {
     flake: String,
     attribute: String,
     sha256: String,
 }
 
 impl Contents {
-    pub(super) fn new(flake: &str, attribute: &str, sha256: &str) -> Result<Self> {
+    /// The arguments are those of [super::TrustStore::trust_contents].
+    pub fn new(flake: &str, attribute: &str, sha256: &str) -> Result<Self> {
         check_attribute(attribute)?;
         Ok(Self {
             flake: normalize_flake(flake)?,

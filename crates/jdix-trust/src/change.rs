@@ -1,6 +1,6 @@
 //! Changes that depend on what is recorded already, each in one step.
 use super::store::{checked_root, file_name};
-use super::{Answer, Error, Grant, Result, Revoke, TrustStore, project_id};
+use super::{Answer, Contents, Error, Grant, Result, Revoke, TrustStore, project_id};
 use std::path::{Path, PathBuf};
 
 /// A change to what is recorded for a project; see [TrustStore::change].
@@ -15,6 +15,12 @@ pub enum Change {
     /// [Answer::Revoked] it ends that no and starts anew with only this grant.
     /// It never ends [Answer::Declined]. After an error, a no still stands.
     Allow(Grant),
+    /// Trust exactly these contents, like [TrustStore::trust_contents]. This
+    /// ends any no, so it is for a user who names the project.
+    Contents(Contents),
+    /// The same for the answer to a question: it ends [Answer::Revoked] but
+    /// never [Answer::Declined].
+    AllowContents(Contents),
     /// Remove the grants this matches. To revoke the `project` grant of a
     /// project with a yes takes the whole answer back, as [Change::Untrust].
     Revoke(Revoke),
@@ -74,10 +80,10 @@ impl TrustStore {
     /// call: in between, another process can record a no, which the second call
     /// would undo.
     ///
-    /// `around` is the root of a project whose [Answer::Declined] also stops
-    /// [Change::Trust] and [Change::Allow] here, such as the Git repository
-    /// around a source. `via` is as in [TrustStore::allow] for
-    /// [Change::Allow], and as in [TrustStore::set_answer] otherwise.
+    /// `around` is the root of a project whose [Answer::Declined] also stops a yes
+    /// or a grant here, such as the Git repository around a source. `via` is as in
+    /// [TrustStore::allow] for [Change::Allow], and as in
+    /// [TrustStore::set_answer] otherwise.
     ///
     /// After an error the project is not trusted with more than before, and a
     /// no that stood still does. The one exception is a disk that fails after a
@@ -120,7 +126,11 @@ impl TrustStore {
             Err(_) if no => None,
             before => before?,
         };
-        if matches!(change, Change::Trust | Change::Allow(_))
+        let yes_or_grant = matches!(
+            change,
+            Change::Trust | Change::Allow(_) | Change::Contents(_) | Change::AllowContents(_)
+        );
+        if yes_or_grant
             && let Some(around) = around
             && self.answer(around)? == Some(Answer::Declined)
         {
@@ -145,6 +155,16 @@ impl TrustStore {
                 }
                 _ => self.allow_in(&locked, &name, &root, grant, via)?,
             },
+            Change::Contents(new) => self.trust_contents_in(&locked, &name, &root, &new, via)?,
+            Change::AllowContents(new) => {
+                if before == Some(Answer::Declined) {
+                    return Ok(Outcome::Declined(root.into_owned()));
+                }
+                if before == Some(Answer::Revoked) && !self.clear_no_in(&locked, &name, &root)? {
+                    return Ok(Outcome::Unclear);
+                }
+                self.trust_contents_in(&locked, &name, &root, &new, via)?
+            }
             Change::Revoke(Revoke::Grant(Grant::Project)) if yes => {
                 done.removed = 1;
                 self.record_no_in(&locked, &name, &root, Answer::Revoked, via)?

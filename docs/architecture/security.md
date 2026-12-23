@@ -38,6 +38,29 @@ Rather than scattering separate CLI approval flags across commands, `jdix trust`
 - If there is nothing to take back and the store can't be written, `--untrust` prints a warning that it recorded nothing, and succeeds. If there may be a yes, it fails.
 - `mise` and releases of `jdix` that don't know these answers yet find the grants removed, but not the no itself.
 
+### Strict trust
+
+By default a grant for a project outlives most changes to it. With `strict-trust = true` in the global `config.toml`, or `JDIX_STRICT_TRUST=1`, `jdix` runs code of a local project only after a yes to exactly that code:
+
+| Command | Without a yes to the current code |
+|---|---|
+| `jdix dev`, `jdix x --hook`, `jdix env --hook`, `jdix run`, `jdix x REF`, and the commands under `jdix nix` that run code | ask on a terminal, fail otherwise |
+| `jdix env`, `jdix x` | ask on a terminal, otherwise leave out code-bearing variables and shell functions, with a warning. `jdix env` never asks when a script or a shell reads its output |
+| `jdix build`, `jdix eval` | work as before: they run nothing of the project outside of the sandbox |
+
+- For a dev shell, the yes covers its derivation: the hook, the variables, the functions, and every program and script that they name by store path. If any of it changes, `jdix` asks again. For a plain `mkShell`, a change to another file of the project doesn't matter. With `src = ./.` or `${self}` in the shell, or a package of the project as the shell or in it, the whole source is usually part of the derivation, so a change to any file asks again.
+- For a package or an app, the yes covers its outputs or its program. One yes covers every program of a package.
+- `jdix trust` records a yes to the default dev shell, and `jdix trust --attribute <ATTR>` to something else. The error of a command names the one to run, with the digest of the refused code: if `--digest` finds other code, such as after a change, it records nothing and fails. `jdix trust` says which flake and full attribute it recorded. A full one, such as `packages.x86_64-linux.hello`, means exactly that dev shell, app or package. With a dot before it, as in `.packages.x86_64-linux.hello`, it means the dev shell of that attribute. Any other name means the dev shell that `jdix dev` finds with it. On a terminal, `jdix trust` shows the code and asks. Without one it needs `--digest`: otherwise it records nothing, fails, shows the code and prints the command with the digest. `hook` and `env:<VAR>` grants and a plain yes to the project from before don't count.
+- A file that the hook reads from the checkout when it runs, as in `source ./setup.sh`, is not part of the derivation, so a change to it doesn't ask again. `source ${./setup.sh}` is part of it.
+- A project's `jdix.toml` can't contain the setting, and `JDIX_STRICT_TRUST` can only turn it on. But other variables say where your `config.toml` is (`HOME`, `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`) and where your answers are (`HOME`, `XDG_STATE_HOME`, `JDIX_TRUST_DIR`). An environment that you allow to change them, such as an `.envrc` after `direnv allow`, can lead `jdix` to other files without the setting. `jdix env` and `jdix x` leave these variables out until you allow them.
+- Caches and Go modules keep their own grants, which count after `jdix trust --allow project`. That allows no code. `jdix trust --untrust` ends an `--ignore` without trusting anything.
+- If `config.toml` can't be read, or has an error and names the setting, nothing of a local project runs until that is fixed.
+- Flakes that are not local projects work as before.
+
+### Projects of another account
+
+If a project, or a file that decides what `jdix` runs from it, belongs to another account or can be changed by one, every question and error about its grants says so and names the owner. This is a warning only: what works without a question still does, for example in a container where the checkout has another user ID, and so does every grant.
+
 ### Grant kinds
 
 | Grant | Scope & pinning |

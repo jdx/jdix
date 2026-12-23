@@ -159,8 +159,9 @@ impl TrustStore {
     ///   written, as on a full disk, the project file is deleted all the same,
     ///   unless it already shows a yes that was taken back.
     ///
-    /// An error never leaves more trusted than before: a no that a yes would
-    /// have ended still stands. But **an earlier yes may still stand** after a
+    /// An error leaves no more trusted than before: a no that a yes would have
+    /// ended still stands. The one exception is a disk that fails after a file
+    /// was replaced and then doesn't let it be put back. But **an earlier yes may still stand** after a
     /// no that failed. Report the error, and don't tell the user that the
     /// project is no longer trusted. Calling this again is safe.
     /// Whether the user said so is the caller's job. Record a yes only from an
@@ -413,6 +414,40 @@ impl TrustStore {
             }
             project.trust(granted, via)
         })
+    }
+
+    /// Trust exact contents with the lock held.
+    pub(super) fn trust_contents_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        new: &Contents,
+        via: &str,
+    ) -> Result<bool> {
+        check_via(via)?;
+        self.record_yes_in(locked, name, root, |project, granted| {
+            project.trust_contents(new, granted, via)
+        })
+    }
+
+    /// Whether the [Answer::Revoked] that stands is one that this version
+    /// understands, from its refusal file or from the project's own.
+    pub(super) fn clear_no_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+    ) -> Result<bool> {
+        let no = match locked.refusals(self, false)? {
+            Some(refusals) => sys::read_in(&refusals, name, MAX_REFUSAL)?,
+            None => None,
+        };
+        if let Some(no) = no {
+            return Ok(parse_refusal(root, &no).is_some_and(|no| no.answer == Answer::Revoked));
+        }
+        // As in [Self::allow_anew_in].
+        Ok(read_project(locked, name, root)?.is_some_and(|mut project| project.clear_broken()))
     }
 
     fn record_yes_in(
