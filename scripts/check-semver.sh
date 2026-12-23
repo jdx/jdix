@@ -37,18 +37,19 @@ fi
 libraries=$(
   cargo metadata --no-deps --format-version 1 --locked |
     python3 -I -c '
-import json, os, sys
-metadata = json.load(sys.stdin)
-for package in metadata["packages"]:
+import json, sys
+for package in json.load(sys.stdin)["packages"]:
     if package["publish"] != [] and any("lib" in t["kind"] for t in package["targets"]):
-        manifest = os.path.relpath(package["manifest_path"], metadata["workspace_root"])
-        print(package["name"], manifest)
+        print(package["name"])
 '
 )
+# Look crates up by name, so one that moved to another directory is still
+# compared.
+baseline_names=$(git grep -hE '^name = ' "$baseline" -- ':(top,glob)**/Cargo.toml')
 args=()
-while read -r name manifest; do
+while read -r name; do
   # A crate added since the baseline has nothing to compare with.
-  if git cat-file -e "$baseline:$manifest" 2>/dev/null; then
+  if grep -qxF "name = \"$name\"" <<<"$baseline_names"; then
     args+=(--package "$name")
   else
     echo "Skipping $name: not in $baseline"
