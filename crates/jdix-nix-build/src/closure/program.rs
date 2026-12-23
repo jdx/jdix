@@ -304,9 +304,7 @@ impl SandboxedProgram {
 
     fn command(&self, args: &[impl AsRef<OsStr>]) -> Result<Command, BuildError> {
         check_sandbox()?;
-        let mut command = sandbox::program_command(&self.executable, &self.objects)?;
-        command.args(args);
-        Ok(command)
+        sandbox::program_command(&self.executable, &self.objects, args)
     }
 
     fn verified(executable: PathBuf, objects: Vec<LocalObject>) -> Result<Self, BuildError> {

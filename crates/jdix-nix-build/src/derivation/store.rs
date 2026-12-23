@@ -839,7 +839,7 @@ impl StorePlan {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn write_etc(etc: &Path) -> io::Result<()> {
+    pub(crate) fn write_etc(etc: &Path) -> io::Result<()> {
         fs::write(
             etc.join("passwd"),
             "root:x:0:0:Nix build user:/build:/noshell\n\

@@ -1,0 +1,754 @@
+//! Mounts for a closure with more store paths than Bubblewrap takes
+//! arguments for.
+//!
+//! Bubblewrap refuses more than [MAX_ARGUMENTS] arguments, and every store
+//! path takes three. For a larger closure a first, short-lived Bubblewrap
+//! makes a private copy of the host's mounts, and `mount` adds the closure's
+//! objects there, read-only. The build's own Bubblewrap then starts inside
+//! that copy and binds the directory holding the objects with one argument.
+//! It creates the same namespaces and root as for a small closure, and every
+//! object is mounted at the same path with the same options. Two differences
+//! show in `/proc/self/mountinfo`: the order of the mounts, and, in shells and
+//! programs, a `/nix/store` that is a read-only mount of its own instead of a
+//! directory on the read-only root. In builds it is a mount either way.
+//!
+//! The host's own mounts never change, and the kernel drops the copy with the
+//! last process or descriptor using it.
+
+use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic};
+use command_fds::FdMapping;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Seek, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+const NSENTER: &str = "/usr/bin/nsenter";
+const MOUNT: &str = "/bin/mount";
+
+/// The directory of a [View] without one on the host. No sandbox mounts the
+/// host's `/sys`, so the copy can put an empty tmpfs there.
+pub(super) const SCRATCH: &str = "/sys";
+
+/// Descriptors of the namespaces while the launcher enters them. A shell
+/// closes them again before Bubblewrap starts, and a POSIX shell only has
+/// to accept one digit there.
+const USER_FD: i32 = 8;
+const MOUNT_FD: i32 = 9;
+pub(super) const FREE_FD: i32 = 10;
+
+/// The namespaces holding a closure's mounts.
+pub(super) struct View {
+    user: File,
+    mounts: File,
+}
+
+impl View {
+    /// Mount each object read-only under its name in `directory`, or in
+    /// [SCRATCH]. Mount points and links there are what Bubblewrap would
+    /// create.
+    pub(super) fn new(
+        directory: Option<&Path>,
+        objects: &[(&str, &Path)],
+    ) -> Result<Self, BuildError> {
+        let count = objects.len();
+        check_mount_limit(count)?;
+        let fail = |message: &str| {
+            let message = format!("could not mount {count} store paths: {message}");
+            BuildError::from(SandboxError::Setup {
+                hint: SandboxHint::for_failure(&message),
+                message,
+            })
+        };
+        for program in [NSENTER, MOUNT] {
+            if !Path::new(program).exists() {
+                return Err(fail(&format!("{program} is missing (install util-linux)")));
+            }
+        }
+        if let Some((mount, object)) = mount_below(objects)? {
+            return Err(fail(&format!(
+                "{} is mounted below {}, which only a small closure can show",
+                mount.display(),
+                object.display()
+            )));
+        }
+        let holder = Holder::start(directory.is_none()).map_err(|error| fail(&error))?;
+        holder.check_nesting()?.map_err(|error| fail(&error))?;
+        let directory = match directory {
+            Some(directory) => fs::canonicalize(directory)?,
+            None => SCRATCH.into(),
+        };
+        // The same directory, as seen in the copy.
+        let inside = holder
+            .proc("root")
+            .join(directory.strip_prefix("/").unwrap_or(&directory));
+        let mut table = Vec::new();
+        let mut expected = BTreeSet::new();
+        for &(name, source) in objects {
+            let target = inside.join(name);
+            let meta = source.symlink_metadata()?;
+            if meta.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+                continue;
+            }
+            if meta.is_dir() {
+                fs::create_dir(target)?;
+            } else {
+                File::create_new(target)?;
+            }
+            let target = directory.join(name);
+            table.extend(escape(std::path::absolute(source)?.as_os_str()));
+            table.push(b' ');
+            table.extend(escape(target.as_os_str()));
+            table.extend(b" none bind,ro,nosuid,nodev 0 0\n");
+            expected.insert(target);
+        }
+        let output = holder.mount(&table)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(fail(&diagnostic(&stderr, "mount failed")));
+        }
+        // Never start a build with a missing mount or a writable one.
+        for line in fs::read(holder.proc("mountinfo"))?.split(|byte| *byte == b'\n') {
+            let mut fields = line.split(|byte| *byte == b' ').skip(4);
+            if let (Some(target), Some(options)) = (fields.next(), fields.next())
+                && options.split(|byte| *byte == b',').next() == Some(b"ro")
+            {
+                expected.remove(&unescape(target));
+            }
+        }
+        if let Some(path) = expected.first() {
+            return Err(fail(&format!("{} is not read-only", path.display())));
+        }
+        Ok(Self {
+            user: File::open(holder.proc("ns/user"))?,
+            mounts: File::open(holder.proc("ns/mnt"))?,
+        })
+    }
+
+    /// A command that enters the namespaces and then executes `program` in
+    /// the same process. It needs [Self::mappings]. The shell may export
+    /// variables of its own, so Bubblewrap must clear the environment.
+    pub(super) fn command(program: &[&str]) -> Command {
+        let mut command = Command::new(NSENTER);
+        command
+            .arg(format!("--user=/proc/self/fd/{USER_FD}"))
+            .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"))
+            .args(["--preserve-credentials", "--", "/bin/sh", "-c"])
+            .arg(format!("exec \"$@\" {USER_FD}<&- {MOUNT_FD}<&-"))
+            .arg("sh")
+            .args(program);
+        command
+    }
+
+    pub(super) fn mappings(self) -> [FdMapping; 2] {
+        [(self.user, USER_FD), (self.mounts, MOUNT_FD)].map(|(file, child_fd)| FdMapping {
+            parent_fd: file.into(),
+            child_fd,
+        })
+    }
+}
+
+/// A process that keeps the namespaces alive while they are prepared.
+struct Holder {
+    child: Child,
+    pid: u32,
+}
+
+impl Holder {
+    fn start(scratch: bool) -> Result<Self, String> {
+        let mut command = Command::new(LAUNCHER);
+        // Root there is this user, which lets `mount` work and gives no
+        // rights over the host.
+        command.args(["--die-with-parent", "--unshare-user", "--uid", "0"]);
+        command.args(["--gid", "0", "--dev-bind", "/", "/"]);
+        if scratch {
+            command.args(["--tmpfs", SCRATCH]);
+        }
+        command.args(["--", "/bin/sh", "-c", "echo $$; read -r _"]);
+        command
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        agent_bridle_fdguard::deny_inherited_fds(&mut command);
+        let child = command.spawn().map_err(|error| error.to_string())?;
+        let mut holder = Self { child, pid: 0 };
+        let mut line = String::new();
+        if let Some(stdout) = holder.child.stdout.take() {
+            // An error leaves the line empty.
+            let _ = BufReader::new(stdout).read_line(&mut line);
+        }
+        if let Ok(pid) = line.trim_end().parse() {
+            holder.pid = pid;
+            return Ok(holder);
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = holder.child.stderr.take() {
+            let _ = io::copy(&mut pipe, &mut stderr);
+        }
+        let stderr = String::from_utf8_lossy(&stderr);
+        Err(diagnostic(&stderr, "bwrap printed no process ID"))
+    }
+
+    fn proc(&self, entry: &str) -> PathBuf {
+        PathBuf::from(format!("/proc/{}/{entry}", self.pid))
+    }
+
+    /// `program` in the namespaces, as root there.
+    fn enter(&self, program: &str) -> Command {
+        let mut command = Command::new(NSENTER);
+        for (option, entry) in [("--user=", "ns/user"), ("--mount=", "ns/mnt")] {
+            let mut option = OsString::from(option);
+            option.push(self.proc(entry));
+            command.arg(option);
+        }
+        command
+            .args(["--preserve-credentials", "--", program])
+            .env_clear()
+            .stdin(Stdio::null());
+        agent_bridle_fdguard::deny_inherited_fds(&mut command);
+        command
+    }
+
+    /// Whether the build's Bubblewrap can create its namespaces in here: it
+    /// needs one more level than for a small closure. The inner error is
+    /// Bubblewrap's.
+    fn check_nesting(&self) -> io::Result<Result<(), String>> {
+        let output = self
+            .enter(LAUNCHER)
+            .args(super::ISOLATION)
+            .args(["--ro-bind", "/", "/", "--", "/bin/sh", "-c", ":"])
+            .output()?;
+        Ok(if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let error = diagnostic(&stderr, "bwrap failed");
+            Err(format!("a sandbox inside another namespace: {error}"))
+        })
+    }
+
+    /// Mount the entries of `table`, in the format of fstab(5).
+    fn mount(&self, table: &[u8]) -> io::Result<std::process::Output> {
+        let fd = rustix::fs::memfd_create(c"jdix-mounts", rustix::fs::MemfdFlags::CLOEXEC)?;
+        let mut file = File::from(fd);
+        file.write_all(table)?;
+        file.rewind()?;
+        // Without --no-canonicalize, `mount` compares every entry with all
+        // earlier ones. --no-mtab keeps it from writing state to /run/mount.
+        self.enter(MOUNT)
+            .args(["--all", "--no-canonicalize", "--no-mtab"])
+            .args(["--fstab", "/proc/self/fd/0"])
+            .stdin(file)
+            .output()
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        // The shell reads the end of its input and exits.
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// A host mount below one of the objects, with that object. The copy can't
+/// bind such an object without what is mounted there.
+fn mount_below(objects: &[(&str, &Path)]) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let mut sources = BTreeSet::new();
+    for (_, source) in objects {
+        if !source.is_symlink() {
+            sources.insert(fs::canonicalize(source)?);
+        }
+    }
+    Ok(fs::read("/proc/self/mountinfo")?
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.split(|byte| *byte == b' ').nth(4))
+        .map(unescape)
+        .find_map(|mount| {
+            let object = mount
+                .ancestors()
+                .skip(1)
+                .find(|dir| sources.contains(*dir))?;
+            Some((mount.clone(), object.to_owned()))
+        }))
+}
+
+/// Refuse a closure that would exceed the kernel's mounts per namespace.
+/// Bubblewrap's namespace briefly holds the host's mounts and the objects
+/// twice.
+fn check_mount_limit(count: usize) -> Result<(), BuildError> {
+    let read = |path| fs::read_to_string(path).unwrap_or_default();
+    let host = read("/proc/self/mountinfo").lines().count();
+    let Ok(limit) = read("/proc/sys/fs/mount-max").trim().parse::<usize>() else {
+        return Ok(());
+    };
+    let most = (limit / 2).saturating_sub(host + 32);
+    if count > most {
+        return Err(BuildError::Unsupported(format!(
+            "a closure of {count} store paths: this host can mount at most {most} in a sandbox \
+             (fs.mount-max is {limit})"
+        )));
+    }
+    Ok(())
+}
+
+/// A field of fstab(5), which writes separators as octal escapes.
+fn escape(text: &OsStr) -> Vec<u8> {
+    let mut field = Vec::with_capacity(text.len());
+    for byte in text.as_bytes() {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' | b'#' => field.extend(format!("\\{byte:03o}").bytes()),
+            _ => field.push(*byte),
+        }
+    }
+    field
+}
+
+/// A path in proc_pid_mountinfo(5), which uses the same escapes.
+fn unescape(field: &[u8]) -> PathBuf {
+    let mut path = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((byte, tail)) = rest.split_first() {
+        let octal = (*byte == b'\\')
+            .then(|| tail.get(..3))
+            .flatten()
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        path.push(octal.unwrap_or(*byte));
+        rest = if octal.is_some() { &tail[3..] } else { tail };
+    }
+    OsString::from_vec(path).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        MAX_ARGUMENTS, Workspace, check_arguments, count_arguments, program_command,
+        tests::store_plan,
+    };
+    use super::*;
+    use crate::{DevShellLibraries, LocalObject, StorePlan};
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    const FILE: &str = "cccccccccccccccccccccccccccccccc-file";
+    const LINK: &str = "dddddddddddddddddddddddddddddddd-link";
+    const SECRET: &str = "ssssssssssssssssssssssssssssssss-undeclared";
+
+    fn name(index: usize) -> String {
+        format!("{index:032}-dir")
+    }
+
+    /// Everything of the sandbox a builder can see that could differ.
+    fn probe() -> String {
+        format!(
+            r#"cd /nix/store || exit 9
+            ls -a | sort | grep -v '[0-9]-dir$'; ls | grep -c '[0-9]-dir$'
+            stat -c '%n %F %a %u:%g %s' {FILE} {LINK} /nix /; stat -c '%F %a %u:%g' . {first}
+            cat {first}/text {FILE} {LINK}/text; echo
+            ls -d {SECRET}; cat {SECRET}/text
+            echo x > {first}/text; echo x > {FILE}; touch {first}/new; rm {first}/text
+            rmdir {first}; mv {FILE} moved; chmod 700 {first}
+            grep -c ' /nix/store/[^ ]* ro,nosuid,nodev' /proc/self/mountinfo
+            grep ' /nix/store/' /proc/self/mountinfo | grep -vc ' ro,'
+            ls /; id -u; id -g; cat /proc/self/uid_map /proc/self/gid_map
+            grep Cap /proc/self/status; ls /proc/self/fd; ls /proc | grep '^[0-9]'
+            env | sort; head -c 0 /sys/kernel/mm"#,
+            first = name(0),
+        )
+    }
+
+    /// `count` objects in a store that also holds an undeclared one.
+    fn plan(host: &Path, count: usize) -> StorePlan {
+        let mut plan = store_plan("unused");
+        plan.closure.clear();
+        // The separators need escapes in fstab(5).
+        let store = host.join("a store\t#\\1");
+        for name in (0..count - 2).map(name).chain([SECRET.to_owned()]) {
+            fs::create_dir_all(store.join(&name)).unwrap();
+            if name == self::name(0) || name == SECRET {
+                fs::write(store.join(&name).join("text"), &name).unwrap();
+            }
+        }
+        fs::write(store.join(FILE), "file").unwrap();
+        let _ = fs::remove_file(store.join(LINK));
+        std::os::unix::fs::symlink(name(0), store.join(LINK)).unwrap();
+        for name in (0..count - 2)
+            .map(name)
+            .chain([FILE.to_owned(), LINK.to_owned()])
+        {
+            let object = LocalObject {
+                store_path: format!("/nix/store/{name}"),
+                nar_hash: String::new(),
+                path: store.join(&name),
+                references: Default::default(),
+            };
+            plan.closure.insert(name, object);
+        }
+        plan.sandbox_paths = ["/usr", "/bin", "/lib", "/lib64"]
+            .into_iter()
+            .filter(|path| Path::new(path).exists())
+            .map(|path| (path.into(), path.into()))
+            .collect();
+        plan.builder = "/bin/sh".into();
+        plan.args = vec!["-c".into(), probe()];
+        plan.env = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into();
+        plan
+    }
+
+    /// The most objects of [plan] that Bubblewrap mounts one by one.
+    fn limit() -> usize {
+        let host = tempfile::tempdir().unwrap();
+        let path = host.path();
+        let small = plan(path, 2).isolate(path, path, path).unwrap();
+        2 + (MAX_ARGUMENTS - count_arguments(&small, 0)) / 3
+    }
+
+    fn output(mut command: Command) -> (String, String) {
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    fn unavailable() -> bool {
+        let unavailable = crate::check_sandbox().is_err() || !Path::new(NSENTER).exists();
+        if unavailable {
+            eprintln!("skipped: no sandbox here");
+        }
+        unavailable
+    }
+
+    #[test]
+    fn a_closure_beyond_the_argument_limit_looks_the_same_to_its_builder() {
+        if unavailable() {
+            return;
+        }
+        let most = limit();
+        let run = |count: usize| {
+            let host = tempfile::tempdir().unwrap();
+            let dirs = ["store", "build", "etc"].map(|dir| host.path().join(dir));
+            for dir in &dirs {
+                fs::create_dir(dir).unwrap();
+            }
+            let [store, build, etc] = &dirs;
+            StorePlan::write_etc(etc).unwrap();
+            let plan = plan(host.path(), count);
+            let before = fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let command = plan.isolate(store, build, etc).unwrap();
+            let direct = command.get_program() == LAUNCHER;
+            assert_eq!(direct, count <= most);
+            let (stdout, stderr) = output(command);
+            // Nothing is mounted on the host, and only the empty mount
+            // points that Bubblewrap also leaves remain.
+            assert_eq!(before, fs::read_to_string("/proc/self/mountinfo").unwrap());
+            assert_eq!(fs::read_dir(store).unwrap().count(), count);
+            assert!(fs::read_dir(store.join(name(0))).unwrap().next().is_none());
+            assert!(fs::read(store.join(FILE)).unwrap().is_empty());
+            // The objects are untouched.
+            let object = &plan.closure[&name(0)].path;
+            assert_eq!(fs::read_to_string(object.join("text")).unwrap(), name(0));
+            assert_eq!(fs::read_dir(object).unwrap().count(), 1);
+            let count = |number: usize| format!("\n{number}\n");
+            assert!(stdout.contains(&count(plan.closure.len() - 2)), "{stdout}");
+            assert!(stdout.contains(&count(plan.closure.len() - 1)), "{stdout}");
+            assert!(!stdout.contains(SECRET), "{stdout}");
+            assert_eq!(
+                stderr.matches("Read-only file system").count(),
+                5,
+                "{stderr}"
+            );
+            assert_eq!(stderr.matches(SECRET).count(), 2, "{stderr}");
+            let stdout = stdout
+                .replace(&count(plan.closure.len() - 2), "\nDIRS\n")
+                .replace(&count(plan.closure.len() - 1), "\nMOUNTS\n");
+            (stdout, stderr)
+        };
+        let (below, above) = std::thread::scope(|scope| {
+            let below = scope.spawn(|| run(most));
+            (below.join().unwrap(), run(most + 1))
+        });
+        assert_eq!(below, above);
+    }
+
+    #[test]
+    fn large_shells_see_only_their_closure() {
+        if unavailable() {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let etc = host.path().join("etc");
+        let checkout = host.path().join("checkout");
+        for dir in [&etc, &checkout] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(checkout.join("project"), "checkout").unwrap();
+        StorePlan::write_etc(&etc).unwrap();
+        let mut plan = plan(host.path(), limit() + 1);
+        plan.build_files = (0..8)
+            .map(|index| (format!("file{index}"), format!("text{index}")))
+            .collect();
+        plan.args = vec!["-c".into()];
+        let script = format!(
+            "{}\ncat /workspace/project /build/file*; touch /nix/store/new /workspace/new",
+            probe()
+        );
+        let shell = |plan: &StorePlan, hook| {
+            let root = File::open(&checkout).unwrap().into();
+            let (mut command, _) = plan
+                .dev_command(&etc, Some(Workspace::ReadOnly(root)), hook, None, 1)
+                .unwrap();
+            command.arg(&script);
+            output(command)
+        };
+        let (stdout, stderr) = shell(&plan, Some("echo hook"));
+        let files = "text0text1text2text3text4text5text6text7";
+        assert!(
+            stdout.contains(&format!("checkout{files}")),
+            "{stdout}{stderr}"
+        );
+        assert!(!stdout.contains(SECRET), "{stdout}");
+        assert_eq!(
+            stderr.matches("Read-only file system").count(),
+            9,
+            "{stderr}"
+        );
+        // A small closure shows the same, apart from the counts.
+        while plan.closure.len() > 3 {
+            let last = name(plan.closure.len() - 3);
+            plan.closure.remove(&last);
+        }
+        let small = shell(&plan, Some("echo hook"));
+        let lines = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| !line.bytes().all(|byte| byte.is_ascii_digit()))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(lines(&small.0), lines(&stdout));
+        assert_eq!(small.1, stderr);
+    }
+
+    #[test]
+    fn large_programs_run_in_a_view() {
+        if unavailable() {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let mut objects: Vec<_> = plan(host.path(), 3000).closure.into_values().collect();
+        // Nothing but the closure is mounted, so its missing executable is
+        // the only thing Bubblewrap can complain about.
+        let executable = Path::new("/nix/store").join(name(0)).join("missing");
+        for count in [objects.len(), 3] {
+            objects.truncate(count);
+            let command = program_command(&executable, &objects, &["argument"]).unwrap();
+            assert_eq!(command.get_program() == LAUNCHER, count == 3);
+            let (_, stderr) = output(command);
+            assert!(stderr.contains("execvp"), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn failures_stop_before_the_build_and_name_the_paths() {
+        if unavailable() {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        // A mount point that already exists is never reused.
+        let source = host.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(host.path().join("name")).unwrap();
+        let objects = [("name", source.as_path())];
+        assert!(View::new(Some(host.path()), &objects).is_err());
+        // `mount` can't put a directory on what it can't reach.
+        let long = "x".repeat(300);
+        assert!(View::new(None, &[(long.as_str(), source.as_path())]).is_err());
+
+        let error = check_mount_limit(usize::MAX / 4).err().unwrap().to_string();
+        assert!(error.contains("store paths"), "{error}");
+        let below = View::new(None, &[("name", Path::new("/dev"))]);
+        let error = below.err().unwrap().to_string();
+        assert!(error.contains("is mounted below /dev"), "{error}");
+        assert!(check_arguments(9000, 4409).is_ok());
+        let error = check_arguments(9001, 4409).err().unwrap();
+        let error = error.to_string();
+        assert!(error.contains("4409 store paths"), "{error}");
+        assert!(error.contains("9001"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_namespace_level_is_named_before_the_build() {
+        if unavailable() {
+            return;
+        }
+        let holder = Holder::start(true).unwrap();
+        assert_eq!(holder.check_nesting().unwrap(), Ok(()));
+        let limit = holder
+            .enter("/bin/sh")
+            .args(["-c", "echo 0 > /proc/sys/user/max_user_namespaces"])
+            .output()
+            .unwrap();
+        assert!(limit.status.success(), "{limit:?}");
+        let error = holder.check_nesting().unwrap().unwrap_err();
+        assert!(error.contains("inside another namespace"), "{error}");
+        assert_eq!(
+            SandboxHint::for_failure(&error),
+            SandboxHint::UserNamespacesDisabled,
+            "{error}"
+        );
+    }
+
+    /// Run what `command` makes with exactly as many arguments as Bubblewrap
+    /// takes, and with one more. `command` adds the given number of arguments
+    /// to a command that has `hidden` ones in descriptors.
+    fn check_boundary(hidden: usize, command: impl Fn(usize) -> Result<Command, BuildError>) {
+        let fixed = count_arguments(&command(0).unwrap(), hidden);
+        let most = MAX_ARGUMENTS - fixed;
+        let direct = command(most).unwrap();
+        assert_eq!(direct.get_program(), LAUNCHER);
+        assert_eq!(count_arguments(&direct, hidden), MAX_ARGUMENTS);
+        let view = command(most + 1).unwrap();
+        assert_eq!(view.get_program(), NSENTER);
+        // Bubblewrap agrees with the count, and both show the same.
+        let (direct, view) = (output(direct), output(view));
+        assert!(direct.0.contains("ran"), "{direct:?}");
+        assert_eq!(direct, view);
+        // What fits neither way is refused.
+        let error = command(MAX_ARGUMENTS).err().unwrap().to_string();
+        assert!(error.contains("10 store paths"), "{error}");
+    }
+
+    #[test]
+    fn builds_and_programs_use_a_view_only_beyond_the_real_limit() {
+        if unavailable() {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let etc = host.path().join("etc");
+        fs::create_dir(&etc).unwrap();
+        StorePlan::write_etc(&etc).unwrap();
+        let dirs = std::cell::Cell::new(0);
+        check_boundary(0, |more| {
+            // Mount points are never reused, so every command has its own.
+            dirs.set(dirs.get() + 1);
+            let dir = host.path().join(dirs.get().to_string());
+            fs::create_dir_all(dir.join("store"))?;
+            fs::create_dir(dir.join("build"))?;
+            let mut plan = self::plan(host.path(), 10);
+            plan.args = vec!["-c".into(), "ls /nix/store; echo ran".into()];
+            plan.args.extend(vec!["x".to_owned(); more]);
+            plan.isolate(&dir.join("store"), &dir.join("build"), &etc)
+        });
+        // Bubblewrap reports the executable that the closure lacks.
+        let objects: Vec<_> = plan(host.path(), 10).closure.into_values().collect();
+        let executable = Path::new("/nix/store").join(name(0)).join("ran");
+        let program = |more| program_command(&executable, &objects, &vec!["x"; more]);
+        let most = MAX_ARGUMENTS - count_arguments(&program(0).unwrap(), 0);
+        for (more, launcher) in [(most, LAUNCHER), (most + 1, NSENTER)] {
+            let command = program(more).unwrap();
+            assert_eq!(command.get_program(), launcher);
+            let (_, stderr) = output(command);
+            assert!(stderr.contains("execvp"), "{stderr}");
+        }
+    }
+
+    /// A checkout for [Workspace].
+    enum Kind<'a> {
+        Directory(&'a Path),
+        Snapshot(&'a LargeSource<'a>),
+    }
+
+    #[test]
+    fn shells_use_a_view_only_beyond_the_real_limit() {
+        if unavailable() {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let [etc, checkout, group] = ["etc", "checkout", "group"].map(|dir| host.path().join(dir));
+        for dir in [&etc, &checkout, &group] {
+            fs::create_dir(dir).unwrap();
+        }
+        StorePlan::write_etc(&etc).unwrap();
+        fs::write(checkout.join("file0"), "0").unwrap();
+        fs::write(group.join("library"), "library").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o700)).unwrap();
+        let group = fs::canonicalize(group).unwrap();
+        let leased = File::open(&group).unwrap();
+        let libraries =
+            DevShellLibraries::new(&group, leased, std::slice::from_ref(&group), &[]).unwrap();
+        let archive = |count: usize| {
+            let files: Vec<_> = (0..count)
+                .map(|i| (format!("file{i}"), i.to_string()))
+                .collect();
+            nar_from_files(
+                files
+                    .iter()
+                    .map(|(name, text)| (name.as_str(), text.as_bytes(), false)),
+            )
+            .unwrap()
+        };
+        let (small, large) = (archive(3), archive(600));
+        let small = LargeSource::verify(&small, &nar_hash(&small)).unwrap();
+        let large = LargeSource::verify(&large, &nar_hash(&large)).unwrap();
+
+        let mut plan = plan(host.path(), 10);
+        plan.build_files = (0..8)
+            .map(|index| (format!("file{index}"), index.to_string()))
+            .collect();
+        plan.args = vec!["-c".into()];
+        let script = format!(
+            "ls /nix/store /workspace; cat /build/file* /workspace/file*; \
+             cat {}/library; echo ran",
+            group.display()
+        );
+        let shell = |plan: &StorePlan, kind: &Kind<'_>, libraries, more: usize| {
+            let checkout = match kind {
+                Kind::Directory(path) => Workspace::ReadOnly(File::open(path)?.into()),
+                Kind::Snapshot(source) => Workspace::Snapshot(source),
+            };
+            let (mut command, lower) =
+                plan.dev_command(&etc, Some(checkout), None, libraries, more + 1)?;
+            command.arg(&script).args(vec!["x"; more]);
+            Ok::<_, BuildError>((command, lower))
+        };
+        let directory = Kind::Directory(&checkout);
+        // Three files take five arguments each, after `--tmpfs /workspace`.
+        for (kind, libraries, hidden) in [
+            (&directory, None, 0),
+            (&directory, Some(&libraries), 0),
+            (&Kind::Snapshot(&small), None, 17),
+        ] {
+            check_boundary(hidden, |more| Ok(shell(&plan, kind, libraries, more)?.0));
+        }
+        // Large snapshots need a private runtime directory and OverlayFS.
+        let large = Kind::Snapshot(&large);
+        if let Err(error) = shell(&plan, &large, None, 0) {
+            eprintln!("skipped: {error}");
+            return;
+        }
+        let staged = std::cell::RefCell::new(Vec::new());
+        check_boundary(0, |more| {
+            let (command, lower) = shell(&plan, &large, None, more)?;
+            staged.borrow_mut().push(lower);
+            Ok(command)
+        });
+        // Many variables and few paths fit without a view.
+        plan.env
+            .extend((0..2200).map(|index| (format!("VARIABLE{index}"), "value".to_owned())));
+        let (command, _lower) = shell(&plan, &large, None, 0).unwrap();
+        assert_eq!(command.get_program(), LAUNCHER);
+        assert!(output(command).0.ends_with("ran\n"));
+    }
+
+    #[test]
+    fn table_fields_round_trip() {
+        let path = OsStr::from_bytes(b"/a b\tc\nd\\040#\xff'\"");
+        assert!(!escape(path).contains(&b' '));
+        assert_eq!(unescape(&escape(path)), Path::new(path));
+    }
+}
