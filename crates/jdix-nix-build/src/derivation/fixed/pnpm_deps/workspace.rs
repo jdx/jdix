@@ -2,7 +2,7 @@
 //! filter like `<name>...`. It reads that from the manifests and not from the
 //! lockfile, so it differs from what is installed.
 
-use super::{BadLock, LockError, UnsupportedLock, Yaml, section};
+use super::{BadLock, LockError, Pnpm, UnsupportedLock, Yaml, section};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -49,6 +49,7 @@ pub(super) struct Workspace {
     links: bool,
     /// Whether this pnpm knows `workspace:../path`.
     paths: bool,
+    pnpm: Pnpm,
 }
 
 /// What a specifier can name in a workspace.
@@ -60,7 +61,12 @@ enum Target<'s> {
 }
 
 impl Workspace {
-    pub(super) fn new(projects: BTreeMap<String, Project>, links: bool, paths: bool) -> Self {
+    pub(super) fn new(
+        projects: BTreeMap<String, Project>,
+        links: bool,
+        paths: bool,
+        pnpm: Pnpm,
+    ) -> Self {
         let mut names = BTreeMap::new();
         for (directory, project) in &projects {
             if let Some(name) = &project.name {
@@ -75,6 +81,7 @@ impl Workspace {
             names,
             links,
             paths,
+            pnpm,
         }
     }
 
@@ -86,6 +93,19 @@ impl Workspace {
     pub(super) fn dependencies(&self, path: &str, lock: &Yaml) -> Result<Vec<String>, LockError> {
         let mut found = Vec::new();
         for (name, specifier) in &self.projects[path].dependencies {
+            // pnpm 12 looks these up, and resolves a dependency by the same rule.
+            if self.pnpm == Pnpm::V12 && specifier.starts_with("catalog:") {
+                match linked_project(lock, path, name)? {
+                    Some(version) => found.extend(version.project),
+                    None if self.names.contains_key(name) => {
+                        return Err(UnsupportedLock(format!(
+                            "does not have {name}, which {path} takes from a catalog"
+                        )));
+                    }
+                    None => {}
+                }
+                continue;
+            }
             match self.target(name, specifier) {
                 Some(Target::Directory(directory)) => {
                     found.extend(directory_from(path, directory));
@@ -104,7 +124,9 @@ impl Workspace {
                         (Some(directory), Some(true)) => found.push(directory.clone()),
                         (_, Some(false)) => {}
                         // pnpm resolves a dependency by the same rule.
-                        _ => match linked_project(lock, path, name)? {
+                        _ => match linked_project(lock, path, name)?
+                            .and_then(|linked| linked.project)
+                        {
                             Some(linked) if self.name(&linked) == Some(target) => {
                                 found.push(linked);
                             }
@@ -123,20 +145,18 @@ impl Workspace {
         Ok(found)
     }
 
-    /// What pnpm looks for in the workspace. It does not know `link:`, `npm:`,
-    /// `catalog:` and other protocols here.
+    /// What pnpm looks for in the workspace. It does not know `portal:` and other
+    /// protocols here, and only pnpm 12 knows `link:`, `npm:` and `catalog:`.
     fn target<'s>(&self, name: &'s str, specifier: &'s str) -> Option<Target<'s>> {
+        // An alias does not start like a path.
+        let unalias = |range: &'s str| match range.match_indices('@').find(|(at, _)| *at > 0) {
+            Some((at, _)) if !range.starts_with(['.', '_', '/']) => {
+                (&range[..at], &range[at + 1..])
+            }
+            _ => (name, range),
+        };
         if let Some(range) = specifier.strip_prefix("workspace:") {
-            // An alias does not start like a path.
-            let alias = range
-                .match_indices('@')
-                .map(|(at, _)| at)
-                .find(|&at| at > 0)
-                .filter(|_| !range.starts_with(['.', '_', '/']));
-            let (name, range) = match alias {
-                Some(at) => (&range[..at], &range[at + 1..]),
-                None => (name, range),
-            };
+            let (name, range) = unalias(range);
             return match range {
                 "" | "^" | "~" => Some(Target::Named(name, "*")),
                 _ if is_relative(range) => self.paths.then_some(Target::Directory(range)),
@@ -145,10 +165,19 @@ impl Workspace {
         }
         if let Some(path) = specifier.strip_prefix("file:") {
             let relative = path.trim_start_matches('/');
-            return match path.len() == relative.len() || relative.starts_with('.') {
-                true => Some(Target::Directory(relative)),
-                false => None,
-            };
+            // pnpm 12 does not drop the slashes.
+            let is_relative = path.len() == relative.len()
+                || (self.pnpm != Pnpm::V12 && relative.starts_with('.'));
+            return is_relative.then_some(Target::Directory(relative));
+        }
+        if self.pnpm == Pnpm::V12 {
+            if let Some(path) = specifier.strip_prefix("link:") {
+                return (!path.starts_with('/')).then_some(Target::Directory(path));
+            }
+            if let Some(range) = specifier.strip_prefix("npm:") {
+                let (name, range) = unalias(range);
+                return self.links.then_some(Target::Named(name, range));
+            }
         }
         if specifier.starts_with('.') {
             return Some(Target::Directory(specifier));
@@ -195,8 +224,13 @@ fn matches(range: &str, version: &str) -> Option<bool> {
     Some(version >= least && version[..same] == least[..same])
 }
 
-/// The directory of the project that the lockfile has for a dependency.
-fn linked_project(lock: &Yaml, path: &str, name: &str) -> Result<Option<String>, LockError> {
+/// What the lockfile has for a dependency.
+struct Locked {
+    /// The directory of the project, unless it is a package.
+    project: Option<String>,
+}
+
+fn linked_project(lock: &Yaml, path: &str, name: &str) -> Result<Option<Locked>, LockError> {
     let importer = section(lock, "importers")?
         .and_then(|importers| importers.get(path))
         .ok_or_else(|| BadLock(format!("no project {path:?}")))?;
@@ -204,13 +238,14 @@ fn linked_project(lock: &Yaml, path: &str, name: &str) -> Result<Option<String>,
         if let Some(version) = section(importer, kind)?
             .and_then(|dependencies| dependencies.get(name)?.get("version")?.text())
         {
-            return Ok(match version.strip_prefix("file:") {
+            let project = match version.strip_prefix("file:") {
                 // A copy is relative to the root and has its peers after it.
                 Some(copy) => directory_from(".", copy.split('(').next().unwrap_or_default()),
                 None => version
                     .strip_prefix("link:")
                     .and_then(|link| directory_from(path, link)),
-            });
+            };
+            return Ok(Some(Locked { project }));
         }
     }
     Ok(None)
@@ -246,6 +281,7 @@ mod tests {
         kind: &str,
         [name, specifier]: [&str; 2],
         [links, paths]: [bool; 2],
+        pnpm: Pnpm,
         linked: bool,
     ) -> Result<String, LockError> {
         let project = |manifest: Value| Project::new(&manifest);
@@ -281,7 +317,7 @@ mod tests {
             ),
             (".".into(), project(json!({"name": "root"}))),
         ]);
-        let workspace = Workspace::new(projects, links, paths);
+        let workspace = Workspace::new(projects, links, paths, pnpm);
         let mut lock = String::from("importers:\n  p/a:");
         if linked {
             lock += &format!(
@@ -343,16 +379,71 @@ mod tests {
             ("no", "*", "", ""),
         ] {
             for kind in ["peerDependencies", "devDependencies", "dependencies"] {
-                let find = |links| found(kind, [name, specifier], [links, false], false);
+                let find = |links| found(kind, [name, specifier], [links, false], Pnpm::V11, false);
                 assert_eq!(find(false).as_deref(), Ok(off), "{name} {specifier}");
                 assert_eq!(find(true).as_deref(), Ok(on), "{name} {specifier}, links");
             }
         }
         // Since pnpm 11.19.
         for specifier in ["workspace:../one", "workspace:./../one"] {
-            let find = |paths| found("dependencies", ["one", specifier], [false, paths], true);
+            let find = |paths| {
+                found(
+                    "dependencies",
+                    ["one", specifier],
+                    [false, paths],
+                    Pnpm::V11,
+                    true,
+                )
+            };
             assert_eq!(find(false).as_deref(), Ok(""));
             assert_eq!(find(true).as_deref(), Ok("p/one"));
+        }
+    }
+
+    /// The rows in which pnpm 12.9 differs.
+    #[test]
+    fn finds_projects_by_more_forms_with_pnpm_12() {
+        for (name, specifier, off, on) in [
+            ("one", "workspace:*", "p/one", "p/one"),
+            ("one", "workspace:../one", "p/one", "p/one"),
+            ("one", "link:../one", "p/one", "p/one"),
+            ("one", "link:/work/one", "", ""),
+            ("one", "file:../one", "p/one", "p/one"),
+            ("one", "file://../one", "", ""),
+            ("one", "portal:../one", "", ""),
+            ("x", "npm:one@^1.0.0", "", "p/one"),
+            ("one", "npm:^1.0.0", "", "p/one"),
+            ("x", "npm:one", "", ""),
+            ("one", "npm:x@^1.0.0", "", ""),
+            ("x", "catalog:", "", ""),
+        ] {
+            let find = |links| {
+                let settings = [links, true];
+                found(
+                    "dependencies",
+                    [name, specifier],
+                    settings,
+                    Pnpm::V12,
+                    false,
+                )
+            };
+            assert_eq!(find(false).as_deref(), Ok(off), "{name} {specifier}");
+            assert_eq!(find(true).as_deref(), Ok(on), "{name} {specifier}, links");
+        }
+        // It resolves a dependency from a catalog by the same rule.
+        for (name, linked, projects) in [
+            ("one", true, Some("p/one")),
+            ("x", true, Some("p/one")),
+            ("one", false, None),
+        ] {
+            let find = found(
+                "dependencies",
+                [name, "catalog:a"],
+                [true; 2],
+                Pnpm::V12,
+                linked,
+            );
+            assert_eq!(find.ok().as_deref(), projects, "{name}");
         }
     }
 
@@ -366,7 +457,15 @@ mod tests {
             ("bad", "workspace:*"),
             ("twin", "workspace:*"),
         ] {
-            let find = |linked| found("dependencies", [name, specifier], [true; 2], linked);
+            let find = |linked| {
+                found(
+                    "dependencies",
+                    [name, specifier],
+                    [true; 2],
+                    Pnpm::V11,
+                    linked,
+                )
+            };
             let error = find(false).unwrap_err();
             assert!(
                 matches!(&error, UnsupportedLock(reason) if reason.contains("does not tell")),
@@ -380,7 +479,13 @@ mod tests {
             }
         }
         // With the setting off a range is no question.
-        let off = found("peerDependencies", ["one", "1.x"], [false; 2], false);
+        let off = found(
+            "peerDependencies",
+            ["one", "1.x"],
+            [false; 2],
+            Pnpm::V11,
+            false,
+        );
         assert_eq!(off.as_deref(), Ok(""));
     }
 

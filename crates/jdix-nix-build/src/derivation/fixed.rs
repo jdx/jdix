@@ -236,7 +236,7 @@ enum Kind {
     /// nixpkgs `fetchNpmDeps` npm cache directory.
     NpmDeps(NpmDeps),
     /// nixpkgs `fetchPnpmDeps` pnpm store.
-    PnpmDeps(PnpmDeps),
+    PnpmDeps(Box<PnpmDeps>),
     /// nixpkgs `fetchYarnDeps` offline cache of Yarn 1.
     YarnClassic(YarnClassic),
     /// nixpkgs `fetchYarnBerryDeps` offline cache.
