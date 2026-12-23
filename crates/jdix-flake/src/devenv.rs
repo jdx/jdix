@@ -218,8 +218,13 @@ impl Captured {
                 // Without the hook, no captured function may reach the Bash
                 // processes started from here. Bash exports a function that
                 // replaces an exported one, and any defined under `set -a`.
-                // From here on the variable says whether `-a` was on.
-                out += "case $- in *a*) builtin set +a; nix_saved_extglob=1 ;; *) unset nix_saved_extglob ;; esac\n";
+                // From here on the variable is set if `-a` was on, to how to
+                // turn it back on.
+                out += "case $- in\n*a*)\nbuiltin set +a\nnix_saved_extglob=posix\n";
+                if !functions.contains_key("builtin") {
+                    out += "[[ $(type -t builtin) != builtin ]] || nix_saved_extglob=builtin\n";
+                }
+                out += ";;\n*) unset nix_saved_extglob ;;\nesac\n";
                 out += "builtin unset -f --";
                 for name in functions.keys() {
                     out += &format!(" {}", quote(name));
@@ -237,12 +242,15 @@ impl Captured {
                 out += &format!("{keyword}{name} ()\n{{\n{body}}}\n");
             }
             if !hook {
-                // A captured function, or a caller's that calls one, could
-                // stand in for `set` by now. As in the `exec` line of
-                // `jdix x`, POSIX mode finds these builtins first. Leaving
-                // it keeps `inherit_errexit` on, and in a script turns
-                // `expand_aliases` off, so only a caller's `-a` needs it.
-                out += "if [[ -n ${nix_saved_extglob-} && -o posix ]]; then\n\\set -a\n\\unset nix_saved_extglob\nelif [[ -n ${nix_saved_extglob-} ]]; then\nPOSIXLY_CORRECT=1\n\\set -a\n\\unset nix_saved_extglob POSIXLY_CORRECT\nfi\n";
+                // Nothing here may call a captured function, or a caller's
+                // that calls one. `builtin` is safe if neither side has a
+                // function of that name. Otherwise use POSIX mode, which
+                // finds these builtins first, as in the `exec` line of
+                // `jdix x`. Leaving that mode keeps `inherit_errexit` on,
+                // and in a script turns `expand_aliases` off.
+                out += "if [[ ${nix_saved_extglob-} == builtin ]]; then\n\\builtin set -a\n\\builtin unset nix_saved_extglob\n";
+                out += "elif [[ -n ${nix_saved_extglob-} && -o posix ]]; then\n\\set -a\n\\unset nix_saved_extglob\n";
+                out += "elif [[ -n ${nix_saved_extglob-} ]]; then\nPOSIXLY_CORRECT=1\n\\set -a\n\\unset nix_saved_extglob POSIXLY_CORRECT\nfi\n";
             }
             out += "}\n";
         }
@@ -1338,6 +1346,24 @@ eval \"${shellHook:-}\"
             );
             let Some(output) = bash(&check) else { return };
             assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{names:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hook_free_functions_leave_the_callers_options_alone() {
+        let script = captured().script_with(Path::new("/work"), false);
+        for options in [
+            "set +a",
+            "set -a",
+            "set -a; shopt -s expand_aliases extglob",
+        ] {
+            let check = format!(
+                "options() {{ shopt -p; set +o; }}\nset() {{ builtin set \"$@\"; }}\n\
+                 {options}\nbefore=$(options)\n{script}\n\
+                 [[ $(options) == \"$before\" ]] || exit 3\n"
+            );
+            let Some(_) = bash(&check) else { return };
         }
     }
 
