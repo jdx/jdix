@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.2.0...jdix-flake-v1.3.0) - 2026-12-23
+
+### Fixed
+
+- *(nix-build)* refuse local inputs that a downloaded flake names ([#901](https://github.com/jdx/jdix/pull/901))
+
 ## [1.2.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.1.0...jdix-flake-v1.2.0) - 2026-12-23
 
 ### Added

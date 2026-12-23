@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/jdx/jdix/compare/v1.2.0...v1.3.0) - 2026-12-23
+
+### Other
+
+- check the public API for breaking changes and plan v2 ([#903](https://github.com/jdx/jdix/pull/903))
+
 ## [1.2.0](https://github.com/jdx/jdix/compare/v1.1.0...v1.2.0) - 2026-12-23
 
 ### Added

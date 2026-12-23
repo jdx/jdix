@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/jdx/jdix/compare/jdix-store-v1.2.0...jdix-store-v1.3.0) - 2026-12-23
+
+### Other
+
+- *(store)* verify staged objects on the workers and keep staging during a flush ([#905](https://github.com/jdx/jdix/pull/905))
+
 ## [1.2.0](https://github.com/jdx/jdix/compare/jdix-store-v1.1.0...jdix-store-v1.2.0) - 2026-12-23
 
 ### Added

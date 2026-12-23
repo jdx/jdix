@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.2.0...jdix-nix-build-v1.3.0) - 2026-12-23
+
+### Added
+
+- *(nix-build)* fetch Composer vendor directories natively ([#830](https://github.com/jdx/jdix/pull/830))
+
+### Fixed
+
+- *(nix-build)* refuse local inputs that a downloaded flake names ([#901](https://github.com/jdx/jdix/pull/901))
+- *(nix-eval)* ignore extra slashes in a forge URL's path ([#910](https://github.com/jdx/jdix/pull/910))
+- *(nix-build)* lock flakes whose outputs contain path literals ([#902](https://github.com/jdx/jdix/pull/902))
+
 ## [1.2.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.1.0...jdix-nix-build-v1.2.0) - 2026-12-23
 
 ### Added
