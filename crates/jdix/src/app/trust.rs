@@ -541,13 +541,10 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
     )))
 }
 
-/// Leave out of `captured` the code-bearing variables that the project has
-/// no `env:<VAR>` grant for. Returns one warning for each, with the command
+/// Leave out of `captured` the variables that carry code or steer jdix, mise,
+/// Nix or Go and that the project has no `env:<VAR>` grant for. Returns one warning for each, with the command
 /// that allows it.
 pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
-    if captured.code_bearing().is_empty() {
-        return Ok(Vec::new());
-    }
     // A remote flake has no project to hold grants, so it needs no store.
     let store = captured.origin.is_some().then(store).transpose()?;
     data_only_in(store.as_ref(), captured)
@@ -626,6 +623,11 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
         .unwrap_or_default();
     let trusted = grants.as_ref().is_some_and(|g| g.project().is_some());
     let origin = captured.origin.clone();
+    let code: Vec<String> = captured
+        .code_bearing()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let named = |root: &Path| match &origin {
         Some(origin) if origin.root == root => Named::source(root, &origin.flake, false),
         _ => Named::path(root),
@@ -634,10 +636,12 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
         .data_only(&accepted)
         .iter()
         .map(|name| {
-            let what = format!(
-                "left out {} from the dev shell: it can make other programs run code",
-                visible(name)
-            );
+            let why = if code.contains(name) {
+                "it can make other programs run code"
+            } else {
+                "it can change what jdix, mise, Nix or Go trust or fetch"
+            };
+            let what = format!("left out {} from the dev shell: {why}", visible(name));
             match (&root, Grant::env(name)) {
                 (Some(root), Ok(grant)) => format!(
                     "{what}; allow it with: {}",
@@ -1230,7 +1234,6 @@ mod tests {
             ]
         );
         assert!(shell.code_bearing().is_empty());
-        // Nothing to leave out needs no trust store.
         assert!(data_only(&mut shell).unwrap().is_empty());
     }
 

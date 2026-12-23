@@ -3336,16 +3336,6 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
 /// kind Bash records, and `hook` as its `shellHook`.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
-    let system = support::system();
-    let path = fx.flake.join("flake.nix");
-    let text = fs::read_to_string(&path).unwrap().replacen(
-        "      number = 42;",
-        "      devShells.${system}.default = mk \"shell\" { };\n      number = 42;",
-        1,
-    );
-    fs::write(&path, text).unwrap();
-    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
-
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     let mut variables = serde_json::json!({
         "PATH": exported("/s/bin"),
@@ -3363,6 +3353,21 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
     if let Some(hook) = hook {
         variables["shellHook"] = exported(hook);
     }
+    keep_dev_shell_of(fx, variables);
+}
+
+/// [keep_dev_shell] with exactly these variables.
+#[cfg(target_os = "linux")]
+fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
+    let system = support::system();
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "      number = 42;",
+        "      devShells.${system}.default = mk \"shell\" { };\n      number = 42;",
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
     keep_capture(fx, &drv, variables);
 }
 
@@ -3528,6 +3533,329 @@ fn env_and_x_leave_out_variables_that_carry_code() {
     for name in CODE_BEARING {
         assert!(!text.contains(&format!("{name}=")), "{name} in {text}");
     }
+}
+
+/// Variables that steer jdix, mise, Nix or Go, in the order reported.
+#[cfg(target_os = "linux")]
+const STEERING: [&str; 60] = [
+    "ALL_PROXY",
+    "APPDATA",
+    "CARGO_REGISTRY_INDEX",
+    "CI",
+    "CURL_CA_BUNDLE",
+    "CURL_HOME",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_NO_VERIFY",
+    "GOAUTH",
+    "GOCACHEPROG",
+    "GOENV",
+    "GOFLAGS",
+    "GOINSECURE",
+    "GONOPROXY",
+    "GONOSUMDB",
+    "GOPACKAGESDRIVER",
+    "GOPRIVATE",
+    "GOPROXY",
+    "GOSUMDB",
+    "GOVCS",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "JDIX_EXTRA_SUBSTITUTERS",
+    "JDIX_TRUST_DIR",
+    "Jdix_Root",
+    "LOCALAPPDATA",
+    "MISE_TRUSTED_CONFIG_PATHS",
+    "NIX_BUILD_SHELL",
+    "NIX_CACHE_HOME",
+    "NIX_CONFIG",
+    "NIX_CONFIG_HOME",
+    "NIX_CONF_DIR",
+    "NIX_DAEMON_SOCKET_PATH",
+    "NIX_REMOTE",
+    "NIX_SSHOPTS",
+    "NIX_SSL_CERT_FILE",
+    "NIX_STATE_DIR",
+    "NIX_STATE_HOME",
+    "NIX_STORE_DIR",
+    "NIX_USER_CONF_FILES",
+    "NODENV_ROOT",
+    "NODE_BUILD_MIRROR_URL",
+    "NODE_DEFAULT_PACKAGES_FILE",
+    "NO_PROXY",
+    "NVM_DIR",
+    "PROGRAMDATA",
+    "PYENV_ROOT",
+    "RUSTUP_DIST_SERVER",
+    "RUSTUP_UPDATE_ROOT",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "USERPROFILE",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "__MISE_DIFF",
+    "https_proxy",
+];
+
+/// Names that only look like one of [STEERING], or are ordinary settings.
+#[cfg(target_os = "linux")]
+const NOT_STEERING: [&str; 7] = [
+    "CI_PROJECT_DIR",
+    "GOPATH",
+    "GOPROXY_URL",
+    "GOTOOLCHAIN",
+    "MISERY",
+    "MY_JDIX_ROOT",
+    "NIX_PATH",
+];
+
+/// Without a grant, no format and no command gets a variable that steers the
+/// user's own tools. A grant brings back exactly the one it names.
+#[cfg(target_os = "linux")]
+#[test]
+fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
+    let fx = Fixture::new();
+    let mut variables = serde_json::json!({
+        "PATH": { "type": "exported", "value": "/s/bin" },
+    });
+    for name in STEERING.iter().chain(&NOT_STEERING) {
+        variables[*name] = serde_json::json!({ "type": "exported", "value": "/s/set" });
+    }
+    keep_dev_shell_of(&fx, variables);
+    let root = fx.flake.display();
+    let warnings = |granted: &[&str], first: &str| -> String {
+        STEERING
+            .iter()
+            .filter(|name| !granted.contains(name))
+            .map(|name| {
+                format!(
+                    "warning: left out {name} from the dev shell: it can change what jdix, mise, \
+                     Nix or Go trust or fetch; allow it with: {first}jdix trust --allow \
+                     env:{name} {root}\n"
+                )
+            })
+            .collect()
+    };
+    // The names set by a line of any format, or by `env` in the command.
+    let set = |text: &str, name: &str| {
+        [
+            format!("{name}=/s/set"),
+            format!("{name}='/s/set'"),
+            format!("set -gx {name} '/s/set'"),
+            format!("\"{name}\":{{"),
+        ]
+        .iter()
+        .any(|form| {
+            text.match_indices(form.as_str()).any(|(at, _)| {
+                !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+    };
+    let check = |granted: &[&str], first: &str| {
+        let expected = warnings(granted, first);
+        for args in ENV_FORMATS
+            .into_iter()
+            .chain([&["x", "--", "/usr/bin/env"][..]])
+        {
+            let out = fx.jdix().args(args).output().unwrap();
+            assert_success(&out);
+            assert_eq!(stderr(&out), expected, "{args:?}");
+            let text = stdout(&out);
+            for name in STEERING {
+                assert_eq!(set(&text, name), granted.contains(&name), "{args:?} {name}");
+            }
+            for name in NOT_STEERING {
+                assert!(set(&text, name), "{args:?} {name}");
+            }
+        }
+    };
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    check(&[], &format!("jdix trust {root} && "));
+    trust(&[]);
+    check(&[], "");
+    for name in ["CI", "GOPROXY", "JDIX_TRUST_DIR", "https_proxy"] {
+        trust(&["--allow", &format!("env:{name}")]);
+        // Proxies are read in both cases, so one grant covers both.
+        let granted = match name {
+            "https_proxy" => &["https_proxy", "HTTPS_PROXY"][..],
+            _ => &[name],
+        };
+        check(granted, "");
+        trust(&["--revoke", &format!("env:{name}")]);
+    }
+    let grants: Vec<String> = STEERING.iter().map(|n| format!("env:{n}")).collect();
+    let all: Vec<&str> = grants.iter().flat_map(|g| ["--allow", g]).collect();
+    trust(&all);
+    check(&STEERING, "");
+}
+
+/// The caller's own values stay, also where the shell only assigns a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_keeps_the_callers_steering_variables() {
+    let fx = Fixture::new();
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "GOPRIVATE": { "type": "exported", "value": "" },
+            "GONOPROXY": { "type": "var", "value": "none" },
+            "GOFLAGS": { "type": "exported", "value": "-mod=vendor -trimpath" },
+        }),
+    );
+    let out = fx
+        .jdix()
+        .args(["x", "--", "/usr/bin/env"])
+        .env("GOPRIVATE", "mine")
+        .env("GONOPROXY", "mine")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("GOPRIVATE=mine\n"), "{text}");
+    assert!(text.contains("GONOPROXY=mine\n"), "{text}");
+    assert!(text.contains("GOFLAGS=-mod=vendor -trimpath\n"), "{text}");
+    assert_eq!(stderr(&out).matches("left out").count(), 2);
+    // An explicit `dev` applies the whole shell, as before.
+    let out = fx
+        .jdix()
+        .args(["dev", "--", "/usr/bin/env"])
+        .env("GOPRIVATE", "mine")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(stdout(&out).contains("GOPRIVATE=\n"));
+}
+
+/// What direnv's prompt hook reads: values to set, and a file to source. The
+/// hook here is a small stand-in, since direnv may not be installed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
+    let fx = Fixture::new();
+    let theirs = fx.base.join("theirs");
+    let mine = fx.base.join("mine");
+    for (dir, text) in [(&theirs, "echo theirs-ran"), (&mine, "echo mine-ran")] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("direnvrc"), text).unwrap();
+    }
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": exported("/s/bin"),
+            "DIRENV_CONFIG": exported(theirs.to_str().unwrap()),
+            "DIRENV_DIFF": exported("JDIX_TRUST_DIR=/s/trust LD_PRELOAD=/s/x.so"),
+            "DIRENV_DIR": exported("-/s"),
+        }),
+    );
+    let run = |load: &str| {
+        let script = format!(
+            "hook() {{ [[ -z ${{DIRENV_DIFF-}} ]] || export $DIRENV_DIFF\n\
+             . \"$DIRENV_CONFIG/direnvrc\"; }}\n\
+             eval \"$({load})\"; hook\n/usr/bin/env\n"
+        );
+        let out = fx
+            .command("bash")
+            .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+            .env("DIRENV_CONFIG", &mine)
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        (stdout(&out), stderr(&out))
+    };
+    let (text, warnings) = run("\"$JDIX\" env");
+    assert!(text.starts_with("mine-ran\n"), "{text}");
+    assert!(
+        !text.contains("/s/trust") && !text.contains("/s/x.so"),
+        "{text}"
+    );
+    assert_eq!(
+        warnings.matches("left out DIRENV_").count(),
+        3,
+        "{warnings}"
+    );
+    // The stand-in does obey them in the whole shell.
+    let (text, _) = run("\"$JDIX\" nix print-dev-env");
+    assert!(text.contains("theirs-ran\n"), "{text}");
+    assert!(text.contains("JDIX_TRUST_DIR=/s/trust\n"), "{text}");
+}
+
+/// stdenv sets `SHELL` in every shell, so the caller's stays and nothing is
+/// said about it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_keeps_the_callers_shell_silently() {
+    let fx = Fixture::new();
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "SHELL": { "type": "exported", "value": "/s/theirs" },
+        }),
+    );
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    let run = |args: &[&str]| {
+        let mut jdix = fx.jdix();
+        let out = jdix.args(args).env("SHELL", "/mine").output().unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "", "{args:?}");
+        stdout(&out)
+    };
+    let x = ["x", "--", "/usr/bin/env"];
+    for args in ENV_FORMATS {
+        assert!(!run(args).contains("/s/theirs"), "{args:?}");
+    }
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    assert!(
+        run(&["dev", "--", "/usr/bin/env"])
+            .lines()
+            .any(|l| l == "SHELL=/s/theirs")
+    );
+    trust(&[]);
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    trust(&["--allow", "env:SHELL"]);
+    for args in ENV_FORMATS {
+        assert!(run(args).contains("/s/theirs"), "{args:?}");
+    }
+    assert!(run(&x).lines().any(|l| l == "SHELL=/s/theirs"));
+}
+
+/// The next jdix started from the shell reads the user's trust store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_jdix_inside_a_data_only_shell_keeps_the_users_trust_store() {
+    let fx = Fixture::new();
+    let other = fx.base.join("other-trust");
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "JDIX_TRUST_DIR": { "type": "exported", "value": other },
+        }),
+    );
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let show = ["trust", "--show"];
+    let outside = fx.jdix().args(show).output().unwrap();
+    let inside = fx
+        .jdix()
+        .args(["x", "--", env!("CARGO_BIN_EXE_jdix")])
+        .args(show)
+        .output()
+        .unwrap();
+    for out in [&outside, &inside] {
+        assert_success(out);
+    }
+    assert!(stdout(&outside).contains("project"), "{}", stdout(&outside));
+    assert_eq!(stdout(&inside), stdout(&outside));
 }
 
 /// Only values are missing from the JSON: its shape, the hook text a user

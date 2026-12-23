@@ -143,7 +143,8 @@ pub struct Enter {
     pub keep: Vec<String>,
     pub profile: Option<PathBuf>,
     /// Without an approved hook to run, leave out the variables that carry
-    /// code and that the user has not allowed for the project.
+    /// code or steer jdix, mise, Nix or Go and that the user has not allowed
+    /// for the project.
     pub data_only: bool,
 }
 
@@ -296,7 +297,8 @@ fn prompt(ctx: &Context, applied: &jdix_flake::nix_config::Applied) -> String {
 
 /// `jdix env`: the dev shell's environment for Bash, zsh, fish or as JSON.
 /// Every form is data only, JSON included, since its readers apply it too.
-/// Only an approved hook that runs brings in the variables that carry code.
+/// Only an approved hook that runs brings in the variables that carry code or
+/// steer jdix, mise, Nix or Go.
 pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     let chosen = [cmd.bash, cmd.zsh, cmd.fish, cmd.json];
     if chosen.iter().filter(|c| **c).count() > 1 {
