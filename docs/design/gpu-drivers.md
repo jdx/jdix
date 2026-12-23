@@ -85,17 +85,17 @@ in software. The open `nouveau` driver goes through Mesa and gets no warning.
 
 ### Trust
 
-These variables make programs load code, so `env_code.rs` lists most of them.
+These variables make programs load code, so `env_code.rs` lists them.
 
 - jdix computes the values itself, and only for a command the user started with the
   option on.
 - A project cannot turn it on, because the project also chooses which nixpkgs, and so
   which `mesa`, would be loaded.
 - `jdix env`, mise activation and the `jdix nix` shim never set them.
-- The data-only filter for captured shells stays as it is.
-
-`GBM_BACKENDS_PATH` is missing from `env_code.rs`, although it names a directory of
-libraries to load. That is a separate fix.
+- Without a yes to the project, `jdix x` leaves out the project's own values for them,
+  so they do not take Mesa's place. `GBM_BACKENDS_PATH` was missing from `env_code.rs`
+  and is listed there now.
+- With `strict-trust`, a local project's Mesa needs a yes to its exact store paths.
 
 ### Other hosts
 

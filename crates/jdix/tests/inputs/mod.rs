@@ -63,7 +63,7 @@ fn oversized() -> Vec<u8> {
 /// Serve `files` by path as `https://src.example`, and write the certificate
 /// to `ca`. Any other path is a 404. Return the URL of the proxy to use: a lock
 /// takes no URL with a port.
-fn serve(files: BTreeMap<&'static str, Vec<u8>>, ca: &std::path::Path) -> String {
+pub fn serve(files: BTreeMap<&'static str, Vec<u8>>, ca: &std::path::Path) -> String {
     let files = files.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
     serve_as(&["src.example"], files, ca).0
 }

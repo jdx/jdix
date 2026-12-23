@@ -1,6 +1,8 @@
 //! `--gpu` end to end, with a Mesa of a few empty files. No test needs a GPU.
+use super::inputs::{archive, serve};
 use super::support::*;
 use super::{keep_capture, keep_dev_shell};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -269,6 +271,14 @@ fn a_dev_shell_keeps_its_own_values_before_mesa() {
     assert!(libraries.starts_with("/s/lib:/"), "{libraries}");
     assert!(stderr(&out).contains("--gpu leaves GBM_BACKENDS_PATH as it is"));
 
+    // Without a yes to the project, its drivers do not take Mesa's place.
+    let out = dev(&["x", "--gpu"]);
+    assert_mesa(&fx, &values(&out));
+    assert!(!stdout(&out).contains("/s/"), "{}", stdout(&out));
+    assert!(stderr(&out).contains("left out GBM_BACKENDS_PATH"));
+    let [_, gbm, _, libraries] = values(&dev(&["x"]));
+    assert_eq!([gbm, libraries], [None, None]);
+
     // What other tools apply on their own never has them.
     let out = fx
         .jdix()
@@ -280,4 +290,62 @@ fn a_dev_shell_keeps_its_own_values_before_mesa() {
     for name in ["__EGL_VENDOR_LIBRARY_FILENAMES", "VK_ADD_DRIVER_FILES"] {
         assert!(!stdout(&out).contains(name));
     }
+}
+
+/// A project's lock chooses Mesa, so strict trust asks about it like about the
+/// project's own programs.
+#[test]
+fn strict_trust_covers_the_mesa_of_a_project() {
+    if has_drivers() {
+        return;
+    }
+    let fx = with_mesa();
+    let dir = project(&fx);
+    let strict = |args: &[&str]| {
+        let mut command = jdix(&fx, &dir, args);
+        command.env("JDIX_STRICT_TRUST", "1");
+        command
+    };
+    let refused = |args: &[&str]| {
+        let out = strict(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        assert_eq!(stdout(&out), "");
+        let err = stderr(&out);
+        assert!(err.contains("strict trust is on"), "{err}");
+        err.lines().last().unwrap().trim().to_owned()
+    };
+    let allow = |printed: &str| {
+        let line = format!(
+            "jdix() {{ '{}' \"$@\"; }}; {printed}",
+            env!("CARGO_BIN_EXE_jdix")
+        );
+        let mut sh = fx.command("sh");
+        sh.current_dir(&dir).args(["-c", &line]);
+        assert_success(&sh.env("JDIX_STRICT_TRUST", "1").output().unwrap());
+    };
+
+    let args = ["x", "--gpu", ".", "--", "/usr/bin/env"];
+    let program = refused(&args);
+    assert!(!program.contains("mesa"), "{program}");
+    allow(&program);
+    assert_success(&strict(&["x", ".", "--", "true"]).output().unwrap());
+    let mesa = refused(&args);
+    assert!(mesa.contains(".mesa --digest "), "{mesa}");
+    allow(&mesa);
+    assert_mesa(&fx, &values(&strict(&args).output().unwrap()));
+
+    // It is about local projects only.
+    let fx = with_mesa();
+    let ca = fx.base.join("ca.pem");
+    let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    let files = BTreeMap::from([("/pkgs.tar.gz", archive(&[("flake.nix", &flake)]))]);
+    let proxy = serve(files, &ca);
+    let mut command = fx.jdix();
+    command
+        .args(["x", "--gpu", "https://src.example/pkgs.tar.gz#hello"])
+        .args(["--", "/usr/bin/env"])
+        .env("SSL_CERT_FILE", &ca)
+        .env("https_proxy", &proxy)
+        .env("JDIX_STRICT_TRUST", "1");
+    assert_mesa(&fx, &values(&command.output().unwrap()));
 }
