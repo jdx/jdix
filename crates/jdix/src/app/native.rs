@@ -647,6 +647,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 ignore_environment: false,
                 keep: Vec::new(),
                 profile: None,
+                data_only: false,
             };
             shell::enter(&ctx, enter, command(cmd.command))
         }
@@ -670,6 +671,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     ignore_environment: false,
                     keep: Vec::new(),
                     profile: None,
+                    data_only: true,
                 };
                 return shell::enter(&ctx, enter, command(cmd.command));
             }

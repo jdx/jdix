@@ -30,8 +30,9 @@ Rather than scattering separate CLI approval flags across commands, `jdix trust`
 
 ### Interactive vs. CI behavior
 
-- **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, actual Go module names/count + `go.sum` hash, or specific variable names) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
+- **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or actual Go module names/count + `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
 - **Non-interactive / CI:** Fails closed with the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
+- **`env:<VAR>` never prompts:** a variable without a grant is left out, the command goes on, and stderr shows the command that allows it.
 - **Inspect & revoke anytime:**
   ```sh
   jdix trust --show                # list active grants and pinned digests
@@ -44,8 +45,12 @@ Rather than scattering separate CLI approval flags across commands, `jdix trust`
 
 On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables are dropped by default and reported on stderr with an actionable `trust --allow env:<VAR>` hint:
 
-- **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): offered as per-project `env:<VAR>` trust grants when a flake exports them.
+- **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): development shells set these routinely; allow the ones you need with per-project `env:<VAR>` grants.
 - **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`): strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
+
+`jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook` you approved: in a shell without one it approves nothing, and they are still dropped. A flake that is not a local project has nowhere to record grants, so its code-bearing variables are always dropped on these paths.
+
+`jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment.
 
 ## Single-user store model
 

@@ -59,6 +59,10 @@ const MAX_FILE: u64 = 1 << 30;
 const MAX_NUPKG: u64 = 256 << 20;
 /// Largest mirrors list read from a bound object.
 pub(crate) const MAX_MIRRORS: u64 = 1 << 20;
+/// Most bytes of the URLs that a recipe's `mirror://` URLs make with mirrors
+/// that do not have a whole host. Such a URL has to be made before it is known
+/// whether it can be downloaded. nixpkgs has no such mirror.
+const MAX_OPEN_MIRRORS: usize = 16 << 20;
 
 type Transport<'a> = Box<dyn FnMut(&str) -> io::Result<Box<dyn Read + 'a>> + 'a>;
 type RequestTransport<'a> =
@@ -480,6 +484,8 @@ impl Recipe {
         // Check every URL up front, then expand mirrors lazily: the first
         // usable URL never needs the whole product of URLs and mirror bases.
         let mut sources = Vec::with_capacity(self.urls.len());
+        let mut open_mirrors: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        let mut left = MAX_OPEN_MIRRORS;
         for url in &self.urls {
             sources.push(match url.strip_prefix("mirror://") {
                 Some(rest) => {
@@ -487,11 +493,29 @@ impl Recipe {
                         .split_once('/')
                         .filter(|(site, file)| !site.is_empty() && !file.is_empty())
                         .ok_or_else(|| Invalid(format!("{drv}: bad URL {url}")))?;
-                    // Like fetchurl, skip an unknown site.
-                    (
-                        mirrors.get(site).map(Vec::as_slice).unwrap_or_default(),
-                        file,
-                    )
+                    // Like fetchurl, skip an unknown site. No mirror helps if
+                    // the file is not fit for a URL.
+                    let bases = mirrors
+                        .get(site)
+                        .filter(|_| !has_blank(file))
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if !bases.is_empty() {
+                        let (count, bytes) = *open_mirrors.entry(site).or_insert_with(|| {
+                            let open = bases.iter().filter(|base| mirror_host(base) == Host::Open);
+                            open.fold((0, 0), |(n, bytes), base| (n + 1, bytes + base.len()))
+                        });
+                        // A few bytes more for each, so that none is free.
+                        left = count
+                            .checked_mul(file.len() + 32)
+                            .and_then(|files| left.checked_sub(files)?.checked_sub(bytes))
+                            .ok_or_else(|| {
+                                Unsupported(format!(
+                                    "{drv}: too many mirror:// URLs for mirrors without a host"
+                                ))
+                            })?;
+                    }
+                    (bases, file)
                 }
                 None => (std::slice::from_ref(url), ""),
             });
@@ -1175,9 +1199,13 @@ impl Fixed {
                 if raw.len() as u64 > MAX_PATCH {
                     return Err(self.failed("download exceeds patch limit"));
                 }
-                let normalized = patch
-                    .normalize(&raw)
-                    .map_err(|reason| self.failed(&reason))?;
+                let normalized = patch.normalize(&raw).map_err(|err| {
+                    if err.kind() == io::ErrorKind::Unsupported {
+                        Unsupported(format!("fixed-output derivation {}: {err}", self.drv))
+                    } else {
+                        self.failed(&err.to_string())
+                    }
+                })?;
                 let mut file = fs::File::create_new(&path)?;
                 file.write_all(&normalized)?;
                 file.sync_all()?;
@@ -1352,10 +1380,13 @@ pub(crate) fn downloadable(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    valid_authority(authority)
-        && !url
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    valid_authority(authority) && !has_blank(url)
+}
+
+/// Whether `text` has a character that no URL has.
+fn has_blank(text: &str) -> bool {
+    text.bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
 /// A host name or bracketed IPv6 address, then an optional decimal port. User
@@ -1519,10 +1550,52 @@ fn plain_word(word: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b",._+:@%/-".contains(&b))
 }
 
+/// Whether URLs that start with a mirror's base can be downloaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host {
+    /// None, whatever follows.
+    Never,
+    /// It depends on what follows, as the base ends before its host does.
+    Open,
+    /// All that have no blank in what follows.
+    Whole,
+}
+
+/// The [Host] of a base that is a [plain_word], so that [downloadable] need not
+/// look at each file of each mirror.
+fn mirror_host(base: &str) -> Host {
+    const SCHEME: &str = "https://";
+    let Some(rest) = base.strip_prefix(SCHEME) else {
+        return if SCHEME.starts_with(base) {
+            Host::Open
+        } else {
+            Host::Never
+        };
+    };
+    match rest.split_once(['/', '?', '#']) {
+        None => Host::Open,
+        Some((authority, _)) if valid_authority(authority) => Host::Whole,
+        Some(_) => Host::Never,
+    }
+}
+
+/// Parse the mirrors list `list` from its contents, without the mirrors that
+/// nothing can be downloaded from.
+fn parse_mirrors(
+    text: &[u8],
+    list: &MirrorList,
+) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+    let mut sites = parse_mirror_sites(text, list)?;
+    for bases in sites.values_mut() {
+        bases.retain(|base| mirror_host(base) != Host::Never);
+    }
+    Ok(sites)
+}
+
 /// Parse the mirrors list `list` from its contents. nixpkgs writes
 /// `declare -a _mirror_<site>=(...)` lines with `lib.toShellVars`. Only
 /// unquoted words are accepted.
-fn parse_mirrors(
+fn parse_mirror_sites(
     text: &[u8],
     list: &MirrorList,
 ) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
@@ -2479,6 +2552,78 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &list).unwrap();
         assert!(read_list(&list).is_err());
         assert!(read_list(dir.path()).is_err());
+    }
+
+    /// The parsed mirrors list of the site `x`, and what it was parsed as.
+    fn mirrors(bases: &[&str]) -> (BTreeMap<String, Vec<String>>, MirrorList) {
+        let list = MirrorList {
+            source: MirrorSource::Inline(Vec::new()),
+            name: "mirrors-list".into(),
+            format: ListFormat::Nixpkgs,
+        };
+        let text = format!("declare -a _mirror_x=({})\n", bases.join(" "));
+        let mirrors = parse_mirrors(text.as_bytes(), &list).unwrap();
+        (mirrors, list)
+    }
+
+    /// The URLs of `files` from the mirrors `bases`, as many as `take`.
+    fn mirror_urls(files: &[&str], bases: &[&str], take: usize) -> Result<Vec<String>, BuildError> {
+        let (mirrors, list) = mirrors(bases);
+        let recipe = Recipe {
+            urls: files.iter().map(|f| format!("mirror://x/{f}")).collect(),
+            mirrors: Some(list),
+            kind: Kind::File { executable: false },
+            fallback: false,
+        };
+        Ok(recipe.urls("x.drv", &mirrors)?.take(take).collect())
+    }
+
+    #[test]
+    fn mirrors_give_the_same_urls_as_before_they_were_sorted_out() {
+        let bases = [
+            "http://a/",
+            "https://",
+            "https:",
+            "https://a",
+            "https://a:",
+            "https://a/",
+            "h",
+            "https://u@a/",
+            "https://a:x/",
+            "ftp://a",
+            "https://a.b:1/c",
+        ];
+        let files = [
+            "f", "f/g", ".b/f", "//b/f", "80/f", "f g", "f\n", "?", "@a/f",
+        ];
+        let expected: Vec<String> = files
+            .iter()
+            .flat_map(|file| bases.iter().map(move |base| format!("{base}{file}")))
+            .filter(|url| downloadable(url))
+            .collect();
+        assert!(expected.contains(&"https://a.b/f".to_owned()));
+        assert_eq!(mirror_urls(&files, &bases, usize::MAX).unwrap(), expected);
+    }
+
+    #[test]
+    fn mirrors_that_cannot_be_used_are_not_tried_for_each_url() {
+        let files = vec!["f"; 2_000];
+        let list = |base| vec![base; 2_000];
+        let mut unusable = list("http://a/");
+        assert_eq!(mirror_urls(&files, &unusable, 1).unwrap().len(), 0);
+        unusable.push("https://a/");
+        assert_eq!(mirror_urls(&files, &unusable, 1).unwrap(), ["https://a/f"]);
+        assert_eq!(
+            mirror_urls(&files, &list("https://a/"), 1).unwrap().len(),
+            1
+        );
+        assert!(matches!(
+            mirror_urls(&files, &list("https://a:"), 1),
+            Err(Unsupported(reason)) if reason.contains("too many mirror:// URLs")
+        ));
+        // Planning asks each time for the first URL, so they are left out before.
+        let (kept, _) = mirrors(&["http://a/", "h", "https://a/", "https://:/"]);
+        assert_eq!(kept["x"], ["h", "https://a/"]);
     }
 
     #[test]

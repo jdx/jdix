@@ -9,6 +9,8 @@
 //! unsupported diff format fails closed.
 
 use super::{STORE, check_name};
+use std::collections::BTreeMap;
+use std::io;
 
 /// Largest patch buffered in memory, both as downloaded and as normalized.
 pub(super) const MAX_PATCH: u64 = 64 << 20;
@@ -17,6 +19,24 @@ pub(super) const MAX_PATCH: u64 = 64 << 20;
 /// besides its text, so a file of short lines would need far more memory than
 /// its size.
 const MAX_LINES: usize = 4 << 20;
+
+/// Most comparisons of all paths in a patch with all globs, and most bytes of
+/// prefixes added to its paths, together.
+const MAX_STEPS: u64 = 1 << 30;
+
+/// What is left of [MAX_STEPS].
+struct Steps(u64);
+
+impl Steps {
+    /// Count work before it is done.
+    fn take(&mut self, steps: usize) -> io::Result<()> {
+        self.0 = self.0.checked_sub(steps as u64).ok_or_else(|| {
+            let reason = "fetched patch has too many long paths for its filters and prefix";
+            io::Error::new(io::ErrorKind::Unsupported, reason)
+        })?;
+        Ok(())
+    }
+}
 
 /// One piece of a `fetchpatch` script: fixed text, or a value that nixpkgs
 /// interpolates.
@@ -501,27 +521,36 @@ impl FetchPatch {
 
     /// Normalize and filter a unified diff, reproducing `fetchpatch`'s
     /// `lsdiff | sort -u | xargs filterdiff --clean` and `-p1` filter steps.
-    pub(super) fn normalize(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
+    pub(super) fn normalize(&self, raw: &[u8]) -> io::Result<Vec<u8>> {
+        self.normalize_within(raw, &mut Steps(MAX_STEPS))
+    }
+
+    fn normalize_within(&self, raw: &[u8], steps: &mut Steps) -> io::Result<Vec<u8>> {
         if raw.is_empty() {
-            return Err("fetched patch is empty".into());
+            return Err(io::Error::other("fetched patch is empty"));
         }
         if raw.split_inclusive(|&b| b == b'\n').count() > MAX_LINES {
-            return Err(format!("fetched patch has more than {MAX_LINES} lines"));
+            return Err(io::Error::other(format!(
+                "fetched patch has more than {MAX_LINES} lines"
+            )));
         }
         let lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
-        let mut sections = parse_unified_sections(&lines)?;
+        let mut sections = parse_unified_sections(&lines).map_err(io::Error::other)?;
 
         // `lsdiff -p1 -i '<relative>/*'` filters before stripping and sorting.
         if let Some(rel) = &self.relative {
-            let pattern = format!("{rel}/*");
-            sections.retain(|sec| {
-                let p1 = strip_components(sec.lsdiff_name(), 1);
-                glob_match(pattern.as_bytes(), p1)
-            });
+            let glob = Glob::new(format!("{rel}/*").as_bytes());
+            let mut below = Vec::new();
+            for sec in sections {
+                if glob.matches(strip_components(sec.lsdiff_name(), 1), steps)? {
+                    below.push(sec);
+                }
+            }
+            sections = below;
         }
 
         if sections.is_empty() {
-            return Err("normalized patch is empty".into());
+            return Err(io::Error::other("normalized patch is empty"));
         }
 
         // `lsdiff | sort -u | xargs -I{} filterdiff --include={}` orders file
@@ -529,8 +558,15 @@ impl FetchPatch {
         // preserving the relative order of sections for the same file.
         sections.sort_by(|a, b| a.lsdiff_name().cmp(b.lsdiff_name()));
 
+        let globs = |patterns: &[String]| -> Vec<Glob> {
+            patterns.iter().map(|p| Glob::new(p.as_bytes())).collect()
+        };
+        let (excludes, includes) = (globs(&self.excludes), globs(&self.includes));
+
         let mut out = Vec::with_capacity(raw.len());
         for sec in &sections {
+            // Files that a filter drops have a copy of the prefix, too.
+            steps.take(2 * self.extra_prefix.as_ref().map_or(0, String::len))?;
             let old_path = transform_path(
                 sec.old_path,
                 self.strip_len,
@@ -546,19 +582,8 @@ impl FetchPatch {
             let chosen = lsdiff_name(&old_path, &new_path);
             let p1 = strip_components(chosen, 1);
 
-            if !self.excludes.is_empty()
-                && self
-                    .excludes
-                    .iter()
-                    .any(|pat| glob_match(pat.as_bytes(), p1))
-            {
-                continue;
-            }
-            if !self.includes.is_empty()
-                && !self
-                    .includes
-                    .iter()
-                    .any(|pat| glob_match(pat.as_bytes(), p1))
+            if any_matches(&excludes, p1, steps)?
+                || !includes.is_empty() && !any_matches(&includes, p1, steps)?
             {
                 continue;
             }
@@ -577,7 +602,7 @@ impl FetchPatch {
                 + "--- \n+++ \n".len();
             let section = headers + hunks;
             if (out.len() + section) as u64 > MAX_PATCH {
-                return Err("normalized patch exceeds 64 MiB".into());
+                return Err(io::Error::other("normalized patch exceeds 64 MiB"));
             }
             out.extend_from_slice(b"--- ");
             out.extend_from_slice(&old_path);
@@ -596,7 +621,7 @@ impl FetchPatch {
         }
 
         if out.is_empty() {
-            return Err("filtered patch is empty".into());
+            return Err(io::Error::other("filtered patch is empty"));
         }
         Ok(out)
     }
@@ -872,290 +897,313 @@ fn transform_path(
     }
 }
 
-/// Non-recursive POSIX `fnmatch`-style glob matcher supporting `*` (matching
-/// any byte sequence including `/`), `?` (matching any single byte),
-/// `[...]` / `[!...]` / `[^...]` bracket expressions (including ranges,
-/// POSIX C-locale character classes like `[:digit:]`, and literal leading `]`),
-/// and `\` escapes.
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while ti < text.len() {
-        if pi < pattern.len() && pattern[pi] == b'*' {
-            star = Some((pi, ti));
-            pi += 1;
-        } else if pi < pattern.len()
-            && let Some(next_pi) = match_atom(pattern, pi, text[ti])
-        {
-            pi = next_pi;
-            ti += 1;
-        } else if let Some((sp, st)) = star {
-            pi = sp + 1;
-            ti = st + 1;
-            star = Some((sp, ti));
-        } else {
-            return false;
+/// Whether one of `globs` matches `text`.
+fn any_matches(globs: &[Glob], text: &[u8], steps: &mut Steps) -> io::Result<bool> {
+    for glob in globs {
+        if glob.matches(text, steps)? {
+            return Ok(true);
         }
     }
-    while pi < pattern.len() && pattern[pi] == b'*' {
-        pi += 1;
+    Ok(false)
+}
+
+/// A POSIX `fnmatch`-style glob supporting `*` (matching any byte sequence
+/// including `/`), `?` (matching any single byte), `[...]` / `[!...]` /
+/// `[^...]` bracket expressions (including ranges, POSIX C-locale character
+/// classes like `[:digit:]`, and literal leading `]`), and `\` escapes.
+struct Glob {
+    atoms: Vec<Atom>,
+    /// The different sets of bytes that the bracket expressions stand for.
+    sets: Vec<ByteSet>,
+    /// Whether it has only the features above: no collating symbols `[.a.]`,
+    /// equivalence classes `[=a=]`, unknown `[:...:]` classes, or ranges whose
+    /// endpoint is one of these elements. A bracket expression with another one
+    /// matches nothing.
+    supported: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Atom {
+    /// `*`.
+    Star,
+    /// `?`.
+    Any,
+    Byte(u8),
+    /// An index into [Glob::sets].
+    Set(u32),
+    /// Matches no byte.
+    Never,
+}
+
+/// One bit for each byte.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    fn insert(&mut self, byte: u8) {
+        self.0[usize::from(byte >> 6)] |= 1 << (byte & 63);
     }
-    pi == pattern.len()
-}
 
-fn match_atom(pattern: &[u8], pi: usize, ch: u8) -> Option<usize> {
-    match pattern[pi] {
-        b'?' => Some(pi + 1),
-        b'\\' => {
-            if pi + 1 < pattern.len() && pattern[pi + 1] == ch {
-                Some(pi + 2)
-            } else {
-                None
-            }
-        }
-        b'[' => match match_bracket(pattern, pi, ch) {
-            BracketMatch::Matched(next_pi) => Some(next_pi),
-            BracketMatch::NotMatched => None,
-            BracketMatch::Unclosed => (ch == b'[').then_some(pi + 1),
-        },
-        b => (b == ch).then_some(pi + 1),
-    }
-}
-
-enum BracketMatch {
-    Matched(usize),
-    NotMatched,
-    Unclosed,
-}
-
-/// If `pattern[i..]` starts a POSIX bracket sub-expression (`[:...:]`,
-/// `[....]`, or `[=...=]`), return `(delimiter, inner_bytes, next_index)`.
-fn parse_posix_bracket_elem(pattern: &[u8], i: usize) -> Option<(u8, &[u8], usize)> {
-    if pattern.get(i) != Some(&b'[') {
-        return None;
-    }
-    let delim = *pattern.get(i + 1)?;
-    if !matches!(delim, b':' | b'.' | b'=') {
-        return None;
-    }
-    let rel_end = pattern[i + 2..]
-        .windows(2)
-        .position(|w| w == [delim, b']'])?;
-    let name = &pattern[i + 2..i + 2 + rel_end];
-    let after = i + 2 + rel_end + 2;
-    Some((delim, name, after))
-}
-
-/// Match one of the 12 POSIX C-locale (ASCII) character classes.
-/// Returns `None` for unknown class names.
-fn match_posix_class(name: &[u8], ch: u8) -> Option<bool> {
-    Some(match name {
-        b"alnum" => ch.is_ascii_alphanumeric(),
-        b"alpha" => ch.is_ascii_alphabetic(),
-        b"blank" => matches!(ch, b' ' | b'\t'),
-        b"cntrl" => ch.is_ascii_control(),
-        b"digit" => ch.is_ascii_digit(),
-        b"graph" => ch.is_ascii_graphic(),
-        b"lower" => ch.is_ascii_lowercase(),
-        b"print" => ch.is_ascii_graphic() || ch == b' ',
-        b"punct" => ch.is_ascii_punctuation(),
-        b"space" => matches!(ch, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'),
-        b"upper" => ch.is_ascii_uppercase(),
-        b"xdigit" => ch.is_ascii_hexdigit(),
-        _ => return None,
-    })
-}
-
-/// Advance past the right endpoint of a bracket range whose left endpoint is a
-/// POSIX bracket element (e.g. `[[:digit:]-z]`). Returns `None` if a trailing
-/// backslash leaves the bracket expression unclosed.
-fn skip_bracket_range_end(pattern: &[u8], i: usize) -> Option<usize> {
-    if let Some((_, _, after)) = parse_posix_bracket_elem(pattern, i) {
-        Some(after)
-    } else if pattern[i] == b'\\' {
-        (i + 1 < pattern.len()).then_some(i + 2)
-    } else {
-        Some(i + 1)
-    }
-}
-
-/// Returns `false` if `pattern` uses POSIX bracket features not supported by
-/// `glob_match` (collating symbols `[.a.]`, equivalence classes `[=a=]`,
-/// unknown `[:...:]` classes, or ranges whose endpoint is a POSIX bracket
-/// element). `FetchPatch::parse` uses this to fail closed.
-fn is_supported_glob(pattern: &[u8]) -> bool {
-    let mut i = 0;
-    while i < pattern.len() {
-        match pattern[i] {
-            b'\\' => {
-                i += if i + 1 < pattern.len() { 2 } else { 1 };
-            }
-            b'[' => {
-                let mut j = i + 1;
-                if j >= pattern.len() {
-                    break;
-                }
-                if pattern[j] == b'!' || pattern[j] == b'^' {
-                    j += 1;
-                }
-                let mut first = true;
-                let mut found_close = false;
-                let mut has_unsupported = false;
-                while j < pattern.len() {
-                    if !first && pattern[j] == b']' {
-                        found_close = true;
-                        j += 1;
-                        break;
-                    }
-                    first = false;
-
-                    if let Some((delim, name, after)) = parse_posix_bracket_elem(pattern, j) {
-                        if delim != b':' || match_posix_class(name, b'a').is_none() {
-                            has_unsupported = true;
-                        }
-                        j = after;
-                        if j + 1 < pattern.len() && pattern[j] == b'-' && pattern[j + 1] != b']' {
-                            has_unsupported = true;
-                            let Some(next) = skip_bracket_range_end(pattern, j + 1) else {
-                                break;
-                            };
-                            j = next;
-                        }
-                        continue;
-                    }
-
-                    if pattern[j] == b'\\' {
-                        if j + 1 < pattern.len() {
-                            j += 2;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        j += 1;
-                    }
-
-                    if j + 1 < pattern.len() && pattern[j] == b'-' && pattern[j + 1] != b']' {
-                        j += 1;
-                        if let Some((_, _, after)) = parse_posix_bracket_elem(pattern, j) {
-                            has_unsupported = true;
-                            j = after;
-                        } else if pattern[j] == b'\\' {
-                            if j + 1 < pattern.len() {
-                                j += 2;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            j += 1;
-                        }
-                    }
-                }
-                if found_close {
-                    if has_unsupported {
-                        return false;
-                    }
-                    i = j;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
+    /// Add all bytes from `first` to `last`, or nothing if they are in reverse.
+    fn insert_range(&mut self, first: u8, last: u8) {
+        for byte in first..=last {
+            self.insert(byte);
         }
     }
-    true
+
+    fn contains(&self, byte: u8) -> bool {
+        self.0[usize::from(byte >> 6)] >> (byte & 63) & 1 == 1
+    }
 }
 
-fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
-    let mut i = start + 1;
-    if i >= pattern.len() {
-        return BracketMatch::Unclosed;
-    }
-    let negate = if pattern[i] == b'!' || pattern[i] == b'^' {
-        i += 1;
-        true
-    } else {
-        false
-    };
-    let mut matched = false;
-    let mut has_unsupported = false;
-    let mut first = true;
-    while i < pattern.len() {
-        if !first && pattern[i] == b']' {
-            return if has_unsupported {
-                BracketMatch::NotMatched
-            } else if matched != negate {
-                BracketMatch::Matched(i + 1)
-            } else {
-                BracketMatch::NotMatched
-            };
-        }
-        first = false;
-
-        if let Some((delim, name, after)) = parse_posix_bracket_elem(pattern, i) {
-            if delim == b':'
-                && let Some(class_match) = match_posix_class(name, ch)
-            {
-                if class_match {
-                    matched = true;
-                }
-            } else {
-                has_unsupported = true;
-            }
-            i = after;
-            if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
-                has_unsupported = true;
-                let Some(next) = skip_bracket_range_end(pattern, i + 1) else {
-                    return BracketMatch::Unclosed;
-                };
-                i = next;
-            }
-            continue;
-        }
-
-        let lo = if pattern[i] == b'\\' {
-            if i + 1 < pattern.len() {
-                i += 1;
-                let b = pattern[i];
-                i += 1;
-                b
-            } else {
-                return BracketMatch::Unclosed;
-            }
-        } else {
-            let b = pattern[i];
-            i += 1;
-            b
+impl Glob {
+    fn new(pattern: &[u8]) -> Self {
+        let mut brackets = Brackets::new(pattern);
+        let mut glob = Self {
+            atoms: Vec::new(),
+            sets: Vec::new(),
+            supported: true,
         };
-
-        if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
+        let mut known: BTreeMap<ByteSet, u32> = BTreeMap::new();
+        let mut i = 0;
+        while let Some(&byte) = pattern.get(i) {
             i += 1;
-            if let Some((_, _, after)) = parse_posix_bracket_elem(pattern, i) {
-                has_unsupported = true;
+            let atom = match byte {
+                b'*' if matches!(glob.atoms.last(), Some(Atom::Star)) => continue,
+                b'*' => Atom::Star,
+                b'?' => Atom::Any,
+                b'\\' => match pattern.get(i) {
+                    Some(&escaped) => {
+                        i += 1;
+                        Atom::Byte(escaped)
+                    }
+                    None => Atom::Never,
+                },
+                b'[' => match brackets.parse(i - 1) {
+                    None => Atom::Byte(b'['),
+                    Some((set, next)) => {
+                        i = next;
+                        match set {
+                            None => {
+                                glob.supported = false;
+                                Atom::Never
+                            }
+                            Some(set) => Atom::Set(*known.entry(set).or_insert_with(|| {
+                                glob.sets.push(set);
+                                glob.sets.len() as u32 - 1
+                            })),
+                        }
+                    }
+                },
+                byte => Atom::Byte(byte),
+            };
+            glob.atoms.push(atom);
+        }
+        glob
+    }
+
+    /// Whether it matches all of `text`. Each comparison takes one of `steps`.
+    fn matches(&self, text: &[u8], steps: &mut Steps) -> io::Result<bool> {
+        let atoms = self.atoms.as_slice();
+        let (mut pi, mut ti) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        steps.take(1)?;
+        while let Some(&byte) = text.get(ti) {
+            steps.take(1)?;
+            let matched = match atoms.get(pi) {
+                Some(Atom::Star) => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                Some(Atom::Any) => true,
+                Some(Atom::Byte(expected)) => *expected == byte,
+                Some(Atom::Set(set)) => self.sets[*set as usize].contains(byte),
+                Some(Atom::Never) | None => false,
+            };
+            if matched {
+                pi += 1;
+                ti += 1;
+            } else if let Some((sp, st)) = star {
+                pi = sp + 1;
+                ti = st + 1;
+                star = Some((sp, ti));
+            } else {
+                return Ok(false);
+            }
+        }
+        // Stars in a row are one atom.
+        Ok(matches!(atoms[pi..], [] | [Atom::Star]))
+    }
+}
+
+/// Returns `false` if `pattern` uses bracket features that [Glob] does not
+/// support. `FetchPatch::parse` uses this to fail closed.
+fn is_supported_glob(pattern: &[u8]) -> bool {
+    !pattern.contains(&b'[') || Glob::new(pattern).supported
+}
+
+/// Where an item of a bracket expression started, such as a byte or a range.
+///
+/// What follows an item does not depend on the expression, and the glob goes on
+/// after the end of a closed one. So an expression that comes to an item of an
+/// earlier one is not closed either, and no part has to be read twice.
+#[derive(Default)]
+struct Items {
+    seen: Vec<bool>,
+    #[cfg(test)]
+    count: usize,
+}
+
+impl Items {
+    /// Whether an item started at the index `i` of `pattern` before.
+    fn seen(&mut self, pattern: &[u8], i: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.count += 1;
+        }
+        self.seen.resize(pattern.len(), false);
+        std::mem::replace(&mut self.seen[i], true)
+    }
+}
+
+/// Reads the bracket expressions of a pattern, from its start to its end. Where
+/// one is not closed, its `[` is a literal and the next one may start right after
+/// it.
+struct Brackets<'a> {
+    pattern: &'a [u8],
+    /// Where `:]`, `.]` and `=]` are, in this order.
+    ends: [Vec<usize>; 3],
+    items: Items,
+}
+
+impl<'a> Brackets<'a> {
+    fn new(pattern: &'a [u8]) -> Self {
+        let mut ends = [const { Vec::new() }; 3];
+        if pattern.contains(&b'[') {
+            for (i, pair) in pattern.windows(2).enumerate() {
+                if pair[1] == b']'
+                    && let Some(kind) = element_kind(pair[0])
+                {
+                    ends[kind].push(i);
+                }
+            }
+        }
+        Self {
+            pattern,
+            ends,
+            items: Items::default(),
+        }
+    }
+
+    /// The set of bytes that the expression starting with the `[` at `start`
+    /// stands for, or `None` if it uses unsupported features, and the index
+    /// after it. Returns `None` for an expression that is not closed.
+    fn parse(&mut self, start: usize) -> Option<(Option<ByteSet>, usize)> {
+        let pattern = self.pattern;
+        let mut i = start + 1;
+        let negated = matches!(pattern.get(i), Some(b'!' | b'^'));
+        if negated {
+            i += 1;
+        }
+        let first = i;
+        let mut set = ByteSet::default();
+        let mut supported = true;
+        loop {
+            let byte = *pattern.get(i)?;
+            if i > first {
+                if byte == b']' {
+                    if negated {
+                        set.0 = set.0.map(|bits| !bits);
+                    }
+                    return Some((supported.then_some(set), i + 1));
+                }
+                if self.items.seen(pattern, i) {
+                    return None;
+                }
+            }
+
+            if let Some((name, after)) = self.element(i) {
+                supported &= byte_class(name).is_some_and(|class| {
+                    (0..=0x7f).filter(class).for_each(|byte| set.insert(byte));
+                    true
+                });
                 i = after;
+                if self.is_range(i) {
+                    supported = false;
+                    i = match self.element(i + 1) {
+                        Some((_, after)) => after,
+                        None => self.literal(i + 1)?.1,
+                    };
+                }
                 continue;
             }
-            let hi = if pattern[i] == b'\\' {
-                if i + 1 < pattern.len() {
-                    i += 1;
-                    let b = pattern[i];
-                    i += 1;
-                    b
-                } else {
-                    return BracketMatch::Unclosed;
-                }
+
+            let (low, after) = self.literal(i)?;
+            i = after;
+            if !self.is_range(i) {
+                set.insert(low);
+            } else if let Some((_, after)) = self.element(i + 1) {
+                supported = false;
+                i = after;
             } else {
-                let b = pattern[i];
-                i += 1;
-                b
-            };
-            if lo <= ch && ch <= hi {
-                matched = true;
+                let (high, after) = self.literal(i + 1)?;
+                set.insert_range(low, high);
+                i = after;
             }
-        } else if lo == ch {
-            matched = true;
         }
     }
-    BracketMatch::Unclosed
+
+    /// Whether a `-` at `i` makes a range of what is before and after it.
+    fn is_range(&self, i: usize) -> bool {
+        self.pattern.get(i) == Some(&b'-')
+            && self.pattern.get(i + 1).is_some_and(|&next| next != b']')
+    }
+
+    /// The byte at `i`, which may be escaped, and the index after it.
+    fn literal(&self, i: usize) -> Option<(u8, usize)> {
+        match *self.pattern.get(i)? {
+            b'\\' => Some((*self.pattern.get(i + 1)?, i + 2)),
+            byte => Some((byte, i + 1)),
+        }
+    }
+
+    /// If a POSIX bracket element (`[:...:]`, `[....]`, or `[=...=]`) starts at
+    /// `i`, what is inside of the brackets without the last delimiter, and the
+    /// index after it.
+    fn element(&self, i: usize) -> Option<(&'a [u8], usize)> {
+        if self.pattern.get(i) != Some(&b'[') {
+            return None;
+        }
+        let ends = &self.ends[element_kind(*self.pattern.get(i + 1)?)?];
+        let end = *ends.get(ends.partition_point(|&end| end < i + 2))?;
+        Some((&self.pattern[i + 1..end], end + 2))
+    }
+}
+
+/// The index in [Brackets::ends] of the elements with this delimiter.
+fn element_kind(delimiter: u8) -> Option<usize> {
+    b":.=".iter().position(|&known| known == delimiter)
+}
+
+/// One of the 12 POSIX C-locale (ASCII) character classes, with the `:` before
+/// its name.
+fn byte_class(name: &[u8]) -> Option<fn(&u8) -> bool> {
+    Some(match name {
+        b":alnum" => u8::is_ascii_alphanumeric,
+        b":alpha" => u8::is_ascii_alphabetic,
+        b":blank" => |byte| matches!(byte, b' ' | b'\t'),
+        b":cntrl" => u8::is_ascii_control,
+        b":digit" => u8::is_ascii_digit,
+        b":graph" => u8::is_ascii_graphic,
+        b":lower" => u8::is_ascii_lowercase,
+        b":print" => |byte| byte.is_ascii_graphic() || *byte == b' ',
+        b":punct" => u8::is_ascii_punctuation,
+        b":space" => |byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'),
+        b":upper" => u8::is_ascii_uppercase,
+        b":xdigit" => u8::is_ascii_hexdigit,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -1442,13 +1490,13 @@ mod tests {
         assert!(
             !patch
                 .normalize(&raw)
-                .is_err_and(|e| e.contains("more than"))
+                .is_err_and(|e| e.to_string().contains("more than"))
         );
         // The last line counts with or without a line feed.
         for last in *b"\nx" {
             raw.push(last);
             assert_eq!(
-                patch.normalize(&raw).unwrap_err(),
+                patch.normalize(&raw).unwrap_err().to_string(),
                 "fetched patch has more than 4194304 lines"
             );
             raw.pop();
@@ -1470,7 +1518,7 @@ mod tests {
         };
         assert!(normalize(1 << 10).is_ok());
         assert_eq!(
-            normalize(1 << 20).unwrap_err(),
+            normalize(1 << 20).unwrap_err().to_string(),
             "normalized patch exceeds 64 MiB"
         );
     }
@@ -1569,6 +1617,11 @@ index 3333333..4444444 100644
         }
     }
 
+    fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+        let glob = Glob::new(pattern);
+        glob.matches(text, &mut Steps(1 << 20)).unwrap()
+    }
+
     #[test]
     fn glob_match_supports_brackets_and_escapes() {
         // Basic character classes and ranges
@@ -1610,6 +1663,95 @@ index 3333333..4444444 100644
         // Interaction with `*` backtracking
         assert!(glob_match(b"*[a-z].rs", b"dir/123/foo.rs"));
         assert!(!glob_match(b"*[a-z].rs", b"dir/123/9.rs"));
+    }
+
+    /// Pseudorandom indices below `below`, the same ones in each run.
+    fn indices() -> impl FnMut(usize) -> usize {
+        let mut state: u64 = 1;
+        move |below| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as usize % below
+        }
+    }
+
+    #[test]
+    fn matches_like_a_simple_matcher() {
+        fn simple(glob: &Glob, atoms: &[Atom], text: &[u8]) -> bool {
+            let Some((atom, atoms)) = atoms.split_first() else {
+                return text.is_empty();
+            };
+            let one = |matches: &dyn Fn(u8) -> bool| {
+                text.split_first()
+                    .is_some_and(|(byte, rest)| matches(*byte) && simple(glob, atoms, rest))
+            };
+            match atom {
+                Atom::Star => (0..=text.len()).any(|n| simple(glob, atoms, &text[n..])),
+                Atom::Any => one(&|_| true),
+                Atom::Byte(expected) => one(&|byte| byte == *expected),
+                Atom::Set(set) => one(&|byte| glob.sets[*set as usize].contains(byte)),
+                Atom::Never => false,
+            }
+        }
+        let mut index = indices();
+        let mut found = [0; 2];
+        for _ in 0..20_000 {
+            let mut word = |parts: &[&str], most| -> String {
+                (0..index(most))
+                    .map(|_| parts[index(parts.len())])
+                    .collect()
+            };
+            let pattern = word(&["*", "*", "?", "a", "b", "[ab]", "[!a]", "/"], 8);
+            let text = word(&["a", "b", "c", "/"], 9);
+            let glob = Glob::new(pattern.as_bytes());
+            let expected = simple(&glob, &glob.atoms, text.as_bytes());
+            assert_eq!(glob_match(pattern.as_bytes(), text.as_bytes()), expected);
+            found[usize::from(expected)] += 1;
+        }
+        assert!(found.iter().all(|&n| n > 1_000), "{found:?}");
+    }
+
+    #[test]
+    fn no_part_of_a_glob_is_read_twice() {
+        let mut index = indices();
+        for _ in 0..2_000 {
+            let bytes = b"[[[]:.!-\\a*";
+            let pattern: Vec<u8> = (0..60).map(|_| bytes[index(bytes.len())]).collect();
+            let mut brackets = Brackets::new(&pattern);
+            let mut i = 0;
+            while i < pattern.len() {
+                i = match pattern[i] {
+                    b'[' => brackets.parse(i).map_or(i + 1, |(_, next)| next),
+                    _ => i + 1,
+                };
+            }
+            // Once for the item, and once more for each expression that ends there.
+            let count = pattern.len() + pattern.iter().filter(|&&b| b == b'[').count();
+            assert!(brackets.items.count <= count, "{}", pattern.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn counts_comparisons_and_prefixes_of_all_files() {
+        let raw = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n".repeat(10);
+        let patch = |prefix: usize, excludes: &[&str]| FetchPatch {
+            extra_prefix: (prefix > 0).then(|| "p".repeat(prefix)),
+            excludes: excludes.iter().map(|&glob| glob.to_owned()).collect(),
+            ..FetchPatch::default()
+        };
+        // 20 paths with the prefix. Ten names of one byte with two globs, which
+        // take one step for the call and one for the byte.
+        for (patch, steps) in [(patch(50, &[]), 1_000), (patch(0, &["x", "y"]), 40)] {
+            let normalize = |steps| patch.normalize_within(raw.as_bytes(), &mut Steps(steps));
+            assert!(normalize(steps).is_ok());
+            let error = normalize(steps - 1).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        let relative = FetchPatch {
+            relative: Some("dir".into()),
+            ..FetchPatch::default()
+        };
+        let error = relative.normalize_within(raw.as_bytes(), &mut Steps(5));
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

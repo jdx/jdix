@@ -154,9 +154,9 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | Verb | Does | Shim equivalent |
 |---|---|---|
 | `jdix dev [ref] [-- cmd...]`, alias `develop` | Interactive dev shell on the live checkout with `$SHELL`, or `--bash` for stdenv's phase functions. Runs the `shellHook` once a `hook` grant covers it. With `-- cmd`, runs the command in that environment. | `develop` |
-| `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`. | `shell -c`, `develop -c` |
+| `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`, and without an approved hook leaves out code-bearing variables that have no `env:<VAR>` grant. | `shell -c`, `develop -c` |
 | `jdix run [ref] [-- args...]` | Runs a flake app, or a package's `mainProgram`. | `run` |
-| `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`. | `print-dev-env` |
+| `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`, and leaves out code-bearing variables as `jdix x` does, in every format. | `print-dev-env` |
 | `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). | `build --print-out-paths --no-link` |
 | `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
 | `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |
@@ -413,6 +413,17 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
   holding the same derivation. Upstream printed `multi`, not `multi-dev`, and so does jdix.
 - stderr: the progress lines above. `--dry-run` prints only the `will be built` and
   `will be fetched` blocks.
+- Several installables evaluate concurrently, one evaluator each. Another evaluation
+  starts only while the available memory covers 2 GiB for itself and for each one that
+  is running or whose result still waits for its turn, and at most one runs per CPU.
+  Warnings, trust questions, errors and results come in the order of the installables,
+  as if they ran one by one. Each installable is built before the next one starts to
+  build, and no evaluation runs during a build. After a failure without `--keep-going`,
+  jdix waits for the evaluations already running before it exits. It may by then have
+  fetched the sources of later installables. A flake that changes while the command runs
+  may be used as it was at the start. A source that fails verification early is reported
+  on its turn, not fetched again. If an evaluation fails while one of the flake's inputs
+  could not be had, jdix opens the flake and evaluates it again on its turn.
 - Exit: 0, or 1 on any failure.
 
 Mapping, all inside `jdix-flake` (jdix only formats the result):
@@ -520,8 +531,14 @@ contract in phase 1.
      command restores the caller's `extglob` setting before any definition runs. A
      function is written `name ()` followed by its body, or `function name ()` for a name
      Bash reserves (such as `then`); a name Bash could not define is refused;
-  7. `eval "${shellHook:-}"`, only when a hook is to run. Without one, `shellHook` stays
-     unset and the script ends with the functions, so nothing runs after they exist.
+  7. `eval "${shellHook:-}"`. The scripts of `jdix env`, `jdix x` and `jdix dev` have this
+     line only when a hook is to run. Without one, `shellHook` stays unset, and the group in
+     step 6 keeps the functions from being exported: it turns `set -a` off and removes the
+     caller's functions of the same names first, and turns `set -a` back on last if it was
+     on, without calling any function. A function named `builtin` is left out.
+     If the caller has a `builtin` function of their own and `set -a` on, only POSIX mode can
+     do that safely. Leaving it turns `inherit_errexit` on, and in a script turns
+     `expand_aliases` off.
 - Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
   `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
 - Every occurrence of the shell's own output path in a value or function body is replaced
