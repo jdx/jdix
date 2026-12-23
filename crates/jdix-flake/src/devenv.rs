@@ -203,34 +203,23 @@ impl Captured {
         if let Some(functions) = self.env["bashFunctions"].as_object()
             && !functions.is_empty()
         {
-            // A redefined function stays exported, which would hand the
-            // captured one to every Bash started from here.
+            // Setup may have parsed its functions with `extglob`, which
+            // only adds syntax. Parse them all as one group with it on.
+            // The group puts the caller's setting back before it defines
+            // any of them, so no function can stand in for `shopt`.
+            out += "if builtin shopt -q extglob; then nix_saved_extglob=1; else nix_saved_extglob=; builtin shopt -s extglob; fi\n";
+            out += "{\n[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
+            // Without the hook, no captured function may reach the Bash
+            // processes started from here. Bash exports a function that
+            // replaces an exported one, and any defined under `set -a`.
             if !hook {
+                out += "case $- in *a*) builtin set +a; nix_saved_allexport=1 ;; *) nix_saved_allexport= ;; esac\n";
                 out += "builtin unset -f --";
                 for name in functions.keys() {
                     out += &format!(" {}", quote(name));
                 }
                 out += "\n";
             }
-            // Setup may have parsed its functions with `extglob`, which
-            // only adds syntax. Parse them all as one group with it on.
-            // The group puts the caller's setting back before it defines
-            // any of them, so no function can stand in for `shopt`.
-            out += "if builtin shopt -q extglob; then nix_saved_extglob=1; else nix_saved_extglob=; builtin shopt -s extglob; fi\n";
-            // Under `set -a` new functions are exported too. Without the
-            // hook the group is a function, so that Bash itself puts `-a`
-            // back when it returns: a command after the definitions could
-            // be one of them. Bash before 4.4 has no `local -`, so there
-            // `-a` stays off rather than export package code.
-            if !hook {
-                out += "nix_define_functions ()\n";
-            }
-            out += "{\n";
-            if !hook {
-                out += "builtin unset -f nix_define_functions\n";
-                out += "[[ $- != *a* ]] || { builtin local - 2>/dev/null || builtin true; builtin set +a; }\n";
-            }
-            out += "[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
             for (name, body) in functions {
                 // `then ()` is not Bash, but `function then ()` is.
                 let keyword = if bare_function_name(name) {
@@ -241,10 +230,19 @@ impl Captured {
                 let body = self.local_code(cwd, body.as_str().unwrap_or_default());
                 out += &format!("{keyword}{name} ()\n{{\n{body}}}\n");
             }
-            out += "}\n";
-            if !hook {
-                out += "nix_define_functions\n";
+            // This runs after the definitions, so it must not be one of
+            // them. If they replace every form, `-a` stays off.
+            let allexport = [
+                ("builtin", "builtin set -a"),
+                ("set", "set -a"),
+                ("command", "command set -a"),
+            ]
+            .into_iter()
+            .find(|(first, _)| !functions.contains_key(*first));
+            if !hook && let Some((_, command)) = allexport {
+                out += &format!("[[ -z $nix_saved_allexport ]] || {command}\n");
             }
+            out += "}\n";
         }
         if hook {
             out += "eval \"${shellHook:-}\"\n";
@@ -1277,6 +1275,39 @@ eval \"${shellHook:-}\"
         );
         let Some(_) = bash(&check) else { return };
         assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+    }
+
+    /// Whatever the captured functions are called, none of them runs or is
+    /// exported, and the caller's shell keeps its options and functions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hook_free_functions_are_not_exported_and_none_runs() {
+        for (names, restored) in [
+            (&["greet"][..], true),
+            (&["greet", "builtin"], true),
+            (&["greet", "builtin", "set"], true),
+            (&["greet", "builtin", "set", "command"], false),
+        ] {
+            let mut shell = captured();
+            shell.env["bashFunctions"] = names
+                .iter()
+                .map(|name| ((*name).to_owned(), json!(" \n    echo PACKAGE-RAN\n")))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            let script = shell.script_with(Path::new("/work"), false);
+            // Run at the deepest level `FUNCNEST` allows, with a trap that
+            // would run a captured function if anything returned.
+            let check = format!(
+                "apply() {{\neval {}\ncase $- in *a*) on=true ;; *) on=false ;; esac\n\
+                 [[ $on == {restored} ]] || exit 3\n\
+                 /usr/bin/env | /bin/grep -q BASH_FUNC_ && exit 4\nexit 0\n}}\n\
+                 greet() {{ :; }}; export -f greet\n\
+                 trap greet RETURN; FUNCNEST=1; set -aeT\napply\n",
+                quote(&script)
+            );
+            let Some(output) = bash(&check) else { return };
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{names:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]

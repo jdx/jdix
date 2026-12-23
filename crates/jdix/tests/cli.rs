@@ -2901,8 +2901,7 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
 
     // `set -a` exports new functions. The caller's setting stays on.
     let script = "set -ae; eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
-         greet; [[ $- == *a* ]] || exit 3\n\
-         ! declare -F nix_define_functions || exit 4\n/usr/bin/env\n";
+         greet; [[ $- == *a* ]] || exit 3\n/usr/bin/env\n";
     let out = fx
         .command("bash")
         .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
