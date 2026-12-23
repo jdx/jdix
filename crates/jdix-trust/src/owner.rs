@@ -2,6 +2,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 /// Why a project must not be trusted without asking; see [check_owner].
@@ -115,7 +116,14 @@ enum Node {
 
 /// What the check needs from the system.
 trait Look {
-    fn node(&self, path: &Path) -> std::io::Result<Node>;
+    fn node(&self, path: &Path) -> io::Result<Node> {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => Ok(Node::Link(path.read_link()?)),
+            Ok(_) => Ok(Node::Other),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Node::Absent),
+            Err(err) => Err(err),
+        }
+    }
     /// Whether the file or directory itself, not what a link points at, is one
     /// that only the user can change.
     fn own(&self, path: &Path, place: Place) -> Checked;
@@ -233,8 +241,7 @@ fn names(path: &Path) -> VecDeque<OsString> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sys {
-    use super::{Checked, Look, Node, NotOwned, Place, Why};
-    use std::io;
+    use super::{Checked, Look, NotOwned, Place, Why};
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
@@ -277,15 +284,6 @@ mod sys {
     }
 
     impl Look for Accounts {
-        fn node(&self, path: &Path) -> io::Result<Node> {
-            match path.symlink_metadata() {
-                Ok(meta) if meta.is_symlink() => Ok(Node::Link(path.read_link()?)),
-                Ok(_) => Ok(Node::Other),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Node::Absent),
-                Err(err) => Err(err),
-            }
-        }
-
         fn own(&self, path: &Path, place: Place) -> Checked {
             let meta = path
                 .symlink_metadata()
@@ -334,8 +332,7 @@ mod sys {
 
 #[cfg(target_os = "windows")]
 mod sys {
-    use super::{Checked, Look, Node, NotOwned, Place, Why};
-    use std::io;
+    use super::{Checked, Look, NotOwned, Place, Why};
     use std::path::Path;
 
     pub(super) struct Accounts;
@@ -347,15 +344,6 @@ mod sys {
     }
 
     impl Look for Accounts {
-        fn node(&self, path: &Path) -> io::Result<Node> {
-            match path.symlink_metadata() {
-                // [Look::own] refuses one that is a link.
-                Ok(_) => Ok(Node::Other),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Node::Absent),
-                Err(err) => Err(err),
-            }
-        }
-
         fn own(&self, path: &Path, _: Place) -> Checked {
             crate::store::sys::own(path).map_err(|err| {
                 let why = match &err {

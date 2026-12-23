@@ -104,6 +104,11 @@ fn every_file_and_directory_must_be_the_users() {
             mode(&path, before);
         }
     }
+    // Being sticky helps on the way to a target, but not in the project, where
+    // others could add a file that the tool reads.
+    let sub = p.root.join("sub");
+    let sticky = p.check_with(&[(&sub, (p.me.uid, 0, 0o041_777))]);
+    assert_eq!(sticky.unwrap_err().why, Why::Writable);
     // Root's files are another account's.
     let flake = p.root.join("sub/flake.nix");
     if p.me.uid != 0 {
