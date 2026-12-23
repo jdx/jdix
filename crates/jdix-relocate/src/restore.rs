@@ -50,6 +50,8 @@ pub struct Restored {
 ///
 /// A changed PHP archive has its checksums, and a signature that matched,
 /// recorded again as [crate::relocate_store] does, or is refused.
+/// The checksum of the V8 startup snapshot in a changed Node.js program is
+/// recorded again too.
 ///
 /// The result is what a builder that saw `/nix/store` would have written,
 /// unless it computed something from the path that the bytes no longer
@@ -240,6 +242,7 @@ fn restore_node(
                 let result = rewriter.stream(&mut reader, &mut writer).map_err(context)?;
                 if result.0 {
                     restore_phar(&mut reader, &mut writer, rewriter).map_err(context)?;
+                    restore_snapshots(&reader, &writer).map_err(context)?;
                 }
                 writer.set_permissions(Permissions::from_mode(if executable {
                     0o755
@@ -313,6 +316,32 @@ fn restore_phar(reader: &mut File, writer: &mut File, rewriter: &Rewriter<'_>) -
     }
     writer.rewind()?;
     writer.write_all(&bytes)
+}
+
+/// Record the checksums of the V8 startup snapshots in a program that
+/// [Rewriter::stream] changed again, as relocation does, so it still starts.
+/// As there, a program over the file limit keeps the old ones.
+fn restore_snapshots(reader: &File, writer: &File) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let len = reader.metadata()?.len();
+    let mut head = [0; 8];
+    if len < head.len() as u64 || len > crate::tree::input_limit() {
+        return Ok(());
+    }
+    reader.read_exact_at(&mut head, 0)?;
+    if !binary::is_program(&head) {
+        return Ok(());
+    }
+    let mut bytes = vec![0; len as usize];
+    reader.read_exact_at(&mut bytes, 0)?;
+    // Every length is the same, so each snapshot is where it was.
+    for snapshot in binary::snapshot::find(&bytes) {
+        let mut restored = vec![0; snapshot.len()];
+        writer.read_exact_at(&mut restored, snapshot.start as u64)?;
+        binary::snapshot::record(&mut restored);
+        writer.write_all_at(&restored, snapshot.start as u64)?;
+    }
+    Ok(())
 }
 
 // On macOS sync_all requests F_FULLFSYNC, a flush of the whole device

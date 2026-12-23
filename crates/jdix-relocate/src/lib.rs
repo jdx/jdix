@@ -312,6 +312,8 @@ impl Report {
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
+/// The V8 startup snapshot of Node.js 18, 19 or 20 in an ELF or Mach-O program
+/// has its checksum recorded again if it matched before.
 /// In static archives only references in object string literals can change:
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
 /// and arm64 ELF relocatable objects, and the strings in the data of units

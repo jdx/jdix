@@ -6,6 +6,7 @@ mod jimage;
 mod ocaml;
 pub(crate) mod phar;
 pub(crate) mod python;
+pub(crate) mod snapshot;
 mod split;
 mod zipapp;
 pub(crate) mod zsh;
@@ -39,7 +40,8 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// file that is also one is refused if anything changed, whatever its
 /// leading bytes made of it. The kind comes from the original bytes, which
 /// a rewrite could make look like an archive. Only a script before a ZIP is
-/// outside its checksums ([zipapp::script]).
+/// outside its checksums ([zipapp::script]). The checksum of a V8 startup
+/// snapshot in a program is recorded again.
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
@@ -58,11 +60,21 @@ pub(crate) fn rewrite_file(
             ..Rewritten::changed(changed)
         });
     }
+    let snapshots = if is_program(bytes) && paths::next_reference(bytes, 0).is_some() {
+        snapshot::find(bytes)
+    } else {
+        Vec::new()
+    };
     let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
     } else {
         relocate(bytes, paths, report)?
     };
+    if rewritten.changed {
+        for snapshot in snapshots {
+            snapshot::record(&mut bytes[snapshot]);
+        }
+    }
     if checked_python_bytecode(bytes)
         && let Some(source) = python_source()?
         && python_source_hash(bytes, &source, paths)?
@@ -74,6 +86,12 @@ pub(crate) fn rewrite_file(
         return Err(stale_archive(kind));
     }
     Ok(rewritten)
+}
+
+/// Whether a file starts like an ELF or Mach-O image, which can hold a V8
+/// startup snapshot.
+pub(crate) fn is_program(head: &[u8]) -> bool {
+    head.starts_with(b"\x7fELF") || is_macho(head)
 }
 
 /// What a rewrite did to a file.
