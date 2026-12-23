@@ -580,9 +580,9 @@ impl<'a> Sparse<'a> {
 }
 
 /// A response whose bytes count towards the downloads that are `left`.
-struct Counted<'a, R> {
-    response: R,
-    left: &'a Cell<u64>,
+pub(super) struct Counted<'a, R> {
+    pub(super) response: R,
+    pub(super) left: &'a Cell<u64>,
 }
 
 impl<R: Read> Read for Counted<'_, R> {

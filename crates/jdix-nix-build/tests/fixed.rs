@@ -2653,8 +2653,17 @@ fi
         )
     };
 
+    let patch = |urls: &[&str], hash| {
+        let (mut doc, path) = hello(urls, hash);
+        doc["derivations"][HELLO_DRV]["structuredAttrs"]["nativeBuildInputs"] = json!([
+            "/nix/store/11111111111111111111111111111111-curl-8.23.0-dev",
+            "/nix/store/00000000000000000000000000000000-patchutils-0.3.3",
+        ]);
+        (doc, path)
+    };
+
     // 1. Plain fetchpatch normalizes and sorts the unified diff.
-    let (mut doc, path) = hello(
+    let (mut doc, path) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_all)),
     );
@@ -2674,7 +2683,7 @@ fi
     assert_eq!(fs::read(&output.object.path).unwrap(), normalized_all);
 
     // 2. fetchpatch with `includes` filters by -p1 path.
-    let (mut doc, path) = hello(
+    let (mut doc, path) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_only_z)),
     );
@@ -2695,7 +2704,7 @@ fi
     assert_eq!(fs::read(&output.object.path).unwrap(), normalized_only_z);
 
     // 3. Mismatched hash fails closed and cleans up the build directory.
-    let (mut doc, _) = hello(
+    let (mut doc, _) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(b"wrong")),
     );
@@ -2716,7 +2725,7 @@ fi
     assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
 
     // 4. Trailing custom postFetch commands remain unsupported.
-    let (mut doc, _) = hello(
+    let (mut doc, _) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_all)),
     );
@@ -2749,7 +2758,7 @@ fi
         ("-i src/z.txt", normalized_only_z.as_slice()),
         ("-i 'src/z.txt'", normalized_only_z.as_slice()),
     ] {
-        let (mut doc, path) = hello(
+        let (mut doc, path) = patch(
             &["https://example.invalid/fix.patch"],
             FixedHash::Flat(sha256(expected)),
         );
@@ -2771,7 +2780,7 @@ fi
     }
 
     // Trailing commands on the nixpkgs variant remain rejected.
-    let (mut doc, _) = hello(
+    let (mut doc, _) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_all)),
     );
@@ -2790,6 +2799,74 @@ fi
         matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
         "{error}"
     );
+
+    // 6. fetchpatch2 has the same script but another patchutils, which keeps
+    // Git headers. Without a known patchutils nothing is downloaded.
+    let with_headers = b"\
+diff --git a/src/z.txt b/src/z.txt
+index 1111111..2222222 100644
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@
+ keep
+-old_z
++new_z
+";
+    let run = |tools: Value, env: bool| {
+        const URL: &str = "https://example.invalid/fix.patch";
+        let hash = sha256(with_headers);
+        let script = post_fetch("-i 'src/z.txt'", "");
+        let (doc, path) = if env {
+            let tools = tools.as_array().unwrap();
+            let tools: Vec<_> = tools.iter().map(|tool| tool.as_str().unwrap()).collect();
+            unstructured(
+                &[
+                    ("urls", URL),
+                    ("nativeBuildInputs", &tools.join(" ")),
+                    ("postFetch", &script),
+                ],
+                FixedHash::Flat(hash),
+            )
+        } else {
+            let (mut doc, path) = hello(&[URL], FixedHash::Flat(hash));
+            let attrs = &mut doc["derivations"][HELLO_DRV]["structuredAttrs"];
+            attrs["postFetch"] = json!(script);
+            attrs["nativeBuildInputs"] = tools;
+            (doc, path)
+        };
+        let s = scratch();
+        let server = Server::new(&[(URL, raw_patch)]);
+        let result = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+            .map(|mut outputs| {
+                let output = outputs.remove("out").unwrap();
+                assert_eq!(output.object.store_path, path);
+                fs::read(&output.object.path).unwrap()
+            });
+        (result, server.requests().len())
+    };
+    let patchutils = |version: &str| {
+        json!([
+            "/nix/store/11111111111111111111111111111111-curl-8.23.0-dev",
+            format!("/nix/store/00000000000000000000000000000000-patchutils-{version}"),
+        ])
+    };
+    for env in [false, true] {
+        let (result, requests) = run(patchutils("0.4.2"), env);
+        assert_eq!((result.unwrap(), requests), (with_headers.to_vec(), 1));
+        for tools in [json!([]), patchutils("0.4.3")] {
+            let (result, requests) = run(tools, env);
+            assert!(
+                matches!(&result, Err(BuildError::Unsupported(m)) if m.contains("postFetch")),
+                "{result:?}"
+            );
+            assert_eq!(requests, 0);
+        }
+    }
 }
 
 /// How the writer of a ZIP archive stores the checksum and sizes of an entry.

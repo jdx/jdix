@@ -204,6 +204,11 @@ impl GoModule {
         Ok(pins)
     }
 
+    /// A hash as `go.sum` has it.
+    pub(in crate::derivation::fixed) fn sum(hash: &[u8; 32]) -> String {
+        format!("h1:{}", BASE64_STANDARD.encode(hash))
+    }
+
     /// Go's h1 of a `go.mod` file.
     pub(in crate::derivation::fixed) fn file_hash(contents: &[u8]) -> [u8; 32] {
         let mut hash = Sha256::new();

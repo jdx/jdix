@@ -4,6 +4,7 @@ use super::super::go_proxy::MAX_MOD_BYTES;
 use super::super::tar::invalid;
 use super::Stop;
 use super::budget::{Budget, OPEN, STEP};
+use super::embed::join;
 use super::walk::{self, Place};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -49,13 +50,31 @@ impl Tree {
         }
     }
 
-    /// Whether the directory `path` is the root of another module.
+    /// The kind of what the link `path` leads to, or `None` if that does not
+    /// exist.
+    pub(super) fn target(&self, path: &str) -> Result<Option<Kind>, Stop> {
+        let place = match self {
+            Self::Directory(tree) => tree.find(path)?,
+            // An archive has no links in it.
+            Self::Archive(_) => None,
+        };
+        Ok(place.map(|place| match place {
+            Place::Directory(..) => Kind::Directory,
+            Place::Entry(_, _, kind) => kind,
+        }))
+    }
+
+    /// Whether the directory `path` is the root of another module. Go does not
+    /// see a link to nothing.
     pub(super) fn is_module(&self, path: &str) -> Result<bool, Stop> {
         let kind = match self {
             Self::Directory(tree) => {
                 tree.budget.look_up()?;
                 let place = tree.find(path)?;
-                place.map_or(Ok(None), |place| place.kind("go.mod"))?
+                match place.map_or(Ok(None), |place| place.kind("go.mod"))? {
+                    Some(Kind::Link) => self.target(&join(path, "go.mod"))?,
+                    kind => kind,
+                }
             }
             // An archive has no other modules in it.
             Self::Archive(_) => None,
@@ -254,20 +273,6 @@ impl Section {
             at: 0,
         }
     }
-
-    /// The size of the list of files in the ZIP archive that this is, as its last
-    /// record says. `unzip::open` refuses the archive before it reads the list
-    /// if that is wrong.
-    pub(super) fn list_size(&self) -> io::Result<u64> {
-        const END: u64 = 22;
-        let mut end = [0; END as usize];
-        let Some(at) = self.len.checked_sub(END) else {
-            return Ok(0);
-        };
-        self.file.read_exact_at(&mut end, self.start + at)?;
-        let size = [end[12], end[13], end[14], end[15]];
-        Ok(u32::from_le_bytes(size).into())
-    }
 }
 
 impl Read for Section {
@@ -399,25 +404,43 @@ mod tests {
         assert!(new("none").unwrap().is_none());
     }
 
-    /// Anything but a directory with the name `go.mod` makes one.
+    /// Anything but a directory with the name `go.mod` makes one, also through a
+    /// link.
     #[test]
     fn finds_the_root_of_a_module() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
-        for name in ["file", "link", "none", "dir/go.mod"] {
+        for name in ["file", "none", "dir/go.mod"] {
             fs::create_dir_all(path(name)).unwrap();
         }
         fs::write(path("file/go.mod"), "").unwrap();
-        std::os::unix::fs::symlink("nothing", path("link/go.mod")).unwrap();
+        for (name, target) in [
+            ("broken", "nothing"),
+            ("loop", "go.mod"),
+            ("link", "../file/go.mod"),
+            ("link-to-dir", "../dir"),
+            ("out", "/"),
+        ] {
+            fs::create_dir(path(name)).unwrap();
+            std::os::unix::fs::symlink(target, path(name).join("go.mod")).unwrap();
+        }
         let budget = Rc::new(Budget::new());
         let tree = Directory::new(dir.path(), "", &budget).unwrap().unwrap();
         let tree = Tree::Directory(tree);
-        for (name, expected) in [("file", true), ("link", true), ("none", false)] {
+        for (name, expected) in [
+            ("file", true),
+            ("link", true),
+            ("link-to-dir", false),
+            ("broken", false),
+            ("loop", false),
+            ("none", false),
+        ] {
             assert_eq!(tree.is_module(name).unwrap(), expected, "{name}");
         }
         for name in ["dir", "nothing", "file/go.mod"] {
             assert!(!tree.is_module(name).unwrap(), "{name}");
         }
+        assert!(tree.is_module("out").is_err());
         // The path, its only name and `go.mod`.
         let before = budget.left().1;
         tree.is_module("file").unwrap();
