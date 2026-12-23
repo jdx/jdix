@@ -78,6 +78,21 @@ struct Private {
     modules: Vec<Module>,
 }
 
+impl Private {
+    /// The names, for a list.
+    fn names(&self) -> String {
+        let mut text = format!(
+            "  {} that the build does not seem to need, and that {} keeps private:",
+            self.modules.len(),
+            self.setting
+        );
+        for module in &self.modules {
+            let _ = write!(text, "\n    {}", name(module));
+        }
+        text
+    }
+}
+
 /// What a build needs from the public Go proxy.
 #[derive(Default)]
 struct Needs {
@@ -232,15 +247,7 @@ impl Needs {
             .partition(|(path, _)| PUBLIC_HOSTS.contains(&host(path)));
         let mut text = String::new();
         if !private.modules.is_empty() {
-            let _ = writeln!(
-                text,
-                "  {} that the build does not seem to need, and that {} keeps private:",
-                private.modules.len(),
-                private.setting
-            );
-            for module in &private.modules {
-                let _ = writeln!(text, "    {}", name(module));
-            }
+            let _ = writeln!(text, "{}", private.names());
             let _ = writeln!(
                 text,
                 "  If you say yes, the proxy may learn these names too."
@@ -418,27 +425,41 @@ fn pairs<'a>(modules: impl IntoIterator<Item = &'a Module>) -> Vec<(&'a str, &'a
 /// that is only listed is no reason to stop, and has to be named to who decides.
 fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<Private> {
     let settings = settings()?;
-    let check = || {
-        let ungranted = needs.ungranted();
-        let mut private = settings.private_modules(pairs(ungranted.iter().copied()))?;
-        private.retain(|module| !needs.requires(&owned_module(*module)));
-        let mut others = pairs(ungranted.iter().copied());
-        others.retain(|module| !private.contains(module));
-        settings.check(others)?;
-        settings.check_proxy(ungranted.len())?;
-        Ok(Private {
-            setting: settings.private_setting(),
-            modules: private.into_iter().map(owned_module).collect(),
-        })
-    };
-    check().map_err(|refusal: GoRefusal| {
+    let refused = |refusal: GoRefusal, more: &str| {
         Error::msg(visible(&format!(
-            "{}. {} {}",
+            "{}. {} {}{more}",
             refusal.reason(),
             sent(earlier),
             refusal.advice()
         )))
-    })
+    };
+    let ungranted = needs.ungranted();
+    let private = settings
+        .private_modules(pairs(ungranted.iter().copied()))
+        .map_err(|refusal| refused(refusal, ""))?;
+    let (needed, listed): (Vec<_>, Vec<_>) = private
+        .into_iter()
+        .partition(|module| needs.requires(&owned_module(*module)));
+    settings
+        .check(needed)
+        .map_err(|refusal| refused(refusal, ""))?;
+    let private = Private {
+        setting: settings.private_setting(),
+        modules: listed.into_iter().map(owned_module).collect(),
+    };
+    // As many as the question after this counts, for a yes covers them all.
+    let count = match ungranted.is_empty() {
+        true => 0,
+        false => needs.all().len(),
+    };
+    settings.check_proxy(count).map_err(|refusal| {
+        let more = match private.modules.is_empty() {
+            true => String::new(),
+            false => format!("\nThese include:\n{}", private.names()),
+        };
+        refused(refusal, &more)
+    })?;
+    Ok(private)
 }
 
 type Ask<'a> = &'a mut dyn FnMut(&str, &str) -> Result<bool>;
@@ -1005,7 +1026,10 @@ mod tests {
         assert!(allowed(&private, Some(&mut no)).is_err());
         assert_eq!(asked, 1);
         let error = allowed(&off, Some(&mut never)).unwrap_err().to_string();
-        assert!(error.contains("may learn the module name, run"), "{error}");
+        assert!(
+            error.contains("may learn the 2 module names, run"),
+            "{error}"
+        );
         assert!(error.starts_with("GOPROXY names 'off' first"), "{error}");
 
         store
@@ -1045,9 +1069,11 @@ mod tests {
             (None, one("github.com/a/b"), one("github.com/a/b")),
             (Some(&*text), all.clone(), one("github.com/a/b")),
         ];
-        let expected = "1 that the build does not seem to need, and that GOPRIVATE keeps \
-                        private:\n    github.com/corp/secret@v1.0.0\n  If you say yes, the \
-                        proxy may learn these names too.\n";
+        let listed_only = "  1 that the build does not seem to need, and that GOPRIVATE keeps \
+                           private:\n    github.com/corp/secret@v1.0.0";
+        let expected =
+            format!("{listed_only}\n  If you say yes, the proxy may learn these names too.\n");
+        let expected = expected.as_str();
         for request in requests {
             let allowed = |settings: Settings, ask: Option<Ask>| {
                 let needs = Needs::new([request.clone()].into_iter(), &own);
@@ -1074,6 +1100,17 @@ mod tests {
                     .to_string();
                 assert!(error.contains("No module name was sent"), "{error}");
             }
+            // A yes would cover the private name too, so it counts and is named.
+            let count = Needs::new([request.clone()].into_iter(), &own).all().len();
+            assert_eq!(count, all.len());
+            let settings = || Ok(GoSettings::new("off", "github.com/corp", ""));
+            let error = allowed(&settings, None).unwrap_err().to_string();
+            let names = format!("may learn the {count} module names, run");
+            assert!(error.contains(&names), "{error}");
+            assert!(
+                error.ends_with(&format!("These include:\n{listed_only}")),
+                "{error}"
+            );
             let unreadable = || Err(Error::msg("unreadable"));
             let error = allowed(&unreadable, Some(&mut never)).unwrap_err();
             assert_eq!(error.to_string(), "unreadable");

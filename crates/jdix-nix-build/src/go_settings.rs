@@ -160,23 +160,64 @@ impl GoSettings {
         {
             return None;
         }
-        if !first.contains(['.', ':', '/', '@']) {
+        if ["off", "direct"]
+            .iter()
+            .any(|word| first.eq_ignore_ascii_case(word))
+        {
             return Some(format!("'{first}'"));
+        }
+        let kind = first.split_once(':').map_or("", |(kind, _)| kind);
+        if kind.eq_ignore_ascii_case("file") || first.starts_with('/') {
+            return Some("a local directory".into());
         }
         // A password with an unescaped comma ends only in a later entry.
         let next = rest.split("://").next().unwrap_or(rest);
-        if next.contains('@') {
-            return Some("another proxy".into());
-        }
-        let shown = redact::url(&format!("{scheme}://{place}"));
-        // A path can have a token.
-        let start = scheme.len() + "://".len();
-        let host = shown[start..].split('/').next().unwrap_or_default();
-        if host.is_empty() || host == PUBLIC {
-            return Some(shown);
-        }
-        Some(shown[..start + host.len()].to_owned())
+        // Go takes no other word than those two.
+        let is_address = first.contains(['.', ':', '/']);
+        let shown = match next.contains('@') || !is_address {
+            true => None,
+            false => shown_host(scheme, place),
+        };
+        Some(shown.unwrap_or_else(|| "another proxy".into()))
     }
+}
+
+/// The scheme, host and port of a proxy, for a message. Never a path, which can
+/// have a token. None if it is unclear where the host is.
+fn shown_host(scheme: &str, place: &str) -> Option<String> {
+    let scheme = scheme.to_ascii_lowercase();
+    if !["http", "https"].contains(&scheme.as_str()) {
+        return None;
+    }
+    let shown = redact::url(&format!("{scheme}://{place}"));
+    let rest = shown.strip_prefix(&scheme)?.strip_prefix("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    if place.contains('@') && !authority.contains('@') {
+        // This may be a password with an unescaped `/`.
+        return None;
+    }
+    let address = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = match address.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, Some(port)),
+        _ => (address, None),
+    };
+    let name = match host.strip_prefix('[').and_then(|ip| ip.strip_suffix(']')) {
+        Some(ip) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|char| char.is_ascii_alphanumeric() || "-._".contains(char))
+        }
+    };
+    if !name || port.is_some_and(|port| port.parse::<u16>().is_err()) {
+        return None;
+    }
+    if address.eq_ignore_ascii_case(PUBLIC) && !path.trim_end_matches('/').is_empty() {
+        return Some(format!("another path on {PUBLIC}"));
+    }
+    Some(format!("{scheme}://{authority}"))
 }
 
 /// A proxy can have a password.
@@ -214,7 +255,8 @@ pub enum GoRefusal {
     /// `GOPROXY` has something else first.
     #[non_exhaustive]
     Proxy {
-        /// That entry, without what may be a secret in it.
+        /// What that entry is, for a message: its host, or only its kind. It has
+        /// no path, user name or password, which may be secrets.
         proxy: String,
         /// How many modules were to be asked for.
         modules: usize,
