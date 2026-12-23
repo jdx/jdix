@@ -38,6 +38,7 @@ mod store;
 mod support;
 mod sync;
 mod terminfo;
+mod tex;
 mod typelib;
 mod universal;
 mod zipapp;
