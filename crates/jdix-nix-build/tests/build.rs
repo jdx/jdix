@@ -191,6 +191,13 @@ fn hashes_contents_and_accepts_links_into_staged_inputs() {
     let f = Fixture::new(r#"/bin/mkdir "$out"; /bin/ln -s "$DEP/bin/sh" "$out/tool""#);
     f.plan().unwrap().execute_trusted().unwrap();
     drop(f);
+    let f = Fixture::new(r#"/bin/mkdir "$out"; /bin/ln -s /dev/null "$out/unit""#);
+    let built = f.plan().unwrap().execute_trusted().unwrap();
+    assert_eq!(
+        fs::read_link(built.path.join("unit")).unwrap(),
+        std::path::Path::new("/dev/null")
+    );
+    drop(f);
     for script in [
         r#"/bin/ln -s "$DEP/bin/sh" "$out""#,
         r#"/bin/ln -s "$DEP" "$out""#,
@@ -208,6 +215,8 @@ fn failures_never_publish_or_keep_partial_results() {
         ":",
         r#"/bin/mkdir "$out"; /bin/ln -s /bin/sh "$out/escape""#,
         r#"/bin/ln -s /bin/sh "$out""#,
+        r#"/bin/ln -s /dev/null "$out""#,
+        r#"/bin/mkdir "$out"; /bin/ln -s /dev//null "$out/unit""#,
         r#"/bin/ln -s ../tool/bin/sh "$out""#,
         r#"printf '%s' "$NIX_BUILD_TOP/file" > "$out""#,
         r#"printf '%s' '/nix/store/unavailable' > "$out""#,

@@ -701,6 +701,137 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
     }
 }
 
+/// Two outputs with a disabled systemd unit each, as NixOS builds them, in
+/// the sandbox and then relocated.
+#[test]
+fn links_to_the_null_device_build_and_relocate_in_bubblewrap() {
+    if jdix_nix_build::check_sandbox().is_err() {
+        return;
+    }
+    const MASK_DRV: &str = "88888888888888888888888888888888-units.drv";
+    const MASK_OUT: &str = "/nix/store/99999999999999999999999999999999-units";
+    const MASK_DEV: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-units-dev";
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = root.join("mask.c");
+    // mask TARGET OUTPUT...: a directory with one link in each output, or the
+    // output as the link if TARGET starts with `root:`.
+    fs::write(
+        &source,
+        r#"
+        #include <string.h>
+        #include <sys/stat.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            for (int i = 2; i < argc; i++) {
+                if (!strncmp(argv[1], "root:", 5)) {
+                    if (symlink(argv[1] + 5, argv[i])) return 1;
+                } else if (mkdir(argv[i], 0755) || chdir(argv[i])
+                           || symlink(argv[1], "getty.service")) {
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        "#,
+    )
+    .unwrap();
+    let tool = root.join("objects").join(&BUSYBOX[11..]);
+    fs::create_dir_all(tool.join("bin")).unwrap();
+    let status = std::process::Command::new("cc")
+        .args(["-static", "-O2", "-o"])
+        .arg(tool.join("bin/mask"))
+        .arg(&source)
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        return;
+    }
+    fs::set_permissions(tool.join("bin/mask"), fs::Permissions::from_mode(0o555)).unwrap();
+    let inputs = StoreInputs {
+        objects: vec![object(BUSYBOX, tool, &[])],
+        bindings: BTreeMap::from([(
+            Input::Output {
+                drv: BUSYBOX_DRV.into(),
+                output: "out".into(),
+            },
+            BUSYBOX.into(),
+        )]),
+        sandbox_paths: BTreeMap::new(),
+        cores: None,
+    };
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let builder = format!("{BUSYBOX}/bin/mask");
+    let build = |directory: &str, target: &str| {
+        let job = json!({
+            "version": 4,
+            "derivations": { MASK_DRV: {
+                "version": 4,
+                "name": "units",
+                "system": system,
+                "builder": builder,
+                "args": [target, MASK_OUT, MASK_DEV],
+                "env": {
+                    "builder": builder,
+                    "name": "units",
+                    "system": system,
+                    "outputs": "out dev",
+                    "out": MASK_OUT,
+                    "dev": MASK_DEV,
+                },
+                "inputs": {
+                    "srcs": [],
+                    "drvs": { BUSYBOX_DRV: { "outputs": ["out"], "dynamicOutputs": {} } }
+                },
+                "outputs": {
+                    "out": { "path": &MASK_OUT[11..] },
+                    "dev": { "path": &MASK_DEV[11..] },
+                }
+            } }
+        });
+        let builds = root.join(directory);
+        fs::create_dir(&builds).unwrap();
+        BuildGraph::from_json(
+            &serde_json::to_vec(&job).unwrap(),
+            MASK_DRV,
+            &builds,
+            &inputs,
+        )
+        .unwrap()
+        .execute_trusted(&mut BuildCache::default())
+    };
+
+    let outputs = build("builds", "/dev/null").unwrap();
+    for name in ["out", "dev"] {
+        let output = &outputs[name];
+        assert!(output.object.references.is_empty(), "{name}");
+        assert_eq!(output.runtime_closure.len(), 1, "{name}");
+        let prefix = root.join(format!("prefix-{name}"));
+        fs::create_dir(&prefix).unwrap();
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+        let relocated = output.relocate(&prefix, &prefix).unwrap();
+        relocated.verify_at(&prefix).unwrap();
+        for path in [&output.object.path, &relocated.objects[0].path] {
+            let link = path.join("getty.service");
+            assert_eq!(fs::read_link(link).unwrap(), Path::new("/dev/null"));
+        }
+    }
+    for (at, target) in [
+        "/dev/null/",
+        "../../../dev/null",
+        "/dev/zero",
+        "root:/dev/null",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let error = build(&format!("bad-{at}"), target).unwrap_err();
+        assert!(matches!(error, BuildError::Output(_)), "{target}: {error}");
+    }
+}
+
 #[test]
 fn discards_stray_builder_entries_in_store_without_promoting_them() {
     if jdix_nix_build::check_sandbox().is_err() {

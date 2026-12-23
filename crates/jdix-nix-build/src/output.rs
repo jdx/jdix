@@ -1,4 +1,5 @@
 use crate::BuildError;
+use jdix_core::is_null_device_link;
 use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,8 +44,12 @@ pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildE
             children.sort_unstable();
             pending.extend(children);
         } else if meta.is_symlink() {
-            crate::paths::resolve(&path, &roots).map_err(|_| BuildError::Output(path.clone()))?;
             let target = fs::read_link(&path)?;
+            let null = path != root && is_null_device_link(target.as_os_str().as_encoded_bytes());
+            if !null {
+                crate::paths::resolve(&path, &roots)
+                    .map_err(|_| BuildError::Output(path.clone()))?;
+            }
             if path == root && !target.is_absolute() {
                 return Err(BuildError::Output(path));
             }
@@ -436,8 +441,12 @@ impl<'a> Nar<'a> {
     /// The same links relocation accepts: absolute links into a candidate
     /// object, relative links with exactly enough parents to reach the store
     /// and continue into a candidate, or relative links that stay inside this
-    /// object. A root link must be an absolute link into a candidate.
+    /// object. A root link must be an absolute link into a candidate. Any
+    /// other link may be exactly `/dev/null`, as in a disabled systemd unit.
     fn link_allowed(&self, target: &Path, depth: usize) -> bool {
+        if depth > 0 && is_null_device_link(target.as_os_str().as_encoded_bytes()) {
+            return true;
+        }
         if target.is_absolute() {
             let Ok(relative) = target.strip_prefix("/nix/store") else {
                 return false;
@@ -1336,6 +1345,113 @@ mod tests {
             symlink(&bad, &root_link).unwrap();
             assert!(audit_store(&root_link, &candidates).is_err(), "{bad}");
             fs::remove_file(&root_link).unwrap();
+        }
+    }
+    /// Every way to spell the device that is not exactly `/dev/null`, and
+    /// what lies below it.
+    const OTHER_SPELLINGS: [&str; 10] = [
+        "/dev//null",
+        "/dev/./null",
+        "/dev/null/",
+        "/dev/null/.",
+        "/dev/null/x",
+        "//dev/null",
+        "/dev/../dev/null",
+        "../../dev/null",
+        "../../../../../dev/null",
+        "/dev/zero",
+    ];
+
+    #[test]
+    fn audit_keeps_links_to_exactly_the_null_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("out");
+        fs::create_dir_all(root.join("units")).unwrap();
+        let unit = root.join("units/getty.service");
+        symlink("/dev/null", &unit).unwrap();
+        open_up(&root, 0).unwrap();
+        canonicalize(&root, 0).unwrap();
+        assert_eq!(fs::read_link(&unit).unwrap(), Path::new("/dev/null"));
+        let mut nar = Vec::new();
+        for t in [
+            "nix-archive-1",
+            "(",
+            "type",
+            "directory",
+            "entry",
+            "(",
+            "name",
+            "units",
+            "node",
+            "(",
+            "type",
+            "directory",
+            "entry",
+            "(",
+            "name",
+            "getty.service",
+            "node",
+            "(",
+            "type",
+            "symlink",
+            "target",
+            "/dev/null",
+            ")",
+            ")",
+            ")",
+            ")",
+            ")",
+        ] {
+            token(&mut nar, t.as_bytes());
+        }
+        let candidates = candidates();
+        let audit = audit_store(&root, &candidates).unwrap();
+        assert_eq!(
+            audit.nar_sha256,
+            <[u8; 32]>::from(Sha256::digest(&nar)),
+            "the target is hashed as text"
+        );
+        assert_eq!(audit.nar_size, nar.len() as u64);
+        assert!(audit.references.is_empty());
+        assert!(audit.dangling.is_empty());
+        digest(&root, &[]).unwrap();
+
+        for target in OTHER_SPELLINGS {
+            fs::remove_file(&unit).unwrap();
+            symlink(target, &unit).unwrap();
+            assert!(audit_store(&root, &candidates).is_err(), "{target}");
+            assert!(digest(&root, &[]).is_err(), "{target}");
+        }
+        fs::remove_file(&unit).unwrap();
+
+        // The output itself must not be such a link.
+        let link = tmp.path().join(&SELF[11..]);
+        symlink("/dev/null", &link).unwrap();
+        assert!(audit_store(&link, &candidates).is_err());
+        assert!(digest(&link, &[]).is_err());
+    }
+
+    /// Each link counts by its own target. One to another link of the output
+    /// is judged as before, and no path may continue through the device.
+    #[test]
+    fn a_link_to_a_null_device_link_gets_no_exception() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("out");
+        fs::create_dir_all(root.join("wants")).unwrap();
+        symlink("/dev/null", root.join("a.service")).unwrap();
+        canonicalize(&root, 0).unwrap();
+        let candidates = candidates();
+        let link = root.join("wants/a.service");
+        symlink("../a.service", &link).unwrap();
+        // This audit reads targets as text, and the link stays inside.
+        assert!(audit_store(&root, &candidates).is_ok());
+        // This one follows them, and the chain leaves the output.
+        assert!(digest(&root, &[]).is_err());
+        for target in ["../a.service/../../etc/passwd", "../../../dev/null"] {
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+            assert!(audit_store(&root, &candidates).is_err(), "{target}");
+            assert!(digest(&root, &[]).is_err(), "{target}");
         }
     }
 }
