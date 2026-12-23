@@ -6,6 +6,8 @@ use super::Workspace;
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod view;
+#[cfg(target_os = "linux")]
+mod watch;
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan, StorePlan};
 use std::ffi::OsStr;
@@ -174,6 +176,9 @@ type Identity = (u64, u64, u64, i64, i64);
 /// A launcher output, kept for as long as [LAUNCHER] is the same file.
 type Cached = Mutex<Option<(Identity, Option<String>)>>;
 
+/// The output of `bwrap --help`.
+static HELP: Cached = Mutex::new(None);
+
 /// What one run of the host's Bubblewrap gave.
 enum Probe {
     /// Its standard output, or None if it could not run or took longer
@@ -277,7 +282,6 @@ fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
 /// those a distribution backported. If Bubblewrap can't run, launching the
 /// command reports that.
 fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxError> {
-    static HELP: Cached = Mutex::new(None);
     static VERSION: Cached = Mutex::new(None);
     // A command that uses none of the newer options needs no probe.
     if missing_option(command, hidden, "").is_none() {
@@ -432,6 +436,12 @@ fn sandbox_command() -> Command {
     guarded_sandbox(Command::new(LAUNCHER))
 }
 
+/// The first descriptor for files and library mounts. Lower ones have fixed
+/// uses: 3 and 4 in shells and Go vendoring, and the others in [watch] and
+/// [view], whose shells can only close descriptors of one digit.
+#[cfg(target_os = "linux")]
+const FREE_FD: i32 = 10;
+
 /// How a sandbox gets its closure.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -462,7 +472,6 @@ fn launch(
     objects: &[(&str, &Path)],
     build: impl Fn(Closure) -> Result<Launch, BuildError>,
 ) -> Result<Command, BuildError> {
-    use command_fds::CommandFdExt;
     let count = |launch: &Launch| count_arguments(&launch.command, launch.more);
     let mut launch = build(Closure::Direct)?;
     if count(&launch) > MAX_ARGUMENTS {
@@ -472,13 +481,11 @@ fn launch(
         launch.mappings.extend(view.mappings());
     }
     require_options(&launch.command, launch.hidden)?;
-    if !launch.mappings.is_empty() {
-        launch
-            .command
-            .fd_mappings(launch.mappings)
-            .map_err(io::Error::other)?;
-    }
-    Ok(launch.command)
+    Ok(watch::watched(
+        launch.command,
+        launch.mappings,
+        launch.more,
+    )?)
 }
 
 /// Bubblewrap started through `program`, which ends with [LAUNCHER].
@@ -556,6 +563,8 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
         .args(builder.get_args());
     check_arguments(count_arguments(&sandbox, 0), plan.inputs.len())?;
     require_options(&sandbox, &[])?;
+    #[cfg(target_os = "linux")]
+    let sandbox = watch::watched(sandbox, Vec::new(), 0)?;
     Ok(sandbox)
 }
 
@@ -660,7 +669,7 @@ pub(crate) fn go_vendor_command(
     env: &crate::closure::GoVendorEnv<'_>,
     limits: crate::GoVendorLimits,
 ) -> Result<(Command, GoVendorMount), BuildError> {
-    use command_fds::{CommandFdExt, FdMapping};
+    use command_fds::FdMapping;
     use std::os::unix::process::CommandExt;
 
     let (source, proxy) = inputs;
@@ -670,7 +679,6 @@ pub(crate) fn go_vendor_command(
     let (reader, release) = io::pipe()?;
     let mut limited = Command::new("/usr/bin/prlimit");
     limited
-        .process_group(0)
         .arg(format!("--as={}", limits.address_space_bytes))
         .arg(format!("--cpu={}", limits.cpu_seconds))
         .arg(format!("--fsize={}", limits.file_bytes))
@@ -730,10 +738,12 @@ pub(crate) fn go_vendor_command(
         .args(["--info-fd", "3", "--block-fd", "4"])
         .args(["--remount-ro", "/", "--chdir", "/project", "--"])
         .arg(executable)
-        .args(["mod", "vendor", "-o", "/output/vendor"])
-        .stdin(Stdio::null());
-    sandbox
-        .fd_mappings(vec![
+        .args(["mod", "vendor", "-o", "/output/vendor"]);
+    check_arguments(count_arguments(&sandbox, 0), objects.len())?;
+    require_options(&sandbox, &[])?;
+    let mut sandbox = watch::watched(
+        sandbox,
+        vec![
             FdMapping {
                 parent_fd: status.as_file().try_clone()?.into(),
                 child_fd: 3,
@@ -742,10 +752,10 @@ pub(crate) fn go_vendor_command(
                 parent_fd: reader.into(),
                 child_fd: 4,
             },
-        ])
-        .map_err(io::Error::other)?;
-    check_arguments(count_arguments(&sandbox, 0), objects.len())?;
-    require_options(&sandbox, &[])?;
+        ],
+        0,
+    )?;
+    sandbox.process_group(0).stdin(Stdio::null());
     Ok((
         sandbox,
         GoVendorMount {
@@ -962,16 +972,11 @@ impl StorePlan {
         let mut sandbox = closure_sandbox(closure, &[LAUNCHER]);
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         let mut mappings = Vec::new();
-        let mut fd = match closure {
-            Closure::Direct => {
-                self.mount_closure(&mut sandbox)?;
-                5
-            }
-            Closure::View => {
-                bind_view(&mut sandbox);
-                view::FREE_FD
-            }
-        };
+        match closure {
+            Closure::Direct => self.mount_closure(&mut sandbox)?,
+            Closure::View => bind_view(&mut sandbox),
+        }
+        let mut fd = FREE_FD;
         self.mount_sandbox_paths(&mut sandbox);
         let (mut more, mut hidden): (usize, &[&str]) = (0, &[]);
         if let Some(code) = hook {
@@ -996,13 +1001,9 @@ impl StorePlan {
                 });
                 sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
                 if let Some(group) = libraries {
-                    let used = match closure {
-                        Closure::Direct => 3,
-                        Closure::View => view::FREE_FD - 1,
-                    };
                     group
                         .mounts
-                        .attach(&self.closure, &mut sandbox, &mut mappings, used)?;
+                        .attach(&self.closure, &mut sandbox, &mut mappings, FREE_FD - 1)?;
                 }
             }
             // Skip the root. Keep the descriptor path for small snapshots
@@ -1034,6 +1035,7 @@ impl StorePlan {
     /// read-only at its own path instead of the original store paths.
     /// `builder`, `env` and `files` must already name the relocated paths.
     /// The builder is also mounted as `/bin/sh`, as for [Self::dev_command].
+    /// The caller adds exactly `more` arguments to the command.
     #[cfg(target_os = "linux")]
     pub(crate) fn relocated_dev_command(
         &self,
@@ -1042,21 +1044,20 @@ impl StorePlan {
         builder: &str,
         env: &std::collections::BTreeMap<String, String>,
         files: &[(String, String)],
+        more: usize,
     ) -> Result<Command, BuildError> {
-        use command_fds::CommandFdExt;
         let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build"]);
         sandbox.arg("--ro-bind").arg(inputs).arg(inputs);
         sandbox.arg("--ro-bind").arg(builder).arg("/bin/sh");
         let mut mappings = Vec::new();
         for (index, (name, text)) in files.iter().enumerate() {
-            let fd = i32::try_from(index + 5)
-                .map_err(|_| BuildError::Unsupported("too many development files".into()))?;
+            let fd = i32::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_add(FREE_FD))
+                .ok_or_else(|| BuildError::Unsupported("too many development files".into()))?;
             mappings.push(dev_file(fd, text.as_bytes(), false)?);
             sandbox.args(["--file", &fd.to_string(), &format!("/build/{name}")]);
-        }
-        if !mappings.is_empty() {
-            sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
         }
         for file in ["passwd", "group", "hosts"] {
             sandbox
@@ -1069,7 +1070,7 @@ impl StorePlan {
             sandbox.arg("--setenv").arg(key).arg(value);
         }
         sandbox.arg("--").arg(builder).args(&self.args);
-        Ok(sandbox)
+        Ok(watch::watched(sandbox, mappings, more)?)
     }
 
     fn mount_closure(&self, sandbox: &mut Command) -> io::Result<()> {
@@ -1145,9 +1146,8 @@ mod tests {
             .env("LD_PRELOAD", "inside")
             .args(&plan.args);
         let sandbox = plan.isolate(&builder).unwrap();
-        assert_eq!(sandbox.get_program(), "/usr/bin/bwrap");
         assert_eq!(sandbox.get_envs().count(), 0);
-        let args: Vec<_> = sandbox.get_args().map(|s| s.to_str().unwrap()).collect();
+        let args = bubblewrap_arguments(&sandbox);
         // The probe checks exactly the namespaces and mounts builds request.
         assert!(args.starts_with(&ISOLATION));
         assert!(args.contains(&"--unshare-all"));
@@ -1174,6 +1174,32 @@ mod tests {
             "--bind",
             "two words"
         ]));
+    }
+
+    /// What starts `command`, without the watcher.
+    pub(super) fn starter(command: &Command) -> &str {
+        let mut args = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_str().unwrap());
+        match args.next() {
+            // The shell, `-c`, two scripts around `sh`, and a process ID.
+            Some("/bin/sh") => args.nth(5).unwrap(),
+            program => program.unwrap(),
+        }
+    }
+
+    /// The arguments Bubblewrap gets, without the watcher's.
+    pub(super) fn bubblewrap_arguments(command: &Command) -> Vec<&str> {
+        let args: Vec<_> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_str().unwrap())
+            .skip_while(|arg| *arg != LAUNCHER)
+            .skip(1)
+            .collect();
+        match args.strip_prefix(&["--clearenv", "--json-status-fd", "7"]) {
+            Some(args) => args.to_vec(),
+            None => args,
+        }
     }
 
     pub(super) fn store_plan(name: &str) -> StorePlan {
@@ -1241,12 +1267,14 @@ mod tests {
                 .unwrap()
         };
         let (native, wrapped) = (command(false), command(true));
-        assert_eq!(native.get_program(), LAUNCHER);
-        assert_eq!(wrapped.get_program(), SETARCH);
-        let mut args = wrapped.get_args();
-        assert_eq!(args.next().unwrap(), "i686");
-        assert_eq!(args.next().unwrap(), LAUNCHER);
-        assert!(args.eq(native.get_args()));
+        assert_eq!(starter(&native), LAUNCHER);
+        assert_eq!(starter(&wrapped), SETARCH);
+        let args: Vec<_> = wrapped.get_args().collect();
+        assert!(args.windows(2).any(|args| args == ["i686", LAUNCHER]));
+        assert_eq!(
+            bubblewrap_arguments(&native),
+            bubblewrap_arguments(&wrapped)
+        );
         assert_eq!(wrapped.get_envs().count(), 0);
         let view = closure_sandbox(Closure::View, &[SETARCH, "i686", LAUNCHER]);
         let view: Vec<_> = view.get_args().collect();
@@ -1265,7 +1293,7 @@ mod tests {
             .isolate(&dir.join("store"), &dir.join("build"), &dir.join("etc"))
             .unwrap();
         assert_eq!(sandbox.get_envs().count(), 0);
-        let args: Vec<_> = sandbox.get_args().map(|s| s.to_str().unwrap()).collect();
+        let args = bubblewrap_arguments(&sandbox);
         assert!(args.starts_with(&ISOLATION));
         let tool = format!("/nix/store/{name}");
         for expected in [
@@ -1330,7 +1358,7 @@ mod tests {
         let sandbox = plan
             .isolate(&dir.join("store"), &dir.join("build"), &dir.join("etc"))
             .unwrap();
-        let args: Vec<_> = sandbox.get_args().map(|s| s.to_str().unwrap()).collect();
+        let args = bubblewrap_arguments(&sandbox);
         let mounted_link = format!("/nix/store/{link_name}");
         assert!(
             args.windows(3)

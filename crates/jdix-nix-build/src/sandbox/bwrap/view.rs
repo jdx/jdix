@@ -15,7 +15,7 @@
 //! The host's own mounts never change, and the kernel drops the copy with the
 //! last process or descriptor using it.
 
-use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic};
+use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, watch::become_program};
 use command_fds::FdMapping;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -37,7 +37,6 @@ pub(super) const SCRATCH: &str = "/sys";
 /// to accept one digit there.
 const USER_FD: i32 = 8;
 const MOUNT_FD: i32 = 9;
-pub(super) const FREE_FD: i32 = 10;
 
 /// The namespaces holding a closure's mounts.
 pub(super) struct View {
@@ -137,7 +136,7 @@ impl View {
             .arg(format!("--user=/proc/self/fd/{USER_FD}"))
             .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"))
             .args(["--preserve-credentials", "--", "/bin/sh", "-c"])
-            .arg(format!("exec \"$@\" {USER_FD}<&- {MOUNT_FD}<&-"))
+            .arg(become_program(&format!("{USER_FD}<&- {MOUNT_FD}<&-")))
             .arg("sh")
             .args(program);
         command
@@ -332,8 +331,8 @@ fn unescape(field: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        MAX_ARGUMENTS, Workspace, check_arguments, count_arguments, program_command,
-        tests::store_plan,
+        MAX_ARGUMENTS, Workspace, check_arguments, program_command,
+        tests::{bubblewrap_arguments, starter, store_plan},
     };
     use super::*;
     use crate::{DevShellLibraries, LocalObject, StorePlan};
@@ -409,7 +408,7 @@ mod tests {
         let host = tempfile::tempdir().unwrap();
         let path = host.path();
         let small = plan(path, 2).isolate(path, path, path).unwrap();
-        2 + (MAX_ARGUMENTS - count_arguments(&small, 0)) / 3
+        2 + (MAX_ARGUMENTS - bubblewrap_arguments(&small).len()) / 3
     }
 
     fn output(mut command: Command) -> (String, String) {
@@ -469,7 +468,7 @@ mod tests {
             StorePlan::write_etc(etc).unwrap();
             let plan = plan(host.path(), count);
             let command = plan.isolate(store, build, etc).unwrap();
-            let direct = command.get_program() == LAUNCHER;
+            let direct = starter(&command) == LAUNCHER;
             assert_eq!(direct, count <= most);
             let (stdout, stderr) = output(command);
             // Nothing is mounted on the host, and only the empty mount
@@ -578,7 +577,7 @@ mod tests {
         for count in [objects.len(), 3] {
             objects.truncate(count);
             let command = program_command(&executable, &objects, &["argument"]).unwrap();
-            assert_eq!(command.get_program() == LAUNCHER, count == 3);
+            assert_eq!(starter(&command) == LAUNCHER, count == 3);
             let (_, stderr) = output(command);
             assert!(stderr.contains("execvp"), "{stderr}");
         }
@@ -638,17 +637,24 @@ mod tests {
     /// takes, and with one more. `command` adds the given number of arguments
     /// to a command that has `hidden` ones in descriptors.
     fn check_boundary(hidden: usize, command: impl Fn(usize) -> Result<Command, BuildError>) {
-        let fixed = count_arguments(&command(0).unwrap(), hidden);
+        let fixed = bubblewrap_arguments(&command(0).unwrap()).len() + hidden;
         let most = MAX_ARGUMENTS - fixed;
         let direct = command(most).unwrap();
-        assert_eq!(direct.get_program(), LAUNCHER);
-        assert_eq!(count_arguments(&direct, hidden), MAX_ARGUMENTS);
+        assert_eq!(starter(&direct), LAUNCHER);
+        assert_eq!(bubblewrap_arguments(&direct).len() + hidden, MAX_ARGUMENTS);
         let view = command(most + 1).unwrap();
-        assert_eq!(view.get_program(), NSENTER);
+        assert_eq!(starter(&view), NSENTER);
         // Bubblewrap agrees with the count, and both show the same.
         let (direct, view) = (output(direct), output(view));
         assert!(direct.0.contains("ran"), "{direct:?}");
         assert_eq!(direct, view);
+        // The watcher needs three arguments. It is left out if they don't
+        // fit, so what Bubblewrap accepted without one still starts.
+        for (spare, watched) in [(0, false), (2, false), (3, true)] {
+            let command = command(most - spare).unwrap();
+            assert_eq!(command.get_program() == "/bin/sh", watched, "{spare}");
+            assert_eq!(output(command), direct, "{spare}");
+        }
         // What fits neither way is refused.
         let error = command(MAX_ARGUMENTS).err().unwrap().to_string();
         assert!(error.contains("10 store paths"), "{error}");
@@ -679,10 +685,10 @@ mod tests {
         let objects: Vec<_> = plan(host.path(), 10).closure.into_values().collect();
         let executable = Path::new("/nix/store").join(name(0)).join("ran");
         let program = |more| program_command(&executable, &objects, &vec!["x"; more]);
-        let most = MAX_ARGUMENTS - count_arguments(&program(0).unwrap(), 0);
+        let most = MAX_ARGUMENTS - bubblewrap_arguments(&program(0).unwrap()).len();
         for (more, launcher) in [(most, LAUNCHER), (most + 1, NSENTER)] {
             let command = program(more).unwrap();
-            assert_eq!(command.get_program(), launcher);
+            assert_eq!(starter(&command), launcher);
             let (_, stderr) = output(command);
             assert!(stderr.contains("execvp"), "{stderr}");
         }
@@ -773,7 +779,7 @@ mod tests {
         plan.env
             .extend((0..2200).map(|index| (format!("VARIABLE{index}"), "value".to_owned())));
         let (command, _lower) = shell(&plan, &large, None, 0).unwrap();
-        assert_eq!(command.get_program(), LAUNCHER);
+        assert_eq!(starter(&command), LAUNCHER);
         assert!(output(command).0.ends_with("ran\n"));
     }
 

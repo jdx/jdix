@@ -107,7 +107,7 @@ impl Mounts {
                     next = next
                         .checked_add(1)
                         .ok_or_else(|| Invalid("library descriptor overflow".into()))?;
-                    if next > 512 {
+                    if next > 518 {
                         return Err(Unsupported("too many library mount descriptors".into()));
                     }
                     let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
