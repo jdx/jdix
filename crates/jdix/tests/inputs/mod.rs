@@ -25,12 +25,18 @@ fn sri(nar: &[u8]) -> String {
 
 /// A gzipped tarball with `flake` as its flake.nix.
 fn tarball(flake: &str) -> Vec<u8> {
+    archive(&[("flake.nix", flake)])
+}
+
+fn archive(files: &[(&str, &str)]) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_ustar();
-    header.set_mode(0o644);
-    header.set_size(flake.len() as u64);
-    tar.append_data(&mut header, "top/flake.nix", flake.as_bytes())
-        .unwrap();
+    for (name, text) in files {
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(text.len() as u64);
+        tar.append_data(&mut header, format!("top/{name}"), text.as_bytes())
+            .unwrap();
+    }
     let tar = tar.into_inner().unwrap();
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(&tar).unwrap();
@@ -299,4 +305,84 @@ fn a_locked_store_path_is_missing_only_if_the_cache_lacks_it() {
         fs::read_to_string(fx.flake.join("flake.lock")).unwrap(),
         lock
     );
+}
+
+/// The lock of a flake named by URL cannot have a local path, and that is never
+/// an input to go on without, although nothing here needs it.
+#[test]
+fn a_local_path_in_a_downloaded_lock_stops_every_command() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let hash = sri(&nar(&lib_tree()));
+    let lib = fx.base.join("absent");
+    let git = format!(r#""type": "git", "url": "file://{}""#, lib.display());
+    let path = format!(r#""type": "path", "path": "{}""#, lib.display());
+    let mut files = BTreeMap::new();
+    for (name, url, source, rev) in [
+        (
+            "/git.tar.gz",
+            format!("git+file://{}", lib.display()),
+            &git,
+            format!(r#", "rev": "{}""#, "1".repeat(40)),
+        ),
+        (
+            "/path.tar.gz",
+            format!("path:{}", lib.display()),
+            &path,
+            String::new(),
+        ),
+    ] {
+        let lock = write_flake(
+            &fx,
+            &format!(r#"url = "{url}";"#),
+            &format!(r#"{{{source}{rev}, "narHash": "{hash}"}}"#),
+            &format!("{{{source}}}"),
+        );
+        let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+        files.insert(
+            name,
+            archive(&[("flake.nix", &flake), ("flake.lock", &lock)]),
+        );
+    }
+    // The user's own flake can go on without the `path:` input written last.
+    let out = run(fx.jdix().args(["eval", "--raw", ".#ok"]));
+    assert_eq!((stdout(&out), stderr(&out)), ("fine".into(), String::new()));
+    let proxy = serve(files, &ca);
+    let jdix = |args: &[&str]| {
+        run(fx
+            .jdix()
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .args(args))
+    };
+    for name in ["git", "path"] {
+        let url = format!("https://src.example/{name}.tar.gz");
+        let ok = format!("{url}#ok");
+        let one = format!("{url}#one");
+        let mut commands = vec![
+            vec!["eval", &ok],
+            vec!["ls", &url],
+            vec!["build", &one],
+            vec!["run", &one],
+            vec!["nix", "flake", "show", &url],
+            vec!["nix", "path-info", &one],
+        ];
+        if cfg!(target_os = "linux") {
+            commands.push(vec!["env", &one]);
+            commands.push(vec!["dev", &one, "--", "true"]);
+            commands.push(vec!["x", &one, "--", "true"]);
+        }
+        for args in commands {
+            let out = jdix(&args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert_eq!(stdout(&out), "", "{args:?}");
+            let err = stderr(&out);
+            assert!(
+                err.contains("input 'dep': the local path")
+                    && err.contains("the flake.lock of the downloaded flake itself"),
+                "{args:?}: {err}"
+            );
+            assert!(!err.contains("unavailable"), "{args:?}: {err}");
+        }
+    }
 }

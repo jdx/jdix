@@ -55,6 +55,8 @@ pub(crate) use git::demand::GitDemands;
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 pub(crate) use git::{Checkout, check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use lock::downloaded::check_lock as check_downloaded_lock;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use lock::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
     locked_flake_url, prefetch_flake,

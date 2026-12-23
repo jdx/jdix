@@ -690,6 +690,29 @@ fn unpinned_or_unsupported_inputs_are_refused() {
         )
     );
 
+    // Nor can it name a local repository or directory.
+    let mut git = pinned("leaf", &leaf);
+    git["original"] = json!({ "type": "git", "url": "file:///work/leaf" });
+    git["locked"] = json!({ "type": "git", "url": "file:///work/leaf", "rev": REV,
+        "narHash": git["locked"]["narHash"], "lastModified": 1, "revCount": 1 });
+    let mut path = pinned("leaf", &leaf);
+    path["original"] = json!({ "type": "path", "path": "/work/leaf" });
+    path["locked"] = json!({ "type": "path", "path": "/work/leaf",
+        "narHash": path["locked"]["narHash"], "lastModified": 1 });
+    for (url, node) in [("git+file:///work/leaf", git), ("path:/work/leaf", path)] {
+        let declared = declared.replace("github:example/leaf", url);
+        assert_eq!(
+            run(&[("flake.nix", &declared)]),
+            Error::Unsupported("builtins.getFlake of a flake with inputs but no flake.lock")
+        );
+        let text = lock(json!({ "leaf": node }), json!({ "leaf": "leaf" }));
+        let err = run(&[("flake.nix", &declared), ("flake.lock", &text)]);
+        assert!(
+            matches!(err, Error::Unsupported(_) | Error::Inputs(_)),
+            "{url}: {err}"
+        );
+    }
+
     // Nix would update a lock that lacks a declared input.
     let text = lock(json!({}), json!({}));
     let err = run(&[("flake.nix", declared), ("flake.lock", &text)]);
