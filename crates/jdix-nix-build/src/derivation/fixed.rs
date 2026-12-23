@@ -933,17 +933,17 @@ impl Fixed {
     /// fetch says why, and it has no approval.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn go_request(&self, pool: &Pool) -> Option<GoProxyRequest> {
-        let (go_sum, modules) = match &self.recipe.as_ref().ok()?.kind {
-            Kind::GoModule(module) => (None, BTreeSet::from([module.clone()])),
+        let (go_sum, modules, required) = match &self.recipe.as_ref().ok()?.kind {
+            Kind::GoModule(module) => (None, BTreeSet::from([module.clone()]), None),
             Kind::GoModules(modules) => {
                 let go_sum = go_modules::go_sum(modules, pool)?;
                 let listed = go_proxy::listed(&go_sum).ok()?;
-                (Some(go_sum), listed)
+                (Some(go_sum), listed, go_modules::required(modules, pool))
             }
             _ => return None,
         };
         let drv = format!("{STORE}{}", self.drv);
-        (!modules.is_empty()).then(|| GoProxyRequest::new(drv, go_sum, modules))
+        (!modules.is_empty()).then(|| GoProxyRequest::new(drv, go_sum, modules, required))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

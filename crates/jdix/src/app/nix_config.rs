@@ -131,6 +131,11 @@ impl jdix_flake::TrustPolicy for Trust {
             .inspect(|allowed| self.go_allowed.set(earlier || *allowed))
             .map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
+
+    /// [super::go_proxy] checks them itself, as a grant overrules them.
+    fn go_settings(&self) -> jdix_flake::Result<jdix_nix_build::GoSettings> {
+        Ok(jdix_nix_build::GoSettings::default())
+    }
 }
 
 fn untrusted(name: &str) {
