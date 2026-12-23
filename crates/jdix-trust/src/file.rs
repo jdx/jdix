@@ -1,6 +1,6 @@
 //! A project's trust file and matching against its grants.
 use super::grant::{check_attribute, module_matches, normalize_flake, sha256_pin};
-use super::{Error, Grant, NixConfig, Result, Revoke};
+use super::{Error, Grant, NixConfig, Result, Revoke, json};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -22,7 +22,7 @@ pub(super) enum Yes<'a> {
     /// To the whole project, by this `trust` entry.
     Trusted(&'a Entry),
     /// Only to exact contents; this is the entry recorded last.
-    Contents(&'a Entry),
+    ContentsOnly(&'a Entry),
     /// A `trust` or `contents` entry that lost its partner, or a `trust` entry
     /// that isn't understood: the yes was taken back, or can't be told from
     /// that.
@@ -145,6 +145,10 @@ impl Entry {
 /// [super::grants_digest]; add [ProjectGrants::project] to them. Every
 /// matcher except `project` returns nothing unless the project has an
 /// explicit `project` grant.
+///
+/// None of them knows whether the project is refused, since that is not in this
+/// file. Ask [super::TrustStore::answer] first: grants can stand beside a no
+/// when an older release recorded them after it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectGrants {
     root: PathBuf,
@@ -200,21 +204,6 @@ impl ProjectGrants {
     /// `requested`.
     pub fn nix_config(&self, requested: &NixConfig) -> Option<&Grant> {
         self.project()?;
-        self.grants()
-            .find(|g| matches!(g, Grant::NixConfig(set) if set.covers(requested)))
-    }
-
-    /// [ProjectGrants::nix_config] without the `project` grant, for a caller
-    /// that trusts the project for a reason of its own that isn't recorded
-    /// here, such as CI or a script. Without such a reason use `nix_config`.
-    ///
-    /// It returns nothing when the file shows a yes that was taken back.
-    /// Whether the project is refused is not in this file: ask
-    /// [super::TrustStore::answer] first.
-    pub fn nix_config_for_trusted(&self, requested: &NixConfig) -> Option<&Grant> {
-        if matches!(self.yes(), Yes::Broken) {
-            return None;
-        }
         self.grants()
             .find(|g| matches!(g, Grant::NixConfig(set) if set.covers(requested)))
     }
@@ -283,10 +272,6 @@ impl ProjectGrants {
         }
         self.entries
             .retain(|e| e.grant.as_ref().is_none_or(|old| !grant.replaces(old)));
-        // This would become the partner of `contents` entries that lost theirs.
-        if grant == Grant::Project && via != OLD_VIA {
-            self.entries.retain(|e| e.kind != CONTENTS);
-        }
         self.entries.push(Entry::new(grant, granted, via));
         true
     }
@@ -304,7 +289,7 @@ impl ProjectGrants {
                 Yes::Broken
             };
         }
-        if !self.has_new_project() && self.entries.iter().any(|e| e.kind == CONTENTS) {
+        if !self.contents_have_partner() {
             return Yes::Broken;
         }
         if !self.extra.is_empty() {
@@ -313,7 +298,7 @@ impl ProjectGrants {
         self.entries
             .iter()
             .rfind(|e| e.contents().is_some())
-            .map_or(Yes::Nothing, Yes::Contents)
+            .map_or(Yes::Nothing, Yes::ContentsOnly)
     }
 
     /// Whether `trust` is a yes with its partner: a `project` entry with the
@@ -329,16 +314,23 @@ impl ProjectGrants {
             })
     }
 
-    /// Whether there is a `project` entry that isn't from an older release: the
-    /// partner that every `contents` entry needs. They share one, so that a
-    /// new approval doesn't end the others. Any will do, because whoever
-    /// writes one without finding one removes the `contents` entries left.
-    fn has_new_project(&self) -> bool {
-        self.entries.iter().any(|e| {
+    /// The place of the first `project` entry that isn't from an older release.
+    fn new_project(&self) -> Option<usize> {
+        self.entries.iter().position(|e| {
             e.grant == Some(Grant::Project)
                 && e.granted().is_some()
                 && e.via().is_some_and(|via| via != OLD_VIA)
         })
+    }
+
+    /// Whether the `contents` entries, if any, have their partner: one such
+    /// `project` entry before all of them. They share it, so that a new
+    /// approval doesn't end the others. Every release adds entries at the end,
+    /// so a `project` grant given after the partner was taken back stands
+    /// behind them. They stay then, as the trace of what was taken back.
+    fn contents_have_partner(&self) -> bool {
+        let first = self.entries.iter().position(|e| e.kind == CONTENTS);
+        first.is_none_or(|first| self.new_project().is_some_and(|partner| partner < first))
     }
 
     /// Remove what a new yes would bring back to life: a yes that was taken
@@ -376,8 +368,9 @@ impl ProjectGrants {
         }
         self.drop_taken_back();
         self.entries.retain(|e| e.grant != Some(Grant::Project));
+        // First, since it is the partner of `contents` entries too.
         self.entries
-            .push(Entry::new(Grant::Project, granted.to_owned(), via));
+            .insert(0, Entry::new(Grant::Project, granted.to_owned(), via));
         self.entries.push(Entry::of_kind(
             TRUST,
             &[("answer", TRUSTED), ("granted", granted), ("via", via)],
@@ -407,7 +400,7 @@ impl ProjectGrants {
             e.contents()
                 .is_none_or(|old| old.flake != new.flake || old.attribute != new.attribute)
         });
-        if !self.has_new_project() {
+        if self.new_project().is_none() {
             self.entries.retain(|e| e.grant != Some(Grant::Project));
             self.entries
                 .push(Entry::new(Grant::Project, granted.to_owned(), via));
@@ -454,7 +447,7 @@ impl ProjectGrants {
     /// errors.
     pub(super) fn parse(root: &Path, path: &Path, bytes: &[u8]) -> Result<Self> {
         let malformed = |reason: String| Error::malformed(path, reason);
-        let value: Value = serde_json::from_slice(bytes).map_err(|e| malformed(e.to_string()))?;
+        let value = json::parse(bytes).map_err(|e| malformed(e.to_string()))?;
         let Value::Object(mut top) = value else {
             return Err(malformed("not a JSON object".into()));
         };

@@ -1,8 +1,8 @@
 //! The shared answer: the pair of entries, the refusal file and their order.
 use super::super::answer::STEP;
-use super::super::store::sys;
+use super::super::store::{FAULT, sys};
 use super::*;
-use Answer::{Contents, Declined, Revoked, Trusted};
+use Answer::{ContentsOnly, Declined, Revoked, Trusted};
 use serde_json::{Value, json};
 
 const VIA: &str = "jdix 1.4.0";
@@ -33,6 +33,11 @@ impl Fixture {
 
     fn set(&self, answer: Answer) -> bool {
         self.store.set_answer(&self.root, answer, VIA).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn try_set(&self, answer: Answer) -> Result<()> {
+        self.store.set_answer(&self.root, answer, VIA).map(drop)
     }
 
     fn contents(&self, sha256: &str) -> bool {
@@ -132,7 +137,7 @@ fn each_answer_replaces_the_one_before() {
         }
     }
     assert!(matches!(
-        f.store.set_answer(&f.root, Contents, VIA),
+        f.store.set_answer(&f.root, ContentsOnly, VIA),
         Err(Error::Invalid(_))
     ));
 
@@ -264,7 +269,7 @@ fn files_written_by_released_versions() {
                             .trust_contents(&f.root, "sub", ATTR, A, VIA)
                             .unwrap()
                     );
-                    assert_eq!(f.answer(), Some(Contents));
+                    assert_eq!(f.answer(), Some(ContentsOnly));
                 } else {
                     f.set(Trusted);
                 }
@@ -517,7 +522,7 @@ fn contents_are_trusted_exactly() {
     let f = fixture();
     assert!(f.trust_contents(A));
     assert!(!f.trust_contents(&A.to_uppercase()));
-    assert_eq!(f.answer(), Some(Contents));
+    assert_eq!(f.answer(), Some(ContentsOnly));
     let answered = f.store.answered(&f.root).unwrap().unwrap();
     assert_eq!(answered.via(), Some(VIA));
     assert!(f.contents(A));
@@ -543,6 +548,7 @@ fn contents_are_trusted_exactly() {
 
     // A plain yes is not one to these contents, and doesn't replace them.
     f.set(Trusted);
+    assert_eq!(f.load().entries()[0].kind(), "project");
     assert_eq!(f.answer(), Some(Trusted));
     assert!(f.contents(B) && !f.contents(A));
     f.set(Declined);
@@ -551,11 +557,11 @@ fn contents_are_trusted_exactly() {
     // A yes to contents ends a no, and brings no plain yes back.
     f.crash_in_a_no();
     assert!(f.trust_contents(B));
-    assert_eq!(f.answer(), Some(Contents));
+    assert_eq!(f.answer(), Some(ContentsOnly));
     assert!(f.contents(B) && !f.contents(A));
     f.put_entries(&[trust(T1, VIA)]);
     assert!(f.trust_contents(B));
-    assert_eq!(f.answer(), Some(Contents));
+    assert_eq!(f.answer(), Some(ContentsOnly));
 
     for (flake, attribute, sha256) in [("..", ATTR, A), (".", "", A), (".", ATTR, "abc")] {
         let set = f
@@ -634,7 +640,7 @@ fn contents_that_were_taken_back_never_return() {
         trust_other(&f);
         assert!(f.contents(A) && other(&f));
         // Several approvals are still not a yes to the project.
-        assert_eq!(f.answer(), Some(Contents));
+        assert_eq!(f.answer(), Some(ContentsOnly));
         revoke_project(&f);
         assert!(!f.contents(A) && !other(&f));
         assert_eq!(f.answer(), Some(Revoked));
@@ -651,7 +657,7 @@ fn contents_that_were_taken_back_never_return() {
     for f in [f, taken_back()] {
         assert!(trust_other(&f));
         assert!(!f.contents(A) && other(&f));
-        assert_eq!(f.answer(), Some(Contents));
+        assert_eq!(f.answer(), Some(ContentsOnly));
     }
 
     let f = taken_back();
@@ -661,6 +667,12 @@ fn contents_that_were_taken_back_never_return() {
     let f = taken_back();
     f.allow(Grant::Project);
     assert!(!f.contents(A) && !other(&f));
+    // The no isn't forgotten either.
+    assert_eq!(f.answer(), Some(Revoked));
+    let f = taken_back();
+    f.store.untrust(&f.root).unwrap();
+    assert_eq!(f.answer(), Some(Revoked));
+    assert!(!f.file().exists());
 
     let f = taken_back();
     assert!(f.store.clear_revoked(&f.root).unwrap());
@@ -675,7 +687,7 @@ fn contents_that_were_taken_back_never_return() {
     revoke_project(&f);
     assert!(trust_other(&f));
     assert!(!f.contents(A) && other(&f));
-    assert_eq!(f.answer(), Some(Contents));
+    assert_eq!(f.answer(), Some(ContentsOnly));
 
     // A pair broken in another way, with a partner for the contents.
     let old = json!({ "kind": "contents", "flake": ".", "attribute": ATTR, "sha256": A,
@@ -729,7 +741,7 @@ fn grants_that_were_taken_back_never_return() {
                 .filter(|g| now.grants().any(|n| n == *g))
                 .collect();
             assert_eq!(kept.len(), if standing { grants.len() } else { 0 });
-            assert_eq!(now.nix_config_for_trusted(&caches).is_some(), standing);
+            assert_eq!(now.nix_config(&caches).is_some(), standing);
             assert!(now.entries().iter().any(|e| e.kind() == "mise:x"));
         }
     }
@@ -757,28 +769,455 @@ fn a_project_grant_never_completes_a_pair() {
 fn caches_need_their_own_yes() {
     let f = fixture();
     let caches = nix_config(&["https://cache.example.org"], &[]);
-    let more = nix_config(&["https://other.example.org"], &[]);
     f.set(Trusted);
     assert!(f.load().nix_config(&caches).is_none());
-    assert!(f.load().nix_config_for_trusted(&caches).is_none());
     f.allow(Grant::NixConfig(caches.clone()));
     assert!(f.load().nix_config(&caches).is_some());
-    assert!(f.load().nix_config_for_trusted(&caches).is_some());
-    assert!(f.load().nix_config_for_trusted(&more).is_none());
-
-    // A yes taken back takes them along for both.
-    f.store
-        .revoke(&f.root, &Revoke::parse("project").unwrap())
-        .unwrap();
+    revoke_project(&f);
     assert!(f.load().nix_config(&caches).is_none());
-    assert!(f.load().nix_config_for_trusted(&caches).is_none());
-
-    // Without any yes here, only a caller with its own reason may use them.
-    f.set(Revoked);
-    f.store.clear_revoked(&f.root).unwrap();
-    f.allow(Grant::NixConfig(caches.clone()));
+    f.set(Trusted);
     assert!(f.load().nix_config(&caches).is_none());
-    assert!(f.load().nix_config_for_trusted(&caches).is_some());
+}
+
+/// A project's record as the rules say it should be.
+#[derive(Clone, Debug, Default)]
+struct Model {
+    no: Option<Answer>,
+    trusted: bool,
+    contents: [Option<bool>; 2],
+    /// A yes was taken back, and the project file shows it.
+    broken: bool,
+    /// The `project` grant, and whether an older release wrote it.
+    project: Option<bool>,
+    env: bool,
+}
+
+impl Model {
+    fn start_yes(&mut self) {
+        if self.no.is_some() {
+            *self = Self::default();
+        }
+        if self.broken {
+            (self.broken, self.trusted, self.contents) = (false, false, [None; 2]);
+        }
+        self.env &= self.project.is_some();
+    }
+
+    fn answer(&self) -> Option<Answer> {
+        if self.no.is_some() {
+            self.no
+        } else if self.broken {
+            Some(Revoked)
+        } else if self.trusted {
+            Some(Trusted)
+        } else {
+            self.contents
+                .iter()
+                .any(Option::is_some)
+                .then_some(ContentsOnly)
+        }
+    }
+
+    fn revoke_project(&mut self) {
+        self.broken |= self.trusted || self.contents.iter().any(Option::is_some);
+        self.project = None;
+    }
+}
+
+/// Long random sequences of everything that can change a record, with the
+/// effect that an older release has on the file.
+#[test]
+fn random_sequences_follow_the_rules() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below) as usize
+    };
+    let revoke = |f: &Fixture, what: &str| {
+        let what = Revoke::parse(what).unwrap();
+        f.store.revoke(&f.root, &what).unwrap();
+    };
+    let f = fixture();
+    let mut model = Model::default();
+    let mut log = Vec::new();
+    for _ in 0..800 {
+        let before = f.answer();
+        let (op, flake, digest) = (random(12), random(2), random(2) == 1);
+        log.push((op, flake, digest));
+        match op {
+            0 => {
+                f.set(Trusted);
+                model.start_yes();
+                if !model.trusted {
+                    (model.trusted, model.project) = (true, Some(false));
+                }
+            }
+            1 | 2 => {
+                let no = if op == 1 { Declined } else { Revoked };
+                f.set(no);
+                model = Model {
+                    no: Some(no),
+                    ..Model::default()
+                };
+            }
+            3 | 4 => {
+                let name = [".", "sub"][flake];
+                let digest_text = if digest { A } else { B };
+                f.store
+                    .trust_contents(&f.root, name, ATTR, digest_text, VIA)
+                    .unwrap();
+                model.start_yes();
+                model.contents[flake] = Some(digest);
+                model.project = Some(false);
+            }
+            5 => {
+                f.store.clear_revoked(&f.root).unwrap();
+                match model.no {
+                    Some(Declined) => {}
+                    Some(_) => model = Model::default(),
+                    None if model.broken => model.start_yes(),
+                    None => {}
+                }
+            }
+            6 | 7 => {
+                let old = op == 7;
+                let via = if old { "jdix trust" } else { VIA };
+                f.store.allow(&f.root, Grant::Project, via).unwrap();
+                model.project = model.project.or(Some(old));
+            }
+            8 => {
+                f.allow(Grant::env("X").unwrap());
+                model.env = true;
+            }
+            9 => {
+                revoke(&f, "project");
+                model.revoke_project();
+            }
+            10 => {
+                f.store.untrust(&f.root).unwrap();
+                let no = if model.no.is_none() && model.broken {
+                    Some(Revoked)
+                } else {
+                    model.no
+                };
+                model = Model {
+                    no,
+                    ..Model::default()
+                };
+            }
+            _ if random(3) == 0 => {
+                // `--untrust` of an older release.
+                let _ = fs::remove_file(f.file());
+                model = Model {
+                    no: model.no,
+                    ..Model::default()
+                };
+            }
+            _ => {
+                revoke(&f, "env:X");
+                model.env = false;
+            }
+        }
+        let last = &log[log.len().saturating_sub(12)..];
+        let answer = f.answer();
+        assert_eq!(answer, model.answer(), "{model:?} {last:?}");
+        assert_eq!(f.store.refusal(&f.root).unwrap(), model.no, "{last:?}");
+        for (flake, name) in [".", "sub"].into_iter().enumerate() {
+            for digest in [A, B] {
+                let counts = model.no.is_none()
+                    && !model.broken
+                    && model.contents[flake] == Some(digest == A);
+                let trusted = f.store.contents_trusted(&f.root, name, ATTR, digest);
+                assert_eq!(trusted.unwrap(), counts, "{model:?} {last:?}");
+            }
+        }
+        let load = f.load();
+        assert_eq!(load.project().is_some(), model.project.is_some());
+        let env = model.env && model.project.is_some();
+        assert_eq!(load.env("X").is_some(), env, "{model:?} {last:?}");
+        // Whatever the model says: a no ends only by an explicit yes, by
+        // `clear_revoked`, or by an older release that deletes its trace.
+        if matches!(before, Some(Declined | Revoked)) && answer != before {
+            assert!(matches!(op, 0..=5 | 11), "{last:?}");
+        }
+    }
+}
+
+/// Let the operations that `fails` picks fail while `run` runs.
+fn with_faults<T>(fails: impl FnMut(&str, &Path) -> bool + 'static, run: impl FnOnce() -> T) -> T {
+    FAULT.set(Some(Box::new(fails)));
+    let result = run();
+    FAULT.take();
+    result
+}
+
+fn is_refusal(path: &Path) -> bool {
+    path.parent().is_some_and(|p| p.ends_with("refusals"))
+}
+
+#[test]
+fn a_full_disk_does_not_keep_a_yes() {
+    let no = |f: &Fixture, answer| f.store.set_answer(&f.root, answer, VIA).unwrap_err();
+    for answer in [Declined, Revoked] {
+        let f = fixture();
+        f.set(Trusted);
+        f.trust_contents(A);
+        let full = |what: &str, path: &Path| what == "write" && is_refusal(path);
+        let error = with_faults(full, || no(&f, answer)).to_string();
+        assert!(error.contains("no write"), "{error}");
+        assert!(!error.contains("still stand"), "{error}");
+        assert_eq!(f.answer(), None);
+        assert!(!f.contents(A));
+        assert!(f.set(answer));
+        assert_eq!(f.answer(), Some(answer));
+
+        // Nothing works: the error says what that means.
+        f.set(Trusted);
+        let error = with_faults(|what, _| what != "sync", || no(&f, answer)).to_string();
+        assert!(error.contains("an earlier yes may still stand"), "{error}");
+        assert_eq!(f.answer(), Some(Trusted));
+
+        // A yes that was taken back leaves no trace but its own file.
+        revoke_project(&f);
+        with_faults(full, || no(&f, answer));
+        assert_eq!(f.answer(), Some(Revoked));
+        with_faults(full, || f.store.untrust(&f.root).unwrap_err());
+        assert_eq!(f.answer(), Some(Revoked));
+
+        // An older no still stands.
+        f.set(Declined);
+        with_faults(full, || {
+            f.store.set_answer(&f.root, Revoked, VIA).unwrap_err()
+        });
+        assert_eq!(f.answer(), Some(Declined));
+    }
+}
+
+/// A retry after a failed sync must not say that all is well without one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_retry_repeats_a_failed_sync() {
+    type Call = fn(&Fixture) -> Result<()>;
+    // Start, call, and the directory that the call changes last.
+    type Start = fn(&Fixture) -> bool;
+    let calls: [(&str, Start, Call, &str); 9] = [
+        ("no", |f| f.set(Trusted), |f| f.try_set(Revoked), "refusals"),
+        ("no, v1", |f| f.set(Trusted), |f| f.try_set(Revoked), "v1"),
+        (
+            "no, yes",
+            |f| f.set(Trusted),
+            |f| f.try_set(Revoked),
+            "projects",
+        ),
+        (
+            "yes",
+            |f| f.set(Revoked),
+            |f| f.try_set(Trusted),
+            "refusals",
+        ),
+        (
+            "first yes",
+            |f| f.allow(Grant::env("X").unwrap()),
+            |f| f.try_set(Trusted),
+            "projects",
+        ),
+        (
+            "clear",
+            |f| f.set(Revoked),
+            |f| f.store.clear_revoked(&f.root).map(drop),
+            "refusals",
+        ),
+        (
+            "revoke",
+            |f| f.set(Trusted),
+            |f| {
+                let project = Revoke::parse("project")?;
+                f.store.revoke(&f.root, &project).map(drop)
+            },
+            "projects",
+        ),
+        (
+            "allow",
+            |f| f.allow(Grant::Project),
+            |f| f.store.allow(&f.root, Grant::env("X")?, VIA).map(drop),
+            "projects",
+        ),
+        (
+            "untrust",
+            |f| f.allow(Grant::Project),
+            |f| f.store.untrust(&f.root).map(drop),
+            "projects",
+        ),
+    ];
+    for (name, start, call, dir) in calls {
+        let f = fixture();
+        start(&f);
+        for _ in 0..3 {
+            let fails = move |what: &str, path: &Path| what == "sync" && path.ends_with(dir);
+            assert!(with_faults(fails, || call(&f)).is_err(), "{name}");
+        }
+        call(&f).unwrap();
+    }
+}
+
+#[test]
+fn a_key_that_is_there_twice_is_not_understood() {
+    let f = fixture();
+    let root = Value::from(ROOT);
+    let pair = format!(r#"{},{}"#, project(T1, VIA), trust(T1, VIA));
+    let put = |text: String| f.put_project(text.as_bytes());
+    put(format!(r#"{{"format":1,"root":{root},"grants":[{pair}]}}"#));
+    assert_eq!(f.answer(), Some(Trusted));
+    for text in [
+        format!(r#"{{"format":2,"format":1,"root":{root},"grants":[{pair}]}}"#),
+        format!(r#"{{"format":1,"root":"/x","root":{root},"grants":[{pair}]}}"#),
+        format!(r#"{{"format":1,"root":{root},"grants":[],"grants":[{pair}]}}"#),
+        // Written in two ways, it is still the same key.
+        format!(r#"{{"format":1,"root":{root},"\u0067rants":[],"grants":[{pair}]}}"#),
+        format!(
+            r#"{{"format":1,"root":{root},"grants":[{},{}]}}"#,
+            project(T1, VIA),
+            trust(T1, VIA)
+                .to_string()
+                .replace(r#""answer":"#, r#""answer":"declined","answer":"#)
+        ),
+        format!(
+            r#"{{"format":1,"root":{root},"grants":[{pair},{{"kind":"mise:x","a":[{{"b":1,"b":1}}]}}]}}"#
+        ),
+    ] {
+        put(text.clone());
+        let error = f.store.answer(&f.root).unwrap_err();
+        assert!(error.is_unreadable_record(), "{text}");
+        assert!(f.store.load(&f.root).is_err(), "{text}");
+    }
+    let good = json!({ "format": 1, "root": ROOT, "answer": "declined",
+                       "granted": T1, "via": VIA })
+    .to_string();
+    for (once, twice) in [
+        (r#""answer":"#, r#""answer":"revoked","answer":"#),
+        (r#""format":"#, r#""format":1,"format":"#),
+    ] {
+        f.put_refusal(good.as_bytes());
+        assert_eq!(f.answer(), Some(Declined));
+        f.put_refusal(good.replace(once, twice).as_bytes());
+        assert_eq!(f.answer(), Some(Revoked));
+        assert_eq!(f.store.refusal(&f.root).unwrap(), Some(Revoked));
+    }
+}
+
+#[test]
+fn only_trusted_is_trusted() {
+    assert!(Trusted.is_trusted());
+    for other in [ContentsOnly, Declined, Revoked] {
+        assert!(!other.is_trusted());
+    }
+}
+
+/// A link to a directory; on Windows a junction, which needs no privilege.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    symlink(target, link).unwrap();
+    #[cfg(target_os = "windows")]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+    }
+}
+
+#[test]
+fn a_canonical_root_is_the_one_form() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let root = canonical_root(&real).unwrap();
+    project_id(&root).unwrap();
+    assert!(!root.to_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(canonical_root(&root).unwrap(), root);
+    assert_eq!(canonical_root(&real.join("..").join("real")).unwrap(), root);
+    link_dir(&real, &tmp.path().join("link"));
+    assert_eq!(canonical_root(&tmp.path().join("link")).unwrap(), root);
+
+    assert!(matches!(
+        canonical_root(&tmp.path().join("missing")),
+        Err(Error::Io { .. })
+    ));
+    fs::write(real.join("flake.nix"), "").unwrap();
+    assert!(matches!(
+        canonical_root(&real.join("flake.nix")),
+        Err(Error::Invalid(_))
+    ));
+    // macOS has no such names.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = real.join(OsStr::from_bytes(b"\xff"));
+        fs::create_dir(&name).unwrap();
+        assert!(matches!(canonical_root(&name), Err(Error::Invalid(_))));
+    }
+}
+
+/// The store takes the root as text, so what became of the directory makes no
+/// difference.
+#[test]
+fn trust_can_be_taken_back_when_the_project_is_gone() {
+    let replace: [fn(&Path); 5] = [
+        |app| fs::remove_dir(app).unwrap(),
+        |app| fs::remove_dir_all(app.parent().unwrap()).unwrap(),
+        |app| {
+            fs::remove_dir(app).unwrap();
+            fs::write(app, "").unwrap();
+        },
+        |app| {
+            fs::remove_dir(app).unwrap();
+            let other = app.with_file_name("other");
+            fs::create_dir(&other).unwrap();
+            link_dir(&other, app);
+        },
+        |app| {
+            // A link whose target is gone as well.
+            fs::remove_dir(app).unwrap();
+            let other = app.with_file_name("other");
+            fs::create_dir(&other).unwrap();
+            link_dir(&other, app);
+            fs::remove_dir(&other).unwrap();
+        },
+    ];
+    for replace in replace {
+        for no in [Declined, Revoked] {
+            let mut f = fixture();
+            let app = f._tmp.path().join("src").join("app");
+            fs::create_dir_all(&app).unwrap();
+            f.root = canonical_root(&app).unwrap();
+            f.set(Trusted);
+            f.trust_contents(A);
+            replace(&app);
+
+            assert_eq!(f.answer(), Some(Trusted));
+            assert!(f.contents(A));
+            assert!(f.set(no));
+            assert!(!f.file().exists());
+            assert_eq!(f.answer(), Some(no));
+            let answered = f.store.answered(&f.root).unwrap().unwrap();
+            assert_eq!((answered.answer(), answered.via()), (no, Some(VIA)));
+            assert_eq!(f.store.refusal(&f.root).unwrap(), Some(no));
+            assert!(!f.contents(A));
+            let cleared = f.store.clear_revoked(&f.root).unwrap();
+            assert_eq!(cleared, no == Revoked);
+
+            f.set(Trusted);
+            revoke_project(&f);
+            assert_eq!(f.answer(), Some(Revoked));
+            f.set(Trusted);
+            assert!(f.store.untrust(&f.root).unwrap());
+            assert_eq!(f.answer(), None);
+        }
+    }
 }
 
 #[test]
@@ -942,17 +1381,58 @@ mod unix {
     /// Only root can give a file away, so this checks nothing for others.
     #[test]
     fn a_refusal_counts_in_another_accounts_store() {
+        use std::os::unix::fs::{chown, lchown};
         if !rustix::process::geteuid().is_root() {
             return;
         }
         let f = fixture();
+        f.set(Trusted);
         f.set(Revoked);
-        for path in [&f.refusal_file(), f.store.dir()] {
-            std::os::unix::fs::chown(path, Some(1), Some(1)).unwrap();
-            assert_eq!(f.store.refusal(&f.root).unwrap(), Some(Revoked));
+        let v1 = f.store.dir().join("v1");
+        let (projects, refusals) = (v1.join("projects"), v1.join("refusals"));
+        let answer = || f.store.answer(&f.root).unwrap_err();
+        // Only the project's own record: nothing is known about the project.
+        chown(f.refusal_file(), Some(1), Some(1)).unwrap();
+        assert_eq!(f.store.refusal(&f.root).unwrap(), Some(Revoked));
+        assert!(answer().is_unreadable_record() && !answer().is_foreign_owner());
+
+        // The whole store, as for `sudo -E`.
+        for path in [f.store.dir(), &v1, &projects, &refusals] {
+            chown(path, Some(1), Some(1)).unwrap();
             assert!(insecure(f.store.answer(&f.root)).contains("owned by uid 1"));
+            assert!(answer().is_foreign_owner() && !answer().is_unreadable_record());
         }
-        assert!(f.store.set_answer(&f.root, Trusted, VIA).is_err());
+        assert_eq!(f.store.refusal(&f.root).unwrap(), Some(Revoked));
+        let error = f.store.set_answer(&f.root, Trusted, VIA).unwrap_err();
+        assert!(error.is_foreign_owner());
+
+        // Something else is wrong as well, anywhere.
+        let record = f.refusal_file();
+        for path in [f.store.dir(), &v1, &projects, &refusals, &record] {
+            let private = mode(path);
+            chmod(path, private | 0o020);
+            assert!(!answer().is_foreign_owner(), "{}", path.display());
+            chmod(path, private);
+            assert!(answer().is_foreign_owner());
+        }
+        let moved = f._tmp.path().join("moved");
+        for path in [&v1, &projects, &refusals, &record] {
+            fs::rename(path, &moved).unwrap();
+            symlink(&moved, path).unwrap();
+            lchown(path, Some(1), Some(1)).unwrap();
+            assert!(!answer().is_foreign_owner(), "{}", path.display());
+            fs::remove_file(path).unwrap();
+            fs::rename(&moved, path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wrong_mode_is_not_a_foreign_owner() {
+        let f = fixture();
+        f.set(Declined);
+        chmod(f.store.dir(), 0o770);
+        let error = f.store.answer(&f.root).unwrap_err();
+        assert!(!error.is_foreign_owner() && !error.is_unreadable_record());
     }
 
     #[test]

@@ -28,14 +28,14 @@ pub(super) const MAX_FILE: u64 = 4 << 20;
 /// The lowercase hex SHA-256 of the project root's bytes: the `<id>` in
 /// `v1/projects/<id>.json`. The root must be absolute, UTF-8 and already
 /// canonical (no `.` or `..` components, repeated or trailing slashes);
-/// canonicalizing it is the caller's job. The file records the root as
+/// making it so is the caller's job, with [canonical_root]. The file records the root as
 /// JSON text, so a project under a path that is not UTF-8 cannot be trusted.
 ///
 /// On Windows, a verbatim disk prefix (`\\?\C:\...`) is stripped and an ASCII
 /// drive letter is uppercased before hashing UTF-8 bytes so `\\?\c:\app`,
 /// `\\?\C:\app`, `c:\app`, and `C:\app` map to the same id.
 pub fn project_id(root: &Path) -> Result<String> {
-    let root = canonical_root(root)?;
+    let root = checked_root(root)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -50,7 +50,33 @@ pub fn project_id(root: &Path) -> Result<String> {
     }
 }
 
-pub(super) fn canonical_root(root: &Path) -> Result<std::borrow::Cow<'_, Path>> {
+/// The canonical root of the project directory `path`, in the one form that
+/// every tool must use: it resolves links, and on Windows it is
+/// `C:\app` rather than `\\?\C:\app`. Every function here that takes a root
+/// wants this form and none makes it, since a link or a second spelling would
+/// get an id, and so an answer, of its own.
+///
+/// `path` must be a directory that exists, and its canonical path must be
+/// UTF-8. Keep the result with whatever you record about the project: when the
+/// directory is gone, only that can take the trust back.
+///
+/// This finds no project around `path`; which directory is the root is the
+/// caller's question. A bind mount, or on Linux a file system that ignores case,
+/// can still give one directory two canonical paths.
+pub fn canonical_root(path: &Path) -> Result<PathBuf> {
+    let real = path.canonicalize().map_err(|e| Error::io(path, e))?;
+    if !real.is_dir() {
+        return Err(Error::invalid(format!(
+            "project root {} is not a directory",
+            path.display()
+        )));
+    }
+    Ok(checked_root(&real)?.into_owned())
+}
+
+/// Check a root by its text alone. The directory may be gone, or be something
+/// else by now, and must not be looked at.
+pub(super) fn checked_root(root: &Path) -> Result<std::borrow::Cow<'_, Path>> {
     check_root(root)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -169,6 +195,9 @@ impl TrustStore {
     }
 
     /// The path of a project's file, for watching it. It may not exist.
+    ///
+    /// `root` is a canonical root, as [canonical_root] gives it. It need
+    /// not exist any more.
     pub fn project_file(&self, root: &Path) -> Result<PathBuf> {
         Ok(self.projects_path().join(file_name(&project_id(root)?)))
     }
@@ -176,6 +205,11 @@ impl TrustStore {
     /// A project's grants. A missing store or file holds none. Takes no lock:
     /// writers rename files into place, so a reader sees the old file or the
     /// new one. Any error means no grant applies.
+    ///
+    /// **This ignores a refusal.** Ask [TrustStore::answer] first.
+    ///
+    /// `root` is a canonical root, as [canonical_root] gives it. It need
+    /// not exist any more.
     pub fn load(&self, root: &Path) -> Result<ProjectGrants> {
         Ok(self
             .show(root)?
@@ -184,8 +218,13 @@ impl TrustStore {
 
     /// A project's file for `trust --show`: every entry with its `granted`
     /// and `via`, unknown kinds included. `None` when there is no file.
+    ///
+    /// **This ignores a refusal.** Ask [TrustStore::answer] first.
+    ///
+    /// `root` is a canonical root, as [canonical_root] gives it. It need
+    /// not exist any more.
     pub fn show(&self, root: &Path) -> Result<Option<ProjectGrants>> {
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         let Some(bytes) = sys::read(self, PROJECTS, &name)? else {
             return Ok(None);
@@ -201,8 +240,11 @@ impl TrustStore {
     /// attribute, and a `nix-config` grant replaces the old set. A `project`
     /// grant never brings back a shared yes that was taken back. Checking a
     /// pin against the current artifact, and asking, are the caller's job.
+    ///
+    /// `root` is a canonical root, as [canonical_root] gives it. It need
+    /// not exist any more.
     pub fn allow(&self, root: &Path, grant: Grant, via: &str) -> Result<bool> {
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         let grant = grant.validate()?;
         let Some(locked) = sys::lock(self, true)? else {
@@ -217,6 +259,7 @@ impl TrustStore {
             now += Duration::from_secs(1);
         }
         if !project.add(grant, rfc3339_utc(now), via) {
+            sys::sync(&locked.projects)?;
             return Ok(false);
         }
         sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
@@ -225,18 +268,24 @@ impl TrustStore {
 
     /// Remove the grants `revoke` matches. Returns how many were removed;
     /// the file is rewritten only when that is not zero.
+    ///
+    /// `root` is a canonical root, as [canonical_root] gives it. It need
+    /// not exist any more.
     pub fn revoke(&self, root: &Path, revoke: &Revoke) -> Result<usize> {
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         let Some(locked) = sys::lock(self, false)? else {
             return Ok(0);
         };
         let Some(mut project) = read_project(&locked, &name, &root)? else {
+            sys::sync(&locked.projects)?;
             return Ok(0);
         };
         let removed = project.remove(revoke);
         if removed > 0 {
             sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
+        } else {
+            sys::sync(&locked.projects)?;
         }
         Ok(removed)
     }
@@ -245,14 +294,20 @@ impl TrustStore {
     /// included. Returns whether there was one. The file itself is not
     /// checked first, so an unreadable or insecure file can be removed.
     ///
-    /// This records no refusal. Use [TrustStore::set_answer] with
-    /// [super::Answer::Revoked] to take a yes back in every tool.
+    /// This records no refusal, except when the file shows a shared yes that
+    /// was taken back: that must not be forgotten along with it. Use
+    /// [TrustStore::set_answer] with [super::Answer::Revoked] to take a yes back
+    /// in every tool.
+    ///
+    /// `root` is a canonical root, as [canonical_root] gives it. It need
+    /// not exist any more.
     pub fn untrust(&self, root: &Path) -> Result<bool> {
-        let name = file_name(&project_id(root)?);
+        let root = checked_root(root)?;
+        let name = file_name(&project_id(&root)?);
         let Some(locked) = sys::lock(self, false)? else {
             return Ok(false);
         };
-        sys::remove(&locked.projects, &name)
+        self.delete_project(&locked, &name, &root)
     }
 
     fn v1_path(&self) -> PathBuf {
@@ -304,6 +359,26 @@ pub(super) fn file_name(id: &str) -> String {
     format!("{id}.json")
 }
 
+#[cfg(test)]
+type Fault = Box<dyn FnMut(&str, &Path) -> bool>;
+
+#[cfg(test)]
+thread_local! {
+    /// Says for a test which `write`, `delete` or `sync` of a path fails.
+    pub(super) static FAULT: std::cell::RefCell<Option<Fault>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Fail here if a test wants that.
+fn fault(what: &str, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAULT.with_borrow_mut(|f| f.as_mut().is_some_and(|f| f(what, path))) {
+        return Err(Error::io(path, std::io::Error::other(format!("no {what}"))));
+    }
+    let _ = (what, path);
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Expect {
     Dir,
@@ -317,12 +392,15 @@ enum Checks {
     All,
     /// Its type only, for [TrustStore::refusal].
     Type,
+    /// All but its owner.
+    NotOwner,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) mod sys {
+    use super::super::FOREIGN_OWNER;
     use super::super::{Error, Result};
-    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore};
+    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore, fault};
     use rustix::fs::{AtFlags, CWD, FileType, FlockOperation, Mode, OFlags};
     use rustix::io::Errno;
     use std::fs::File;
@@ -360,7 +438,7 @@ pub(super) mod sys {
                 return Ok(None);
             };
             if create {
-                rustix::fs::fsync(&self.v1).map_err(|e| Error::io(&v1_path, e))?;
+                sync_dir(&self.v1, &v1_path)?;
             }
             Ok(Some(Dir { file, path }))
         }
@@ -374,7 +452,12 @@ pub(super) mod sys {
         sub: &str,
         name: &str,
     ) -> Result<Option<Vec<u8>>> {
-        read_with(store, sub, name, MAX_FILE, Checks::All)
+        let read = read_with(store, sub, name, MAX_FILE, Checks::All);
+        if read.as_ref().is_err_and(Error::is_foreign_owner) {
+            // The check stopped there. Name what else is wrong, if anything.
+            read_with(store, sub, name, 0, Checks::NotOwner)?;
+        }
+        read
     }
 
     /// [read] for a refusal whose owner and mode don't matter. Somebody else
@@ -460,13 +543,27 @@ pub(super) mod sys {
 
     /// Delete a file without checking it. Returns whether there was one.
     pub(in super::super) fn remove(dir: &Dir, name: &str) -> Result<bool> {
-        match rustix::fs::unlinkat(&dir.file, name, AtFlags::empty()) {
-            Ok(()) => {}
-            Err(Errno::NOENT) => return Ok(false),
-            Err(e) => return Err(Error::io(dir.path.join(name), e)),
-        }
-        rustix::fs::fsync(&dir.file).map_err(|e| Error::io(&dir.path, e))?;
-        Ok(true)
+        let path = dir.path.join(name);
+        fault("delete", &path)?;
+        let removed = match rustix::fs::unlinkat(&dir.file, name, AtFlags::empty()) {
+            Ok(()) => true,
+            Err(Errno::NOENT) => false,
+            Err(e) => return Err(Error::io(path, e)),
+        };
+        sync(dir)?;
+        Ok(removed)
+    }
+
+    /// Bring what changed in a directory to disk. A caller that finds nothing
+    /// to do does this as well: an earlier one may have changed it and failed
+    /// here.
+    pub(in super::super) fn sync(dir: &Dir) -> Result<()> {
+        sync_dir(&dir.file, &dir.path)
+    }
+
+    fn sync_dir(dir: &File, path: &Path) -> Result<()> {
+        fault("sync", path)?;
+        rustix::fs::fsync(dir).map_err(|e| Error::io(path, e))
     }
 
     /// Write `bytes` to a temporary file in `dir`, fsync it, rename it
@@ -490,6 +587,7 @@ pub(super) mod sys {
             Err(e) => return Err(Error::io(&temp_path, e)),
         }
         let written = (|| -> Result<()> {
+            fault("write", &dir_path.join(name))?;
             let fd = rustix::fs::openat(
                 projects,
                 temp.as_str(),
@@ -510,7 +608,7 @@ pub(super) mod sys {
             let _ = rustix::fs::unlinkat(projects, temp.as_str(), AtFlags::empty());
         }
         written?;
-        rustix::fs::fsync(projects).map_err(|e| Error::io(dir_path, e))
+        sync(dir)
     }
 
     /// The ownership, mode and type checks, on an open descriptor.
@@ -531,10 +629,13 @@ pub(super) mod sys {
             return Ok(());
         }
         let uid = rustix::process::geteuid().as_raw();
-        if meta.uid() != uid {
+        if checks != Checks::NotOwner && meta.uid() != uid {
             return Err(Error::insecure(
                 path,
-                format!("owned by uid {}, not the current user ({uid})", meta.uid()),
+                format!(
+                    "{FOREIGN_OWNER}uid {}, not the current user ({uid})",
+                    meta.uid()
+                ),
             ));
         }
         if meta.mode() & 0o077 != 0 {
@@ -752,8 +853,9 @@ pub(super) mod sys {
 
 #[cfg(target_os = "windows")]
 pub(super) mod sys {
+    use super::super::FOREIGN_OWNER;
     use super::super::{Error, Result};
-    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore};
+    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore, fault};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -808,7 +910,12 @@ pub(super) mod sys {
         sub: &str,
         name: &str,
     ) -> Result<Option<Vec<u8>>> {
-        read_with(store, sub, name, MAX_FILE, Checks::All)
+        let read = read_with(store, sub, name, MAX_FILE, Checks::All);
+        if read.as_ref().is_err_and(Error::is_foreign_owner) {
+            // The check stopped there. Name what else is wrong, if anything.
+            read_with(store, sub, name, 0, Checks::NotOwner)?;
+        }
+        read
     }
 
     /// [read] for a refusal whose owner doesn't matter. Somebody else may
@@ -891,11 +998,17 @@ pub(super) mod sys {
     /// Delete a file without checking it. Returns whether there was one.
     pub(in super::super) fn remove(dir: &Dir, name: &str) -> Result<bool> {
         let path = dir.path.join(name);
+        fault("delete", &path)?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::io(path, e)),
         }
+    }
+
+    /// Windows has no way to bring only a directory to disk.
+    pub(in super::super) fn sync(_dir: &Dir) -> Result<()> {
+        Ok(())
     }
 
     /// Write `bytes` to a temporary file in `dir`, sync it, drop the
@@ -919,6 +1032,7 @@ pub(super) mod sys {
             Err(e) => return Err(Error::io(&temp_path, e)),
         }
         let written = (|| -> Result<()> {
+            fault("write", &dir_path.join(name))?;
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -957,7 +1071,7 @@ pub(super) mod sys {
         if !right_type {
             return Err(Error::insecure(path, format!("not {what}")));
         }
-        if checks == Checks::Type {
+        if checks != Checks::All {
             return Ok(());
         }
         let sd = GetSecurityInfo(
@@ -984,7 +1098,7 @@ pub(super) mod sys {
         }
         Err(Error::insecure(
             path,
-            format!("owned by {owner}, not the current user ({current})"),
+            format!("{FOREIGN_OWNER}{owner}, not the current user ({current})"),
         ))
     }
 

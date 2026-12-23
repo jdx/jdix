@@ -10,8 +10,8 @@
 //! lock and look at the refusal last, so they can't miss a no that overtook
 //! the yes they read.
 use super::file::{Contents, OLD_VIA, Yes};
-use super::store::{MAX_FILE, REFUSALS, canonical_root, file_name, read_project, rfc3339_utc, sys};
-use super::{Entry, Error, ProjectGrants, Result, TrustStore, project_id};
+use super::store::{MAX_FILE, REFUSALS, checked_root, file_name, read_project, rfc3339_utc, sys};
+use super::{Entry, Error, ProjectGrants, Result, TrustStore, json, project_id};
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::time::SystemTime;
@@ -26,8 +26,9 @@ const FORMAT: u64 = 1;
 pub enum Answer {
     /// The project's code may run, now and after it changes.
     Trusted,
-    /// Only exact contents are trusted. Ask [TrustStore::contents_trusted].
-    Contents,
+    /// Not a yes to the project: only exact contents are trusted. Ask
+    /// [TrustStore::contents_trusted].
+    ContentsOnly,
     /// Never trust it and never ask. Only an explicit yes changes that.
     Declined,
     /// An earlier yes was taken back. Older records of a yes, in whatever
@@ -36,12 +37,18 @@ pub enum Answer {
 }
 
 impl Answer {
+    /// Whether the project's code may run whatever it is now. True only for
+    /// [Answer::Trusted].
+    pub fn is_trusted(self) -> bool {
+        matches!(self, Self::Trusted)
+    }
+
     /// The `answer` in a refusal file; only a no has one.
     fn refusal_name(self) -> Option<&'static str> {
         match self {
             Self::Declined => Some("declined"),
             Self::Revoked => Some("revoked"),
-            Self::Trusted | Self::Contents => None,
+            Self::Trusted | Self::ContentsOnly => None,
         }
     }
 }
@@ -60,7 +67,7 @@ impl Answered {
     }
 
     /// The tool and version that recorded the answer. For
-    /// [Answer::Contents], the entry recorded last.
+    /// [Answer::ContentsOnly], the entry recorded last.
     ///
     /// `None` only for an [Answer::Revoked] that nobody recorded as such: it
     /// follows from a yes that lost its partner, or from a record that is
@@ -104,6 +111,9 @@ impl TrustStore {
     /// The answer recorded for the project in exactly this directory, or
     /// `None` when there is none. A parent's or child's answer never counts.
     ///
+    /// `root` is a canonical root, as [super::canonical_root] gives it. It need
+    /// not exist any more.
+    ///
     /// Takes no lock and can be called at each use. Don't keep the answer in
     /// a cache on disk. On any error the project is not trusted; see
     /// [Error::is_unreadable_record].
@@ -112,6 +122,9 @@ impl TrustStore {
     }
 
     /// [TrustStore::answer] with when and by what it was recorded.
+    ///
+    /// `root` is a canonical root, as [super::canonical_root] gives it. It need
+    /// not exist any more.
     pub fn answered(&self, root: &Path) -> Result<Option<Answered>> {
         let project = match self.find(root)? {
             Found::Refused(no) => return Ok(Some(no)),
@@ -121,7 +134,7 @@ impl TrustStore {
         Ok(match project.yes() {
             Yes::Nothing => None,
             Yes::Trusted(entry) => Some(Answered::from_entry(Answer::Trusted, entry)),
-            Yes::Contents(entry) => Some(Answered::from_entry(Answer::Contents, entry)),
+            Yes::ContentsOnly(entry) => Some(Answered::from_entry(Answer::ContentsOnly, entry)),
             Yes::Broken => Some(Answered::unclear()),
         })
     }
@@ -133,16 +146,25 @@ impl TrustStore {
     /// - [Answer::Trusted] also records the `project` grant. Beside a standing
     ///   `project` grant it leaves other grants as they are. Without one they
     ///   counted for nothing, and are removed rather than brought back. It ends
-    ///   a refusal, and grants from before that don't come back either. `via`
+    ///   a refusal, and then starts from an empty project file, so that nothing
+    ///   from before comes back; entries of unknown kinds go as well. `via`
     ///   must not be `jdix trust`, which older releases write.
+    /// - [Answer::ContentsOnly] is an error; see [TrustStore::trust_contents].
     /// - [Answer::Declined] and [Answer::Revoked] delete the project file, and
-    ///   with it every grant, unknown kinds included. On an error the refusal
-    ///   may be recorded already, but no yes was.
-    /// - [Answer::Contents] is an error; see [TrustStore::trust_contents].
+    ///   with it every grant, unknown kinds included. When the refusal can't be
+    ///   written, as on a full disk, the project file is deleted all the same,
+    ///   unless it already shows a yes that was taken back.
     ///
+    /// On an error, nothing is certain: **an earlier yes may still stand** after a
+    /// no that failed. Report the error, and don't tell the user that the
+    /// project is no longer trusted. Calling this again is safe.
     /// Whether the user said so is the caller's job. Record a yes only from an
     /// explicit command, a prompt or a command typed on a terminal, never from
     /// CI or a setting, and not for another account's project unless asked.
+    ///
+    /// `root` is a canonical root, as [super::canonical_root] gives it. To take
+    /// trust back from a project that is gone, pass the canonical path it had:
+    /// no function of the store looks at the project itself.
     pub fn set_answer(&self, root: &Path, answer: Answer, via: &str) -> Result<bool> {
         match (answer, answer.refusal_name()) {
             (Answer::Trusted, _) => {
@@ -162,8 +184,11 @@ impl TrustStore {
     /// Never clears [Answer::Declined], nor a record this version doesn't
     /// understand: that might be one. Grants that the revocation took along go
     /// as well, and there is no answer afterwards.
+    ///
+    /// `root` is a canonical root, as [super::canonical_root] gives it. It need
+    /// not exist any more.
     pub fn clear_revoked(&self, root: &Path) -> Result<bool> {
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         // A refusal can stand in a store without a projects directory.
         let create = self.read_refusal(&root)?.is_some();
@@ -182,9 +207,11 @@ impl TrustStore {
             return sys::remove(&refusals, &name);
         }
         let Some(mut project) = read_project(&locked, &name, &root)? else {
+            self.settle(&locked)?;
             return Ok(false);
         };
         if !project.clear_broken() {
+            self.settle(&locked)?;
             return Ok(false);
         }
         sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
@@ -204,8 +231,11 @@ impl TrustStore {
     /// trust directory down may be a link, only a regular file is read, up to
     /// 64 KiB, and an error names the path but nothing from the file. On
     /// Windows, see the crate documentation.
+    ///
+    /// `root` is a canonical root, as [super::canonical_root] gives it. It need
+    /// not exist any more.
     pub fn refusal(&self, root: &Path) -> Result<Option<Answer>> {
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         let bytes = sys::read_unowned(self, &name, MAX_REFUSAL)?;
         Ok(bytes.map(|bytes| refusal_or_unclear(&root, &bytes).answer))
@@ -220,6 +250,9 @@ impl TrustStore {
     /// Returns false, writing nothing, when it was recorded already. The rules
     /// for `via` and for whose yes counts are those of
     /// [TrustStore::set_answer].
+    ///
+    /// `root` is a canonical root, as [super::canonical_root] gives it. It need
+    /// not exist any more.
     pub fn trust_contents(
         &self,
         root: &Path,
@@ -236,6 +269,9 @@ impl TrustStore {
 
     /// Whether these exact contents have a yes, and the project has no
     /// refusal. A yes to the whole project doesn't count here.
+    ///
+    /// `root` is a canonical root, as [super::canonical_root] gives it. It need
+    /// not exist any more.
     pub fn contents_trusted(
         &self,
         root: &Path,
@@ -251,10 +287,18 @@ impl TrustStore {
     }
 
     fn find(&self, root: &Path) -> Result<Found> {
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         // A yes that a crash left beside a refusal never counts, not even for
         // a reader that sees the refusal go because of a new answer.
-        if let Some(no) = self.read_refusal(&root)? {
+        let refusal = self.read_refusal(&root);
+        if refusal.as_ref().is_err_and(Error::is_foreign_owner)
+            && let Err(e) = self.show(&root)
+            && !e.is_foreign_owner()
+        {
+            // Not only the owner is wrong.
+            return Err(e);
+        }
+        if let Some(no) = refusal? {
             return Ok(Found::Refused(no));
         }
         let project = self.show(&root);
@@ -284,7 +328,7 @@ impl TrustStore {
                 "a yes can't be recorded via {OLD_VIA:?}: older releases write that"
             )));
         }
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         let Some(locked) = sys::lock(self, true)? else {
             return Err(Error::invalid("trust store could not be created"));
@@ -307,6 +351,7 @@ impl TrustStore {
             ));
         }
         if !record(&mut project, &rfc3339_utc(SystemTime::now())) && refusals.is_none() {
+            self.settle(&locked)?;
             return Ok(false);
         }
         sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
@@ -318,27 +363,105 @@ impl TrustStore {
     }
 
     fn record_no(&self, root: &Path, answer: Answer, answer_name: &str, via: &str) -> Result<bool> {
-        let root = canonical_root(root)?;
+        let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         let Some(locked) = sys::lock(self, true)? else {
             return Err(Error::invalid("trust store could not be created"));
         };
+        let written = match self.write_refusal(&locked, &name, &root, answer, answer_name, via) {
+            Ok(written) => written,
+            Err(e) => return Err(self.take_back_only(&locked, &name, &root, e)),
+        };
+        step()?;
+        let removed = sys::remove(&locked.projects, &name)?;
+        Ok(written || removed)
+    }
+
+    /// Returns false when that refusal is there already. It is on disk either
+    /// way, also when an earlier call failed to make sure of that.
+    fn write_refusal(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        answer: Answer,
+        answer_name: &str,
+        via: &str,
+    ) -> Result<bool> {
         let Some(refusals) = locked.refusals(self, true)? else {
             return Err(Error::invalid("trust store could not be created"));
         };
         // One that can't be read is replaced.
-        let recorded = sys::read_in(&refusals, &name, MAX_REFUSAL)
+        let recorded = sys::read_in(&refusals, name, MAX_REFUSAL)
             .ok()
             .flatten()
-            .and_then(|bytes| parse_refusal(&root, &bytes))
+            .and_then(|bytes| parse_refusal(root, &bytes))
             .is_some_and(|no| no.answer == answer);
-        if !recorded {
-            let bytes = refusal_bytes(&root, answer_name, via)?;
-            sys::replace(&refusals, &name, &bytes, MAX_REFUSAL)?;
+        if recorded {
+            sys::sync(&refusals)?;
+        } else {
+            let bytes = refusal_bytes(root, answer_name, via)?;
+            sys::replace(&refusals, name, &bytes, MAX_REFUSAL)?;
         }
-        step()?;
-        let removed = sys::remove(&locked.projects, &name)?;
-        Ok(!recorded || removed)
+        Ok(!recorded)
+    }
+
+    /// Take a yes back although `failed` kept the refusal from being written.
+    /// Returns the error to report.
+    fn take_back_only(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        failed: Error,
+    ) -> Error {
+        // Without a refusal, a project file that shows a yes taken back is the
+        // only no there is.
+        if read_project(locked, name, root)
+            .is_ok_and(|p| p.is_some_and(|p| matches!(p.yes(), Yes::Broken)))
+        {
+            return failed;
+        }
+        let Err(e) = sys::remove(&locked.projects, name) else {
+            return failed;
+        };
+        if matches!(self.read_refusal(root), Ok(Some(_))) {
+            // An older no stands, so the yes doesn't.
+            return failed;
+        }
+        let path = locked.projects.path.join(name);
+        let text =
+            format!("an earlier yes may still stand: {e}; and no refusal was recorded: {failed}");
+        Error::io(path, std::io::Error::other(text))
+    }
+
+    /// [TrustStore::untrust] with the lock held.
+    pub(super) fn delete_project(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+    ) -> Result<bool> {
+        let taken_back = read_project(locked, name, root)
+            .is_ok_and(|p| p.is_some_and(|p| matches!(p.yes(), Yes::Broken)));
+        if taken_back && self.read_refusal(root)?.is_none() {
+            let (answer, via) = (
+                Answer::Revoked,
+                concat!("jdix-trust ", env!("CARGO_PKG_VERSION")),
+            );
+            self.write_refusal(locked, name, root, answer, "revoked", via)?;
+        }
+        sys::remove(&locked.projects, name)
+    }
+
+    /// Make sure of what an earlier call changed, before this one says that
+    /// there is nothing to do: that call may have failed to.
+    fn settle(&self, locked: &sys::Locked) -> Result<()> {
+        sys::sync(&locked.projects)?;
+        if let Some(refusals) = locked.refusals(self, false)? {
+            sys::sync(&refusals)?;
+        }
+        Ok(())
     }
 }
 
@@ -369,7 +492,7 @@ fn parse_refusal(root: &Path, bytes: &[u8]) -> Option<Answered> {
     if bytes.len() as u64 > MAX_REFUSAL {
         return None;
     }
-    let Ok(Value::Object(top)) = serde_json::from_slice(bytes) else {
+    let Ok(Value::Object(top)) = json::parse(bytes) else {
         return None;
     };
     let text = |key: &str| top.get(key).and_then(Value::as_str);
