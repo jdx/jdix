@@ -213,6 +213,12 @@ pub struct Settings {
     )]
     pub max_free: u64,
 
+    /// Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.
+    ///
+    /// Linux only; ignored elsewhere. Global/operator only.
+    #[usage(scope = "global", default = false, env = "JDIX_GPU")]
+    pub gpu: bool,
+
     /// Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.
     ///
     /// Global/operator only. `JDIX_STRICT_TRUST` can turn it on but not off. It also applies to `jdix nix`.
@@ -650,6 +656,7 @@ fn resolve_native_with_excluded(
         gc_interval_hours: settings.gc_interval_hours,
         min_free: settings.min_free,
         max_free: settings.max_free,
+        gpu: settings.gpu,
         strict_trust,
         strict_trust_unknown,
         ..Config::default()

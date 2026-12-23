@@ -91,6 +91,17 @@ Minimum hours between routine automatic GC checks.
 
 Global/operator only.
 
+## `gpu`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Scope:** only from your own configuration, never from a project file
+- **Set with:** `JDIX_GPU`
+
+Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.
+
+Linux only; ignored elsewhere. Global/operator only.
+
 ## `max-free`
 
 - **Type:** `uint`

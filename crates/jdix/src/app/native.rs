@@ -4,7 +4,7 @@
 use super::args::{self, Globals};
 use super::settings::{self, ProjectCaches};
 use super::shell::{self, DevShell, Enter, Hook};
-use super::{Context, Error, Result, eval, flake, gc, path_info, settings_cli};
+use super::{Context, Error, Result, eval, flake, gc, gpu, path_info, settings_cli};
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -167,6 +167,9 @@ pub struct Dev {
     /// Override a flake input for this command
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
+    /// Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
+    #[usage(long)]
+    pub gpu: bool,
     #[usage(flatten)]
     pub deny: Deny,
     /// Flake reference with an optional attribute path
@@ -184,6 +187,9 @@ pub struct X {
     /// Run the dev shell's shellHook first
     #[usage(long)]
     pub hook: bool,
+    /// Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
+    #[usage(long)]
+    pub gpu: bool,
     #[usage(flatten)]
     pub build: BuildFlags,
     #[usage(flatten)]
@@ -199,6 +205,9 @@ pub struct X {
 /// Run a flake app or a package's main program
 #[derive(Args)]
 pub struct Run {
+    /// Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
+    #[usage(long)]
+    pub gpu: bool,
     #[usage(flatten)]
     pub build: BuildFlags,
     #[usage(flatten)]
@@ -698,6 +707,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         Verb::Dev(cmd) => {
             ctx.typed = Some("jdix dev");
             cmd.deny.check()?;
+            let gpu = gpu::wanted(&ctx, cmd.gpu)?;
             override_inputs(&mut ctx, &cmd.override_input)?;
             let enter = Enter {
                 installable: cmd.flake,
@@ -711,12 +721,14 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 keep: Vec::new(),
                 profile: None,
                 data_only: false,
+                gpu,
             };
             shell::enter(&ctx, enter, command(cmd.command))
         }
         Verb::X(cmd) => {
             ctx.typed = Some("jdix x");
             cmd.deny.check()?;
+            let gpu = gpu::wanted(&ctx, cmd.gpu)?;
             cmd.build.apply(&mut ctx)?;
             if cmd.command.is_empty() {
                 return Err(Error::Usage("jdix x needs a command after '--'".into()));
@@ -736,23 +748,25 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     keep: Vec::new(),
                     profile: None,
                     data_only: true,
+                    gpu,
                 };
                 return shell::enter(&ctx, enter, command(cmd.command));
             }
             let packages = args::Shell {
                 installables: cmd.refs,
             };
-            shell::shell(&ctx, packages, command(cmd.command))
+            shell::shell(&ctx, packages, command(cmd.command), gpu)
         }
         Verb::Run(cmd) => {
             ctx.typed = Some("jdix run");
             cmd.deny.check()?;
+            let gpu = gpu::wanted(&ctx, cmd.gpu)?;
             cmd.build.apply(&mut ctx)?;
             let run = args::Run {
                 installable: cmd.flake,
                 args: cmd.args,
             };
-            shell::run(&ctx, run, None)
+            shell::run(&ctx, run, None, gpu)
         }
         Verb::Env(cmd) => {
             ctx.typed = Some("jdix env");
