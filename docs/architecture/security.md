@@ -66,7 +66,7 @@ By default a grant for a project outlives most changes to it. With `strict-trust
 |---|---|
 | `jdix dev`, `jdix x --hook`, `jdix env --hook`, `jdix run`, `jdix x REF`, and the commands under `jdix nix` that run code | ask on a terminal, fail otherwise |
 | `jdix env`, `jdix x` | ask on a terminal, otherwise leave out code-bearing variables and shell functions, with a warning. `jdix env` never asks when a script or a shell reads its output |
-| `jdix build`, `jdix eval` | work as before: they run nothing of the project outside of the sandbox |
+| `jdix build`, `jdix check`, `jdix eval` | work as before: they run nothing of the project outside of the sandbox |
 
 - For a dev shell, the yes covers its derivation: the hook, the variables, the functions, and every program and script that they name by store path. If any of it changes, `jdix` asks again. For a plain `mkShell`, a change to another file of the project doesn't matter. With `src = ./.` or `${self}` in the shell, or a package of the project as the shell or in it, the whole source is usually part of the derivation, so a change to any file asks again.
 - For a package or an app, the yes covers its outputs or its program. One yes covers every program of a package.

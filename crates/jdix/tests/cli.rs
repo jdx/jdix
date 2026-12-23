@@ -3,6 +3,7 @@
 //! any builder: every package is substituted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod checks;
 mod evaluations;
 mod go_proxy;
 #[cfg(target_os = "linux")]

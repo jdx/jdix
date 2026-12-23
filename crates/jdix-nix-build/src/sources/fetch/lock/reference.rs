@@ -615,18 +615,21 @@ pub(super) fn plain_git_options(reference: &str) -> bool {
         })
 }
 
-struct Parameter<'a> {
+pub(super) struct Parameter<'a> {
     /// Decoded.
-    name: String,
+    pub name: String,
     /// As written.
-    value: &'a str,
+    pub value: &'a str,
     /// The whole parameter as written.
-    part: &'a str,
+    pub part: &'a str,
 }
 
 /// Split a query. Names are decoded here and nowhere else, so that a parameter
 /// is the same one however it is written.
-fn parameters<'a>(reference: &str, query: &'a str) -> Result<Vec<Parameter<'a>>, BuildError> {
+pub(super) fn parameters<'a>(
+    reference: &str,
+    query: &'a str,
+) -> Result<Vec<Parameter<'a>>, BuildError> {
     query
         .split('&')
         .filter(|part| !part.is_empty())
@@ -667,7 +670,7 @@ pub fn reference_parameters(reference: &str) -> Result<BTreeMap<String, String>,
     Ok(params)
 }
 
-fn decode(reference: &str, text: &str) -> Result<String, BuildError> {
+pub(super) fn decode(reference: &str, text: &str) -> Result<String, BuildError> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -743,7 +746,11 @@ pub(super) fn to_url(attrs: &Attrs) -> String {
                 ("file", true) => "file+",
                 _ => "",
             };
-            (format!("{prefix}{url}"), &["type", "url", "lastModified"])
+            // Nix 2.36.1 does not show what an immutable link says about its commit.
+            (
+                format!("{prefix}{url}"),
+                &["type", "url", "lastModified", "rev", "revCount"],
+            )
         }
         "indirect" => {
             let mut base = format!("flake:{}", text("id"));
@@ -1108,6 +1115,8 @@ mod tests {
         let tarball = attrs(json!({
             "lastModified": 1,
             "narHash": "sha256-AAAA+A==",
+            "rev": "0123456789abcdef0123456789abcdef01234567",
+            "revCount": 9,
             "type": "tarball",
             "url": "https://example.com/a.tar.gz"
         }));

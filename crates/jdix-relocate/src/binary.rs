@@ -2,6 +2,7 @@
 pub(crate) mod adhoc;
 mod archive;
 mod beam;
+pub(crate) mod fontconfig;
 mod info;
 mod jimage;
 mod ocaml;
@@ -216,6 +217,10 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
+    }
+    if fontconfig::is_cache(bytes) {
+        let changed = fontconfig::rewrite(bytes, |name| paths.rewrite(name))?;
+        return Ok(Rewritten::changed(changed));
     }
     if archive::is_object(bytes) {
         let changed = archive::rewrite_object(bytes, paths)?;
