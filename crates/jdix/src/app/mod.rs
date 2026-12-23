@@ -266,13 +266,20 @@ impl Context {
 }
 
 /// Who answers jdix's questions. A unit test never asks the terminal it
-/// runs in.
+/// runs in, and a process in the background can't.
 pub fn prompter() -> jdix_ui::prompt::Prompter {
-    if cfg!(test) {
+    if cfg!(test) || in_background() {
         jdix_ui::prompt::Prompter::unattended()
     } else {
         jdix_ui::prompt::Prompter::from_env()
     }
+}
+
+/// Whether the terminal belongs to another process group, as for a command that
+/// a script starts through `timeout`. Reading from it would stop this process.
+fn in_background() -> bool {
+    let group = rustix::termios::tcgetpgrp(std::io::stdin());
+    group.is_ok_and(|group| group != rustix::process::getpgrp())
 }
 
 /// Whether somebody can answer a question about code that would run. Entering a
