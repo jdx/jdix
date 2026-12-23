@@ -38,7 +38,56 @@ When invoked with `--json`, `jdix` emits:
 [{"drvPath":"/nix/store/...-app.drv","outputs":{"out":"/nix/store/...-app"}}]
 ```
 
+Build every package of the flake for your system with `--all`:
+
+```sh
+jdix build --all
+jdix build --all -k          # continue after a failure
+jdix build --all --dry-run
+```
+
+This builds `packages.<system>`, not `legacyPackages`. A package that nixpkgs marks as broken or unsupported on your system is skipped with a warning. Any other package that does not evaluate or build is a failure. `--all` cannot be combined with `-o`.
+
+With `--json`, each entry also has the package's `name` and a `status`: `built`, `planned` (with `--dry-run`) or `skipped`. A skipped package has a `reason`, `broken` or `unsupported`, and no `outputs`:
+
+```json
+[{"drvPath":"/nix/store/...-app.drv","name":"app","outputs":{"out":"/home/you/.jdix/..."},"status":"built"},{"name":"old","reason":"broken","status":"skipped"}]
+```
+
 *(Need upstream `nix build` behavior including automatic `./result` symlinks? Use `jdix nix build` or the `nix` symlink.)*
+
+## Running checks
+
+Build everything in `checks.<system>`, or only the checks you name:
+
+```sh
+jdix check
+jdix check clippy fmt
+jdix check --flake github:OWNER/REPO
+```
+
+`jdix check` continues after a failure, so one CI run reports every broken check, and exits 1 if any failed:
+
+```text
+failed clippy
+passed fmt
+passed tests
+```
+
+Errors, the output of a failed build and a summary such as `1 of 3 checks failed: clippy` go to stderr. Other options:
+
+- `--fail-fast` stops at the first failure and reports the rest as `skipped`.
+- `--dry-run` evaluates the checks and shows what would be built, without building. This is what `nix flake check --no-build` does.
+- `--no-build` only downloads from binary caches, as in `jdix build`. A check that would have to be built fails.
+- `--json` prints one object:
+
+```json
+{"checks":[{"drvPath":"/nix/store/...-clippy.drv","error":"builder failed with exit status: 101","name":"clippy","status":"failed"}],"system":"x86_64-linux"}
+```
+
+`status` is `passed`, `failed`, `skipped` or `planned` (with `--dry-run`). `drvPath` is missing if a check did not evaluate or was skipped.
+
+Unlike `nix flake check`, `jdix check` looks only at `checks`. It does not evaluate packages, dev shells or NixOS configurations. To also build the packages, run `jdix build --all`. A flake without checks for your system is a warning, not a failure.
 
 ## Executing tools & running flake apps
 
@@ -134,7 +183,7 @@ The error names the input and the flake that declares it. To supply a local path
 jdix build --override-input dep/lib git+file:///work/lib
 ```
 
-`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, the commands that use the flake (`jdix build`, `run`, `x`, `dev`, `env`, `eval` and `ls`) need the option too, and fail without it. Setting the path in your `flake.nix` works for every command.
+`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, the commands that use the flake (`jdix build`, `check`, `run`, `x`, `dev`, `env`, `eval` and `ls`) need the option too, and fail without it. Setting the path in your `flake.nix` works for every command.
 
 If the `flake.lock` of your own flake already has such an input, it is kept until you update that input or one above it: `jdix update dep` also resolves `dep/lib` again, and can refuse it. A lock does not record who named the path. If you wrote it with `jdix lock --override-input`, `jdix lock` keeps it, but `jdix update dep/lib` needs the option again:
 
@@ -150,7 +199,7 @@ jdix update dep/lib --override-input dep/lib git+file:///work/lib
 
 ## When a flake is evaluated again
 
-`jdix dev`, `env`, `x`, `build`, `run` and `nix path-info` save the evaluation of a local flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
+`jdix dev`, `env`, `x`, `build`, `check`, `run` and `nix path-info` save the evaluation of a local flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
 
 - every project file and directory listing that the evaluation read, including `flake.nix` and `flake.lock`
 - whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`)
@@ -169,5 +218,6 @@ These are evaluated every time:
 - flakes whose code fetches a source during evaluation
 - flakes with a locked input that `jdix` could not get, even if nothing needs it
 - `jdix eval` and `jdix ls`
+- the list of names that `jdix check` and `jdix build --all` start with. Each check or package is reused as above
 
 `-v` says whether an evaluation was reused, or why not. `jdix` keeps at most 256 evaluations or 512 MiB and removes the least recently used ones first. You can delete the directory at any time.
