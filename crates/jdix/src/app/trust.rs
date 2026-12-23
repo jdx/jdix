@@ -35,6 +35,21 @@ fn shell_word(text: &str) -> String {
             .all(|b| b.is_ascii_alphanumeric() || b"/._-=:,+@%".contains(&b))
     {
         text.to_owned()
+    } else if text.contains(|c: char| c.is_control() || reorders(c)) {
+        // Print no terminal controls, in a form the shell reads back.
+        let mut word = String::from("$'");
+        for c in text.chars() {
+            match c {
+                '\'' | '\\' => word.extend(['\\', c]),
+                c if c.is_control() || reorders(c) => {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        word += &format!("\\{byte:03o}");
+                    }
+                }
+                c => word.push(c),
+            }
+        }
+        word + "'"
     } else {
         devenv::quote(text)
     }
@@ -260,15 +275,16 @@ pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
     if captured.code_bearing().is_empty() {
         return Ok(Vec::new());
     }
-    data_only_in(&store()?, captured)
+    // A remote flake has no project to hold grants, so it needs no store.
+    let store = captured.origin.is_some().then(store).transpose()?;
+    data_only_in(store.as_ref(), captured)
 }
 
-fn data_only_in(store: &TrustStore, captured: &mut Captured) -> Result<Vec<String>> {
-    // A remote flake has no project to hold grants.
+fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<Vec<String>> {
     let root = captured.origin.as_ref().map(|origin| origin.root.clone());
-    let grants = root
-        .as_deref()
-        .map(|root| store.load(root).map_err(fail))
+    let grants = store
+        .zip(root.as_deref())
+        .map(|(store, root)| store.load(root).map_err(fail))
         .transpose()?;
     let accepted = grants
         .as_ref()
@@ -687,17 +703,30 @@ mod tests {
     }
 
     #[test]
+    fn suggested_commands_print_no_terminal_controls() {
+        let path = "/src/it's\u{1b}[2J\\1\r\u{202e}é";
+        let word = shell_word(path);
+        assert_eq!(word, r"$'/src/it\'s\033[2J\\1\015\342\200\256é'");
+        #[cfg(target_os = "linux")]
+        if let Ok(output) = std::process::Command::new("bash")
+            .args(["-c", &format!("printf %s {word}")])
+            .output()
+        {
+            assert_eq!(output.stdout, path.as_bytes());
+        }
+    }
+
+    #[test]
     fn a_remote_flake_has_no_grants_for_variables() {
         let _watchdog = crate::app::watchdog::Watchdog::start();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let store = TrustStore::new(root.join("trust")).unwrap();
         let mut shell = captured(&root, "");
         shell.origin = None;
         shell.env["variables"]["LD_PRELOAD"] =
             serde_json::json!({ "type": "exported", "value": "/x.so" });
         assert_eq!(
-            data_only_in(&store, &mut shell).unwrap(),
+            data_only_in(None, &mut shell).unwrap(),
             [
                 "left out LD_PRELOAD from the dev shell: it can make other programs run code, and this flake has no local project to allow it for"
             ]

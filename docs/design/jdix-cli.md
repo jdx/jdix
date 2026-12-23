@@ -520,8 +520,11 @@ contract in phase 1.
      command restores the caller's `extglob` setting before any definition runs. A
      function is written `name ()` followed by its body, or `function name ()` for a name
      Bash reserves (such as `then`); a name Bash could not define is refused;
-  7. `eval "${shellHook:-}"`, only when a hook is to run. Without one, `shellHook` stays
-     unset and the script ends with the functions, so nothing runs after they exist.
+  7. `eval "${shellHook:-}"`. The scripts of `jdix env`, `jdix x` and `jdix dev` have this
+     line only when a hook is to run. Without one, `shellHook` stays unset, and the group in
+     step 6 keeps the functions from being exported: it turns `set -a` off and removes the
+     caller's functions of the same names first, and turns `set -a` back on last if it was
+     on, without calling any function. A function named `builtin` is left out.
 - Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
   `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
 - Every occurrence of the shell's own output path in a value or function body is replaced

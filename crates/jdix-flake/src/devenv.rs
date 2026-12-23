@@ -203,9 +203,16 @@ impl Captured {
         }
         out += "PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n";
         out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
-        if let Some(functions) = self.env["bashFunctions"].as_object()
-            && !functions.is_empty()
-        {
+        // Without the hook, a function called `builtin` is left out: the
+        // script, and much shell integration, relies on that command to get
+        // past functions.
+        let functions: Vec<_> = self.env["bashFunctions"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| hook || *name != "builtin")
+            .collect();
+        if !functions.is_empty() {
             // Setup may have parsed its functions with `extglob`, which
             // only adds syntax. Parse them all as one group with it on.
             // The group puts the caller's setting back before it defines
@@ -221,12 +228,11 @@ impl Captured {
                 // From here on the variable is set if `-a` was on, to how to
                 // turn it back on.
                 out += "case $- in\n*a*)\nbuiltin set +a\nnix_saved_extglob=posix\n";
-                if !functions.contains_key("builtin") {
-                    out += "[[ $(type -t builtin) != builtin ]] || nix_saved_extglob=builtin\n";
-                }
+                out +=
+                    "[[ $(\\builtin type -t builtin) != builtin ]] || nix_saved_extglob=builtin\n";
                 out += ";;\n*) unset nix_saved_extglob ;;\nesac\n";
                 out += "builtin unset -f --";
-                for name in functions.keys() {
+                for (name, _) in &functions {
                     out += &format!(" {}", quote(name));
                 }
                 out += "\n";
@@ -243,8 +249,8 @@ impl Captured {
             }
             if !hook {
                 // Nothing here may call a captured function, or a caller's
-                // that calls one. `builtin` is safe if neither side has a
-                // function of that name. Otherwise use POSIX mode, which
+                // that calls one. `builtin` is safe unless the caller has a
+                // function of that name. Then use POSIX mode, which
                 // finds these builtins first, as in the `exec` line of
                 // `jdix x`. Leaving that mode keeps `inherit_errexit` on,
                 // and in a script turns `expand_aliases` off.
@@ -1352,18 +1358,23 @@ eval \"${shellHook:-}\"
     #[cfg(target_os = "linux")]
     #[test]
     fn hook_free_functions_leave_the_callers_options_alone() {
-        let script = captured().script_with(Path::new("/work"), false);
+        let mut shell = captured();
+        shell.env["bashFunctions"]["builtin"] = json!(" \n    echo PACKAGE-RAN\n");
+        let script = shell.script_with(Path::new("/work"), false);
         for options in [
             "set +a",
             "set -a",
             "set -a; shopt -s expand_aliases extglob",
+            "set -a; type() { echo function; }; shopt -s expand_aliases; alias type=false",
         ] {
             let check = format!(
                 "options() {{ shopt -p; set +o; }}\nset() {{ builtin set \"$@\"; }}\n\
                  {options}\nbefore=$(options)\n{script}\n\
-                 [[ $(options) == \"$before\" ]] || exit 3\n"
+                 [[ $(options) == \"$before\" ]] || exit 3\n\
+                 [[ $(builtin type -t greet builtin) == $'function\\nbuiltin' ]] || exit 4\n"
             );
-            let Some(_) = bash(&check) else { return };
+            let Some(output) = bash(&check) else { return };
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{options}");
         }
     }
 
