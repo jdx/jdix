@@ -650,7 +650,7 @@ fn local_plan(
 ) -> Result<DevShellPlan> {
     if session.no_build {
         return Err(Error::msg(format!(
-            "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
+            "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
             closure.drv_path
         )));
     }
@@ -674,6 +674,9 @@ fn local_plan(
         .with_fetches(fetches);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
+    }
+    if let Some(max_jobs) = session.settings.max_jobs {
+        options = options.with_max_jobs(max_jobs);
     }
     let substituter = session.substituter();
     let recorded = snapshot.plan_dev_shell_recorded_concurrent(

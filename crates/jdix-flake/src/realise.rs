@@ -809,7 +809,7 @@ impl Session {
         // Fixed-output derivations are fetched by pinned hash rather than built locally.
         if self.no_build && !fixed {
             return Err(Error::msg(format!(
-                "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
+                "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
                 closure.drv_path
             )));
         }
@@ -888,6 +888,9 @@ impl Session {
             if let Some(cores) = self.settings.cores {
                 options = options.with_cores(cores);
             }
+            if let Some(max_jobs) = self.settings.max_jobs {
+                options = options.with_max_jobs(max_jobs);
+            }
             let package = receipt.restore_package(
                 &flake.snapshot,
                 closure,
@@ -918,6 +921,9 @@ impl Session {
             .with_fetches(fetches);
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
+        }
+        if let Some(max_jobs) = self.settings.max_jobs {
+            options = options.with_max_jobs(max_jobs);
         }
         let substituter = self.substituter();
         let recorded = flake.snapshot.plan_recorded_concurrent(
@@ -971,7 +977,7 @@ fn require_sandbox() -> Result<()> {
 fn check_no_build_for_plan(no_build: bool, builds: &[String]) -> Result<()> {
     if no_build && let Some(drv) = builds.first() {
         return Err(Error::msg(format!(
-            "refusing to build '{drv}' locally (--no-build) and no binary cache substituted it"
+            "refusing to build '{drv}' locally (--no-build or max-jobs = 0) and no binary cache substituted it"
         )));
     }
     Ok(())
@@ -1416,6 +1422,7 @@ mod tests {
                 proxy: None,
                 home: None,
                 cores: None,
+                max_jobs: None,
                 access_tokens: Vec::new(),
                 auto_gc: crate::store::AutoGcPolicy::default(),
             },
@@ -1836,6 +1843,7 @@ mod tests {
             proxy: None,
             home: None,
             cores: None,
+            max_jobs: None,
             access_tokens: Vec::new(),
             auto_gc: crate::store::AutoGcPolicy::default(),
         };

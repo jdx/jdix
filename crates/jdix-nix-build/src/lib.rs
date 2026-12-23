@@ -108,7 +108,7 @@ pub use derivation::AppProgram;
 pub use derivation::DevShellLibraries;
 pub use derivation::PublicGoProxy;
 pub use derivation::{
-    BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
+    BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle, MaxJobs,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
     StoreOutputs, StorePlan,
 };

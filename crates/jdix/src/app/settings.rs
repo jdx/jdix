@@ -609,6 +609,8 @@ fn resolve_native_with_excluded(
         system: settings.system,
         connect_timeout: settings.connect_timeout,
         cores: nix_caches.cores,
+        max_jobs: nix_caches.max_jobs,
+        no_local_builds: nix_caches.no_local_builds,
         access_tokens: nix_caches.access_tokens.clone(),
         offline: settings.offline,
         root: settings.root,

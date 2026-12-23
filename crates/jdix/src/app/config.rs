@@ -4,8 +4,9 @@
 //! `$XDG_CONFIG_DIRS/nix/nix.conf` from lowest priority, then
 //! `$XDG_CONFIG_HOME/nix/nix.conf`, or `$NIX_USER_CONF_FILES` in place of
 //! the last two, then `$NIX_CONFIG`, then `--option` and dedicated flags.
-use super::args::Globals;
+use super::args::{self, Globals};
 use super::{Error, Result};
+use jdix_nix_build::MaxJobs;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,12 @@ pub struct Config {
     /// `cores` from nix.conf, `--option cores`, or `--cores`. `0` means every
     /// available CPU, as in Nix.
     pub cores: Option<u32>,
+    /// `max-jobs` from nix.conf, `--option max-jobs`, or `--max-jobs`.
+    pub max_jobs: Option<MaxJobs>,
+    /// nix.conf says `max-jobs = 0`, which forbids local builds. Caches
+    /// still work, so only a command that has to build something fails. The
+    /// flags refuse 0 themselves.
+    pub no_local_builds: bool,
     /// `host[:port]=token` entries from `access-tokens` / `extra-access-tokens`.
     pub access_tokens: Vec<String>,
     /// `offline = true` in jdix's own configuration.
@@ -67,6 +74,8 @@ impl Default for Config {
             bash_prompt_suffix: None,
             connect_timeout: 10,
             cores: None,
+            max_jobs: None,
+            no_local_builds: false,
             access_tokens: Vec::new(),
             offline: false,
             root: None,
@@ -160,6 +169,10 @@ impl Config {
         config.refuse_flake_config = refused(globals);
         if let Some(cores) = globals.cores {
             config.cores = Some(cores);
+        }
+        if let Some(max_jobs) = globals.max_jobs {
+            config.max_jobs = Some(max_jobs);
+            config.no_local_builds = false;
         }
         if globals.no_warn_dirty {
             config.warn_dirty = false;
@@ -256,6 +269,12 @@ impl Config {
                     Error::msg(format!("invalid value '{value}' for setting '{name}'"))
                 })?)
             }
+            "max-jobs" => {
+                self.max_jobs = args::parse_max_jobs(value).ok_or_else(|| {
+                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
+                })?;
+                self.no_local_builds = self.max_jobs.is_none();
+            }
             "min-free" => self.min_free = parse_nix_bytes(name, value, false)?,
             "max-free" => self.max_free = parse_nix_bytes(name, value, true)?,
             "experimental-features" => {}
@@ -276,6 +295,8 @@ pub struct NixCaches {
     pub trusted_public_keys: Vec<String>,
     pub trusted_public_keys_origin: Option<String>,
     pub cores: Option<u32>,
+    pub max_jobs: Option<MaxJobs>,
+    pub no_local_builds: bool,
     pub access_tokens: Vec<String>,
     pub min_free: Option<(u64, String)>,
     pub max_free: Option<(u64, String)>,
@@ -290,6 +311,8 @@ impl Default for NixCaches {
             trusted_public_keys: vec![DEFAULT_KEY.into()],
             trusted_public_keys_origin: None,
             cores: None,
+            max_jobs: None,
+            no_local_builds: false,
             access_tokens: Vec::new(),
             min_free: None,
             max_free: None,
@@ -358,6 +381,8 @@ pub fn load_nix_caches() -> Result<NixCaches> {
     out.substituters = config.substituters;
     out.trusted_public_keys = config.trusted_public_keys;
     out.cores = config.cores;
+    out.max_jobs = config.max_jobs;
+    out.no_local_builds = config.no_local_builds;
     out.access_tokens = config.access_tokens;
     Ok(out)
 }
@@ -546,6 +571,25 @@ mod tests {
         c.set("cores", "0").unwrap();
         assert_eq!(c.cores, Some(0));
         assert!(c.set("cores", "all").is_err());
+    }
+
+    #[test]
+    fn max_jobs_setting_is_a_number_or_auto() {
+        let limit = |jobs| Some(MaxJobs::Limit(std::num::NonZeroU32::new(jobs).unwrap()));
+        let mut c = Config::default();
+        assert_eq!((c.max_jobs, c.no_local_builds), (None, false));
+        c.read_text("max-jobs = 4\n", Path::new("/"), 0).unwrap();
+        assert_eq!((c.max_jobs, c.no_local_builds), (limit(4), false));
+        assert!(!c.ignored.contains("max-jobs"));
+        // 0 forbids local builds, until a later file or a flag allows them.
+        c.set("max-jobs", "0").unwrap();
+        assert_eq!((c.max_jobs, c.no_local_builds), (None, true));
+        c.set("max-jobs", "auto").unwrap();
+        assert_eq!(
+            (c.max_jobs, c.no_local_builds),
+            (Some(MaxJobs::Auto), false)
+        );
+        assert!(c.set("max-jobs", "many").is_err());
     }
 
     #[test]

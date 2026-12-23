@@ -1,0 +1,531 @@
+//! Several builds at once, with simulated builders: each writes its output
+//! and the real audit runs. A builder that must overlap another waits for
+//! it, so a walk that ran them one after the other would fail, not pass
+//! slowly.
+use super::*;
+use crate::LocalBuild;
+use jdix_core::progress::{Event, Outcome, Recorder, Task, outcomes};
+use jdix_store::derivation::FixedHash;
+use jdix_store::identity::FixedOutput;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const TOOL_DRV: &str = "ffffffffffffffffffffffffffffffff-tool.drv";
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn hash(kind: char, name: &str) -> String {
+    // A name is one digit or letter of Nix's alphabet.
+    format!("{kind}{}", name.repeat(31))
+}
+
+fn drv(name: &str) -> String {
+    format!("{}-{name}.drv", hash('d', name))
+}
+
+fn out(name: &str) -> String {
+    format!("{}-{name}", hash('p', name))
+}
+
+/// A derivation that uses the outputs of `needs`.
+fn node(name: &str, needs: &[&str]) -> Value {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let builder = format!("{TOOL}/bin/sh");
+    let edge = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    let mut drvs = serde_json::Map::from_iter([(TOOL_DRV.to_owned(), edge.clone())]);
+    for need in needs {
+        drvs.insert(drv(need), edge.clone());
+    }
+    json!({
+        "version": 4,
+        "name": name,
+        "system": system,
+        "builder": builder,
+        "args": [],
+        "env": {
+            "builder": builder,
+            "name": name,
+            "system": system,
+            "out": format!("{STORE}{}", out(name)),
+        },
+        "inputs": { "srcs": [], "drvs": drvs },
+        "outputs": { "out": { "path": out(name) } },
+    })
+}
+
+fn document(nodes: &[(&str, &[&str])]) -> Value {
+    let derivations: serde_json::Map<_, _> = nodes
+        .iter()
+        .map(|(name, needs)| (drv(name), node(name, needs)))
+        .collect();
+    json!({ "version": 4, "derivations": derivations })
+}
+
+/// `0` to `3` are independent, and `r` uses them all.
+const WIDE: &[(&str, &[&str])] = &[
+    ("0", &[]),
+    ("1", &[]),
+    ("2", &[]),
+    ("3", &[]),
+    ("r", &["0", "1", "2", "3"]),
+];
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    graph: BuildGraph,
+}
+
+fn fixture(nodes: &[(&str, &[&str])]) -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = super::fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let json = serde_json::to_vec(&document(nodes)).unwrap();
+    let root = drv(nodes.last().unwrap().0);
+    let graph = BuildGraph::from_json(&json, &root, &builds, &inputs).unwrap();
+    Fixture { _tmp: tmp, graph }
+}
+
+fn limits(jobs: usize) -> Limits {
+    Limits { jobs, cores: 1 }
+}
+
+fn name(plan: &StorePlan) -> String {
+    plan.env["name"].clone()
+}
+
+/// Write an output that refers to every output the build uses, then audit.
+fn write(plan: StorePlan) -> Result<Built, BuildError> {
+    fs::create_dir(&plan.directory)?;
+    let path = plan.output_paths()["out"].clone();
+    let uses: Vec<_> = plan.closure.keys().map(|n| format!("{STORE}{n}")).collect();
+    fs::write(&path, uses.join("\n"))?;
+    crate::output::canonicalize(&path, 0)?;
+    plan.audit()
+}
+
+/// What simulated builders are doing, for others to wait on.
+#[derive(Default)]
+struct Log {
+    events: Mutex<Vec<String>>,
+    changed: Condvar,
+}
+
+impl Log {
+    fn add(&self, event: String) {
+        self.events.lock().unwrap().push(event);
+        self.changed.notify_all();
+    }
+
+    /// Wait until `ready` holds for what happened so far.
+    fn wait(&self, ready: impl Fn(&[String]) -> bool) {
+        let started = Instant::now();
+        let mut events = self.events.lock().unwrap();
+        while !ready(&events) {
+            assert!(started.elapsed() < PATIENCE, "stuck after {events:?}");
+            events = self.changed.wait_timeout(events, PATIENCE).unwrap().0;
+        }
+    }
+
+    fn has(events: &[String], event: &str) -> bool {
+        events.iter().any(|e| e == event)
+    }
+
+    fn at(&self, event: &str) -> usize {
+        let events = self.events.lock().unwrap();
+        events
+            .iter()
+            .position(|e| e == event)
+            .unwrap_or_else(|| panic!("no {event} in {events:?}"))
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn independent_builds_overlap_up_to_the_limit() {
+    for jobs in [2, 4, 9] {
+        let f = fixture(WIDE);
+        let log = Log::default();
+        let running = Mutex::new((0, 0));
+        // Each leaf waits until as many leaves started as may run at once.
+        let together = jobs.min(4);
+        let nodes = f
+            .graph
+            .run_concurrently(&mut BuildCache::default(), None, limits(jobs), |plan| {
+                {
+                    let mut running = running.lock().unwrap();
+                    running.0 += 1;
+                    running.1 = running.1.max(running.0);
+                }
+                let name = name(&plan);
+                if name != "r" {
+                    log.add(format!("start {name}"));
+                    log.wait(|events| events.len() >= together);
+                }
+                let built = write(plan);
+                running.lock().unwrap().0 -= 1;
+                built
+            })
+            .unwrap();
+        assert_eq!(running.into_inner().unwrap(), (0, together), "{jobs} jobs");
+        // Results are in graph order, whichever build finished first.
+        let paths: Vec<_> = nodes
+            .iter()
+            .map(|(outputs, _)| outputs["out"].object.store_path.clone())
+            .collect();
+        let expected: Vec<_> = WIDE
+            .iter()
+            .map(|(name, _)| format!("{STORE}{}", out(name)))
+            .collect();
+        assert_eq!(paths, expected);
+        assert_eq!(nodes[4].0["out"].runtime_closure.len(), 6);
+    }
+}
+
+#[test]
+fn a_build_waits_for_its_own_inputs_and_sees_no_others() {
+    // `1` needs `0`, `2` is unrelated to both, and `r` needs `1` and `2`.
+    let f = fixture(&[("0", &[]), ("1", &["0"]), ("2", &[]), ("r", &["1", "2"])]);
+    let log = Log::default();
+    f.graph
+        .run_concurrently(&mut BuildCache::default(), None, limits(4), |plan| {
+            let name = name(&plan);
+            let mounted: BTreeSet<_> = plan.closure.keys().cloned().collect();
+            let expected: &[&str] = match name.as_str() {
+                "0" | "2" => &[],
+                "1" => &["0"],
+                _ => &["0", "1", "2"],
+            };
+            let mut expected: BTreeSet<_> = expected.iter().map(|n| out(n)).collect();
+            expected.insert(TOOL[STORE.len()..].to_owned());
+            assert_eq!(mounted, expected, "{name}");
+            log.add(format!("start {name}"));
+            // `2` spans the whole of `0` and `1`, which must not wait for it,
+            // and by the time `1` starts, `2` is no input it could see.
+            if name == "2" {
+                log.wait(|events| Log::has(events, "end 1"));
+            }
+            let built = write(plan);
+            log.add(format!("end {name}"));
+            built
+        })
+        .unwrap();
+    assert!(log.at("end 0") < log.at("start 1"));
+    assert!(log.at("end 1") < log.at("start r"));
+    assert!(log.at("end 2") < log.at("start r"));
+}
+
+#[test]
+fn a_failure_starts_nothing_more_and_keeps_what_finished() {
+    let f = fixture(WIDE);
+    let log = Log::default();
+    let mut cache = BuildCache::default();
+    let error = f
+        .graph
+        .run_concurrently(&mut cache, None, limits(2), |plan| {
+            let name = name(&plan);
+            log.add(format!("start {name}"));
+            match name.as_str() {
+                "0" => {
+                    log.wait(|events| Log::has(events, "start 1"));
+                    log.add("fail 0".into());
+                    Err(Invalid("first".into()))
+                }
+                // Still running when `0` fails.
+                "1" => {
+                    log.wait(|events| Log::has(events, "fail 0"));
+                    std::thread::sleep(Duration::from_millis(100));
+                    let built = write(plan);
+                    log.add("end 1".into());
+                    built
+                }
+                name => panic!("{name} started after a failure"),
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(error, Invalid(reason) if reason == "first"));
+    let mut events = log.all();
+    events.sort();
+    assert_eq!(events, ["end 1", "fail 0", "start 0", "start 1"]);
+
+    // A retry reuses the build that was allowed to finish.
+    let again = Log::default();
+    f.graph
+        .run_concurrently(&mut cache, None, limits(2), |plan| {
+            again.add(name(&plan));
+            write(plan)
+        })
+        .unwrap();
+    let mut rebuilt = again.all();
+    rebuilt.sort();
+    assert_eq!(rebuilt, ["0", "2", "3", "r"]);
+}
+
+#[test]
+fn the_first_failure_in_graph_order_is_reported() {
+    let f = fixture(WIDE);
+    let log = Log::default();
+    let error = f
+        .graph
+        .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
+            let name = name(&plan);
+            log.add(format!("start {name}"));
+            log.wait(|events| events.len() >= 2);
+            // `1` fails well before `0` does.
+            if name == "0" {
+                log.wait(|events| Log::has(events, "fail 1"));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            log.add(format!("fail {name}"));
+            Err(Invalid(name))
+        })
+        .unwrap_err();
+    assert!(matches!(error, Invalid(name) if name == "0"));
+}
+
+#[test]
+fn a_wrong_pinned_hash_stops_the_graph() {
+    let mut f = fixture(WIDE);
+    let wrong = nix32(&Sha256::digest(b"another").into());
+    f.graph.pinned_outputs = BTreeMap::from([(format!("{STORE}{}", out("0")), wrong)]);
+    let log = Log::default();
+    let error = f
+        .graph
+        .run_concurrently(&mut BuildCache::default(), None, limits(4), |plan| {
+            log.add(name(&plan));
+            write(plan)
+        })
+        .unwrap_err();
+    assert!(
+        matches!(&error, Invalid(e) if e.contains("from evaluation")),
+        "{error}"
+    );
+    assert!(!Log::has(&log.all(), "r"));
+}
+
+#[test]
+#[should_panic(expected = "builder panicked")]
+fn a_panic_ends_the_walk_with_its_own_message() {
+    let f = fixture(WIDE);
+    let _ = f
+        .graph
+        .run_concurrently(&mut BuildCache::default(), None, limits(3), |plan| {
+            if name(&plan) == "1" {
+                panic!("builder panicked");
+            }
+            write(plan)
+        });
+}
+
+/// Everything a receipt keeps, without the private build directory.
+fn summary(
+    nodes: &[(StoreOutputs, Option<FixedSource>)],
+) -> Vec<(String, String, String, Vec<String>)> {
+    nodes
+        .iter()
+        .flat_map(|(outputs, _)| outputs.values())
+        .map(|output| {
+            let closure = output.runtime_closure.iter();
+            (
+                output.object.store_path.clone(),
+                output.object.nar_hash.clone(),
+                output.recipe_id.clone(),
+                closure.map(|o| o.store_path.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn receipts_match_a_serial_run() {
+    let shape: &[(&str, &[&str])] = &[
+        ("0", &[]),
+        ("1", &[]),
+        ("2", &["0"]),
+        ("3", &["1"]),
+        ("4", &["0", "3"]),
+        ("5", &[]),
+        ("r", &["2", "4", "5"]),
+    ];
+    let serial = fixture(shape);
+    let mut cache = BuildCache::recording();
+    let nodes = serial
+        .graph
+        .run_each("test", &mut cache, None, true, write)
+        .unwrap();
+    let expected: (_, Vec<LocalBuild>) = (summary(&nodes), cache.recording.take().unwrap());
+    assert_eq!(expected.1.len(), shape.len());
+
+    for jobs in [2, 3, 8] {
+        let f = fixture(shape);
+        let mut cache = BuildCache::recording();
+        // Later nodes finish first where they can. Neither that nor the
+        // cores a builder gets shows in a receipt.
+        let limits = Limits { jobs, cores: 7 };
+        let slowly = |plan: StorePlan| {
+            assert_eq!(plan.env["NIX_BUILD_CORES"], "7");
+            let at = shape.iter().position(|(n, _)| *n == name(&plan)).unwrap();
+            std::thread::sleep(Duration::from_millis(10 * (shape.len() - at) as u64));
+            write(plan)
+        };
+        let nodes = f
+            .graph
+            .run_concurrently(&mut cache, None, limits, slowly)
+            .unwrap();
+        let records = cache.recording.replace(Vec::new()).unwrap();
+        assert_eq!((summary(&nodes), records.clone()), expected, "{jobs} jobs");
+
+        // Its receipt replays, and a second recorded run that reuses every
+        // build records the same again.
+        let (replayed, effective) = f.graph.replay_each(&records, &[]).unwrap();
+        assert_eq!(replayed.len(), shape.len());
+        assert_eq!(effective, records);
+        f.graph
+            .run_concurrently(&mut cache, None, limits, |_| panic!("cache miss"))
+            .unwrap();
+        assert_eq!(cache.recording.take().unwrap(), records);
+    }
+}
+
+#[test]
+fn a_reused_build_from_an_unrecorded_run_cannot_be_recorded() {
+    let f = fixture(WIDE);
+    let mut cache = BuildCache::default();
+    f.graph
+        .run_concurrently(&mut cache, None, limits(4), write)
+        .unwrap();
+    cache.recording = Some(Vec::new());
+    let error = f
+        .graph
+        .run_concurrently(&mut cache, None, limits(4), |_| panic!("cache miss"))
+        .unwrap_err();
+    assert!(
+        matches!(&error, Invalid(e) if e.contains("unrecorded run")),
+        "{error}"
+    );
+}
+
+#[test]
+fn progress_nests_every_build_and_names_the_one_that_failed() {
+    let f = fixture(WIDE);
+    let log = Log::default();
+    let (result, events) = Recorder::record(|| {
+        f.graph
+            .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
+                let name = name(&plan);
+                let task = Task::start(format!("building {name}"));
+                log.add(format!("start {name}"));
+                log.wait(|events| events.len() >= 2);
+                if name == "0" {
+                    log.wait(|events| Log::has(events, "end 1"));
+                    return Err(Invalid("no".into()));
+                }
+                let built = write(plan);
+                task.finish();
+                log.add(format!("end {name}"));
+                // Leaves `0` as the only one running until it fails.
+                built
+            })
+    });
+    result.unwrap_err();
+    let Event::Start {
+        id: graph, total, ..
+    } = &events[0]
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(*total, Some(5));
+    for event in &events[1..] {
+        if let Event::Start { parent, .. } = event {
+            assert_eq!(parent.as_ref(), Some(graph));
+        }
+    }
+    let failed = format!("{STORE}{} failed to build", drv("0"));
+    assert!(
+        events.iter().any(
+            |event| matches!(event, Event::Log { id, line } if id == graph && *line == failed)
+        )
+    );
+    let ended = outcomes(&events);
+    assert!(ended.contains(&("building 1".into(), Outcome::Done)));
+    assert!(ended.contains(&("building 0".into(), Outcome::Failed)));
+    assert_eq!(
+        ended.last(),
+        Some(&("building derivations".into(), Outcome::Failed))
+    );
+}
+
+#[test]
+fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
+    const SRC: &str = "qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv";
+    const MIRRORS: &str = "/nix/store/808pz59rm1qby6rnhg8jkgiwqjc1bl7a-mirrors-list";
+    let bytes = b"synthetic tarball\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (builds, mut inputs) = super::fixture(&dir, b"not executed");
+
+    let hello = include_str!("../../../../tests/fixtures/fixed/hello-src.json");
+    let mut src = serde_json::from_str::<Value>(hello).unwrap()["derivations"][SRC].take();
+    let hash = FixedHash::Flat(Sha256::digest(bytes).into());
+    let path = FixedOutput::from_hash(src["name"].as_str().unwrap(), hash)
+        .unwrap()
+        .path;
+    src["outputs"]["out"] = json!({ "hash": hash.sri(), "method": hash.method() });
+    src["env"]["out"] = json!(path);
+    for key in ["outputHash", "hash"] {
+        src["structuredAttrs"][key] = json!(hash.sri());
+    }
+    src["structuredAttrs"]["urls"] = json!(["https://example.invalid/hello.tar.gz"]);
+    let list = dir.join("objects/mirrors-list");
+    fs::write(&list, "").unwrap();
+    inputs.objects.push(LocalObject {
+        store_path: MIRRORS.into(),
+        nar_hash: nix32(&Sha256::digest(b"").into()),
+        path: list,
+        references: Default::default(),
+    });
+    let mirrors = Input::Source(MIRRORS[STORE.len()..].into());
+    inputs.bindings.insert(mirrors, MIRRORS.into());
+
+    let mut doc = document(&[("0", &[]), ("r", &["0"])]);
+    doc["derivations"][SRC] = src;
+    doc["derivations"][drv("r")]["inputs"]["drvs"][SRC] =
+        json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, &drv("r"), &builds, &inputs).unwrap();
+
+    let log = Log::default();
+    let caller = std::thread::current().id();
+    let mut fetcher = Fetcher::new(|url: &str| {
+        assert_eq!(url, "https://example.invalid/hello.tar.gz");
+        assert_eq!(std::thread::current().id(), caller);
+        log.add("fetching".into());
+        log.wait(|events| Log::has(events, "building"));
+        Ok(&bytes[..])
+    });
+    let nodes = graph
+        .run_concurrently(
+            &mut BuildCache::default(),
+            Some(&mut fetcher),
+            limits(2),
+            |plan| {
+                assert_ne!(std::thread::current().id(), caller);
+                match name(&plan).as_str() {
+                    "0" => {
+                        log.add("building".into());
+                        log.wait(|events| Log::has(events, "fetching"));
+                    }
+                    _ => assert!(plan.closure.contains_key(&path[STORE.len()..])),
+                }
+                write(plan)
+            },
+        )
+        .unwrap();
+    let sources: Vec<_> = graph
+        .order()
+        .zip(&nodes)
+        .map(|(name, (_, source))| (name.to_owned(), source.is_some()))
+        .collect();
+    assert_eq!(sources.iter().filter(|(_, fixed)| *fixed).count(), 1);
+    assert!(sources.contains(&(SRC.to_owned(), true)));
+}

@@ -2,7 +2,7 @@
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
 use crate::derivation::{Download, InlineMirrors, fetch_input, supplied_nar_hash};
-use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
+use crate::{BuildError, BuildGraph, Input, LocalObject, MaxJobs, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
 use jdix_nix_eval::verified::FlakeClosure;
@@ -113,6 +113,7 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
     pub(crate) sandboxed: bool,
     pub(crate) cores: Option<u32>,
+    pub(crate) max_jobs: Option<MaxJobs>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -290,7 +291,8 @@ impl ClosurePlan {
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
                 sandboxed: !options.without_sandbox,
-                cores: None,
+                cores: options.cores,
+                max_jobs: options.max_jobs,
             },
             fetch,
         )
@@ -329,6 +331,7 @@ impl ClosurePlan {
             public_go_proxy,
             sandboxed,
             cores,
+            max_jobs,
         } = inputs;
         for path in sources.keys() {
             if !closure.sources.contains(path)
@@ -888,6 +891,10 @@ impl ClosurePlan {
         )?
         .with_pinned_outputs(closure.imported_outputs.clone())?
         .with_input_addressed(input_addressed_outputs(closure));
+        let graph = match max_jobs {
+            Some(max_jobs) => graph.with_max_jobs(max_jobs),
+            None => graph,
+        };
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
