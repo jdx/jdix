@@ -257,6 +257,10 @@ class Scan(unittest.TestCase):
         self.assertIn("session.jsonl: 1 content, 0 call", output)
         self.assertIn(":2: trace: 2 lines quoted from a built-in file", output)
         self.assertNotIn("a = 1", output)
+        # What can stand before a path. The directory of older releases can be in a store or below any other one.
+        for position in ("<nix/synthetic.nix>", "/usr/share/nix/corepkgs/synthetic.nix", "/opt/a dir/share/nix/corepkgs/synthetic.nix"):
+            for before in ("", '"', "'", "(", "[", "`", "=", "file://", "\x1b[35;1m"):
+                self.assertEqual(len(set(policy.quotes(trace(before + position, *short)))), 2, before + position)
         older = trace("X", *short, gap=" ").replace("at X:4:7:", "at: (4:7) in file: <nix/synthetic.nix>")
         self.assertEqual(len(set(policy.quotes(older))), 2)
         for position in ("/home/user/project/builtin/a.nix", "/nix/store/00000000000000000000000000000000-source/pkgs/a.nix",
@@ -450,6 +454,57 @@ class Diff(unittest.TestCase):
         self.commit({"b.rs": lines})
         self.assertEqual(self.diff()[0], 0)
 
+    def test_other_characters_in_utf_16(self):
+        lines = [f"static int synthetic_é_{n}(struct größe *value) {{ // ünicode" for n in range(2)]
+        (self.root / "sample/a.c").write_text("\n".join(lines), encoding="utf8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            policy.fingerprint([self.root / "sample"], [], policy.FINGERPRINTS)
+        for encoding in ("utf8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be"):
+            (self.repo / "b.rs").write_bytes("\n".join(lines).encode(encoding))
+            self.commit({})
+            self.stops()
+            policy.git("reset", "-q", "--hard", "main")
+
+    def test_lines_that_the_base_has_in_another_encoding(self):
+        policy.git("checkout", "-q", "main")
+        (self.repo / "d.rs").write_bytes("\n".join(self.KNOWN[:2]).encode("utf-16"))
+        self.commit({"e.bin": "\0\n" + self.KNOWN[2]})
+        policy.git("checkout", "-q", "-B", "work")
+        self.commit({"b.rs": "\n".join(self.KNOWN[:3])})
+        code, output = self.diff()
+        self.assertEqual(code, 0, output)
+        self.assertIn("0 known", output)
+
+    def test_local_replacements_hide_nothing(self):
+        policy.git("checkout", "-q", "--detach")
+        self.commit({"a.rs": "\n".join(self.KNOWN[:2])})
+        other = policy.git("rev-parse", "HEAD")
+        policy.git("checkout", "-q", "work")
+        self.commit({"b.rs": "\n".join(self.KNOWN[:2])})
+        self.commit({"b.rs": None, "c.rs": self.OURS + "let one = more;"})
+        self.stops()
+        policy.git("replace", "main", other)
+        self.stops()
+
+    def test_local_grafts_hide_nothing(self):
+        self.commit({"b.rs": "\n".join(self.KNOWN[:2])})
+        self.commit({"b.rs": None, "c.rs": self.OURS + "let one = more;"})
+        grafts = self.repo / ".git/info/grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(" ".join(policy.git("rev-parse", "work", "main").split()) + "\n")
+        self.stops()
+
+    def test_paths_that_are_not_utf_8(self):
+        blobs = []
+        for text in ("\n".join(self.KNOWN[:2]), self.OURS + "let one = more;"):
+            (self.repo / "x").write_text(text)
+            blobs.append(policy.git("hash-object", "-w", "x"))
+        (self.repo / "x").unlink()
+        for name, blob in zip((b"\xfe.rs", b"\xff.rs"), blobs):
+            policy.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{os.fsdecode(name)}")
+        policy.git("commit", "-q", "-m", "names")
+        self.stops()
+
     def test_files_that_git_shows_as_binary(self):
         self.commit({".gitattributes": "b.rs binary\n", "b.rs": "\0\n" + "\n".join(self.KNOWN[:2]) + "\n"})
         self.stops()
@@ -502,7 +557,8 @@ class Diff(unittest.TestCase):
         self.assertEqual(self.diff(base="absent")[0], 2)
         whole = policy.FINGERPRINTS.read_text()
         for damaged in (whole[:-9], "", "{}", "[]", '{"files": [], "lines": {}}', '{"files": ["a"], "lines": {}}',
-                        '{"files": ["a"], "lines": {"0123456789abcdef": 1}}', '{"files": ["a"], "lines": {"short": 0}}'):
+                        '{"files": ["a"], "lines": {"0123456789abcdef": 1}}', '{"files": "a", "lines": {"0123456789abcdef": 0}}',
+                        '{"files": {"0": "a"}, "lines": {"0123456789abcdef": 0}}', '{"files": ["a"], "lines": [["0123456789abcdef", 0]]}', '{"files": ["a"], "lines": {"short": 0}}'):
             policy.FINGERPRINTS.write_text(damaged)
             self.assertEqual(self.diff()[0], 2, damaged[:40])
         policy.FINGERPRINTS.unlink()
@@ -513,6 +569,16 @@ class Diff(unittest.TestCase):
         self.commit({"c.rs": "let another_ordinary_line_is_here = value;"})
         blob = policy.git("rev-parse", "work:c.rs")
         self.assertNotEqual(name, blob)
+        (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.assertEqual(self.diff()[0], 2)
+
+    def test_a_file_that_is_gone_from_the_base_stops(self):
+        policy.git("checkout", "-q", "main")
+        self.commit({"d.rs": "let another_ordinary_line_is_here = value;"})
+        policy.git("checkout", "-q", "-B", "work")
+        self.commit({"b.rs": self.OURS})
+        self.assertEqual(self.diff()[0], 0)
+        blob = policy.git("rev-parse", "main:d.rs")
         (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
         self.assertEqual(self.diff()[0], 2)
 

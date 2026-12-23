@@ -471,10 +471,10 @@ def check(path, prints, own):
             yield Finding("all", "content", f"{len(keys)} lines known from {name}, over several records", keys)
 
 
-def lines_of(revision, forms=candidates):
-    """The digests of all lines in the files of a revision."""
-    listed = subprocess.run(["git", "grep", "-hIE", f".{{{MINIMUM},}}", revision], capture_output=True)
-    return {digest(line) for line in forms(listed.stdout.decode("utf8", "replace"))}
+def lines_of(revision):
+    """The digests of all lines in the text files of a revision."""
+    listed = subprocess.run(["git", "--no-replace-objects", "grep", "-hIE", f".{{{MINIMUM},}}", revision], capture_output=True)
+    return {digest(line) for line in candidates(listed.stdout.decode("utf8", "replace"))}
 
 
 def scan(paths):
@@ -516,7 +516,7 @@ def fingerprints(path):
     try:
         data = json.loads(path.read_text())
         names, known = data["files"], data["lines"]
-        whole = names and known and all(isinstance(name, str) for name in names) and all(
+        whole = type(names) is list and type(known) is dict and names and known and all(isinstance(name, str) for name in names) and all(
             re.fullmatch(r"[0-9a-f]{16}", key) and type(index) is int and 0 <= index < len(names)
             for key, index in known.items())
     except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
@@ -527,8 +527,9 @@ def fingerprints(path):
 
 
 def read(*args, given=None):
-    # A replaced object would hide what is pushed.
-    result = subprocess.run(["git", "--no-replace-objects", *args], input=given, capture_output=True)
+    # A replaced object or a graft would hide what is pushed.
+    result = subprocess.run(["git", "--no-replace-objects", *args], input=given, capture_output=True,
+                            env={**os.environ, "GIT_GRAFT_FILE": os.devnull})
     if result.returncode:
         raise Unreadable(f"git {args[0]} failed")
     return result.stdout
@@ -539,15 +540,21 @@ def commit_changes(commit, parents):
     changed = []
     for parent in parents or [None]:
         ends = [parent, commit] if parent else ["--root", "--no-commit-id", commit]
-        fields = read("diff-tree", "-r", "-z", "--raw", "--ignore-submodules=none", "--no-renames", "--no-abbrev", *ends).decode("utf8", "replace").split("\0")
+        fields = read("diff-tree", "-r", "-z", "--raw", "--ignore-submodules=none", "--no-renames", "--no-abbrev", *ends)
+        # Paths can be any bytes, and different ones must stay different.
+        fields = fields.decode("utf8", "surrogateescape").split("\0")
         changed.append({path: meta.lstrip(":").split() for meta, path in zip(fields[::2], fields[1::2])})
     for path in changed[0]:
         if not all(path in others for others in changed) or changed[0][path][4] == "D":
             continue
         if changed[0][path][1] == "160000":
-            raise Unreadable(f"{path} is a submodule")
+            raise Unreadable(f"{shown(path)} is a submodule")
         old = {others[path][2] for others in changed if others[path][0] not in ("000000", "160000")}
-        yield path, changed[0][path][3], old
+        yield shown(path), changed[0][path][3], old
+
+
+def shown(path):
+    return path.encode("utf8", "surrogateescape").decode("utf8", "replace")
 
 
 COMMENT = re.compile(r"(?://+|#+)[!\s]*")
@@ -562,19 +569,48 @@ def uncommented(text):
             yield line[comment.end():]
 
 
+def forms(data):
+    """A file or text as it can be read: as UTF-8, and with zero bytes or a mark also as UTF-16."""
+    yield data.decode("utf8", "replace")
+    if b"\0" in data or data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        for encoding in ("utf-16-le", "utf-16-be"):
+            yield data.decode(encoding, "replace")
+        # This also finds text in a file that is only partly UTF-16.
+        yield data.replace(b"\0", b"").decode("utf8", "replace")
+
+
 def places(data, known):
     """Known lines of a file or text, as {digest: line numbers}, and the lines that traces quote in it."""
     if isinstance(data, str):
         data = data.encode("utf8", "replace")
-    # Without the zero bytes, UTF-16 is readable in both byte orders.
     found, quoted = defaultdict(list), set()
-    for form in {data, data.replace(b"\0", b"")}:
-        text = re.sub(r"\r\n?", "\n", re.sub(rb"^(?:\xff\xfe|\xfe\xff|\xef\xbb\xbf)", b"", form).decode("utf8", "replace"))
+    for form in forms(data):
+        text = re.sub(r"\r\n?", "\n", form.lstrip("\ufeff\ufffd"))
         quoted.update(quotes(text))
         for number, line in enumerate(text.split("\n"), 1):
             for key in {digest(candidate) for candidate in uncommented(line)} & known.keys():
                 found[key].append(number)
     return found, quoted
+
+
+def known_in(revision, known):
+    """The known lines in all files of a revision, read as those of a change are, or an error if one is missing."""
+    listed = [entry.split(b"\t")[0].split() for entry in read("ls-tree", "-r", "-z", revision).split(b"\0")[:-1]]
+    names = {name for _, kind, name in listed if kind == b"blob"}
+    if not names:
+        raise Unreadable("the base has no files")
+    output, start, found = read("cat-file", "--batch", given=b"\n".join(names) + b"\n"), 0, set()
+    for name in names:
+        end = output.find(b"\n", start)
+        header = output[start:end].split()
+        if end < 0 or len(header) != 3 or header[:2] != [name, b"blob"]:
+            raise Unreadable("a file of the base is missing")
+        start = end + 1 + int(header[2])
+        found.update(places(output[end + 1:start], known)[0])
+        start += 1
+    if start != len(output):
+        raise Unreadable("the files of the base can't be read")
+    return found
 
 
 def compare(base, head, prints, texts=()):
@@ -588,9 +624,9 @@ def compare(base, head, prints, texts=()):
         raise Unreadable("this clone is shallow, so commits are missing")
     base, head = (read("rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}").decode().strip() for name in (base, head))
     commits = [line.split() for line in read("rev-list", "--reverse", "--parents", head, f"^{base}").decode().splitlines()]
-    own = lines_of(base, uncommented)
-    if not commits or not own:
-        raise Unreadable("there are no commits to check" if own else "the base has no lines")
+    if not commits:
+        raise Unreadable("there are no commits to check")
+    own = known_in(base, known)
     blobs = {}
 
     def blob(name):
