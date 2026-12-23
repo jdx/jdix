@@ -272,9 +272,9 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    failure buckets in Markdown, plus `selections.tsv` and `buckets.json`
    (every failure with its exact error) beside the results.
 
-Both sides build with the same parallelism: the library sets
-`NIX_BUILD_CORES=1` and builds one derivation at a time, so Nix gets
-`cores = 1` and `max-jobs = 1`. Native cold and warm times add the
+Both sides build with the same parallelism, not with their defaults: one
+derivation at a time with `NIX_BUILD_CORES=1`. The tool asks the library for
+that, and Nix gets `cores = 1` and `max-jobs = 1`. Native cold and warm times add the
 selection's evaluation time to the realization runs, which the tool times
 after evaluating; Nix's include its evaluation. A shell's times include
 its smoke command on both sides, as `nix develop --command` times it;

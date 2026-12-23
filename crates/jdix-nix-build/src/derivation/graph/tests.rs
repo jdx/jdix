@@ -1,9 +1,23 @@
 use super::*;
 use crate::LocalObject;
-use crate::derivation::store::{nix32, placeholder};
+use crate::derivation::store::{Built, Context, nix32, placeholder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+impl BuildGraph {
+    /// Run the graph one node at a time with a simulated builder, and
+    /// return the root's outputs.
+    fn run(
+        &self,
+        cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
+        execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
+    ) -> Result<StoreOutputs, BuildError> {
+        self.run_each("test", cache, fetcher, true, execute)
+            .map(root)
+    }
+}
 
 const GRAPH: &[u8] = include_bytes!("../../../tests/fixtures/graph.json");
 const ROOT: &str = "44444444444444444444444444444444-root.drv";
@@ -446,8 +460,10 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     let graph = plan(&document());
     let mut broken = document();
     broken["derivations"][LEFT]["args"][2] = json!("exit 7");
+    // One job, so that the other side never starts.
+    let one = MaxJobs::Limit(std::num::NonZeroU32::MIN);
     assert!(matches!(
-        plan(&broken).execute_trusted(&mut cache),
+        plan(&broken).with_max_jobs(one).execute_trusted(&mut cache),
         Err(BuildError::Failed(status)) if status.code() == Some(7)
     ));
     // Only the successfully built seed remains.
@@ -491,6 +507,49 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
         graph.execute_trusted(&mut cache),
         Err(BuildError::Output(_))
     ));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn isolated_builds_overlap_and_keep_their_logs_apart() {
+    use jdix_core::progress::{Event, Recorder};
+
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), &shell);
+    std::os::unix::fs::symlink("sh", inputs.objects[0].path.join("bin/sleep")).unwrap();
+    let mut doc = document();
+    for side in [LEFT, RIGHT] {
+        let script = &mut doc["derivations"][side]["args"][2];
+        *script = json!(format!(
+            "echo {side} begins; {TOOL}/bin/sleep 2; echo {side} ends; {}",
+            script.as_str().unwrap()
+        ));
+    }
+    let graph = BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), ROOT, &builds, &inputs)
+        .unwrap()
+        .with_max_jobs(MaxJobs::Limit(std::num::NonZeroU32::new(2).unwrap()));
+    let (built, events) = Recorder::record(|| graph.execute_trusted(&mut BuildCache::default()));
+    let output = &built.unwrap()["out"].object.path;
+    assert_eq!(fs::read_to_string(output).unwrap(), "42\n");
+    let lines: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { id, line } => Some((*id, line.as_str())),
+            _ => None,
+        })
+        .collect();
+    let line = |text: String| lines.iter().position(|(_, line)| *line == text).unwrap();
+    for (side, other) in [(LEFT, RIGHT), (RIGHT, LEFT)] {
+        let (begins, ends) = (line(format!("{side} begins")), line(format!("{side} ends")));
+        assert!(begins < line(format!("{other} ends")), "{lines:?}");
+        // Each builder's lines belong to its own task.
+        assert_eq!(lines[begins].0, lines[ends].0);
+        assert_ne!(lines[begins].0, lines[line(format!("{other} begins"))].0);
+    }
 }
 
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
@@ -764,3 +823,4 @@ fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
 
 mod attributes;
 mod multi;
+mod schedule;

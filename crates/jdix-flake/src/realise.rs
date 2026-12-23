@@ -51,6 +51,9 @@ pub struct Session {
     /// Refuse local builds; only realised outputs, signed substitutions, and
     /// fixed-output fetches may succeed.
     pub no_build: bool,
+    /// How many derivations build at the same time. `None` chooses a number
+    /// from the CPUs and [Settings::cores](crate::Settings::cores).
+    pub max_jobs: Option<crate::MaxJobs>,
     /// In-memory `--override-input <name> <ref>` overrides applied during
     /// `Session::open` without modifying `flake.lock` on disk.
     pub overrides: Vec<(String, String)>,
@@ -108,6 +111,7 @@ impl Session {
             cache: Cache::open(&settings.cache_dir)?,
             environment: None,
             no_build: false,
+            max_jobs: None,
             overrides: Vec::new(),
             settings,
             report,
@@ -829,7 +833,7 @@ impl Session {
         // Fixed-output derivations are fetched by pinned hash rather than built locally.
         if self.no_build && !fixed {
             return Err(Error::msg(format!(
-                "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
+                "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
                 closure.drv_path
             )));
         }
@@ -908,6 +912,9 @@ impl Session {
             if let Some(cores) = self.settings.cores {
                 options = options.with_cores(cores);
             }
+            if let Some(max_jobs) = self.max_jobs {
+                options = options.with_max_jobs(max_jobs);
+            }
             let package = receipt.restore_package(
                 &flake.snapshot,
                 closure,
@@ -938,6 +945,9 @@ impl Session {
             .with_fetches(fetches);
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
+        }
+        if let Some(max_jobs) = self.max_jobs {
+            options = options.with_max_jobs(max_jobs);
         }
         let substituter = self.substituter();
         let recorded = flake.snapshot.plan_recorded_concurrent(
@@ -991,7 +1001,7 @@ fn require_sandbox() -> Result<()> {
 fn check_no_build_for_plan(no_build: bool, builds: &[String]) -> Result<()> {
     if no_build && let Some(drv) = builds.first() {
         return Err(Error::msg(format!(
-            "refusing to build '{drv}' locally (--no-build) and no binary cache substituted it"
+            "refusing to build '{drv}' locally (--no-build or max-jobs = 0) and no binary cache substituted it"
         )));
     }
     Ok(())
