@@ -7,6 +7,7 @@ use super::super::go_proxy::{GoModule, MAX_MOD_BYTES, PROXY, Pins, PublicGoProxy
 use super::super::tar::invalid;
 use super::super::unzip;
 use super::budget::{Budget, MAX_PATH, STEP, check_length};
+use super::download::{self, Cache};
 use super::embed::join;
 use super::gomod::{GoMod, Version, compare};
 use super::source;
@@ -20,6 +21,7 @@ use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::rc::Rc;
+use zip::ZipArchive;
 
 /// The size of a module's ZIP archive, and that of the files in it, both Go's
 /// own limit.
@@ -33,9 +35,11 @@ const MAX_FILES: usize = 1_000_000;
 const MAX_LISTS: u64 = 256 << 20;
 /// What the files in all archives may add up to. Each is read for the hash.
 const MAX_UNPACKED: u64 = 32 << 30;
+/// A module's metadata, which has a few hundred bytes.
+const MAX_INFO: u64 = 64 << 10;
 
 /// Verified files from the public module proxy.
-struct Downloads<'a, 'b> {
+pub(super) struct Downloads<'a, 'b> {
     policy: &'a PublicGoProxy,
     pins: BTreeMap<GoModule, Pins>,
     upstream: &'a mut Upstream<'b>,
@@ -49,6 +53,8 @@ struct Downloads<'a, 'b> {
     lists: u64,
     unpacked: u64,
     budget: Rc<Budget>,
+    /// Where to write the `go.mod` files, if they are part of the output.
+    cache: Option<Cache>,
 }
 
 fn too_much(url: &str) -> Stop {
@@ -67,13 +73,10 @@ impl Downloads<'_, '_> {
         }
     }
 
-    /// A module's `go.mod` file, or `None` if `go.sum` has no hash for it.
-    fn module_file(&mut self, module: &GoModule) -> Result<Option<Vec<u8>>, Stop> {
-        let Some(pin) = self.pins.get(module).and_then(|pins| pins.module) else {
-            return Ok(None);
-        };
-        let limit = self.left.min(MAX_MOD_BYTES as u64);
-        let (url, body) = self.get(module, "mod")?;
+    /// A small file that is not verified yet.
+    fn text(&mut self, module: &GoModule, kind: &str, max: u64) -> Result<(String, Vec<u8>), Stop> {
+        let limit = self.left.min(max);
+        let (url, body) = self.get(module, kind)?;
         let mut text = Vec::new();
         body.take(limit + 1)
             .read_to_end(&mut text)
@@ -86,20 +89,49 @@ impl Downloads<'_, '_> {
             return Err(too_much(&url));
         }
         self.left -= size;
+        Ok((url, text))
+    }
+
+    /// A module's `go.mod` file, or `None` if `go.sum` has no hash for it.
+    fn module_file(&mut self, module: &GoModule) -> Result<Option<Vec<u8>>, Stop> {
+        let Some(pin) = self.pins.get(module).and_then(|pins| pins.module) else {
+            return Ok(None);
+        };
+        if let Some(cache) = &self.cache
+            && let Some(text) = cache.read_module_file(module)?
+        {
+            return Ok(Some(text));
+        }
+        let (url, text) = self.text(module, "mod", MAX_MOD_BYTES as u64)?;
         if GoModule::file_hash(&text) != pin {
             return Err(format!("{url} does not match its hash in go.sum").into());
+        }
+        if let Some(cache) = &mut self.cache {
+            cache.write_module_file(module, &text)?;
         }
         Ok(Some(text))
     }
 
     fn archive(&mut self, module: &GoModule) -> Result<Archive, Stop> {
+        let (archives, start) = (self.archives.clone(), self.len);
+        let Verified { url, zip, .. } = self.verified_zip(module, archives, start)?;
+        let archive = Archive::new(zip, &format!("{module}/"), self.budget.clone());
+        archive.map_err(|error| Stop::from(format!("{url}: {error}")))
+    }
+
+    /// Write a module's archive to the end of `file`, at `start`, and check that
+    /// it has its hash in `go.sum`.
+    fn verified_zip(
+        &mut self,
+        module: &GoModule,
+        file: Rc<fs::File>,
+        start: u64,
+    ) -> Result<Verified, Stop> {
         let pin = self.pins.get(module).and_then(|pins| pins.zip);
         let pin = pin.ok_or_else(|| Stop::from(format!("go.sum has no hash for {module}")))?;
-        let start = self.len;
         let limit = MAX_MODULE.min(self.left);
-        let archives = self.archives.clone();
         let (url, body) = self.get(module, "zip")?;
-        let size = io::copy(&mut body.take(limit + 1), &mut &*archives);
+        let size = io::copy(&mut body.take(limit + 1), &mut &*file);
         let size = size.map_err(|source| BuildError::Fetch {
             url: url.clone(),
             source,
@@ -109,7 +141,7 @@ impl Downloads<'_, '_> {
         }
         self.len += size;
         self.left -= size;
-        let section = Section::new(self.archives.clone(), start, size);
+        let section = Section::new(file, start, size);
         let failed = |error: io::Error| Stop::from(format!("{url}: {error}"));
         // Reading the list takes a few times its size in memory.
         let max_files = MAX_FILES - self.files;
@@ -135,8 +167,36 @@ impl Downloads<'_, '_> {
         if hash != pin {
             return Err(format!("{url} does not match its hash in go.sum").into());
         }
-        Archive::new(zip, &format!("{module}/"), self.budget.clone()).map_err(failed)
+        Ok(Verified { url, zip, hash })
     }
+
+    /// Write all files of a module that Go downloads for a package.
+    fn cache_module(&mut self, module: &Version, go: u32) -> Result<(), Stop> {
+        let name = proxied(module)?;
+        if self.module_file(&name)?.is_none() {
+            return Err(format!("go.sum has no hash for the go.mod of {name}").into());
+        }
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        let file = Rc::new(cache.create(&name, "zip")?);
+        let hash = self.verified_zip(&name, file, 0)?.hash;
+        // It has no hash in go.sum, so nothing here depends on what it says.
+        let (url, info) = self.text(&name, "info", MAX_INFO)?;
+        let info = download::info(&info, &module.version, go)
+            .map_err(|reason| Stop::from(format!("{url} {reason}")))?;
+        let cache = self.cache.as_ref().expect("it is still there");
+        cache.write(&name, "ziphash", GoModule::sum(&hash).as_bytes())?;
+        cache.write(&name, "info", info.as_bytes())?;
+        cache.write(&name, "lock", b"")
+    }
+}
+
+/// A module's archive that has its hash in `go.sum`.
+struct Verified {
+    url: String,
+    zip: ZipArchive<BufReader<Section>>,
+    hash: [u8; 32],
 }
 
 /// Where a package is.
@@ -150,7 +210,7 @@ pub(super) struct Package {
 
 pub(super) struct Loader<'a, 'b> {
     pub(super) main: GoMod,
-    main_path: String,
+    pub(super) main_path: String,
     main_tree: Tree,
     source: &'a Path,
     /// The main module's directory in the source.
@@ -196,6 +256,22 @@ impl<'a, 'b> Loader<'a, 'b> {
         upstream: &'a mut Upstream<'b>,
         scratch: fs::File,
         budget: Rc<Budget>,
+    ) -> Result<Self, Stop> {
+        let mut loader = Self::open(modules, source, policy, upstream, scratch, budget, None)?;
+        loader.select()?;
+        Ok(loader)
+    }
+
+    /// Read and check only the main module's files. With a `cache`, the `go.mod`
+    /// files that are read next are written to it.
+    pub(super) fn open(
+        modules: &'a GoModules,
+        source: &'a Path,
+        policy: &'a PublicGoProxy,
+        upstream: &'a mut Upstream<'b>,
+        scratch: fs::File,
+        budget: Rc<Budget>,
+        cache: Option<Cache>,
     ) -> Result<Self, Stop> {
         let dir = modules.dir.as_str();
         let main_tree = Directory::new(source, dir, &budget)?
@@ -249,7 +325,7 @@ impl<'a, 'b> Loader<'a, 'b> {
         } else {
             BTreeMap::new()
         };
-        let mut loader = Self {
+        Ok(Self {
             main,
             main_path: path,
             main_tree,
@@ -268,15 +344,24 @@ impl<'a, 'b> Loader<'a, 'b> {
                 lists: MAX_LISTS,
                 unpacked: MAX_UNPACKED,
                 budget: budget.clone(),
+                cache,
             },
             files: BTreeMap::new(),
             local_files: BTreeMap::new(),
             required: Vec::new(),
             trees: BTreeMap::new(),
             budget,
-        };
-        loader.select()?;
-        Ok(loader)
+        })
+    }
+
+    /// Write a module, or what replaces it, to the cache. A directory in the
+    /// source is not part of it.
+    pub(super) fn cache_module(&mut self, module: &Version, go: u32) -> Result<(), Stop> {
+        self.downloads.cache_module(module, go)
+    }
+
+    pub(super) fn into_cache(self) -> Option<Cache> {
+        self.downloads.cache
     }
 
     /// Select a version of each module. Since Go 1.17 `go.mod` lists every
@@ -316,7 +401,7 @@ impl<'a, 'b> Loader<'a, 'b> {
     }
 
     /// Whether the modules that others require are only in their files.
-    fn is_transitive(&self) -> bool {
+    pub(super) fn is_transitive(&self) -> bool {
         !self.main.at_least(17)
     }
 
@@ -358,7 +443,9 @@ impl<'a, 'b> Loader<'a, 'b> {
                 let name = &actual.path;
                 // The file and its place in the two maps.
                 self.budget.keep(3, local.as_ref().map_or(0, String::len))?;
-                let file = GoMod::parse_dependency(&text, self.is_transitive(), &self.budget);
+                let graph = self.downloads.cache.is_some();
+                let require = graph || self.is_transitive();
+                let file = GoMod::parse_dependency(&text, require, &self.budget);
                 let place = format_args!("go.mod of {name}:");
                 let mut file = file.map_err(|stop| stop.in_file(place))?;
                 if !actual.version.is_empty() {
@@ -367,7 +454,9 @@ impl<'a, 'b> Loader<'a, 'b> {
                         return Err(format!("go.mod of {name} is for {declared:?}").into());
                     }
                 }
-                self.required.append(&mut file.require);
+                if !graph {
+                    self.required.append(&mut file.require);
+                }
                 let file = Rc::new(file);
                 if let Some(dir) = local {
                     self.local_files.insert(dir, file.clone());
@@ -380,7 +469,7 @@ impl<'a, 'b> Loader<'a, 'b> {
         Ok(file)
     }
 
-    fn require_file(&mut self, module: &Version) -> Result<Rc<GoMod>, Stop> {
+    pub(super) fn require_file(&mut self, module: &Version) -> Result<Rc<GoMod>, Stop> {
         self.file(module)?.ok_or_else(|| {
             let Version { path, version } = module;
             format!("go.sum has no hash for the go.mod of {path}@{version}").into()
@@ -696,6 +785,7 @@ mod tests {
             lists: MAX_LISTS,
             unpacked: MAX_UNPACKED,
             budget: Rc::new(Budget::new()),
+            cache: None,
             left: 2 * text.len() as u64 - 1,
         };
         let limited = |result: Result<(), Stop>| match result {
@@ -746,6 +836,7 @@ mod tests {
                 lists,
                 unpacked,
                 budget: Rc::new(Budget::new()),
+                cache: None,
             };
             let Err(Stop::Reason(stop) | Stop::Limit(stop)) = downloads.archive(&module).map(drop)
             else {

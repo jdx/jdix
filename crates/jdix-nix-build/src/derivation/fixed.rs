@@ -972,8 +972,12 @@ impl Fixed {
                 }
                 Kind::GoModules(modules) => {
                     let policy = fetcher.public_go_proxy.expect("authorized above");
-                    go_modules::realize(&self.drv, modules, pool, &path, policy, upstream)?;
-                    ignored = modules.ignored();
+                    if modules.is_download() {
+                        // Only this hash covers some of the output.
+                        self.recursive_pin()?;
+                    }
+                    ignored =
+                        go_modules::realize(&self.drv, modules, pool, &path, policy, upstream)?;
                 }
                 Kind::MixDeps(deps) => {
                     let matches = |path: &Path| self.matches(path);

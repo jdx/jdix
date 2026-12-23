@@ -67,6 +67,34 @@ go mod vendor
 
   runHook postBuild
 "#;
+// Those with `proxyVendor`.
+const PROXY_BUILD: &str = r#"runHook preBuild
+
+if [ -d vendor ]; then
+  echo "vendor folder exists, please set 'vendorHash = null;' in your expression"
+  exit 10
+fi
+
+export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE
+mkdir -p "$GOPATH/pkg/mod/cache/download"
+go mod download
+
+mkdir -p vendor
+
+runHook postBuild
+"#;
+const PROXY_INSTALL: &str = r#"runHook preInstall
+
+rm -rf "$GOPATH/pkg/mod/cache/download/sumdb"
+cp -r --reflink=auto "$GOPATH/pkg/mod/cache/download" $out
+
+if ! [ "$(ls -A $out)" ]; then
+  echo "vendor folder is empty, please set 'vendorHash = null;' in your expression"
+  exit 10
+fi
+
+runHook postInstall
+"#;
 const OLD_INSTALL: &str = r#"runHook preInstall
 cp -r --reflink=auto vendor $out
 runHook postInstall
@@ -154,6 +182,19 @@ fn old_modules(src: &str) -> Value {
     drv
 }
 
+/// The same with `proxyVendor`, for an output with `hash`.
+fn proxy_modules(hash: &FixedHash) -> (String, Value) {
+    let out = FixedOutput::from_hash(NAME, *hash).unwrap().path;
+    let mut drv = modules(GO_SRC);
+    let env = &mut drv["env"];
+    env["buildPhase"] = json!(PROXY_BUILD);
+    env["installPhase"] = json!(PROXY_INSTALL);
+    env["out"] = json!(out);
+    env["outputHash"] = json!(hash.sri());
+    drv["outputs"]["out"]["hash"] = json!(hash.sri());
+    (out, drv)
+}
+
 /// The package with two sources of the same output path, in `.drv` order.
 fn siblings(first: Value, second: Value) -> FlakeClosure {
     let mut closure = with_second_source();
@@ -214,6 +255,7 @@ fn approved() -> PublicGoProxy {
 fn plans_the_first_sibling_that_can_be_vendored() {
     let good = modules(GO_SRC);
     let mut proxied = good.clone();
+    // Not what nixpkgs has for `proxyVendor`.
     proxied["env"]["buildPhase"] = json!(BUILD.replace("mod vendor", "mod download"));
     for (first, second, chosen) in [
         (good.clone(), good.clone(), SRC_DRV),
@@ -295,6 +337,89 @@ fn vendors_only_approved_modules_from_a_cached_source() {
         .unwrap();
     assert_eq!(report.fetched[0].store_path, output().0);
     assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected()));
+}
+
+/// The metadata has no hash of its own, so nothing is left of an output with
+/// other metadata than that of the pinned one.
+#[test]
+fn downloads_modules_with_the_metadata_that_is_pinned() {
+    const INFO_URL: &str = "https://proxy.golang.org/example.org/lib/@v/v1.2.3.info";
+    let info =
+        |day: u32| format!("{{\"Version\":\"v1.2.3\",\"Time\":\"2024-01-0{day}T00:00:00Z\"}}");
+    let text = |url: &str| -> Vec<u8> { get(url, LIB).unwrap().into_inner() };
+    let zip = text(ZIP_URL);
+    let hash = h1(&[
+        ("example.org/lib@v1.2.3/go.mod", LIB_MOD),
+        ("example.org/lib@v1.2.3/lib.go", LIB),
+    ]);
+    let expected = Node::Dir(vec![(
+        "example.org",
+        Node::Dir(vec![(
+            "lib",
+            Node::Dir(vec![(
+                "@v",
+                Node::Dir(vec![
+                    ("list", file("v1.2.3\n")),
+                    ("v1.2.3.info", file(&info(1))),
+                    ("v1.2.3.lock", file("")),
+                    ("v1.2.3.mod", file(LIB_MOD)),
+                    ("v1.2.3.zip", Node::File(zip, false)),
+                    ("v1.2.3.ziphash", file(&hash)),
+                ]),
+            )]),
+        )]),
+    )]);
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, &expected);
+    let hash = FixedHash::Nar(Sha256::digest(&nar).into());
+    let (out, drv) = proxy_modules(&hash);
+    let run = |day: u32, proxy: &PublicGoProxy| {
+        let mut closure = siblings(drv.clone(), drv.clone());
+        for name in [SRC_DRV, SRC2_DRV] {
+            let entry = closure.derivations.get_mut(name).unwrap();
+            entry.outputs.insert("out".into(), out.clone());
+        }
+        closure.drv_path = SRC_DRV.into();
+        let dirs = Dirs::new();
+        let mut urls = Vec::new();
+        let plan = plan(&dirs, &closure, &cache(LIB), proxy).unwrap();
+        let report = plan.execute_trusted(
+            &mut BuildCache::default(),
+            |url| {
+                urls.push(url.to_owned());
+                if url == INFO_URL {
+                    return Ok(Cursor::new(info(day).into()));
+                }
+                get(url, LIB)
+            },
+            &dirs.prefix,
+            &dirs.prefix,
+        );
+        let report = report.map(|report| report.fetched[0].store_path.clone());
+        // What was written before the hash was checked is gone.
+        let left = std::fs::read_dir(&dirs.builds).unwrap().count();
+        (report.map_err(|error| error.to_string()), urls, left)
+    };
+
+    let (report, urls, _) = run(1, &approved());
+    assert_eq!(report.unwrap(), out);
+    assert_eq!(urls, [MOD_URL, ZIP_URL, INFO_URL]);
+
+    let (report, _, left) = run(2, &approved());
+    let error = report.unwrap_err();
+    assert!(error.contains("may have changed the metadata"), "{error}");
+    assert!(
+        error.contains("it was fetched for example.org/lib@v1.2.3"),
+        "{error}"
+    );
+    assert_eq!(left, 0);
+
+    let other = PublicGoProxy::new([("example.org/other", "v1.0.0")]).unwrap();
+    let (report, urls, _) = run(1, &other);
+    let error = report.unwrap_err();
+    assert!(error.contains("requires host approval to get example.org/lib@v1.2.3"));
+    assert!(urls.is_empty());
 }
 
 #[test]
