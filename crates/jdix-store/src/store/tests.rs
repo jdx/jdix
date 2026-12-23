@@ -1951,7 +1951,11 @@ fn staging_continues_while_a_batch_is_published() {
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let store_dir = File::open(&store).unwrap();
-    let count = 3 * STAGE_BATCH;
+    // A low limit of open files makes for smaller batches.
+    let installs = AtomicUsize::new(0);
+    let share = StagingShare::new(&installs);
+    let batch = share.batch();
+    let count = 3 * batch;
     let mut archives = HashMap::new();
     let mut records = Vec::with_capacity(count);
     for i in 0..count {
@@ -2003,9 +2007,6 @@ fn staging_continues_while_a_batch_is_published() {
     };
     // Hold the first publication until the workers have gone as far as they
     // may, then a little longer to see that they stop there.
-    let installs = AtomicUsize::new(0);
-    let share = StagingShare::new(&installs);
-    let batch = share.batch();
     let limit = batch + WORKERS + batch;
     let mut during_first = None;
     let mut published = Vec::new();
@@ -2045,7 +2046,7 @@ fn staging_continues_while_a_batch_is_published() {
         },
     )
     .unwrap();
-    assert!(staged_batch.len() < batch);
+    assert!(staged_batch.is_empty());
     assert_eq!(during_first, Some(limit));
     let planned: Vec<_> = records
         .iter()

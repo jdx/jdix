@@ -987,15 +987,7 @@ impl Client {
             &mut check,
         )?;
         staged_paths.clear();
-        // Each object's contents were synced before its rename, so syncing
-        // the store directory, which holds every rename, covers them all.
-        // With nothing left to write back it costs next to nothing.
-        if !unsynced.is_empty() {
-            sync_store(&store_dir).map_err(store_error)?;
-            for object in unsynced {
-                report_verified(object, None, &mut check)?;
-            }
-        }
+        settle_unsynced(&mut unsynced, &store_dir, &install_ctx, &mut check)?;
         task.finish();
         let installed = objects
             .into_iter()
@@ -1238,7 +1230,11 @@ fn flush_staged_batch<'a, E: From<Error>>(
     let mut batch = std::mem::take(batch).into_iter();
     let objects: Vec<_> = batch.as_slice().iter().map(|entry| entry.0).collect();
     check(InstallEvent::Staged(&objects)).map_err(store_error)?;
-    flush_device(store_dir, true).map_err(store_error)?;
+    if let Err(source) = flush_device(store_dir, true) {
+        // Nor can a later sync vouch for the renames waiting on one.
+        unsynced.clear();
+        return Err(store_error(source).into());
+    }
     let mut synced_before = true;
     while !batch.as_slice().is_empty() {
         let objects: Vec<_> = batch.as_slice().iter().map(|entry| entry.0).collect();
@@ -1270,8 +1266,14 @@ fn flush_staged_batch<'a, E: From<Error>>(
             finish_one(object, ctx, publication, trusted, unsynced, verified, check)?;
             continue;
         };
-        let (published, stopped) =
-            publish_locked(&mut batch, &objects, (store_dir, &lock), ctx, check);
+        let (published, stopped) = publish_locked(
+            &mut batch,
+            &objects,
+            (store_dir, &lock),
+            ctx,
+            unsynced,
+            check,
+        );
         for object in &published {
             if ctx.verbatim {
                 trusted.record(object, ctx.store);
@@ -1281,14 +1283,14 @@ fn flush_staged_batch<'a, E: From<Error>>(
         // Never report a reused object under the publication lock: the
         // registry takes it again to record one.
         drop(lock);
-        let raced = stopped?;
         if !published.is_empty() {
-            // The sync of these renames covers every earlier one.
+            // The sync of these renames covers every earlier one, also when
+            // the install stops here.
             for earlier in std::mem::take(unsynced) {
                 report_verified(earlier, None, check)?;
             }
         }
-        let Some((object, path, links, staged)) = raced else {
+        let Some((object, path, links, staged)) = stopped? else {
             continue;
         };
         drop(staged);
@@ -1328,6 +1330,7 @@ fn publish_locked<'a, 'l>(
     objects: &[&'a Object],
     (store_dir, lock): (&File, &StoreLock),
     ctx: &InstallContext<'_>,
+    unsynced: &mut Vec<&'a Object>,
     check: &mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
 ) -> (Vec<&'a Object>, Result<Option<StagedObject<'a, 'l>>, Error>) {
     let store_error = |source| Error::Store {
@@ -1370,19 +1373,46 @@ fn publish_locked<'a, 'l>(
     if published.is_empty() {
         return (published, stopped);
     }
-    let reported = sync_store(store_dir)
-        .map_err(store_error)
-        .and_then(|()| {
-            published
-                .iter()
-                .try_for_each(|object| report_verified(object, Some(lock), check))
-        })
-        .and_then(|()| check(InstallEvent::Reported).map_err(store_error));
-    match reported {
-        Ok(()) => (published, stopped),
-        // An object that is not reported is not verified either.
-        Err(error) => (Vec::new(), stopped.and(Err(error))),
+    if let Err(source) = sync_store(store_dir) {
+        // No later sync reports this failure again.
+        unsynced.clear();
+        return (Vec::new(), Err(store_error(source)));
     }
+    let verified = published
+        .iter()
+        .try_for_each(|object| report_verified(object, Some(lock), check));
+    // Also covers what was reported before a failure.
+    let reported = check(InstallEvent::Reported).map_err(store_error);
+    match verified.and(reported) {
+        Ok(()) => (published, stopped),
+        // An object that is not reported is not verified either. This matters
+        // more than why the batch stopped.
+        Err(error) => (Vec::new(), Err(error)),
+    }
+}
+
+/// Sync the store directory and report the objects that waited for that.
+///
+/// Each object's contents were synced before its rename, so syncing the
+/// directory, which holds every rename, covers them all. With nothing left
+/// to write back it costs next to nothing.
+fn settle_unsynced<E: From<Error>>(
+    unsynced: &mut Vec<&Object>,
+    store_dir: &File,
+    ctx: &InstallContext<'_>,
+    check: &mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
+) -> Result<(), E> {
+    let waiting = std::mem::take(unsynced);
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    sync_store(store_dir).map_err(|source| Error::Store {
+        path: ctx.store.display().to_string(),
+        source,
+    })?;
+    waiting
+        .into_iter()
+        .try_for_each(|object| report_verified(object, None, check))
 }
 
 struct PlannedObject<'a> {
@@ -1617,9 +1647,16 @@ fn install_plan_concurrent<'a, R: Read, E: From<Error>>(
         commit,
     );
     if result.is_err() {
-        // The batch holds only verified objects that precede the failed one.
-        // Its failure is the one to report.
-        let _ = commit.flush_batch::<E>();
+        // What is left holds only verified objects that precede the failed
+        // one. Its failure is the one to report.
+        let _ = commit.flush_batch::<E>().and_then(|()| {
+            settle_unsynced(
+                commit.unsynced,
+                commit.store_dir,
+                commit.ctx,
+                &mut *commit.check,
+            )
+        });
     }
     result
 }

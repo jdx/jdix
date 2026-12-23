@@ -546,3 +546,68 @@ fn an_interrupted_install_is_recovered() {
     assert!(!stale.exists());
     assert_eq!(registry.objects(chain.client()).unwrap().len(), 6);
 }
+
+#[test]
+fn a_failed_install_records_what_it_reused() {
+    let chain = Chain::new(4);
+    let (_temp, store, registry) = setup();
+    // The first two are in the store without proofs.
+    chain
+        .client()
+        .install(&path(2), &store, |key| chain.fetch(key))
+        .unwrap();
+    assert!(registry.objects(chain.client()).unwrap().is_empty());
+    let attempt = |refused: usize| {
+        registry
+            .install_concurrent(chain.client(), &path(0), 8, |key| {
+                if chain.archive(key) == Some(refused) {
+                    return Err(io::Error::other("connection reset"));
+                }
+                chain.fetch(key)
+            })
+            .map(drop)
+    };
+    // Nothing is published after them that would settle them.
+    assert!(attempt(1).is_err());
+    assert_eq!(chain.installed(&store), [2, 3]);
+    assert_eq!(proofs(&store).len(), 2);
+    assert!(attempt(0).is_err());
+    assert_eq!(chain.installed(&store), [1, 2, 3]);
+    assert_eq!(proofs(&store).len(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proofs_before_a_failed_report_are_made_durable() {
+    let chain = Chain::new(4);
+    let (_temp, store, _registry) = setup();
+    if !batched_sync(&File::open(&store).unwrap()).unwrap() {
+        return;
+    }
+    let mut events = Vec::new();
+    let error = chain
+        .client()
+        .install_concurrent(
+            &path(0),
+            &store,
+            8,
+            |key| chain.fetch(key),
+            |event| {
+                match event {
+                    crate::store::InstallEvent::Verified(object, _) => {
+                        events.push(object.store_path.clone());
+                        if object.store_path == path(2) {
+                            return Err(io::Error::other("conflicting record"));
+                        }
+                    }
+                    crate::store::InstallEvent::Reported => events.push("reported".to_owned()),
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("conflicting record"), "{error}");
+    assert_eq!(events, [path(3), path(2), "reported".to_owned()]);
+}
