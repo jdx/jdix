@@ -434,7 +434,8 @@ def records(path):
 Finding = namedtuple("Finding", "place kind text keys")
 # One or two lines of a transcript record can be a coincidence. The changes of a
 # branch are ours and far fewer, so two lines in all of them together are enough.
-# Of 846 merged pull requests, 26 added one such line, 4 added two, and none more.
+# Over all commits of 848 merged pull requests, 26 had one such line, 4 had two
+# and one had three.
 ENOUGH = 3
 ENOUGH_CHANGES = 2
 
@@ -470,10 +471,10 @@ def check(path, prints, own):
             yield Finding("all", "content", f"{len(keys)} lines known from {name}, over several records", keys)
 
 
-def lines_of(revision):
+def lines_of(revision, forms=candidates):
     """The digests of all lines in the files of a revision."""
     listed = subprocess.run(["git", "grep", "-hIE", f".{{{MINIMUM},}}", revision], capture_output=True)
-    return {digest(line) for line in candidates(listed.stdout.decode("utf8", "replace"))}
+    return {digest(line) for line in forms(listed.stdout.decode("utf8", "replace"))}
 
 
 def scan(paths):
@@ -538,7 +539,7 @@ def commit_changes(commit, parents):
     changed = []
     for parent in parents or [None]:
         ends = [parent, commit] if parent else ["--root", "--no-commit-id", commit]
-        fields = read("diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", *ends).decode("utf8", "replace").split("\0")
+        fields = read("diff-tree", "-r", "-z", "--raw", "--ignore-submodules=none", "--no-renames", "--no-abbrev", *ends).decode("utf8", "replace").split("\0")
         changed.append({path: meta.lstrip(":").split() for meta, path in zip(fields[::2], fields[1::2])})
     for path in changed[0]:
         if not all(path in others for others in changed) or changed[0][path][4] == "D":
@@ -549,13 +550,31 @@ def commit_changes(commit, parents):
         yield path, changed[0][path][3], old
 
 
-def places(text, known):
-    """Known lines of a text, as {digest: line numbers}, and the lines that traces quote in it."""
-    found = defaultdict(list)
-    for number, line in enumerate(text.split("\n"), 1):
-        for key in {digest(candidate) for candidate in candidates(line)} & known.keys():
-            found[key].append(number)
-    return found, set(quotes(text))
+COMMENT = re.compile(r"(?://+|#+)[!\s]*")
+
+
+def uncommented(text):
+    """The candidates, also as they are without the comment sign before them, and with any line ends."""
+    for line in candidates(text.replace("\r", "\n")):
+        yield line
+        comment = COMMENT.match(line)
+        if comment and len(line) - comment.end() >= MINIMUM:
+            yield line[comment.end():]
+
+
+def places(data, known):
+    """Known lines of a file or text, as {digest: line numbers}, and the lines that traces quote in it."""
+    if isinstance(data, str):
+        data = data.encode("utf8", "replace")
+    # Without the zero bytes, UTF-16 is readable in both byte orders.
+    found, quoted = defaultdict(list), set()
+    for form in {data, data.replace(b"\0", b"")}:
+        text = re.sub(r"\r\n?", "\n", re.sub(rb"^(?:\xff\xfe|\xfe\xff|\xef\xbb\xbf)", b"", form).decode("utf8", "replace"))
+        quoted.update(quotes(text))
+        for number, line in enumerate(text.split("\n"), 1):
+            for key in {digest(candidate) for candidate in uncommented(line)} & known.keys():
+                found[key].append(number)
+    return found, quoted
 
 
 def compare(base, head, prints, texts=()):
@@ -569,20 +588,20 @@ def compare(base, head, prints, texts=()):
         raise Unreadable("this clone is shallow, so commits are missing")
     base, head = (read("rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}").decode().strip() for name in (base, head))
     commits = [line.split() for line in read("rev-list", "--reverse", "--parents", head, f"^{base}").decode().splitlines()]
-    own = lines_of(base)
+    own = lines_of(base, uncommented)
     if not commits or not own:
         raise Unreadable("there are no commits to check" if own else "the base has no lines")
     blobs = {}
 
     def blob(name):
         if name not in blobs:
-            blobs[name] = places(read("cat-file", "blob", name).decode("utf8", "replace"), known)
+            blobs[name] = places(read("cat-file", "blob", name), known)
         return blobs[name]
 
     matches, traces, count = defaultdict(list), defaultdict(list), 0
     parts = list(texts)
     for commit, *parents in commits:
-        parts.append((f"{commit[:12]}:message", read("log", "-1", "--format=%B", commit).decode("utf8", "replace")))
+        parts.append((f"{commit[:12]}:message", read("log", "-1", "--format=%B", commit)))
         for path, name, old in commit_changes(commit, parents):
             count += 1
             found, quoted = blob(name)
@@ -608,7 +627,7 @@ def compare(base, head, prints, texts=()):
 
 def diff(base, head, paths):
     try:
-        texts = [(path, Path(path).read_text(errors="replace")) for path in paths]
+        texts = [(path, Path(path).read_bytes()) for path in paths]
         matches, traces, counts = compare(base, head, fingerprints(FINGERPRINTS), texts)
     except (Unreadable, OSError) as error:
         print(f"source policy: could not check the changes: {error}")

@@ -422,6 +422,22 @@ class Diff(unittest.TestCase):
         self.commit({"b.patch": "\n".join(["+\t\t" + self.KNOWN[0].replace(" ", "   "), "src/a.c:12:  " + self.KNOWN[1], "- " + self.KNOWN[2]])})
         self.stops(lines=3)
 
+    def test_comment_signs_and_encodings(self):
+        lines = "\n".join(self.KNOWN[:2])
+        for data in (f"// {self.KNOWN[0]}\n    ///   {self.KNOWN[1]}\n".encode(), f"# {self.KNOWN[0]}\n+## {self.KNOWN[1]}\n".encode(),
+                     lines.replace("\n", "\r").encode(), lines.replace("\n", "\r\n").encode(),
+                     lines.encode("utf-16"), lines.encode("utf-16-be")):
+            (self.repo / "b.rs").write_bytes(data)
+            self.commit({})
+            self.stops()
+            policy.git("reset", "-q", "--hard", "main")
+        # What the base has only as a comment is no news either.
+        policy.git("checkout", "-q", "main")
+        self.commit({"d.rs": "".join(f"// {line}\n" for line in self.KNOWN[:2])})
+        policy.git("checkout", "-q", "-B", "work")
+        self.commit({"b.rs": lines})
+        self.assertEqual(self.diff()[0], 0)
+
     def test_files_that_git_shows_as_binary(self):
         self.commit({".gitattributes": "b.rs binary\n", "b.rs": "\0\n" + "\n".join(self.KNOWN[:2]) + "\n"})
         self.stops()
@@ -495,6 +511,8 @@ class Diff(unittest.TestCase):
             self.assertEqual(self.diff(base="origin/main", head="origin/work")[0], 2)
         policy.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
         policy.git("commit", "-q", "-m", "module")
+        self.assertEqual(self.diff()[0], 2)
+        (self.repo / ".gitmodules").write_text('[submodule "module"]\n\tpath = module\n\turl = ./x\n\tignore = all\n')
         self.assertEqual(self.diff()[0], 2)
 
 
