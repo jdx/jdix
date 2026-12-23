@@ -81,13 +81,15 @@ pub(super) fn direct_matches(
 }
 
 // A URL without the empty parts of its query, among them an empty `dir`. None if
-// it has no query.
+// it has no query, or names `dir` twice: no such URL can be locked.
 fn without_empty_parts(url: &str) -> Option<String> {
     let (base, query) = url.split_once('?')?;
-    let empty = |part: &str| {
-        let directory = |name: &str| percent_decoded(name).as_deref() == Some("dir");
-        part.is_empty() || part.strip_suffix('=').is_some_and(directory)
-    };
+    let directory = |name: &str| percent_decoded(name).as_deref() == Some("dir");
+    let name = |part: &str| part.split('=').next().is_some_and(directory);
+    if query.split('&').filter(|part| name(part)).count() > 1 {
+        return None;
+    }
+    let empty = |part: &str| part.is_empty() || part.strip_suffix('=').is_some_and(directory);
     let parts: Vec<_> = query.split('&').filter(|part| !empty(part)).collect();
     Some(match parts.as_slice() {
         [] => base.to_owned(),

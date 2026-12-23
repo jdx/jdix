@@ -1642,6 +1642,13 @@ fn an_empty_directory_is_not_recorded() {
             let changed = flake.replacen('?', other, 1);
             assert!(check(&changed).is_err(), "{changed}");
         }
+        // So is one that names `dir` twice, which cannot be locked.
+        if flake.contains("dir=") || flake.contains("%64ir=") {
+            for other in ["?dir=&", "?%64ir=&", "?dir&"] {
+                let changed = flake.replacen('?', other, 1);
+                assert!(check(&changed).is_err(), "{changed}");
+            }
+        }
     }
 }
 
