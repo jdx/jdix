@@ -28,7 +28,8 @@ pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 pub use shallow::ShallowGitSources;
 
 pub use fetch::{
-    FetchedSources, GitSourceInfo, LockedFetchPolicy, LockedFetches, Request, SourceCache,
+    FetchedSources, GitSourceInfo, LockedFetchPolicy, LockedFetches, MissingPaths, Request,
+    SourceCache,
 };
 
 use crate::BuildError;

@@ -30,12 +30,18 @@ use std::fmt;
 pub use declarations::reconcile;
 #[cfg(feature = "verified-sources")]
 pub(crate) use declarations::requests_submodules;
+#[cfg(feature = "verified-sources")]
+pub use fetch::{AvailablePins, fetch_available_pins};
 pub use fetch::{FetchPin, Location, fetch_pins};
+#[cfg(feature = "verified-sources")]
+pub(crate) use fetch::{KeptHash, KeptSource, kept_hashes};
 pub use release::nixos_release_path;
 #[cfg(feature = "verified-sources")]
 pub(crate) use source::sha256_sri as valid_nar_hash;
 pub use source::{Forge, Source, flake_directory};
 pub(crate) use trees::Prepared;
+#[cfg(feature = "verified-sources")]
+pub use trees::withheld;
 pub use trees::{FlakeInput, reconcile_all, reconcile_all_with_overrides};
 #[cfg(feature = "verified-sources")]
 pub(crate) use trees::{RootTree, Spelling, check_archives};
@@ -117,6 +123,19 @@ pub(crate) fn at_node(id: &str, error: Error) -> Error {
     }
 }
 
+impl Error {
+    // The node is well formed but of a kind this crate cannot fetch.
+    fn is_unsupported(&self) -> bool {
+        match self {
+            Self::UnsupportedSource(_)
+            | Self::UnsupportedFeature { .. }
+            | Self::UnsupportedType(_) => true,
+            Self::AtNode { error, .. } => error.is_unsupported(),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -140,7 +159,7 @@ impl fmt::Display for Error {
             Self::MissingInput { node, input } => {
                 write!(f, "missing input {input:?} on node {node:?}")
             }
-            Self::Unlocked(id) => write!(f, "missing source pin on node {id:?}"),
+            Self::Unlocked(id) => write!(f, "missing narHash or other source pin on node {id:?}"),
             Self::UnsupportedSource(id) => write!(f, "unsupported locked source on node {id:?}"),
             Self::UnsupportedFeature { node, feature } => {
                 write!(f, "unsupported locked source on node {node:?}: {feature}")
@@ -193,7 +212,44 @@ pub fn resolve(lock: &str) -> Result<Graph, Error> {
     resolve_lock(&wire::parse(lock)?)
 }
 
+/// Like [resolve], for a lock whose `unavailable` labels have no source.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn resolve_without(lock: &str, unavailable: &Unavailable) -> Result<Graph, Error> {
+    resolve_available(&wire::parse(lock)?, unavailable)
+}
+
+/// Lock labels without a fetched source, each with the reason.
+pub(crate) type Unavailable = BTreeMap<String, String>;
+
+// A node that locks a revision without a narHash, with a stand-in hash that
+// lets its other fields be parsed. Nothing can verify such a source, so the
+// node is never fetched and the copy must not become a pin.
+fn unhashed(node: &wire::Node) -> Option<wire::Node> {
+    let locked = node.locked.as_ref()?;
+    let rev = locked.get("rev").and_then(|rev| rev.as_str())?;
+    if locked.contains_key("narHash") || !source::revision(rev) {
+        return None;
+    }
+    let mut copy = node.clone();
+    let hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    copy.locked.as_mut()?.insert("narHash".into(), hash.into());
+    Some(copy)
+}
+
 fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
+    resolve_available(raw, &Unavailable::new())
+}
+
+// An unavailable node keeps its pin when the pin is one this crate reads,
+// so its parent's declaration is still compared with it. Otherwise it has
+// no source.
+fn resolve_available(raw: &wire::Lock, unavailable: &Unavailable) -> Result<Graph, Error> {
+    for label in unavailable.keys() {
+        match raw.nodes.get(label) {
+            Some(node) if *label != raw.root && node.relative().is_none() => {}
+            _ => return Err(Error::SourceSet),
+        }
+    }
     let mut nodes = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     for (id, node) in &raw.nodes {
@@ -205,6 +261,14 @@ fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
             None
         } else if relative.is_some() {
             None
+        } else if unavailable.contains_key(id) {
+            let copy = unhashed(node);
+            match Source::parse(id, copy.as_ref().unwrap_or(node)) {
+                Err(err) if err.is_unsupported() => None,
+                Err(err) => return Err(err),
+                // The stand-in hash only lets the source be checked.
+                Ok(source) => copy.is_none().then_some(source),
+            }
         } else {
             Some(Source::parse(id, node)?)
         };
@@ -319,12 +383,6 @@ impl Graph {
     /// input cannot be supplied as an independent source or file map.
     pub fn has_relative_inputs(&self) -> bool {
         self.nodes.values().any(|node| node.relative.is_some())
-    }
-
-    /// The number of inputs with an independent source.
-    #[cfg(feature = "verified-sources")]
-    pub(crate) fn pinned_inputs(&self) -> usize {
-        self.nodes.values().filter(|n| n.source.is_some()).count()
     }
 
     // Every chain of declaring flakes must end at the root or a pinned

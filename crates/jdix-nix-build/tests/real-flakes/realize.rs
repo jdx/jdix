@@ -9,12 +9,13 @@ use super::{DirCache, git_snapshot, hex, installable, offline};
 use jdix_nix_build::GoVendorPackage;
 use jdix_nix_build::{
     BuildDirs, BuildError, ClosurePlan, LocalBuildReceipt, LocalFlake, LockedFetchPolicy,
-    LockedFetches, PlanOptions, PublicGoProxy, SubstitutionReceipt,
+    LockedFetches, MaxJobs, PlanOptions, PublicGoProxy, SubstitutionReceipt,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
 use std::fs;
 use std::io::{self, Cursor};
 use std::os::unix::fs::PermissionsExt;
@@ -518,7 +519,7 @@ pub fn realize(args: &[String]) -> Value {
         Ok(proxy) => proxy,
         Err(err) => return super::error_json("go-proxy", &err),
     };
-    let inputs = match root.fetch_with(&nars, offline) {
+    let inputs = match root.fetch_available(&nars, offline) {
         Ok(inputs) => inputs,
         Err(err) => return super::error_json("inputs", &err),
     };
@@ -557,9 +558,12 @@ pub fn realize(args: &[String]) -> Value {
         return value;
     };
     let package = (&closure, output.as_str());
+    // As much parallelism as scoreboard.py gives Nix.
     let mut options = PlanOptions::new()
         .with_inputs(&inputs)
-        .with_fetches(&fetches);
+        .with_fetches(&fetches)
+        .with_cores(1)
+        .with_max_jobs(MaxJobs::Limit(NonZeroU32::MIN));
     if let Some(proxy) = &go_proxy {
         options = options.with_public_go_proxy(proxy);
     }
@@ -572,7 +576,12 @@ pub fn realize(args: &[String]) -> Value {
         (Some(proxy), Some(cand)) => {
             GoVendorPackage::new(&root, package, &cand.drv, &cand.toolchain, proxy)
                 .ok()
-                .map(|vendor| vendor.with_inputs(&inputs))
+                .map(|vendor| {
+                    vendor
+                        .with_inputs(&inputs)
+                        .with_cores(1)
+                        .with_max_jobs(MaxJobs::Limit(NonZeroU32::MIN))
+                })
         }
         _ => None,
     };

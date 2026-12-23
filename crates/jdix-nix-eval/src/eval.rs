@@ -140,6 +140,9 @@ enum Thunk<'a> {
     // A locked flake from a verified archive, called on first use.
     #[cfg(feature = "verified-sources")]
     LockedFlake(Rc<closure::Call<'a>>),
+    // A locked input without an archive: its label and the reason.
+    #[cfg(feature = "verified-sources")]
+    Unavailable(Rc<(String, String)>),
     // Two checked indices share one word on 64-bit targets. Even a
     // deferred mapping should fit in the same slot as a forced value.
     MappedField {
@@ -741,6 +744,13 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             Thunk::JsonRecord(record) => self.json_record(record)?,
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
+            #[cfg(feature = "verified-sources")]
+            Thunk::Unavailable(input) => {
+                return Err(Error::UnavailableInput {
+                    input: input.0.clone(),
+                    reason: input.1.clone(),
+                });
+            }
             Thunk::Alias(target) => return self.force(target, depth),
             #[cfg(feature = "verified-sources")]
             Thunk::Observed {

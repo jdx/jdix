@@ -239,7 +239,9 @@ where
     fn string(&mut self, bytes: &[u8]) -> Result<(), E> {
         let padded = bytes.len().next_multiple_of(8);
         if self.out.len() + 8 + padded > self.limits.bytes {
-            return Err((self.map_io)(invalid("source archive exceeds size limit")));
+            return Err((self.map_io)(super::too_large(
+                "source archive exceeds size limit",
+            )));
         }
         self.out
             .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -265,7 +267,9 @@ where
     fn charge(&mut self, nodes: usize) -> Result<(), E> {
         self.entries += nodes;
         if self.entries > self.limits.entries {
-            return Err((self.map_io)(invalid("source archive exceeds entry limit")));
+            return Err((self.map_io)(super::too_large(
+                "source archive exceeds entry limit",
+            )));
         }
         Ok(())
     }
@@ -388,7 +392,7 @@ pub(super) fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Nod
     let mut out = Vec::new();
     while !data.is_empty() {
         if out.len() == max {
-            return Err(invalid("source archive exceeds entry limit"));
+            return Err(super::too_large("source archive exceeds entry limit"));
         }
         let space = data.iter().position(|&b| b == b' ').ok_or_else(bad)?;
         let digits = &data[..space];

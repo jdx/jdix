@@ -75,8 +75,9 @@ pub struct StoreInputs {
     /// reserved.
     pub sandbox_paths: BTreeMap<String, String>,
     /// Parallelism exposed to builders as `NIX_BUILD_CORES`. `0` means every
-    /// available CPU, as in Nix. `None` defaults to `1`. Not part of the
-    /// recipe ID or build directory.
+    /// available CPU, as in Nix. With `None`, a [crate::BuildGraph] shares
+    /// the available CPUs between the builds it runs at once, and a single
+    /// [StorePlan] gets `1`. Not part of the recipe ID or build directory.
     pub cores: Option<u32>,
 }
 
