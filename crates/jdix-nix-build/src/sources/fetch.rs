@@ -871,10 +871,7 @@ fn download<R: Read>(
         final_url: None,
     })
     .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
-    .map_err(|source| BuildError::Fetch {
-        url: url.to_owned(),
-        source,
-    })?;
+    .map_err(|source| BuildError::fetch(url, source))?;
     if archive.len() > max_transfer {
         return Err(Failure::limit(BuildError::Invalid(format!(
             "source node {:?}: download exceeds the remaining budget",
@@ -900,45 +897,34 @@ fn download<R: Read>(
     Ok((unpacked.archive, entries))
 }
 
+/// The archive of a commit. Without a `host`, it is on the forge's public one.
+fn forge_archive(forge: Forge, host: Option<&str>, owner: &str, repo: &str, rev: &str) -> String {
+    match (forge, host) {
+        (Forge::Gitlab, host) => format!(
+            "https://{}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={rev}",
+            host.unwrap_or("gitlab.com")
+        ),
+        (Forge::Sourcehut, host) => format!(
+            "https://{}/{owner}/{repo}/archive/{rev}.tar.gz",
+            host.unwrap_or("git.sr.ht")
+        ),
+        // GitHub Enterprise serves archives through its REST API.
+        (_, Some(host)) => format!("https://{host}/api/v3/repos/{owner}/{repo}/tarball/{rev}"),
+        (_, None) => format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
+    }
+}
+
 /// The transport key for a pin. A cache-only or known input has no download URL.
 fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildError> {
     let key = match &pin.location {
         Location::CachedPath | Location::EmptyFile => return Ok(None),
         Location::Forge {
-            forge: Forge::Github,
-            host: None,
-            owner,
-            repo,
-            rev,
-        } => format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
-        // GitHub Enterprise serves archives through its REST API.
-        Location::Forge {
-            forge: Forge::Github,
-            host: Some(host),
-            owner,
-            repo,
-            rev,
-        } => format!("https://{host}/api/v3/repos/{owner}/{repo}/tarball/{rev}"),
-        Location::Forge {
-            forge: Forge::Gitlab,
+            forge: forge @ (Forge::Github | Forge::Gitlab | Forge::Sourcehut),
             host,
             owner,
             repo,
             rev,
-        } => format!(
-            "https://{}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={rev}",
-            host.as_deref().unwrap_or("gitlab.com")
-        ),
-        Location::Forge {
-            forge: Forge::Sourcehut,
-            host,
-            owner,
-            repo,
-            rev,
-        } => format!(
-            "https://{}/{owner}/{repo}/archive/{rev}.tar.gz",
-            host.as_deref().unwrap_or("git.sr.ht")
-        ),
+        } => forge_archive(*forge, host.as_deref(), owner, repo, rev),
         Location::Tarball { url } | Location::File { url } => url.clone(),
         // A grouping key only. Requests go to the repository URL. Labels
         // share a download only when every checked claim is identical, so

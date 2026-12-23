@@ -254,8 +254,8 @@ fn set(cmd: &SetCmd) -> Result<()> {
     let ctx = LayerCtx::new(registry);
     let parsed = ctx.parse(found.id, &cmd.value).map_err(|err| {
         Error::msg(format!(
-            "invalid value '{}' for '{}': expected {}",
-            err.found, meta.key, err.expected
+            "invalid value for '{}': expected {}",
+            meta.key, err.expected
         ))
     })?;
     let toml_val = to_toml(&parsed)?;
@@ -357,9 +357,10 @@ fn target_file(target: TargetScope) -> Result<PathBuf> {
 
 fn read_toml_table(path: &Path) -> Result<toml::Table> {
     match std::fs::read_to_string(path) {
-        Ok(text) => {
-            toml::from_str(&text).map_err(|err| Error::msg(format!("{}: {err}", path.display())))
-        }
+        Ok(text) => toml::from_str(&text).map_err(|err| {
+            let err = super::settings::without_source(&err.to_string());
+            Error::msg(format!("{}: {err}", path.display()))
+        }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
         Err(err) => Err(Error::msg(format!("reading {}: {err}", path.display()))),
     }

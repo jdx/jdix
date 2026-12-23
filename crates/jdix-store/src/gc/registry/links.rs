@@ -203,7 +203,7 @@ impl Registry {
             };
             let path = directory.join(name(object)?);
             if !(agrees(inventory::check_identity(&registry, object).map(drop))?
-                && agrees(self.check_object(object))?
+                && agrees(self.check_objects([*object]))?
                 && agrees(recorded(&self.store, object).map(drop))?)
             {
                 results.push(false);

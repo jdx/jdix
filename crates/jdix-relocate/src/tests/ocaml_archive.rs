@@ -27,6 +27,8 @@ struct Data {
     bytes: Vec<u8>,
     /// Offsets of the words the linker fills in.
     filled: Vec<u64>,
+    /// Offsets of the 32-bit words the linker fills in with a distance.
+    distances: Vec<u64>,
     symbols: Vec<(String, u64)>,
 }
 
@@ -42,6 +44,11 @@ impl Data {
     fn address(&mut self) {
         self.filled.push(self.bytes.len() as u64);
         self.word(0);
+    }
+
+    fn distance(&mut self) {
+        self.distances.push(self.bytes.len() as u64);
+        self.bytes.extend_from_slice(&[0; 4]);
     }
 
     fn header(&mut self, words: usize, tag: u64) {
@@ -99,6 +106,40 @@ fn frames(data: &mut Data, name: &str, separator: &str, file: &str, flags: Optio
     data.word(1);
     data.address();
     data.word(17);
+    names(data, file, flags);
+}
+
+/// A frame table from OxCaml: a count, then for each of two frames the distance
+/// to its code, two sizes and an offset, then the records and file names.
+fn near_frames(data: &mut Data, name: &str, file: &str) {
+    data.mark(&format!("caml{name}__frametable"));
+    data.word(2);
+    for _ in 0..2 {
+        data.distance();
+        data.bytes.extend_from_slice(&[17, 0, 0, 0, 8, 0, 0, 0]);
+        data.bytes.extend_from_slice(&[0; 4]);
+    }
+    names(data, file, Some(0));
+}
+
+/// A unit from OxCaml with its frame table.
+fn near(path: &str, file: &str) -> Data {
+    let mut data = Data::default();
+    data.mark("camlConfig__data_begin");
+    data.mark("camlConfig__gc_roots");
+    data.address();
+    data.word(0);
+    data.header(1, 0);
+    data.address();
+    data.string(&format!("{path}/lib/ocaml"));
+    data.word(0);
+    data.mark("camlConfig__data_end");
+    data.word(0);
+    near_frames(&mut data, "Config", file);
+    data
+}
+
+fn names(data: &mut Data, file: &str, flags: Option<u32>) {
     let align = |bytes: &mut Vec<u8>| bytes.resize(bytes.len().next_multiple_of(8), 0);
     let texts = [file, "gen/par.ml"];
     let mut starts = [0; 2];
@@ -184,11 +225,14 @@ fn object(data: &Data, machine: u64) -> Vec<u8> {
 
 /// An [object] with a second data section, unless that is empty.
 fn object_with(data: &Data, second: &Data, machine: u64) -> Vec<u8> {
-    let kind = if machine == 62 { 1 } else { 257 }; // R_X86_64_64, R_AARCH64_ABS64
+    // R_X86_64_64 and R_X86_64_PC32, or R_AARCH64_ABS64 and R_AARCH64_PREL32.
+    let (address, distance) = if machine == 62 { (1, 2) } else { (257, 261) };
     let relocations = |data: &Data| -> Vec<u8> {
-        let entries = data.filled.iter();
-        entries
-            .flat_map(|&at| [at, (1 << 32) | kind, 0])
+        let addresses = data.filled.iter().map(|&at| (at, address));
+        let distances = data.distances.iter().map(|&at| (at, distance));
+        addresses
+            .chain(distances)
+            .flat_map(|(at, kind)| [at, (1 << 32) | kind, 0])
             .flat_map(u64::to_le_bytes)
             .collect()
     };
@@ -327,6 +371,96 @@ fn ocaml_archive_changes_file_names_in_frame_tables() {
         }
         library(&data)
     });
+}
+
+#[test]
+fn ocaml_archive_changes_units_with_distances_to_code() {
+    let one = |data: &Data| gnu(&[("config.o", object(data, 183))]);
+    accepted("string", |path| one(&near(path, "config.ml")));
+    accepted("string and file name", |path| {
+        one(&near(path, &format!("{path}/lib/config.ml")))
+    });
+    accepted("packed", |path| {
+        let mut data = near(path, "config.ml");
+        data.mark("camlB__data_begin");
+        data.string(path);
+        data.mark("camlB__data_end");
+        near_frames(&mut data, "B", "b.ml");
+        one(&data)
+    });
+    // A distance right before a file name writes to none of its bytes.
+    accepted("next to a name", |path| {
+        let mut data = near(path, &format!("{path}/lib/config.ml"));
+        let name = memchr::memmem::rfind(&data.bytes, path.as_bytes()).unwrap();
+        data.distances.push(name as u64 - 4);
+        one(&data)
+    });
+}
+
+#[test]
+fn ocaml_archive_refuses_distances_outside_frame_tables() {
+    let file = format!("{ROOT}/lib/config.ml");
+    let good = near(ROOT, &file);
+    let table = good.symbols[3].1;
+    let end = good.bytes.len() as u64;
+    let text = memchr::memmem::find(&good.bytes, ROOT.as_bytes()).unwrap() as u64;
+    let name = memchr::memmem::rfind(&good.bytes, ROOT.as_bytes()).unwrap() as u64;
+    assert!(text < table && table < name);
+    let at = |at: u64| {
+        let mut data = good.clone();
+        data.distances.push(at);
+        data
+    };
+    let change = |f: &dyn Fn(&mut Data)| {
+        let mut data = good.clone();
+        f(&mut data);
+        data
+    };
+    for (case, data) in [
+        ("address table", at(0)),
+        ("block header", at(text - 8)),
+        ("string", at(text + 8)),
+        ("block of addresses", at(24)),
+        ("between the unit and its table", at(table - 8)),
+        ("across the start of the table", at(table - 1)),
+        ("across the end of the table", at(end - 3)),
+        ("past the section", at(end)),
+        ("past memory", at(u64::MAX)),
+        ("file name", at(name + 8)),
+        ("start of a file name", at(name - 3)),
+        ("end of a file name", at(name + file.len() as u64)),
+        ("no table", change(&|d| drop(d.symbols.pop()))),
+        (
+            "another unit's table",
+            change(&|d| d.symbols[3].0 = "camlOther__frametable".into()),
+        ),
+        ("another unit after the table's start", {
+            let mut data = near(ROOT, "config.ml");
+            data.mark("camlB__data_begin");
+            data.string("x");
+            data.distance();
+            data.bytes.extend_from_slice(&[0; 4]);
+            data.mark("camlB__data_end");
+            data
+        }),
+        ("table without a reference, of another unit", {
+            let mut data = near(ROOT, "config.ml");
+            data.symbols[3].0 = "camlOther__frametable".into();
+            data
+        }),
+    ] {
+        refused(case, gnu(&[("config.o", object(&data, 183))]));
+    }
+    // No compiler is known to write them for x86-64.
+    refused("x86-64", gnu(&[("config.o", object(&good, 62))]));
+    // The distance in a frame relates to code, not to a name.
+    let mut data = good.clone();
+    let word = memchr::memmem::find(&data.bytes, &33_601u32.to_le_bytes()).unwrap() as u64 - 4;
+    data.distances.push(word);
+    refused(
+        "word of a file name",
+        gnu(&[("config.o", object(&data, 183))]),
+    );
 }
 
 #[test]

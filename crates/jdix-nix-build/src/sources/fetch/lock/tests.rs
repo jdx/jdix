@@ -10,8 +10,11 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 
+mod kept_overrides;
 mod local_inputs;
+mod origins;
 mod relative_flakes;
+mod relative_parents;
 
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1855,7 +1858,10 @@ fn fetches_a_locked_git_url_without_the_repeated_directory() {
         json(lock.lock())["nodes"]["d"]["locked"]["narHash"]
     );
     let err = fetch("top").unwrap_err().to_string();
-    assert!(err.contains("names a directory other than 'dir'"), "{err}");
+    assert!(
+        err.contains("input 'd': ") && err.contains("differs from the locked dir"),
+        "{err}"
+    );
 }
 
 // The locker does not read a server's immutable link, so an update replaces

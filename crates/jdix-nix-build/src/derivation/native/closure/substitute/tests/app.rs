@@ -194,17 +194,20 @@ fn sandboxed_app_checks_generated_imports_before_staging_and_on_replay() {
         .imported_outputs
         .insert(RUNTIME.to_owned(), format!("sha256:{}", "0".repeat(52)));
     let clients = [&fixture.client];
-    let stage = |app: &AppProgram<'_>| {
-        app.stage_recorded(&fixture.store, &clients, |_, key| {
-            assert!(
-                key.ends_with(".narinfo"),
-                "fetched archive before checking imports"
-            );
-            fixture.fetch(key)
-        })
+    let narinfo = |_: usize, key: &str| {
+        assert!(
+            key.ends_with(".narinfo"),
+            "fetched archive before checking imports"
+        );
+        fixture.fetch(key)
     };
     let blocked = AppProgram::new(&resolved).unwrap();
-    assert!(matches!(stage(&blocked), Err(BuildError::Invalid(msg)) if msg.contains(RUNTIME)));
+    for stage in [
+        blocked.stage_recorded(&fixture.store, &clients, narinfo),
+        blocked.stage_recorded_concurrent(&fixture.store, &clients, narinfo),
+    ] {
+        assert!(matches!(stage, Err(BuildError::Invalid(msg)) if msg.contains(RUNTIME)));
+    }
     assert!(fixture.store.read_dir().unwrap().next().is_none());
 
     // A valid receipt for the same executable under a different evaluation
@@ -216,6 +219,22 @@ fn sandboxed_app_checks_generated_imports_before_staging_and_on_replay() {
         .unwrap()
         .unwrap();
     allowed.replay(&receipt, &fixture.store, &clients).unwrap();
+    // A concurrent staging of an empty store records the same receipt, and
+    // a miss of the root alone is no failure.
+    let other = tempfile::tempdir().unwrap();
+    let store = other.path().join("store");
+    let (_, concurrent) = allowed
+        .stage_recorded_concurrent(&store, &clients, |_, key| fixture.fetch(key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&concurrent).unwrap(),
+        serde_json::to_value(&receipt).unwrap()
+    );
+    allowed.replay(&concurrent, &store, &clients).unwrap();
+    let missing = |_: usize, _: &str| Err::<io::Empty, _>(io::ErrorKind::NotFound.into());
+    let miss = allowed.stage_recorded_concurrent(&store, &clients, missing);
+    assert!(miss.unwrap().is_none());
     assert!(
         matches!(blocked.replay(&receipt, &fixture.store, &clients), Err(BuildError::Invalid(msg)) if msg.contains(RUNTIME))
     );

@@ -17,7 +17,8 @@
 // - `runtime-launch-info`: the directory of the runtime, then a program. An
 //   ELF one has store references of its own, and is rewritten and checked
 //   like the same program in a file of its own. A Mach-O one, whose signature
-//   covers its bytes, has none and is copied.
+//   covers its bytes, has none and is copied. OxCaml can leave the program
+//   out, and the directory with its end is then the whole file.
 //
 // Marshalled strings carry their lengths, so an equal-width rewrite keeps a
 // value valid, and a store path can end a string right before a byte that a
@@ -74,10 +75,11 @@ pub(super) fn format(bytes: &[u8]) -> Option<Format> {
     if bytes.starts_with(LAUNCH_INFO) {
         let end = memchr::memchr(0, bytes)?;
         let program = bytes[end..].strip_prefix(b"\0\n")?;
-        return LAUNCH_PROGRAMS
-            .iter()
-            .any(|magic| program.starts_with(magic))
-            .then_some(Format::LaunchInfo(end + 2));
+        return (program.is_empty()
+            || LAUNCH_PROGRAMS
+                .iter()
+                .any(|magic| program.starts_with(magic)))
+        .then_some(Format::LaunchInfo(end + 2));
     }
     None
 }
@@ -148,9 +150,17 @@ fn kind(bytes: &[u8], at: usize) -> Option<u8> {
 }
 
 fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
+    // OCaml's layout first, so that it does not depend on the version.
+    match object_from(bytes, false) {
+        Err(_) if bytes[..MAGIC_LEN].ends_with(OXCAML_VERSION) => object_from(bytes, true),
+        strings => strings,
+    }
+}
+
+fn object_from(bytes: &[u8], oxcaml: bool) -> io::Result<Vec<Range<usize>>> {
     let mut walk = Walk::new(bytes);
     let mut magic = kind(bytes, 0);
-    walk.oxcaml = bytes[..MAGIC_LEN].ends_with(OXCAML_VERSION);
+    walk.oxcaml = oxcaml;
     walk.at = MAGIC_LEN;
     // The interface, with a typed tree after it in a `.cmti`.
     if magic == Some(b'I') {
@@ -278,7 +288,7 @@ struct Walk<'a> {
     at: usize,
     /// Where the data being read ends.
     limit: usize,
-    /// Whether OxCaml wrote the file.
+    /// Whether to read the layout of OxCaml's files.
     oxcaml: bool,
     /// The strings long enough to hold a reference, in file order.
     strings: Vec<Range<usize>>,

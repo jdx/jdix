@@ -16,4 +16,5 @@ Evaluate a flake attribute or an expression
 - **`-f --file <FILE>`** — Evaluate this file
 - **`--apply <APPLY>`** — Apply this function to the value
 - **`--impure`** — Let builtins.getEnv read the environment
+- **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`-h --help`** — Print help

@@ -71,11 +71,13 @@ fn directory(path: &Path) -> Result<bool, BuildError> {
 }
 
 impl Mounts {
+    /// Descriptors up to `used` are taken.
     pub(crate) fn attach(
         &self,
         shell: &BTreeMap<String, LocalObject>,
         command: &mut Command,
         mappings: &mut Vec<FdMapping>,
+        used: i32,
     ) -> Result<(), BuildError> {
         match self {
             Self::Relocated { directory, prefix } => {
@@ -86,7 +88,7 @@ impl Mounts {
                 command.args(["--ro-bind-fd", "4"]).arg(prefix);
             }
             Self::Store { group, .. } => {
-                let mut next = mappings.iter().map(|m| m.child_fd).max().unwrap_or(3);
+                let mut next = mappings.iter().map(|m| m.child_fd).fold(used, i32::max);
                 for entry in additional(shell, group)? {
                     let object = &entry.object;
                     if entry.path.symlink_metadata()?.is_symlink() {

@@ -13,6 +13,7 @@ use crate::bundle::TreeId;
 use crate::locked_inputs::{self, Forge, KeptSource, Location, RootTree, Spelling};
 use crate::verified::LockedFetch;
 use crate::{Error, Result};
+use jdix_core::redact;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -68,7 +69,7 @@ impl fmt::Display for Source {
             Self::GitHub {
                 owner, repo, rev, ..
             } => write!(f, "github:{owner}/{repo}/{rev}"),
-            Self::Tarball { url, .. } => f.write_str(url),
+            Self::Tarball { url, .. } => f.write_str(&redact::url(url)),
             Self::Path { store_path, .. } => write!(f, "path:{store_path}"),
         }
     }
@@ -373,7 +374,8 @@ impl Reference {
         }
         let unlocked = || {
             Error::PureEval(format!(
-                "cannot call 'getFlake' on unlocked flake reference '{text}'"
+                "cannot call 'getFlake' on unlocked flake reference '{}'",
+                redact::url(text)
             ))
         };
         // Unlike fetchTree, a reference takes only the SRI form.

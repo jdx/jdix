@@ -373,10 +373,7 @@ fn download<R: Read>(
         final_url: None,
     })
     .and_then(|reader| reader.take(max as u64 + 1).read_to_end(&mut bytes))
-    .map_err(|source| BuildError::Fetch {
-        url: url.clone(),
-        source,
-    })?;
+    .map_err(|source| BuildError::fetch(&url, source))?;
     if bytes.len() > max {
         return Err(BuildError::Invalid(format!(
             "{request}: download exceeds the remaining budget"
@@ -428,9 +425,25 @@ fn download<R: Read>(
 
 // Keyed by the fetch, which names its kind, and the pinned hash, never by
 // a label. A Git commit and a tarball at one URL never share a record.
+// It has the whole URL, which the text of a request for messages has not. Hosts
+// hash it, and the records of earlier releases stay valid only as it is.
 fn key(request: &LockedFetch) -> String {
+    let url = request.url();
+    let whole = match request {
+        LockedFetch::Tarball { .. } => url,
+        LockedFetch::File { .. } => format!("file+{url}"),
+        LockedFetch::Url { .. } => format!("url+{url}"),
+        LockedFetch::Git {
+            rev, submodules, ..
+        } => {
+            let submodules = if *submodules { "&submodules=1" } else { "" };
+            format!("git+{url}?rev={rev}{submodules}")
+        }
+        // A commit on GitHub, which has no URL of its own.
+        request => request.to_string(),
+    };
     format!(
-        "{RECORD} {request} {}",
+        "{RECORD} {whole} {}",
         request
             .nar_hash()
             .or_else(|| request.flat_hash())
@@ -473,5 +486,58 @@ mod tests {
         assert_ne!(key(&file), key(&tarball));
         assert_ne!(key(&url_fetch), key(&file));
         assert_ne!(key(&url_fetch), key(&tarball));
+    }
+
+    // Records of earlier releases have these keys.
+    #[test]
+    fn a_record_is_kept_under_the_whole_url() {
+        let url = "https://u:SECRET@example.com/a?token=SECRET".to_owned();
+        let (rev, hash) = ("86d69d58eb7b2ebb43f9bf98e972d91ca5b6d0a3", "sha256-x");
+        let (owner, repo) = ("o".to_owned(), "r".to_owned());
+        for (request, expected) in [
+            (
+                LockedFetch::GitHub {
+                    owner,
+                    repo,
+                    rev: rev.into(),
+                    nar_hash: None,
+                },
+                format!("{RECORD} github:o/r/{rev} -"),
+            ),
+            (
+                LockedFetch::Tarball {
+                    url: url.clone(),
+                    nar_hash: hash.into(),
+                },
+                format!("{RECORD} {url} {hash}"),
+            ),
+            (
+                LockedFetch::File {
+                    url: url.clone(),
+                    nar_hash: hash.into(),
+                },
+                format!("{RECORD} file+{url} {hash}"),
+            ),
+            (
+                LockedFetch::Url {
+                    url: url.clone(),
+                    sha256: hash.into(),
+                },
+                format!("{RECORD} url+{url} {hash}"),
+            ),
+            (
+                LockedFetch::Git {
+                    url: url.clone(),
+                    rev: rev.into(),
+                    nar_hash: None,
+                    submodules: true,
+                },
+                format!("{RECORD} git+{url}?rev={rev}&submodules=1 -"),
+            ),
+        ] {
+            assert_eq!(key(&request), expected);
+            let shown = format!("{request} {request:?}");
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
     }
 }

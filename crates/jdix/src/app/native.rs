@@ -131,11 +131,14 @@ impl BuildFlags {
         if self.no_build {
             ctx.globals.no_build = true;
         }
-        ctx.globals
-            .overrides
-            .extend(pair_overrides(&self.override_input)?);
-        Ok(())
+        override_inputs(ctx, &self.override_input)
     }
+}
+
+/// Use the values of `--override-input` in every session of this command.
+fn override_inputs(ctx: &mut Context, values: &[String]) -> Result<()> {
+    ctx.globals.overrides.extend(pair_overrides(values)?);
+    Ok(())
 }
 
 fn pair_overrides(values: &[String]) -> Result<Vec<(String, String)>> {
@@ -161,6 +164,9 @@ pub struct Dev {
     /// Do not run the dev shell's shellHook
     #[usage(long)]
     pub no_hook: bool,
+    /// Override a flake input for this command
+    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
+    pub override_input: Vec<String>,
     #[usage(flatten)]
     pub deny: Deny,
     /// Flake reference with an optional attribute path
@@ -224,6 +230,9 @@ pub struct Env {
     /// Include the shellHook (Bash only)
     #[usage(long)]
     pub hook: bool,
+    /// Override a flake input for this command
+    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
+    pub override_input: Vec<String>,
     /// Flake reference with an optional attribute path
     #[usage(arg)]
     pub flake: Option<String>,
@@ -274,6 +283,9 @@ pub struct Eval {
     /// Let builtins.getEnv read the environment
     #[usage(long)]
     pub impure: bool,
+    /// Override a flake input for this command
+    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
+    pub override_input: Vec<String>,
     /// Flake reference with an attribute path, or an attribute with --expr/--file
     #[usage(arg)]
     pub target: Option<String>,
@@ -301,6 +313,9 @@ pub struct Ls {
     /// Every system, not only this one
     #[usage(long)]
     pub all_systems: bool,
+    /// Override a flake input for this command
+    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
+    pub override_input: Vec<String>,
     /// Flake reference
     #[usage(arg)]
     pub flake: Option<String>,
@@ -566,7 +581,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             } else {
                 usage_rs::render_failure_plain(Native::spec(), &refs, &err)
             };
-            eprintln!("{}", rendered.trim_end());
+            eprintln!("{}", jdix_flake::http::redact_text(rendered.trim_end()));
             return Err(Error::Exit(1));
         }
     };
@@ -636,6 +651,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
     match cli.command {
         Verb::Dev(cmd) => {
             cmd.deny.check()?;
+            override_inputs(&mut ctx, &cmd.override_input)?;
             let enter = Enter {
                 installable: cmd.flake,
                 hook: if cmd.no_hook { Hook::Skip } else { Hook::Check },
@@ -689,7 +705,10 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             };
             shell::run(&ctx, run, None)
         }
-        Verb::Env(cmd) => shell::env(&ctx, cmd),
+        Verb::Env(cmd) => {
+            override_inputs(&mut ctx, &cmd.override_input)?;
+            shell::env(&ctx, cmd)
+        }
         Verb::Build(cmd) => {
             ctx.globals.keep_going = cmd.keep_going;
             cmd.build.apply(&mut ctx)?;
@@ -705,6 +724,14 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         }
         Verb::Eval(cmd) => {
             ctx.globals.impure = cmd.impure;
+            if !cmd.override_input.is_empty() && (cmd.expr.is_some() || cmd.file.is_some()) {
+                return Err(Error::Usage(
+                    "--override-input replaces an input of a flake, so it cannot be used with \
+                     --expr or --file"
+                        .into(),
+                ));
+            }
+            override_inputs(&mut ctx, &cmd.override_input)?;
             let eval = args::Eval {
                 raw: cmd.raw,
                 json: cmd.json,
@@ -722,25 +749,24 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 flake: cmd.flake,
             },
         ),
-        Verb::Ls(cmd) => flake::show(
-            &ctx,
-            args::FlakeShow {
-                json: cmd.json,
-                all_systems: cmd.all_systems,
-                legacy: false,
-                flake: cmd.flake,
-            },
-        ),
+        Verb::Ls(cmd) => {
+            override_inputs(&mut ctx, &cmd.override_input)?;
+            flake::show(
+                &ctx,
+                args::FlakeShow {
+                    json: cmd.json,
+                    all_systems: cmd.all_systems,
+                    legacy: false,
+                    flake: cmd.flake,
+                },
+            )
+        }
         Verb::Lock(cmd) => {
-            ctx.globals
-                .overrides
-                .extend(pair_overrides(&cmd.override_input)?);
+            override_inputs(&mut ctx, &cmd.override_input)?;
             flake::lock(&ctx, args::FlakeLock { flake: cmd.flake })
         }
         Verb::Update(cmd) => {
-            ctx.globals
-                .overrides
-                .extend(pair_overrides(&cmd.override_input)?);
+            override_inputs(&mut ctx, &cmd.override_input)?;
             flake::update(
                 &ctx,
                 args::FlakeUpdate {
@@ -827,22 +853,30 @@ fn project_caches(
         } else {
             super::trust::caches_granted(&root, &requested)?
         };
-        if allowed {
+        if let Some(allowed) = allowed {
             granted_files.push(project.file.clone());
-            for (list, add) in [
-                (&mut ctx.config.substituters, &project.substituters),
+            for (list, add, allowed) in [
+                (
+                    &mut ctx.config.substituters,
+                    &project.substituters,
+                    allowed.substituters(),
+                ),
                 (
                     &mut ctx.config.trusted_public_keys,
                     &project.trusted_public_keys,
+                    allowed.trusted_public_keys(),
                 ),
             ] {
                 for item in add {
-                    if !list.contains(item) {
+                    if allowed.contains(item) && !list.contains(item) {
                         list.push(item.clone());
                     }
                 }
             }
-        } else if allow_prompt {
+        } else if allow_prompt
+            // Without any that can be granted, the warnings said it all.
+            && let (Some(requested), _) = super::trust::certain(&requested)?
+        {
             let grants = super::trust::grants(&root)?;
             ctx.warn(&format!(
                 "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",

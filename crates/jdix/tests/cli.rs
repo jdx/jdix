@@ -938,6 +938,155 @@ fn dry_run_reports_what_would_be_built() {
 }
 
 #[test]
+fn several_installables_keep_their_order() {
+    let fx = Fixture::cached();
+    more_packages(&fx);
+    let build = |args: &[&str]| fx.shim().arg("build").args(args).output().unwrap();
+    let (hello, fail) = (build_path(&fx, ".#hello"), build_path(&fx, ".#fail"));
+
+    let out = build(&[
+        ".#fail",
+        ".#hello",
+        ".#fail",
+        "--no-link",
+        "--print-out-paths",
+    ]);
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}\n{}\n{}\n",
+            fail.display(),
+            hello.display(),
+            fail.display()
+        )
+    );
+
+    // Failures to evaluate, parse, open and look up, between two builds.
+    let missing = "/nix/store/00000000000000000000000000000000-absent";
+    let system = system();
+    let nope = |name: &str| {
+        format!(
+            "error: flake '{}' does not provide attribute 'packages.{system}.{name}', \
+             'legacyPackages.{system}.{name}' or '{name}'\n",
+            fx.flake_url()
+        )
+    };
+    let absent = format!(
+        "error: path '{missing}' is not valid in jdix's store; build it from its flake first\n"
+    );
+    let mixed = [
+        ".#hello",
+        ".#nope",
+        missing,
+        ".#gone",
+        ".#fail",
+        "--no-link",
+        "--print-out-paths",
+    ];
+    let out = build(&[&mixed[..], &["--keep-going"]].concat());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!("{}{absent}{}", nope("nope"), nope("gone"))
+    );
+    assert_eq!(
+        stdout(&out),
+        format!("{}\n{}\n", hello.display(), fail.display())
+    );
+    // Without it, only the first failure is reported.
+    assert_failure(&build(&mixed), 1, &nope("nope"));
+
+    // A dry run stops at the first failure and lists in order.
+    assert_failure(
+        &build(&[".#src", ".#gone", ".#nope", "--dry-run", "--keep-going"]),
+        1,
+        &nope("gone"),
+    );
+    let drv = |name: &str| fx.eval_raw(&format!(".#{name}.drvPath"));
+    let out = build(&[
+        ".#src",
+        ".#hello",
+        ".#multi",
+        ".#src",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "these 2 derivations will be built:\n  {}\n  {}\n",
+            drv("src"),
+            drv("multi")
+        )
+    );
+    let text = stdout(&out);
+    let at = |name: &str| text.find(&drv(name)).unwrap();
+    assert!(
+        at("src") < at("hello") && at("hello") < at("multi"),
+        "{text}"
+    );
+    assert!(text.rfind(&drv("src")).unwrap() > at("multi"), "{text}");
+}
+
+/// NixOS systems recurse past the evaluator's standard limits.
+#[test]
+fn every_command_evaluates_deep_recursion() {
+    const LIMIT: &str = "exceeds evaluator limits";
+    let fx = Fixture::new();
+    let path = fx.flake.join("flake.nix");
+    let deep = r#"(let f = n: if n == 0 then "" else f (n - 1) + ""; in f 1000)"#;
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "number = 42;",
+        &format!(
+            r#"number = 42;
+      nested = {deep};
+      packages.${{system}} = {{ inherit hello fail; default = hello;
+        deep = mk "deep${{{deep}}}" {{ }}; }};
+      devShells.${{system}}.default = builtins.seq {deep} (throw "past the deep value");
+      endless = let f = n: 1 + f n; in f 0;"#
+        ),
+        1,
+    );
+    let start = text.find("      packages.${system} = {\n").unwrap();
+    let end = start + text[start..].find("};\n").unwrap() + 3;
+    fs::write(&path, format!("{}{}", &text[..start], &text[end..])).unwrap();
+
+    assert_eq!(fx.eval_raw(".#nested"), "");
+    let file = fx.base.join("deep.nix");
+    fs::write(&file, deep).unwrap();
+    for args in [
+        &["eval", "--raw", "--expr", deep][..],
+        &["eval", "--raw", "-f", file.to_str().unwrap()],
+        &["build", ".#deep", ".#hello", "--dry-run"],
+    ] {
+        assert_success(&fx.shim().args(args).output().unwrap());
+    }
+    // A shell needs a build, which not every machine can run. This one stops
+    // right after the recursion. macOS refuses before evaluating it.
+    let out = fx
+        .shim()
+        .args(["print-dev-env", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let expected = if cfg!(target_os = "macos") {
+        "development environments on macOS"
+    } else {
+        "past the deep value"
+    };
+    assert!(err.contains(expected), "{err}");
+
+    // Recursion without an end still stops.
+    let out = fx.shim().args(["eval", ".#endless"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains(LIMIT), "{}", stderr(&out));
+}
+
+#[test]
 fn empty_key_and_substituter_lists() {
     let fx = Fixture::cached();
     let drv = fx.eval_raw(".#hello.drvPath");
@@ -2392,39 +2541,40 @@ fn native_build_no_build_substitutes_or_fails_closed() {
     );
 }
 
+/// A committed flake in the new directory `dir` that has only `tag`.
+fn tagged_flake(dir: &Path, tag: &str) {
+    fs::create_dir(dir).unwrap();
+    fs::write(
+        dir.join("flake.nix"),
+        format!(r#"{{ outputs = {{ self }}: {{ tag = "{tag}"; }}; }}"#),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "Test"],
+        &["add", "flake.nix"],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+}
+
 #[test]
-fn native_build_override_input_applies_in_memory_without_rewriting_lock() {
+fn native_override_input_applies_in_memory_without_rewriting_lock() {
     let fx = Fixture::new();
     let sys = system();
-
-    let init_dep = |dir: &Path, tag: &str| {
-        fs::create_dir(dir).unwrap();
-        fs::write(
-            dir.join("flake.nix"),
-            format!(r#"{{ outputs = {{ self }}: {{ tag = "{tag}"; }}; }}"#),
-        )
-        .unwrap();
-        for args in [
-            &["init", "-q"][..],
-            &["config", "user.email", "test@example.invalid"],
-            &["config", "user.name", "Test"],
-            &["add", "flake.nix"],
-            &["commit", "-q", "-m", "init"],
-        ] {
-            let status = std::process::Command::new("git")
-                .current_dir(dir)
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        }
-    };
 
     let dep_a = fx.base.join("dep-a");
     let dep_b = fx.base.join("dep-b");
     let app = fx.base.join("app-flake");
-    init_dep(&dep_a, "from-a");
-    init_dep(&dep_b, "from-b");
+    tagged_flake(&dep_a, "from-a");
+    tagged_flake(&dep_b, "from-b");
     fs::create_dir(&app).unwrap();
 
     fs::write(
@@ -2490,6 +2640,40 @@ fn native_build_override_input_applies_in_memory_without_rewriting_lock() {
             .unwrap()
             .ends_with("-pkg-from-b.drv"),
         "{ov_json}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("flake.lock")).unwrap(),
+        lock_before
+    );
+
+    // `eval` and `ls` use the same input, and leave the lock alone too.
+    let dep_b_url = format!("git+file://{}", dep_b.display());
+    let with_option = |args: &[&str]| {
+        fx.jdix()
+            .current_dir(&app)
+            .args(args)
+            .args(["--override-input", "dep", &dep_b_url])
+            .output()
+            .unwrap()
+    };
+    let name = format!(".#packages.{sys}.default.name");
+    let evaluated = with_option(&["eval", "--raw", &name]);
+    assert_success(&evaluated);
+    assert_eq!(stdout(&evaluated), "pkg-from-b");
+    let listed = with_option(&["ls", "--json"]);
+    assert_success(&listed);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(
+        listed["packages"][&sys]["default"]["name"], "pkg-from-b",
+        "{listed}"
+    );
+    // An expression has no inputs to replace.
+    let expression = with_option(&["eval", "--expr", "1"]);
+    assert!(!expression.status.success());
+    assert!(
+        stderr(&expression).contains("cannot be used with --expr or --file"),
+        "{}",
+        stderr(&expression)
     );
     assert_eq!(
         fs::read_to_string(app.join("flake.lock")).unwrap(),
@@ -2682,7 +2866,6 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
 /// kind Bash records, and `hook` as its `shellHook`.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
-    use jdix_flake::realise::{Prefix, Runtime};
     let system = support::system();
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap().replacen(
@@ -2710,8 +2893,15 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
     if let Some(hook) = hook {
         variables["shellHook"] = exported(hook);
     }
+    keep_capture(fx, &drv, variables);
+}
+
+/// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
+#[cfg(target_os = "linux")]
+fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
+    use jdix_flake::realise::{Prefix, Runtime};
     let mut prefix = Prefix::new(&fx.root).unwrap();
-    prefix.retain(&drv, &prefix.path()).unwrap();
+    prefix.retain(drv, &prefix.path()).unwrap();
     Runtime::open(&fx.root, &format!("devenv-v2:{drv}"))
         .unwrap()
         .publish(&serde_json::json!({
@@ -2723,6 +2913,81 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
             "prefix": prefix.id(),
         }))
         .unwrap();
+}
+
+/// A kept shell is found by its derivation, which the inputs decide, so an
+/// overridden input never gets the shell of another one.
+#[cfg(target_os = "linux")]
+#[test]
+fn dev_and_env_keep_the_shells_of_overridden_inputs_apart() {
+    let fx = Fixture::new();
+    let system = support::system();
+    let dep = |tag: &str| {
+        let dir = fx.base.join(tag);
+        tagged_flake(&dir, tag);
+        format!("git+file://{}", dir.canonicalize().unwrap().display())
+    };
+    let (own, first, second) = (dep("own"), dep("first"), dep("second"));
+    let app = fx.base.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs.dep.url = "{own}";
+  outputs = {{ self, dep }}: {{
+    devShells.{system}.default = derivation {{
+      name = "shell-" + dep.tag;
+      system = "{system}";
+      builder = "/never";
+    }};
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+    let jdix = |args: &[&str], reference: Option<&str>, command: &[&str]| {
+        let mut jdix = fx.jdix();
+        jdix.current_dir(&app).args(args);
+        if let Some(reference) = reference {
+            jdix.args(["--override-input", "dep", reference]);
+        }
+        jdix.args(command).output().unwrap()
+    };
+    assert_success(&jdix(&["lock"], None, &[]));
+    let lock = fs::read_to_string(app.join("flake.lock")).unwrap();
+
+    let commands: [(&[&str], &[&str]); 2] = [
+        (&["env", "--json"], &[]),
+        (&["dev"], &["--", "printenv", "TAG"]),
+    ];
+    let cases = [
+        (None, "own"),
+        (Some(first.as_str()), "first"),
+        (Some(second.as_str()), "second"),
+    ];
+    for (reference, tag) in cases {
+        // The shells kept so far belong to other inputs. This one cannot be
+        // built, so nothing else can stand in for it.
+        for (args, command) in commands {
+            let out = jdix(args, reference, command);
+            assert!(!out.status.success(), "{args:?} {tag}: {}", stdout(&out));
+            assert_eq!(stdout(&out), "", "{args:?} {tag}");
+        }
+        let name = format!(".#devShells.{system}.default.drvPath");
+        let drv = jdix(&["eval", "--raw", &name], reference, &[]);
+        assert_success(&drv);
+        let variables = serde_json::json!({ "TAG": { "type": "exported", "value": tag } });
+        keep_capture(&fx, &stdout(&drv), variables);
+    }
+    for (reference, tag) in cases {
+        for (args, command) in commands {
+            let out = jdix(args, reference, command);
+            assert_success(&out);
+            assert!(stdout(&out).contains(tag), "{args:?}: {}", stdout(&out));
+        }
+    }
+    assert_eq!(fs::read_to_string(app.join("flake.lock")).unwrap(), lock);
 }
 
 /// The code-bearing variables of [keep_dev_shell], in the order reported.
@@ -3428,4 +3693,153 @@ fn flake_cache_grants_work_for_a_path_flake_in_a_worktree() {
     assert!(!granted());
     store.allow(&fx.flake, caches.clone(), "test").unwrap();
     assert!(granted());
+}
+
+#[test]
+fn no_output_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("secret");
+    fs::create_dir(&dir).unwrap();
+    for url in [
+        "https://user:SECRET@h.example/a.tar.gz",
+        "https://h.example/a.tar.gz?token=SECRET",
+        "tarball+https://user:pa/SECRET@h.example/a?token=SECRET",
+        "git+https://user:SECRET@h.example/a?token=SECRET",
+        "github:o/r?host=user:SECRET@h.example",
+        "https://user:12 SECRET@h.example/a.tar.gz",
+        "https://user:12'SECRET@h.example/a.tar.gz",
+        "git+https://user:12 SECRET@h.example/a",
+        "git+https://user:12'SECRET@h.example/a?ref=x",
+    ] {
+        fs::write(
+            dir.join("flake.nix"),
+            format!("{{ inputs.dep.url = \"{url}\"; outputs = _: {{ }}; }}\n"),
+        )
+        .unwrap();
+        for args in [
+            vec!["--offline", "-v", "lock"],
+            vec!["--offline", "-v", "prefetch", url],
+            vec!["--offline", "-v", "metadata", url],
+            vec!["--offline", "-v", "build", url],
+        ] {
+            let out = fx.jdix().current_dir(&dir).args(&args).output().unwrap();
+            assert!(!out.status.success(), "{args:?}");
+            let text = stdout(&out) + &stderr(&out);
+            assert!(
+                !text.is_empty() && !text.contains("SECRET"),
+                "{args:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_settings_error_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("secret-settings");
+    fs::create_dir(&dir).unwrap();
+    let url = "https://user:SECRET@h.example/x";
+    let run = |args: &[&str], conf: &str, toml: &str| {
+        fs::write(dir.join("jdix.toml"), toml).unwrap();
+        let mut command = fx.jdix();
+        command.current_dir(&dir).args(args);
+        let out = command.env("NIX_CONFIG", conf).output().unwrap();
+        assert!(!out.status.success(), "{args:?} {conf} {toml}");
+        let text = stdout(&out) + &stderr(&out);
+        assert!(!text.contains("SECRET"), "{text}");
+        text
+    };
+    let config = ["--offline", "config", "list"];
+    let text = run(&config, &format!("bad line {url}"), "");
+    assert!(text.contains("NIX_CONFIG:1: syntax error"), "{text}");
+    let text = run(&config, &format!("\ncores = {url}"), "");
+    assert!(text.contains("NIX_CONFIG:2: the setting 'cores'"), "{text}");
+    let text = run(&config, "", &format!("substituters = {url}\n"));
+    assert!(
+        text.contains("jdix.toml") && text.contains("line 1"),
+        "{text}"
+    );
+    run(&config, "", &format!("cores = \"{url}\"\n"));
+    run(&["--cores", url, "config", "list"], "", "");
+    run(
+        &["nix", "--option", "cores", url, "flake", "metadata"],
+        "",
+        "",
+    );
+    run(&["eval", "--expr", &format!("throw \"no {url}\"")], "", "");
+}
+
+/// Only the cache whose host is not certain is ignored, and the grant for the
+/// others does not cover it.
+#[test]
+fn a_cache_without_a_certain_host_does_not_disable_the_others() {
+    for in_flake in [true, false] {
+        let fx = Fixture::new();
+        let file = if in_flake {
+            other_cache_in_nix_config(&fx);
+            "flake.nix"
+        } else {
+            other_cache_in_jdix_toml(&fx, &fx.flake);
+            "jdix.toml"
+        };
+        let file = fx.flake.join(file);
+        let text = fs::read_to_string(&file).unwrap();
+        let comma = if in_flake { "" } else { "," };
+        let more = format!("\"https://\u{202e}a.example\"{comma} \"daemon\"{comma} \"file://");
+        fs::write(&file, text.replacen("\"file://", &more, 1)).unwrap();
+
+        let run = |args: &[&str]| fx.jdix().args(args).output().unwrap();
+        let shown = run(&["trust", "--show", "nix-config"]);
+        assert_success(&shown);
+        let text = stdout(&shown);
+        assert!(
+            text.contains("other-cache") && !text.contains("daemon"),
+            "{text}"
+        );
+        let grant = text
+            .lines()
+            .find_map(|line| line.strip_prefix("current: "))
+            .unwrap();
+        assert_success(&run(&["trust"]));
+        assert_success(&run(&["trust", "--allow", grant]));
+
+        let out = run(&["-v", "--offline", "build", ".#hello"]);
+        assert_success(&out);
+        for err in [stderr(&shown), stderr(&out)] {
+            assert!(err.contains("ignoring a cache"), "{err}");
+            assert!(err.contains("'daemon'"), "{err}");
+            assert!(err.contains("\\u{202e}a.example"), "{err}");
+            assert!(!err.contains('\u{202e}'), "{err}");
+        }
+    }
+}
+
+/// A flake whose only cache is left out keeps the user's caches and their keys.
+#[test]
+fn a_left_out_cache_does_not_replace_the_keys_of_the_others() {
+    let fx = Fixture::cached();
+    let flake = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap();
+    let key = support::base64(
+        ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let config = format!(
+        "{{ nixConfig = {{ substituters = [ \"daemon\" ]; trusted-public-keys = [ \"other-1:{key}\" ]; }};"
+    );
+    fs::write(&flake, text.replacen('{', &config, 1)).unwrap();
+    let run = |args: &[&str]| fx.jdix().args(args).output().unwrap();
+    let shown = run(&["trust", "--show", "nix-config"]);
+    assert_success(&shown);
+    let shown = stdout(&shown);
+    let grant = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("current: "))
+        .unwrap();
+    assert_success(&run(&["trust"]));
+    assert_success(&run(&["trust", "--allow", grant]));
+    let out = run(&["--offline", "build", ".#hello"]);
+    assert_success(&out);
+    assert!(stderr(&out).contains("ignoring a cache"));
 }

@@ -2,6 +2,7 @@
 //! (gitprotocol-common and gitprotocol-v2).
 
 use super::invalid;
+use jdix_core::redact;
 use std::io;
 
 /// The largest pkt-line, including its four-byte length.
@@ -79,7 +80,6 @@ pub(super) fn text(data: &[u8]) -> io::Result<&[u8]> {
 pub(super) fn server_error(message: &[u8]) -> io::Error {
     let message: String = message
         .iter()
-        .take(256)
         .map(|&b| {
             if b.is_ascii_graphic() || b == b' ' {
                 b as char
@@ -88,6 +88,8 @@ pub(super) fn server_error(message: &[u8]) -> io::Error {
             }
         })
         .collect();
+    // Cut only afterwards: half a URL doesn't tell what is a secret in it.
+    let message: String = redact::text(&message).chars().take(256).collect();
     io::Error::other(ServerError(format!("git server error: {}", message.trim())))
 }
 
@@ -127,6 +129,17 @@ pub(super) fn write_flush(out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_server_error_is_cut_without_half_a_secret() {
+        for start in 200..256 {
+            let filler = "x".repeat(start);
+            let text = format!("{filler} https://user:SECRET@h.example/r.git {filler}");
+            let shown = server_error(text.as_bytes()).to_string();
+            assert!(!shown.contains("user"), "{shown}");
+            assert!(shown.len() <= "git server error: ".len() + 256, "{shown}");
+        }
+    }
 
     #[test]
     fn frames_and_parses_lines() {

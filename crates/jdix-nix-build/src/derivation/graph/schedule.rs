@@ -203,7 +203,13 @@ impl BuildGraph {
             let done = match &node.recipe {
                 Recipe::Fixed(fixed) => {
                     let inputs = walk.sources(node)?;
-                    self.fetch(fixed, &inputs, fetcher.as_deref_mut(), &mut cache.fixed)?
+                    self.fetch(
+                        node,
+                        fixed,
+                        &inputs,
+                        fetcher.as_deref_mut(),
+                        &mut cache.fixed,
+                    )?
                 }
                 Recipe::Build(drv) => {
                     let plan = walk.plan(node, drv, sandboxed, cores)?;
@@ -291,7 +297,7 @@ impl BuildGraph {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .sources(node)?;
-            let done = self.fetch(recipe, &inputs, fetcher.as_deref_mut(), fixed)?;
+            let done = self.fetch(node, recipe, &inputs, fetcher.as_deref_mut(), fixed)?;
             finish(node, done)
         };
         thread::scope(|scope| {
@@ -346,12 +352,14 @@ impl BuildGraph {
 
     fn fetch(
         &self,
+        node: &Node,
         fixed: &Fixed,
         inputs: &Pool,
         fetcher: Option<&mut Fetcher<'_>>,
         receipts: &mut BTreeMap<PathBuf, (LocalObject, FixedSource)>,
     ) -> Result<Done, BuildError> {
-        let (output, source) = fixed.realize(&self.builds, inputs, fetcher, receipts)?;
+        let (output, source) =
+            fixed.realize(&node.alternatives, &self.builds, inputs, fetcher, receipts)?;
         Ok(Done {
             outputs: BTreeMap::from([("out".to_owned(), output)]),
             source: Some(source),

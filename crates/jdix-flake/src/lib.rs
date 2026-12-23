@@ -10,11 +10,13 @@
 //! `nixConfig`. Calls are blocking.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+pub mod batch;
 pub mod cache;
 pub mod devenv;
 pub mod flakeref;
 pub mod fs;
 pub use jdix_http as http;
+mod memory;
 pub use jdix_nix_build::MaxJobs;
 pub mod metadata;
 pub mod nix_config;
@@ -22,6 +24,7 @@ pub mod realise;
 pub mod source;
 pub mod store;
 
+use jdix_core::redact;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -75,7 +78,7 @@ from_display!(
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Everything the caller decides. The crate reads nothing else.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Settings {
     /// The store root: private prefixes, roots and receipts. It must be a
     /// private directory, and short: relocated paths must fit in the bytes of
@@ -114,6 +117,27 @@ pub struct Settings {
     pub auto_gc: store::AutoGcPolicy,
 }
 
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let substituters: Vec<_> = self.substituters.iter().map(|s| redact::url(s)).collect();
+        f.debug_struct("Settings")
+            .field("root", &self.root)
+            .field("cache_dir", &self.cache_dir)
+            .field("substituters", &substituters)
+            .field("trusted_public_keys", &self.trusted_public_keys)
+            .field("offline", &self.offline)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("system", &self.system)
+            .field("warn_dirty", &self.warn_dirty)
+            .field("proxy", &self.proxy)
+            .field("home", &self.home)
+            .field("cores", &self.cores)
+            .field("access_tokens", &self.access_tokens.len())
+            .field("auto_gc", &self.auto_gc)
+            .finish()
+    }
+}
+
 /// Where warnings and progress go. The default discards everything.
 pub trait Reporter {
     /// Something the user should see: a dirty tree, an ignored setting.
@@ -132,6 +156,10 @@ impl Reporter for Quiet {}
 /// Decides which of a flake's `nixConfig` settings apply. It gets the
 /// opened flake, for its project root, and every literal setting as text,
 /// and returns what to apply. The crate applies nothing on its own.
+///
+/// [Session::evaluate_packages] opens a flake without settings ahead of its
+/// turn, and decides again on its turn. So without settings there is nothing
+/// to ask or say, and the answer should not change.
 pub trait TrustPolicy {
     fn decide(
         &self,

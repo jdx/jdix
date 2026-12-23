@@ -3,10 +3,11 @@ use super::*;
 
 const NPM_SRC: &str = "/nix/store/55555555555555555555555555555555-source";
 const NPM_BUILDER: &str = "/nix/store/22222222222222222222222222222222-default-builder.sh";
-const NPM_TOOL: &str = "/nix/store/33333333333333333333333333333333-prefetch-npm-deps-0.1.0";
+pub(super) const NPM_TOOL: &str =
+    "/nix/store/33333333333333333333333333333333-prefetch-npm-deps-0.1.0";
 const LOCK: &[u8] = br#"{"lockfileVersion":3,"packages":{}}"#;
 
-const BUILD_PHASE: &str = r#"runHook preBuild
+pub(super) const BUILD_PHASE: &str = r#"runHook preBuild
 
 if [[ ! -e package-lock.json ]]; then
   echo

@@ -846,7 +846,11 @@ impl DevShellPlan {
             None => (None, PathBuf::from("/build"), None),
         };
         // Keep the private lower tree alive until the child has exited.
-        let (mut command, lower) = self.plan.dev_command(etc.path(), root, text, libraries)?;
+        // The script, its name, both directories and the library paths.
+        let more = argv.len() + 4 + if libraries.is_some() { 2 } else { 0 };
+        let (mut command, lower) =
+            self.plan
+                .dev_command(etc.path(), root, text, libraries, more)?;
         // Only fixed script fragments belong in Bash source. Neither hook
         // text nor user arguments are interpolated into it.
         let (before, extra) = match (libraries, hook) {

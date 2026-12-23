@@ -627,7 +627,10 @@ const STRING: u64 = 252;
 // ends with a zero word may stand between two blocks, under a symbol of its
 // own. A string's last byte counts the zero bytes before it that pad the text
 // to a whole word. Only units with a store reference are read, and each of
-// them must read as a whole. A unit's frame table follows its data.
+// them must read as a whole. A unit's frame table follows its data. For arm64,
+// OxCaml gives the addresses of code in that table as 32-bit distances from the
+// word itself, which the linker fills in too. Those may be nowhere else. For
+// x86-64 it writes the table to another section.
 fn ocaml_strings<H: FileHeader<Endian = LE>>(
     header: &H,
     sections: &SectionTable<'_, H>,
@@ -646,13 +649,15 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
     .then_some(())?;
     let bytes = data.get(range.clone())?;
 
-    // Words the linker fills in, each eight bytes wide.
-    let word = match header.e_machine(LE) {
-        elf::EM_X86_64 => elf::R_X86_64_64,
-        elf::EM_AARCH64 => elf::R_AARCH64_ABS64,
+    // Words the linker fills in with an address, each eight bytes wide, and
+    // with a distance, each four bytes wide.
+    let (address, distance) = match header.e_machine(LE) {
+        elf::EM_X86_64 => (elf::R_X86_64_64, None),
+        elf::EM_AARCH64 => (elf::R_AARCH64_ABS64, Some(elf::R_AARCH64_PREL32)),
         _ => return None,
     };
     let mut filled = Vec::new();
+    let mut distances = Vec::new();
     for section in sections.iter() {
         if section.sh_info(LE) as usize != index {
             continue;
@@ -661,18 +666,28 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
             elf::SHT_REL | elf::SHT_CREL => return None,
             elf::SHT_RELA => {
                 for entry in section.rela(LE, data).ok()??.0 {
-                    (entry.r_type(LE, false) == word && filled.len() < most).then_some(())?;
-                    filled.push(usize::try_from(entry.r_offset(LE).into()).ok()?);
+                    (filled.len() + distances.len() < most).then_some(())?;
+                    let at = usize::try_from(entry.r_offset(LE).into()).ok()?;
+                    match entry.r_type(LE, false) {
+                        kind if kind == address => filled.push(at),
+                        kind if Some(kind) == distance => distances.push(at),
+                        _ => return None,
+                    }
                 }
             }
             _ => {}
         }
     }
     filled.sort_unstable();
+    distances.sort_unstable();
     // Whether a relocation writes to any byte of a range.
     let written = |range: Range<usize>| {
-        let first = filled.partition_point(|&at| at.saturating_add(8) <= range.start);
-        filled.get(first).is_some_and(|&at| at < range.end)
+        [(&filled, 8), (&distances, 4)]
+            .iter()
+            .any(|(words, width)| {
+                let first = words.partition_point(|&at| at.saturating_add(*width) <= range.start);
+                words.get(first).is_some_and(|&at| at < range.end)
+            })
     };
 
     let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
@@ -718,6 +733,7 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
     marks.sort_unstable();
     tables.sort_unstable();
     let mut strings = Vec::new();
+    let mut in_tables = 0;
     for (i, &(start, unit)) in tables.iter().enumerate() {
         // A table reaches to the next table or unit, or to the section's end.
         let next = marks.get(marks.partition_point(|&(at, ..)| at <= start));
@@ -729,18 +745,27 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
         .flatten()
         .fold(bytes.len(), usize::min);
         (start <= end).then_some(())?;
-        if !referenced(&(range.start + start..range.start + end)) {
+        let first = distances.partition_point(|&at| at < start);
+        let last = distances.partition_point(|&at| at.saturating_add(4) <= end);
+        let inside = last.saturating_sub(first);
+        let named = referenced(&(range.start + start..range.start + end));
+        if !named && inside == 0 {
             continue;
         }
+        in_tables += inside;
         // It follows the data of its own unit, with nothing marked between.
         let before = marks.partition_point(|&(at, ..)| at <= start);
         let (_, mark, same) = *marks.get(before.checked_sub(1)?)?;
         (mark == Mark::End && unit == same).then_some(())?;
+        if !named {
+            continue;
+        }
         for name in frame_files(bytes, start..end, written)? {
             (strings.len() < most).then_some(())?;
             strings.push(range.start + name.start..range.start + name.end);
         }
     }
+    (in_tables == distances.len()).then_some(())?;
     let mut marks = marks.into_iter().peekable();
     while let Some((start, mark, unit)) = marks.next() {
         (mark == Mark::Begin && start.is_multiple_of(8)).then_some(())?;

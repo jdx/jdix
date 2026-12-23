@@ -4,6 +4,7 @@
 use super::native::Trust;
 use super::{Context, Error, Result};
 use jdix_flake::devenv::{self, Captured};
+use jdix_flake::http::{redact_text, url_to_approve};
 use jdix_flake::{flakeref, nix_config, source};
 use jdix_trust::{
     self as trust, AllowRequest, BareKind, Grant, NixConfig, ProjectGrants, Revoke, TrustStore,
@@ -19,7 +20,7 @@ fn store() -> Result<TrustStore> {
 }
 
 fn fail(err: trust::Error) -> Error {
-    Error::msg(err.to_string())
+    Error::msg(redact_text(&err.to_string()))
 }
 
 /// The grants recorded for a project.
@@ -146,11 +147,21 @@ pub fn flake_caches(settings: &BTreeMap<String, String>) -> Result<Option<NixCon
     )
 }
 
-/// Whether the project's grants already cover `requested`, without prompting.
-pub fn caches_granted(root: &Path, requested: &NixConfig) -> Result<bool> {
-    let store = store()?;
-    let grants = store.load(root).map_err(fail)?;
-    Ok(grants.nix_config(requested).is_some())
+/// The part of `requested` that a question can name: without the caches whose
+/// host is not certain, or None when nothing is left. The errors name those, without
+/// secrets but with any control characters.
+pub fn certain(requested: &NixConfig) -> Result<(Option<NixConfig>, Vec<Error>)> {
+    let mut errors = Vec::new();
+    let mut substituters = requested.substituters().to_vec();
+    substituters.retain(|url| match url_to_approve(url) {
+        Ok(_) => true,
+        Err(err) => {
+            errors.push(err.into());
+            false
+        }
+    });
+    let keys = requested.trusted_public_keys().to_vec();
+    Ok((requested_caches(substituters, keys)?, errors))
 }
 
 /// Whether a grant that jdix 1.3 or earlier recorded for a `path:` flake
@@ -214,45 +225,118 @@ fn approve(store: &TrustStore, root: &Path, dir: &Path, grant: Grant) -> Result<
     store.allow(root, grant, VIA).map_err(fail)
 }
 
-/// Whether the project's grants cover `requested`. On a terminal, ask,
-/// and `y` records a grant pinned to exactly this set. `dir` is the project
-/// root, or the directory of a flake in it. `what` names who asks,
-/// as in "flake 'path:/src'".
-pub fn caches_allowed(dir: &Path, what: &str, requested: &NixConfig) -> Result<bool> {
-    let store = store()?;
+/// Warn that `what` is ignored. Its URLs have lost their secrets already, and
+/// to look for them again would hide a host with escaped characters.
+fn ignoring(what: &str) {
+    jdix_ui::progress::eprintln(&visible(&format!("warning: ignoring {what}")));
+}
+
+/// The caches and keys of `requested` that the project's grants already cover,
+/// without prompting: all of them, or the [certain] ones.
+pub fn caches_granted(root: &Path, requested: &NixConfig) -> Result<Option<NixConfig>> {
+    let grants = store()?.load(root).map_err(fail)?;
+    let (caches, _) = certain(requested)?;
+    let covers = |set: &NixConfig| Ok(grants.nix_config(set).is_some());
+    Ok(granted(covers, requested, caches.as_ref())?.cloned())
+}
+
+fn granted<'a>(
+    covers: impl Fn(&NixConfig) -> Result<bool>,
+    requested: &'a NixConfig,
+    certain: Option<&'a NixConfig>,
+) -> Result<Option<&'a NixConfig>> {
+    // An earlier release could grant all of them.
+    for set in [Some(requested), certain].into_iter().flatten() {
+        if covers(set)? {
+            return Ok(Some(set));
+        }
+    }
+    Ok(None)
+}
+
+/// The caches and keys of `requested` that may be used, or None. On a
+/// terminal, ask about those that no grant covers, and `y` records a grant
+/// pinned to exactly the set shown. A cache whose host is not certain is left
+/// out with a warning. `dir` is the project root, or the directory of a flake
+/// in it. `what` names who asks, as in "flake 'path:/src'".
+pub fn caches_allowed(dir: &Path, what: &str, requested: &NixConfig) -> Result<Option<NixConfig>> {
+    let prompter = super::prompter();
+    let mut ask = |list: &str| -> Result<bool> {
+        eprint!("{list}");
+        let answer = prompter.confirm_trust("Allow them for this project?", false)?;
+        Ok(answer.is_yes())
+    };
+    let ask: Option<Ask> = if prompter.can_ask() {
+        Some(&mut ask)
+    } else {
+        None
+    };
+    caches_allowed_in(&store()?, dir, what, requested, ask)
+}
+
+type Ask<'a> = &'a mut dyn FnMut(&str) -> Result<bool>;
+
+fn caches_allowed_in(
+    store: &TrustStore,
+    dir: &Path,
+    what: &str,
+    requested: &NixConfig,
+    ask: Option<Ask>,
+) -> Result<Option<NixConfig>> {
     let root = &source::project_root(dir)?;
     let grants = store.load(root).map_err(fail)?;
-    if grants.nix_config(requested).is_some()
-        || granted_below(
-            &store,
-            dir,
-            &grants,
-            |grant| matches!(grant, Grant::NixConfig(set) if set.covers(requested)),
-        )?
-    {
-        return Ok(true);
+    let (certain, errors) = certain(requested)?;
+    let covers = |set: &NixConfig| {
+        Ok(grants.nix_config(set).is_some()
+            || granted_below(
+                store,
+                dir,
+                &grants,
+                |grant| matches!(grant, Grant::NixConfig(older) if older.covers(set)),
+            )?)
+    };
+    let granted = granted(covers, requested, certain.as_ref())?;
+    if granted == Some(requested) {
+        return Ok(granted.cloned());
     }
-    let prompter = super::prompter();
-    if !prompter.can_ask() {
-        return Ok(false);
+    for err in errors {
+        ignoring(&format!("a cache of {what}: {err}"));
     }
-    let mut list = format!("{what} asks to use these caches and keys:\n");
+    if granted.is_some() {
+        return Ok(granted.cloned());
+    }
+    let (Some(certain), Some(ask)) = (certain, ask) else {
+        return Ok(None);
+    };
+    let list = reviewed(&certain)?;
+    if !ask(&visible(&format!(
+        "{what} asks to use these caches and keys:\n{list}\n"
+    )))? {
+        return Ok(None);
+    }
+    let grant = Grant::NixConfig(certain.clone());
+    record(store, root, dir, grant, grants.project().is_some())?;
+    Ok(Some(certain))
+}
+
+/// The caches and keys of a question, one on each line. Each cache is shown
+/// with the host that is asked. One whose host is not certain is an error, so
+/// that nobody allows another one than they read.
+fn reviewed(requested: &NixConfig) -> Result<String> {
+    let mut lines = Vec::new();
+    let mut hidden = false;
     for url in requested.substituters() {
-        list += &format!("  substituter {url}\n");
+        let shown = url_to_approve(url)?;
+        hidden |= shown != *url;
+        lines.push(format!("  substituter {shown}"));
     }
     for key in requested.trusted_public_keys() {
-        list += &format!("  trusted-public-key {key}\n");
+        lines.push(format!("  trusted-public-key {key}"));
     }
-    eprint!("{}", visible(&list));
-    if !prompter
-        .confirm_trust("Allow them for this project?", false)?
-        .is_yes()
-    {
-        return Ok(false);
+    if hidden {
+        lines.push("  (*** is a part that is not shown, since it can be a password)".into());
     }
-    let grant = Grant::NixConfig(requested.clone());
-    record(&store, root, dir, grant, grants.project().is_some())?;
-    Ok(true)
+    Ok(lines.join("\n"))
 }
 
 /// The project root `jdix trust` uses for a flake, and the flake's name
@@ -524,16 +608,23 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
             AllowRequest::Grant(grant) => check_pin(ctx, &root, grant)?,
             AllowRequest::NixConfig { digest } => {
                 let sets = current_caches(ctx, &root, &start)?;
-                match sets.iter().find(|set| set.digest() == digest) {
-                    Some(set) => set.grant_for_digest(&digest).map_err(fail)?,
+                // The digest of a set with caches that can't be used is from
+                // an earlier release. Only the others are granted.
+                let pinned = sets
+                    .iter()
+                    .find(|(all, certain)| [all.digest(), certain.digest()].contains(&digest));
+                match pinned {
+                    Some((_, certain)) => {
+                        certain.grant_for_digest(&certain.digest()).map_err(fail)?
+                    }
                     None => {
                         return Err(Error::msg(format!(
                             "nix-config=sha256:{digest} is not what {} asks for now{}",
                             root.display(),
                             sets.iter()
-                                .map(|set| format!(
+                                .map(|(_, certain)| format!(
                                     "\n  current: nix-config=sha256:{}",
-                                    set.digest()
+                                    certain.digest()
                                 ))
                                 .collect::<String>()
                         )));
@@ -551,10 +642,16 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         // Caches that a configuration file asks for replace nothing of the
         // flake's.
         let dir = match (&grant, below) {
-            (Grant::NixConfig(set), Some(dir))
-                if current_flake_caches(ctx, &root, &start)?.as_ref() == Some(set) =>
-            {
-                dir
+            (Grant::NixConfig(set), Some(dir)) => {
+                let flake = match current_flake_caches(ctx, &root, &start)? {
+                    Some(all) => certain(&all)?.0,
+                    None => None,
+                };
+                if flake.as_ref() == Some(set) {
+                    dir
+                } else {
+                    &root
+                }
             }
             _ => &root,
         };
@@ -727,19 +824,13 @@ fn current(
             };
             vec![(visible(hook.trim_end()), grant)]
         }
-        BareKind::NixConfig => current_caches(ctx, root, start)?
-            .into_iter()
-            .map(|set| {
-                let mut lines = Vec::new();
-                for url in set.substituters() {
-                    lines.push(format!("  substituter {url}"));
-                }
-                for key in set.trusted_public_keys() {
-                    lines.push(format!("  trusted-public-key {key}"));
-                }
-                (lines.join("\n"), Grant::NixConfig(set))
-            })
-            .collect(),
+        BareKind::NixConfig => {
+            let mut sets = current_caches(ctx, root, start)?;
+            sets.dedup_by(|a, b| a.1 == b.1);
+            sets.into_iter()
+                .map(|(_, set)| Ok((visible(&reviewed(&set)?), Grant::NixConfig(set))))
+                .collect::<Result<_>>()?
+        }
         BareKind::GoProxy => {
             let sha = go_sum(root)?;
             let grant = Grant::go_proxy_sum(&sha).map_err(fail)?;
@@ -828,8 +919,9 @@ fn current_flake_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Opti
 
 /// The cache sets the project asks for: the `nixConfig` of the flake at
 /// or above `start`, and the nearest project configuration file requesting
-/// caches at or above it, both within `root`.
-fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixConfig>> {
+/// caches at or above it, both within `root`. Each comes with its [certain]
+/// part, and with a warning for each cache that is not in it.
+fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<(NixConfig, NixConfig)>> {
     let mut sets = Vec::from_iter(current_flake_caches(ctx, root, start)?);
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -856,7 +948,21 @@ fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixCon
             root.display()
         )));
     }
-    Ok(sets)
+    let mut pairs: Vec<(NixConfig, NixConfig)> = Vec::new();
+    for set in sets {
+        let (certain, errors) = certain(&set)?;
+        for err in errors {
+            ignoring(&format!("a cache: {err}"));
+        }
+        pairs.extend(certain.map(|certain| (set, certain)));
+    }
+    if pairs.is_empty() {
+        return Err(Error::msg(format!(
+            "{} asks for no cache that can be allowed",
+            root.display()
+        )));
+    }
+    Ok(pairs)
 }
 
 fn go_sum(root: &Path) -> Result<String> {
@@ -885,6 +991,92 @@ mod tests {
             allow_command(Path::new("/src/p"), &Grant::Project, true),
             "jdix trust --allow project /src/p"
         );
+    }
+
+    #[test]
+    fn a_question_names_the_host_that_is_asked() {
+        let review = |url: &str| reviewed(&NixConfig::new([url], ["k:1"]).unwrap());
+        for (url, line) in [
+            (
+                "https://x@127.0.0.1:1/a@cache.nixos.org",
+                "  substituter https://***@127.0.0.1:1/***cache.nixos.org\n",
+            ),
+            (
+                "https://h.example/https://cache.nixos.org",
+                "  substituter https://h.example/***\n",
+            ),
+        ] {
+            let shown = review(url).unwrap();
+            assert!(shown.starts_with(line), "{shown}");
+            assert!(shown.contains("(*** is a part"), "{shown}");
+        }
+        let plain = review("https://cache.nixos.org").unwrap();
+        let expected = "  substituter https://cache.nixos.org\n  trusted-public-key k:1";
+        assert_eq!(plain, expected);
+        for url in [
+            "https://127.0.0.1%2F@cache.nixos.org\\@x",
+            "https://127.0.0.1\\@cache.nixos.org",
+            "https://127.0.0.1:80x/..@cache.nixos.org",
+            "https:///x@cache.nixos.org",
+            "x@cache.nixos.org",
+            "cache.nixos.org",
+        ] {
+            let err = review(url).unwrap_err().to_string();
+            assert!(!err.contains("SECRET"), "{err}");
+        }
+    }
+
+    #[test]
+    fn only_the_caches_shown_are_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let store = TrustStore::new(dir.path().join("trust")).unwrap();
+        store.allow(&root, Grant::Project, VIA).unwrap();
+        let odd = [
+            "daemon",
+            "auto",
+            "/nix/cache",
+            "https://b\u{fc}cher.example",
+        ];
+        let all = |more: &[&str]| NixConfig::new([&odd[..], more].concat(), ["k:1"]).unwrap();
+        let good = NixConfig::new(["https://a.example"], ["k:1"]).unwrap();
+        let requested = all(&["https://a.example"]);
+        let allowed = |requested: &NixConfig, ask: Option<Ask>| {
+            caches_allowed_in(&store, &root, "x", requested, ask).unwrap()
+        };
+
+        assert_eq!(allowed(&requested, None), None);
+        assert_eq!(allowed(&requested, Some(&mut |_| Ok(false))), None);
+        let mut shown = String::new();
+        let mut yes = |list: &str| {
+            shown = list.to_owned();
+            Ok(true)
+        };
+        assert_eq!(allowed(&requested, Some(&mut yes)), Some(good.clone()));
+        assert_eq!(
+            shown,
+            "x asks to use these caches and keys:\n  substituter https://a.example\n  trusted-public-key k:1\n"
+        );
+        let grants = store.load(&root).unwrap();
+        assert!(grants.nix_config(&good).is_some());
+        assert!(grants.nix_config(&requested).is_none());
+        // The grant is enough from then on, but for nothing else.
+        assert_eq!(allowed(&requested, None), Some(good));
+        assert_eq!(allowed(&all(&["https://b.example"]), None), None);
+        // With no cache or key left there is no question.
+        let none = NixConfig::new(odd, Vec::<String>::new()).unwrap();
+        let mut never = |_: &str| -> Result<bool> { panic!("asked") };
+        assert_eq!(allowed(&none, Some(&mut never)), None);
+        // What an earlier release granted stays granted.
+        let grant = Grant::NixConfig(requested.clone());
+        store.allow(&root, grant, VIA).unwrap();
+        assert_eq!(allowed(&requested, None), Some(requested));
+
+        let odd = NixConfig::new(["https://\u{202e}a.example"], ["k:1"]).unwrap();
+        let (_, errors) = certain(&odd).unwrap();
+        assert!(visible(&errors[0].to_string()).contains("\\u{202e}a.example"));
     }
 
     fn captured(root: &Path, hook: &str) -> Captured {

@@ -18,14 +18,40 @@ struct Parser<'p, F> {
     charge: F,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Expression(Vec<Vec<Term>>);
 
+#[derive(Clone)]
 enum Term {
     Byte(Class, Option<u8>),
     Capture(usize, Expression, Option<u8>),
     Begin,
     End,
+}
+
+impl Term {
+    // About the pattern length that would spell this term without counts.
+    fn len(&self) -> usize {
+        match self {
+            Self::Byte(_, op) => 1 + usize::from(op.is_some()),
+            Self::Capture(_, inner, op) => {
+                let branches = inner.0.iter();
+                let inner: usize = branches
+                    .map(|terms| 1 + terms.iter().map(Self::len).sum::<usize>())
+                    .sum();
+                2 + inner + usize::from(op.is_some())
+            }
+            Self::Begin | Self::End => 1,
+        }
+    }
+
+    fn quantified(self, op: Option<u8>) -> Self {
+        match self {
+            Self::Byte(class, _) => Self::Byte(class, op),
+            Self::Capture(id, inner, _) => Self::Capture(id, inner, op),
+            anchor => anchor,
+        }
+    }
 }
 
 impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
@@ -53,6 +79,37 @@ impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
             });
         }
         op
+    }
+
+    // Add an atom with the quantifier or count that follows it. A count spells
+    // out its copies. Those of a group share one capture, which keeps the last
+    // copy that took part, as in Nix.
+    fn repeat(&mut self, atom: Term, terms: &mut Vec<Term>) -> Result<()> {
+        if self.bytes.next_if_eq(&b'{').is_none() {
+            let op = self.quantifier();
+            terms.push(atom.quantified(op));
+            return Ok(());
+        }
+        let min = self.count()?;
+        // How many copies may be left out, or none for `{2,}`.
+        let optional = if self.bytes.next_if_eq(&b',').is_none() {
+            Some(0)
+        } else if self.bytes.peek() == Some(&b'}') {
+            None
+        } else {
+            Some(self.count()?.checked_sub(min).ok_or(INVALID)?)
+        };
+        let copies = min + optional.unwrap_or(1);
+        if copies == 0 || self.bytes.next() != Some(b'}') {
+            return Err(INVALID);
+        }
+        // Nested counts multiply, so pay for the copies before making them.
+        let added = atom.len() * (copies - 1);
+        self.remaining = self.remaining.checked_sub(added).ok_or(Error::Limit)?;
+        (self.charge)(64 * added)?;
+        let op = if optional.is_none() { b'*' } else { b'?' };
+        terms.extend((0..copies).map(|i| atom.clone().quantified((i >= min).then_some(op))));
+        Ok(())
     }
 
     fn expression(&mut self, depth: usize) -> Result<Expression> {
@@ -86,7 +143,7 @@ impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
                     if self.bytes.next() != Some(b')') {
                         return Err(INVALID);
                     }
-                    terms.push(Term::Capture(id, inner, self.quantifier()));
+                    self.repeat(Term::Capture(id, inner, None), &mut terms)?;
                     continue;
                 }
                 b'.' => Class::ANY,
@@ -101,24 +158,7 @@ impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
                 _ if META.contains(&byte) => return Err(INVALID),
                 _ => Class::literal(byte),
             };
-            if self.bytes.next_if_eq(&b'{').is_some() {
-                let min = self.count()?;
-                let max = if self.bytes.next_if_eq(&b',').is_some() {
-                    self.count()?
-                } else {
-                    min
-                };
-                if max == 0 || min > max || self.bytes.next() != Some(b'}') {
-                    return Err(INVALID);
-                }
-                self.remaining = self.remaining.checked_sub(max - 1).ok_or(Error::Limit)?;
-                (self.charge)(64 * (max - 1))?;
-                terms.extend(
-                    (0..max).map(|i| Term::Byte(class.clone(), (i >= min).then_some(b'?'))),
-                );
-            } else {
-                terms.push(Term::Byte(class, self.quantifier()));
-            }
+            self.repeat(Term::Byte(class, None), &mut terms)?;
         }
         if !expr.0.is_empty() && terms.is_empty() {
             return Err(INVALID);

@@ -8,6 +8,7 @@ use crate::output::{DigestWriter, nar_digest};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use base64::prelude::*;
+use jdix_core::redact;
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
@@ -15,6 +16,7 @@ use jdix_store::source::{Fetchzip, LargeSource, TarballLimits};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -25,12 +27,15 @@ mod cargo_vendor;
 mod composer_deps;
 mod composer_vendor;
 mod fetchpatch;
+mod go_modules;
 mod go_proxy;
+mod mix_deps;
 mod npm_deps;
 mod nupkg;
 mod php;
 mod pnpm_deps;
 mod pypi;
+mod swiftpm_deps;
 mod tar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unzip;
@@ -41,13 +46,16 @@ use cargo_vendor::CargoVendorStaging;
 use composer_deps::ComposerDeps;
 use composer_vendor::ComposerVendor;
 use fetchpatch::{FetchPatch, MAX_PATCH};
+use go_modules::GoModules;
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits};
+use mix_deps::MixDeps;
 use npm_deps::NpmDeps;
 use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
+use swiftpm_deps::SwiftPmDeps;
 use yarn_classic::YarnClassic;
 use yarn_deps::YarnDeps;
 
@@ -87,6 +95,20 @@ impl<'a> Upstream<'a> {
                 body: None,
                 final_url: None,
             }),
+        }
+    }
+
+    /// The same transport, which sets `requested` once it is used.
+    fn watched<'b>(&'b mut self, requested: &'b Cell<bool>) -> Upstream<'b> {
+        match self {
+            Self::Get(fetch) => Upstream::Get(Box::new(move |url| {
+                requested.set(true);
+                fetch(url)
+            })),
+            Self::Send(send) => Upstream::Send(Box::new(move |request| {
+                requested.set(true);
+                send(request)
+            })),
         }
     }
 }
@@ -217,7 +239,7 @@ enum Kind {
     Unpack(Fetchzip),
     /// fetchNupkg: remove the signature from a NuGet package.
     Unsign,
-    /// fetchpatch: normalize and filter a unified diff.
+    /// fetchpatch and fetchpatch2: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
     Git(GitCheckout),
@@ -230,7 +252,7 @@ enum Kind {
     /// nixpkgs `fetchNpmDeps` npm cache directory.
     NpmDeps(NpmDeps),
     /// nixpkgs `fetchPnpmDeps` pnpm store.
-    PnpmDeps(PnpmDeps),
+    PnpmDeps(Box<PnpmDeps>),
     /// nixpkgs `fetchYarnDeps` offline cache of Yarn 1.
     YarnClassic(YarnClassic),
     /// nixpkgs `fetchYarnBerryDeps` offline cache.
@@ -239,6 +261,12 @@ enum Kind {
     ComposerDeps(ComposerDeps),
     /// nixpkgs `mkComposerVendor` vendor directory.
     ComposerVendor(Box<ComposerVendor>),
+    /// The vendor directory of nixpkgs `buildGoModule`.
+    GoModules(Box<GoModules>),
+    /// The packages and repositories of nixpkgs' `fetchMixDeps`.
+    MixDeps(MixDeps),
+    /// The checkouts of nixpkgs' `fetchSwiftPMDeps`.
+    SwiftPmDeps(SwiftPmDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -255,6 +283,9 @@ impl Kind {
             Kind::YarnDeps(deps) => deps.sources(),
             Kind::ComposerDeps(deps) => deps.sources(),
             Kind::ComposerVendor(vendor) => vendor.sources(),
+            Kind::GoModules(modules) => modules.sources(),
+            Kind::MixDeps(deps) => deps.sources(),
+            Kind::SwiftPmDeps(deps) => deps.sources(),
             _ => Vec::new(),
         }
     }
@@ -274,7 +305,7 @@ struct Recipe {
     mirrors: Option<MirrorList>,
     kind: Kind,
     /// Realize the output this way only when no sibling with the same
-    /// output has another ready recipe, see [Fixed::fallback].
+    /// output has another ready recipe, see [Fixed::rank].
     fallback: bool,
 }
 
@@ -459,7 +490,7 @@ impl Download {
         self.recipe.has_url(&self.drv, list)
     }
 
-    /// See [Fixed::fallback].
+    /// See [Fixed::rank].
     pub(crate) fn fallback(&self) -> bool {
         self.recipe.fallback
     }
@@ -469,6 +500,9 @@ impl Recipe {
     fn authorized(&self, public_go_proxy: Option<&PublicGoProxy>) -> bool {
         match &self.kind {
             Kind::GoModule(module) => public_go_proxy.is_some_and(|policy| policy.allows(module)),
+            // Which modules it needs is only known from the source, so each is
+            // checked before its download.
+            Kind::GoModules(_) => public_go_proxy.is_some(),
             _ => true,
         }
     }
@@ -492,7 +526,7 @@ impl Recipe {
                     let (site, file) = rest
                         .split_once('/')
                         .filter(|(site, file)| !site.is_empty() && !file.is_empty())
-                        .ok_or_else(|| Invalid(format!("{drv}: bad URL {url}")))?;
+                        .ok_or_else(|| Invalid(format!("{drv}: bad URL {}", redact::url(url))))?;
                     // Like fetchurl, skip an unknown site. No mirror helps if
                     // the file is not fit for a URL.
                     let bases = mirrors
@@ -670,8 +704,6 @@ impl Fixed {
                         } else {
                             Err("custom fetchgit env is unsupported".into())
                         }
-                    } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
-                        cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
                         dependencies(&json, Some(attrs), method, &inputs, input_outputs)
                             .unwrap_or_else(|| {
@@ -739,10 +771,13 @@ impl Fixed {
         }
     }
 
-    /// Whether another ready recipe for the same output should be used
-    /// instead: this one tries a single URL that a script only predicts.
-    pub(super) fn fallback(&self) -> bool {
-        self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
+    /// The order among recipes for the same output, lowest first: one that
+    /// needs no input before one that reads a lockfile from a `src`, and a
+    /// fallback, which tries a single URL that a script only predicts or can
+    /// refuse its source after its first download, last.
+    pub(super) fn rank(&self) -> (bool, bool) {
+        let fallback = self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback);
+        (fallback, self.reads_src())
     }
 
     /// Whether it reads a lockfile from a `src` before it can download.
@@ -855,10 +890,32 @@ impl Fixed {
         ))
     }
 
+    /// Whether it can take the place of a recipe with the same output that
+    /// refuses its input. Only one that reads nothing except `inputs`, the
+    /// store base names of what the refusing one has, as nothing else was
+    /// planned for. One whose mirrors list is an input is left out: recipes
+    /// that refuse a lockfile have no such list.
+    pub(super) fn can_replace(&self, inputs: &BTreeSet<&str>) -> bool {
+        let Ok(recipe) = &self.recipe else {
+            return false;
+        };
+        let list = match recipe.mirrors.as_ref().map(|list| &list.source) {
+            None => None,
+            Some(MirrorSource::Inline(text)) => Some(text.as_slice()),
+            Some(MirrorSource::Input(_)) => return false,
+        };
+        self.required_inputs()
+            .iter()
+            .all(|(_, name)| inputs.contains(name))
+            && recipe.has_url(&self.drv, list).unwrap_or(false)
+    }
+
     /// Reuse a receipt, or reserve a directory under `builds` and fill it
-    /// from the binary cache or by a native download.
+    /// from the binary cache or by a native download, with the first of this
+    /// recipe and `alternatives` that supports its input.
     pub(super) fn realize(
         &self,
+        alternatives: &[Fixed],
         builds: &Path,
         pool: &Pool,
         fetcher: Option<&mut Fetcher<'_>>,
@@ -879,15 +936,14 @@ impl Fixed {
                 ))
             })?;
             reserve(&directory)?;
-            let filled = self.fill(&directory, pool, fetcher).inspect_err(|_| {
-                // Only clean a reservation this invocation created, with the
-                // private state a substitution into it records beside it.
-                let _ = remove_tree(&directory);
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Ok(state) = jdix_store::state_directory(&directory) {
-                    let _ = remove_tree(&state);
-                }
-            })?;
+            let filled = self
+                .fill(alternatives, &directory, pool, fetcher)
+                .inspect_err(|_| {
+                    // Only clean a reservation this invocation created, with the
+                    // private state a substitution into it records beside it.
+                    let _ = remove_tree(&directory);
+                    let _ = remove_state(&directory);
+                })?;
             receipts.insert(directory, filled.clone());
             filled
         };
@@ -903,6 +959,7 @@ impl Fixed {
 
     fn fill(
         &self,
+        alternatives: &[Fixed],
         directory: &Path,
         pool: &Pool,
         fetcher: &mut Fetcher<'_>,
@@ -912,6 +969,36 @@ impl Fixed {
         {
             return Ok((object, FixedSource::Cache));
         }
+        let mut refusal = None;
+        for fixed in std::iter::once(self).chain(alternatives) {
+            // A recipe can refuse an input that it has only now read. That is
+            // the one failure that leaves the output to another recipe, and
+            // only before the first request: a failed download, a mismatch or
+            // anything else about received data is final.
+            let requested = Cell::new(false);
+            let mut watched = Fetcher {
+                upstream: fetcher.upstream.watched(&requested),
+                cache: None,
+                public_go_proxy: fetcher.public_go_proxy,
+            };
+            match fixed.fetch(directory, pool, &mut watched) {
+                Err(error @ Unsupported(_)) if !requested.get() => {
+                    refusal.get_or_insert(error);
+                    clear(directory)?;
+                }
+                result => return result,
+            }
+        }
+        Err(refusal.expect("at least one recipe was tried"))
+    }
+
+    /// Realize the output natively with this recipe.
+    fn fetch(
+        &self,
+        directory: &Path,
+        pool: &Pool,
+        fetcher: &mut Fetcher<'_>,
+    ) -> Result<(LocalObject, FixedSource), BuildError> {
         let recipe = self.recipe.as_ref().map_err(|reason| {
             Unsupported(format!("fixed-output derivation {}: {reason}", self.drv))
         })?;
@@ -931,7 +1018,8 @@ impl Fixed {
             let mut ignored = None;
             match &recipe.kind {
                 Kind::CargoVendorStaging(staging) => {
-                    cargo_vendor::realize(&self.drv, staging, pool, &path, upstream)?;
+                    let matches = |path: &Path| self.matches(path);
+                    cargo_vendor::realize(&self.drv, staging, pool, &path, &matches, upstream)?;
                 }
                 Kind::NpmDeps(deps) => {
                     npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
@@ -951,6 +1039,22 @@ impl Fixed {
                 Kind::ComposerVendor(vendor) => {
                     let matches = |path: &Path| self.matches(path);
                     composer_vendor::realize(&self.drv, vendor, pool, &path, &matches, upstream)?;
+                }
+                Kind::GoModules(modules) => {
+                    let policy = fetcher.public_go_proxy.expect("authorized above");
+                    if modules.is_download() {
+                        // Only this hash covers some of the output.
+                        self.recursive_pin()?;
+                    }
+                    ignored =
+                        go_modules::realize(&self.drv, modules, pool, &path, policy, upstream)?;
+                }
+                Kind::MixDeps(deps) => {
+                    let matches = |path: &Path| self.matches(path);
+                    mix_deps::realize(&self.drv, deps, pool, &path, &matches, upstream)?;
+                }
+                Kind::SwiftPmDeps(deps) => {
+                    ignored = swiftpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
@@ -1000,7 +1104,7 @@ impl Fixed {
                     let object = self.download(body, &recipe.kind, directory)?;
                     return Ok((object, FixedSource::Download));
                 }
-                Err(source) => failure = Some(BuildError::Fetch { url, source }),
+                Err(source) => failure = Some(BuildError::fetch(&url, source)),
             }
         }
         Err(failure.unwrap_or_else(|| self.failed("no HTTPS URL to download")))
@@ -1240,7 +1344,10 @@ impl Fixed {
             | Kind::YarnClassic(_)
             | Kind::YarnDeps(_)
             | Kind::ComposerDeps(_)
-            | Kind::ComposerVendor(_) => {
+            | Kind::ComposerVendor(_)
+            | Kind::GoModules(_)
+            | Kind::MixDeps(_)
+            | Kind::SwiftPmDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -1306,7 +1413,7 @@ impl Fixed {
             url,
             &git.rev,
             git.checkout,
-            &sri,
+            Some(&sri),
             limits,
             &self.drv,
         )?;
@@ -1356,10 +1463,7 @@ impl Fixed {
                     return self.download(body, &Kind::File { executable: false }, directory);
                 }
                 Err(source) => {
-                    predicted_err = Some(BuildError::Fetch {
-                        url: url.clone(),
-                        source,
-                    });
+                    predicted_err = Some(BuildError::fetch(url, source));
                 }
             }
         }
@@ -1367,10 +1471,9 @@ impl Fixed {
             return Err(predicted_err.unwrap_or_else(|| self.failed("no HTTPS URL to download")));
         };
         let url = pypi::resolve_url(&self.drv, lookup, upstream)?;
-        let body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let body = upstream
+            .get(&url)
+            .map_err(|source| BuildError::fetch(&url, source))?;
         self.download(body, &Kind::File { executable: false }, directory)
     }
 }
@@ -1432,6 +1535,25 @@ fn reserve(directory: &Path) -> Result<(), BuildError> {
         }
         result => Ok(result?),
     }
+}
+
+/// Empty a reserved directory, with the private state beside it, for another
+/// recipe. The directory itself stays, as it is the reservation: another build
+/// could take a new one first. Links are removed, not followed.
+fn clear(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        remove_tree(&entry?.path())?;
+    }
+    remove_state(directory)
+}
+
+/// Remove the private state that jdix-store keeps beside `directory`, if any.
+fn remove_state(directory: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    remove_tree(&jdix_store::state_directory(directory)?)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = directory;
+    Ok(())
 }
 
 fn file_digest<D: Digest>(file: &mut fs::File) -> io::Result<sha2::digest::Output<D>> {
@@ -1908,6 +2030,11 @@ fn recipe(
     let executable = flag("executable")?;
     let to_temp = flag("downloadToTemp")?;
     let post_fetch = string("postFetch")?;
+    let tools: Vec<&str> = match attrs.get("nativeBuildInputs") {
+        Some(Value::Array(tools)) => tools.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(tools)) => tools.split_ascii_whitespace().collect(),
+        _ => Vec::new(),
+    };
     let kind = if post_fetch.is_empty() && !to_temp {
         if executable && method == Method::Flat {
             return Err("a flat output cannot be executable".into());
@@ -1926,7 +2053,7 @@ fn recipe(
     } else if !to_temp
         && !executable
         && method == Method::Flat
-        && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?)
+        && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?, &tools)
     {
         Kind::Patch(patch)
     } else if to_temp && !executable && method == Method::Flat && nupkg::is_unsign(post_fetch) {
@@ -2234,6 +2361,13 @@ const STDENV_HOOKS: [&str; 25] = [
     "passAsFile",
 ];
 
+/// The store path in the `src` of a fetcher that reads a source directory.
+/// `src = "${self}/"` is that directory too: stdenv's `unpackPhase` copies it
+/// under the same name. The caller must refuse a `src` that is no directory.
+fn source_directory(src: &str) -> &str {
+    src.trim_end_matches('/')
+}
+
 /// The declared input whose store path is `src`: a source, or an output of an
 /// input derivation.
 fn source_input(
@@ -2262,6 +2396,17 @@ fn source_input(
     })
 }
 
+/// The path below `src` of a stdenv `sourceRoot`, which starts with the name that
+/// `src` is unpacked to: that of the store path without its hash.
+fn source_root<'a>(root: &'a str, src: &SourceInput) -> Option<&'a str> {
+    if root.is_empty() {
+        return Some("");
+    }
+    let (_, name) = src.name.split_once('-')?;
+    let rest = root.strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
 /// Recognize a fetcher that downloads the packages a lockfile pins.
 fn dependencies(
     json: &Json,
@@ -2271,12 +2416,16 @@ fn dependencies(
     input_outputs: &BTreeMap<Input, String>,
 ) -> Option<Result<Recipe, String>> {
     [
+        cargo_vendor::recipe,
         npm_deps::recipe,
         pnpm_deps::recipe,
         yarn_classic::recipe,
         yarn_deps::recipe,
         composer_deps::recipe,
         composer_vendor::recipe,
+        go_modules::recipe,
+        mix_deps::recipe,
+        swiftpm_deps::recipe,
     ]
     .into_iter()
     .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))
@@ -2330,6 +2479,7 @@ fn unstructured_fetchurl(
         }
         for key in [
             "curlOpts",
+            "nativeBuildInputs",
             "netrcPhase",
             "postFetch",
             "outputHash",
@@ -2542,6 +2692,38 @@ fn parse_inline_shell_file(script: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn clearing_keeps_the_reservation_and_what_links_lead_to() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, reserved) = (dir.path().join("outside"), dir.path().join("reserved"));
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("kept"), "").unwrap();
+        reserve(&reserved).unwrap();
+        let before = fs::metadata(&reserved).unwrap();
+        let tree = reserved.join("tree");
+        fs::create_dir(&tree).unwrap();
+        for link in [reserved.join("link"), tree.join("link")] {
+            symlink(&outside, link).unwrap();
+        }
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
+        let state = jdix_store::state_directory(&reserved).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("claim"), "").unwrap();
+
+        clear(&reserved).unwrap();
+        let after = fs::metadata(&reserved).unwrap();
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(fs::read_dir(&reserved).unwrap().count(), 0);
+        assert!(!state.exists());
+        assert!(outside.join("kept").exists());
+        assert!(matches!(reserve(&reserved), Err(BuildError::Occupied(_))));
+        // Without any state, it is the same.
+        clear(&reserved).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

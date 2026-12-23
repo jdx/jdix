@@ -2,12 +2,14 @@
 use super::{HashSet, PREFIX, Stage, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding, write_string as string};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // Normalize the metadata omitted by the NAR that builders can observe.
 const STORE_MTIME: Timespec = Timespec {
@@ -99,6 +101,11 @@ pub(super) struct Links<'a> {
     pub check_root_reference: bool,
     /// The object's fingerprint already matched ([super::fingerprint::matched]).
     pub fingerprinted: bool,
+    /// Collect each path linked inside a dependency, relative to the store,
+    /// instead of looking at it. An object staged beside its dependencies
+    /// cannot see them yet: [Links::check_deferred] must pass once they are
+    /// published and before the object is.
+    pub deferred: Option<&'a Mutex<BTreeSet<String>>>,
 }
 
 impl Links<'_> {
@@ -118,12 +125,28 @@ impl Links<'_> {
         Ok(target.to_owned())
     }
 
+    /// Check the links an object collected in [Links::deferred].
+    pub(super) fn check_deferred(&self, paths: &BTreeSet<String>) -> io::Result<()> {
+        // Whether each link may name a whole dependency was settled when it
+        // was collected.
+        paths
+            .iter()
+            .try_for_each(|path| self.check_dependency(path, true))
+    }
+
     fn check_dependency(&self, path: &str, allow_whole: bool) -> io::Result<()> {
         const MAX_ROOT_HOPS: usize = 16;
 
         let (name, suffix) = check_dependency_syntax(path, allow_whole)?;
         if !self.dependencies.contains(name) {
             return Err(invalid("unverified symlink dependency"));
+        }
+        if let Some(deferred) = self.deferred {
+            let mut deferred = deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if !deferred.contains(path) {
+                deferred.insert(path.to_owned());
+            }
+            return Ok(());
         }
         let mut local = self.store.join(name);
         let mut tail: Vec<String> = suffix

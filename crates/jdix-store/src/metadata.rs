@@ -46,9 +46,20 @@ fn sha256_hash(value: &str, invalid: &'static str) -> Result<String, &'static st
 }
 
 // Transfers and decoded NARs are hashed into separate temporary files.
-// The larger bound applies only to the signed, uncompressed size.
-pub(crate) const MAX_FILE_SIZE: u64 = 1 << 30;
 pub(crate) const MAX_NAR_SIZE: u64 = 4 << 30;
+/// A transfer of this size is allowed for every NAR, however small.
+const MIN_TRANSFER_LIMIT: u64 = 1 << 30;
+
+/// The limit on the bytes transferred for a NAR of this signed size. FileSize
+/// is unsigned, so only the signed size justifies more than
+/// [MIN_TRANSFER_LIMIT]. Archives that don't compress, such as a pnpm store
+/// that is compressed already, transfer a little more than their NAR; bzip2
+/// adds the most, about 1%.
+pub(crate) fn transfer_limit(nar_size: u64) -> u64 {
+    let nar_size = nar_size.min(MAX_NAR_SIZE);
+    (nar_size + nar_size / 64).max(MIN_TRANSFER_LIMIT)
+}
+
 /// The per-closure limit on transferred bytes and on signed NAR sizes.
 pub(crate) const MAX_CLOSURE_SIZE: u64 = 16 << 30;
 
@@ -130,11 +141,11 @@ impl Client {
         if field("StorePath")? != path {
             return Err("store path mismatch");
         }
-        let size = |key, limit| {
+        let size = |key, limit, refused| {
             let value = field(key)?;
             let size = value.parse::<u64>().map_err(|_| "invalid size")?;
             if !(1..=limit).contains(&size) || size.to_string() != value {
-                return Err("invalid or excessive size");
+                return Err(refused);
             }
             Ok(size)
         };
@@ -142,7 +153,7 @@ impl Client {
             field("NarHash")?,
             "expected a SHA-256 hash in Nix base32 or lowercase hex",
         )?;
-        let nar_size = size("NarSize", MAX_NAR_SIZE)?;
+        let nar_size = size("NarSize", MAX_NAR_SIZE, "invalid or excessive NarSize")?;
         let mut references = Vec::new();
         for name in fields
             .get("References")
@@ -194,7 +205,11 @@ impl Client {
                 field("FileHash")?,
                 "expected a SHA-256 file hash in Nix base32 or lowercase hex",
             )?,
-            file_size: size("FileSize", MAX_FILE_SIZE)?,
+            file_size: size(
+                "FileSize",
+                transfer_limit(nar_size),
+                "invalid or excessive FileSize",
+            )?,
         })
     }
 }
