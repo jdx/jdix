@@ -878,11 +878,16 @@ pub fn track(root: &Path, path: &str) -> Result<()> {
             entry.stat.size = 0;
         }
     }
+    let mode = if root.join(path).is_symlink() {
+        Mode::SYMLINK
+    } else {
+        Mode::FILE
+    };
     index.dangerously_push_entry(
         Stat::default(),
         empty,
         Flags::INTENT_TO_ADD | Flags::EXTENDED,
-        Mode::FILE,
+        mode,
         path.into(),
     );
     index.sort_entries();

@@ -413,6 +413,26 @@ fn the_shim_finds_the_index_of_a_new_lock_file() {
 }
 
 #[test]
+fn the_shim_tracks_a_linked_lock_file_as_git_does() {
+    let project = Project::new("v = dep.v;");
+    assert_success(&project.jdix(&["lock"]));
+    fs::rename(
+        project.dir.join("flake.lock"),
+        project.dir.join("real.lock"),
+    )
+    .unwrap();
+    symlink("real.lock", project.dir.join("flake.lock")).unwrap();
+    let entry = || project.git(&["ls-files", "--stage", "flake.lock"]);
+
+    project.git(&["add", "-N", "flake.lock"]);
+    let expected = entry();
+    assert!(expected.starts_with("120000 "), "{expected}");
+    project.git(&["rm", "-q", "--cached", "flake.lock"]);
+    assert_success(&project.nix(&["flake", "lock"]));
+    assert_eq!(entry(), expected);
+}
+
+#[test]
 fn the_shim_leaves_some_new_lock_files_untracked() {
     let project = Project::new("v = dep.v;");
     let lock = project.dir.join("flake.lock");
