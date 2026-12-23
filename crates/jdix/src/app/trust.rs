@@ -285,7 +285,7 @@ fn not_ignored_by(store: &TrustStore, source: &Path, warns: bool) -> Result<()> 
     for (root, err) in failed {
         match store.refusal(&root) {
             Ok(Some(Answer::Declined)) => declined.push(root),
-            Ok(_) => {}
+            Ok(_) => denied = Some(err.to_string()),
             // As in a container whose home is another account's.
             Err(trust::Error::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::PermissionDenied =>
@@ -301,13 +301,20 @@ fn not_ignored_by(store: &TrustStore, source: &Path, warns: bool) -> Result<()> 
     if let Some(err) = unknown {
         return Err(err);
     }
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Some(why) = denied.filter(|_| warns)
-        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
-        super::warn(&why);
+    if let Some(why) = denied.filter(|_| warns) {
+        warn_once(&why);
     }
     Ok(())
+}
+
+/// Warn, unless this process has said the same before.
+pub(super) fn warn_once(why: &str) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|err| err.into_inner());
+    if !said.iter().any(|text| text == why) {
+        super::warn(why);
+        said.push(why.to_owned());
+    }
 }
 
 /// Whose the project is, if not the user's: a clause for a question or refusal.

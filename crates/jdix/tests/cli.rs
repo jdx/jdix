@@ -3562,6 +3562,11 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
 /// kind Bash records, and `hook` as its `shellHook`.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
+    keep_dev_shell_of(fx, dev_shell_variables(hook));
+}
+
+#[cfg(target_os = "linux")]
+fn dev_shell_variables(hook: Option<&str>) -> serde_json::Value {
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     let mut variables = serde_json::json!({
         "PATH": exported("/s/bin"),
@@ -3579,7 +3584,7 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
     if let Some(hook) = hook {
         variables["shellHook"] = exported(hook);
     }
-    keep_dev_shell_of(fx, variables);
+    variables
 }
 
 /// [keep_dev_shell] with exactly these variables.

@@ -17,6 +17,20 @@ fn project() -> Fixture {
     fx
 }
 
+/// [project] with a Bash of its own, which leaves a file when it starts.
+fn project_with_bash() -> Fixture {
+    let fx = Fixture::cached();
+    let bash = fx.base.join("project-bash");
+    let ran = fx.base.join("bash-ran");
+    let script = format!("#!/bin/sh\n: > '{}'\nexec bash \"$@\"\n", ran.display());
+    fs::write(&bash, script).unwrap();
+    mode(&bash, 0o755);
+    let mut variables = crate::dev_shell_variables(Some(HOOK));
+    variables["BASH"] = serde_json::json!({ "type": "var", "value": bash });
+    crate::keep_dev_shell_of(&fx, variables);
+    fx
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     /// Runs the hook.
@@ -33,7 +47,7 @@ enum Kind {
 }
 use Kind::*;
 
-const COMMANDS: [(Kind, &str); 13] = [
+const COMMANDS: [(Kind, &str); 15] = [
     (Host, "dev -- /usr/bin/env"),
     (Host, "x --hook -- /usr/bin/env"),
     (Host, "env --hook"),
@@ -41,6 +55,8 @@ const COMMANDS: [(Kind, &str); 13] = [
     (Command, "x -- /usr/bin/env"),
     (Env, "env"),
     (Env, "env --json"),
+    (Env, "env --zsh"),
+    (Env, "env --fish"),
     (Run, "run .#hello"),
     (Run, "x .#hello -- hello"),
     (Build, "build .#hello"),
@@ -182,6 +198,15 @@ fn expected(answer: Option<Answer>, place: Place, kind: Kind) -> (Did, Says, boo
     }
 }
 
+/// Whether the output defines the functions of the shell and names its Bash. A
+/// project that is or may be ignored gets neither into the shell that reads it.
+fn expected_functions(answer: Option<Answer>, args: &str) -> bool {
+    matches!(
+        args,
+        "env" | "env --json" | "nix print-dev-env" | "env --hook"
+    ) && (answer != Some(Answer::Declined) || args == "nix print-dev-env")
+}
+
 /// The same for a record that may have been an ignore: nothing trusts the project
 /// unasked, and nobody is asked.
 fn expected_damaged(kind: Kind) -> (Did, Says, bool, bool) {
@@ -203,14 +228,29 @@ fn every_command_in_every_place_with_every_answer() {
         Some(Answer::Trusted),
         // Of a record that is damaged then.
         Some(Answer::Declined),
+        Some(Answer::Trusted),
     ];
     super::in_parallel(answers.len(), |i| {
         let answer = answers[i];
-        let fx = project();
+        let fx = project_with_bash();
+        let marker = fx.base.join("bash-ran");
         let store = store(&fx);
         let root = fx.flake.display();
-        let damaged = i == 4;
-        let file = refusal_file(&store, &fx.flake);
+        let damaged = i >= 4;
+        // A project's record that can't be read at all.
+        let unreadable = i == 5;
+        let (file, why) = match unreadable {
+            true => {
+                let file = store.project_file(&fx.flake).unwrap();
+                let why = format!("invalid trust file {}", file.display());
+                (file, why)
+            }
+            false => {
+                let file = refusal_file(&store, &fx.flake);
+                let why = format!("the trust record {} can't be understood", file.display());
+                (file, why)
+            }
+        };
         for place in PLACES {
             for (kind, args) in COMMANDS {
                 let _ = fs::remove_dir_all(store.dir());
@@ -220,8 +260,16 @@ fn every_command_in_every_place_with_every_answer() {
                 if damaged {
                     fs::write(&file, "{").unwrap();
                 }
+                let _ = fs::remove_file(&marker);
                 let case = format!("{answer:?} {damaged} {place:?} jdix {args}");
                 let (did, says, asks, records) = match damaged {
+                    true if unreadable && matches!(kind, Command | Env) => {
+                        (Did::Refused, Says::Damaged, false, false)
+                    }
+                    // Where it would trust the project.
+                    true if unreadable && kind == Build && place == Typed => {
+                        (Did::Whole, Says::Damaged, false, false)
+                    }
                     true => expected_damaged(kind),
                     false => expected(answer, place, kind),
                 };
@@ -237,6 +285,14 @@ fn every_command_in_every_place_with_every_answer() {
                     Build => {}
                     _ => assert_eq!(text.contains(CODE), whole, "{case}: {text}"),
                 }
+                let functions = !refused && expected_functions(answer, args);
+                for part in ["echo captured", "/project-bash"] {
+                    assert_eq!(text.contains(part), functions, "{case}: {part}: {text}");
+                }
+                // Its own Bash starts only with all of its variables.
+                let starts = whole && args.contains(" -- /usr")
+                    || !refused && args.starts_with("nix develop");
+                assert_eq!(marker.exists(), starts, "{case}");
                 if matches!(kind, Host | Shim) && !refused {
                     assert!(text.contains("hook-ran"), "{case}: {text}");
                 } else if matches!(kind, NoHook | Command) {
@@ -256,10 +312,7 @@ fn every_command_in_every_place_with_every_answer() {
                     ),
                     (Says::How, format!("{root} is not trusted.")),
                     (Says::Ignored, format!("{root} is ignored: you chose")),
-                    (
-                        Says::Damaged,
-                        format!("the trust record {} can't be understood", file.display()),
-                    ),
+                    (Says::Damaged, why.clone()),
                 ];
                 for (which, text) in texts {
                     let times = usize::from(which == says);
@@ -267,10 +320,13 @@ fn every_command_in_every_place_with_every_answer() {
                 }
                 let after = match records {
                     true => Some(Answer::Trusted),
+                    false if unreadable => None,
                     false if damaged => Some(Answer::Revoked),
                     false => answer,
                 };
-                assert_eq!(store.answer(&fx.flake).unwrap(), after, "{case}");
+                let found = store.answer(&fx.flake);
+                assert_eq!(found.is_err(), unreadable, "{case}");
+                assert_eq!(found.ok().flatten(), after, "{case}");
             }
         }
     });

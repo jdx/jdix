@@ -341,15 +341,17 @@ fn typed(ctx: &Context, source: &Source<'_>) {
     if who.typed.is_none() || strict::undecided(ctx) {
         return;
     }
-    let trusted = trust::store().and_then(|store| {
-        let (verdict, standing) = decide(&store, source, who, false)?;
-        match verdict {
-            Verdict::Record(command) => record_typed(&store, source, &standing, command),
-            _ => Ok(()),
+    let decided = trust::store()
+        .and_then(|store| decide(&store, source, who, false).map(|decided| (store, decided)));
+    match decided {
+        Ok((store, (Verdict::Record(command), standing))) => {
+            if let Err(err) = record_typed(&store, source, &standing, command) {
+                warn(&format!("could not trust {}: {err}", shown(source.root)));
+            }
         }
-    });
-    if let Err(err) = trusted {
-        warn(&format!("could not trust {}: {err}", shown(source.root)));
+        Ok(_) => {}
+        // [still] can say the same.
+        Err(err) => trust::warn_once(&err.to_string()),
     }
 }
 
@@ -536,8 +538,10 @@ fn variables_in(
             Some(format!("{root} is not trusted. {trusted} {command}"))
         }
     };
-    // Nothing that starts here may be the project's.
-    if vars == Vars::Command || matches!(verdict, Verdict::Ignored(_)) {
+    // Nothing that starts here may be the project's. A record that isn't
+    // understood may have been an ignore.
+    let lasting = matches!(verdict, Verdict::Ignored(_) | Verdict::Unclear(_));
+    if vars == Vars::Command || lasting {
         strict::without_bash(&mut data);
     }
     *captured = data;
