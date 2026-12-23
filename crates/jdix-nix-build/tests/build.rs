@@ -274,6 +274,8 @@ fn rejects_unsupported_derivations_during_planning() {
         ("/env/__structuredAttrs", json!("1")),
         ("/env/__unknown", json!("1")),
         ("/env/__combined", json!("1")),
+        ("/env/__CRANE_HOST_CC", json!("cc")),
+        ("/env/__EGL_VENDOR_LIBRARY", json!("/share")),
         ("/env/requiredSystemFeatures", json!("recursive-nix")),
         ("/env/DEP", json!(format!("/nix/store/{TOOL}-unknown"))),
         ("/args/1", json!("/nix/store/not-bound")),
@@ -330,6 +332,32 @@ fn accepts_attributes_only_nixpkgs_builders_read() {
         env["__formatsOf"] = json!(format);
         f.plan().unwrap();
     }
+}
+
+#[test]
+fn passes_on_plain_attributes_that_start_with_two_underscores() {
+    // As a Nix 2.36 probe showed for each: the builder gets the variable.
+    let names = [
+        "__EGL_VENDOR_LIBRARY_DIRS",
+        "__CRANE_EXPORT_CARGO_BUILD_TARGET",
+        "__CRANE_EXPORT_CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
+        "__structuredArgs",
+        "__structuredAttres",
+        "__darwinAlowLocalNetworking",
+    ];
+    let script: String = names
+        .iter()
+        .map(|name| format!(r#"echo "{name}=${name}" >> "$out"; "#))
+        .collect();
+    let mut f = Fixture::new(&script);
+    let mut expected = String::new();
+    for name in names {
+        let value = format!("value of {name}");
+        expected += &format!("{name}={value}\n");
+        f.json["derivations"][DRV]["env"][name] = json!(value);
+    }
+    let built = f.plan().unwrap().execute_trusted().unwrap();
+    assert_eq!(fs::read_to_string(built.path).unwrap(), expected);
 }
 
 #[test]
