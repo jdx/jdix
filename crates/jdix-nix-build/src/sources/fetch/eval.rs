@@ -1,7 +1,7 @@
 //! Evaluate using a single verified index for each distinct input.
 use super::FetchedSources;
 use crate::{BuildError, Installable, ResolvedInstallable};
-use jdix_nix_eval::verified::{self, FlakeClosure, SourceOptions};
+use jdix_nix_eval::verified::{self, AvailableInputs, FlakeClosure, SourceOptions};
 use jdix_store::source::LargeSource;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -79,24 +79,20 @@ impl FetchedSources {
         self.resolve_installable_at(&root, "", system, installable, SourceOptions::default())
     }
 
-    pub(crate) fn resolve_installable_at<'a>(
-        &'a self,
+    pub(crate) fn resolve_installable_at(
+        &self,
         root: &LargeSource<'_>,
         root_dir: &str,
         system: &str,
         installable: Installable<'_>,
-        options: SourceOptions<'a>,
+        options: SourceOptions<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        let options = SourceOptions {
-            unavailable: Some(&self.unavailable),
-            ..options
-        };
         self.with_sources(|sources| {
-            verified::resolve_installable_at_with_sources(
+            verified::resolve_installable_with_available(
                 &self.lock,
                 root,
                 root_dir,
-                sources,
+                AvailableInputs::new(sources, &self.unavailable),
                 system,
                 installable,
                 options,
@@ -105,21 +101,23 @@ impl FetchedSources {
         })
     }
 
-    pub(crate) fn evaluate_attribute_at<'a>(
-        &'a self,
+    pub(crate) fn evaluate_attribute_at(
+        &self,
         root: &LargeSource<'_>,
         root_dir: &str,
         system: &str,
         request: verified::AttributeRequest<'_>,
-        options: SourceOptions<'a>,
+        options: SourceOptions<'_>,
     ) -> Result<verified::EvaluatedAttribute, BuildError> {
-        let options = SourceOptions {
-            unavailable: Some(&self.unavailable),
-            ..options
-        };
         self.with_sources(|sources| {
-            verified::evaluate_attribute(
-                &self.lock, root, root_dir, sources, system, request, options,
+            verified::evaluate_attribute_with_available(
+                &self.lock,
+                root,
+                root_dir,
+                AvailableInputs::new(sources, &self.unavailable),
+                system,
+                request,
+                options,
             )
             .map_err(BuildError::Eval)
         })

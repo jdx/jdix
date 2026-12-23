@@ -6,7 +6,7 @@ use crate::{
 };
 use jdix_nix_eval::Error;
 use jdix_nix_eval::locked_inputs::FetchPin;
-use jdix_nix_eval::verified::{self, SourceOptions};
+use jdix_nix_eval::verified::{self, AvailableInputs, SourceOptions};
 use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -93,16 +93,15 @@ impl FetchedSources {
                 git,
                 send,
                 |held| {
-                    verified::resolve_installable_at_with_sources(
+                    verified::resolve_installable_with_available(
                         &self.lock,
                         root,
                         "",
-                        sources,
+                        AvailableInputs::new(sources, self.unavailable()),
                         system,
                         installable,
                         SourceOptions {
                             fetch_trees: held.trees,
-                            unavailable: Some(self.unavailable()),
                             ..Default::default()
                         },
                     )

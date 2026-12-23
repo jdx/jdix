@@ -16,14 +16,17 @@ mod import;
 mod plan;
 mod references;
 mod relative;
-pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
+pub use attribute::{
+    Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute,
+    evaluate_attribute_with_available,
+};
 pub(crate) use fetch_tree::TreePin;
-pub use fetch_tree::{FetchTree, SourceOptions};
+pub use fetch_tree::{AvailableInputs, FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput, OutputRealizer};
 pub(crate) use import::{Realize, on_worker_realizing};
 pub(crate) use plan::producer;
-pub use plan::{EvaluationStep, plan_installable_at};
+pub use plan::{EvaluationStep, plan_installable_at, plan_installable_with_available};
 pub(crate) use references::References;
 
 pub use crate::archive::ClosureProfile;
@@ -536,6 +539,22 @@ pub fn resolve_installable_at_with_sources(
     installable: Installable<'_>,
     options: SourceOptions<'_>,
 ) -> Result<ResolvedInstallable> {
+    let none = BTreeMap::new();
+    let inputs = AvailableInputs::new(inputs, &none);
+    resolve_installable_with_available(lock, root, root_dir, inputs, system, installable, options)
+}
+
+/// Like [resolve_installable_at_with_sources], but go on without the inputs
+/// that [AvailableInputs::unavailable] names unless evaluation needs one.
+pub fn resolve_installable_with_available(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: AvailableInputs<'_>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<ResolvedInstallable> {
     match evaluate_at::<false>(lock, root, root_dir, inputs, system, installable, options)? {
         EvaluationStep::Resolved(found) => Ok(found),
         EvaluationStep::NeedsOutput { reason, .. } => Err(reason),
@@ -546,7 +565,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     lock: &str,
     root: &LargeSource<'_>,
     root_dir: &str,
-    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    inputs: AvailableInputs<'_>,
     system: &str,
     installable: Installable<'_>,
     options: SourceOptions<'_>,
@@ -606,7 +625,7 @@ fn run_locked(
     lock: &str,
     root: &LargeSource<'_>,
     root_dir: &str,
-    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    inputs: AvailableInputs<'_>,
     system: &str,
     job: Job<'_>,
     options: SourceOptions<'_>,
@@ -637,8 +656,10 @@ fn run_locked(
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
-    let none = BTreeMap::new();
-    let unavailable = options.unavailable.unwrap_or(&none);
+    let AvailableInputs {
+        sources: inputs,
+        unavailable,
+    } = inputs;
     let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
     let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
     let kept = locked_inputs::kept_hashes(lock, withheld.keys()).map_err(invalid)?;

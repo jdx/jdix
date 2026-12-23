@@ -8,7 +8,7 @@ pub(crate) fn invalid(reason: &'static str) -> io::Error {
 
 // Tell a source over a size or entry limit from a malformed one.
 pub(crate) fn too_large(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::FileTooLarge, reason)
+    crate::source::LimitExceeded::new(reason).into()
 }
 
 // The installer's link policy also applies when evaluation copies part

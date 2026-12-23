@@ -1,4 +1,5 @@
 //! What all inputs of one lock may use together.
+use super::failure::Failure;
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, TarballLimits};
 
@@ -59,11 +60,11 @@ impl Budget {
 }
 
 /// Refuse to request an input if no archive could be within its limits.
-pub(super) fn check_room(limits: TarballLimits, label: &str) -> Result<(), BuildError> {
+pub(super) fn check_room(limits: TarballLimits, label: &str) -> Result<(), Failure> {
     if limits.nar_bytes < MIN_NAR || limits.entries == 0 {
-        return Err(BuildError::SourceLimit(format!(
+        return Err(Failure::limit(BuildError::Invalid(format!(
             "source node {label:?}: not requested, because other inputs used up the limits that all inputs share"
-        )));
+        ))));
     }
     Ok(())
 }

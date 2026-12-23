@@ -212,17 +212,10 @@ fn refuses_metadata_for_anything_but_the_requested_tree() {
         })
     ));
 
-    // An oversized narinfo is refused before its signature is looked at, and is
-    // not mistaken for a signed tree that is too large.
+    // An oversized narinfo is refused before its signature is looked at.
     let padded = Cache::new(&nar).info() + &"Padding: x\n".repeat(6000);
     let err = client().open_source_nar(sha256(&nar), u64::MAX, |_| Ok(io::Cursor::new(&padded)));
-    assert!(matches!(
-        err.err(),
-        Some(Error::Metadata {
-            reason: "narinfo exceeds the size limit",
-            ..
-        })
-    ));
+    assert!(matches!(err.err(), Some(Error::Limit)));
 
     let cache = Cache::new(&nar);
     let err = cache.open(&nar, nar.len() as u64 - 1).unwrap_err();

@@ -18,6 +18,7 @@ mod directory;
 pub use directory::{nar_from_directory, nar_from_directory_with_empty_dirs};
 mod closure;
 mod large;
+mod limit;
 mod tarball;
 pub use closure::{
     ClosureEntry, ClosureFiles, ClosureLocation, ClosureObject, ClosureSize, ClosureVisit,
@@ -25,8 +26,9 @@ pub use closure::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex, SourceReads, SourceTrace};
+pub use limit::LimitExceeded;
 pub use tarball::{
-    Fetchzip, TarballLimits, TarballNar, nar_from_files, nar_from_tarball,
+    Fetchzip, TarballLimits, TarballNar, TarballWork, nar_from_files, nar_from_tarball,
     nar_from_unpinned_tarball, nar_from_zip,
 };
 

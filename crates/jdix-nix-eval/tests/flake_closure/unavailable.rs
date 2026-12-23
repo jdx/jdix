@@ -1,7 +1,8 @@
 //! Locked inputs without a verified archive.
 use super::*;
 use jdix_nix_eval::verified::{
-    FetchedArchive, LockedFetch, LockedFetcher, SourceOptions, resolve_installable_at_with_sources,
+    AvailableInputs, FetchedArchive, LockedFetch, LockedFetcher, SourceOptions,
+    resolve_installable_with_available,
 };
 
 const CHILD: &str = r#"{ outputs = { self }: { name = "child"; }; }"#;
@@ -55,12 +56,10 @@ impl Fixture {
             .iter()
             .map(|label| (label.to_string(), "host is gone".to_string()))
             .collect();
-        let options = SourceOptions {
-            unavailable: Some(&unavailable),
-            ..Default::default()
-        };
+        let options = SourceOptions::default();
+        let inputs = AvailableInputs::new(&inputs, &unavailable);
         let package = Installable::Package("default");
-        resolve_installable_at_with_sources(lock, &root, "", &inputs, SYSTEM, package, options)
+        resolve_installable_with_available(lock, &root, "", inputs, SYSTEM, package, options)
             .map(|found| found.closure)
     }
 }
@@ -713,15 +712,15 @@ fn request(
     let missing = [("parent".to_owned(), "host is gone".to_owned())].into();
     let overridden = ["parent".to_owned()];
     let options = SourceOptions {
-        unavailable: Some(&missing),
         fetcher: Some(&server),
         overridden_inputs: &overridden,
         ..Default::default()
     };
     let package = Installable::Package("default");
     let none = BTreeMap::new();
+    let inputs = AvailableInputs::new(&none, &missing);
     let found =
-        resolve_installable_at_with_sources(&lock, &root, "", &none, SYSTEM, package, options)
+        resolve_installable_with_available(&lock, &root, "", inputs, SYSTEM, package, options)
             .map(|found| found.closure);
     (found, server.calls.into_inner().unwrap())
 }

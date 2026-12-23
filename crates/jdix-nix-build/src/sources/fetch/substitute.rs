@@ -1,10 +1,10 @@
 //! Fill the source cache with locked nixpkgs store paths from a binary cache.
-use super::{Budget, Work, check_room};
+use super::{Budget, Failure, Work, check_room};
 use super::{FetchedSources, MAX_ENTRIES, MAX_NAR_BYTES, Received, SourceCache};
 use super::{authenticated_pins, cache};
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::Location;
-use jdix_store::source::ReadNarError;
+use jdix_store::source::{LimitExceeded, ReadNarError};
 use jdix_store::{Client, derivation::FixedHash};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,10 +137,16 @@ pub(super) fn substitute<R: Read>(
     let received = Cell::new(0);
     // And what they decompressed to.
     let unpacked = Cell::new(0);
+    // Whether a transfer broke off, to tell it from an archive that is
+    // damaged. The decoders report damage with various error kinds.
+    let broken = Cell::new(false);
     let mut fetch = |key: &str| {
-        fetch(key).map(|inner| Received {
-            inner,
-            bytes: &received,
+        fetch(key).map(|inner| Transfer {
+            inner: Received {
+                inner,
+                bytes: &received,
+            },
+            broken: &broken,
         })
     };
     for (nar_hash, labels) in missing {
@@ -155,9 +161,21 @@ pub(super) fn substitute<R: Read>(
         let limits = budget.limits(labels.len());
         received.set(0);
         unpacked.set(0);
+        broken.set(false);
         let opened = check_room(limits, label).and_then(|()| {
             let max = limits.nar_bytes as u64;
-            Ok(client.open_source_nar(digest, max, &mut fetch)?)
+            client
+                .open_source_nar(digest, max, &mut fetch)
+                .map_err(|err| match err {
+                    // Nothing signed says that the tree is too large: the
+                    // narinfo itself is, and nothing else was requested.
+                    jdix_store::Error::Limit
+                        if set_aside && received.get() as u64 > jdix_store::MAX_NARINFO_SIZE =>
+                    {
+                        invalid(&"narinfo exceeds the size limit").into()
+                    }
+                    err => BuildError::from(err).into(),
+                })
         });
         let found = match opened {
             Ok(Some(inner)) => limits
@@ -171,44 +189,46 @@ pub(super) fn substitute<R: Read>(
                 .map_err(|err| match err {
                     // The archive has the wrong length or cannot be decompressed.
                     ReadNarError::Read(source) if source.kind() == io::ErrorKind::InvalidData => {
-                        invalid(&source)
+                        invalid(&source).into()
+                    }
+                    ReadNarError::Read(source) if set_aside && !broken.get() => {
+                        invalid(&source).into()
                     }
                     ReadNarError::Read(source) => BuildError::Fetch {
                         url: format!("source node {label:?}"),
                         source,
-                    },
-                    ReadNarError::Invalid(err) if err.kind() == io::ErrorKind::FileTooLarge => {
-                        BuildError::SourceLimit(format!("substituted source node {label:?}: {err}"))
                     }
-                    ReadNarError::Invalid(err) => invalid(&err),
+                    .into(),
+                    ReadNarError::Invalid(err) if LimitExceeded::is_in(&err) => {
+                        Failure::limit(invalid(&err))
+                    }
+                    ReadNarError::Invalid(err) => invalid(&err).into(),
                 }),
-            Ok(None) => Err(BuildError::Unsupported(format!(
+            Ok(None) => Err(Failure::from(BuildError::Unsupported(format!(
                 "source node {label:?}: locked store path is not in the binary cache"
-            ))),
+            )))),
             Err(err) => Err(err),
         };
         let archive = match found {
             Ok(archive) => archive,
-            Err(err) if set_aside && cannot_be_had(&err) => {
+            Err(err) => {
+                let reason = match missing_reason(&err, label) {
+                    Some(reason) if set_aside => reason,
+                    _ => return Err(err.into()),
+                };
                 // As for a download. The signed size of a tree over the
                 // limit is known before its transfer.
-                let mut work = match &err {
-                    BuildError::SourceLimit(_) => Work::all(limits),
-                    _ => Work::default(),
+                let mut work = if err.is_limit() {
+                    Work::all(limits)
+                } else {
+                    Work::default()
                 };
                 work.bytes = work.bytes.max(received.get()).max(unpacked.get());
                 budget.waste(work);
                 // A path that was never requested has no response to blame.
                 let over_limit = received.get() > 0
-                    && matches!(
-                        err,
-                        BuildError::SourceLimit(_) | BuildError::Cache(jdix_store::Error::Limit)
-                    );
-                let reason = match err {
-                    BuildError::Unsupported(reason) => reason,
-                    BuildError::Cache(err) => format!("source node {label:?}: {err}"),
-                    err => err.to_string(),
-                };
+                    && (err.is_limit()
+                        || matches!(err.error(), BuildError::Cache(jdix_store::Error::Limit)));
                 for label in labels {
                     if over_limit {
                         unavailable.over_limit.insert(label.to_owned());
@@ -217,7 +237,6 @@ pub(super) fn substitute<R: Read>(
                 }
                 continue;
             }
-            Err(err) => return Err(err),
         };
         budget.keep(&archive, archive.entries(), labels.len());
         cache.store(nar_hash, &archive.nar()?)?;
@@ -226,13 +245,34 @@ pub(super) fn substitute<R: Read>(
     Ok((stored, unavailable))
 }
 
-// Whether a path is only missing. Any other error says that something is wrong.
-fn cannot_be_had(err: &BuildError) -> bool {
-    match err {
-        BuildError::Unsupported(_) | BuildError::SourceLimit(_) => true,
-        BuildError::Cache(jdix_store::Error::Limit) => true,
-        BuildError::Cache(jdix_store::Error::Fetch { source, .. })
-        | BuildError::Fetch { source, .. } => source.kind() != io::ErrorKind::InvalidData,
-        _ => false,
+// Why a path is only missing. `None` if something is wrong instead.
+fn missing_reason(err: &Failure, label: &str) -> Option<String> {
+    let broke_off = |source: &io::Error| source.kind() != io::ErrorKind::InvalidData;
+    match err.error() {
+        BuildError::Fetch { source, .. } if !broke_off(source) => None,
+        BuildError::Cache(cache) => match cache {
+            jdix_store::Error::Limit => Some(format!("source node {label:?}: {cache}")),
+            jdix_store::Error::Fetch { source, .. } if broke_off(source) => {
+                Some(format!("source node {label:?}: {cache}"))
+            }
+            _ => None,
+        },
+        _ => err.reason(),
+    }
+}
+
+// Notes a failed read.
+struct Transfer<'a, R> {
+    inner: R,
+    broken: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for Transfer<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        if let Err(err) = &result {
+            self.broken.set(err.kind() != io::ErrorKind::Interrupted);
+        }
+        result
     }
 }

@@ -830,7 +830,6 @@ fn in_input(path: &[String], err: BuildError) -> BuildError {
     match err {
         BuildError::Invalid(message) => BuildError::Invalid(context(message)),
         BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),
-        BuildError::SourceLimit(message) => BuildError::SourceLimit(context(message)),
         other => other,
     }
 }

@@ -1,7 +1,7 @@
 use crate::BuildError;
 use jdix_core::progress::Task;
 use jdix_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
-use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tarball};
+use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, TarballWork};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -39,6 +39,7 @@ mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod declarations;
 mod eval;
+mod failure;
 mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lock;
@@ -47,6 +48,7 @@ mod notice;
 mod substitute;
 use budget::{Budget, Work, check_room};
 pub use cache::SourceCache;
+use failure::Failure;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -392,7 +394,7 @@ impl FetchedSources {
                         .pin_file(b"", nar_hash)
                         .map(|pinned| (pinned, 1))
                         .map_err(|err| {
-                            archive_error(err.kind(), format!("source node {:?}: {err}", shared[0]))
+                            Failure::archive(&err, format!("source node {:?}: {err}", shared[0]))
                         }),
                     Location::Git {
                         url,
@@ -407,7 +409,8 @@ impl FetchedSources {
                                 Err(BuildError::Unsupported(format!(
                                     "source node {:?}: git+file submodules are unsupported",
                                     shared[0]
-                                )))
+                                ))
+                                .into())
                             } else {
                                 read_local_git(
                                     path,
@@ -447,36 +450,28 @@ impl FetchedSources {
                         None => Err(BuildError::Unsupported(format!(
                             "source node {:?}: verified source missing from cache",
                             shared[0]
-                        ))),
+                        ))
+                        .into()),
                     },
                 }
             };
             let input = match found {
                 Ok(input) => input,
                 Err(err) => {
-                    let reason = match &err {
-                        BuildError::Fetch { .. } => err.to_string(),
-                        BuildError::Unsupported(reason) | BuildError::SourceLimit(reason) => {
-                            reason.clone()
-                        }
-                        _ => return Err(err),
+                    let reason = match err.reason() {
+                        Some(reason) if accept.unavailable => reason,
+                        _ => return Err(err.into()),
                     };
-                    if !accept.unavailable {
-                        return Err(err);
-                    }
                     // Which limit an input is over is not known, so charge all
                     // that it was allowed.
-                    if matches!(err, BuildError::SourceLimit(_)) {
+                    if err.is_limit() {
                         work = Work::all(allowance(limits, file));
                     }
                     work.bytes = work.bytes.max(received.get());
                     budget.waste(work);
                     // An unsupported Git feature is not a bad response.
-                    let bad = match &err {
-                        BuildError::SourceLimit(_) => true,
-                        BuildError::Unsupported(_) => !matches!(pin.location, Location::Git { .. }),
-                        _ => false,
-                    };
+                    let bad = err.is_limit()
+                        || (err.is_unsupported() && !matches!(pin.location, Location::Git { .. }));
                     if bad && answered.get() {
                         unusable.extend(shared.iter().map(|label| (*label).to_owned()));
                     }
@@ -729,15 +724,6 @@ fn lock_error(err: locked_inputs::Error) -> BuildError {
     }
 }
 
-// Classify a failure to decode a fetched archive.
-fn archive_error(kind: io::ErrorKind, message: String) -> BuildError {
-    match kind {
-        io::ErrorKind::Unsupported => BuildError::Unsupported(message),
-        io::ErrorKind::FileTooLarge => BuildError::SourceLimit(message),
-        _ => BuildError::Invalid(message),
-    }
-}
-
 // Read one retained archive into memory and close its file.
 fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
     let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
@@ -865,7 +851,7 @@ fn download<R: Read>(
     label: &str,
     file: bool,
     work: &mut Work,
-) -> Result<(PinnedArchive, usize), BuildError> {
+) -> Result<(PinnedArchive, usize), Failure> {
     // One transfer serves every label sharing the pin. A compressed
     // archive can exceed its NAR through headers, padding and
     // incompressible content, so allow a quarter more plus 1 MiB.
@@ -888,25 +874,26 @@ fn download<R: Read>(
         source,
     })?;
     if archive.len() > max_transfer {
-        return Err(BuildError::SourceLimit(format!(
+        return Err(Failure::limit(BuildError::Invalid(format!(
             "source node {:?}: download exceeds the remaining budget",
             label
-        )));
+        ))));
     }
     if file {
         let pinned = limits
             .pin_file(&archive, nar_hash)
-            .map_err(|err| archive_error(err.kind(), format!("source node {label:?}: {err}")))?;
+            .map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
         return Ok((pinned, 1));
     }
-    let unpacked = nar_from_tarball(&archive, nar_hash, limits).map_err(|err| {
-        // An xz file can use something unsupported after any amount of data.
-        // Other formats are refused before they are decoded.
-        if archive.starts_with(b"\xfd7zXZ\0") {
-            *work = Work::all(limits);
-        }
-        archive_error(err.kind(), format!("source node {label:?}: {err}"))
-    })?;
+    // An xz file can use something unsupported after any amount of data.
+    let mut unpacked = TarballWork::default();
+    let result = limits.unpack_tarball(&archive, nar_hash, &mut unpacked);
+    *work = Work {
+        bytes: unpacked.bytes.min(limits.nar_bytes),
+        entries: unpacked.entries.min(limits.entries),
+    };
+    let unpacked =
+        result.map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
     let entries = unpacked.archive.entries();
     Ok((unpacked.archive, entries))
 }
@@ -983,7 +970,7 @@ fn read_local_git(
     nar_hash: &str,
     limits: TarballLimits,
     label: &str,
-) -> Result<(PinnedArchive, usize), BuildError> {
+) -> Result<(PinnedArchive, usize), Failure> {
     let commit = git::local::read(
         std::path::Path::new(path),
         git::local::Selector::Rev(rev),
@@ -995,7 +982,8 @@ fn read_local_git(
         return Err(BuildError::Invalid(format!(
             "source node {label:?}: NAR hash mismatch: expected {nar_hash}, got {}",
             commit.nar_hash
-        )));
+        ))
+        .into());
     }
     if let Some(locked) = last_modified
         && commit.last_modified != locked
@@ -1003,7 +991,8 @@ fn read_local_git(
         return Err(BuildError::Invalid(format!(
             "source node {label:?}: lastModified mismatch: locked {locked}, commit has {}",
             commit.last_modified
-        )));
+        ))
+        .into());
     }
     if let Some(locked) = rev_count {
         match commit.rev_count {
@@ -1011,12 +1000,13 @@ fn read_local_git(
             Some(count) => {
                 return Err(BuildError::Invalid(format!(
                     "source node {label:?}: revCount mismatch: locked {locked}, history has {count}"
-                )));
+                ))
+                .into());
             }
             None => {
                 return Err(BuildError::Invalid(format!(
                     "source node {label:?}: revCount mismatch: locked {locked}, repository is shallow"
-                )));
+                )).into());
             }
         }
     }
@@ -1033,10 +1023,11 @@ fn read_local_git(
     _nar_hash: &str,
     _limits: TarballLimits,
     label: &str,
-) -> Result<(PinnedArchive, usize), BuildError> {
+) -> Result<(PinnedArchive, usize), Failure> {
     Err(BuildError::Unsupported(format!(
         "source node {label:?}: git+file inputs are not supported on this platform"
-    )))
+    ))
+    .into())
 }
 
 #[cfg(test)]

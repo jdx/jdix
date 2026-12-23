@@ -169,7 +169,7 @@ pub fn fetch_pins(lock: &str) -> Result<BTreeMap<String, FetchPin>, Error> {
 pub struct AvailablePins {
     pub pins: BTreeMap<String, FetchPin>,
     /// Why each other node is unavailable. The labels and messages suit
-    /// [SourceOptions::unavailable](crate::verified::SourceOptions::unavailable).
+    /// [AvailableInputs::unavailable](crate::verified::AvailableInputs::unavailable).
     pub unavailable: BTreeMap<String, Error>,
 }
 

@@ -80,7 +80,7 @@ fn attribute(
         ));
     };
     let session = ctx.session()?;
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let mut request = AttributeRequest::new(Attribute::Fragment(&attr));
     request.apply = cmd.apply.as_deref();

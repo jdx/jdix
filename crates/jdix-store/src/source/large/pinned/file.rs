@@ -4,7 +4,9 @@
 //! those digests, so a file changed after verification fails closed.
 use super::{Data, PinnedArchive, ReadNarError};
 use crate::nar::{invalid, too_large};
-use crate::source::{LargeSource, Positioned, RootPolicy, Scan, TarballLimits, VerifiedSource};
+use crate::source::{
+    LargeSource, LimitExceeded, Positioned, RootPolicy, Scan, TarballLimits, VerifiedSource,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
@@ -183,11 +185,7 @@ impl TarballLimits {
             // evaluation applies the stricter link limit.
             let scan = match Scan::decode(&mut input, max, RootPolicy::Directory, true) {
                 // Report too many entries only for the pinned archive.
-                Err(limit)
-                    if limit.kind() == io::ErrorKind::FileTooLarge
-                        && !input.failed
-                        && !input.oversized =>
-                {
+                Err(limit) if LimitExceeded::is_in(&limit) && !input.failed && !input.oversized => {
                     input.drain().map(|()| Err(limit))
                 }
                 scan => scan.map(Ok),

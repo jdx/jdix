@@ -134,8 +134,50 @@ impl Session {
     }
 
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
+    /// Fails if one of them cannot be had.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
         let mut send = self.sender();
+        let flake = self.snapshot(flake, &mut send)?;
+        flake
+            .snapshot
+            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
+                self.substitute(key)
+            })?;
+        let inputs = flake
+            .snapshot
+            .fetch_with(&self.cache, |request| send(request))?;
+        Ok((flake, inputs))
+    }
+
+    /// Like [Self::open], but only record an input that cannot be had.
+    /// Evaluation fails once it needs that input.
+    pub fn open_available(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
+        let mut send = self.sender();
+        let flake = self.snapshot(flake, &mut send)?;
+        let missing =
+            flake
+                .snapshot
+                .substitute_available(&self.cache, &self.client.borrow(), |key| {
+                    self.substitute(key)
+                })?;
+        let mut inputs = flake
+            .snapshot
+            .fetch_available(&self.cache, |request| send(request))?;
+        inputs.explain(missing);
+        let warned = inputs.warnings();
+        for (input, reason) in inputs.unavailable() {
+            // Reported once evaluation has shown whether it is needed.
+            if warned.contains_key(input.as_str()) {
+                continue;
+            }
+            self.report
+                .debug(&format!("flake input '{input}' is unavailable: {reason}"));
+        }
+        Ok((flake, inputs))
+    }
+
+    // The flake with its settings and input overrides applied.
+    fn snapshot(&self, flake: &FlakeRef, send: &mut Send) -> Result<Flake> {
         let mut flake =
             source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
                 send(request)
@@ -169,26 +211,7 @@ impl Session {
                 .snapshot
                 .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
         }
-        let missing =
-            flake
-                .snapshot
-                .substitute_available(&self.cache, &self.client.borrow(), |key| {
-                    self.substitute(key)
-                })?;
-        let mut inputs = flake
-            .snapshot
-            .fetch_available(&self.cache, |request| send(request))?;
-        inputs.explain(missing);
-        let warned = inputs.warnings();
-        for (input, reason) in inputs.unavailable() {
-            // Reported once evaluation has shown whether it is needed.
-            if warned.contains_key(input.as_str()) {
-                continue;
-            }
-            self.report
-                .debug(&format!("flake input '{input}' is unavailable: {reason}"));
-        }
-        Ok((flake, inputs))
+        Ok(flake)
     }
 
     /// Use the trusted cache settings of a flake for this command.
@@ -1409,28 +1432,12 @@ mod tests {
         assert_eq!(short_name("plain"), "plain");
     }
 
-    #[test]
-    fn opening_and_resolving_a_flake_is_reported() {
-        use jdix_core::progress::{Outcome, Recorder, outcomes};
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let flake = base.join("flake");
-        fs::create_dir(&flake).unwrap();
-        fs::write(
-            flake.join("flake.nix"),
-            format!(
-                r#"{{ outputs = {{ self }}: {{ packages.{} = {{ hello = derivation {{
-                    name = "hello"; system = "{}"; builder = "/bin/sh";
-                }}; }}; }}; }}"#,
-                host_system(),
-                host_system()
-            ),
-        )
-        .unwrap();
+    // A session without network or caches, below `base`.
+    fn offline_session(base: &Path) -> Session {
         let root = base.join("root");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let session = Session::new(
+        Session::new(
             Settings {
                 root,
                 cache_dir: base.join("cache"),
@@ -1449,7 +1456,28 @@ mod tests {
             Box::new(crate::Quiet),
             Box::new(crate::TrustNothing),
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn opening_and_resolving_a_flake_is_reported() {
+        use jdix_core::progress::{Outcome, Recorder, outcomes};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let flake = base.join("flake");
+        fs::create_dir(&flake).unwrap();
+        fs::write(
+            flake.join("flake.nix"),
+            format!(
+                r#"{{ outputs = {{ self }}: {{ packages.{} = {{ hello = derivation {{
+                    name = "hello"; system = "{}"; builder = "/bin/sh";
+                }}; }}; }}; }}"#,
+                host_system(),
+                host_system()
+            ),
+        )
         .unwrap();
+        let session = offline_session(&base);
         let (resolved, events) = Recorder::record(|| {
             let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
             let (flake, inputs) = session.open(&reference).unwrap();
@@ -1464,6 +1492,33 @@ mod tests {
                 ("evaluating hello".to_owned(), Outcome::Done),
             ]
         );
+    }
+
+    #[test]
+    fn only_open_available_goes_on_without_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let flake = base.join("flake");
+        fs::create_dir(&flake).unwrap();
+        fs::write(
+            flake.join("flake.nix"),
+            r#"{ inputs.dep.url = "github:example/dep"; outputs = { self, dep }: { }; }"#,
+        )
+        .unwrap();
+        let dep = serde_json::json!({"type": "github", "owner": "example", "repo": "dep"});
+        let mut locked = dep.clone();
+        locked["rev"] = "1".repeat(40).into();
+        locked["narHash"] = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+        let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"dep": "dep"}},
+            "dep": {"locked": locked, "original": dep},
+        }});
+        fs::write(flake.join("flake.lock"), lock.to_string()).unwrap();
+        let session = offline_session(&base);
+        let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+        assert!(session.open(&reference).is_err());
+        let (_, inputs) = session.open_available(&reference).unwrap();
+        assert!(inputs.unavailable().contains_key("dep"));
     }
 
     #[test]

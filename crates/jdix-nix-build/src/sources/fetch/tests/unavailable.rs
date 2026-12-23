@@ -384,7 +384,7 @@ fn gone_file(hash: &str) -> (String, &'static str) {
 
 fn over_limit(err: Option<BuildError>) -> String {
     match err {
-        Some(BuildError::SourceLimit(reason)) => reason,
+        Some(BuildError::Invalid(reason)) => reason,
         Some(err) => panic!("not a limit: {err}"),
         None => panic!("the limit was ignored"),
     }
@@ -550,7 +550,7 @@ fn a_used_up_limit_ends_all_requests_but_not_the_use_of_cached_inputs() {
 }
 
 #[test]
-fn an_archive_that_fails_after_decoding_spends_what_it_may_use() {
+fn an_unsupported_archive_spends_what_it_unpacked() {
     // An xz file of two streams. The first one decodes to a tar header and a
     // MiB of zeros. The second one has a check type that does not exist.
     let body = BASE64_STANDARD
@@ -566,22 +566,41 @@ fn an_archive_that_fails_after_decoding_spends_what_it_may_use() {
         .unwrap();
     assert!(body.len() < 1000);
 
-    let lock = many_hosts();
-    let accept = Accept {
-        nar_bytes: 2 << 20,
-        ..Accept::AVAILABLE
-    };
-    let send = |request: &Request<'_>| -> Response {
-        assert_eq!(request.url, "https://a.example/gone.tar");
-        Ok(Box::new(io::Cursor::new(body.clone())))
-    };
-    let cache = MemoryCache::default();
-    let inputs =
-        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, send).unwrap();
-    let found = inputs.unavailable();
-    assert_eq!(found.len(), 5);
-    assert!(!found["gone"].contains("limit"), "{found:?}");
-    assert!(found["lib"].contains("used up"), "{found:?}");
+    // Refused in its first header, so nothing was unpacked.
+    let refused = b"\xfd7zXZ\0\0\x0f\x6e\x0f\x66\xd1\0\0\0\0".to_vec();
+
+    let url = "https://a.example/gone.tar";
+    let lock = lock_with(json!({
+        "flake": false,
+        "locked": {"type": "tarball", "url": url, "narHash": sri(b"gone")},
+        "original": {"type": "tarball", "url": url},
+    }));
+    let lib = nar_from_files([("flake.nix", LIB_FLAKE, false)])
+        .unwrap()
+        .len();
+    let entries = Accept::AVAILABLE.entries;
+    for (body, nar_bytes, entries, fits) in [
+        (&body, lib + (1 << 20), entries, false),
+        (&body, lib + (1 << 20) + (64 << 10), entries, true),
+        // The file and its directory are two entries, as in "lib".
+        (&body, 2 << 20, 2, false),
+        (&body, 2 << 20, 4, true),
+        (&refused, lib + refused.len(), 2, true),
+        (&refused, lib + refused.len() - 1, 2, false),
+    ] {
+        let accept = Accept {
+            nar_bytes,
+            entries,
+            ..Accept::AVAILABLE
+        };
+        let send = serve(|| Ok(Box::new(io::Cursor::new(body.clone()))));
+        let cache = MemoryCache::default();
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, send).unwrap();
+        let found = inputs.unavailable();
+        assert!(!found["gone"].contains("limit"), "{found:?}");
+        assert_eq!(!found.contains_key("lib"), fits, "{nar_bytes}: {found:?}");
+    }
 }
 
 #[test]

@@ -8,7 +8,9 @@ use crate::{
     EvaluationStep, FetchTree, LockedFetcher, Request, ShallowGitPolicy, ShallowGitResolution,
     ShallowGitSources,
 };
-use jdix_nix_eval::verified::{FlakeClosure, SourceOptions, plan_installable_at};
+use jdix_nix_eval::verified::{
+    AvailableInputs, FlakeClosure, SourceOptions, plan_installable_with_available,
+};
 use std::io::{self, Read};
 
 impl LocalFlake {
@@ -234,11 +236,11 @@ impl LocalFlake {
         inputs.with_sources(|sources| {
             f(&|held| {
                 let realizer = held.realizer.map(Narrow);
-                plan_installable_at(
+                plan_installable_with_available(
                     &self.lock,
                     &root,
                     &self.flake_dir,
-                    sources,
+                    AvailableInputs::new(sources, inputs.unavailable()),
                     system,
                     installable,
                     SourceOptions {
@@ -246,7 +248,6 @@ impl LocalFlake {
                         imports: held.imports,
                         realizer: realizer.as_ref().map(|narrow| narrow as _),
                         fetcher,
-                        unavailable: Some(inputs.unavailable()),
                         ..self.source_options()
                     },
                 )

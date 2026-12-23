@@ -1118,9 +1118,9 @@ fn a_local_commit_over_a_limit_is_not_a_corrupt_repository() {
         (&large, 4096, 4),
     ] {
         let err = fetch(rev, nar_bytes, entries).err().unwrap();
-        assert!(matches!(err, BuildError::SourceLimit(_)), "{err}");
+        assert!(err.is_limit(), "{err:?}");
     }
-    let absent = fetch(&"0".repeat(40), 4096, 4).err().unwrap();
+    let absent = BuildError::from(fetch(&"0".repeat(40), 4096, 4).err().unwrap());
     assert!(matches!(absent, BuildError::Invalid(_)), "{absent}");
 }
 

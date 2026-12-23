@@ -239,9 +239,6 @@ pub enum BuildError {
     Eval(jdix_nix_eval::Error),
     #[error("invalid build input: {0}")]
     Invalid(String),
-    /// A flake input or fetched source is over a size or entry limit.
-    #[error("invalid build input: {0}")]
-    SourceLimit(String),
     #[error("private build directory already exists: {0}")]
     Occupied(PathBuf),
     #[error("builder failed with {0}")]

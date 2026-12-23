@@ -414,7 +414,7 @@ impl Show {
 pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
     let session = ctx.session()?;
     let flake = flakeref::parse_flake(cmd.flake.as_deref().unwrap_or("."), home().as_deref())?;
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let classifier = CLASSIFIER
         .replace("@SYSTEM@", &format!("\"{}\"", session.system()))

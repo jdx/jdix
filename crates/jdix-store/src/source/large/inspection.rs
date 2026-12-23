@@ -1,7 +1,9 @@
 //! Authenticate a complete directory NAR without retaining unselected bodies.
 use super::{Kind, LargeSource, MAX_LINK_BYTES, ReadNarError, resolve_path};
 use crate::nar::{self, Root, Sink, invalid, too_large};
-use crate::source::{MAX_PATH, MAX_PATH_BYTES, TarballLimits, VerifiedSource, validate_path};
+use crate::source::{
+    LimitExceeded, MAX_PATH, MAX_PATH_BYTES, TarballLimits, VerifiedSource, validate_path,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufReader, Read};
 
@@ -140,7 +142,7 @@ impl TarballLimits {
         });
         // Report too many entries only for the pinned archive.
         let decoded = match decoded {
-            Err(limit) if limit.kind() == io::ErrorKind::FileTooLarge && !stream.failed => {
+            Err(limit) if LimitExceeded::is_in(&limit) && !stream.failed => {
                 io::copy(&mut stream, &mut io::sink()).map(|_| Err(limit))
             }
             decoded => decoded.map(Ok),

@@ -1,5 +1,5 @@
 use super::{EXEC, FLAKE, LargeSource, REGULAR, TarballLimits, pin, tree};
-use jdix_store::source::ReadNarError;
+use jdix_store::source::{LimitExceeded, ReadNarError};
 use std::io::{self, Read};
 
 #[test]
@@ -148,9 +148,23 @@ fn link_expansion_stays_inside_the_verified_tree() {
     }
 }
 
-fn invalid_kind(result: Result<jdix_store::source::SourceIndex, ReadNarError>) -> io::ErrorKind {
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    Limit,
+    Malformed,
+}
+
+fn refusal(result: Result<jdix_store::source::SourceIndex, ReadNarError>) -> Refusal {
     match result.err().expect("the archive must be refused") {
-        ReadNarError::Invalid(err) => err.kind(),
+        ReadNarError::Invalid(err) => {
+            // Callers of earlier releases may match on the kind.
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            if LimitExceeded::is_in(&err) {
+                Refusal::Limit
+            } else {
+                Refusal::Malformed
+            }
+        }
         ReadNarError::Read(err) => panic!("not the reader: {err}"),
     }
 }
@@ -169,26 +183,18 @@ fn an_archive_over_the_byte_budget_is_too_large_by_any_amount() {
             nar_bytes,
             ..TarballLimits::default()
         };
-        invalid_kind(limits.inspect_nar(nar, &pin(nar), select))
+        refusal(limits.inspect_nar(nar, &pin(nar), select))
     };
     let nar = tree(false, b"payload", b"lib");
     for budget in 0..nar.len() {
         for select in [None, Some(("lib/flake.nix", 128))] {
-            assert_eq!(
-                inspect(&nar, budget, select),
-                io::ErrorKind::FileTooLarge,
-                "{budget}"
-            );
+            assert_eq!(inspect(&nar, budget, select), Refusal::Limit, "{budget}");
         }
     }
     // One file is longer than the budget and than the read buffer.
     let large = tree(false, &[b'x'; 200_000], b"lib");
     for budget in [1000, 65_535, 65_536, 131_071, large.len() - 2] {
-        assert_eq!(
-            inspect(&large, budget, None),
-            io::ErrorKind::FileTooLarge,
-            "{budget}"
-        );
+        assert_eq!(inspect(&large, budget, None), Refusal::Limit, "{budget}");
     }
 
     // Malformed data ahead of the limit is what stops the pass. The bytes
@@ -196,11 +202,7 @@ fn an_archive_over_the_byte_budget_is_too_large_by_any_amount() {
     let mut bad = nar.clone();
     bad[21] = 1;
     for budget in 23..bad.len() {
-        assert_eq!(
-            inspect(&bad, budget, None),
-            io::ErrorKind::InvalidData,
-            "{budget}"
-        );
+        assert_eq!(inspect(&bad, budget, None), Refusal::Malformed, "{budget}");
     }
     // A file that claims more than the budget and then ends early is not
     // over it.
@@ -208,14 +210,8 @@ fn an_archive_over_the_byte_budget_is_too_large_by_any_amount() {
     let at = short.len() - 56;
     assert_eq!(short[at..at + 8], [0; 8]);
     short[at..at + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
-    assert_eq!(
-        inspect(&short, short.len(), None),
-        io::ErrorKind::InvalidData
-    );
-    assert_eq!(
-        inspect(&short, short.len() - 1, None),
-        io::ErrorKind::FileTooLarge
-    );
+    assert_eq!(inspect(&short, short.len(), None), Refusal::Malformed);
+    assert_eq!(inspect(&short, short.len() - 1, None), Refusal::Limit);
 
     // A reader that fails before the limit keeps its own error.
     let limits = TarballLimits {
@@ -235,27 +231,18 @@ fn an_archive_over_the_entry_budget_still_has_to_match() {
         nar_bytes: nar.len(),
         entries: 5,
     };
-    let inspect = |limits: TarballLimits, nar: &[u8], pin: &str| {
-        invalid_kind(limits.inspect_nar(nar, pin, None))
-    };
+    let inspect =
+        |limits: TarballLimits, nar: &[u8], pin: &str| refusal(limits.inspect_nar(nar, pin, None));
     for entries in 0..6 {
         let limits = TarballLimits { entries, ..limits };
-        assert_eq!(
-            inspect(limits, &nar, REGULAR),
-            io::ErrorKind::FileTooLarge,
-            "{entries}"
-        );
-        assert_eq!(
-            inspect(limits, &nar, EXEC),
-            io::ErrorKind::InvalidData,
-            "{entries}"
-        );
+        assert_eq!(inspect(limits, &nar, REGULAR), Refusal::Limit, "{entries}");
+        assert_eq!(inspect(limits, &nar, EXEC), Refusal::Malformed, "{entries}");
     }
     let smaller = TarballLimits {
         nar_bytes: nar.len() - 9,
         ..limits
     };
-    assert_eq!(inspect(smaller, &nar, REGULAR), io::ErrorKind::FileTooLarge);
+    assert_eq!(inspect(smaller, &nar, REGULAR), Refusal::Limit);
     assert!(matches!(
         limits.inspect_nar(nar.as_slice().chain(Failure), REGULAR, None),
         Err(ReadNarError::Read(_))

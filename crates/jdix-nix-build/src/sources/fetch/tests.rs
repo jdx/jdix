@@ -571,7 +571,7 @@ fn cached_inputs_obey_both_remaining_budgets() {
     let nodes = check(nar.len(), 5).unwrap().1;
     assert_eq!(nodes, 5);
     for err in [check(nar.len() - 1, nodes), check(nar.len(), nodes - 1)] {
-        assert!(matches!(err, Err(BuildError::SourceLimit(_))));
+        assert!(err.is_err_and(|err| err.is_limit()));
     }
 }
 

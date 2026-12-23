@@ -467,7 +467,12 @@ fn an_oversized_narinfo_stops_and_an_oversized_tree_does_not() {
             let err = available(&lock, &cache, |key| serve(&remote, key));
             let err = err.err().unwrap().to_string();
             assert!(err.contains("narinfo exceeds the size limit"), "{err}");
-            assert!(remote.substitute(&lock, &cache).is_err());
+            // As in 1.2.0.
+            let err = remote.substitute(&lock, &cache).unwrap_err();
+            assert!(
+                matches!(err, BuildError::Cache(jdix_store::Error::Limit)),
+                "{err:?}"
+            );
             assert!(cache.0.borrow().is_empty());
         }
     }
@@ -558,6 +563,7 @@ fn a_damaged_compressed_store_path_is_never_only_missing() {
             .err()
             .unwrap();
         assert!(matches!(err, BuildError::Invalid(_)), "{name}: {err:?}");
+        assert!(remote.substitute(&lock, &cache).is_err());
         assert!(cache.0.borrow().is_empty());
     }
 

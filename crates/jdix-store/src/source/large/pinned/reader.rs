@@ -13,8 +13,9 @@ pub enum ReadNarError {
     /// The reader failed before the end of the archive.
     #[error(transparent)]
     Read(#[from] io::Error),
-    /// The bytes failed a size, pin, format or entry check. The kind is
-    /// [io::ErrorKind::FileTooLarge] for a size or entry limit.
+    /// The bytes failed a size, pin, format or entry check.
+    /// [LimitExceeded](crate::source::LimitExceeded) tells a size or entry
+    /// limit from the others.
     #[error(transparent)]
     Invalid(io::Error),
 }

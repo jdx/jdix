@@ -835,8 +835,9 @@ fn a_server_refusal_is_a_failed_fetch_and_not_malformed_data() {
         let err = FetchedSources::fetch_with(&lock, digest(&lock), &cache, send)
             .err()
             .unwrap();
+        // As in 1.2.0.
         assert!(
-            matches!(&err, BuildError::Fetch { url, .. } if url == URL),
+            matches!(&err, BuildError::Invalid(message) if message.contains(reason)),
             "{err}"
         );
         let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send).unwrap();
@@ -1612,7 +1613,8 @@ fn submodule_fetches_share_one_budget() {
             }
         };
         let snapshot = super::snapshot(&mut send, URL, &rev, true, pin, limits, "git")
-            .map(|(_, hash, _)| hash);
+            .map(|(_, hash, _)| hash)
+            .map_err(BuildError::from);
         let drv = "/nix/store/00000000000000000000000000000000-checkout.drv";
         let fixed = pin.map(|pin| super::fetch_fixed(&mut send, URL, &rev, true, pin, limits, drv));
         (snapshot, fixed)
@@ -1920,7 +1922,7 @@ fn leaves_gitlinks_missing_from_gitmodules_empty() {
             assert_eq!(expanded.nar().unwrap(), plain.nar().unwrap());
             assert_eq!(hash, plain_hash);
         } else {
-            let error = expanded.err().unwrap();
+            let error = BuildError::from(expanded.err().unwrap());
             assert!(error.to_string().contains("has no url"), "{error}");
         }
 

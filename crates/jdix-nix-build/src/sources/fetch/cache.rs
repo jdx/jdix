@@ -1,4 +1,4 @@
-use crate::BuildError;
+use super::failure::Failure;
 use jdix_store::source::{PinnedArchive, ReadNarError, TarballLimits};
 use std::fs::File;
 use std::io::{self, Read};
@@ -110,7 +110,7 @@ pub(super) fn verify(
     limits: TarballLimits,
     label: &str,
     file: bool,
-) -> Result<(PinnedArchive, usize), BuildError> {
+) -> Result<(PinnedArchive, usize), Failure> {
     let archive = match cached {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Cached::File(entry) => limits.read_nar_file(entry, hash),
@@ -122,11 +122,11 @@ pub(super) fn verify(
     Ok((archive, count))
 }
 
-pub(super) fn source_error(label: &str, err: ReadNarError) -> BuildError {
+pub(super) fn source_error(label: &str, err: ReadNarError) -> Failure {
     match err {
-        ReadNarError::Read(err) => BuildError::Io(err),
+        ReadNarError::Read(err) => err.into(),
         ReadNarError::Invalid(err) => {
-            super::archive_error(err.kind(), format!("cached source node {label:?}: {err}"))
+            Failure::archive(&err, format!("cached source node {label:?}: {err}"))
         }
     }
 }
