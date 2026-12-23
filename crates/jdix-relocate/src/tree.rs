@@ -1113,7 +1113,7 @@ fn copy_node(
         check_linked_python_cache(input, depth, paths, source, &state.roots)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let old = fs::read_link(input)?;
-        let target = context::check_link(input, &old, depth, paths, source, &state.roots)
+        let target = context::check_link(&old, paths, &state.roots)
             .and_then(|()| paths.link(&old, depth))
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         if let Some(existing) = &state.existing {
@@ -1573,16 +1573,6 @@ impl<'a> Object<'a> {
     /// objects of the closure. A missing path is None. A link that leaves the
     /// closure, or that this cannot follow, is unsupported.
     fn follow(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        self.follow_with(path, |_, _, _, _| Ok(()))
-    }
-
-    /// [Self::follow], calling `visit` for each name on the way that exists,
-    /// with its directory, the depth of that and the object.
-    fn follow_with(
-        &self,
-        path: &Path,
-        mut visit: impl FnMut(&Path, usize, &str, &OsStr) -> io::Result<()>,
-    ) -> io::Result<Option<PathBuf>> {
         let lost = || unsupported("a link that leads out of the closure");
         let names = |path: &Path| -> Vec<OsString> {
             let mut names: Vec<_> = path.iter().map(OsStr::to_owned).collect();
@@ -1605,9 +1595,6 @@ impl<'a> Object<'a> {
                 }
                 meta => meta?,
             };
-            if let (Some(dir), Some(name)) = (full.parent(), full.file_name()) {
-                visit(dir, at.components().count() - 1, source, name)?;
-            }
             if !meta.is_symlink() {
                 if directory && rest.is_empty() && !meta.is_dir() {
                     return Ok(None);

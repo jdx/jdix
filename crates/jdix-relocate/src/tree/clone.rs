@@ -133,7 +133,7 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
     if meta.is_symlink() {
         check_linked_python_cache(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
         let target = fs::read_link(input).ok()?;
-        super::context::check_link(input, &target, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
+        super::context::check_link(&target, ctx.paths, ctx.roots).ok()?;
         if ctx.paths.link(&target, depth).ok()? != target {
             return None;
         }

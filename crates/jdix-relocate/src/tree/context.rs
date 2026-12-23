@@ -14,7 +14,7 @@
 //! so the copy leaves it out. Its format differs between the engines and
 //! their releases, and one with the original paths would be used as it is.
 
-use super::{Object, input_limit, read_file};
+use super::{input_limit, read_file};
 use crate::{
     paths::{self, Paths},
     unsupported,
@@ -112,55 +112,49 @@ pub(super) fn renames(
     Ok(renames)
 }
 
-/// Refuse the link `link` to `target` if it leads through a name that changes
-/// or is left out. Only the text of a link can have such a name, so any chain
-/// of links that uses one has a link that this refuses.
+/// Refuse a link to `target` if that has a name which changes or is left out
+/// in a cache of any object in `roots`.
+///
+/// Where the link leads doesn't matter, because it can go through other links
+/// and objects, and only the text of a link can have such a name. The name is
+/// the MD5 of a store path, so it is hardly anything else.
 pub(super) fn check_link(
-    link: &Path,
     target: &Path,
-    depth: usize,
     paths: &Paths,
-    source: &str,
     roots: &BTreeMap<String, PathBuf>,
 ) -> io::Result<()> {
     if paths.renames_store() || !target.iter().any(can_change) {
         return Ok(());
     }
-    let refused = || unsupported("symlink into a ConTeXt cache");
-    let mut found = false;
-    let visit = |dir: &Path, depth: usize, source: &str, name: &OsStr| {
-        found |= renames(dir, depth, paths, source)?.contains_key(name);
-        Ok(())
-    };
-    let followed = if depth > 0 {
-        let object = Object::new(link, depth, paths, source, roots)?;
-        object.follow_with(object.at, visit)
-    } else {
-        // The object is a link itself, to another object or into one.
-        let target = target.strip_prefix(paths::STORE).unwrap_or(target);
-        let mut parts = target.components();
-        let name = parts.next().and_then(|name| name.as_os_str().to_str());
-        let source = format!("{}{}", paths::STORE, name.unwrap_or_default());
-        match roots.get(&source) {
-            Some(root) => {
-                Object::new(root, 0, paths, &source, roots)?.follow_with(parts.as_path(), visit)
-            }
-            None => Ok(None),
+    let check = |dir: &Path, depth: usize, source: &str| {
+        let renames = renames(dir, depth, paths, source)?;
+        match target.iter().any(|name| renames.contains_key(name)) {
+            true => Err(unsupported("symlink into a ConTeXt cache")),
+            false => Ok(renames),
         }
     };
-    match followed {
-        // It leads out of the closure or through `..` after a name.
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            let mut names = target.iter().chain(link.iter().rev().take(depth));
-            match names.any(|name| ENGINES.iter().any(|(cache, ..)| name == *cache)) {
-                true => Err(refused()),
-                false => Ok(()),
+    let is_dir = |dir: &Path| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    for (source, root) in roots {
+        let caches = root.join("share/texmf-var");
+        // The copy doesn't go through links either.
+        if ![root, &root.join("share"), &caches]
+            .iter()
+            .all(|dir| is_dir(dir))
+        {
+            continue;
+        }
+        for (cache, ..) in ENGINES {
+            let dir = caches.join(cache);
+            let context = dir.join("context");
+            if !is_dir(&dir) || !is_dir(&context) {
+                continue;
+            }
+            for configuration in check(&context, 4, source)?.keys() {
+                check(&context.join(configuration).join("trees"), 6, source)?;
             }
         }
-        Err(e) => Err(e),
-        Ok(_) if found => Err(refused()),
-        Ok(_) => Ok(()),
     }
+    Ok(())
 }
 
 /// Whether [renames] could have `name`.

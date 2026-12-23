@@ -300,6 +300,83 @@ fn links_to_a_name_through_another_link_are_refused() {
     );
 }
 
+/// Relocates a cache, an object that is a link to `start`, one that is a link
+/// to that, and one with the links `links`, as sealed as in the store. `late`
+/// links are only added afterwards, to the source and to the copy, before the
+/// relocation is verified.
+fn through_link_objects(start: &str, links: &[String], late: &[String]) -> io::Result<()> {
+    let (source_dir, prefix, store) = (private(), private(), store());
+    let object = |digit: &str, name| StoreObject {
+        store_path: format!("/nix/store/{}-{name}", digit.repeat(32)),
+        ..store.clone()
+    };
+    let (one, two, user) = (object("1", "one"), object("2", "two"), object("m", "user"));
+    let at = |object: &StoreObject| input(source_dir.path(), object);
+    let mut files = cache(&store.store_path, "luatex", ".luc");
+    files.insert(format!("share/plain/{}/a", "0".repeat(32)), b"a".to_vec());
+    write(&at(&store), &files);
+    symlink(format!("{}/{start}", store.store_path), at(&one)).unwrap();
+    symlink(&one.store_path, at(&two)).unwrap();
+    fs::create_dir(at(&user)).unwrap();
+    let add = |dir: &Path, links: &[String]| {
+        for (n, target) in links.iter().enumerate() {
+            symlink(target, dir.join(format!("link{n}"))).unwrap();
+        }
+    };
+    add(&at(&user), links);
+    let objects = [store.clone(), one, two, user.clone()];
+    for object in &objects {
+        clone::seal_as_store(&at(object));
+    }
+    let report = relocate(source_dir.path(), prefix.path(), prefix.path(), &objects)?;
+    for dir in [&report.objects[3].path, &at(&user)] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        add(dir, late);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    crate::verify_relocated(source_dir.path(), prefix.path(), &objects).map(|_| ())
+}
+
+#[test]
+fn links_through_objects_that_are_links_are_checked() {
+    let source = store().store_path;
+    let context = "share/texmf-var/luatex-cache/context";
+    let name = md5(&format!("{source}/share/texmf-var/web2c/texmfcnf.lua"));
+    let table = md5(&format!("{source}/{}", TREES[0]));
+    let [one, two] = [("1", "one"), ("2", "two")]
+        .map(|(digit, name)| format!("/nix/store/{}-{name}", digit.repeat(32)));
+    let trees = format!("{context}/{name}/trees");
+    for (start, target) in [
+        (context, format!("{one}/{name}")),
+        (context, format!("{two}/{name}")),
+        (context, format!("{two}/{name}/trees/cont-en")),
+        ("share", format!("{two}/{}", &trees["share/".len()..])),
+    ] {
+        for late in [false, true] {
+            let links = std::slice::from_ref(&target);
+            let (links, late) = if late {
+                (&[][..], links)
+            } else {
+                (links, &[][..])
+            };
+            let error = through_link_objects(start, links, late).err();
+            let error = error
+                .unwrap_or_else(|| panic!("{start} {target}"))
+                .to_string();
+            assert!(error.contains("symlink into a ConTeXt cache"), "{error}");
+        }
+    }
+    // The objects that are links are refused if they name the directory.
+    let error = through_link_objects(&trees, &[format!("{two}/{table}.lua")], &[]);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("symlink into a ConTeXt cache"), "{error}");
+    // Other names of that form are fine, also next to such a cache.
+    let other = "0".repeat(32);
+    let links = [&one, &two].map(|object| format!("{object}/{other}"));
+    through_link_objects("share/plain", &links, &[]).unwrap();
+    through_link_objects(context, &[one, two], &[]).unwrap();
+}
+
 #[test]
 fn verify_relocated_finds_a_link_to_a_former_name() {
     let source = store().store_path;
