@@ -17,7 +17,7 @@ pub(super) const LIB: &str = "package lib\n";
 pub(super) const APP_MOD: &str =
     "module example.org/app\n\ngo 1.24\n\nrequire example.org/lib v1.2.3\n";
 const APP: &str = "package main\n\nimport _ \"example.org/lib\"\n\nfunc main() {}\n";
-const LIST: &str = "# example.org/lib v1.2.3\n## explicit; go 1.20\nexample.org/lib\n";
+pub(super) const LIST: &str = "# example.org/lib v1.2.3\n## explicit; go 1.20\nexample.org/lib\n";
 const BUILD: &str = r#"runHook preBuild
 
 if [ -d vendor ]; then
@@ -287,8 +287,10 @@ fn any_other_sibling_is_chosen_before_vendoring() {
     for (first, second, chosen) in [(go.clone(), npm.clone(), SRC2_DRV), (npm, go, SRC_DRV)] {
         let closure = siblings(first, second);
         let dirs = Dirs::new();
-        let plan = plan(&dirs, &closure, &cache(LIB), &PublicGoProxy::default()).unwrap();
-        assert_eq!(plan.fetches(), [chosen]);
+        for policy in [PublicGoProxy::default(), PublicGoProxy::undecided()] {
+            let plan = plan(&dirs, &closure, &cache(LIB), &policy).unwrap();
+            assert_eq!(plan.fetches(), [chosen]);
+        }
     }
 }
 

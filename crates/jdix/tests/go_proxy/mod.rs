@@ -22,7 +22,7 @@ const PACKAGES: &str = r#"{
       pad = "padded-so-relocated-paths-fit-under-long-temporary-directories-on-macos";
       builder = "/nix/store/11111111111111111111111111111111-bash/bin/bash";
       vendor = name: src: outputHash: derivation {
-        name = "${name}-1.0-go-modules";
+        name = "${name}-${pad}-go-modules";
         inherit system builder src outputHash;
         args = [ "-e" (builtins.toFile "default-builder.sh" "") ];
         nativeBuildInputs = "/nix/store/33333333333333333333333333333333-go-1.25.4";

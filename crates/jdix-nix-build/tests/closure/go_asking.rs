@@ -1,5 +1,5 @@
 //! One question about every Go module before the public Go proxy hears of any.
-use super::go_modules::{APP_MOD, GO_SRC, LIB, MOD_URL, ZIP_URL, cache, modules};
+use super::go_modules::{APP_MOD, GO_SRC, LIB, LIST, MOD_URL, ZIP_URL, cache, modules};
 use super::go_modules::{get, siblings, source};
 use super::go_proxy::{FETCH, WRAPPER};
 use super::*;
@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+const VENDOR_URL: &str = "https://example.invalid/vendor.zip";
 const TREE_URL: &str = "https://proxy.golang.org/git.corp.example/team/app/@v/v0.1.0.zip";
 const FILE: &str = "/nix/store/7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c-source";
 const TREE: &str = "git.corp.example/team/app";
@@ -36,6 +37,14 @@ fn tree() -> (String, Value) {
 }
 
 fn download(url: &str) -> io::Result<Cursor<Vec<u8>>> {
+    if url == VENDOR_URL {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, text) in [("example.org/lib/lib.go", LIB), ("modules.txt", LIST)] {
+            zip.start_file(format!("vendor/{name}"), SimpleFileOptions::default())?;
+            zip.write_all(text.as_bytes())?;
+        }
+        return Ok(Cursor::new(zip.finish()?.into_inner()));
+    }
     if url != TREE_URL {
         return get(url, LIB);
     }
@@ -95,7 +104,8 @@ fn run(
         closure,
         |request| {
             urls.borrow_mut().push(request.url.to_owned());
-            assert_eq!(request.hosts, Some(PublicGoProxy::HOSTS));
+            let hosts = (request.url != VENDOR_URL).then_some(PublicGoProxy::HOSTS);
+            assert_eq!(request.hosts, hosts);
             download(request.url)
         },
         |requests: &[GoProxyRequest]| {
@@ -289,6 +299,43 @@ fn another_way_to_the_same_output_is_chosen_before_asking() {
         );
         assert_eq!(plan.unwrap().fetches(), [chosen]);
     }
+}
+
+/// A `fetchzip` of the vendor directory that `buildGoModule` makes.
+fn vendor_zip() -> Value {
+    let doc = include_str!("../fixtures/fixed/github-src.json");
+    let mut doc: Value = serde_json::from_str(doc).unwrap();
+    let mut zip = doc["derivations"]["868nkd38hmmjqp3a9vc2fllqhmfld6dp-source.drv"].take();
+    let go = modules(GO_SRC);
+    let attrs = &mut zip["structuredAttrs"];
+    let script = attrs["postFetch"].as_str().unwrap();
+    attrs["postFetch"] = json!(script.replace("download.tar.gz", "vendor.zip"));
+    attrs["urls"] = json!([VENDOR_URL]);
+    attrs["name"] = go["name"].clone();
+    attrs["outputHash"] = go["env"]["outputHash"].clone();
+    attrs["hash"] = go["env"]["outputHash"].clone();
+    zip["env"]["out"] = go["env"]["out"].clone();
+    zip["name"] = go["name"].clone();
+    zip["outputs"] = go["outputs"].clone();
+    zip["inputs"] = fetchurl()["inputs"].clone();
+    zip
+}
+
+/// `buildGoModule` counts as a fallback too, before anybody decided. So nobody
+/// is asked, and the proxy gets nothing, if a sibling can do without it.
+#[test]
+fn vendoring_is_not_asked_about_if_a_sibling_needs_no_proxy() {
+    let undecided = PublicGoProxy::undecided();
+    let (go, zip) = (modules(GO_SRC), vendor_zip());
+    for (first, second) in [(go.clone(), zip.clone()), (zip, go.clone())] {
+        let (result, asked, urls) = run(&siblings(first, second), &undecided, &[]);
+        assert_eq!((result.unwrap(), asked.len()), (1, 0));
+        assert_eq!(urls, [VENDOR_URL]);
+    }
+    // Without one, the question is asked.
+    let (result, asked, urls) = run(&siblings(go.clone(), go), &undecided, &[false]);
+    assert!(result.unwrap_err().contains("requires host approval"));
+    assert_eq!((asked, urls.len()), (vec![vec![lib_request()]], 0));
 }
 
 /// The chosen one refuses its source, so the Go module takes over, which is
