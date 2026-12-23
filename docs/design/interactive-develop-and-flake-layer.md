@@ -1082,6 +1082,13 @@ something would need the network. Activation needs no network at all.
 
 ## Part 3: one trust and grant store for mise and jdix
 
+> **Changed since:** a project now has one answer: trusted, not trusted or ignored.
+> A yes covers its hook and its variables, so the `hook` and `env:<VAR>` grants below
+> are deprecated, and public Go modules need no grant. Caches keep theirs. The store
+> and its files are as described here, plus the answer. The [security
+> page](../architecture/security.md#one-answer-for-each-project) has the rules that
+> count.
+
 ### What it replaces
 
 Five approval mechanisms become one store with five grant kinds:

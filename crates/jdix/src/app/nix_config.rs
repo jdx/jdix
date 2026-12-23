@@ -105,6 +105,10 @@ pub struct Trust {
     /// Whether nix.conf sets `bash-prompt-prefix`, `bash-prompt` and
     /// `bash-prompt-suffix`, which the flake's values join.
     pub conf_prompts: [bool; 3],
+    /// The caches and keys that the user allows for every project, for a
+    /// command of jdix itself. What they cover needs no question and no
+    /// warning. None for the Nix-compatible commands, which do as Nix does.
+    pub user: Option<(Vec<String>, Vec<String>)>,
     /// Where [super::go_proxy] keeps what a build was refused.
     pub cache_dir: std::path::PathBuf,
     /// Whether [super::go_proxy] said that modules are fetched, so that names may
@@ -139,37 +143,94 @@ impl jdix_flake::TrustPolicy for Trust {
     }
 }
 
-fn untrusted(name: &str) {
+/// `own` for a command of jdix itself, which has no such flag.
+fn untrusted(name: &str, own: bool) {
+    let how = match (own, PROMPTS.contains(&name)) {
+        (false, _) => "\nPass '--accept-flake-config' to trust it",
+        (true, true) => " It could run code each time the prompt is shown",
+        (true, false) => "",
+    };
     warn(&format!(
-        "ignoring untrusted flake configuration setting '{name}'.\nPass '--accept-flake-config' to trust it"
+        "ignoring untrusted flake configuration setting '{name}'.{how}"
     ));
+}
+
+/// Warn, for a command of jdix itself, that it leaves out the caches and keys
+/// that `flake` asks for, and how to allow the `missing` ones.
+fn left_out(flake: &Flake, requested: &NixConfig, missing: &NixConfig) -> Result<()> {
+    let what = format!("flake '{}'", redact_url(&flake.url()));
+    let (certain, errors) = trust::certain(requested)?;
+    // For a local project, the check of its grants said this.
+    if flake.is_remote() {
+        for err in errors {
+            warn(&format!("ignoring a cache of {what}: {err}"));
+        }
+    }
+    // A grant is for all that the flake asks for. Without any that can be
+    // allowed, the warnings about each said it all.
+    let Some(certain) = certain else {
+        return Ok(());
+    };
+    let how = if flake.is_remote() {
+        "a flake that is not a local project can't get a grant for them.".to_owned()
+    } else {
+        let command = trust::allow_flake_command(&flake.root, dir_of(flake), certain)?;
+        format!("they need a nix-config grant. Allow them with:\n  {command}")
+    };
+    let variables = trust::variables(missing)?;
+    warn(&format!(
+        "ignoring the caches and keys of {what}: {how}{variables}"
+    ));
+    Ok(())
+}
+
+fn dir_of(flake: &Flake) -> &str {
+    match &*flake.flake_dir {
+        "" => ".",
+        dir => dir,
+    }
 }
 
 fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) -> Result<Applied> {
     let mut applied = Applied::default();
     let mut only = None;
+    // Whether something else was said about the caches and keys, or nothing has
+    // to be.
+    let mut said = false;
     let caches = if policy.refuse {
         false
     } else if policy.accept {
         true
     } else {
         match trust::flake_caches(settings) {
-            Ok(Some(requested)) if !flake.is_remote() => {
-                let dir = match &*flake.flake_dir {
-                    "" => ".",
-                    dir => dir,
+            Ok(Some(requested)) => {
+                let missing = match &policy.user {
+                    Some((substituters, keys)) => trust::not_in(&requested, substituters, keys)?,
+                    None => Some(requested.clone()),
                 };
-                let what = format!("flake '{}'", redact_url(&flake.url()));
-                only = trust::caches_allowed(
-                    &flake.root,
-                    dir,
-                    &flake.root.join(dir),
-                    &what,
-                    &requested,
-                )?;
+                let dir = dir_of(flake);
+                only = if flake.is_remote() {
+                    None
+                } else if missing.is_none() {
+                    trust::caches_granted(&flake.root, &requested)?
+                } else {
+                    trust::caches_allowed(
+                        &flake.root,
+                        dir,
+                        &flake.root.join(dir),
+                        &format!("flake '{}'", redact_url(&flake.url())),
+                        &requested,
+                    )?
+                };
+                if only.is_none() && policy.user.is_some() {
+                    said = true;
+                    if let Some(missing) = missing {
+                        left_out(flake, &requested, &missing)?;
+                    }
+                }
                 only.is_some()
             }
-            // Nothing to grant, a remote flake, or a value a grant cannot hold.
+            // Nothing to grant, or a value a grant cannot hold.
             Ok(_) | Err(_) => false,
         }
     };
@@ -206,7 +267,9 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
         }
         let allowed = if is_cache { caches } else { prompts };
         if !allowed {
-            untrusted(name);
+            if !(is_cache && said) {
+                untrusted(name, policy.user.is_some());
+            }
             continue;
         }
         match name.as_str() {

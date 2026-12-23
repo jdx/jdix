@@ -516,7 +516,7 @@ pub struct Trust {
     /// Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
     #[usage(long, value_name = "KIND")]
     pub show: Option<Option<String>>,
-    /// Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...
+    /// Allow only this: nix-config[=sha256:<hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)
     #[usage(long, var)]
     pub allow: Vec<String>,
     /// Remove matching grants
@@ -540,6 +540,18 @@ pub struct Trust {
 }
 
 impl Trust {
+    /// Whether this records a yes to the whole project.
+    fn is_yes(&self) -> bool {
+        !self.takes_back() && self.show.is_none() && self.allow.is_empty() && self.revoke.is_empty()
+    }
+
+    /// Whether this only takes back what was recorded.
+    fn takes_back(&self) -> bool {
+        self.untrust
+            || self.ignore
+            || (!self.revoke.is_empty() && self.allow.is_empty() && self.show.is_none())
+    }
+
     /// Whether this only shows or takes back what was recorded.
     fn allows_nothing(&self) -> bool {
         // `--show hook` and the like evaluate the project.
@@ -721,17 +733,37 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         typed: None,
     };
     super::strict::tell(&ctx);
-    // Untrusting reads no grants, so an unreadable project file can go.
+    // A no uses no caches, and must not depend on what the project asks for.
     // Passive commands inspect state without prompting to modify grants.
     if !matches!(
         &cli.command,
-        Verb::Trust(trust) if trust.untrust
+        Verb::Trust(trust) if trust.takes_back()
     ) && !matches!(
         &cli.command,
         Verb::Doctor(_) | Verb::Mcp(_) | Verb::SelfUpdate(_)
     ) {
         let prompt = !matches!(&cli.command, Verb::Config(_));
-        let granted = project_caches(&mut ctx, &requested_project_caches, prompt)?;
+        let granted = match project_caches(&mut ctx, &requested_project_caches, prompt) {
+            // What is recorded can be shown, and taken back, without them.
+            Err(err) if matches!(&cli.command, Verb::Trust(trust) if trust.show.is_some() && trust.allow.is_empty()) =>
+            {
+                ctx.warn(&format!(
+                    "not using the caches that the project asks for: {err}"
+                ));
+                Vec::new()
+            }
+            // This is about the very record that the command replaces.
+            Err(_)
+                if matches!(&cli.command, Verb::Trust(trust) if trust.is_yes())
+                    && requested_project_caches.iter().any(|project| {
+                        jdix_flake::source::project_root(&project.dir)
+                            .is_ok_and(|root| super::trust::is_unreadable(&root))
+                    }) =>
+            {
+                Vec::new()
+            }
+            granted => granted?,
+        };
         settings::record_granted_caches(
             &mut resolved,
             &ctx.config.substituters,
@@ -955,6 +987,11 @@ fn project_caches(
     allow_prompt: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut granted_files = Vec::new();
+    // Without what another file is granted in this loop.
+    let (substituters, keys) = (
+        ctx.config.substituters.clone(),
+        ctx.config.trusted_public_keys.clone(),
+    );
     for project in projects {
         let Some(requested) = super::trust::requested_caches(
             project.substituters.clone(),
@@ -964,7 +1001,8 @@ fn project_caches(
             continue;
         };
         let root = jdix_flake::source::project_root(&project.dir)?;
-        let allowed = if allow_prompt {
+        let missing = super::trust::not_in(&requested, &substituters, &keys)?;
+        let allowed = if allow_prompt && missing.is_some() {
             super::trust::caches_allowed(
                 &root,
                 ".",
@@ -997,18 +1035,20 @@ fn project_caches(
                 }
             }
         } else if allow_prompt
+            && let Some(missing) = missing
             // Without any that can be granted, the warnings said it all.
             && let (Some(requested), _) = super::trust::certain(&requested)?
         {
             ctx.warn(&format!(
-                "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
+                "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}{}",
                 project.file.display(),
                 // The command looks for project config files at or above its path.
                 super::trust::allow_command(
                     &root,
                     &project.dir,
                     &jdix_trust::Grant::NixConfig(requested),
-                )?
+                )?,
+                super::trust::variables(&missing)?
             ));
         }
     }

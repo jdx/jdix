@@ -197,7 +197,7 @@ cmd trust help="Trust a project, take trust back, ignore it, or show its answer 
     flag --show help="Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
         arg "[KIND]" var_min=0 var_max=1 required=#false
     }
-    flag --allow help="Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ..." var=#true {
+    flag --allow help="Allow only this: nix-config[=sha256:<hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)" var=#true {
         arg <ALLOW>
     }
     flag --revoke help="Remove matching grants" var=#true {

@@ -63,6 +63,11 @@ pub struct Config {
     pub strict_trust: bool,
     /// Why nobody can tell whether `strict_trust` is on.
     pub strict_trust_unknown: Option<String>,
+    /// The caches and keys that the user allows for every project, without those
+    /// that a project was granted. Only for a command of jdix itself, which reads
+    /// `JDIX_EXTRA_SUBSTITUTERS` and jdix's config.toml. The Nix-compatible ones
+    /// read only nix.conf.
+    pub user_caches: Option<(Vec<String>, Vec<String>)>,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -76,6 +81,7 @@ impl Default for Config {
             refuse_flake_config: false,
             warn_dirty: true,
             system: None,
+            user_caches: None,
             bash_prompt: None,
             bash_prompt_prefix: None,
             bash_prompt_suffix: None,

@@ -240,6 +240,7 @@ impl Context {
                 self.config.bash_prompt.is_some(),
                 self.config.bash_prompt_suffix.is_some(),
             ],
+            user: self.config.user_caches.clone(),
             cache_dir,
             go_said: std::cell::Cell::new(false),
             offline: self.globals.offline,
