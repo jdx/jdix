@@ -6,6 +6,7 @@
 mod declare;
 pub(crate) mod downloaded;
 mod graph;
+mod immutable;
 mod origin;
 mod own;
 pub(super) mod reference;
@@ -28,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io::{self, Read};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 // Inputs nested deeper than this are rejected rather than followed.
 const MAX_INPUT_DEPTH: usize = 32;
@@ -66,6 +68,9 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// root names, use [Self::resolve_with_source]. `file:///dev/null` and
 /// `file:/dev/null` lock as an empty file that is never opened. Registry references such as
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
+/// If the server of a `tarball` sends an immutable link, as the NixOS channels do,
+/// the lock records that link and its `rev`, `revCount` and `lastModified`. The
+/// transport has to pass it on in [Request]'s `links`.
 /// A reused lock entry is never fetched, whatever its type, with two exceptions.
 /// Its own entry does not change, but the update fails if the flake cannot be
 /// fetched:
@@ -1652,6 +1657,7 @@ where
         let label = path.join("/");
         let limits = self.limits();
         let source = resolve_source(&mut self.send, original, limits, &label)?;
+        self.warnings.extend(source.warning.clone());
         let fetched = self.finish(&source, flake, &label)?;
         fetched.set_place(source, flake);
         self.fetched.insert(key, fetched.clone());
@@ -1942,6 +1948,7 @@ struct Source {
     locked: Attrs,
     archive: PinnedArchive,
     nar_hash: String,
+    warning: Option<String>,
 }
 
 struct FlakeFiles {
@@ -2057,7 +2064,8 @@ fn resolve_source<R: Read>(
         "tarball" => {
             only(original, &["type", "url", "narHash"], label)?;
             let url = text(original, "url", label)?;
-            let bytes = download(send, url, limits, false, label)?;
+            let links = OnceLock::new();
+            let bytes = download_with(send, url, Some(&links), limits, false, label)?;
             let (archive, nar_hash, last_modified) =
                 unpack(&bytes, optional(original, "narHash"), limits, label)?;
             let mut locked = Attrs::new();
@@ -2067,10 +2075,13 @@ fn resolve_source<R: Read>(
             locked.insert("narHash".into(), nar_hash.clone().into());
             locked.insert("type".into(), "tarball".into());
             locked.insert("url".into(), url.into());
+            let links = links.into_inner().unwrap_or_default();
+            let warning = immutable::apply(original, &mut locked, &links, label)?;
             Source {
                 locked,
                 archive,
                 nar_hash,
+                warning,
             }
         }
         "file" => {
@@ -2094,6 +2105,7 @@ fn resolve_source<R: Read>(
                 locked,
                 archive,
                 nar_hash,
+                warning: None,
             }
         }
         "indirect" => {
@@ -2154,6 +2166,7 @@ fn github<R: Read>(
         locked,
         archive,
         nar_hash,
+        warning: None,
     })
 }
 
@@ -2286,6 +2299,7 @@ fn git_source<R: Read>(
         locked,
         archive,
         nar_hash,
+        warning: None,
     })
 }
 
@@ -2320,6 +2334,7 @@ fn path_source(original: &Attrs, limits: TarballLimits, label: &str) -> Result<S
         locked,
         archive,
         nar_hash,
+        warning: None,
     })
 }
 
@@ -2442,12 +2457,25 @@ fn fetch_locked_source<R: Read>(
         locked: locked.clone(),
         archive,
         nar_hash: nar_hash.to_owned(),
+        warning: None,
     })
 }
 
 fn download<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
+    limits: TarballLimits,
+    file: bool,
+    label: &str,
+) -> Result<Vec<u8>, BuildError> {
+    download_with(send, url, None, limits, file, label)
+}
+
+// Like [download], and the transport stores the server's `Link` headers in `links`.
+fn download_with<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    links: Option<&OnceLock<Vec<(String, String)>>>,
     limits: TarballLimits,
     file: bool,
     label: &str,
@@ -2466,6 +2494,7 @@ fn download<R: Read>(
         body: None,
         final_url: None,
         hosts: None,
+        links,
     })
     .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
     .map_err(|source| BuildError::Fetch {

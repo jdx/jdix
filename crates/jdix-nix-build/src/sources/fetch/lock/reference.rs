@@ -411,7 +411,7 @@ fn params(reference: &str, query: &str) -> Result<Vec<(String, String)>, BuildEr
         .collect()
 }
 
-fn decode(reference: &str, text: &str) -> Result<String, BuildError> {
+pub(super) fn decode(reference: &str, text: &str) -> Result<String, BuildError> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -486,7 +486,11 @@ pub(super) fn to_url(attrs: &Attrs) -> String {
                 ("file", true) => "file+",
                 _ => "",
             };
-            (format!("{prefix}{url}"), &["type", "url", "lastModified"])
+            // Nix 2.36.1 does not show what an immutable link says about its commit.
+            (
+                format!("{prefix}{url}"),
+                &["type", "url", "lastModified", "rev", "revCount"],
+            )
         }
         "indirect" => {
             let mut base = format!("flake:{}", text("id"));
@@ -795,6 +799,8 @@ mod tests {
         let tarball = attrs(json!({
             "lastModified": 1,
             "narHash": "sha256-AAAA+A==",
+            "rev": "0123456789abcdef0123456789abcdef01234567",
+            "revCount": 9,
             "type": "tarball",
             "url": "https://example.com/a.tar.gz"
         }));

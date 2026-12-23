@@ -133,6 +133,13 @@ pub struct Request<'a> {
     /// for a Go module, whose name can be private. A transport that follows
     /// redirects has to refuse any other host before it sends anything there.
     pub hosts: Option<&'a [&'a str]>,
+    /// Where a transport stores the `Link` headers of the answer and of each
+    /// redirect before it, in the order they came: the URL whose response had
+    /// the header, and its value. [FlakeLocker] reads the immutable link of a
+    /// movable archive from them. The NixOS channels send theirs with a
+    /// redirect. If a transport leaves this empty, the lock records the
+    /// declared URL.
+    pub links: Option<&'a OnceLock<Vec<(String, String)>>>,
 }
 
 impl FetchedSources {
@@ -874,6 +881,7 @@ fn download<R: Read>(
         body: None,
         final_url: None,
         hosts: None,
+        links: None,
     })
     .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
     .map_err(|source| BuildError::fetch(url, source))?;

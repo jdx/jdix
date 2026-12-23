@@ -323,6 +323,7 @@ pub(super) fn ls_refs<R: Read>(
             body: Some(&body),
             final_url: None,
             hosts: None,
+            links: None,
         },
         MAX_REF_LISTING,
         label,
@@ -742,6 +743,7 @@ fn fetch_rev_tree<R: Read>(
                 body: Some(&body),
                 final_url: None,
                 hosts: None,
+                links: None,
             },
             MAX_REF_LISTING.min(budget.transfer),
         )?
@@ -773,6 +775,7 @@ fn fetch_rev_tree<R: Read>(
             body: Some(&body),
             final_url: None,
             hosts: None,
+            links: None,
         },
         tree_fetch.max_transfer,
     )?
@@ -848,6 +851,7 @@ impl<'a> Remote<'a> {
                 body: Some(&body),
                 final_url: None,
                 hosts: None,
+                links: None,
             },
             fetch.max_transfer,
             self.label,
@@ -1024,6 +1028,7 @@ fn advertisement<R: Read>(
             body: None,
             final_url: Some(&final_url),
             hosts: None,
+            links: None,
         },
         max,
     )?;

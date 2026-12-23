@@ -248,12 +248,19 @@ impl Session {
         let tokens = parse_access_tokens(&self.settings.access_tokens);
         let send = move |request: &Request<'_>, headers: &[(&str, &str)]| match request.hosts {
             Some(hosts) => http.send_retrying_to(hosts, request.url, headers, request.body),
+            None if request.links.is_some() => {
+                http.send_retrying_with_links(request.url, headers, request.body)
+            }
             None => http.send_retrying(request.url, headers, request.body),
         };
         Box::new(move |request: &Request<'_>| {
             let answered = |body: jdix_http::Body| {
                 if let Some(slot) = request.final_url {
                     let _ = slot.set(body.url().to_owned());
+                }
+                if let Some(slot) = request.links {
+                    let links = body.links().iter();
+                    let _ = slot.set(links.map(|l| (l.url.clone(), l.value.clone())).collect());
                 }
                 body
             };

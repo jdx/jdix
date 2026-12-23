@@ -106,12 +106,26 @@ jdix eval --expr '1 + 2' --json
 
 - `github:` (branches, tags, commits, and archive tarballs)
 - `git+https://`, `git+ssh://`, and `git+file://` (including shallow pins and pinned commits via `builtins.fetchGit`)
-- `tarball` URLs and FlakeHub releases
+- `tarball` URLs, NixOS channels and FlakeHub releases (see [Channels and other moving tarballs](#channels-and-other-moving-tarballs))
 - `path:` and local relative inputs (see [Local inputs](#local-inputs))
 - Evaluation-time fetches (`builtins.fetchTarball`, `builtins.fetchTree`, `builtins.fetchGit`) and import-from-derivation (IFD)
 - `builtins.getFlake "github:OWNER/REPO/REV"` with a full commit, optionally with `dir=` and `narHash=`. A flake that has inputs needs a `flake.lock` that pins them to GitHub commits, or to HTTPS tarballs and files that are also supported as inputs of your own flake. Other references are refused
 - `builtins.getFlake "https://HOST/PATH.tar.gz?narHash=sha256-..."`, optionally with `dir=`, under the same rules. The server may report a commit and a time for the tarball that `jdix` does not see, so a flake that reads its own `rev`, `shortRev`, `revCount`, `lastModified` or `lastModifiedDate` is refused, as is one whose result depends on whether the first three exist
 - `builtins.getFlake "path:/nix/store/...-source?narHash=sha256-..."`, optionally with `dir=`, under the same rules for inputs. The path must be the root of your flake's source, of one of its locked inputs or of a tree fetched during the same evaluation, and the hash must be the hash of that tree. This lets a flake in a subdirectory load the flake at the root of the same source with `"path:${self.sourceInfo}?narHash=${self.narHash}"`, after `builtins.unsafeDiscardStringContext`. As in Nix, the loaded flake has no `rev`, `lastModified` or `narHash`. Any other local path is refused, and so is a wrong hash, which Nix ignores
+
+### Channels and other moving tarballs
+
+An input can follow a NixOS channel through its tarball instead of `github:NixOS/nixpkgs`:
+
+```nix
+inputs.nixpkgs.url = "https://channels.nixos.org/nixos-26.11/nixexprs.tar.xz";
+```
+
+`jdix lock` pins it to the release that the channel names at that moment, with its `rev` and `lastModified`, and `jdix update` moves it to the current one. This works for the stable and unstable channels, as `.tar.xz` or `.tar.zst`.
+
+The channel names the release in an immutable link, from Nix's [Lockable HTTP Tarball Protocol](https://nix.dev/manual/nix/2.34/protocols/tarball-fetcher.html). Forgejo and Gitea do the same for a branch archive such as `https://codeberg.org/OWNER/REPO/archive/main.tar.gz`, and FlakeHub does for its releases. `jdix` records such a link as Nix does. If a server sends a link that `jdix` cannot evaluate, `jdix lock` warns and records the URL from your `flake.nix`, as it does for a server without links. In both cases the lock also pins the hash of the contents.
+
+If an earlier `jdix` locked a channel, the entry has the channel's own URL and evaluation refuses it. Run `jdix update nixpkgs` once to replace it.
 
 ### Local inputs
 
