@@ -221,7 +221,7 @@ impl Setup {
         std::fs::create_dir(&dir).unwrap();
         let system = host_system();
         let text = format!(
-            r#"{{ {config} outputs = {{ self }}: {{ packages.{system} = let
+            r#"{{ {config} outputs = {{ self, ... }}: {{ packages.{system} = let
                 mk = name: derivation {{ inherit name; system = "{system}"; builder = "/bin/sh"; }};
             in {{ a = mk "{name}-a"; b = mk "{name}-b"; bad = throw "{name} is bad"; }}; }}; }}"#
         );
@@ -335,26 +335,22 @@ fn everything_comes_in_the_order_of_the_packages() {
     assert_eq!(alone, expected);
 }
 
-#[test]
-fn a_flake_that_fails_to_open_early_is_not_tried_again() {
-    let setup = Setup::new();
+/// Two flakes. The second has an input that is not in the cache, and its hash.
+fn with_input(setup: &Setup) -> ([Option<Package>; 3], Vec<u8>, String) {
     let one = setup.flake("one", "", false);
     let two = setup.flake("two", r#"inputs.dep.url = "github:o/r";"#, true);
-    let hash = format!("sha256-{}=", "A".repeat(43));
-    let rev = "0".repeat(40);
-    std::fs::write(
-        two.join("flake.lock"),
-        format!(
-            r#"{{"version": 7, "root": "root", "nodes": {{
-                "root": {{"inputs": {{"dep": "dep"}}}},
-                "dep": {{
-                    "locked": {{"type": "github", "owner": "o", "repo": "r", "rev": "{rev}", "narHash": "{hash}"}},
-                    "original": {{"type": "github", "owner": "o", "repo": "r"}}
-                }}
-            }}}}"#
-        ),
-    )
-    .unwrap();
+    let files = [("flake.nix", b"{ outputs = _: { }; }".as_slice(), false)];
+    let nar = jdix_store::source::nar_from_files(files).unwrap();
+    let hash = jdix_store::source::nar_hash(&nar);
+    let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"dep": "dep"}},
+        "dep": {
+            "locked": {"type": "github", "owner": "o", "repo": "r", "rev": "0".repeat(40),
+                "narHash": hash, "lastModified": 1},
+            "original": {"type": "github", "owner": "o", "repo": "r"}
+        }
+    }});
+    std::fs::write(two.join("flake.lock"), lock.to_string()).unwrap();
     let mut git = std::process::Command::new("git");
     let git = git.args(["add", "flake.lock"]).current_dir(&two);
     assert!(git.status().unwrap().success());
@@ -363,7 +359,77 @@ fn a_flake_that_fails_to_open_early_is_not_tried_again() {
         Setup::package(&two, "a"),
         Setup::package(&one, "b"),
     ];
-    // Opening it says so once, on its turn.
+    (packages, nar, hash)
+}
+
+#[test]
+fn an_input_that_does_not_verify_early_is_not_tried_again() {
+    use jdix_nix_build::SourceCache;
+    let setup = Setup::new();
+    let (mut packages, nar, hash) = with_input(&setup);
+    let config = r#"nixConfig.substituters = "file:///asked";"#;
+    packages[0] = Setup::package(&setup.flake("asks", config, false), "a");
+    let mut bad = nar.clone();
+    let text = bad.windows(7).position(|w| w == b"outputs").unwrap();
+    bad[text] = b'O';
+    setup.session.cache.store(&hash, &bad).unwrap();
+    let mut errors = Vec::new();
+    setup
+        .session
+        .evaluate_packages(&packages, |i, evaluated| {
+            // A second attempt would find the right source.
+            setup.session.cache.store(&hash, &nar).unwrap();
+            // The failure comes with its own flake applied, not the first.
+            let cache = setup.session.substituters.borrow().join(" ");
+            let expected = ["file:///asked", "file:///configured"][i.min(1)];
+            assert_eq!(cache, expected);
+            if let Err(err) = evaluated.unwrap() {
+                errors.push((i, err.to_string()));
+            }
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, 1);
+    assert!(errors[0].1.contains("mismatch"), "{errors:?}");
+    assert_eq!(setup.log.take(), ["decide asks", "warn two' is dirty"]);
+}
+
+#[test]
+fn a_remote_flake_that_fails_early_is_not_tried_again() {
+    let setup = Setup::new();
+    let remote = crate::flakeref::parse_flake("github:o/r", None).unwrap();
+    // Offline, and its reference could have pinned a hash.
+    let opened = setup.session.open_ahead(&remote);
+    assert!(matches!(opened, Ahead::Failed(refused) if refused.opened.is_none()));
+    let absent = Setup::package(&setup.base.join("absent"), "a").unwrap();
+    assert!(matches!(
+        setup.session.open_ahead(&absent.flake),
+        Ahead::Later
+    ));
+}
+
+#[test]
+fn without_workers_each_evaluation_runs_on_its_turn() {
+    let setup = Setup::new();
+    let one = setup.flake("one", "", false);
+    let packages = ["a", "bad", "b"].map(|attr| Setup::package(&one, attr));
+    let mut seen = Vec::new();
+    setup
+        .session
+        .evaluate_on(0, &packages, |i, evaluated| {
+            seen.push((i, evaluated.unwrap().is_ok()));
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    assert_eq!(seen, [(0, true), (1, false), (2, true)]);
+}
+
+#[test]
+fn an_input_that_is_missing_early_is_opened_on_its_turn() {
+    use jdix_nix_build::SourceCache;
+    let setup = Setup::new();
+    let (packages, nar, hash) = with_input(&setup);
     assert_eq!(
         setup.run(&packages, true),
         [
@@ -373,13 +439,14 @@ fn a_flake_that_fails_to_open_early_is_not_tried_again() {
             "2 one-b.drv file:///configured",
         ]
     );
-    let flake = &packages[1].as_ref().unwrap().flake;
-    let Ahead::Failed(messages, err) = setup.session.open_ahead(flake) else {
-        panic!("it cannot fetch its input offline");
-    };
-    assert_eq!(messages.len(), 1);
-    assert!(err.to_string().contains("offline"), "{err}");
-    assert!(setup.log.take().is_empty());
+    // Finishing the first package provides it.
+    setup
+        .session
+        .evaluate_packages(&packages, |_, evaluated| {
+            setup.session.cache.store(&hash, &nar).unwrap();
+            evaluated.unwrap().map(|_| ())
+        })
+        .unwrap();
 }
 
 #[test]

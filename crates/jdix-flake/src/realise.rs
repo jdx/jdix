@@ -158,7 +158,7 @@ impl Session {
         &self,
         report: &dyn Reporter,
         flake: &mut Flake,
-    ) -> Result<FetchedSources> {
+    ) -> std::result::Result<FetchedSources, InputError> {
         let mut send = self.sender();
         if !self.overrides.is_empty() {
             let flake_nix_path = if flake.flake_dir.is_empty() {
@@ -166,8 +166,8 @@ impl Session {
             } else {
                 format!("{}/flake.nix", flake.flake_dir)
             };
-            let source = flake.snapshot.source()?;
-            let flake_nix = std::str::from_utf8(source.file(&flake_nix_path)?)
+            let source = flake.snapshot.source().map_err(Error::from)?;
+            let flake_nix = std::str::from_utf8(source.file(&flake_nix_path).map_err(Error::from)?)
                 .map_err(|_| Error::msg("flake.nix is not valid UTF-8"))?
                 .to_owned();
             let old_lock = flake.snapshot.lock().to_owned();
@@ -288,6 +288,49 @@ impl Session {
             self.environment.as_ref(),
         )
         .map_err(|err| self.flake_error(flake, err))
+    }
+}
+
+/// Why the locked inputs of a flake did not open.
+pub(crate) struct InputError {
+    pub error: Error,
+    /// Nothing was refused: a source could not be had, and may be later.
+    pub unavailable: bool,
+}
+
+impl From<Error> for InputError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            unavailable: false,
+        }
+    }
+}
+
+impl From<jdix_nix_build::BuildError> for InputError {
+    fn from(err: jdix_nix_build::BuildError) -> Self {
+        use jdix_nix_build::BuildError;
+        // Bytes that do not verify are reported as invalid data.
+        let unavailable = match &err {
+            BuildError::Fetch { source, .. }
+            | BuildError::Io(source)
+            | BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => {
+                source.kind() != io::ErrorKind::InvalidData
+            }
+            // Includes a store path that no cache has.
+            BuildError::Unsupported(_) => true,
+            _ => false,
+        };
+        Self {
+            error: err.into(),
+            unavailable,
+        }
+    }
+}
+
+impl From<InputError> for Error {
+    fn from(err: InputError) -> Self {
+        err.error
     }
 }
 
