@@ -686,7 +686,7 @@ mod tests {
         for (url, line) in [
             (
                 "https://x@127.0.0.1:1/a@cache.nixos.org",
-                "  substituter https://***@127.0.0.1:1/a@cache.nixos.org\n",
+                "  substituter https://***@127.0.0.1:1/***cache.nixos.org\n",
             ),
             (
                 "https://h.example/https://cache.nixos.org",

@@ -46,7 +46,7 @@ pub fn url(url: &str) -> String {
     };
     let (scheme, rest) = url.split_at(start + end);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
+    let (authority, mut tail) = rest.split_at(end);
     let mut out = scheme.to_owned();
     let parsed = url[start..scheme.len() + end].parse::<Uri>().ok();
     if let Some(parsed) = parsed.as_ref().and_then(Uri::authority) {
@@ -56,6 +56,14 @@ pub fn url(url: &str) -> String {
             out.push_str(&tail[..1]);
             out.push_str(HIDDEN);
             return out;
+        }
+        // After user info, an `@` in the path can be the one that was meant to
+        // end it, with an unescaped `@` and `/` in the password.
+        let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+        if let Some(at) = path.rfind('@').filter(|_| authority.contains('@')) {
+            out.push('/');
+            out.push_str(HIDDEN);
+            tail = &tail[at + 1..];
         }
     } else if authority.is_empty() && is_file(&scheme[start..scheme.len() - 3]) {
         // Only a path follows.
@@ -424,6 +432,7 @@ mod tests {
             "https://example.com:8443/a/b.tar.gz",
             "https://[::1]:8443/x",
             "https://example.com/a@b",
+            "https://example.com/o/pkg@1.2.3.tar.gz",
             "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz",
             "https://registry.npmjs.org/%40scope%2fpkg",
             "https://example.com/a%20b",
@@ -447,21 +456,26 @@ mod tests {
         }
     }
 
-    const CASES: [(&str, &str); 55] = [
+    const CASES: [(&str, &str); 57] = [
         ("https://user:SECRET@h/x", "https://***@h/x"),
         ("https://SECRET@h:1/x", "https://***@h:1/x"),
         ("ssh://git:SECRET@h/x", "ssh://***@h/x"),
-        ("https://:SECRET@h/@s/p", "https://***@h/@s/p"),
+        ("https://:SECRET@h/@s/p", "https://***@h/***s/p"),
         ("https://user:SECRET@[::1]:80/x", "https://***@[::1]:80/x"),
         ("https://user%3ASECRET@h/x", "https://***@h/x"),
         ("https://user:pa@SECRET@h/x", "https://***@h/x"),
         ("https://user:pa'SECRET@h/x", "https://***@h/x"),
-        // An `@` in the path is not the end of any user info.
+        // The host is certain, but the password may go on in the path.
+        ("https://user:pa@w/SECRET@h/x", "https://***@w/***h/x"),
+        (
+            "https://user:pa@w/SEC@RET/SECRET@h/x?a=b@c",
+            "https://***@w/***h/x?a=***",
+        ),
         (
             "https://SECRET@h/o/pkg@1.2.tar.gz",
-            "https://***@h/o/pkg@1.2.tar.gz",
+            "https://***@h/***1.2.tar.gz",
         ),
-        ("https://SECRET@h/a@other/x", "https://***@h/a@other/x"),
+        ("https://SECRET@h/a@other/x", "https://***@h/***other/x"),
         // The parser takes what is before the colon for the host.
         ("https://user:pa/SECRET@h/x", "https://user:***/***"),
         ("https://user:/SECRET@h/x", "https://user:/***"),
