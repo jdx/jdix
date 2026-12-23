@@ -463,9 +463,17 @@ struct Launch {
     hidden: &'static [&'static str],
 }
 
-/// The only place that decides how a sandbox gets its closure: directly if
-/// Bubblewrap takes that command, and otherwise through a view of `objects`
-/// in `directory`. `build` makes the whole command for either way.
+/// Builds with at least this many store paths start faster in a view.
+/// Bubblewrap reads all mounts again after each one it makes, so its time
+/// grows with the square of their number.
+#[cfg(target_os = "linux")]
+const VIEW_PATHS: usize = 250;
+
+/// The only place that decides how a sandbox gets its closure: through a view
+/// of `objects` in `directory` if Bubblewrap doesn't take the usual command,
+/// or if that is a faster way to the same mounts. `build` makes the whole
+/// command for either way. A host that can't make a view still gets every
+/// sandbox that Bubblewrap can start directly.
 #[cfg(target_os = "linux")]
 fn launch(
     directory: Option<&Path>,
@@ -473,14 +481,28 @@ fn launch(
     build: impl Fn(Closure) -> Result<Launch, BuildError>,
 ) -> Result<Command, BuildError> {
     let count = |launch: &Launch| count_arguments(&launch.command, launch.more);
-    let mut launch = build(Closure::Direct)?;
-    if count(&launch) > MAX_ARGUMENTS {
-        launch = build(Closure::View)?;
+    let through_view = || -> Result<Launch, BuildError> {
+        let mut launch = build(Closure::View)?;
         check_arguments(count(&launch), objects.len())?;
+        require_options(&launch.command, launch.hidden)?;
         let view = view::View::new(directory, objects)?;
         launch.mappings.extend(view.mappings());
-    }
-    require_options(&launch.command, launch.hidden)?;
+        Ok(launch)
+    };
+    // Without a directory of its own, a view shows `/nix/store` as one more
+    // mount than Bubblewrap makes.
+    let faster = directory.is_some() && objects.len() >= VIEW_PATHS;
+    #[cfg(test)]
+    let faster = tests::FORCED.get().unwrap_or(faster);
+    let direct = build(Closure::Direct)?;
+    let launch = if count(&direct) > MAX_ARGUMENTS {
+        through_view()?
+    } else if faster && let Ok(launch) = through_view() {
+        launch
+    } else {
+        require_options(&direct.command, direct.hidden)?;
+        direct
+    };
     Ok(watch::watched(
         launch.command,
         launch.mappings,
@@ -894,12 +916,14 @@ impl StorePlan {
         build: &Path,
         closure: bool,
     ) -> io::Result<()> {
-        sandbox.arg("--bind").arg(store).arg("/nix/store");
         // Provide a private writable /tmp before mounting sandbox_paths so
         // any caller-configured path under /tmp mounts on top of it, matching
         // Nix's Linux sandbox and preventing ENOENT for builders/tests that
         // hardcode /tmp instead of $TMPDIR.
         sandbox.args(["--tmpfs", "/tmp"]);
+        // A view brings the closure with this mount, so nothing may come
+        // between the two.
+        sandbox.arg("--bind").arg(store).arg("/nix/store");
         if closure {
             self.mount_closure(sandbox)?;
         }
@@ -1200,6 +1224,14 @@ mod tests {
             Some(args) => args.to_vec(),
             None => args,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        /// Whether [launch] tries a view for what fits without one, in place
+        /// of its own choice.
+        pub(super) static FORCED: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn store_plan(name: &str) -> StorePlan {
