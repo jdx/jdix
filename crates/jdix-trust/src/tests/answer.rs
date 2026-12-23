@@ -1797,6 +1797,8 @@ fn a_change_that_fails_leaves_nothing_looser() {
         Change::Revoke(Revoke::Grant(env("A"))),
         Change::Untrust,
         Change::Ignore,
+        Change::Contents(contents(B)),
+        Change::AllowContents(contents(B)),
     ] {
         let via = match new {
             Change::Allow(_) => "jdix trust",
@@ -1920,11 +1922,18 @@ fn a_grant_after_a_no_brings_nothing_back() {
 fn a_project_grant_after_a_broken_yes_brings_nothing_back() {
     let env = |name| Grant::env(name).unwrap();
     type End = fn(&Fixture);
-    let ends: [(End, &[&str]); 6] = [
+    let ends: [(End, &[&str]); 7] = [
         (|f| assert!(f.set(Trusted)), &["project"]),
         (|f| assert!(f.trust_contents(B)), &["project"]),
         (|f| assert!(f.store.clear_revoked(&f.root).unwrap()), &[]),
         (|f| drop(change(f, Change::Trust)), &["project"]),
+        (
+            |f| {
+                let new = Contents::new(".", ATTR, B).unwrap();
+                drop(change(f, Change::AllowContents(new)));
+            },
+            &["project"],
+        ),
         (
             |f| drop(change(f, Change::Allow(Grant::Project))),
             &["project"],
@@ -1992,4 +2001,75 @@ fn a_new_no_stays_when_its_sync_fails() {
     };
     with_faults(fails, || f.store.set_answer(&f.root, Revoked, VIA)).unwrap_err();
     assert_eq!(f.answer(), Some(Revoked));
+}
+
+fn contents(sha256: &str) -> crate::Contents {
+    crate::Contents::new(".", ATTR, sha256).unwrap()
+}
+
+/// A question can't end a no that the user recorded while it was open.
+#[test]
+fn contents_that_were_asked_about_end_no_decline() {
+    let f = fixture();
+    let run = |new: Change| f.store.change(&f.root, None, new, VIA).unwrap();
+    let trusted = |sha256| {
+        f.store
+            .contents_trusted(&f.root, ".", ATTR, sha256)
+            .unwrap()
+    };
+    f.set(Declined);
+    let declined = Outcome::Declined(f.root.clone());
+    assert_eq!(run(Change::AllowContents(contents(A))), declined);
+    assert_eq!(f.answer(), Some(Declined));
+    assert!(!trusted(A));
+    // The command does.
+    run(Change::Contents(contents(A)));
+    assert!(trusted(A) && !trusted(B));
+    f.set(Revoked);
+    assert!(!trusted(A));
+    run(Change::AllowContents(contents(B)));
+    assert!(trusted(B) && !trusted(A));
+    assert_eq!(f.answer(), Some(ContentsOnly));
+
+    // One of the repository around it stops both.
+    let around = f.root.parent().unwrap().to_owned();
+    f.store.set_answer(&around, Declined, VIA).unwrap();
+    for new in [
+        Change::Contents(contents(A)),
+        Change::AllowContents(contents(A)),
+    ] {
+        let out = f.store.change(&f.root, Some(&around), new, VIA).unwrap();
+        assert_eq!(out, Outcome::Declined(around.clone()));
+    }
+
+    // Nor one that isn't understood.
+    f.set(Revoked);
+    let refusal = f
+        .store
+        .dir()
+        .join("v1/refusals")
+        .join(f.file().file_name().unwrap());
+    fs::write(&refusal, "{}").unwrap();
+    assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert!(!trusted(A));
+
+    // Nor an answer in the project's own file that isn't.
+    fs::remove_file(&refusal).unwrap();
+    let maybe = json!({ "kind": "trust", "answer": "maybe", "granted": T1, "via": VIA });
+    f.put_entries(&[project(T1, VIA), maybe]);
+    let before = fs::read(f.file()).unwrap();
+    assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(fs::read(f.file()).unwrap(), before);
+    assert!(!trusted(A));
+    // An explicit yes replaces it, and an answer that is understood ends.
+    assert!(matches!(
+        run(Change::Contents(contents(A))),
+        Outcome::Done(_)
+    ));
+    assert!(trusted(A));
+    f.put_entries(&[trust(T1, VIA)]);
+    assert_eq!(f.answer(), Some(Revoked));
+    let done = run(Change::AllowContents(contents(B)));
+    assert!(matches!(done, Outcome::Done(_)), "{done:?}");
+    assert!(trusted(B));
 }

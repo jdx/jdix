@@ -1499,7 +1499,9 @@ fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
 /// A build from `dir` ignores the caches of its `jdix.toml` and prints the
 /// commands that grant them; after running those, the build uses them.
 fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     other_cache_in_jdix_toml(fx, dir);
+    support::private(&[dir, &dir.join("jdix.toml")]);
     let build = || {
         let mut command = fx.jdix();
         command
@@ -1520,6 +1522,16 @@ fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
         .unwrap_or_else(|| panic!("{err}"));
     assert!(line.starts_with("jdix trust "), "{line}");
     assert!(line.ends_with(&format!(" {}", dir.display())), "{line}");
+    // Another account's project is named, and that changes nothing else.
+    let file = dir.join("jdix.toml");
+    let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    let named = format!("other accounts can write to {}", file.display());
+    assert!(!err.contains(&named), "{err}");
+    mode(0o666);
+    let theirs = build();
+    assert_eq!(theirs.status.code(), Some(1));
+    assert!(stderr(&theirs).contains(&named), "{}", stderr(&theirs));
+    mode(0o600);
     run_printed(fx, line);
 
     let out = build();
@@ -3470,6 +3482,18 @@ fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
 /// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
 #[cfg(target_os = "linux")]
 fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
+    let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
+    keep_capture_with(fx, drv, variables, functions);
+}
+
+/// [keep_capture] with exactly these functions.
+#[cfg(target_os = "linux")]
+fn keep_capture_with(
+    fx: &Fixture,
+    drv: &str,
+    variables: serde_json::Value,
+    functions: serde_json::Value,
+) {
     use jdix_flake::realise::{Prefix, Runtime};
     let mut prefix = Prefix::new(&fx.root).unwrap();
     prefix.retain(drv, &prefix.path()).unwrap();
@@ -3477,7 +3501,7 @@ fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
         .unwrap()
         .publish(&serde_json::json!({
             "env": {
-                "bashFunctions": { "greet": " \n    echo captured\n" },
+                "bashFunctions": functions,
                 "variables": variables,
             },
             "outputs": {},

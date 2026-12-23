@@ -3,10 +3,11 @@ use super::args::{Develop, PrintDevEnv, Run, Shell};
 use super::flakeref::Installable;
 use super::realise::Purpose;
 use super::realise::select_outputs;
+use super::strict::{self, Ask};
 use super::{Context, Error, Result, devenv, store};
 use jdix_nix_build::{AppProgram, Installable as Select};
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -51,6 +52,7 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>) -> Result<(
     let app = AppProgram::new(&evaluation.resolved)?;
     let realised = session.realise_evaluation(&evaluation, Purpose::Run(&app), &fetches)?;
     drop(fetches);
+    strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
     let mut command = Command::new(&realised.path);
     command.args(&args);
     exec(command, realised.path.as_os_str())
@@ -79,6 +81,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
                         session.realise_evaluation(&evaluation, Purpose::Build(&name), &fetches)?;
                     bins.push(r.path.join("bin"));
                 }
+                strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
             }
             Installable::StorePath(path) => {
                 let r = store::find_realised(&session.root, &path)?.ok_or_else(|| {
@@ -156,13 +159,19 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     if let Some(profile) = &enter.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
+    let reference = enter.installable.as_deref();
+    // Without `data_only` everything the project sets runs, also when there is
+    // no hook.
+    let data_only = enter.data_only && matches!(enter.hook, Hook::Skip);
+    let strict = !data_only && strict::check_shell(ctx, &captured, reference)?;
     let hook = match enter.hook {
         Hook::Run => true,
         Hook::Skip => false,
-        Hook::Check => super::trust::hook_allowed(&captured, enter.installable.as_deref())?,
+        Hook::Check if strict => captured.shell_hook().is_some(),
+        Hook::Check => super::trust::hook_allowed(&captured, reference)?,
     };
-    if enter.data_only && !hook {
-        data_only(ctx, &mut captured)?;
+    if enter.data_only && !hook && !strict {
+        self::data_only(ctx, &mut captured, reference, Ask::Person)?;
     }
     let cwd = std::env::current_dir()?;
     let script = captured.script_with(&cwd, hook);
@@ -213,9 +222,19 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     failed
 }
 
-/// [super::trust::data_only], with a warning for each variable left out.
-fn data_only(ctx: &Context, captured: &mut devenv::Captured) -> Result<()> {
-    for warning in super::trust::data_only(captured)? {
+/// [super::trust::data_only], with a warning for each variable left out. With
+/// strict trust, a yes to the shell keeps them all.
+fn data_only(
+    ctx: &Context,
+    captured: &mut devenv::Captured,
+    reference: Option<&str>,
+    ask: Ask,
+) -> Result<()> {
+    let warnings = match strict::data_only(ctx, captured, reference, ask)? {
+        Some(warnings) => warnings,
+        None => super::trust::data_only(captured)?,
+    };
+    for warning in warnings {
         ctx.warn(&warning);
     }
     Ok(())
@@ -266,6 +285,7 @@ pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
     if let Some(profile) = &cmd.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
+    strict::check_shell(ctx, &captured, cmd.installable.as_deref())?;
     let mut out = std::io::stdout().lock();
     if cmd.json {
         writeln!(out, "{}", captured.json())?;
@@ -313,9 +333,18 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     }
     let session = ctx.session()?;
     let mut captured = devenv::capture_available(&session, cmd.flake.as_deref())?;
-    let hook = cmd.hook && super::trust::hook_allowed(&captured, cmd.flake.as_deref())?;
-    if !hook {
-        data_only(ctx, &mut captured)?;
+    let reference = cmd.flake.as_deref();
+    let strict = cmd.hook && strict::check_shell(ctx, &captured, reference)?;
+    let hook = match strict {
+        true => captured.shell_hook().is_some(),
+        false => cmd.hook && super::trust::hook_allowed(&captured, reference)?,
+    };
+    if !hook && !strict {
+        // A shell that loads this, as on every `cd`, is no place for a question.
+        let typed =
+            std::io::stdout().is_terminal() && std::env::var_os("DIRENV_IN_ENVRC").is_none();
+        let ask = if typed { Ask::Person } else { Ask::No };
+        data_only(ctx, &mut captured, reference, ask)?;
     }
     let cwd = std::env::current_dir()?;
     let mut out = std::io::stdout().lock();

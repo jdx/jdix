@@ -2,7 +2,7 @@
 //! their names, so each project needs a `go-proxy` grant in the shared store:
 //! for one exact `go.sum`, for one version of a module, or for module paths.
 //! Without one, the user's own Go settings can refuse a module unasked.
-use super::trust::{Named, fail, record, shell_word, standing, store, visible};
+use super::trust::{Named, base_args, fail, foreign, record, shell_word, standing, store, visible};
 use super::{Error, Result, dirs};
 use jdix_flake::http::redact_url;
 use jdix_flake::source::{self, Flake};
@@ -365,8 +365,20 @@ pub fn allowed(
         (request.go_sum(), owned(all), owned(required))
     });
     let prompter = super::prompter();
+    let dir = match &*flake.flake_dir {
+        "" => ".",
+        dir => dir,
+    };
+    let owner = || {
+        (!flake.is_remote())
+            .then(|| foreign(&flake.root, dir))
+            .flatten()
+    };
     let mut ask = |list: &str, question: &str| -> Result<bool> {
         eprint!("{list}");
+        if let Some(foreign) = owner() {
+            eprintln!("{foreign}");
+        }
         Ok(prompter.confirm_trust(question, false)?.is_yes())
     };
     let ask: Option<Ask> = if prompter.can_ask() && !offline {
@@ -380,14 +392,15 @@ pub fn allowed(
         return remote_allowed(&redact_url(&flake.url()), &needs, settings, ask, earlier);
     }
     needs.keep_current_files(&flake.root);
-    let dir = match &*flake.flake_dir {
-        "" => ".",
-        dir => dir,
-    };
     // Only `path:` leaves Git out at the top of a worktree.
     let named = Named::source(&flake.root, dir, flake.git.is_none());
     let project = (&*flake.root, &named);
-    project_allowed(&store()?, cache_dir, project, needs, settings, ask, earlier)
+    project_allowed(&store()?, cache_dir, project, needs, settings, ask, earlier).map_err(|err| {
+        match owner() {
+            Some(foreign) => Error::msg(format!("{foreign}. {err}")),
+            None => err,
+        }
+    })
 }
 
 /// What an error says instead of the list after a question with the list.
@@ -565,7 +578,7 @@ fn allow_commands(
             .or_default()
             .push(grant);
     }
-    let mut commands: Vec<String> = first.iter().map(|named| named.trust("")).collect();
+    let mut commands: Vec<String> = first.iter().map(|named| named.trust(base_args())).collect();
     for (dir, grants) in by_dir {
         let grants: String = grants
             .iter()

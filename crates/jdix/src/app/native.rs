@@ -483,9 +483,27 @@ pub struct Trust {
     /// Remove every grant for the project, let none count from now on, and never ask about it
     #[usage(long, effect = "destructive")]
     pub ignore: bool,
+    /// With strict-trust, trust the current code of this attribute (default: the default dev shell)
+    #[usage(long, value_name = "ATTR")]
+    pub attribute: Option<String>,
+    /// With --attribute, record nothing unless its code has this SHA-256, as in the command that a refusal prints
+    #[usage(long, value_name = "SHA256")]
+    pub digest: Option<String>,
     /// The project (default: the one here), or a local flake reference, such as `path:<dir>`
     #[usage(arg)]
     pub path: Option<PathBuf>,
+}
+
+impl Trust {
+    /// Whether this only shows or takes back what was recorded.
+    fn allows_nothing(&self) -> bool {
+        // `--show hook` and the like evaluate the project.
+        let grants =
+            matches!(&self.show, Some(Some(word)) if jdix_trust::AllowRequest::parse(word).is_ok());
+        self.allow.is_empty()
+            && (self.untrust || self.ignore || !self.revoke.is_empty() || self.show.is_some())
+            && !grants
+    }
 }
 
 /// Emit JSON Schema for jdix.toml and config.toml
@@ -614,12 +632,29 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         _ => {}
     }
 
+    let settings = match settings::load_native(&cli_layer) {
+        Ok(settings) => settings,
+        Err(err) => {
+            return match cli.command {
+                // A no needs no settings, and must work when they are broken.
+                Verb::Trust(cmd) if cmd.allows_nothing() => {
+                    super::warn(&err.to_string());
+                    let ctx = Context {
+                        globals: Globals::default(),
+                        config: super::config::Config::default(),
+                    };
+                    super::trust::trust(&ctx, cmd)
+                }
+                _ => Err(err),
+            };
+        }
+    };
     let settings::NativeResolution {
         config,
         mut resolved,
         project_caches: requested_project_caches,
         active_files,
-    } = settings::load_native(&cli_layer)?;
+    } = settings;
     let verbosity = if cli.quiet {
         -1
     } else {
@@ -633,6 +668,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         ..Globals::default()
     };
     let mut ctx = Context { globals, config };
+    super::strict::tell(&ctx);
     // Untrusting reads no grants, so an unreadable project file can go.
     // Passive commands inspect state without prompting to modify grants.
     if !matches!(
@@ -855,6 +891,8 @@ fn project_caches(
             super::trust::caches_allowed(
                 &root,
                 ".",
+                // Canonical like the root, so that it is seen to be in it.
+                &project.dir.canonicalize()?,
                 &format!("{}", project.file.display()),
                 &requested,
             )?

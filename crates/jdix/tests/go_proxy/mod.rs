@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Output;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -415,6 +416,36 @@ fn modules_are_fetched_only_with_a_grant_for_this_go_sum() {
         assert_eq!(err.contains("is ignored: you chose"), flag == "--ignore");
         assert_eq!(go.sent(), [""; 0]);
     }
+    // Whose project it is matters to whoever reads that.
+    let flake = go.fx.flake.join("flake.nix");
+    let mode = |mode| fs::set_permissions(&flake, fs::Permissions::from_mode(mode)).unwrap();
+    for (bits, named) in [(0o666, true), (0o600, false)] {
+        mode(bits);
+        let out = go
+            .command(env!("CARGO_BIN_EXE_jdix"))
+            .env("JDIX_ROOT", go.fx.base.join("refused"))
+            .args(["build", ".#one"])
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert_eq!(err.contains("other accounts can write to"), named, "{err}");
+        #[cfg(target_os = "linux")]
+        let mut script = go.command("script");
+        #[cfg(target_os = "linux")]
+        script.env("JDIX_ROOT", go.fx.base.join("refused"));
+        #[cfg(target_os = "linux")]
+        if let Some(text) = crate::trust::strict::on_terminal(
+            script,
+            &format!("'{}' build .#one", env!("CARGO_BIN_EXE_jdix")),
+            "Allow them for this project?",
+            Some("n"),
+            || {},
+        ) {
+            let (before, _) = text.split_once("Allow them for this project?").unwrap();
+            assert_eq!(before.contains("other accounts can write to"), named);
+        }
+    }
     assert_success(&go.jdix(&["trust"]));
 
     // Another go.sum is another list, and its old grant says nothing about it.
@@ -644,4 +675,43 @@ fn a_flake_below_its_source_gets_a_command_that_works() {
         assert_success(&go.jdix(&["build", &package]));
         assert!(go.sent().iter().any(|url| url.ends_with(".zip")));
     }
+}
+
+/// With strict trust, the commands about modules allow those and no code, also
+/// after a no and for an answer on a terminal.
+#[test]
+fn a_message_about_go_modules_allows_no_code() {
+    let go = Go::new(&[LIB]);
+    let config = go.fx.config.join("jdix");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "strict-trust = true\n").unwrap();
+    let store = crate::trust::store(&go.fx);
+    let base = format!("jdix trust --allow project {}", go.root());
+    let no_code = || {
+        let grants = store.load(&go.fx.flake).unwrap();
+        assert!(grants.project().is_some());
+        assert_eq!(store.answer(&go.fx.flake).unwrap(), None);
+    };
+    for untrusted in [false, true] {
+        if untrusted {
+            assert_success(&go.jdix(&["trust", "--untrust"]));
+        }
+        let (_, command) = go.refused(&["build", ".#one"]);
+        assert!(command.starts_with(&base), "{command}");
+        go.run_printed(&command);
+        no_code();
+    }
+    assert_success(&go.jdix(&["trust", "--untrust"]));
+    if let Some(out) = go.terminal("build .#one", "y\n") {
+        let text = stdout(&out) + &stderr(&out);
+        let (_, command) = text
+            .split_once("once the project is trusted: ")
+            .expect(&text);
+        go.run_printed(command.lines().next().unwrap());
+        no_code();
+    } else {
+        let (_, command) = go.refused(&["build", ".#one"]);
+        go.run_printed(&command);
+    }
+    assert_success(&go.jdix(&["build", ".#one"]));
 }

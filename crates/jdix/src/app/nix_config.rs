@@ -159,7 +159,13 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
                     dir => dir,
                 };
                 let what = format!("flake '{}'", redact_url(&flake.url()));
-                only = trust::caches_allowed(&flake.root, dir, &what, &requested)?;
+                only = trust::caches_allowed(
+                    &flake.root,
+                    dir,
+                    &flake.root.join(dir),
+                    &what,
+                    &requested,
+                )?;
                 only.is_some()
             }
             // Nothing to grant, a remote flake, or a value a grant cannot hold.
