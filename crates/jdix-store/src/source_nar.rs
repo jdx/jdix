@@ -14,6 +14,7 @@ impl Client {
     ///
     /// The narinfo must be signed by a trusted key, name that path and
     /// digest and list no references, and the NAR may not exceed `max_nar`.
+    /// Only a signed size over `max_nar` gives [Error::Limit].
     /// The digest of the returned bytes is not checked yet: read them with
     /// [crate::source::TarballLimits::read_nar] before using any. The reader
     /// fails with [io::ErrorKind::InvalidData] unless the NAR ends at exactly
@@ -44,13 +45,14 @@ impl Client {
             .take(MAX_INFO + 1)
             .read_to_string(&mut text)
             .map_err(|source| Error::Fetch { key, source })?;
-        if text.len() as u64 > MAX_INFO {
-            return Err(Error::Limit);
-        }
         let refuse = |reason| Error::Metadata {
             path: path.clone(),
             reason,
         };
+        // Not [Error::Limit]: nothing signed says that the tree is too large.
+        if text.len() as u64 > MAX_INFO {
+            return Err(refuse("narinfo exceeds the size limit"));
+        }
         let object = self.parse(&path, &text).map_err(refuse)?;
         let mut expected = String::from("sha256:");
         append_nix32(&mut expected, &nar_sha256);
