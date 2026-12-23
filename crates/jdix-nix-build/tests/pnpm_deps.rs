@@ -786,6 +786,31 @@ fn installs_from_a_directory_of_the_source() {
     ] {
         realize(root, &[("pnpm-lock.yaml", "other")]).unwrap();
     }
+    // Only one before the install counts for it.
+    for (from, to) in [
+        ("\npopd\n", "\ncd app/ui\npopd\n"),
+        (
+            "\npnpm install",
+            "\nif [[ 3 -ge 3 ]]; then\ncd app/ui\nfi\npnpm install",
+        ),
+        ("\nrunHook postInstall", "\ncd app/ui\nrunHook postInstall"),
+        ("runHook preInstall\n", "cd app/ui\nrunHook preInstall\n"),
+        ("runHook preInstall\n", "cd app/ui\n"),
+    ] {
+        let dirs = Dirs::new();
+        let lock = lock();
+        let inputs = dirs.source(&[
+            ("app/ui/package.json", "{}"),
+            ("app/ui/pnpm-lock.yaml", &lock),
+        ]);
+        let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+        let install = drv["env"]["installPhase"].as_str().unwrap();
+        assert_eq!(install.matches(from).count(), 1, "{from}");
+        drv["env"]["installPhase"] = json!(install.replace(from, to));
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = "installPhase: cd app/ui";
+        assert!(error.to_string().contains(reason), "{to}: {error}");
+    }
     for (root, files, reason) in [
         ("source", vec![], "pnpm-lock.yaml"),
         ("other/app/ui", vec![], "sourceRoot other/app/ui"),
