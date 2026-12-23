@@ -1729,11 +1729,8 @@ fn trust_records_and_revokes_grants() {
         trust(&["--allow", "project"]),
         format!("project was already allowed for {root}\n")
     );
-    let trusted = trust(&[]);
-    assert!(
-        trusted.starts_with(&format!("trusted {root}\n")),
-        "{trusted}"
-    );
+    let said = trust(&[]).starts_with(&format!("trusted {root}\n"));
+    assert!(said, "the first line names the project");
     assert_eq!(trust(&[]), format!("{root} was already trusted\n"));
     assert_eq!(
         trust(&["--allow", "env:API_URL"]),
