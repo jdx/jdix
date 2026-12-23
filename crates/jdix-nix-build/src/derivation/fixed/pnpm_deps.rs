@@ -230,6 +230,8 @@ pub(super) struct PnpmDeps {
     /// The names of the projects to install, or `.` for the root one. All
     /// projects if empty.
     filters: BTreeSet<String>,
+    /// Whether this pnpm skips a document before the lockfile.
+    environment: bool,
     /// Whether this pnpm installs the whole workspace despite the filters.
     whole: bool,
     /// Whether this pnpm reads settings from the workspace file.
@@ -385,6 +387,7 @@ fn parse(
                 directories: pnpm == Pnpm::V10 && !before(version, [10, 34, 10]),
             },
             filters,
+            environment: pnpm == Pnpm::V10 && !before(version, [10, 33, 0]),
             whole: before(version, [9, 5, 0]),
             workspace_settings: pnpm == Pnpm::V10 && !before(version, [10, 6, 0]),
         }),
@@ -676,7 +679,10 @@ pub(super) fn realize(
     if !fs::symlink_metadata(&src)?.is_dir() {
         return Err(unsupported("requires a directory src".into()));
     }
-    let lock = read_lock(&src, &[PNPM_LOCK], drv)?;
+    let mut lock = read_lock(&src, &[PNPM_LOCK], drv)?;
+    if deps.environment {
+        lock.drain(..environment_len(&lock));
+    }
     let bad_lock = |reason: String| failed(format!("invalid {PNPM_LOCK}: {reason}"));
     let lock = String::from_utf8(lock).map_err(|_| bad_lock("not UTF-8".into()))?;
     let lock = Yaml::parse(&lock).map_err(|reason| match reason.as_str() {
@@ -793,6 +799,19 @@ pub(super) fn realize(
     let hooks = PNPMFILES.map(|file| src.join(file).exists().then_some(file));
     let hooks: Vec<_> = hooks.into_iter().flatten().collect();
     Ok((!hooks.is_empty()).then(|| format!("{} in src did not run", hooks.join(" and "))))
+}
+
+/// The length of the document that pnpm 11 and later can write before the
+/// lockfile, with the marker after it. It pins what pnpm itself needs: its own
+/// version and configuration dependencies. pnpm 10.33 and later 10 look for the
+/// same two markers and never read what is between them.
+fn environment_len(lock: &[u8]) -> usize {
+    const START: &[u8] = b"---\n";
+    const NEXT: &[u8] = b"\n---\n";
+    let next = lock
+        .strip_prefix(START)
+        .and_then(|rest| rest.windows(NEXT.len()).position(|bytes| bytes == NEXT));
+    next.map_or(0, |at| START.len() + at + NEXT.len())
 }
 
 /// Refuse project settings that change which packages are in the store, or that

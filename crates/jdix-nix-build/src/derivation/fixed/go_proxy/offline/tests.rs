@@ -173,11 +173,8 @@ fn zip_checksum_work_uses_the_expansion_budget() {
     let module = GoModule::new(MODULE, VERSION).unwrap();
     let bytes = archive("lib.go", LIB);
     let mut expanded = MOD.len() + LIB.len();
-    let limits = TarballLimits {
-        nar_bytes: 1,
-        ..TarballLimits::default()
-    };
-    let digest = zip_hash(&module, &bytes, limits, &mut expanded).unwrap();
+    let mut zip = unzip::open(Cursor::new(&bytes), 10, false).unwrap();
+    let digest = module.zip_hash(&mut zip, &mut expanded).unwrap();
     assert_eq!(
         BASE64_STANDARD.encode(digest),
         "SNaVG1s5Ps3hy6vfCDFMFAIcnnVngameNHa0NfJVb7U="

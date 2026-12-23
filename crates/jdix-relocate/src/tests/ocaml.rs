@@ -316,6 +316,10 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("runtime.byte", chosen_runtime(path)),
         ("runtime-launch-info", launch_info(path)),
         (
+            "oxcaml/runtime-launch-info",
+            format!("sh\n{path}/bin\0\n").into_bytes(),
+        ),
+        (
             "darwin/runtime-launch-info",
             darwin_launch_info(path, "/usr/lib"),
         ),
@@ -442,6 +446,33 @@ fn refuses_references_outside_strings() {
     }
 }
 
+// The version does not decide whether a file in OCaml's layout is relocated.
+#[test]
+fn relocates_the_layout_of_ocaml_in_the_version_of_oxcaml() {
+    let (store, paths) = fixture();
+    let relocated = paths.by_source[&store.store_path].to_str().unwrap();
+    let files = |path: &str| {
+        let value = || tree(path).marshal();
+        let units = [(vec![0x54, 0, 0, 0], [value(), plain()].concat())];
+        // Too short for a reference, whatever its first bytes are.
+        let digest = value()[..16].to_vec();
+        [
+            ("interface", object(b'I', &[value(), plain(), value()])),
+            ("unit", library(b'O', &units, path)),
+            ("library", library(b'A', &units, path)),
+            ("code", object(b'Y', &[value(), digest])),
+        ]
+        .map(|(name, bytes)| (name, oxcaml(bytes)))
+    };
+    for ((name, mut bytes), (_, expected)) in
+        files(&store.store_path).into_iter().zip(files(relocated))
+    {
+        binary::rewrite(&mut bytes, &paths, &mut Report::default())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(bytes == expected, "{name}");
+    }
+}
+
 #[test]
 fn refuses_compiled_ocaml_files_of_another_layout() {
     let (store, _) = fixture();
@@ -477,10 +508,6 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
             ]
             .concat(),
         ),
-        (
-            "OxCaml interface without a section",
-            [b"Caml1999I561".to_vec(), three.concat()].concat(),
-        ),
         ("section in another version", other_version),
         (
             "section that ends in a value",
@@ -504,15 +531,7 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
         ),
         (
             "OxCaml code that ends in a value cut short",
-            oxcaml_code(&[value(), value()[..16].to_vec()], 0),
-        ),
-        (
-            "OCaml unit in a file from OxCaml",
-            oxcaml(library(b'O', &units, &store.store_path)),
-        ),
-        (
-            "OCaml library in a file from OxCaml",
-            oxcaml(library(b'A', &units, &store.store_path)),
+            oxcaml_code(&[value(), value(), value()[..16].to_vec()], 0),
         ),
         (
             "OxCaml unit in another version",
@@ -759,6 +778,16 @@ fn relocates_the_program_of_a_launcher_like_a_file_of_its_own() {
     binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
     binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
     assert_eq!(launcher[start..], program);
+}
+
+#[test]
+fn refuses_launchers_with_anything_else_after_the_directory() {
+    let (store, paths) = fixture();
+    for end in ["\0", "\0\n\0", "\0\nx", "\0\0\n"] {
+        let mut bytes = format!("sh\n{}/bin{end}\x01", store.store_path).into_bytes();
+        let error = binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{end:?}");
+    }
 }
 
 #[test]

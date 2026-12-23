@@ -517,7 +517,8 @@ fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
     assert_eq!(receipt.fetched()[0].store_path, path);
 
     // Persist the receipt, then restore it with no transport at all.
-    let receipt_path = dirs.tmp.path().join("receipt.json");
+    // On macOS, `/tmp` is a link.
+    let receipt_path = dirs.tmp.path().canonicalize().unwrap().join("receipt.json");
     let pin = receipt.publish(&receipt_path).unwrap();
     let receipt = LocalBuildReceipt::open(&receipt_path, pin).unwrap();
     // The receipt grants no approval of its own.

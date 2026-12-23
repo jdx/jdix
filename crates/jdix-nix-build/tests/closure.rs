@@ -23,6 +23,9 @@ mod fixed;
 #[path = "closure/fixed_nars.rs"]
 mod fixed_nars;
 #[cfg(target_os = "linux")]
+#[path = "closure/go_modules.rs"]
+mod go_modules;
+
 #[path = "closure/go_proxy.rs"]
 mod go_proxy;
 #[cfg(target_os = "linux")]
@@ -34,6 +37,9 @@ mod ifd;
 #[cfg(target_os = "linux")]
 #[path = "closure/linked.rs"]
 mod linked;
+#[cfg(target_os = "linux")]
+#[path = "closure/mix_deps.rs"]
+mod mix_deps;
 #[cfg(target_os = "linux")]
 #[path = "closure/multi.rs"]
 mod multi;
