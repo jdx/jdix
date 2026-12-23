@@ -591,6 +591,13 @@ example.org/win/deep/er
     requests.dedup();
     assert_eq!(requests.len(), case.requests.len());
     assert!(!requests.iter().any(|path| path.contains("v1.3.0")));
+
+    // No package can be in this module, so only its `go.mod` is needed.
+    let mut case = Case::new(&format!("{}require example.org/cmd v1.0.0\n", go_1_22()));
+    case.vendor().unwrap();
+    let requests = case.requests.iter();
+    let of_cmd: Vec<_> = requests.filter(|path| path.contains("/cmd/")).collect();
+    assert_eq!(of_cmd, ["example.org/cmd/@v/v1.0.0.mod"]);
 }
 
 #[test]
@@ -685,14 +692,17 @@ fn stops_where_go_or_the_builder_would() {
         assert!(stop.starts_with(reason), "{name}: {stop}");
     }
 
-    // Both a main module's file and that of a replacement have a limit.
-    for name in ["go.mod", "local/go.mod"] {
+    // Both a main module's file and that of a replacement have a limit, and so
+    // does every Go file.
+    for (name, limit) in [("go.mod", 16), ("local/go.mod", 16), ("main.go", 64)] {
         let mut case = Case::new(&go_1_22());
         let mut file = fs::OpenOptions::new();
         let file = file.write(true).open(case.source().join(name)).unwrap();
-        file.set_len((16 << 20) + 1).unwrap();
+        file.set_len((limit << 20) + 1).unwrap();
         let stop = case.vendor().unwrap_err();
-        assert!(stop.contains("go.mod exceeds 16 MiB"), "{name}: {stop}");
+        let (_, file) = name.rsplit_once('/').unwrap_or(("", name));
+        let reason = format!("{file} exceeds {limit} MiB");
+        assert!(stop.ends_with(&reason), "{name}: {stop}");
     }
 
     let mut case = Case::new(&go_1_22());
@@ -795,6 +805,31 @@ fn vendors_unusual_files_like_go() {
     let stop = project(&files, &links[2..3]).unwrap_err();
     assert!(stop.contains("cannot embed irregular file"), "{stop}");
 
+    // Names need Unicode letters: U+093E is alphabetic, but a mark. Go 1.25 and
+    // 1.27 leave such a directory or hidden file out, and refuse others.
+    let embeds = format!("{EMBED} all:data\nvar B string\n");
+    let files = [
+        ("dep/pkg/b.go", &*embeds),
+        ("dep/pkg/data/\u{e01}.txt", "letter"),
+        ("dep/pkg/data/x\u{93e}/a.txt", "mark"),
+        ("dep/pkg/data/_\u{93e}.txt", "mark"),
+        ("dep/pkg/data/\u{93e}.txt", "mark"),
+    ];
+    assert_eq!(
+        project(&files[..4], &[]).unwrap(),
+        [
+            "pkg/a.go",
+            "pkg/b.go",
+            "pkg/data/a.txt",
+            "pkg/data/\u{e01}.txt"
+        ]
+    );
+    let stop = project(&files[1..], &[]).unwrap_err();
+    assert!(
+        stop.contains("cannot embed data/\u{93e}.txt: invalid name"),
+        "{stop}"
+    );
+
     // A nested `vendor` directory is a package, but those below it are not.
     let files = [
         (
@@ -825,6 +860,27 @@ fn reads_only_files_in_the_source() {
     assert!(stop.ends_with("pkg leads out of src"), "{stop}");
 
     let mut case = Case::new(&go_1_22().replace("=> ./local", "=> ../local"));
+    case.write("../local/go.mod", "module example.org/local\n");
+    let stop = case.vendor().unwrap_err();
+    assert_eq!(stop, "../local leads out of src");
+}
+
+/// Go 1.25 and 1.27 take `..` for the name before it, also after a link.
+#[test]
+fn a_replacement_is_the_directory_go_takes() {
+    let mut case = Case::new(&go_1_22().replace("=> ./local", "=> ./link/.././local"));
+    case.write("other/local/go.mod", "module example.org/local\n");
+    case.write("other/local/pkg/wrong.go", "package pkg\n");
+    fs::create_dir(case.source().join("other/dir")).unwrap();
+    std::os::unix::fs::symlink("other/dir", case.source().join("link")).unwrap();
+    let vendored = case.vendor().unwrap();
+    assert!(vendored.contains_key("example.org/local/pkg/pkg.go"));
+    assert!(!vendored.contains_key("example.org/local/pkg/wrong.go"));
+    let line = "# example.org/local v0.0.0 => ./link/.././local\n";
+    assert!(vendored["modules.txt"].contains(line));
+
+    // More of them than names still leave the source.
+    let mut case = Case::new(&go_1_22().replace("=> ./local", "=> ./local/../../local"));
     case.write("../local/go.mod", "module example.org/local\n");
     let stop = case.vendor().unwrap_err();
     assert_eq!(stop, "../local leads out of src");

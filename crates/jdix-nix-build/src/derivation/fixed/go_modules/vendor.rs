@@ -1,7 +1,7 @@
 //! Write the `vendor` directory of a module, see
 //! <https://go.dev/ref/mod#go-mod-vendor>.
 
-use super::embed::{self, join};
+use super::embed::{self, Work, join};
 use super::gomod::{Version, compare};
 use super::loader::{Loader, Package, is_regular};
 use super::source;
@@ -12,7 +12,7 @@ use crate::derivation::fixed::go_proxy::PublicGoProxy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The most files in the output, and their size. A store path of more entries
 /// is refused later.
@@ -61,6 +61,7 @@ pub(super) fn vendor(
         files: BTreeSet::new(),
         bytes: 0,
         visited: BTreeSet::new(),
+        work: Work::new(),
         strip_module_files: loader.main.at_least(17),
         embed_tests: !(recent && loader.main.at_least(22)),
     };
@@ -73,8 +74,7 @@ pub(super) fn vendor(
             output.package(&tree, &module.path, &path, &package.dir)?;
         }
     }
-    fs::write(out.join("modules.txt"), list)?;
-    Ok(())
+    output.write("modules.txt", &list)
 }
 
 fn in_order(a: &Version, b: &Version) -> std::cmp::Ordering {
@@ -177,6 +177,8 @@ struct Output<'a> {
     bytes: u64,
     /// Modules and directories in the output that have their metadata.
     visited: BTreeSet<(String, String)>,
+    /// What the embed patterns of all packages may still cost.
+    work: Work,
     /// Whether to leave out `go.mod` and `go.sum` files.
     strip_module_files: bool,
     /// Whether to copy the files that tests embed.
@@ -215,7 +217,7 @@ impl Output<'_> {
         self.metadata(tree, module, path, dir)?;
         let mut embedded = BTreeSet::new();
         for pattern in patterns {
-            embedded.extend(embed::resolve(tree, dir, &pattern)?);
+            embedded.extend(embed::resolve(tree, dir, &pattern, &mut self.work)?);
         }
         for file in embedded {
             let to = join(path, &file);
@@ -255,14 +257,67 @@ impl Output<'_> {
 
     /// Copy a file, over what another module may have had there.
     fn copy(&mut self, tree: &Tree, from: &str, to: &str) -> Result<(), Stop> {
+        let dest = self.reserve(to)?;
+        self.bytes += tree.copy(from, &dest, MAX_BYTES - self.bytes)?;
+        Ok(())
+    }
+
+    /// Write a file that is in no module.
+    fn write(&mut self, to: &str, text: &str) -> Result<(), Stop> {
+        let bytes = self.bytes.saturating_add(text.len() as u64);
+        if bytes > MAX_BYTES {
+            return Err("the vendored files exceed the size limit".to_owned().into());
+        }
+        let dest = self.reserve(to)?;
+        fs::write(dest, text)?;
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Count the file `to`, and return where to create it.
+    fn reserve(&mut self, to: &str) -> Result<PathBuf, Stop> {
         let dest = self.root.join(to);
         if self.files.contains(to) {
             fs::remove_file(&dest)?;
         } else if self.files.len() == MAX_FILES {
             return Err(format!("more than {MAX_FILES} files").into());
         }
-        self.bytes += tree.copy(from, &dest, MAX_BYTES - self.bytes)?;
         self.files.insert(to.to_owned());
-        Ok(())
+        Ok(dest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_the_list_of_modules_in_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = |files: usize, bytes| Output {
+            root: dir.path(),
+            files: (0..files).map(|i| i.to_string()).collect(),
+            bytes,
+            visited: BTreeSet::new(),
+            work: Work::new(),
+            strip_module_files: true,
+            embed_tests: false,
+        };
+        let list = dir.path().join("modules.txt");
+        for (files, bytes, reason) in [
+            (MAX_FILES, 0, "more than 400000 files"),
+            (0, MAX_BYTES - 3, "the vendored files exceed the size limit"),
+        ] {
+            let stop = output(files, bytes).write("modules.txt", "list");
+            let Err(Stop::Reason(stop)) = stop else {
+                panic!("{stop:?}");
+            };
+            assert_eq!(stop, reason);
+            assert!(!list.exists());
+        }
+        let mut output = output(MAX_FILES - 1, MAX_BYTES - 4);
+        output.write("modules.txt", "list").unwrap();
+        assert_eq!((output.files.len(), output.bytes), (MAX_FILES, MAX_BYTES));
+        assert_eq!(fs::read_to_string(list).unwrap(), "list");
     }
 }

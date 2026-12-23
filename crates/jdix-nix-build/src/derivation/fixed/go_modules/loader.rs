@@ -294,7 +294,7 @@ impl<'a, 'b> Loader<'a, 'b> {
         if path.starts_with('/') {
             return Err(format!("the replacement {path} is not in src").into());
         }
-        let tree = Directory::new(self.source, &join(self.dir, path))?;
+        let tree = Directory::new(self.source, &clean(&join(self.dir, path)))?;
         let tree = tree.ok_or_else(|| format!("the replacement {path} is no directory"))?;
         Ok(Tree::Directory(tree))
     }
@@ -433,6 +433,20 @@ fn proxied(module: &Version) -> Result<GoModule, Stop> {
     let Version { path, version } = module;
     GoModule::new(path, version)
         .ok_or_else(|| format!("the module {path}@{version} cannot come from the proxy").into())
+}
+
+/// `path` without `.` and `name/..`. As in Go, that does not look at links: the
+/// system would take `link/..` for the parent of the link's target.
+fn clean(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match (part, parts.last()) {
+            ("" | ".", _) => {}
+            ("..", Some(&last)) if last != ".." => _ = parts.pop(),
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// With a `go.work` file Go would vendor for the whole workspace.

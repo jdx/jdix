@@ -1,13 +1,55 @@
 //! The files that `//go:embed` patterns name, see <https://pkg.go.dev/embed>.
 
 use super::Stop;
-use super::tree::{Kind, Tree};
+use super::tree::{Entries, Kind, Tree};
 use std::collections::BTreeSet;
 
 /// The most patterns that one package has, and the bytes of one. A pattern names
 /// a path, and those have at most 4 KiB.
 const MAX_PATTERNS: usize = 10_000;
 const MAX_PATTERN: usize = 4096;
+
+/// What all patterns of an output may cost, and the least for listing a
+/// directory and for each of its entries. The unit is one token of a pattern for
+/// one character of a name.
+const MAX_WORK: u64 = 1 << 32;
+const LIST_WORK: u64 = 512;
+const ENTRY_WORK: u64 = 64;
+
+/// What the search for embedded files may still cost. Patterns can overlap, so
+/// the limits on patterns and files alone do not bound it.
+pub(super) struct Work(u64);
+
+impl Work {
+    pub(super) fn new() -> Self {
+        Self(MAX_WORK)
+    }
+
+    fn charge(&mut self, dir: &str, work: u64) -> Result<(), Stop> {
+        let left = self.0.checked_sub(work);
+        self.0 = left
+            .ok_or_else(|| Stop::from(format!("{dir}: the embed patterns take too much work")))?;
+        Ok(())
+    }
+
+    /// The entries of the directory `path`, or none if it is not one.
+    fn list(&mut self, tree: &Tree, path: &str) -> Result<Entries, Stop> {
+        let entries = tree.list(path)?.unwrap_or_default();
+        // To resolve a path, the system looks up each of its parents from the
+        // root again. Each entry gets its path.
+        let depth = path.split('/').count() as u64;
+        let names = entries.keys().map(|name| name.len() as u64);
+        let each = ENTRY_WORK + path.len() as u64;
+        let work = names.map(|name| each + name).sum::<u64>();
+        self.charge(path, LIST_WORK + 8 * depth * depth + work)?;
+        Ok(entries)
+    }
+
+    /// Whether `path` is the root of another module.
+    fn is_module(&mut self, tree: &Tree, path: &str) -> Result<bool, Stop> {
+        Ok(has_go_mod(&self.list(tree, path)?))
+    }
+}
 
 /// Add the patterns of a file in the package directory `dir` to `patterns`.
 pub(super) fn add(
@@ -29,7 +71,12 @@ pub(super) fn add(
 
 /// The paths of all files in the package directory `dir` that `pattern` embeds,
 /// relative to `dir`.
-pub(super) fn resolve(tree: &Tree, dir: &str, pattern: &str) -> Result<BTreeSet<String>, Stop> {
+pub(super) fn resolve(
+    tree: &Tree,
+    dir: &str,
+    pattern: &str,
+    work: &mut Work,
+) -> Result<BTreeSet<String>, Stop> {
     let (all, glob) = match pattern.strip_prefix("all:") {
         Some(glob) => (true, glob),
         None => (false, pattern),
@@ -48,14 +95,19 @@ pub(super) fn resolve(tree: &Tree, dir: &str, pattern: &str) -> Result<BTreeSet<
         let mut next = Vec::new();
         for (path, kind) in found {
             // A module in the package's directory is no part of the package.
-            if kind != Kind::Directory || (!path.is_empty() && is_module(tree, &join(dir, &path))?)
-            {
+            if kind != Kind::Directory {
                 continue;
             }
-            for (name, kind) in tree.list(&join(dir, &path))?.unwrap_or_default() {
-                if part.matches(&name) {
+            let entries = work.list(tree, &join(dir, &path))?;
+            if !path.is_empty() && has_go_mod(&entries) {
+                continue;
+            }
+            for (name, kind) in entries {
+                let mut steps = 0;
+                if part.matches(&name, &mut steps) {
                     next.push((join(&path, &name), kind));
                 }
+                work.charge(dir, steps)?;
             }
         }
         found = next;
@@ -69,11 +121,11 @@ pub(super) fn resolve(tree: &Tree, dir: &str, pattern: &str) -> Result<BTreeSet<
             Kind::File => {
                 files.insert(path);
             }
-            Kind::Directory if is_module(tree, &join(dir, &path))? => {
+            Kind::Directory if work.is_module(tree, &join(dir, &path))? => {
                 return Err(bad(&format!("cannot embed {path}: in different module")));
             }
             Kind::Directory => {
-                let inside = walk(tree, dir, &path, all)?;
+                let inside = walk(tree, dir, &path, all, work)?;
                 if inside.is_empty() {
                     return Err(bad(&format!("cannot embed {path}: no embeddable files")));
                 }
@@ -90,11 +142,17 @@ pub(super) fn resolve(tree: &Tree, dir: &str, pattern: &str) -> Result<BTreeSet<
     Ok(files)
 }
 
-fn walk(tree: &Tree, dir: &str, root: &str, all: bool) -> Result<BTreeSet<String>, Stop> {
+fn walk(
+    tree: &Tree,
+    dir: &str,
+    root: &str,
+    all: bool,
+    work: &mut Work,
+) -> Result<BTreeSet<String>, Stop> {
     let mut files = BTreeSet::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(path) = dirs.pop() {
-        for (name, kind) in tree.list(&join(dir, &path))?.unwrap_or_default() {
+        for (name, kind) in work.list(tree, &join(dir, &path))? {
             let hidden = name.starts_with(['.', '_']);
             if hidden && !all {
                 continue;
@@ -102,7 +160,7 @@ fn walk(tree: &Tree, dir: &str, root: &str, all: bool) -> Result<BTreeSet<String
             let path = join(&path, &name);
             match kind {
                 Kind::Directory => {
-                    if is_embeddable(&name) && !is_module(tree, &join(dir, &path))? {
+                    if is_embeddable(&name) && !work.is_module(tree, &join(dir, &path))? {
                         dirs.push(path);
                     }
                 }
@@ -128,10 +186,12 @@ pub(super) fn join(dir: &str, name: &str) -> String {
 
 /// Whether `dir` is the root of another module.
 pub(super) fn is_module(tree: &Tree, dir: &str) -> Result<bool, Stop> {
-    let entries = tree.list(dir)?.unwrap_or_default();
-    Ok(entries
-        .get("go.mod")
-        .is_some_and(|kind| *kind != Kind::Directory))
+    Ok(has_go_mod(&tree.list(dir)?.unwrap_or_default()))
+}
+
+fn has_go_mod(entries: &Entries) -> bool {
+    let kind = entries.get("go.mod");
+    kind.is_some_and(|kind| *kind != Kind::Directory)
 }
 
 /// Whether a module may have a file of this name, and it is not of a version
@@ -147,10 +207,56 @@ fn is_embeddable(name: &str) -> bool {
     });
     !matches!(name, "" | ".bzr" | ".hg" | ".git" | ".svn")
         && !name.ends_with('.')
-        && name.chars().all(|c| ascii(c) || c.is_alphabetic())
+        && name.chars().all(|c| ascii(c) || is_letter(c))
         && !RESERVED.contains(&short.as_str())
         && !numbered
 }
+
+/// Whether `c` is a Unicode letter (general category L), as names in a module
+/// need. `char::is_alphabetic` also has numerals, vowel signs and the like.
+fn is_letter(c: char) -> bool {
+    let bounds = NO_LETTERS.partition_point(|bound| *bound <= u32::from(c));
+    c.is_alphabetic() && !c.is_numeric() && bounds % 2 == 0
+}
+
+/// Where ranges of characters start and end that are alphabetic, but neither
+/// letters nor numeric, in Unicode 17. Characters that are not alphabetic can be
+/// in them too. An end is the first character after its range.
+const NO_LETTERS: [u32; 374] = [
+    0x345, 0x370, 0x558, 0x559, 0x58b, 0x5ca, 0x610, 0x61b, 0x64b, 0x660, 0x670, 0x671, 0x6d6,
+    0x6e5, 0x6e7, 0x6ee, 0x711, 0x712, 0x730, 0x740, 0x7a6, 0x7b1, 0x816, 0x818, 0x81b, 0x824,
+    0x825, 0x828, 0x829, 0x82d, 0x897, 0x898, 0x8d4, 0x904, 0x93a, 0x93c, 0x93e, 0x950, 0x955,
+    0x958, 0x962, 0x964, 0x981, 0x984, 0x9be, 0x9cd, 0x9d7, 0x9d8, 0x9e2, 0x9e4, 0xa01, 0xa04,
+    0xa3e, 0xa52, 0xa70, 0xa72, 0xa75, 0xa84, 0xabe, 0xacd, 0xae2, 0xae4, 0xafa, 0xb04, 0xb3e,
+    0xb58, 0xb62, 0xb64, 0xb82, 0xb83, 0xbbe, 0xbcd, 0xbd7, 0xc05, 0xc3e, 0xc57, 0xc62, 0xc64,
+    0xc81, 0xc84, 0xcbe, 0xcd7, 0xce2, 0xce4, 0xcf3, 0xd04, 0xd3e, 0xd4d, 0xd57, 0xd58, 0xd62,
+    0xd64, 0xd81, 0xd84, 0xdcf, 0xdf4, 0xe31, 0xe32, 0xe34, 0xe3b, 0xe4d, 0xe4e, 0xeb1, 0xeb2,
+    0xeb4, 0xebd, 0xecd, 0xece, 0xf71, 0xf84, 0xf8d, 0xfbd, 0x102b, 0x103f, 0x1056, 0x105a, 0x105e,
+    0x1061, 0x1062, 0x1065, 0x1067, 0x106e, 0x1071, 0x1075, 0x1082, 0x108e, 0x108f, 0x109e, 0x1712,
+    0x1714, 0x1732, 0x1734, 0x1752, 0x1754, 0x1772, 0x1774, 0x17b6, 0x17c9, 0x1885, 0x1887, 0x18a9,
+    0x18aa, 0x1920, 0x1939, 0x1a17, 0x1a1c, 0x1a55, 0x1a75, 0x1abf, 0x1b05, 0x1b35, 0x1b44, 0x1b80,
+    0x1b83, 0x1ba1, 0x1bae, 0x1be7, 0x1bf2, 0x1c24, 0x1c37, 0x1dd3, 0x1df5, 0x208f, 0x2090, 0x209d,
+    0x20a0, 0x24b6, 0x24ea, 0x2de0, 0x2e00, 0xa674, 0xa67c, 0xa69e, 0xa6a0, 0xa7dd, 0xa7e3, 0xa802,
+    0xa803, 0xa80b, 0xa80c, 0xa823, 0xa828, 0xa880, 0xa882, 0xa8b4, 0xa8c6, 0xa8ff, 0xa900, 0xa926,
+    0xa92b, 0xa947, 0xa953, 0xa980, 0xa984, 0xa9b4, 0xa9c0, 0xa9e5, 0xa9e6, 0xaa29, 0xaa37, 0xaa43,
+    0xaa44, 0xaa4c, 0xaa4e, 0xaa7b, 0xaa7e, 0xaab0, 0xaab1, 0xaab2, 0xaab5, 0xaab7, 0xaab9, 0xaabe,
+    0xaabf, 0xaaeb, 0xaaf0, 0xaaf5, 0xaaf6, 0xab6c, 0xab6e, 0xabe3, 0xabeb, 0xfb1e, 0xfb1f,
+    0x10376, 0x1037b, 0x107bb, 0x107c0, 0x10a01, 0x10a10, 0x10d24, 0x10d28, 0x10d69, 0x10d6a,
+    0x10eab, 0x10ead, 0x10ecb, 0x10efd, 0x11000, 0x11003, 0x11038, 0x11046, 0x11073, 0x11075,
+    0x11080, 0x11083, 0x110b0, 0x110c3, 0x11100, 0x11103, 0x11127, 0x11133, 0x11145, 0x11147,
+    0x11180, 0x11183, 0x111b3, 0x111c0, 0x111ce, 0x111d0, 0x1122c, 0x1123f, 0x11241, 0x11242,
+    0x112df, 0x11304, 0x1133e, 0x1134d, 0x11357, 0x11358, 0x11362, 0x11364, 0x113b8, 0x113ce,
+    0x11435, 0x11446, 0x114b0, 0x114c2, 0x115af, 0x115bf, 0x115dc, 0x115de, 0x11630, 0x11641,
+    0x116ab, 0x116b6, 0x1171d, 0x1172b, 0x1182c, 0x11839, 0x11930, 0x1193d, 0x11940, 0x11941,
+    0x11942, 0x11943, 0x119d1, 0x119e0, 0x119e4, 0x119e5, 0x11a01, 0x11a0b, 0x11a35, 0x11a3a,
+    0x11a3b, 0x11a3f, 0x11a51, 0x11a5c, 0x11a8a, 0x11a98, 0x11b0a, 0x11b68, 0x11c2f, 0x11c3f,
+    0x11c92, 0x11cb7, 0x11d31, 0x11d44, 0x11d47, 0x11d48, 0x11d8a, 0x11d97, 0x11df0, 0x11df2,
+    0x11ef3, 0x11f02, 0x11f03, 0x11f04, 0x11f34, 0x11f41, 0x1611e, 0x1612f, 0x16f4f, 0x16f50,
+    0x16f51, 0x16f93, 0x16ff0, 0x16ff2, 0x18cd6, 0x18cdb, 0x18d1f, 0x18d21, 0x18e00, 0x191d3,
+    0x1b123, 0x1b129, 0x1b168, 0x1b169, 0x1bc9e, 0x1bc9f, 0x1d6a6, 0x1d6a7, 0x1df1f, 0x1df25,
+    0x1df2b, 0x1e02b, 0x1e08f, 0x1e090, 0x1e6e3, 0x1e6e4, 0x1e6e6, 0x1e6e7, 0x1e6ee, 0x1e6f0,
+    0x1e6f5, 0x1e6f6, 0x1e947, 0x1e948, 0x1f130, 0x1f18a, 0x2b81e, 0x2b81f, 0x3d000, 0x3fc40,
+];
 
 /// One part of a pattern of <https://pkg.go.dev/path#Match>.
 struct Matcher(Vec<Token>);
@@ -204,12 +310,18 @@ impl Matcher {
         Some(Self(tokens))
     }
 
-    fn matches(&self, name: &str) -> bool {
+    /// Adds what it did to `steps`.
+    fn matches(&self, name: &str, steps: &mut u64) -> bool {
         // Which numbers of tokens can match what was read of the name.
         let mut states = vec![false; self.0.len() + 1];
         states[0] = true;
         self.skip(&mut states);
+        *steps += states.len() as u64;
         for c in name.chars() {
+            if !states.contains(&true) {
+                return false;
+            }
+            *steps += states.len() as u64;
             let mut next = vec![false; states.len()];
             for (at, token) in self.0.iter().enumerate() {
                 if !states[at] {
@@ -220,6 +332,7 @@ impl Matcher {
                     Token::Any => next[at + 1] = true,
                     Token::Char(expected) => next[at + 1] |= c == *expected,
                     Token::Class(not, ranges) => {
+                        *steps += ranges.len() as u64;
                         let found = ranges.iter().any(|(from, to)| (*from..=*to).contains(&c));
                         next[at + 1] |= found != *not;
                     }
@@ -265,7 +378,7 @@ mod tests {
             ("\u{e9}?", "\u{e9}\u{e8}", true),
         ] {
             let matcher = Matcher::parse(pattern).unwrap();
-            assert_eq!(matcher.matches(name), matches, "{pattern} {name}");
+            assert_eq!(matcher.matches(name, &mut 0), matches, "{pattern} {name}");
         }
         for bad in ["[", "[]a]", "[-]", "[a-]", "\\", "[a"] {
             assert!(Matcher::parse(bad).is_none(), "{bad}");
@@ -293,6 +406,63 @@ mod tests {
     }
 
     #[test]
+    fn names_have_no_other_characters_than_letters() {
+        for letter in ['\u{e9}', '\u{2b0}', '\u{e01}', '\u{4e00}', '\u{10428}'] {
+            assert!(is_embeddable(&letter.to_string()), "{letter:?}");
+        }
+        // Categories Mn, Mc, Nl, Nd and So. All but the digit are alphabetic.
+        for other in [
+            '\u{345}',
+            '\u{93e}',
+            '\u{94c}',
+            '\u{2160}',
+            '\u{3007}',
+            '\u{661}',
+            '\u{24b6}',
+            '\u{1f130}',
+        ] {
+            assert!(!is_embeddable(&other.to_string()), "{other:?}");
+        }
+        assert!(NO_LETTERS.is_sorted_by(|a, b| a < b));
+    }
+
+    #[test]
+    fn bounds_the_work_of_all_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("p/a/b/c")).unwrap();
+        for i in 0..100 {
+            fs::write(dir.path().join(format!("p/a/b/c/{i}")), "").unwrap();
+        }
+        let tree = Tree::Directory(Directory::new(dir.path(), "").unwrap().unwrap());
+        let mut work = Work::new();
+        // Each of these has the same files.
+        for pattern in ["a", "a/b", "a/*/c", "all:a"] {
+            assert_eq!(resolve(&tree, "p", pattern, &mut work).unwrap().len(), 100);
+        }
+        let used = MAX_WORK - work.0;
+        assert!(used > 4 * 100 * ENTRY_WORK && used < MAX_WORK / 10_000);
+        // The limit is for all of them together.
+        let mut work = Work(used / 2);
+        resolve(&tree, "p", "a", &mut work).unwrap();
+        let stop = ["a/b", "a/*/c", "all:a"]
+            .iter()
+            .find_map(|pattern| resolve(&tree, "p", pattern, &mut work).err());
+        let Some(Stop::Reason(reason)) = stop else {
+            panic!("{stop:?}");
+        };
+        assert!(
+            reason.ends_with(": the embed patterns take too much work"),
+            "{reason}"
+        );
+        // Matching costs something too, not only the entries.
+        let (mut short, mut long) = (Work::new(), Work::new());
+        resolve(&tree, "p", "a/b/c/*", &mut short).unwrap();
+        let pattern = format!("a/b/c/{}", "*".repeat(1000));
+        resolve(&tree, "p", &pattern, &mut long).unwrap();
+        assert!(short.0 - long.0 > 100 * 1000);
+    }
+
+    #[test]
     fn embeds_files_of_the_package_only() {
         let dir = tempfile::tempdir().unwrap();
         for file in [
@@ -313,7 +483,7 @@ mod tests {
         std::os::unix::fs::symlink("a.txt", dir.path().join("p/link.txt")).unwrap();
         let tree = Tree::Directory(Directory::new(dir.path(), "").unwrap().unwrap());
         let files = |pattern| {
-            let files = resolve(&tree, "p", pattern).ok()?;
+            let files = resolve(&tree, "p", pattern, &mut Work::new()).ok()?;
             Some(files.into_iter().collect::<Vec<_>>().join(" "))
         };
         assert_eq!(files("a.txt").unwrap(), "a.txt");
