@@ -1,3 +1,4 @@
+use super::budget::{Budget, ITEM, MAX_PATH, STEP};
 use super::*;
 use crate::derivation::fixed::Upstream;
 use crate::derivation::fixed::go_proxy::GoModule;
@@ -5,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 /// The files of every module, each after a line with its version and path.
@@ -374,6 +376,10 @@ impl Case {
     }
 
     fn vendor(&mut self) -> Result<BTreeMap<String, String>, String> {
+        self.vendor_within(&Rc::new(Budget::new()))
+    }
+
+    fn vendor_within(&mut self, budget: &Rc<Budget>) -> Result<BTreeMap<String, String>, String> {
         let (proxy, _) = proxy();
         let out = self.dir.path().join("out");
         let _ = fs::remove_dir_all(&out);
@@ -386,9 +392,16 @@ impl Case {
             Ok(Box::new(Cursor::new(body)) as Box<dyn io::Read>)
         }));
         let source = self.dir.path().join("src");
-        let result = vendor::vendor(&self.modules, &source, &out, &self.policy, &mut upstream);
+        let result = vendor::vendor_within(
+            &self.modules,
+            &source,
+            &out,
+            &self.policy,
+            &mut upstream,
+            budget.clone(),
+        );
         result.map(|()| tree(&out)).map_err(|stop| match stop {
-            Stop::Reason(reason) => reason,
+            Stop::Reason(reason) | Stop::Limit(reason) => reason,
             Stop::Unapproved(module) => format!("unapproved {module}"),
             Stop::Error(error) => error.to_string(),
         })
@@ -884,6 +897,250 @@ fn a_replacement_is_the_directory_go_takes() {
     case.write("../local/go.mod", "module example.org/local\n");
     let stop = case.vendor().unwrap_err();
     assert_eq!(stop, "../local leads out of src");
+}
+
+/// A project with nothing but these files.
+fn only(files: &[(&str, String)]) -> Case {
+    let mut case = Case::new("");
+    fs::remove_dir_all(case.source()).unwrap();
+    for (name, text) in files {
+        case.write(name, text);
+    }
+    case.modules.go = None;
+    case
+}
+
+/// What a project costs. It is refused if there is any less.
+fn cost(case: &mut Case) -> (usize, u64) {
+    const ALL: (usize, u64) = (1 << 30, 1 << 40);
+    let budget = Rc::new(Budget::with(ALL.0, ALL.1));
+    let vendored = case.vendor_within(&budget).unwrap();
+    let left = budget.left();
+    let (kept, steps) = (ALL.0 - left.0, ALL.1 - left.1);
+    let mut with = |kept, steps| case.vendor_within(&Rc::new(Budget::with(kept, steps)));
+    assert_eq!(with(kept, steps).as_ref(), Ok(&vendored));
+    let stop = with(kept - 1, steps).unwrap_err();
+    assert!(stop.contains("needs over 256 MiB for the names"), "{stop}");
+    let stop = with(kept, steps - 1).unwrap_err();
+    assert!(stop.contains("takes too much work"), "{stop}");
+    (kept, steps)
+}
+
+const DEP: &str = "module example.org/app\ngo 1.25\n\
+                   require a.b/a v0.0.0\nreplace a.b/a => ./dep\n";
+
+/// Everything that a few bytes can repeat counts each time.
+#[test]
+fn counts_what_a_source_can_repeat() {
+    let numbers = |form: &str, count: usize| {
+        let lines = (0..count).map(|i| form.replace('#', &format!("{i:03}")));
+        lines.collect::<String>()
+    };
+    let import = |more: &str| format!("package a\nimport (\n\"embed\"\n\"a.b/a\"\n{more})\n");
+    let base = |go_mod: &str, main: &str, dep: &str| {
+        only(&[
+            ("go.mod", format!("{DEP}{go_mod}")),
+            ("main.go", import(main)),
+            ("dep/go.mod", "module a.b/a\n".to_owned()),
+            ("dep/a.go", dep.to_owned()),
+        ])
+    };
+    let plain = "package a\n";
+    let (kept, steps) = cost(&mut base("", "", plain));
+    let check = |name: &str, case: &mut Case, more: usize, work: u64| {
+        let (now_kept, now_steps) = cost(case);
+        let (now_kept, now_steps) = (now_kept - kept, now_steps - steps);
+        assert!(
+            now_kept >= more && now_steps >= work,
+            "{name}: {now_kept} {now_steps}"
+        );
+        (now_kept, now_steps)
+    };
+
+    // Imports: what is kept is for different ones, in all files.
+    let hundred = numbers("\"x#\"\n", 100);
+    let mut case = base("", &hundred, plain);
+    let (all, _) = check("imports", &mut case, 100 * 2 * ITEM, 100 * STEP);
+    case.write("dep/b.go", &format!("package a\nimport ({hundred})\n"));
+    let (same, _) = check("same imports", &mut case, all, 300 * STEP);
+    // Only the file is new.
+    assert!(same < all + 2 * ITEM);
+    let mut case = base("", &"\"embed\"\n".repeat(100), plain);
+    check("repeated import", &mut case, 0, 100 * STEP);
+
+    // Patterns: one name, very often.
+    let embed = format!(
+        "package a\nimport _ \"embed\"\n//go:embed{}\n",
+        " a.go".repeat(100)
+    );
+    let mut case = base("", "", &embed);
+    check(
+        "patterns",
+        &mut case,
+        0,
+        2 * embed.len() as u64 + 100 * STEP,
+    );
+
+    // Each parent of an import can be a module.
+    let deep = vec!["x"; 100].join("/");
+    let mut case = base("", &format!("\"{deep}\"\n"), plain);
+    let work = 100 * (STEP + deep.len() as u64);
+    check("parents of an import", &mut case, 0, work);
+
+    // A listing has every file.
+    let mut case = base("", "", plain);
+    for i in 0..100 {
+        case.write(&format!("f{i}"), "");
+    }
+    check("entries", &mut case, 0, 2 * 100 * STEP);
+
+    // Every file that a pattern names.
+    let embed = "package a\nimport _ \"embed\"\n//go:embed d\n";
+    let mut case = base("", "", embed);
+    for i in 0..100 {
+        case.write(&format!("dep/d/{i}"), "");
+    }
+    check("embedded", &mut case, 100 * 2 * ITEM, 100 * STEP);
+
+    // Directives, with all copies that are made of them.
+    let mut case = base(&numbers("exclude a.b/x v0.0.1#\n", 100), "", plain);
+    check("exclude", &mut case, 100 * ITEM, 100 * STEP);
+    let mut case = base(&numbers("replace a.b/x# => ./dep\n", 100), "", plain);
+    check("replace", &mut case, 100 * 3 * ITEM, 100 * STEP);
+    let modules = numbers("require a.b/b# v0.0.0\nreplace a.b/b# => ./dep\n", 20);
+    let mut case = base(&modules, "", plain);
+    check("require", &mut case, 20 * (9 * ITEM + 100), 40 * STEP);
+
+    // One directory for many modules. Its `go.mod` file is read once.
+    let text = format!("package a\n//{}\n", "x".repeat(10_000));
+    let mut case = base(&modules, &numbers("\"a.b/b#\"\n", 20), &text);
+    check("modules", &mut case, 20 * 2 * MAX_PATH, 40 * 10_000);
+    let mut case = base(&modules, "", plain);
+    let require = numbers("require a.b/c# v0.0.0\n", 1000);
+    case.write("dep/go.mod", &format!("module a.b/a\n{require}"));
+    let (kept_once, steps_once) = check("requirements", &mut case, 20 * ITEM, require.len() as u64);
+    assert!(kept_once < 1000 * ITEM && steps_once < 10 * 1000 * STEP);
+
+    // Before Go 1.17 what other modules require counts, but also just once.
+    let old = |versions| {
+        let case = base(&numbers("require a.b/a v0.0.1#\n", versions), "", plain);
+        let go_mod = fs::read_to_string(case.source().join("go.mod")).unwrap();
+        case.write("go.mod", &go_mod.replace("go 1.25", "go 1.16"));
+        let require = numbers("require a.b/a v0.0.0 // #\n", 1000);
+        case.write("dep/go.mod", &format!("module a.b/a\n{require}"));
+        case
+    };
+    let (one, _) = check("old", &mut old(1), 1000 * ITEM, 1000 * STEP);
+    let (nine, _) = check("old versions", &mut old(9), 1000 * ITEM, 1000 * STEP);
+    assert!(nine < one + 1000 * ITEM);
+
+    // Directories, and `ignore` for each of them.
+    let mut case = base("", "", plain);
+    for i in 0..50 {
+        fs::create_dir_all(case.source().join(format!("d/{i}"))).unwrap();
+    }
+    let (_, dirs) = check("directories", &mut case, 50 * ITEM, 50 * STEP);
+    case.write("go.mod", &format!("{DEP}{}", numbers("ignore x#\n", 100)));
+    check("ignore", &mut case, 150 * ITEM, dirs + 50 * 100 * STEP);
+
+    // Packages of the main module start with its path.
+    let long = "m".repeat(1000);
+    let mut case = base("", "", plain);
+    case.write("go.mod", &DEP.replace("example.org/app", &long));
+    for i in 0..10 {
+        case.write(&format!("d{i}/a.go"), plain);
+    }
+    check("main path", &mut case, 10 * 5 * long.len(), 0);
+
+    // The licenses above a package, each place with its path.
+    let deep = vec!["p"; 100].join("/");
+    let mut case = base("", &format!("\"a.b/a/{deep}\"\n"), plain);
+    case.write(&format!("dep/{deep}/a.go"), plain);
+    let work = 100 * 8 * 100 * 100 / 3;
+    check("parents", &mut case, 100 * (ITEM + deep.len() / 2), work);
+
+    // The file of a link can be deeper than the link.
+    let mut case = base("", "", plain);
+    case.write(&format!("_x/{deep}/a.go"), plain);
+    let target = format!("_x/{deep}/a.go");
+    for i in 0..20 {
+        let link = case.source().join(format!("l{i}.go"));
+        std::os::unix::fs::symlink(&target, link).unwrap();
+    }
+    check("links", &mut case, 0, 2 * 20 * 8 * 100 * 100);
+}
+
+/// `modules.txt` has the path of the replacement for each version.
+#[test]
+fn refuses_a_list_of_modules_that_is_too_long() {
+    let count = (64 << 20) / 4000 + 1;
+    let versions = (0..count).map(|i| format!("a.b/a v0.1.{i}\n"));
+    let path = format!("./dep{}", "/.".repeat(1990));
+    let go_mod = format!("{DEP}require (\n{})\n", versions.collect::<String>());
+    let mut case = only(&[
+        ("go.mod", go_mod.replace("./dep", &path)),
+        ("main.go", "package a\nimport \"a.b/a\"\n".to_owned()),
+        ("dep/go.mod", "module a.b/a\n".to_owned()),
+        ("dep/a.go", "package a\n".to_owned()),
+    ]);
+    assert_eq!(case.vendor().unwrap_err(), "modules.txt exceeds 64 MiB");
+    assert!(!case.dir.path().join("out").exists());
+}
+
+#[test]
+fn refuses_long_paths_and_versions() {
+    let long = "a".repeat(MAX_PATH);
+    let files = |go_mod: &str, main: &str, dep: &str| {
+        only(&[
+            ("go.mod", go_mod.to_owned()),
+            (
+                "main.go",
+                format!("package a\nimport (\n\"a.b/a\"\n{main})\n"),
+            ),
+            ("dep/go.mod", format!("module a.b/a\n{dep}")),
+            ("dep/a.go", "package a\n".to_owned()),
+        ])
+    };
+    files(
+        &format!("{DEP}ignore {long}\n"),
+        &format!("\"{long}\"\n"),
+        "",
+    )
+    .vendor()
+    .unwrap();
+    for (go_mod, main, dep) in [
+        (
+            format!("{DEP}ignore b{long}\n"),
+            String::new(),
+            String::new(),
+        ),
+        (
+            format!("{DEP}tool \"b{long}\"\n"),
+            String::new(),
+            String::new(),
+        ),
+        (DEP.replace("app", &long), String::new(), String::new()),
+        (
+            DEP.replace("=> .", &format!("=> ./{long}/..")),
+            String::new(),
+            String::new(),
+        ),
+        (
+            DEP.replace("0.0.0", &format!("0.0.0-{long}")),
+            String::new(),
+            String::new(),
+        ),
+        (DEP.to_owned(), format!("\"b{long}\"\n"), String::new()),
+        (
+            DEP.to_owned(),
+            String::new(),
+            format!("go 1.{}\n", "1".repeat(MAX_PATH)),
+        ),
+    ] {
+        let stop = files(&go_mod, &main, &dep).vendor().unwrap_err();
+        assert!(stop.contains("has a name of over 4096 bytes: "), "{stop}");
+        assert!(stop.len() < 200, "{stop}");
+    }
 }
 
 const SRC: &str = "/nix/store/55555555555555555555555555555555-source";

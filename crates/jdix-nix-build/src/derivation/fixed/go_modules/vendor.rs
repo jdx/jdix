@@ -1,6 +1,7 @@
 //! Write the `vendor` directory of a module, see
 //! <https://go.dev/ref/mod#go-mod-vendor>.
 
+use super::budget::{Budget, STEP};
 use super::embed::{self, Listed, Work, join};
 use super::gomod::{Version, compare};
 use super::loader::{Loader, Package, is_regular};
@@ -10,15 +11,18 @@ use super::{GoModules, Stop};
 use crate::derivation::fixed::Upstream;
 use crate::derivation::fixed::go_proxy::PublicGoProxy;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The most files and directories in the output, without its root, and the size
 /// of the files.
 const MAX_ENTRIES: usize = 400_000;
 const MAX_BYTES: u64 = 16 << 30;
+/// The size of `modules.txt`, which is held in memory. It has the path of a
+/// replacement for each version that is replaced.
+const MAX_LIST: usize = 64 << 20;
 
 /// How the names of files start that vendoring copies from the parents of a
 /// package.
@@ -41,19 +45,31 @@ pub(super) fn vendor(
     policy: &PublicGoProxy,
     upstream: &mut Upstream<'_>,
 ) -> Result<(), Stop> {
+    vendor_within(modules, source, out, policy, upstream, Budget::new().into())
+}
+
+pub(super) fn vendor_within(
+    modules: &GoModules,
+    source: &Path,
+    out: &Path,
+    policy: &PublicGoProxy,
+    upstream: &mut Upstream<'_>,
+    budget: Rc<Budget>,
+) -> Result<(), Stop> {
     let parent = out.parent().unwrap_or(out);
     let scratch = tempfile::tempfile_in(parent)?;
-    let mut loader = Loader::new(modules, source, policy, upstream, scratch)?;
+    let mut loader = Loader::new(modules, source, policy, upstream, scratch, budget.clone())?;
     let mut packages = BTreeMap::<Version, BTreeMap<String, Package>>::new();
     for (path, package) in loader.packages()? {
         if let Some(module) = &package.module {
             let module = loader.version(module);
+            budget.keep_version(&module, 1)?;
             packages.entry(module).or_default().insert(path, package);
         }
     }
     // An unknown Go is taken for a recent one.
     let recent = modules.go.is_none_or(|minor| minor >= 22);
-    let list = list(&mut loader, &packages, recent)?;
+    let list = list(&mut loader, &packages, recent, &budget)?;
     if list.is_empty() {
         return Err("there are no dependencies to vendor".to_owned().into());
     }
@@ -63,6 +79,7 @@ pub(super) fn vendor(
         directories: 0,
         bytes: 0,
         visited: BTreeSet::new(),
+        budget,
         work: Work::new(),
         strip_module_files: loader.main.at_least(17),
         embed_tests: !(recent && loader.main.at_least(22)),
@@ -89,8 +106,12 @@ fn list(
     loader: &mut Loader<'_, '_>,
     packages: &BTreeMap<Version, BTreeMap<String, Package>>,
     recent: bool,
+    budget: &Budget,
 ) -> Result<String, Stop> {
     let annotate = loader.main.go.is_some() && loader.main.at_least(14);
+    for module in loader.main.require.iter().chain(packages.keys()) {
+        budget.keep_version(module, 2)?;
+    }
     let mut explicit = BTreeSet::new();
     if annotate {
         explicit.extend(loader.main.require.iter().cloned());
@@ -98,7 +119,7 @@ fn list(
     let mut modules: Vec<_> = explicit.iter().chain(packages.keys()).cloned().collect();
     modules.sort_by(in_order);
     modules.dedup();
-    let mut text = String::new();
+    let mut text = List(String::new());
     for module in &modules {
         module_line(&mut text, module, loader.main.replacement(module))?;
         let go = if loader.main.at_least(17) {
@@ -113,13 +134,13 @@ fn list(
             None
         };
         match (explicit.contains(module), go) {
-            (true, Some(go)) => _ = writeln!(text, "## explicit; go {go}"),
-            (true, None) => text.push_str("## explicit\n"),
-            (false, Some(go)) => _ = writeln!(text, "## go {go}"),
+            (true, Some(go)) => text.line(&["## explicit; go ", &go])?,
+            (true, None) => text.line(&["## explicit"])?,
+            (false, Some(go)) => text.line(&["## go ", &go])?,
             (false, None) => {}
         }
         for path in packages.get(module).into_iter().flat_map(BTreeMap::keys) {
-            _ = writeln!(text, "{path}");
+            text.line(&[path])?;
         }
     }
     if annotate {
@@ -140,23 +161,35 @@ fn list(
             module_line(&mut text, &replace.old, Some(&replace.new))?;
         }
     }
-    Ok(text)
+    Ok(text.0)
+}
+
+struct List(String);
+
+impl List {
+    /// Add a line, unless the list gets too long.
+    fn line(&mut self, parts: &[&str]) -> Result<(), Stop> {
+        let len = parts.iter().map(|part| part.len()).sum::<usize>() + 1;
+        if self.0.len() + len > MAX_LIST {
+            let limit = MAX_LIST >> 20;
+            return Err(Stop::Limit(format!("modules.txt exceeds {limit} MiB")));
+        }
+        self.0.extend(parts.iter().copied());
+        self.0.push('\n');
+        Ok(())
+    }
 }
 
 fn module_line(
-    text: &mut String,
+    text: &mut List,
     module: &Version,
     replacement: Option<&Version>,
 ) -> Result<(), Stop> {
-    let name = |text: &mut String, module: &Version| {
-        text.push_str(&module.path);
-        if !module.version.is_empty() {
-            text.push(' ');
-            text.push_str(&module.version);
-        }
-    };
-    text.push_str("# ");
-    name(text, module);
+    fn name(module: &Version) -> [&str; 3] {
+        let space = if module.version.is_empty() { "" } else { " " };
+        [&module.path, space, &module.version]
+    }
+    let [path, space, version] = name(module);
     if let Some(new) = replacement {
         let mut parts = new
             .path
@@ -165,11 +198,13 @@ fn module_line(
         if parts.next() == Some("vendor") {
             return Err(format!("the replacement {} is inside vendor", new.path).into());
         }
-        text.push_str(" => ");
-        name(text, new);
+        let [new, new_space, new_version] = name(new);
+        let old = ["# ", path, space, version];
+        let new = [" => ", new, new_space, new_version];
+        text.line(&[old, new].concat())
+    } else {
+        text.line(&["# ", path, space, version])
     }
-    text.push('\n');
-    Ok(())
 }
 
 struct Output<'a> {
@@ -181,6 +216,7 @@ struct Output<'a> {
     bytes: u64,
     /// Modules and directories in the output that have their metadata.
     visited: BTreeSet<(String, String)>,
+    budget: Rc<Budget>,
     /// What the embed patterns of all packages may still cost.
     work: Work,
     /// Whether to leave out `go.mod` and `go.sum` files.
@@ -203,15 +239,22 @@ impl Output<'_> {
                 && !(self.strip_module_files && matches!(name.as_str(), "go.mod" | "go.sum"));
             if name.ends_with(".go") && is_regular(tree, &from, kind)? {
                 let text = tree.read(&from)?;
-                let header = source::header(&text);
-                keep &= header.is_err() || source::can_build(&text);
-                if let Ok(header) = header
+                let mut embeds = false;
+                let package = source::header(&text, |import| {
+                    embeds |= import == "embed";
+                    self.budget.step(STEP + import.len() as u64)
+                })?;
+                keep &= package.is_err() || source::can_build(&text);
+                if let Ok(package) = package
                     && !name.starts_with(['.', '_'])
                     && (self.embed_tests || !test)
-                    && header.package != "documentation"
-                    && header.imports.iter().any(|path| path == "embed")
+                    && package != b"documentation"
+                    && embeds
                 {
-                    embed::add(&mut patterns, dir, source::embeds(&text))?;
+                    source::embeds(&text, |pattern| {
+                        self.budget.step(STEP + pattern.len() as u64)?;
+                        embed::add(&mut patterns, dir, pattern)
+                    })?;
                 }
             }
             if keep {
@@ -222,8 +265,12 @@ impl Output<'_> {
         let mut embedded = BTreeSet::new();
         let mut listed = Listed::default();
         for pattern in patterns {
-            let files = embed::resolve(tree, dir, &pattern, &mut listed, &mut self.work)?;
-            embedded.extend(files);
+            for file in embed::resolve(tree, dir, &pattern, &mut listed, &mut self.work)? {
+                if !embedded.contains(&file) {
+                    self.budget.keep(1, file.len())?;
+                    embedded.insert(file);
+                }
+            }
         }
         for file in embedded {
             let to = join(path, &file);
@@ -239,7 +286,13 @@ impl Output<'_> {
     fn metadata(&mut self, tree: &Tree, module: &str, path: &str, dir: &str) -> Result<(), Stop> {
         let (mut path, mut dir) = (path, dir);
         let mut parent = false;
-        while self.visited.insert((module.to_owned(), path.to_owned())) {
+        loop {
+            let place = (module.to_owned(), path.to_owned());
+            if self.visited.contains(&place) {
+                break;
+            }
+            self.budget.keep(1, module.len() + path.len())?;
+            self.visited.insert(place);
             if parent {
                 for (name, kind) in tree.list(dir)?.unwrap_or_default() {
                     if kind == Kind::File && METADATA.iter().any(|start| name.starts_with(start)) {
@@ -263,6 +316,7 @@ impl Output<'_> {
         let mut missing = Vec::new();
         let mut next = Some(path).filter(|path| !path.is_empty());
         while let Some(path) = next {
+            self.budget.step(STEP + path.len() as u64)?;
             match fs::symlink_metadata(self.root.join(path)) {
                 Ok(_) => break,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
@@ -281,7 +335,8 @@ impl Output<'_> {
     /// Whether the output can have one more file or directory.
     fn check_entries(&self) -> Result<(), Stop> {
         if self.files.len() + self.directories >= MAX_ENTRIES {
-            return Err(format!("more than {MAX_ENTRIES} files and directories").into());
+            let reason = format!("more than {MAX_ENTRIES} files and directories");
+            return Err(Stop::Limit(reason));
         }
         Ok(())
     }
@@ -297,7 +352,8 @@ impl Output<'_> {
     fn write(&mut self, to: &str, text: &str) -> Result<(), Stop> {
         let bytes = self.bytes.saturating_add(text.len() as u64);
         if bytes > MAX_BYTES {
-            return Err("the vendored files exceed the size limit".to_owned().into());
+            let reason = "the vendored files exceed the size limit";
+            return Err(Stop::Limit(reason.to_owned()));
         }
         let dest = self.reserve(to)?;
         fs::write(dest, text)?;
@@ -312,8 +368,9 @@ impl Output<'_> {
             fs::remove_file(&dest)?;
         } else {
             self.check_entries()?;
+            self.budget.keep(1, to.len())?;
+            self.files.insert(to.to_owned());
         }
-        self.files.insert(to.to_owned());
         Ok(dest)
     }
 }
@@ -330,6 +387,7 @@ mod tests {
             directories,
             bytes,
             visited: BTreeSet::new(),
+            budget: Rc::new(Budget::new()),
             work: Work::new(),
             strip_module_files: true,
             embed_tests: false,
@@ -338,7 +396,7 @@ mod tests {
 
     fn reason(result: Result<(), Stop>) -> String {
         match result {
-            Err(Stop::Reason(reason)) => reason,
+            Err(Stop::Limit(reason)) => reason,
             other => panic!("{other:?}"),
         }
     }
@@ -379,7 +437,8 @@ mod tests {
         fs::write(source.join("p/tree").join(&deep).join("file"), "").unwrap();
         let text = "package p\n\nimport _ \"embed\"\n\n//go:embed tree\nvar tree string\n";
         fs::write(source.join("p/p.go"), text).unwrap();
-        let tree = Tree::Directory(Directory::new(&source, "").unwrap().unwrap());
+        let budget = Rc::new(Budget::new());
+        let tree = Tree::Directory(Directory::new(&source, "", &budget).unwrap().unwrap());
 
         // `m`, `m/p`, `p.go`, `tree`, those below it and the file.
         let entries = 3 + 1 + 50 + 1;

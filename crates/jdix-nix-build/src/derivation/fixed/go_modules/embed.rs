@@ -1,6 +1,7 @@
 //! The files that `//go:embed` patterns name, see <https://pkg.go.dev/embed>.
 
 use super::Stop;
+use super::budget::{ITEM, MAX_PATH};
 use super::tree::{Entries, Kind, Tree};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -8,7 +9,12 @@ use std::rc::Rc;
 /// The most patterns that one package has, and the bytes of one. A pattern names
 /// a path, and those have at most 4 KiB.
 const MAX_PATTERNS: usize = 10_000;
-const MAX_PATTERN: usize = 4096;
+const MAX_PATTERN: usize = MAX_PATH;
+
+/// The paths that one pattern goes through: its files, and what its first parts
+/// match. That is enough for as many files as an output can have, with paths of
+/// 200 bytes.
+const MAX_FOUND: usize = 128 << 20;
 
 /// What all patterns of an output may cost, and the least for listing a
 /// directory and for each of its entries. The unit is one token of a pattern for
@@ -19,17 +25,24 @@ const ENTRY_WORK: u64 = 64;
 
 /// What the search for embedded files may still cost. Patterns can overlap, so
 /// the limits on patterns and files alone do not bound it.
-pub(super) struct Work(u64);
+pub(super) struct Work {
+    left: u64,
+    /// What the paths of one pattern may take, [`MAX_FOUND`].
+    room: usize,
+}
 
 impl Work {
     pub(super) fn new() -> Self {
-        Self(MAX_WORK)
+        Self {
+            left: MAX_WORK,
+            room: MAX_FOUND,
+        }
     }
 
     fn charge(&mut self, dir: &str, work: u64) -> Result<(), Stop> {
-        let left = self.0.checked_sub(work);
-        self.0 = left
-            .ok_or_else(|| Stop::from(format!("{dir}: the embed patterns take too much work")))?;
+        let left = self.left.checked_sub(work);
+        self.left = left
+            .ok_or_else(|| Stop::Limit(format!("{dir}: the embed patterns take too much work")))?;
         Ok(())
     }
 
@@ -80,22 +93,35 @@ impl Listed {
     }
 }
 
-/// Add the patterns of a file in the package directory `dir` to `patterns`.
-pub(super) fn add(
-    patterns: &mut BTreeSet<String>,
-    dir: &str,
-    new: Vec<String>,
-) -> Result<(), Stop> {
-    for pattern in new {
-        if pattern.len() > MAX_PATTERN {
-            return Err(format!("{dir}: a pattern exceeds {MAX_PATTERN} bytes").into());
-        }
-        patterns.insert(pattern);
-        if patterns.len() > MAX_PATTERNS {
-            return Err(format!("{dir}: more than {MAX_PATTERNS} patterns").into());
-        }
+/// Add a pattern of a file in the package directory `dir` to `patterns`.
+pub(super) fn add(patterns: &mut BTreeSet<String>, dir: &str, new: &str) -> Result<(), Stop> {
+    let limit = if new.len() > MAX_PATTERN {
+        format!("a pattern exceeds {MAX_PATTERN} bytes")
+    } else if patterns.contains(new) {
+        return Ok(());
+    } else if patterns.len() == MAX_PATTERNS {
+        format!("more than {MAX_PATTERNS} patterns")
+    } else {
+        patterns.insert(new.to_owned());
+        return Ok(());
+    };
+    Err(Stop::Limit(format!("{dir}: {limit}")))
+}
+
+/// What is left for the paths of a pattern.
+struct Room(usize);
+
+impl Room {
+    /// Count a path of `len` bytes before it is stored.
+    fn take(&mut self, dir: &str, len: usize) -> Result<(), Stop> {
+        self.0 = self.0.checked_sub(ITEM + len).ok_or_else(|| {
+            let limit = MAX_FOUND >> 20;
+            Stop::Limit(format!(
+                "{dir}: the paths that a pattern embeds take over {limit} MiB"
+            ))
+        })?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// The paths of all files in the package directory `dir` that `pattern` embeds,
@@ -121,6 +147,7 @@ pub(super) fn resolve(
         .collect::<Result<Vec<_>, _>>()?;
     // Directories the first parts match, with paths relative to `dir`.
     let mut found = vec![(String::new(), Kind::Directory)];
+    let mut room = Room(work.room);
     for (depth, part) in glob.iter().enumerate() {
         let literal = part.literal();
         let mut next = Vec::new();
@@ -136,6 +163,7 @@ pub(super) fn resolve(
             if let Some(name) = &literal {
                 work.charge(dir, ENTRY_WORK + (path.len() + name.len()) as u64)?;
                 if let Some(kind) = entries.get(name) {
+                    room.take(dir, path.len() + name.len())?;
                     next.push((join(&path, name), *kind));
                 }
                 continue;
@@ -144,6 +172,7 @@ pub(super) fn resolve(
                 let mut steps = ENTRY_WORK;
                 if part.matches(name, &mut steps) {
                     steps += (path.len() + name.len()) as u64;
+                    room.take(dir, path.len() + name.len())?;
                     next.push((join(&path, name), *kind));
                 }
                 work.charge(dir, steps)?;
@@ -164,7 +193,7 @@ pub(super) fn resolve(
                 return Err(bad(&format!("cannot embed {path}: in different module")));
             }
             Kind::Directory => {
-                let inside = walk(tree, dir, &path, all, work)?;
+                let inside = walk(tree, dir, &path, all, work, &mut room)?;
                 if inside.is_empty() {
                     return Err(bad(&format!("cannot embed {path}: no embeddable files")));
                 }
@@ -187,6 +216,7 @@ fn walk(
     root: &str,
     all: bool,
     work: &mut Work,
+    room: &mut Room,
 ) -> Result<BTreeSet<String>, Stop> {
     let mut files = BTreeSet::new();
     let mut dirs = vec![root.to_owned()];
@@ -197,6 +227,7 @@ fn walk(
                 continue;
             }
             let path = join(&path, &name);
+            room.take(dir, path.len())?;
             match kind {
                 Kind::Directory => {
                     if is_embeddable(&name) && !work.is_module(tree, &join(dir, &path))? {
@@ -404,9 +435,16 @@ impl Matcher {
 
 #[cfg(test)]
 mod tests {
+    use super::super::budget::Budget;
     use super::super::tree::Directory;
     use super::*;
     use std::fs;
+    use std::path::Path;
+
+    fn directory(path: &Path) -> Tree {
+        let budget = Rc::new(Budget::new());
+        Tree::Directory(Directory::new(path, "", &budget).unwrap().unwrap())
+    }
 
     #[test]
     fn matches_patterns_like_go() {
@@ -436,18 +474,22 @@ mod tests {
     #[test]
     fn limits_patterns() {
         let mut patterns = BTreeSet::new();
-        add(&mut patterns, "p", vec!["*".into(); MAX_PATTERNS + 1]).unwrap();
+        for _ in 0..=MAX_PATTERNS {
+            add(&mut patterns, "p", "*").unwrap();
+        }
         assert_eq!(patterns.len(), 1);
-        add(&mut patterns, "p", vec!["*".repeat(MAX_PATTERN)]).unwrap();
-        let stop = add(&mut patterns, "p", vec!["*".repeat(MAX_PATTERN + 1)]);
-        let Err(Stop::Reason(reason)) = stop else {
+        add(&mut patterns, "p", &"*".repeat(MAX_PATTERN)).unwrap();
+        let stop = add(&mut patterns, "p", &"*".repeat(MAX_PATTERN + 1));
+        let Err(Stop::Limit(reason)) = stop else {
             panic!("{stop:?}");
         };
         assert_eq!(reason, "p: a pattern exceeds 4096 bytes");
-        let new = |count| (0..count).map(|i| i.to_string()).collect();
-        add(&mut patterns, "p", new(MAX_PATTERNS - 2)).unwrap();
-        let stop = add(&mut patterns, "p", new(MAX_PATTERNS - 1));
-        let Err(Stop::Reason(reason)) = stop else {
+        for i in 0..MAX_PATTERNS - 2 {
+            add(&mut patterns, "p", &i.to_string()).unwrap();
+        }
+        add(&mut patterns, "p", "*").unwrap();
+        let stop = add(&mut patterns, "p", "new");
+        let Err(Stop::Limit(reason)) = stop else {
             panic!("{stop:?}");
         };
         assert_eq!(reason, "p: more than 10000 patterns");
@@ -481,7 +523,7 @@ mod tests {
         for i in 0..100 {
             fs::write(dir.path().join(format!("p/a/b/c/{i}")), "").unwrap();
         }
-        let tree = Tree::Directory(Directory::new(dir.path(), "").unwrap().unwrap());
+        let tree = directory(dir.path());
         let mut work = Work::new();
         // Each of these has the same files.
         for pattern in ["a", "a/b", "a/*/c", "all:a"] {
@@ -492,15 +534,18 @@ mod tests {
                 100
             );
         }
-        let used = MAX_WORK - work.0;
+        let used = MAX_WORK - work.left;
         assert!(used > 4 * 100 * ENTRY_WORK && used < MAX_WORK / 10_000);
         // The limit is for all of them together.
-        let mut work = Work(used / 2);
+        let mut work = Work {
+            left: used / 2,
+            ..Work::new()
+        };
         resolve(&tree, "p", "a", &mut Listed::default(), &mut work).unwrap();
         let stop = ["a/b", "a/*/c", "all:a"].iter().find_map(|pattern| {
             resolve(&tree, "p", pattern, &mut Listed::default(), &mut work).err()
         });
-        let Some(Stop::Reason(reason)) = stop else {
+        let Some(Stop::Limit(reason)) = stop else {
             panic!("{stop:?}");
         };
         assert!(
@@ -512,7 +557,30 @@ mod tests {
         resolve(&tree, "p", "a/b/c/*", &mut Listed::default(), &mut short).unwrap();
         let pattern = format!("a/b/c/{}", "*".repeat(1000));
         resolve(&tree, "p", &pattern, &mut Listed::default(), &mut long).unwrap();
-        assert!(short.0 - long.0 > 100 * 1000);
+        assert!(short.left - long.left > 100 * 1000);
+    }
+
+    #[test]
+    fn counts_the_paths_of_a_pattern_before_they_are_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("p/a")).unwrap();
+        for i in 10..30 {
+            fs::write(dir.path().join(format!("p/a/{i}")), "").unwrap();
+        }
+        let tree = directory(dir.path());
+        // `a` and the 20 files, whose paths are `a` and a name.
+        for (pattern, path) in [("a", 4), ("a/*", 3)] {
+            let room = 21 * ITEM + 1 + 20 * path;
+            for (room, enough) in [(room, true), (room - 1, false)] {
+                let mut work = Work {
+                    room,
+                    ..Work::new()
+                };
+                let found = resolve(&tree, "p", pattern, &mut Listed::default(), &mut work);
+                assert_eq!(found.is_ok(), enough, "{pattern}: {found:?}");
+                assert!(enough || matches!(found, Err(Stop::Limit(_))));
+            }
+        }
     }
 
     /// `cogentcore.org/core/icons` v0.5.68 has 8,068 patterns like these.
@@ -524,14 +592,14 @@ mod tests {
         for i in 0..FILES {
             fs::write(dir.path().join(format!("p/svg/{i}.svg")), "").unwrap();
         }
-        let tree = Tree::Directory(Directory::new(dir.path(), "").unwrap().unwrap());
+        let tree = directory(dir.path());
         let (mut listed, mut work) = (Listed::default(), Work::new());
         for i in 0..FILES {
             let name = format!("svg/{i}.svg");
             let files = resolve(&tree, "p", &name, &mut listed, &mut work).unwrap();
             assert_eq!(files.into_iter().collect::<Vec<_>>(), [name]);
         }
-        assert!(MAX_WORK - work.0 < 1000 * FILES);
+        assert!(MAX_WORK - work.left < 1000 * FILES);
         // Neither a pattern for another directory nor one for no file is
         // answered from what the last one listed.
         fs::create_dir(dir.path().join("p/other")).unwrap();
@@ -570,7 +638,7 @@ mod tests {
             fs::write(path, file).unwrap();
         }
         std::os::unix::fs::symlink("a.txt", dir.path().join("p/link.txt")).unwrap();
-        let tree = Tree::Directory(Directory::new(dir.path(), "").unwrap().unwrap());
+        let tree = directory(dir.path());
         let files = |pattern| {
             let files = resolve(
                 &tree,

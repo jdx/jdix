@@ -6,6 +6,7 @@
 use super::super::go_proxy::{GoModule, MAX_MOD_BYTES, PROXY, Pins, PublicGoProxy};
 use super::super::tar::invalid;
 use super::super::unzip;
+use super::budget::{Budget, MAX_PATH, STEP, check_length};
 use super::embed::{is_module, join};
 use super::gomod::{GoMod, Version, compare};
 use super::source;
@@ -26,8 +27,12 @@ const MAX_MODULE: u64 = 500 << 20;
 /// What is downloaded for all modules. The archives are on the disk during the
 /// build.
 const MAX_DOWNLOADS: u64 = 4 << 30;
-/// The files in all archives, whose names are kept in memory.
+/// The files in all archives, whose names are kept in memory, and the lists of
+/// them in the archives.
 const MAX_FILES: usize = 1_000_000;
+const MAX_LISTS: u64 = 256 << 20;
+/// What the files in all archives may add up to. Each is read for the hash.
+const MAX_UNPACKED: u64 = 32 << 30;
 
 /// Verified files from the public module proxy.
 struct Downloads<'a, 'b> {
@@ -40,6 +45,14 @@ struct Downloads<'a, 'b> {
     /// How much more may be downloaded, `go.mod` files included.
     left: u64,
     files: usize,
+    /// How much more the lists of the archives and the files in them may have.
+    lists: u64,
+    unpacked: u64,
+    budget: Rc<Budget>,
+}
+
+fn too_much(url: &str) -> Stop {
+    Stop::Limit(format!("{url} exceeds the limits for downloads"))
 }
 
 impl Downloads<'_, '_> {
@@ -70,7 +83,7 @@ impl Downloads<'_, '_> {
             })?;
         let size = text.len() as u64;
         if size > limit {
-            return Err(format!("{url} exceeds the limits for downloads").into());
+            return Err(too_much(&url));
         }
         self.left -= size;
         if GoModule::file_hash(&text) != pin {
@@ -92,21 +105,35 @@ impl Downloads<'_, '_> {
             source,
         })?;
         if size > limit {
-            return Err(format!("{url} exceeds the limits for downloads").into());
+            return Err(too_much(&url));
         }
         self.len += size;
         self.left -= size;
         let section = Section::new(self.archives.clone(), start, size);
         let failed = |error: io::Error| Stop::from(format!("{url}: {error}"));
+        // Reading the list takes a few times its size in memory.
+        let list = section.list_size()?;
+        self.lists = self.lists.checked_sub(list).ok_or_else(|| too_much(&url))?;
         let open = unzip::open(BufReader::new(section), MAX_FILES - self.files, false);
         let mut zip = open.map_err(failed)?;
         self.files += zip.len();
+        // The hash fails if a file has another size than the list says.
+        let mut unpacked = 0u64;
+        for index in 0..zip.len() {
+            let file = zip.by_index_raw(index);
+            let file = file.map_err(|error| failed(error.into()))?;
+            unpacked = unpacked.saturating_add(file.size());
+        }
+        if unpacked > MAX_MODULE.min(self.unpacked) {
+            return Err(too_much(&url));
+        }
+        self.unpacked -= unpacked;
         let mut remaining = usize::try_from(MAX_MODULE).unwrap_or(usize::MAX);
         let hash = module.zip_hash(&mut zip, &mut remaining).map_err(failed)?;
         if hash != pin {
             return Err(format!("{url} does not match its hash in go.sum").into());
         }
-        Archive::new(zip, &format!("{module}/")).map_err(failed)
+        Archive::new(zip, &format!("{module}/"), self.budget.clone()).map_err(failed)
     }
 }
 
@@ -130,7 +157,31 @@ pub(super) struct Loader<'a, 'b> {
     selected: BTreeMap<String, String>,
     downloads: Downloads<'a, 'b>,
     files: BTreeMap<Version, Option<Rc<GoMod>>>,
+    /// The file of each directory in `source` that replaces modules.
+    local_files: BTreeMap<String, Rc<GoMod>>,
+    /// What the files that were read last require, if that matters.
+    required: Vec<Version>,
     trees: BTreeMap<String, Rc<Tree>>,
+    budget: Rc<Budget>,
+}
+
+/// The import paths of packages, each once.
+struct Queue<'a> {
+    budget: &'a Budget,
+    next: Vec<String>,
+    seen: BTreeSet<String>,
+}
+
+impl Queue<'_> {
+    fn add(&mut self, path: &str) -> Result<(), Stop> {
+        if !self.seen.contains(path) {
+            check_length(path)?;
+            self.budget.keep(2, 2 * path.len())?;
+            self.seen.insert(path.to_owned());
+            self.next.push(path.to_owned());
+        }
+        Ok(())
+    }
 }
 
 impl<'a, 'b> Loader<'a, 'b> {
@@ -140,16 +191,17 @@ impl<'a, 'b> Loader<'a, 'b> {
         policy: &'a PublicGoProxy,
         upstream: &'a mut Upstream<'b>,
         scratch: fs::File,
+        budget: Rc<Budget>,
     ) -> Result<Self, Stop> {
         let dir = modules.dir.as_str();
-        let main_tree = Directory::new(source, dir)?
+        let main_tree = Directory::new(source, dir, &budget)?
             .ok_or_else(|| Stop::from(format!("src has no directory {dir}")))?;
         let main_tree = Tree::Directory(main_tree);
         if !main_tree.is_file("go.mod")? {
             return Err(format!("src has no {}", join(dir, "go.mod")).into());
         }
-        let main = GoMod::parse(&main_tree.read("go.mod")?);
-        let main = main.map_err(|reason| format!("go.mod {reason}"))?;
+        let main = GoMod::parse(&main_tree.read("go.mod")?, &budget);
+        let main = main.map_err(|stop| stop.in_file("go.mod"))?;
         let path = main
             .module
             .clone()
@@ -165,7 +217,7 @@ impl<'a, 'b> Loader<'a, 'b> {
             );
         }
         if !modules.ignore_workspace {
-            refuse_workspace(source, dir)?;
+            refuse_workspace(source, dir, &budget)?;
         }
         // The builder checks both too.
         match (main_tree.list("vendor")?.is_some(), modules.delete_vendor) {
@@ -199,9 +251,15 @@ impl<'a, 'b> Loader<'a, 'b> {
                 len: 0,
                 left: MAX_DOWNLOADS,
                 files: 0,
+                lists: MAX_LISTS,
+                unpacked: MAX_UNPACKED,
+                budget: budget.clone(),
             },
             files: BTreeMap::new(),
+            local_files: BTreeMap::new(),
+            required: Vec::new(),
             trees: BTreeMap::new(),
+            budget,
         };
         loader.select()?;
         Ok(loader)
@@ -211,19 +269,23 @@ impl<'a, 'b> Loader<'a, 'b> {
     /// module that has a needed package, before that only what the others'
     /// files do not say.
     fn select(&mut self) -> Result<(), Stop> {
-        let transitive = !self.main.at_least(17);
+        for module in &self.main.require {
+            self.budget.keep_version(module, 1)?;
+        }
         let mut queue = self.main.require.clone();
         let mut seen = BTreeSet::new();
         while let Some(module) = queue.pop() {
             if module.path == self.main_path
                 || self.main.exclude.contains(&module)
-                || !seen.insert(module.clone())
+                || seen.contains(&module)
             {
                 continue;
             }
-            if transitive {
-                let file = self.require_file(&module)?;
-                queue.extend(file.require.iter().cloned());
+            self.budget.keep_version(&module, 1)?;
+            seen.insert(module.clone());
+            if self.is_transitive() {
+                self.require_file(&module)?;
+                queue.append(&mut self.required);
             }
             match self.selected.entry(module.path) {
                 Entry::Vacant(entry) => {
@@ -237,6 +299,11 @@ impl<'a, 'b> Loader<'a, 'b> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the modules that others require are only in their files.
+    fn is_transitive(&self) -> bool {
+        !self.main.at_least(17)
     }
 
     /// The selected version of the module `path`.
@@ -253,12 +320,21 @@ impl<'a, 'b> Loader<'a, 'b> {
         if let Some(file) = self.files.get(module) {
             return Ok(file.clone());
         }
+        self.budget.keep_version(module, 1)?;
         let actual = self.main.replacement(module).unwrap_or(module).clone();
+        let mut local = None;
         let text = if actual.version.is_empty() {
+            let dir = self.local_dir(&actual.path)?;
+            if let Some(file) = self.local_files.get(&dir) {
+                let file = Some(file.clone());
+                self.files.insert(module.clone(), file.clone());
+                return Ok(file);
+            }
             let tree = self.local(&actual.path)?;
             if !tree.is_file("go.mod")? {
                 return Err(format!("the replacement {} has no go.mod", actual.path).into());
             }
+            local = Some(dir);
             Some(tree.read("go.mod")?)
         } else {
             self.downloads.module_file(&proxied(&actual)?)?
@@ -266,15 +342,23 @@ impl<'a, 'b> Loader<'a, 'b> {
         let file = match text {
             Some(text) => {
                 let name = &actual.path;
-                let file = GoMod::parse_dependency(&text);
-                let file = file.map_err(|reason| format!("go.mod of {name}: {reason}"))?;
+                // The file and its place in the two maps.
+                self.budget.keep(3, local.as_ref().map_or(0, String::len))?;
+                let file = GoMod::parse_dependency(&text, self.is_transitive(), &self.budget);
+                let place = format_args!("go.mod of {name}:");
+                let mut file = file.map_err(|stop| stop.in_file(place))?;
                 if !actual.version.is_empty() {
                     let declared = file.module.as_deref();
                     if declared != Some(&module.path) && declared != Some(name) {
                         return Err(format!("go.mod of {name} is for {declared:?}").into());
                     }
                 }
-                Some(Rc::new(file))
+                self.required.append(&mut file.require);
+                let file = Rc::new(file);
+                if let Some(dir) = local {
+                    self.local_files.insert(dir, file.clone());
+                }
+                Some(file)
             }
             None => None,
         };
@@ -289,12 +373,17 @@ impl<'a, 'b> Loader<'a, 'b> {
         })
     }
 
-    /// The directory a `replace` directive names.
-    fn local(&self, path: &str) -> Result<Tree, Stop> {
+    /// Where in the source the directory of a `replace` directive is.
+    fn local_dir(&self, path: &str) -> Result<String, Stop> {
         if path.starts_with('/') {
             return Err(format!("the replacement {path} is not in src").into());
         }
-        let tree = Directory::new(self.source, &clean(&join(self.dir, path)))?;
+        Ok(clean(&join(self.dir, path)))
+    }
+
+    /// The files of the directory that a `replace` directive names.
+    fn local(&self, path: &str) -> Result<Tree, Stop> {
+        let tree = Directory::new(self.source, &self.local_dir(path)?, &self.budget)?;
         let tree = tree.ok_or_else(|| format!("the replacement {path} is no directory"))?;
         Ok(Tree::Directory(tree))
     }
@@ -311,6 +400,8 @@ impl<'a, 'b> Loader<'a, 'b> {
         // Go also reads the file of each module it takes a package from.
         self.require_file(&version)?;
         let actual = self.main.replacement(&version).unwrap_or(&version).clone();
+        // A directory has two paths in the file system.
+        self.budget.keep(1, path.len() + 2 * MAX_PATH)?;
         let tree = Rc::new(if actual.version.is_empty() {
             self.local(&actual.path)?
         } else {
@@ -323,38 +414,50 @@ impl<'a, 'b> Loader<'a, 'b> {
 
     /// Every package the main module needs, by its import path.
     pub(super) fn packages(&mut self) -> Result<BTreeMap<String, Package>, Stop> {
+        let budget = self.budget.clone();
         let mut packages = BTreeMap::new();
-        let mut queue = self.main_packages()?;
-        queue.extend(self.main.tool.iter().cloned());
-        let mut seen = BTreeSet::new();
-        while let Some(path) = queue.pop() {
-            if !seen.insert(path.clone()) {
-                continue;
-            }
+        let mut queue = Queue {
+            budget: &budget,
+            next: Vec::new(),
+            seen: BTreeSet::new(),
+        };
+        self.main_packages(&mut queue)?;
+        for path in &self.main.tool {
+            queue.add(path)?;
+        }
+        while let Some(path) = queue.next.pop() {
             let Some(package) = self.find(&path)? else {
                 continue;
             };
             let tree = self.tree(package.module.as_deref())?;
-            let imports = scan(&tree, &package.dir)?
-                .ok_or_else(|| format!("the package {path} has no Go files that can be built"))?;
-            queue.extend(imports.package);
-            if package.module.is_none() {
-                queue.extend(imports.tests);
+            let is_main = package.module.is_none();
+            let found = scan(&tree, &package.dir, &budget, |import, test| {
+                if test && !is_main {
+                    return Ok(());
+                }
+                queue.add(import)
+            })?;
+            if !found {
+                let reason = format!("the package {path} has no Go files that can be built");
+                return Err(reason.into());
             }
+            // Its path, its directory and that of its module.
+            budget.keep(3, 3 * path.len())?;
             packages.insert(path, package);
         }
         Ok(packages)
     }
 
-    /// The import paths of all packages in the main module, whose own `vendor`
-    /// directory is deleted first.
-    fn main_packages(&self) -> Result<Vec<String>, Stop> {
+    /// Add all packages in the main module, whose own `vendor` directory is
+    /// deleted first.
+    fn main_packages(&self, packages: &mut Queue<'_>) -> Result<(), Stop> {
         let tree = &self.main_tree;
-        let mut packages = Vec::new();
+        let ignore = self.main.ignore.iter();
+        let ignore = ignore.map(|ignore| STEP + ignore.len() as u64).sum();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
-            if scan(tree, &dir)?.is_some() {
-                packages.push(join(&self.main_path, &dir));
+            if scan(tree, &dir, &self.budget, |_, _| Ok(()))? {
+                packages.add(&join(&self.main_path, &dir))?;
             }
             if dir == "vendor" || dir.ends_with("/vendor") {
                 continue;
@@ -365,15 +468,20 @@ impl<'a, 'b> Loader<'a, 'b> {
                     || name.starts_with(['.', '_'])
                     || name == "testdata"
                     || path == "vendor"
-                    || self.main.ignore.iter().any(|ignore| ignores(ignore, &path))
+                {
+                    continue;
+                }
+                self.budget.step(ignore)?;
+                if self.main.ignore.iter().any(|ignore| ignores(ignore, &path))
                     || is_module(tree, &path)?
                 {
                     continue;
                 }
+                self.budget.keep(1, path.len())?;
                 dirs.push(path);
             }
         }
-        Ok(packages)
+        Ok(())
     }
 
     /// Where the package `path` is, or `None` if it is in Go's standard library.
@@ -381,6 +489,9 @@ impl<'a, 'b> Loader<'a, 'b> {
         if !is_import_path(path) {
             return Err(format!("the import path {path:?} is invalid").into());
         }
+        // Each parent can be a module, and is compared with some.
+        let parents = path.split('/').count() as u64;
+        self.budget.step(parents * (STEP + path.len() as u64))?;
         let mut found = Vec::new();
         let mut prefix = path;
         loop {
@@ -450,8 +561,8 @@ fn clean(path: &str) -> String {
 }
 
 /// With a `go.work` file Go would vendor for the whole workspace.
-fn refuse_workspace(source: &Path, dir: &str) -> Result<(), Stop> {
-    let tree = Directory::new(source, "")?.map(Tree::Directory);
+fn refuse_workspace(source: &Path, dir: &str, budget: &Rc<Budget>) -> Result<(), Stop> {
+    let tree = Directory::new(source, "", budget)?.map(Tree::Directory);
     let tree = tree.ok_or_else(|| Stop::from(invalid("src is not a directory")))?;
     let mut dir = dir;
     loop {
@@ -510,17 +621,15 @@ pub(super) fn is_regular(tree: &Tree, path: &str, kind: Kind) -> Result<bool, St
     Ok(kind == Kind::File || (kind == Kind::Link && tree.is_file(path)?))
 }
 
-/// What the files of a package import.
-#[derive(Debug, Default)]
-struct Imports {
-    package: BTreeSet<String>,
-    tests: BTreeSet<String>,
-}
-
-/// The imports of all Go files in `dir` that some choice of tags builds, or
-/// `None` if there is no such file.
-fn scan(tree: &Tree, dir: &str) -> Result<Option<Imports>, Stop> {
-    let mut imports = None;
+/// Give `add` the imports of all Go files in `dir` that some choice of tags
+/// builds, and whether each is in a test. False if there is no such file.
+fn scan(
+    tree: &Tree,
+    dir: &str,
+    budget: &Budget,
+    mut add: impl FnMut(&str, bool) -> Result<(), Stop>,
+) -> Result<bool, Stop> {
+    let mut found = false;
     for (name, kind) in tree.list(dir)?.unwrap_or_default() {
         let path = join(dir, &name);
         if name.starts_with(['.', '_']) || !name.ends_with(".go") || !is_regular(tree, &path, kind)?
@@ -528,24 +637,21 @@ fn scan(tree: &Tree, dir: &str) -> Result<Option<Imports>, Stop> {
             continue;
         }
         let text = tree.read(&path)?;
-        let header = source::header(&text);
-        let header = header.map_err(|source::Binary| format!("{path} has a NUL byte"))?;
-        if !source::can_build(&text) {
-            continue;
-        }
-        let imports: &mut Imports = imports.get_or_insert_default();
-        let imports = if name.ends_with("_test.go") {
-            &mut imports.tests
-        } else {
-            &mut imports.package
-        };
-        // cgo, and what App Engine used to provide.
-        imports.extend(header.imports.into_iter().filter(|path| {
-            let first = path.split('/').next().unwrap_or_default();
-            path != "C" && !matches!(first, "appengine" | "appengine_internal")
-        }));
+        let builds = source::can_build(&text);
+        let test = name.ends_with("_test.go");
+        let header = source::header(&text, |import| {
+            budget.step(STEP + import.len() as u64)?;
+            // cgo, and what App Engine used to provide.
+            let first = import.split('/').next().unwrap_or_default();
+            if !builds || import == "C" || matches!(first, "appengine" | "appengine_internal") {
+                return Ok(());
+            }
+            add(import, test)
+        })?;
+        header.map_err(|source::Binary| format!("{path} has a NUL byte"))?;
+        found |= builds;
     }
-    Ok(imports)
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -572,15 +678,68 @@ mod tests {
             archives: Rc::new(tempfile::tempfile().unwrap()),
             len: 0,
             files: 0,
+            lists: MAX_LISTS,
+            unpacked: MAX_UNPACKED,
+            budget: Rc::new(Budget::new()),
             left: 2 * text.len() as u64 - 1,
         };
         let limited = |result: Result<(), Stop>| match result {
-            Err(Stop::Reason(reason)) => reason.ends_with(" exceeds the limits for downloads"),
+            Err(Stop::Limit(reason)) => reason.ends_with(" exceeds the limits for downloads"),
             _ => false,
         };
         assert!(downloads.module_file(&module).is_ok());
         assert_eq!((downloads.left, downloads.len), (text.len() as u64 - 1, 0));
         assert!(limited(downloads.module_file(&module).map(drop)));
         assert!(limited(downloads.archive(&module).map(drop)));
+    }
+
+    /// Both the list of files, which is kept, and what they add up to, which is
+    /// read for the hash.
+    #[test]
+    fn counts_what_is_in_an_archive_before_it_is_read() {
+        use std::io::Write;
+        let module = GoModule::new("example.org/a", "v1.0.0").unwrap();
+        let policy = PublicGoProxy::new([("example.org/a", "v1.0.0")]).unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        let name = "example.org/a@v1.0.0/a.go";
+        zip.start_file(name, options).unwrap();
+        zip.write_all(&[b' '; 1000]).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let list = 46 + name.len() as u64;
+        for (lists, unpacked, reason) in [
+            // Its hash is wrong here, which is only known at the end.
+            (list, 1000, "does not match its hash in go.sum"),
+            (list - 1, 1000, "exceeds the limits for downloads"),
+            (list, 999, "exceeds the limits for downloads"),
+        ] {
+            let pins = Pins {
+                module: None,
+                zip: Some([0; 32]),
+            };
+            let mut upstream = Upstream::Get(Box::new(|_: &str| {
+                Ok(Box::new(Cursor::new(bytes.clone())) as Box<dyn Read>)
+            }));
+            let mut downloads = Downloads {
+                policy: &policy,
+                pins: BTreeMap::from([(module.clone(), pins)]),
+                upstream: &mut upstream,
+                archives: Rc::new(tempfile::tempfile().unwrap()),
+                len: 0,
+                left: MAX_DOWNLOADS,
+                files: 0,
+                lists,
+                unpacked,
+                budget: Rc::new(Budget::new()),
+            };
+            let Err(Stop::Reason(stop) | Stop::Limit(stop)) = downloads.archive(&module).map(drop)
+            else {
+                panic!("{reason}");
+            };
+            assert!(stop.ends_with(reason), "{stop}");
+            if lists == list && unpacked == 1000 {
+                assert_eq!((downloads.lists, downloads.unpacked), (0, 0));
+            }
+        }
     }
 }

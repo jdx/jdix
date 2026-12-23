@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod budget;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod embed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod gomod;
@@ -230,9 +232,23 @@ fn go_version(tools: &str) -> Option<u32> {
 enum Stop {
     /// Go would fail too, or it is not supported here.
     Reason(String),
+    /// The source or a module goes over a limit.
+    Limit(String),
     /// The host does not let the proxy know of this module.
     Unapproved(String),
     Error(BuildError),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Stop {
+    /// Put `place` in front of the reason.
+    fn in_file(self, place: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Reason(reason) => Self::Reason(format!("{place} {reason}")),
+            Self::Limit(reason) => Self::Limit(format!("{place} {reason}")),
+            other => other,
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -276,6 +292,7 @@ pub(super) fn realize(
     }
     vendor::vendor(modules, &src.path, out_path, policy, upstream).map_err(|stop| match stop {
         Stop::Reason(reason) => context.failed(format!("{HOOK}: {reason}")),
+        Stop::Limit(reason) => context.unsupported(&reason),
         Stop::Unapproved(module) => context.unsupported(&format!(
             "requires host approval to get {module} from the public Go proxy"
         )),
