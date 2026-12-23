@@ -457,6 +457,13 @@ fn unlocked_and_unsupported_references_never_fetch() {
             ))
         );
     }
+    for user in ["SECRET/x@", "user:SECRET/x@", "SECRET@"] {
+        for host in ["github://", "gitlab://", "sourcehut://"] {
+            let expr = format!(r#"get "{host}{user}github.com/o/r""#);
+            let err = root(evaluate(Some(&forge), &expr).unwrap_err());
+            assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+        }
+    }
     for reference in [
         format!("github:example/plain/{REV}?ref=main"),
         format!("github:example/plain/main?rev={REV}"),

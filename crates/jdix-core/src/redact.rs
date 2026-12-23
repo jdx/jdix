@@ -47,6 +47,11 @@ pub fn url(url: &str) -> String {
     let (scheme, rest) = url.split_at(start + end);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, mut tail) = rest.split_at(end);
+    if FORGES.contains(&&scheme[start..scheme.len() - 3]) && has_at(tail) {
+        // Such a URL has no user info, and rarely a host. So what looks like the
+        // host can be a token with an unescaped `/`, `?` or `#`.
+        return format!("{scheme}{HIDDEN}");
+    }
     let mut out = scheme.to_owned();
     let parsed = url[start..scheme.len() + end].parse::<Uri>().ok();
     if let Some(parsed) = parsed.as_ref().and_then(Uri::authority) {
@@ -437,6 +442,27 @@ fn harmless(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forge_url_shows_no_host_that_can_be_a_token() {
+        for (text, shown) in [
+            ("github://SECRET/x@github.com/o/r", "github://***"),
+            ("gitlab://SECRET?x@gitlab.com/o/r", "gitlab://***"),
+            ("sourcehut://SECRET#x@git.sr.ht/~o/r", "sourcehut://***"),
+            ("flake://SECRET/x%40h/o", "flake://***"),
+            (
+                "github://SECRET@github.com/o/r",
+                "github://***@github.com/o/r",
+            ),
+            ("github://o/r?dir=x", "github://o/r?dir=x"),
+        ] {
+            assert_eq!(url(text), shown);
+            assert_eq!(
+                super::text(&format!("a '{text}' b")),
+                format!("a '{shown}' b")
+            );
+        }
+    }
 
     #[test]
     fn a_url_keeps_its_host_and_path() {

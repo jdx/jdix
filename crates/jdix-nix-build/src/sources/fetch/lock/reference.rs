@@ -42,6 +42,11 @@ fn unsupported(reference: &str, reason: &str) -> BuildError {
 /// before such a character is not a plain `host[:port]`, everything up to
 /// the last `@` is replaced. Text without `://` has no userinfo.
 pub(in crate::sources::fetch) fn redact_url(url: &str) -> String {
+    // A forge URL can have the user info in its `host` parameter too.
+    let scheme = url.split(':').next().unwrap_or(url);
+    if forge_host(scheme).is_some() || scheme == "flake" {
+        return jdix_core::redact::url(url);
+    }
     let Some(start) = url.find("://").map(|i| i + 3) else {
         return url.to_owned();
     };
@@ -140,15 +145,9 @@ pub(super) fn parse_named(reference: &str, named_by: NamedBy) -> Result<Attrs, B
     };
     let mut attrs = Attrs::new();
     if let Some((forge, path)) = base.split_once(':')
-        && let Some(own_host) = forge_host(forge)
+        && forge_host(forge).is_some()
     {
-        let parts = forge_path(forge, path).map_err(|host| {
-            let reason = format!(
-                "'{}' after '//' is a host; write '{forge}:OWNER/REPO', or use the host '{own_host}'",
-                without_user(host)
-            );
-            invalid(reference, &reason)
-        })?;
+        let parts = forge_path(forge, path).map_err(|err| invalid(reference, &err.to_string()))?;
         // The segments after the repository name one ref, as in
         // `github:NixOS/nixpkgs/pull/357207/head`.
         let mut parts = parts.into_iter();
@@ -551,11 +550,6 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
     check_rev(name, attrs)
 }
 
-/// A host for a message. What is before an `@` can be a secret.
-fn without_user(host: &str) -> &str {
-    host.rsplit('@').next().unwrap_or(host)
-}
-
 /// Refuse a branch, tag or host that Nix refuses, before anything is requested.
 fn check_names(reference: &str, attrs: &Attrs) -> Result<(), BuildError> {
     let text = |key| attrs.get(key).and_then(Value::as_str);
@@ -564,11 +558,11 @@ fn check_names(reference: &str, attrs: &Attrs) -> Result<(), BuildError> {
         return Err(invalid(reference, &reason));
     }
     let host = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
-    if let Some(name) = text("host").filter(|name| name.is_empty() || !name.chars().all(host)) {
-        let reason = format!("'{}' is not a valid host", without_user(name));
-        // The query repeats the host as it was given.
+    if text("host").is_some_and(|name| name.is_empty() || !name.chars().all(host)) {
+        // It can have a password, and the query repeats it. So neither is shown.
         let reference = reference.split('?').next().unwrap_or(reference);
-        return Err(invalid(reference, &reason));
+        let reason = "'host' is not a valid host name; it can have no user, port or path";
+        return Err(invalid(reference, reason));
     }
     Ok(())
 }
@@ -918,14 +912,43 @@ mod tests {
         ] {
             assert!(parse(url).is_err(), "{url}");
         }
-        for (url, host) in [("github://o/r", "o"), ("github://user:pw@x/o/r", "x")] {
-            let err = parse(url).unwrap_err().to_string();
-            assert!(
-                err.contains(&format!("'{host}' after '//' is a host")),
-                "{err}"
-            );
-            assert!(err.contains("'github:OWNER/REPO'") && err.contains("'github.com'"));
-            assert!(!err.contains("pw"), "{err}");
+        let err = parse("github://o/r").unwrap_err().to_string();
+        assert!(err.contains("'github://o/r': a host follows '//'"), "{err}");
+        assert!(err.contains("'github:OWNER/REPO'") && err.contains("'github.com'"));
+    }
+
+    #[test]
+    fn no_error_for_a_host_shows_a_secret() {
+        for (forge, host) in [
+            ("github", "github.com"),
+            ("gitlab", "gitlab.com"),
+            ("sourcehut", "git.sr.ht"),
+        ] {
+            for user in [
+                "SECRET@",
+                "SECRET/x@",
+                "SECRET?x@",
+                "SECRET#x@",
+                "SECRET/x%40",
+                "user:SECRET@",
+                "user:SECRET/x@",
+                "user:SECRET/x/y@z@",
+                "user:12/SECRET@",
+                "[SECRET]/x@",
+                "[::1]/SECRET@",
+            ] {
+                for reference in [
+                    format!("{forge}://{user}{host}/o/r"),
+                    format!("{forge}://{user}[::1]/o/r"),
+                    format!("{forge}:o/r?host=user:SECRET/x@{host}"),
+                    format!("{forge}:o/r?ref=a..b&host=user:SECRET@{host}"),
+                    format!("{forge}:o/r?ref=main&host=SECRET/x%40[::1]"),
+                ] {
+                    let err = parse(&reference).unwrap_err();
+                    let shown = format!("{err} {err:?}");
+                    assert!(!shown.contains("SECRET"), "{reference}: {shown}");
+                }
+            }
         }
     }
 

@@ -45,7 +45,7 @@ pub use fetch::{AvailablePins, fetch_available_pins};
 pub use fetch::{FetchPin, Location, fetch_pins};
 #[cfg(feature = "verified-sources")]
 pub(crate) use fetch::{KeptHash, KeptSource, kept_hashes};
-pub use forge::{forge_host, forge_path};
+pub use forge::{ForeignHost, forge_host, forge_path};
 pub use release::nixos_release_path;
 #[cfg(feature = "verified-sources")]
 pub(crate) use source::sha256_sri as valid_nar_hash;

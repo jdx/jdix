@@ -82,13 +82,10 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
             Some((path, query)) => (path, Some(query)),
             None => (rest, None),
         };
-        // What is before an `@` can be a secret, so the message leaves it out.
-        let parts = jdix_nix_eval::locked_inputs::forge_path("github", path).map_err(|host| {
+        let parts = jdix_nix_eval::locked_inputs::forge_path("github", path).map_err(|err| {
             Error::msg(format!(
-                "'{}' is not a valid flake reference: '{}' after '//' is a host; write \
-                 'github:OWNER/REPO', or use the host 'github.com'",
-                shown(text),
-                host.rsplit('@').next().unwrap_or(host)
+                "'{}' is not a valid flake reference: {err}",
+                shown(text)
             ))
         })?;
         let [owner, repo, named @ ..] = parts.as_slice() else {
@@ -273,8 +270,17 @@ pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable>
         ),
         None => (fragment, Outputs::Default),
     };
+    let flake = parse_flake(flake, home).map_err(|err| {
+        // The `#` can be in a password. Then the text before it ends too early to
+        // tell, and `shown` needs the whole of it.
+        if fragment.contains('@') && flake.contains("://") {
+            Error::msg(format!("'{}' is not a valid flake reference", shown(text)))
+        } else {
+            err
+        }
+    })?;
     Ok(Installable::Flake {
-        flake: parse_flake(flake, home)?,
+        flake,
         attr: percent_decode(attr),
         outputs,
     })
@@ -381,18 +387,36 @@ mod tests {
         for text in ["github:", "github:o", "github:o/", "github://github.com/o"] {
             assert!(parse_flake(text, None).is_err(), "{text}");
         }
-        for (text, host) in [
-            ("github://o/r", "o"),
-            ("github://example.org/o/r", "example.org"),
-            ("github://github.com:443/o/r", "github.com:443"),
-            ("github://user:pw@github.com/o/r", "github.com"),
+        for text in [
+            "github://o/r",
+            "github://example.org/o/r",
+            "github://github.com:443/o/r",
         ] {
             let err = parse_flake(text, None).unwrap_err().to_string();
-            assert!(!err.contains("pw"), "{err}");
-            assert!(
-                err.contains(&format!("'{host}' after '//' is a host")),
-                "{err}"
-            );
+            let expected = format!("'{text}' is not a valid flake reference: a host follows '//'");
+            assert!(err.starts_with(&expected), "{err}");
+        }
+        for user in [
+            "SECRET@",
+            "SECRET/x@",
+            "SECRET?x@",
+            "SECRET#x@",
+            "SECRET/x%40",
+            "user:SECRET@",
+            "user:SECRET/x@",
+            "user:12/SECRET@",
+            "[SECRET]/x@",
+            "[::1]/SECRET@",
+        ] {
+            for text in [
+                format!("github://{user}github.com/o/r"),
+                format!("github://{user}[::1]/o/r#x"),
+            ] {
+                let err = parse_installable(&text, None).unwrap_err();
+                let shown = format!("{err} {err:?}");
+                assert!(!shown.contains("SECRET"), "{text}: {shown}");
+                assert!(shown.contains("not a valid flake reference"), "{shown}");
+            }
         }
     }
 
