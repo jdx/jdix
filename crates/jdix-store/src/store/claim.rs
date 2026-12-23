@@ -878,18 +878,8 @@ fn private(file: &File, made: &rustix::fs::Stat) -> io::Result<()> {
 
 /// Rename within `dir`, where what moves may be sealed.
 fn rename_sealed(dir: &File, from: impl AsRef<CStr>, to: impl AsRef<CStr>) -> io::Result<()> {
-    let (from, to) = (path_of(from.as_ref()), path_of(to.as_ref()));
-    jdix_core::sealed::rename_noreplace(dir, from, dir, to)
-}
-
-/// [rename_sealed] for what must not stay at `from`.
-fn withdraw_sealed(dir: &File, from: impl AsRef<CStr>, to: impl AsRef<CStr>) -> io::Result<()> {
-    let (from, to) = (path_of(from.as_ref()), path_of(to.as_ref()));
-    jdix_core::sealed::withdraw_noreplace(dir, from, dir, to)
-}
-
-fn path_of(name: &CStr) -> &Path {
-    Path::new(OsStr::from_bytes(name.to_bytes()))
+    let path = |name: &CStr| Path::new(OsStr::from_bytes(name.to_bytes())).to_owned();
+    jdix_core::sealed::rename_noreplace(dir, &path(from.as_ref()), dir, &path(to.as_ref()))
 }
 
 /// Whether `name` in `dir` is the entry whose stat was `made`.
@@ -1292,7 +1282,7 @@ impl Claim {
         if !same_entry(parent, &to_c, &made) {
             // Replaced after the check: what was renamed is not the copy,
             // so it goes back out of the destination.
-            let _ = withdraw_sealed(parent, &to_c, &copy);
+            let _ = rename_sealed(parent, &to_c, &copy);
             self.reseal(store_lock, c, &loosened);
             return Err(replaced());
         }

@@ -17,6 +17,8 @@ use std::time::Duration;
 
 /// Rename `from` to `to` unless something is there already, which is
 /// AlreadyExists. A sealed directory keeps its mode at the new name.
+/// An error can also follow the move, if the directory could not be sealed
+/// again at the new name.
 pub fn rename_noreplace(
     from_dir: impl AsFd,
     from: &Path,
@@ -24,35 +26,9 @@ pub fn rename_noreplace(
     to: &Path,
 ) -> io::Result<()> {
     let (from_dir, to_dir) = (from_dir.as_fd(), to_dir.as_fd());
-    let noreplace = |from_dir, from, to_dir, to| {
+    retrying_unsealed(from_dir, from, || {
         renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
-    };
-    retrying_unsealed(
-        from_dir,
-        from,
-        || noreplace(from_dir, from, to_dir, to),
-        || noreplace(to_dir, to, from_dir, from),
-    )
-}
-
-/// [rename_noreplace] for taking back out what must not stay at `from`: the
-/// move stands even if the directory cannot be sealed at `to`.
-pub fn withdraw_noreplace(
-    from_dir: impl AsFd,
-    from: &Path,
-    to_dir: impl AsFd,
-    to: &Path,
-) -> io::Result<()> {
-    let (from_dir, to_dir) = (from_dir.as_fd(), to_dir.as_fd());
-    retrying_unsealed(
-        from_dir,
-        from,
-        || {
-            renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE)
-                .map_err(io::Error::from)
-        },
-        || Ok(()),
-    )
+    })
 }
 
 /// [rename_noreplace] for two paths.
@@ -62,43 +38,31 @@ pub fn rename_path_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// [std::fs::rename], where what moves may be a sealed directory.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    retrying_unsealed(
-        CWD,
-        from,
-        || std::fs::rename(from, to),
-        || renameat_with(CWD, to, CWD, from, RenameFlags::NOREPLACE).map_err(io::Error::from),
-    )
+    retrying_unsealed(CWD, from, || std::fs::rename(from, to))
 }
 
 /// Run `rename`, which moves `from` in `dir`. If it is refused and `from` is a
 /// sealed directory, run it again with the directory opened up to its owner.
-/// `undo` moves it back.
 fn retrying_unsealed(
     dir: impl AsFd,
     from: &Path,
     rename: impl Fn() -> io::Result<()>,
-    undo: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     match rename() {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            unsealed(dir.as_fd(), from, rename, undo, seal).unwrap_or(Err(error))
+            unsealed(dir.as_fd(), from, rename).unwrap_or(Err(error))
         }
         result => result,
     }
 }
 
 /// Run `rename` with the sealed directory `name` opened up to its owner, and
-/// `seal` it again wherever it ends up. None if it is not a sealed directory, so
+/// seal it again wherever it ends up. None if it is not a sealed directory, so
 /// opening it up cannot help.
-///
-/// An error means the directory did not move: if it cannot be sealed at its
-/// new name, `undo` moves it back, so no caller takes it for published.
 fn unsealed(
     dir: BorrowedFd<'_>,
     name: &Path,
     rename: impl FnOnce() -> io::Result<()>,
-    undo: impl FnOnce() -> io::Result<()>,
-    seal: impl Fn(BorrowedFd<'_>, Mode) -> io::Result<()>,
 ) -> Option<io::Result<()>> {
     // The descriptor follows the directory through the rename.
     let opened = openat(dir, name, directory_flags(), Mode::empty()).ok()?;
@@ -113,24 +77,12 @@ fn unsealed(
     }
     fchmod(&opened, mode | Mode::WUSR).ok()?;
     let renamed = rename();
-    let sealed = seal(opened.as_fd(), mode);
-    Some(match (renamed, sealed) {
-        (Ok(()), Err(error)) => {
-            // Report why it could not be sealed, whether or not it moves back.
-            let _ = fchmod(&opened, mode | Mode::WUSR);
-            let _ = undo();
-            let _ = seal(opened.as_fd(), mode);
-            Err(error)
-        }
-        (renamed, sealed) => renamed.and(sealed),
-    })
-}
-
-/// Set the mode of a sealed directory again, durably.
-fn seal(opened: BorrowedFd<'_>, mode: Mode) -> io::Result<()> {
-    fchmod(opened, mode)?;
-    fsync(opened)?;
-    Ok(())
+    // A directory that cannot be sealed again is an error even if it moved:
+    // no caller may take it for published.
+    let sealed = fchmod(&opened, mode)
+        .and_then(|()| fsync(&opened))
+        .map_err(io::Error::from);
+    Some(renamed.and(sealed))
 }
 
 /// Before reading the mode of a published directory, wait out a
@@ -233,31 +185,9 @@ mod tests {
         sealed(&path);
         let holder = std::fs::File::open(&path).unwrap();
         flock(&holder, FlockOperation::LockShared).unwrap();
-        let renamed = unsealed(
-            CWD,
-            &path,
-            || unreachable!("renamed without the lock"),
-            || unreachable!("undone without a rename"),
-            seal,
-        );
+        let renamed = unsealed(CWD, &path, || unreachable!("renamed without the lock"));
         assert!(renamed.is_none());
         assert_eq!(mode(&path), 0o555);
-    }
-
-    #[test]
-    fn a_directory_that_cannot_be_sealed_again_is_moved_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
-        sealed(&from);
-        let renamed = unsealed(
-            CWD,
-            &from,
-            || fs::rename(&from, &to),
-            || fs::rename(&to, &from),
-            |_, _| Err(io::Error::other("cannot seal")),
-        );
-        assert_eq!(renamed.unwrap().unwrap_err().to_string(), "cannot seal");
-        assert!(from.exists() && !to.exists());
     }
 
     #[test]

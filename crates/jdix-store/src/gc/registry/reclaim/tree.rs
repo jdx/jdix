@@ -172,7 +172,10 @@ impl Walk {
         }
         #[cfg(target_os = "macos")]
         if stat.st_dev != fstat(&*parent)?.st_dev {
-            return Err(invalid("unexpected reclamation device"));
+            return Err(io::Error::new(
+                io::ErrorKind::CrossesDevices,
+                "unexpected reclamation device",
+            ));
         }
         // Only the root changes name on detach.
         let mut hash = node_hash(ancestry, (depth != 0).then_some(name), &stat);
