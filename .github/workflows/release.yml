@@ -64,15 +64,28 @@ jobs:
           ref: ${{ inputs.tag }}
           persist-credentials: false
 
+      # A retry runs this workflow on the tag's own files. Tags up to v1.3.0
+      # have no dist profile and no PGO scripts, so build those as before.
+      - name: Choose the build profile
+        id: profile
+        run: |
+          set -euo pipefail
+          if grep -qxF '[profile.dist]' Cargo.toml; then
+            echo "name=dist" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::This tag has no dist profile; building with the release profile and no PGO"
+            echo "name=release" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install cross
-        if: matrix.pgo && endsWith(matrix.target, '-linux-musl')
+        if: matrix.pgo && steps.profile.outputs.name == 'dist' && endsWith(matrix.target, '-linux-musl')
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cross
 
       # Sets RUSTFLAGS for the build below.
       - name: Record a profile
-        if: matrix.pgo
+        if: matrix.pgo && steps.profile.outputs.name == 'dist'
         env:
           TARGET: ${{ matrix.target }}
           BUILD_TOOL: ${{ endsWith(matrix.target, '-linux-musl') && 'cross' || 'cargo' }}
@@ -90,7 +103,7 @@ jobs:
           package: jdix
           bin: jdix
           target: ${{ matrix.target }}
-          profile: dist
+          profile: ${{ steps.profile.outputs.name }}
           # `cross` for the aarch64 Linux targets and for x86_64 musl, plain
           # cargo elsewhere. x86_64 musl is the runner's own architecture, but
           # native dependencies (ring, zstd-sys) compile C/assembly with the
@@ -99,7 +112,7 @@ jobs:
           dry-run: true
 
       - name: Check that the profile was used
-        if: matrix.pgo
+        if: matrix.pgo && steps.profile.outputs.name == 'dist'
         env:
           TARGET: ${{ matrix.target }}
         run: scripts/pgo/check.sh "target/$TARGET/dist/jdix"
