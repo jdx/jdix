@@ -85,7 +85,20 @@ fn fixture(nodes: &[(&str, &[&str])]) -> Fixture {
 }
 
 fn limits(jobs: usize) -> Limits {
-    Limits { jobs, cores: 1 }
+    Limits {
+        jobs,
+        cores: 1,
+        stack: 8 << 20,
+    }
+}
+
+/// Limits whose threads the host refuses to start: no address space has
+/// room for their stack.
+fn refused(jobs: usize) -> Limits {
+    Limits {
+        stack: 1 << 60,
+        ..limits(jobs)
+    }
 }
 
 fn name(plan: &StorePlan) -> String {
@@ -164,21 +177,27 @@ fn independent_builds_overlap_up_to_the_limit() {
         let together = jobs.min(4);
         let nodes = f
             .graph
-            .run_concurrently(&mut BuildCache::default(), None, limits(jobs), |plan| {
-                {
-                    let mut running = running.lock().unwrap();
-                    running.0 += 1;
-                    running.1 = running.1.max(running.0);
-                }
-                let name = name(&plan);
-                if name != "r" {
-                    log.add(format!("start {name}"));
-                    log.wait(|events| events.len() >= together);
-                }
-                let built = write(plan);
-                running.lock().unwrap().0 -= 1;
-                built
-            })
+            .run_concurrently(
+                BUILDING,
+                &mut BuildCache::default(),
+                None,
+                limits(jobs),
+                |plan| {
+                    {
+                        let mut running = running.lock().unwrap();
+                        running.0 += 1;
+                        running.1 = running.1.max(running.0);
+                    }
+                    let name = name(&plan);
+                    if name != "r" {
+                        log.add(format!("start {name}"));
+                        log.wait(|events| events.len() >= together);
+                    }
+                    let built = write(plan);
+                    running.lock().unwrap().0 -= 1;
+                    built
+                },
+            )
             .unwrap();
         assert_eq!(running.into_inner().unwrap(), (0, together), "{jobs} jobs");
         // Results are in graph order, whichever build finished first.
@@ -201,27 +220,33 @@ fn a_build_waits_for_its_own_inputs_and_sees_no_others() {
     let f = fixture(&[("0", &[]), ("1", &["0"]), ("2", &[]), ("r", &["1", "2"])]);
     let log = Log::default();
     f.graph
-        .run_concurrently(&mut BuildCache::default(), None, limits(4), |plan| {
-            let name = name(&plan);
-            let mounted: BTreeSet<_> = plan.closure.keys().cloned().collect();
-            let expected: &[&str] = match name.as_str() {
-                "0" | "2" => &[],
-                "1" => &["0"],
-                _ => &["0", "1", "2"],
-            };
-            let mut expected: BTreeSet<_> = expected.iter().map(|n| out(n)).collect();
-            expected.insert(TOOL[STORE.len()..].to_owned());
-            assert_eq!(mounted, expected, "{name}");
-            log.add(format!("start {name}"));
-            // `2` spans the whole of `0` and `1`, which must not wait for it,
-            // and by the time `1` starts, `2` is no input it could see.
-            if name == "2" {
-                log.wait(|events| Log::has(events, "end 1"));
-            }
-            let built = write(plan);
-            log.add(format!("end {name}"));
-            built
-        })
+        .run_concurrently(
+            BUILDING,
+            &mut BuildCache::default(),
+            None,
+            limits(4),
+            |plan| {
+                let name = name(&plan);
+                let mounted: BTreeSet<_> = plan.closure.keys().cloned().collect();
+                let expected: &[&str] = match name.as_str() {
+                    "0" | "2" => &[],
+                    "1" => &["0"],
+                    _ => &["0", "1", "2"],
+                };
+                let mut expected: BTreeSet<_> = expected.iter().map(|n| out(n)).collect();
+                expected.insert(TOOL[STORE.len()..].to_owned());
+                assert_eq!(mounted, expected, "{name}");
+                log.add(format!("start {name}"));
+                // `2` spans the whole of `0` and `1`, which must not wait for it,
+                // and by the time `1` starts, `2` is no input it could see.
+                if name == "2" {
+                    log.wait(|events| Log::has(events, "end 1"));
+                }
+                let built = write(plan);
+                log.add(format!("end {name}"));
+                built
+            },
+        )
         .unwrap();
     assert!(log.at("end 0") < log.at("start 1"));
     assert!(log.at("end 1") < log.at("start r"));
@@ -237,7 +262,7 @@ fn a_failure_starts_nothing_more_and_keeps_what_finished() {
     let sink = Arc::new(OnFailure(move || reports.add("report 0".into())));
     let error = progress::scoped(sink, || {
         f.graph
-            .run_concurrently(&mut cache, None, limits(2), |plan| {
+            .run_concurrently(BUILDING, &mut cache, None, limits(2), |plan| {
                 let name = name(&plan);
                 log.add(format!("start {name}"));
                 match name.as_str() {
@@ -265,7 +290,7 @@ fn a_failure_starts_nothing_more_and_keeps_what_finished() {
     // A retry reuses the build that was allowed to finish.
     let again = Log::default();
     f.graph
-        .run_concurrently(&mut cache, None, limits(2), |plan| {
+        .run_concurrently(BUILDING, &mut cache, None, limits(2), |plan| {
             again.add(name(&plan));
             write(plan)
         })
@@ -298,8 +323,12 @@ fn nothing_starts_while_a_failure_is_reported() {
         reports.wait(|events| Log::has(events, "leave 1") || Log::has(events, "start 2"));
     });
     let error = progress::scoped(Arc::new(slow), || {
-        f.graph
-            .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
+        f.graph.run_concurrently(
+            BUILDING,
+            &mut BuildCache::default(),
+            None,
+            limits(2),
+            |plan| {
                 let name = name(&plan);
                 log.add(format!("start {name}"));
                 if name == "0" {
@@ -313,7 +342,8 @@ fn nothing_starts_while_a_failure_is_reported() {
                 let built = write(plan);
                 log.add(format!("end {name}"));
                 built
-            })
+            },
+        )
     })
     .unwrap_err();
     assert!(matches!(error, Invalid(reason) if reason == "first"));
@@ -332,8 +362,12 @@ fn the_first_failure_in_graph_order_is_reported() {
     let reports = log.clone();
     let sink = Arc::new(OnFailure(move || reports.add("report".into())));
     let error = progress::scoped(sink, || {
-        f.graph
-            .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
+        f.graph.run_concurrently(
+            BUILDING,
+            &mut BuildCache::default(),
+            None,
+            limits(2),
+            |plan| {
                 let name = name(&plan);
                 log.add(format!("start {name}"));
                 if name == "0" {
@@ -343,7 +377,8 @@ fn the_first_failure_in_graph_order_is_reported() {
                     log.wait(|events| Log::has(events, "start 0"));
                 }
                 Err(Invalid(name))
-            })
+            },
+        )
     })
     .unwrap_err();
     assert!(matches!(error, Invalid(name) if name == "0"));
@@ -357,10 +392,16 @@ fn a_wrong_pinned_hash_stops_the_graph() {
     let log = Log::default();
     let error = f
         .graph
-        .run_concurrently(&mut BuildCache::default(), None, limits(4), |plan| {
-            log.add(name(&plan));
-            write(plan)
-        })
+        .run_concurrently(
+            BUILDING,
+            &mut BuildCache::default(),
+            None,
+            limits(4),
+            |plan| {
+                log.add(name(&plan));
+                write(plan)
+            },
+        )
         .unwrap_err();
     assert!(
         matches!(&error, Invalid(e) if e.contains("from evaluation")),
@@ -373,14 +414,18 @@ fn a_wrong_pinned_hash_stops_the_graph() {
 #[should_panic(expected = "builder panicked")]
 fn a_panic_ends_the_walk_with_its_own_message() {
     let f = fixture(WIDE);
-    let _ = f
-        .graph
-        .run_concurrently(&mut BuildCache::default(), None, limits(3), |plan| {
+    let _ = f.graph.run_concurrently(
+        BUILDING,
+        &mut BuildCache::default(),
+        None,
+        limits(3),
+        |plan| {
             if name(&plan) == "1" {
                 panic!("builder panicked");
             }
             write(plan)
-        });
+        },
+    );
 }
 
 /// Everything a receipt keeps, without the private build directory.
@@ -427,7 +472,10 @@ fn receipts_match_a_serial_run() {
         let mut cache = BuildCache::recording();
         // Later nodes finish first where they can. Neither that nor the
         // cores a builder gets shows in a receipt.
-        let limits = Limits { jobs, cores: 7 };
+        let limits = Limits {
+            cores: 7,
+            ..limits(jobs)
+        };
         let slowly = |plan: StorePlan| {
             assert_eq!(plan.env["NIX_BUILD_CORES"], "7");
             let at = shape.iter().position(|(n, _)| *n == name(&plan)).unwrap();
@@ -436,7 +484,7 @@ fn receipts_match_a_serial_run() {
         };
         let nodes = f
             .graph
-            .run_concurrently(&mut cache, None, limits, slowly)
+            .run_concurrently(BUILDING, &mut cache, None, limits, slowly)
             .unwrap();
         let records = cache.recording.replace(Vec::new()).unwrap();
         assert_eq!((summary(&nodes), records.clone()), expected, "{jobs} jobs");
@@ -447,10 +495,124 @@ fn receipts_match_a_serial_run() {
         assert_eq!(replayed.len(), shape.len());
         assert_eq!(effective, records);
         f.graph
-            .run_concurrently(&mut cache, None, limits, |_| panic!("cache miss"))
+            .run_concurrently(BUILDING, &mut cache, None, limits, |_| panic!("cache miss"))
             .unwrap();
         assert_eq!(cache.recording.take().unwrap(), records);
     }
+}
+
+/// The outputs and receipt of a graph whose builders [write].
+fn recorded(f: &Fixture) -> (Vec<PathBuf>, Vec<LocalBuild>) {
+    let mut cache = BuildCache::recording();
+    let nodes = f
+        .graph
+        .run_each("test", &mut cache, None, true, write)
+        .unwrap();
+    let paths = nodes
+        .iter()
+        .map(|(outputs, _)| outputs["out"].object.path.clone())
+        .collect();
+    (paths, cache.recording.take().unwrap())
+}
+
+#[test]
+fn a_replay_audits_independent_outputs_at_the_same_time() {
+    let f = fixture(WIDE);
+    let (_, records) = recorded(&f);
+    let log = Log::default();
+    let (nodes, effective) = f
+        .graph
+        .replay_with(&records, &[], limits(4), |plan| {
+            let name = name(plan);
+            if name == "r" {
+                // Its inputs were audited before it was planned.
+                assert_eq!(log.all().len(), 4);
+            } else {
+                log.add(name);
+                log.wait(|events| events.len() == 4);
+            }
+            plan.audit()
+        })
+        .unwrap();
+    assert_eq!(nodes.len(), WIDE.len());
+    assert_eq!(effective, records);
+}
+
+#[test]
+fn a_replay_refuses_a_changed_output_at_any_place_in_the_graph() {
+    for jobs in [1, 4] {
+        for at in 0..WIDE.len() {
+            let f = fixture(WIDE);
+            let (paths, records) = recorded(&f);
+            let replay = || {
+                f.graph
+                    .replay_with(&records, &[], limits(jobs), StorePlan::audit)
+            };
+            replay().unwrap();
+            let path = &paths[at];
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut text = fs::read(path).unwrap();
+            text.push(b'\n');
+            fs::write(path, text).unwrap();
+            crate::output::canonicalize(path, 0).unwrap();
+            let error = replay().unwrap_err();
+            assert!(
+                matches!(&error, BuildError::Output(changed) if changed == path),
+                "{jobs} jobs, node {at}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_checks_that_ran_one_at_a_time_reject_a_receipt() {
+    let f = fixture(WIDE);
+    let (_, records) = recorded(&f);
+    let caller = std::thread::current().id();
+    let alone = || std::thread::current().id() == caller;
+    let replay = |audit: &(dyn Fn(&StorePlan) -> Result<Built, BuildError> + Sync)| {
+        f.graph.replay_with(&records, &[], limits(4), audit)
+    };
+    // What running out of files looks like depends on where it happens.
+    let failures: [fn(&StorePlan) -> BuildError; 3] = [
+        |_| BuildError::Io(rustix::io::Errno::MFILE.into()),
+        |_| Invalid("path is not canonical".into()),
+        |plan| BuildError::Output(plan.directory.clone()),
+    ];
+    for failure in failures {
+        let (nodes, effective) = replay(&|plan| {
+            if alone() {
+                plan.audit()
+            } else {
+                Err(failure(plan))
+            }
+        })
+        .unwrap();
+        assert_eq!(nodes.len(), WIDE.len());
+        assert_eq!(effective, records);
+    }
+
+    let error = replay(&|_| Err(Invalid(format!("alone: {}", alone())))).unwrap_err();
+    assert!(
+        matches!(&error, Invalid(e) if e == "alone: true"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_failed_replay_does_not_report_a_failed_build() {
+    let f = fixture(WIDE);
+    let (paths, records) = recorded(&f);
+    fs::remove_file(&paths[1]).unwrap();
+    let reported = Arc::new(Mutex::new(false));
+    let seen = reported.clone();
+    let sink = Arc::new(OnFailure(move || *seen.lock().unwrap() = true));
+    let result = progress::scoped(sink, || {
+        f.graph
+            .replay_with(&records, &[], limits(4), StorePlan::audit)
+    });
+    assert!(result.is_err());
+    assert!(!*reported.lock().unwrap());
 }
 
 #[test]
@@ -458,12 +620,14 @@ fn a_reused_build_from_an_unrecorded_run_cannot_be_recorded() {
     let f = fixture(WIDE);
     let mut cache = BuildCache::default();
     f.graph
-        .run_concurrently(&mut cache, None, limits(4), write)
+        .run_concurrently(BUILDING, &mut cache, None, limits(4), write)
         .unwrap();
     cache.recording = Some(Vec::new());
     let error = f
         .graph
-        .run_concurrently(&mut cache, None, limits(4), |_| panic!("cache miss"))
+        .run_concurrently(BUILDING, &mut cache, None, limits(4), |_| {
+            panic!("cache miss")
+        })
         .unwrap_err();
     assert!(
         matches!(&error, Invalid(e) if e.contains("unrecorded run")),
@@ -476,8 +640,12 @@ fn progress_nests_every_build_and_names_the_one_that_failed() {
     let f = fixture(WIDE);
     let log = Log::default();
     let (result, events) = Recorder::record(|| {
-        f.graph
-            .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
+        f.graph.run_concurrently(
+            BUILDING,
+            &mut BuildCache::default(),
+            None,
+            limits(2),
+            |plan| {
                 let name = name(&plan);
                 let task = Task::start(format!("building {name}"));
                 log.add(format!("start {name}"));
@@ -491,7 +659,8 @@ fn progress_nests_every_build_and_names_the_one_that_failed() {
                 log.add(format!("end {name}"));
                 // Leaves `0` as the only one running until it fails.
                 built
-            })
+            },
+        )
     });
     result.unwrap_err();
     let Event::Start {
@@ -521,18 +690,20 @@ fn progress_nests_every_build_and_names_the_one_that_failed() {
     );
 }
 
-#[test]
-fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
-    const SRC: &str = "qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv";
+const SRC: &str = "qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv";
+const TARBALL: &[u8] = b"synthetic tarball\n";
+
+/// A build beside a fixed output, [SRC], and a root that needs both. Also
+/// returns the fixed output's path.
+fn sourced() -> (tempfile::TempDir, BuildGraph, String) {
     const MIRRORS: &str = "/nix/store/808pz59rm1qby6rnhg8jkgiwqjc1bl7a-mirrors-list";
-    let bytes = b"synthetic tarball\n";
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let (builds, mut inputs) = super::fixture(&dir, b"not executed");
 
     let hello = include_str!("../../../../tests/fixtures/fixed/hello-src.json");
     let mut src = serde_json::from_str::<Value>(hello).unwrap()["derivations"][SRC].take();
-    let hash = FixedHash::Flat(Sha256::digest(bytes).into());
+    let hash = FixedHash::Flat(Sha256::digest(TARBALL).into());
     let path = FixedOutput::from_hash(src["name"].as_str().unwrap(), hash)
         .unwrap()
         .path;
@@ -559,7 +730,12 @@ fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
         json!({ "outputs": ["out"], "dynamicOutputs": {} });
     let json = serde_json::to_vec(&doc).unwrap();
     let graph = BuildGraph::from_json(&json, &drv("r"), &builds, &inputs).unwrap();
+    (tmp, graph, path)
+}
 
+#[test]
+fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
+    let (_tmp, graph, path) = sourced();
     let log = Log::default();
     let caller = std::thread::current().id();
     let mut fetcher = Fetcher::new(|url: &str| {
@@ -567,10 +743,11 @@ fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
         assert_eq!(std::thread::current().id(), caller);
         log.add("fetching".into());
         log.wait(|events| Log::has(events, "building"));
-        Ok(&bytes[..])
+        Ok(TARBALL)
     });
     let nodes = graph
         .run_concurrently(
+            BUILDING,
             &mut BuildCache::default(),
             Some(&mut fetcher),
             limits(2),
@@ -594,4 +771,44 @@ fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
         .collect();
     assert_eq!(sources.iter().filter(|(_, fixed)| *fixed).count(), 1);
     assert!(sources.contains(&(SRC.to_owned(), true)));
+}
+
+#[test]
+fn a_graph_finishes_on_the_calling_thread_when_the_host_refuses_others() {
+    let caller = std::thread::current().id();
+    let (_tmp, graph, path) = sourced();
+    let mut fetcher = Fetcher::new(|_: &str| Ok(TARBALL));
+    let nodes = graph
+        .run_concurrently(
+            BUILDING,
+            &mut BuildCache::default(),
+            Some(&mut fetcher),
+            refused(4),
+            |plan| {
+                assert_eq!(std::thread::current().id(), caller);
+                if name(&plan) == "r" {
+                    assert!(plan.closure.contains_key(&path[STORE.len()..]));
+                }
+                write(plan)
+            },
+        )
+        .unwrap();
+    assert_eq!(nodes.len(), 3);
+
+    // A failure is still that of the node, and nothing starts after it.
+    let f = fixture(WIDE);
+    let mut started = 0;
+    let runs = Mutex::new(&mut started);
+    let result = f.graph.run_concurrently(
+        BUILDING,
+        &mut BuildCache::default(),
+        None,
+        refused(4),
+        |_| {
+            **runs.lock().unwrap() += 1;
+            Err(Invalid("broken".into()))
+        },
+    );
+    assert!(matches!(result, Err(Invalid(e)) if e == "broken"));
+    assert_eq!(started, 1);
 }

@@ -477,6 +477,131 @@ fn an_input_that_does_not_verify_early_is_not_tried_again() {
     assert_eq!(setup.log.take(), ["decide asks", "warn two' is dirty"]);
 }
 
+/// Remove every fetched input.
+fn forget_inputs(setup: &Setup) {
+    let inputs = setup.base.join("cache/inputs");
+    std::fs::remove_dir_all(&inputs).unwrap();
+    crate::fs::private_dir(&inputs).unwrap();
+}
+
+#[test]
+fn saved_evaluations_need_no_inputs_and_keep_the_order() {
+    use jdix_nix_build::SourceCache;
+    let setup = Setup::new();
+    let ([one, two, last], nar, hash) = with_input(&setup);
+    // `b` of the second flake needs the input.
+    let needs = two.clone().map(|two| Package {
+        attr: "b".into(),
+        ..two
+    });
+    let packages = [one, two, needs, last];
+    let expected = [
+        "0 one-a.drv file:///configured",
+        "warn two' is dirty",
+        "1 two-a.drv file:///configured",
+        "warn two' is dirty",
+        "2 two-b.drv file:///configured",
+        "3 one-b.drv file:///configured",
+    ];
+    // Save the first two only. The next run then finds one package of the
+    // second flake saved and has to evaluate the other.
+    setup.session.cache.store(&hash, &nar).unwrap();
+    assert_eq!(setup.run(&packages[..2], true), expected[..3]);
+    assert_eq!(setup.run(&packages, true), expected);
+    forget_inputs(&setup);
+    assert_eq!(setup.run(&packages, true), expected);
+    // Without the saved evaluations it does need the input.
+    std::fs::remove_dir_all(setup.base.join("cache/evaluations")).unwrap();
+    let again = setup.run(&packages, true);
+    assert!(again.contains(&"2 unopened".to_owned()), "{again:?}");
+}
+
+#[test]
+fn an_input_that_does_not_verify_after_a_saved_evaluation_is_not_tried_again() {
+    use jdix_nix_build::SourceCache;
+    let setup = Setup::new();
+    let ([_, saved, _], nar, hash) = with_input(&setup);
+    setup.session.cache.store(&hash, &nar).unwrap();
+    assert_eq!(setup.run(std::slice::from_ref(&saved), true).len(), 2);
+    forget_inputs(&setup);
+    let mut bad = nar.clone();
+    let text = bad.windows(7).position(|w| w == b"outputs").unwrap();
+    bad[text] = b'O';
+    setup.session.cache.store(&hash, &bad).unwrap();
+    let needs = saved.clone().map(|package| Package {
+        attr: "b".into(),
+        ..package
+    });
+    let mut seen = Vec::new();
+    setup
+        .session
+        .evaluate_packages(&[saved, needs], |_, evaluated| {
+            // A second attempt would find the right source.
+            setup.session.cache.store(&hash, &nar).unwrap();
+            seen.push(evaluated.unwrap().err().map(|err| err.to_string()));
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    let [None, Some(err)] = seen.as_slice() else {
+        panic!("{seen:?}");
+    };
+    assert!(err.contains("mismatch"), "{err}");
+    let twice = ["warn two' is dirty", "warn two' is dirty"];
+    assert_eq!(setup.log.take(), twice);
+}
+
+#[test]
+fn a_saved_evaluation_holds_no_place_in_the_queue() {
+    let setup = Setup::new();
+    let one = setup.flake("one", "", false);
+    let package = |attr| Setup::package(&one, attr);
+    setup.run(&[package("a")], true);
+    // One job, between two saved evaluations and with no other thread to run.
+    for threads in [0, 4] {
+        let mut seen = Vec::new();
+        setup
+            .session
+            .evaluate_on(
+                threads,
+                &["a", "bad", "a", "bad", "a"].map(package),
+                |i, evaluated| {
+                    seen.push((i, evaluated.unwrap().is_ok()));
+                    Ok::<(), Error>(())
+                },
+            )
+            .unwrap();
+        let expected = [(0, true), (1, false), (2, true), (3, false), (4, true)];
+        assert_eq!(seen, expected);
+    }
+}
+
+#[test]
+fn only_so_many_saved_evaluations_are_held_at_once() {
+    let setup = Setup::new();
+    let one = setup.flake("one", "", false);
+    let packages = vec![Setup::package(&one, "a"); MAX_SAVED + 2];
+    setup.run(&packages[..1], true);
+    // The flake changes when the first package is finished, so each package
+    // says whether it was looked up before that.
+    let mut names = Vec::new();
+    setup
+        .session
+        .evaluate_packages(&packages, |i, evaluated| {
+            let drv = evaluated.unwrap()?.resolved.closure.drv_path;
+            names.push(crate::realise::short_name(&drv).to_owned());
+            if i == 0 {
+                let file = one.join("flake.nix");
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, text.replace("one-a", "changed")).unwrap();
+            }
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    let mut expected = vec!["one-a.drv"; MAX_SAVED];
+    expected.extend(["changed.drv"; 2]);
+    assert_eq!(names, expected);
+}
+
 #[test]
 fn a_remote_flake_that_fails_early_is_not_tried_again() {
     let setup = Setup::new();

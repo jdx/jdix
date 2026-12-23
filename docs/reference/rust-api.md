@@ -18,7 +18,7 @@ All `jdix-*` crates share one version, so upgrade them together.
 | Crate | Purpose |
 |---|---|
 | `jdix-lib` | High-level package installation API (`nix::install`, `nix::install_in_system_store`, `group::lock`, `group::install`, `narinfo_path`) |
-| `jdix-flake` | Shared flake orchestration (`develop`, `build`, `run`, `shell`, activation cache) used by `jdix` and `mise` |
+| `jdix-flake` | Flake orchestration (`develop`, `build`, `run`, `shell`) used by `jdix` |
 | `jdix-nix-eval` | Standalone lazy Nix language evaluator, flake lock-graph resolver, and derivation serializer |
 | `jdix-nix-build` | Sandboxed derivation planner and executor (Bubblewrap on Linux, Seatbelt on macOS) |
 | `jdix-store` | Private rootless store, opt-in `/nix/store` setup/teardown/status, claims, leases, and GC |
