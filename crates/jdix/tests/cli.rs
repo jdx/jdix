@@ -1063,14 +1063,19 @@ fn every_command_evaluates_deep_recursion() {
     ] {
         assert_success(&fx.shim().args(args).output().unwrap());
     }
-    // Nothing can build or substitute the shell here, but it evaluates.
+    // Nothing can build or substitute the shell here, but it evaluates: the
+    // error names its derivation.
     let out = fx
         .shim()
         .args(["print-dev-env", "--offline"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(!stderr(&out).contains(LIMIT), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("-shell.drv names no stdenv with a shell in its closure"),
+        "{err}"
+    );
 
     // Recursion without an end still stops.
     let out = fx.shim().args(["eval", ".#endless"]).output().unwrap();

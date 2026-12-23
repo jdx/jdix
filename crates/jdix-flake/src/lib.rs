@@ -132,6 +132,10 @@ impl Reporter for Quiet {}
 /// Decides which of a flake's `nixConfig` settings apply. It gets the
 /// opened flake, for its project root, and every literal setting as text,
 /// and returns what to apply. The crate applies nothing on its own.
+///
+/// [Session::evaluate_packages] opens a flake without settings ahead of its
+/// turn, and decides again on its turn. So without settings there is nothing
+/// to ask or say, and the answer should not change.
 pub trait TrustPolicy {
     fn decide(
         &self,

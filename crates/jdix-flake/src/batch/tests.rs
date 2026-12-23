@@ -20,6 +20,7 @@ fn drain<J: std::marker::Send, A: Fn(usize) -> bool + Sync>(
                 while let Some(job) = queue.next() {
                     run(job);
                     queue.done();
+                    queue.delivered();
                 }
             });
         }
@@ -41,7 +42,7 @@ fn admitted_jobs_overlap() {
 #[test]
 fn jobs_that_do_not_fit_wait_but_one_always_runs() {
     for limit in [0, 1, 3] {
-        let queue = Queue::new((0..12).collect(), |running| running < limit);
+        let queue = Queue::new((0..12).collect(), |held| held < limit);
         let (running, most, ran) = (
             AtomicUsize::new(0),
             AtomicUsize::new(0),
@@ -62,27 +63,47 @@ fn jobs_that_do_not_fit_wait_but_one_always_runs() {
 fn nothing_runs_during_a_pause() {
     let queue = Queue::new((0..40).collect::<VecDeque<_>>(), |_| true);
     let running = AtomicUsize::new(0);
+    let (send, receive) = mpsc::channel();
     thread::scope(|scope| {
         for _ in 0..4 {
-            scope.spawn(|| {
+            let (send, queue, running) = (send.clone(), &queue, &running);
+            scope.spawn(move || {
                 while queue.next().is_some() {
                     running.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(1));
                     running.fetch_sub(1, Ordering::SeqCst);
                     queue.done();
+                    send.send(()).unwrap();
                 }
             });
         }
         for _ in 0..5 {
+            receive.recv_timeout(LONG).unwrap();
             queue.pause();
             for _ in 0..3 {
                 assert_eq!(running.load(Ordering::SeqCst), 0);
                 thread::sleep(Duration::from_millis(1));
             }
-            queue.resume();
+            queue.delivered();
         }
     });
     assert!(queue.next().is_none());
+}
+
+#[test]
+fn an_undelivered_result_holds_its_place() {
+    let queue = Queue::new(VecDeque::from([0, 1, 2]), |held| held < 2);
+    for job in 0..2 {
+        assert_eq!(queue.next(), Some(job));
+        queue.done();
+    }
+    let (send, receive) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| send.send(queue.next()).unwrap());
+        assert!(receive.recv_timeout(Duration::from_millis(20)).is_err());
+        queue.delivered();
+        assert_eq!(receive.recv_timeout(LONG).unwrap(), Some(2));
+    });
 }
 
 #[test]
@@ -312,6 +333,53 @@ fn everything_comes_in_the_order_of_the_packages() {
         })
         .collect();
     assert_eq!(alone, expected);
+}
+
+#[test]
+fn a_flake_that_fails_to_open_early_is_not_tried_again() {
+    let setup = Setup::new();
+    let one = setup.flake("one", "", false);
+    let two = setup.flake("two", r#"inputs.dep.url = "github:o/r";"#, true);
+    let hash = format!("sha256-{}=", "A".repeat(43));
+    let rev = "0".repeat(40);
+    std::fs::write(
+        two.join("flake.lock"),
+        format!(
+            r#"{{"version": 7, "root": "root", "nodes": {{
+                "root": {{"inputs": {{"dep": "dep"}}}},
+                "dep": {{
+                    "locked": {{"type": "github", "owner": "o", "repo": "r", "rev": "{rev}", "narHash": "{hash}"}},
+                    "original": {{"type": "github", "owner": "o", "repo": "r"}}
+                }}
+            }}}}"#
+        ),
+    )
+    .unwrap();
+    let mut git = std::process::Command::new("git");
+    let git = git.args(["add", "flake.lock"]).current_dir(&two);
+    assert!(git.status().unwrap().success());
+    let packages = [
+        Setup::package(&one, "a"),
+        Setup::package(&two, "a"),
+        Setup::package(&one, "b"),
+    ];
+    // Opening it says so once, on its turn.
+    assert_eq!(
+        setup.run(&packages, true),
+        [
+            "0 one-a.drv file:///configured",
+            "warn two' is dirty",
+            "1 unopened",
+            "2 one-b.drv file:///configured",
+        ]
+    );
+    let flake = &packages[1].as_ref().unwrap().flake;
+    let Ahead::Failed(messages, err) = setup.session.open_ahead(flake) else {
+        panic!("it cannot fetch its input offline");
+    };
+    assert_eq!(messages.len(), 1);
+    assert!(err.to_string().contains("offline"), "{err}");
+    assert!(setup.log.take().is_empty());
 }
 
 #[test]

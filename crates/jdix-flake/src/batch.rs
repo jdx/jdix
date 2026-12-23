@@ -10,7 +10,7 @@ use crate::flakeref::FlakeRef;
 use crate::nix_config::{self, Applied};
 use crate::realise::{Send, Session, evaluate};
 use crate::source::Flake;
-use crate::{Reporter, Result, memory};
+use crate::{Error, Reporter, Result, memory};
 use jdix_core::progress;
 use jdix_nix_build::{
     FetchedArchive, FetchedSources, Installable, LockedFetch, LockedFetcher, LockedFetches,
@@ -83,6 +83,7 @@ impl Session {
     ) -> std::result::Result<usize, E> {
         let mut opened: Vec<(&FlakeRef, Opened)> = Vec::new();
         let mut slots: Vec<(usize, &str)> = Vec::new();
+        let mut failed = None;
         for package in packages {
             let known = opened
                 .iter()
@@ -100,10 +101,15 @@ impl Session {
                         }
                     } else if opened.len() == MAX_FLAKES {
                         break;
-                    } else if let Some(new) = self.open_ahead(&package.flake) {
-                        new
                     } else {
-                        break;
+                        match self.open_ahead(&package.flake) {
+                            Ahead::Open(new) => *new,
+                            Ahead::Failed(messages, err) => {
+                                failed = Some((messages, err));
+                                break;
+                            }
+                            Ahead::Later => break,
+                        }
                     };
                     opened.push((&package.flake, new));
                     opened.len() - 1
@@ -124,8 +130,8 @@ impl Session {
             waiting.push((&opened[*index].1, fetches, receive));
         }
         let count = jobs.len();
-        let queue = Queue::new(jobs, |running| {
-            memory::available().is_some_and(|bytes| fits(bytes, running))
+        let queue = Queue::new(jobs, |held| {
+            memory::available().is_some_and(|bytes| fits(bytes, held))
         });
         let work = || {
             while let Some((opened, attr, fetches, send)) = queue.next() {
@@ -173,13 +179,10 @@ impl Session {
                 } else {
                     self.reopen(opened)
                 };
-                let result = ready.and_then(|()| {
-                    match receive.recv().expect("a worker answers every job") {
-                        Ok(resolved) => {
-                            resolved.map_err(|err| self.flake_error(&opened.flake, err))
-                        }
-                        Err(panic) => resume_unwind(panic),
-                    }
+                let answer = receive.recv().expect("a worker answers every job");
+                let result = ready.and_then(|()| match answer {
+                    Ok(resolved) => resolved.map_err(|err| self.flake_error(&opened.flake, err)),
+                    Err(panic) => resume_unwind(panic),
                 });
                 let evaluated = result.map(|resolved| Evaluated {
                     flake: &opened.flake,
@@ -191,10 +194,18 @@ impl Session {
                 // takes. After an error the queue stops instead.
                 queue.pause();
                 finish(base + offset, Some(evaluated))?;
-                queue.resume();
+                queue.delivered();
             }
-            Ok(count)
-        })
+            Ok(())
+        })?;
+        // Opened once, like any other flake. Another attempt could hide a
+        // source that did not match its hash.
+        if let Some((messages, err)) = failed {
+            replay(&messages, &*self.report);
+            finish(base + count, Some(Err(err)))?;
+            return Ok(count + 1);
+        }
+        Ok(count)
     }
 
     /// [Session::open], keeping what a later package of the same flake
@@ -217,28 +228,39 @@ impl Session {
         })
     }
 
-    /// Open a flake before its turn, saying nothing yet. `None` leaves it for
-    /// its turn: its `nixConfig` needs a trust decision, which may ask and
-    /// which chooses its caches, or it does not open.
-    fn open_ahead(&self, flake: &FlakeRef) -> Option<Opened> {
+    /// Open a flake before its turn, saying nothing yet.
+    fn open_ahead(&self, flake: &FlakeRef) -> Ahead {
         let read = Recorder::default();
-        let mut flake = self.read(&read, flake).ok()?;
+        let mut flake = match self.read(&read, flake) {
+            Ok(flake) => flake,
+            // An earlier package can still create a local flake.
+            Err(_) if matches!(flake, FlakeRef::Local { .. }) => return Ahead::Later,
+            Err(err) => return Ahead::Failed(read.messages(), err),
+        };
         let settings = nix_config::read(&flake);
         if !settings.is_empty() {
-            return None;
+            return Ahead::Later;
         }
-        let applied = Applied::default();
-        self.apply(applied.clone()).ok()?;
         let fetched = Recorder::default();
-        let inputs = self.inputs(&fetched, &mut flake).ok()?;
-        Some(Opened {
-            flake,
-            inputs,
-            settings,
-            applied,
-            read: read.messages(),
-            fetched: fetched.messages(),
-        })
+        let opened = self.trust.decide(&flake, &settings).and_then(|applied| {
+            self.apply(applied.clone())?;
+            Ok((applied, self.inputs(&fetched, &mut flake)?))
+        });
+        let (mut read, fetched) = (read.messages(), fetched.messages());
+        match opened {
+            Ok((applied, inputs)) => Ahead::Open(Box::new(Opened {
+                flake,
+                inputs,
+                settings,
+                applied,
+                read,
+                fetched,
+            })),
+            Err(err) => {
+                read.extend(fetched);
+                Ahead::Failed(read, err)
+            }
+        }
     }
 
     /// Say and decide what opening this flake again would.
@@ -248,6 +270,16 @@ impl Session {
         replay(&opened.fetched, &*self.report);
         Ok(())
     }
+}
+
+/// What opening a flake before its turn came to.
+enum Ahead {
+    Open(Box<Opened>),
+    /// The error to report on its turn, after these messages.
+    Failed(Vec<Message>, Error),
+    /// Open it on its turn: its `nixConfig` needs a trust decision, which may
+    /// ask and which chooses its caches, or it is not there yet.
+    Later,
 }
 
 /// An open flake, and what it said before and after the trust decision.
@@ -342,16 +374,18 @@ impl LockedFetcher for Shared<'_> {
     }
 }
 
-/// Whether another evaluation fits in `available` bytes next to `running`
-/// ones. Those may not have grown to their full size yet, so each still
-/// counts in full.
-fn fits(available: u64, running: usize) -> bool {
-    let evaluations = u64::try_from(running).unwrap_or(u64::MAX).saturating_add(1);
+/// Whether another evaluation fits in `available` bytes next to `held` ones.
+/// Those may not have grown to their full size yet, so each still counts in
+/// full.
+fn fits(available: u64, held: usize) -> bool {
+    let evaluations = u64::try_from(held).unwrap_or(u64::MAX).saturating_add(1);
     available >= evaluations.saturating_mul(EVALUATION_MEMORY)
 }
 
-/// Jobs handed out in order. One may always run; another starts next to it
-/// only when `admits` allows that many running jobs one more.
+/// Jobs handed out in order. A job is held from its start until its result
+/// is delivered. One may always be held; another starts only when `admits`
+/// allows that many held jobs one more. Results are delivered in order too,
+/// so the next one due is always held or free to start.
 struct Queue<J, A> {
     state: Mutex<State<J>>,
     changed: Condvar,
@@ -361,6 +395,7 @@ struct Queue<J, A> {
 struct State<J> {
     jobs: VecDeque<J>,
     running: usize,
+    held: usize,
     paused: bool,
 }
 
@@ -370,6 +405,7 @@ impl<J, A: Fn(usize) -> bool> Queue<J, A> {
             state: Mutex::new(State {
                 jobs,
                 running: 0,
+                held: 0,
                 paused: false,
             }),
             changed: Condvar::new(),
@@ -378,15 +414,16 @@ impl<J, A: Fn(usize) -> bool> Queue<J, A> {
     }
 
     /// The next job, once it may start, or `None` when none is left. Call
-    /// [Self::done] when it ends.
+    /// [Self::done] when it ends and [Self::delivered] after that.
     fn next(&self) -> Option<J> {
         let mut state = lock(&self.state);
         loop {
             if state.jobs.is_empty() {
                 return None;
             }
-            if !state.paused && (state.running == 0 || (self.admits)(state.running)) {
+            if !state.paused && (state.held == 0 || (self.admits)(state.held)) {
                 state.running += 1;
+                state.held += 1;
                 return state.jobs.pop_front();
             }
             state = self
@@ -401,7 +438,7 @@ impl<J, A: Fn(usize) -> bool> Queue<J, A> {
         self.changed.notify_all();
     }
 
-    /// Start no job until [Self::resume], and wait for the running ones.
+    /// Start no job until [Self::delivered], and wait for the running ones.
     fn pause(&self) {
         let mut state = lock(&self.state);
         state.paused = true;
@@ -413,8 +450,12 @@ impl<J, A: Fn(usize) -> bool> Queue<J, A> {
         }
     }
 
-    fn resume(&self) {
-        lock(&self.state).paused = false;
+    /// The result of one ended job is no longer held. Ends a pause.
+    fn delivered(&self) {
+        let mut state = lock(&self.state);
+        state.held -= 1;
+        state.paused = false;
+        drop(state);
         self.changed.notify_all();
     }
 
