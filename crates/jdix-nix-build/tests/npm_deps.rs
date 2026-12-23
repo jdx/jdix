@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchNpmDeps` realized natively from synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
@@ -956,4 +959,24 @@ fn does_not_read_a_src_staged_for_another_derivation() {
             .contains(&format!("missing npm-deps src {source}")),
         "{error}"
     );
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_package() {
+    let files = expected();
+    let drv = deps(&files, &format!("{STORE}{SRC}"), json!({}));
+    let lock = String::from_utf8(lock()).unwrap();
+    for url in secrets::urls("npm.example.invalid/left.tgz") {
+        let resolved = lock.replace(LEFT_URL, &url);
+        let git = lock.replace(LEFT_URL, &url.replace("https", "git+https"));
+        // The name of a package that npm installs from a URL.
+        let name = lock.replace("node_modules/left", &format!("node_modules/{url}"));
+        let name = name.replace(&sha512(LEFT), "sha512-?");
+        for lock in [resolved, git, name] {
+            let dirs = Dirs::new();
+            let inputs = dirs.source(&[("package-lock.json", lock.as_bytes())]);
+            let error = dirs.realize(&drv, &inputs, secrets::refuse).unwrap_err();
+            secrets::check(&error, &url);
+        }
+    }
 }

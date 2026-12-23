@@ -34,6 +34,7 @@ mod update_check;
 mod watchdog;
 
 // The orchestration lives in jdix-flake; jdix formats its results.
+use jdix_flake::http::redact_text;
 use jdix_flake::{devenv, flakeref, realise, source, store};
 
 use args::{Command, FlakeCommand, Globals, JdixCli, ProfileCommand, StoreCommand};
@@ -229,7 +230,7 @@ pub fn prompter() -> jdix_ui::prompt::Prompter {
 }
 
 pub fn warn(message: &str) {
-    jdix_ui::progress::eprintln(&format!("warning: {message}"));
+    jdix_ui::progress::eprintln(&redact_text(&format!("warning: {message}")));
 }
 
 /// Warnings and progress on stderr, detail with `-v`.
@@ -246,13 +247,13 @@ impl jdix_flake::Reporter for Report {
 
     fn progress(&self, message: &str) {
         if self.verbosity >= 0 {
-            jdix_ui::progress::eprintln(message);
+            jdix_ui::progress::eprintln(&redact_text(message));
         }
     }
 
     fn debug(&self, message: &str) {
         if self.verbosity >= 1 {
-            jdix_ui::progress::eprintln(message);
+            jdix_ui::progress::eprintln(&redact_text(message));
         }
     }
 }

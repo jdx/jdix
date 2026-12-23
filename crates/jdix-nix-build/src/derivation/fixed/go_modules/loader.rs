@@ -69,7 +69,7 @@ impl Downloads<'_, '_> {
         let url = format!("{PROXY}{}.{kind}", module.proxy_path());
         match self.upstream.get(&url) {
             Ok(body) => Ok((url, body)),
-            Err(source) => Err(BuildError::Fetch { url, source }.into()),
+            Err(source) => Err(BuildError::fetch(&url, source).into()),
         }
     }
 
@@ -80,10 +80,7 @@ impl Downloads<'_, '_> {
         let mut text = Vec::new();
         body.take(limit + 1)
             .read_to_end(&mut text)
-            .map_err(|source| BuildError::Fetch {
-                url: url.clone(),
-                source,
-            })?;
+            .map_err(|source| BuildError::fetch(&url, source))?;
         let size = text.len() as u64;
         if size > limit {
             return Err(too_much(&url));
@@ -132,10 +129,7 @@ impl Downloads<'_, '_> {
         let limit = MAX_MODULE.min(self.left);
         let (url, body) = self.get(module, "zip")?;
         let size = io::copy(&mut body.take(limit + 1), &mut &*file);
-        let size = size.map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let size = size.map_err(|source| BuildError::fetch(&url, source))?;
         if size > limit {
             return Err(too_much(&url));
         }

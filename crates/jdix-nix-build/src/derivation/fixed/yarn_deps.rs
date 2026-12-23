@@ -24,6 +24,7 @@ use super::{
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::redact;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
@@ -376,16 +377,18 @@ pub(super) fn realize(
     let mut unpacked = 0;
     for package in packages.values() {
         let url = &package.url;
-        let mut body = upstream.get(url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(url)
+            .map_err(|source| BuildError::fetch(url, source))?;
         let mut file = fs::File::create(&tarball)?;
         let limit = MAX_TARBALL.min(MAX_DOWNLOADS - downloaded);
         let size = io::copy(&mut body.by_ref().take(limit + 1), &mut file)?;
         drop(file);
         if size > limit {
-            return Err(failed(format!("{url} exceeds the download size limit")));
+            return Err(failed(format!(
+                "{} exceeds the download size limit",
+                redact::url(url)
+            )));
         }
         downloaded += size;
         let path = cache.join(&package.archive);

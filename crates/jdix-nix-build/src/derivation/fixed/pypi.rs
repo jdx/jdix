@@ -235,17 +235,13 @@ pub(super) fn resolve_url(
     upstream: &mut Upstream<'_>,
 ) -> Result<String, BuildError> {
     let api_url = lookup.api_url();
-    let body = upstream.get(&api_url).map_err(|source| BuildError::Fetch {
-        url: api_url.clone(),
-        source,
-    })?;
+    let body = upstream
+        .get(&api_url)
+        .map_err(|source| BuildError::fetch(&api_url, source))?;
     let mut bytes = Vec::new();
     body.take(MAX_PYPI_JSON + 1)
         .read_to_end(&mut bytes)
-        .map_err(|source| BuildError::Fetch {
-            url: api_url.clone(),
-            source,
-        })?;
+        .map_err(|source| BuildError::fetch(&api_url, source))?;
     let failed = |reason: String| BuildError::Fixed {
         drv: drv.to_owned(),
         reason,

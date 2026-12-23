@@ -4,6 +4,7 @@
 use super::native::Trust;
 use super::{Context, Error, Result};
 use jdix_flake::devenv::{self, Captured};
+use jdix_flake::http::{redact_text, redact_url};
 use jdix_flake::{flakeref, nix_config, source};
 use jdix_trust::{
     self as trust, AllowRequest, BareKind, Grant, NixConfig, ProjectGrants, Revoke, TrustStore,
@@ -19,7 +20,7 @@ fn store() -> Result<TrustStore> {
 }
 
 fn fail(err: trust::Error) -> Error {
-    Error::msg(err.to_string())
+    Error::msg(redact_text(&err.to_string()))
 }
 
 /// The grants recorded for a project.
@@ -168,7 +169,7 @@ pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<
     }
     let mut list = format!("{what} asks to use these caches and keys:\n");
     for url in requested.substituters() {
-        list += &format!("  substituter {url}\n");
+        list += &format!("  substituter {}\n", redact_url(url));
     }
     for key in requested.trusted_public_keys() {
         list += &format!("  trusted-public-key {key}\n");
@@ -526,7 +527,7 @@ fn current(
             .map(|set| {
                 let mut lines = Vec::new();
                 for url in set.substituters() {
-                    lines.push(format!("  substituter {url}"));
+                    lines.push(format!("  substituter {}", redact_url(url)));
                 }
                 for key in set.trusted_public_keys() {
                     lines.push(format!("  trusted-public-key {key}"));

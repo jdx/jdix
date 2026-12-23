@@ -379,10 +379,9 @@ fn fetch_crates(
         seen.insert(key, pkg.checksum.clone());
 
         let url = format!("{CRATES_IO_DL}/{}/{}/download", pkg.name, pkg.version);
-        let mut body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(&url)
+            .map_err(|source| BuildError::fetch(&url, source))?;
 
         let tarball_path = tarballs_dir.join(format!("{}-{}.tar.gz", pkg.name, pkg.version));
         let mut file = fs::File::create_new(&tarball_path)?;

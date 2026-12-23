@@ -3178,3 +3178,37 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
     assert_success(&out);
     assert!(!stdout(&out).contains("BASH_FUNC_greet"));
 }
+
+#[test]
+fn no_output_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("secret");
+    fs::create_dir(&dir).unwrap();
+    for url in [
+        "https://user:SECRET@h.example/a.tar.gz",
+        "https://h.example/a.tar.gz?token=SECRET",
+        "tarball+https://user:pa/SECRET@h.example/a?token=SECRET",
+        "git+https://user:SECRET@h.example/a?token=SECRET",
+        "github:o/r?host=user:SECRET@h.example",
+    ] {
+        fs::write(
+            dir.join("flake.nix"),
+            format!("{{ inputs.dep.url = \"{url}\"; outputs = _: {{ }}; }}\n"),
+        )
+        .unwrap();
+        for args in [
+            vec!["--offline", "-v", "lock"],
+            vec!["--offline", "-v", "prefetch", url],
+            vec!["--offline", "-v", "metadata", url],
+            vec!["--offline", "-v", "build", url],
+        ] {
+            let out = fx.jdix().current_dir(&dir).args(&args).output().unwrap();
+            assert!(!out.status.success(), "{args:?}");
+            let text = stdout(&out) + &stderr(&out);
+            assert!(
+                !text.is_empty() && !text.contains("SECRET"),
+                "{args:?}: {text}"
+            );
+        }
+    }
+}

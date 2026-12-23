@@ -1,6 +1,7 @@
 //! A flake's `nixConfig`, applied only after an explicit trust decision.
 //! The evaluator has already checked that every value is a literal.
 use super::{Result, trust, warn};
+use jdix_flake::http::redact_url;
 use jdix_flake::nix_config::Applied;
 use jdix_flake::source::Flake;
 use std::collections::BTreeMap;
@@ -131,9 +132,11 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
         true
     } else {
         match trust::flake_caches(settings) {
-            Ok(Some(requested)) if !flake.is_remote() => {
-                trust::caches_allowed(&flake.root, &format!("flake '{}'", flake.url()), &requested)?
-            }
+            Ok(Some(requested)) if !flake.is_remote() => trust::caches_allowed(
+                &flake.root,
+                &format!("flake '{}'", redact_url(&flake.url())),
+                &requested,
+            )?,
             // Nothing to grant, a remote flake, or a value a grant cannot hold.
             Ok(_) | Err(_) => false,
         }

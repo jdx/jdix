@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
@@ -2099,5 +2102,49 @@ fn checks_out_git_dependencies() {
         let err = result.unwrap_err();
         assert!(matches!(err, BuildError::Unsupported(_)), "{bad}: {err}");
         assert!(urls.is_empty(), "{urls:?}");
+    }
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_source_of_a_crate() {
+    for url in secrets::urls("git.example.invalid/dep") {
+        for source in [
+            format!("git+{url}#0123456789abcdef0123456789abcdef01234567"),
+            format!("git+{url}#main"),
+            format!("registry+{url}"),
+            url.clone(),
+        ] {
+            let tmp = temp_dir();
+            let builds = private_dir(&tmp, "builds");
+            let store = private_dir(&tmp, "store");
+            let lock = format!(
+                "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\nsource = \"{source}\"\nchecksum = \"{}\"\n",
+                "0".repeat(64)
+            );
+            let files: [(&str, &[u8]); 1] = [("Cargo.lock", lock.as_bytes())];
+            let (out_path, sri, _) = fixed_nar_out("cargo-deps-vendor-staging", &files);
+            let src = stage_dir_object(&store, SRC_NAME, &files);
+            let inputs = StoreInputs {
+                objects: vec![src.clone()],
+                bindings: BTreeMap::from([(
+                    Input::Source(SRC_NAME.into()),
+                    format!("{STORE}{SRC_NAME}"),
+                )]),
+                sandbox_paths: BTreeMap::new(),
+                cores: Some(1),
+            };
+            let srcs = vec![DEFAULT_BUILDER, SRC_NAME];
+            let drv = staging_drv_json(&out_path, &sri, &src.store_path, srcs, json!({}), &[]);
+            let doc = json!({ "version": 4, "derivations": { STAGING_DRV: drv } });
+            let doc = serde_json::to_vec(&doc).unwrap();
+            let mut fetcher = Fetcher::with_requests(|request| secrets::refuse(request.url));
+            let error = BuildGraph::from_json(&doc, STAGING_DRV, &builds, &inputs)
+                .and_then(|graph| {
+                    graph.execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)
+                })
+                .err()
+                .unwrap();
+            secrets::check(&error, &source);
+        }
     }
 }

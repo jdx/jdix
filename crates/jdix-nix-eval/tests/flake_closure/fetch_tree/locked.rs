@@ -80,7 +80,7 @@ impl LockedFetcher for Fetcher {
     }
 }
 
-fn evaluate(fetcher: Option<&Fetcher>, value: &str) -> Result<FlakeClosure, Error> {
+fn evaluate(fetcher: Option<&dyn LockedFetcher>, value: &str) -> Result<FlakeClosure, Error> {
     let flake = r#"{
         outputs = {self}: {
             packages.x86_64-linux.default = let
@@ -101,7 +101,7 @@ fn evaluate(fetcher: Option<&Fetcher>, value: &str) -> Result<FlakeClosure, Erro
 }
 
 fn resolve(
-    fetcher: Option<&Fetcher>,
+    fetcher: Option<&dyn LockedFetcher>,
     flake: &str,
     lock: &str,
     inputs: &[(&str, &Archive)],
@@ -111,7 +111,7 @@ fn resolve(
 }
 
 fn resolve_root(
-    fetcher: Option<&Fetcher>,
+    fetcher: Option<&dyn LockedFetcher>,
     root: &Archive,
     lock: &str,
     inputs: &[(&str, &Archive)],
@@ -282,7 +282,7 @@ fn unlocked_requests_fail_with_nix_pure_mode_errors_before_fetching() {
             r#"builtins.fetchTree { type = "git"; url = "https://example.com/x.git?foo=bar"; ref = "refs/heads/main"; }"#
                 .into(),
             "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input \
-             'git+https://example.com/x.git?foo=bar&ref=refs/heads/main&shallow=1'"
+             'git+https://example.com/x.git?foo=***&ref=refs/heads/main&shallow=1'"
                 .into(),
         ),
         (
@@ -779,7 +779,7 @@ fn a_partition_lock_pin_the_root_lock_shares_needs_no_fetch() {
     let files = grammar();
     let (root, lock) = partition(Some(node(&files)));
     let fetcher = Fetcher::new();
-    for fetcher in [Some(&fetcher), None] {
+    for fetcher in [Some(&fetcher as &dyn LockedFetcher), None] {
         let found = resolve_root(fetcher, &root, &lock, &[("a", &files)]).unwrap();
         assert_eq!(found.sources, [SOURCE.to_owned()].into());
         assert_eq!(
@@ -951,4 +951,47 @@ fn fetchurl_pure_mode_and_validation_errors() {
         matches!(err.root(), Error::Fetch(m) if m.contains("verifying")),
         "{err}"
     );
+}
+
+#[test]
+fn no_error_shows_the_secret_in_a_url() {
+    let hash = HASH;
+    let mut shown = 0;
+    for url in [
+        "https://user:SECRET@h.example/a.tgz",
+        "https://user:pa/SECRET@h.example/a.tgz",
+        "http://user:SECRET@h.example/a.tgz",
+        "https://h.example/a.tgz?token=SECRET",
+    ] {
+        for call in [
+            format!(r#"fetchTarball {{ url = "{url}"; sha256 = "{hash}"; }}"#),
+            format!(r#"fetchTarball {{ url = "{url}"; sha256 = "{hash}"; name = "a b"; }}"#),
+            format!(r#"fetchurl {{ url = "{url}"; sha256 = "{hash}"; }}"#),
+            format!(r#"fetchurl {{ url = "{url}"; sha256 = "{hash}"; name = "a"; }}"#),
+            format!(r#"fetchTree {{ type = "tarball"; url = "{url}"; }}"#),
+            format!(r#"fetchTree {{ type = "file"; url = "{url}"; narHash = "{hash}"; }}"#),
+            format!(r#"fetchTree {{ type = "git"; url = "{url}"; }}"#),
+            format!(r#"fetchGit "{url}""#),
+            format!(r#"fetchGit {{ url = "{url}"; rev = "{REV}"; name = "a b"; }}"#),
+            format!(r#"getFlake "{url}""#),
+        ] {
+            for fetcher in [None, Some(&Refusing as &dyn LockedFetcher)] {
+                let error = evaluate(fetcher, &format!("builtins.{call}")).unwrap_err();
+                let text = format!("{error} {error:?}");
+                assert!(!text.contains("SECRET"), "{call}: {text}");
+                shown += usize::from(text.contains("h.example/a.tgz"));
+            }
+        }
+    }
+    // Most of them still name the host and path.
+    assert!(shown > 40, "{shown}");
+}
+
+/// A fetcher that quotes the URL in its error.
+struct Refusing;
+
+impl LockedFetcher for Refusing {
+    fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+        Err(format!("cannot GET {}", request.url()))
+    }
 }

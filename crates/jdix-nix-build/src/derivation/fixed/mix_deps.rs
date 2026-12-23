@@ -306,10 +306,10 @@ impl Fetch<'_, '_> {
     }
 
     fn unpack(&mut self, url: &str, package: &HexLock, path: &Path) -> Result<(), BuildError> {
-        let mut body = self.upstream.get(url).map_err(|source| BuildError::Fetch {
-            url: url.to_owned(),
-            source,
-        })?;
+        let mut body = self
+            .upstream
+            .get(url)
+            .map_err(|source| BuildError::fetch(url, source))?;
         // Beside the output. The caller removes both on failure.
         let tarball = self.out_path.with_file_name(".mix-deps");
         let scratch = self.out_path.with_file_name(".mix-deps-contents");

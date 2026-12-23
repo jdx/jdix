@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchSwiftPMDeps` realized natively from synthetic projects.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use jdix_nix_build::{
     BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
 };
@@ -328,4 +331,42 @@ fn names_packages_that_the_file_system_takes_for_one() {
         "requires Fetcher::with_requests"
     };
     assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_pin() {
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let mut urls = secrets::urls("git.example.invalid/one.git");
+    urls.push("user:SECRET@git.example.invalid:one.git".into());
+    urls.push("https:/user:SECRET@git.example.invalid/one.git".into());
+    for url in &urls {
+        for (kind, rev) in [
+            ("remoteSourceControl", rev),
+            ("remoteSourceControl", "main"),
+            ("registry", rev),
+        ] {
+            let pin = json!({ "location": url, "kind": kind, "state": { "revision": rev } });
+            let lock = json!({ "pins": [pin], "version": 3 }).to_string();
+            let error = Dirs::new()
+                .realize(&deps(SCRIPT, &lock), &[(RESOLVED, &lock)], secrets::refuse)
+                .err()
+                .unwrap();
+            secrets::check(&error, url);
+            // The reason itself is public too.
+            assert!(
+                matches!(&error, BuildError::Unsupported(reason)
+                    if !reason.contains("SECRET") && reason.contains("git.example.invalid")),
+                "{error}"
+            );
+        }
+        let state = json!({ "revision": rev, "branch": 1 });
+        let pin = json!({ "package": "one", "repositoryURL": url, "state": state });
+        let lock = json!({ "object": { "pins": [pin] }, "version": 1 }).to_string();
+        let error = Dirs::new()
+            .realize(&deps(SCRIPT, &lock), &[(RESOLVED, &lock)], secrets::refuse)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("has the state"), "{error}");
+        secrets::check(&error, url);
+    }
 }

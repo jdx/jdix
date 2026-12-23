@@ -17,6 +17,7 @@ use super::{
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::redact;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha1::Sha1;
@@ -450,10 +451,9 @@ pub(super) fn realize(
         let size = match stored.get(&integrity) {
             Some(size) => *size,
             None => {
-                let mut body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-                    url: url.clone(),
-                    source,
-                })?;
+                let mut body = upstream
+                    .get(&url)
+                    .map_err(|source| BuildError::fetch(&url, source))?;
                 let path = shard(
                     &content.join(integrity.algo()),
                     &hex::encode(integrity.digest()),
@@ -464,11 +464,15 @@ pub(super) fn realize(
                 file.sync_all()?;
                 drop(file);
                 if size > limit {
-                    return Err(failed(format!("{url} exceeds the download size limit")));
+                    return Err(failed(format!(
+                        "{} exceeds the download size limit",
+                        redact::url(&url)
+                    )));
                 }
                 if !integrity.matches(&mut fs::File::open(&path)?)? {
                     return Err(failed(format!(
-                        "{url} integrity mismatch, expected {}",
+                        "{} integrity mismatch, expected {}",
+                        redact::url(&url),
                         integrity.sri()
                     )));
                 }
@@ -669,7 +673,8 @@ fn add(
     }
     if !normal_url(url) {
         return Err(UnsupportedLock(format!(
-            "has an unsupported URL for {name}: {url:?}"
+            "has an unsupported URL for {name}: {:?}",
+            redact::url(url)
         )));
     }
     let mut integrity = string(name, package, "integrity")?
@@ -680,7 +685,7 @@ fn add(
     if let Some(known) = found.remove(url) {
         integrity = known
             .stronger(integrity)
-            .map_err(|reason| BadLock(format!("{name}: {reason} for {url}")))?;
+            .map_err(|reason| BadLock(format!("{name}: {reason} for {}", redact::url(url))))?;
     }
     found.insert(url.to_owned(), integrity);
     Ok(())

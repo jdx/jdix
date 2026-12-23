@@ -29,6 +29,7 @@ use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use index_db::{IndexDb, IndexedFile, Js};
+use jdix_core::redact;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha512};
@@ -365,7 +366,10 @@ fn parse(
     }
     let registry = attrs.get("NIX_NPM_REGISTRY")?;
     if !registry.is_empty() && !is_registry(&registry) {
-        return Err(format!("fetchPnpmDeps with the registry {registry}"));
+        return Err(format!(
+            "fetchPnpmDeps with the registry {}",
+            redact::url(&registry)
+        ));
     }
     let tools = attrs.get("nativeBuildInputs")?;
     // Any setting of pnpm can also be a variable.
@@ -880,16 +884,21 @@ fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
     };
     if !normal_url(&url) {
         return Err(UnsupportedLock(format!(
-            "has an unsupported URL for {id}: {url:?}"
+            "has an unsupported URL for {id}: {:?}",
+            redact::url(&url)
         )));
     }
     if is_git_host(&url) {
         return Err(UnsupportedLock(format!(
-            "has the tarball of a Git host for {id}: {url}"
+            "has the tarball of a Git host for {id}: {}",
+            redact::url(&url)
         )));
     }
     if from_url.is_some_and(|from| from != url) {
-        return Err(UnsupportedLock(format!("has another URL for {id}: {url}")));
+        return Err(UnsupportedLock(format!(
+            "has another URL for {id}: {}",
+            redact::url(&url)
+        )));
     }
     Ok(Package {
         id: from_url.unwrap_or(id).to_owned(),
@@ -1065,22 +1074,25 @@ pub(super) fn realize(
     let mut unpacked = 0;
     for package in &packages {
         let url = &package.url;
-        let mut body = upstream.get(url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(url)
+            .map_err(|source| BuildError::fetch(url, source))?;
         let path = scratch.join("tarball");
         let mut tarball = fs::File::create(&path)?;
         let limit = MAX_TARBALL.min(MAX_DOWNLOADS - downloaded);
         let size = io::copy(&mut body.by_ref().take(limit + 1), &mut tarball)?;
         drop(tarball);
         if size > limit {
-            return Err(failed(format!("{url} exceeds the download size limit")));
+            return Err(failed(format!(
+                "{} exceeds the download size limit",
+                redact::url(url)
+            )));
         }
         downloaded += size;
         if !package.integrity.matches(&mut fs::File::open(&path)?)? {
             return Err(failed(format!(
-                "{url} integrity mismatch, expected {}",
+                "{} integrity mismatch, expected {}",
+                redact::url(url),
                 package.integrity.sri()
             )));
         }
@@ -1088,7 +1100,7 @@ pub(super) fn realize(
             .add(package, &path, MAX_UNPACKED - unpacked)
             .map_err(|err| match err.kind() {
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                    failed(format!("{url}: {err}"))
+                    failed(format!("{}: {err}", redact::url(url)))
                 }
                 _ => err.into(),
             })?;

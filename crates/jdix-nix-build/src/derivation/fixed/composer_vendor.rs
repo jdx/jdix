@@ -412,10 +412,9 @@ fn composer_file(
         "https://raw.githubusercontent.com/composer/composer/{}/{path}",
         dotted(composer)
     );
-    let body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-        url: url.clone(),
-        source,
-    })?;
+    let body = upstream
+        .get(&url)
+        .map_err(|source| BuildError::fetch(&url, source))?;
     let mut text = Vec::new();
     body.take(MAX_SOURCE_FILE + 1).read_to_end(&mut text)?;
     if text.len() as u64 > MAX_SOURCE_FILE {

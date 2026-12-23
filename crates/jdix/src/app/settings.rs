@@ -774,7 +774,7 @@ fn check_warnings(resolved: &Resolved) -> Result<()> {
                     Some(origin) => format!("{}: {}", origin.describe(), warning.message),
                     None => warning.message.clone(),
                 };
-                return Err(Error::msg(msg));
+                return Err(Error::msg(jdix_flake::http::redact_text(&msg)));
             }
             _ => {
                 let msg = match &warning.origin {

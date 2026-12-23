@@ -2,9 +2,10 @@
 //! are written here from the published formats, without a `git` binary.
 
 use super::pack::{Kind, Oid, object_id};
-use super::pkt;
+use super::{pkt, remote_failure, snapshot};
 use crate::{BuildError, FetchedSources, Request};
 use flate2::{Compression, write::ZlibEncoder};
+use jdix_store::source::TarballLimits;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -2481,4 +2482,38 @@ fn leaves_gitlinks_with_names_that_are_not_utf8_empty() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+}
+
+// The transport and the server can quote the URL that they were asked for.
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_repository() {
+    let url = "https://git.example.com/r.git?private_token=SECRET";
+    let refuse = |request: &Request<'_>| -> io::Result<&[u8]> {
+        Err(io::Error::other(format!("cannot GET {}", request.url)))
+    };
+    let error = snapshot(
+        &mut { refuse },
+        url,
+        "0123456789abcdef0123456789abcdef01234567",
+        false,
+        None,
+        TarballLimits::default(),
+        url,
+    )
+    .err()
+    .unwrap();
+    let error = BuildError::from(error);
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert!(shown.contains("https://git.example.com/r.git"), "{shown}");
+
+    let refused = pkt::in_submodule(
+        pkt::server_error(format!("no access to {url}").as_bytes()),
+        &jdix_core::redact::url(url),
+    );
+    let failure = remote_failure(url, url, refused);
+    let reason = failure.reason().unwrap();
+    let error = BuildError::from(failure);
+    let shown = format!("{reason} {error} {error:?}");
+    assert!(!shown.contains("SECRET"), "{shown}");
 }
