@@ -4,67 +4,110 @@
 //! What is not a literal is [`Term::Opaque`]. The caller decides whether that
 //! matters.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::ops::Range;
 
 /// Nested containers, also those within an interpolation.
 const MAX_DEPTH: usize = 64;
 /// Local functions that make up a list, like `deps: deps()`.
 const MAX_CALLS: usize = 64;
-/// Terms in such a list, also those within others.
+/// Terms in the value of a keyword, also those within others.
 const MAX_TERMS: usize = 100_000;
+/// What a [`Budget`] counts for each token, term and dependency, besides its text.
+/// They take about as many bytes.
+pub(super) const ITEM: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Term {
+/// What may still be read or done. Everything counts before it takes memory or
+/// time.
+pub(super) struct Budget {
+    /// Nothing once it was not enough.
+    left: Cell<Option<usize>>,
+    /// The error, which completes a sentence.
+    reason: &'static str,
+}
+
+impl Budget {
+    pub(super) fn new(limit: usize, reason: &'static str) -> Self {
+        Self {
+            left: Cell::new(Some(limit)),
+            reason,
+        }
+    }
+
+    pub(super) fn spend(&self, size: usize) -> Result<(), String> {
+        let left = self.left.get().and_then(|left| left.checked_sub(size));
+        self.left.set(left);
+        left.map(|_| ()).ok_or_else(|| self.reason.into())
+    }
+
+    pub(super) fn exceeded(&self) -> bool {
+        self.left.get().is_none()
+    }
+}
+
+/// The terms that one value may still have.
+struct Terms<'a> {
+    /// The keyword.
+    name: &'a str,
+    left: usize,
+    budget: &'a Budget,
+}
+
+impl Terms<'_> {
+    fn count(&mut self, terms: usize) -> Result<(), String> {
+        self.left = self.left.checked_sub(terms).ok_or_else(|| {
+            let name = self.name;
+            format!("has more than {MAX_TERMS} terms in {name}")
+        })?;
+        self.budget.spend(terms.saturating_mul(ITEM))
+    }
+}
+
+/// A literal, whose texts are those of its [`Source`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Term<'a> {
     /// Also `true`, `false` and `nil`.
-    Atom(String),
-    Str(String),
+    Atom(&'a str),
+    Str(&'a str),
     /// A string that is only known at run time.
     Text,
     /// Keywords are tuples of an atom and their value.
-    List(Vec<Term>),
-    Tuple(Vec<Term>),
-    Map(Vec<(Term, Term)>),
+    List(Vec<Term<'a>>),
+    Tuple(Vec<Term<'a>>),
+    Map(Vec<(Term<'a>, Term<'a>)>),
     /// Anything else.
     Opaque,
 }
 
-impl Term {
-    pub(super) fn atom(&self) -> Option<&str> {
+impl<'a> Term<'a> {
+    pub(super) fn atom(&self) -> Option<&'a str> {
         match self {
             Self::Atom(name) => Some(name),
             _ => None,
         }
     }
 
-    pub(super) fn str(&self) -> Option<&str> {
+    pub(super) fn str(&self) -> Option<&'a str> {
         match self {
             Self::Str(text) => Some(text),
             _ => None,
         }
     }
 
-    pub(super) fn list(&self) -> Option<&[Term]> {
+    pub(super) fn list(&self) -> Option<&[Self]> {
         match self {
             Self::List(items) => Some(items),
             _ => None,
         }
     }
 
-    /// It and all terms within it.
-    fn count(&self) -> usize {
-        1 + match self {
-            Self::List(items) | Self::Tuple(items) => items.iter().map(Self::count).sum(),
-            Self::Map(pairs) => pairs.iter().map(|(k, v)| k.count() + v.count()).sum(),
-            _ => 0,
-        }
-    }
-
     /// The pairs of a keyword list.
-    pub(super) fn keywords(&self) -> Option<Vec<(&str, &Term)>> {
-        fn pair(item: &Term) -> Option<(&str, &Term)> {
+    pub(super) fn keywords(&self) -> Option<Vec<(&'a str, &Self)>> {
+        fn pair<'a, 'b>(item: &'b Term<'a>) -> Option<(&'a str, &'b Term<'a>)> {
             match item {
                 Term::Tuple(pair) => match &pair[..] {
-                    [Term::Atom(key), value] => Some((key.as_str(), value)),
+                    [Term::Atom(key), value] => Some((key, value)),
                     _ => None,
                 },
                 _ => None,
@@ -85,8 +128,22 @@ enum Bracket {
     Block,
 }
 
+/// A literal of one token. A text is only copied if it has escapes.
 #[derive(Debug, PartialEq, Eq)]
-enum Token {
+enum Literal<'a> {
+    Atom(Cow<'a, str>),
+    Str(Cow<'a, str>),
+    /// The text of `~w(a b)`.
+    Strs(Cow<'a, str>),
+    /// The text of `~w(a b)a`.
+    Atoms(Cow<'a, str>),
+    /// A string that is only known at run time.
+    Text,
+    Opaque,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token<'a> {
     Open(Bracket),
     Close(Bracket),
     Comma,
@@ -96,9 +153,9 @@ enum Token {
     /// `=>`
     Arrow,
     /// `name:` or `"name":`
-    Key(String),
-    Literal(Term),
-    Name(String),
+    Key(Cow<'a, str>),
+    Literal(Literal<'a>),
+    Name(&'a str),
     /// `@` or `;`, which cannot go on with a value.
     Start,
     Other,
@@ -152,11 +209,13 @@ impl<'a> Lexer<'a> {
 
     /// What is up to `end`, after the opening delimiter. Nothing for a string
     /// with an interpolation or an escape that is not worth decoding.
-    fn string(&mut self, end: &str, escapes: bool) -> Result<Option<String>, String> {
+    fn string(&mut self, end: &str, escapes: bool) -> Result<Option<Cow<'a, str>>, String> {
+        let source = self.text;
+        let start = self.at;
         let heredoc = end.len() == 3;
         // A heredoc ends with a line of its own.
         let mut blank = false;
-        let mut text = Some(String::new());
+        let mut text = Some(Cow::Borrowed(""));
         loop {
             if (!heredoc || blank) && self.eat(end) {
                 return Ok(text);
@@ -169,7 +228,8 @@ impl<'a> Lexer<'a> {
             }
             let c = self.bump().ok_or("has an unterminated string")?;
             blank = c == '\n' || (blank && c.is_whitespace());
-            let c = if c != '\\' {
+            let plain = c != '\\';
+            let c = if plain {
                 Some(c)
             } else {
                 let c = self.bump().ok_or("has an unterminated string")?;
@@ -184,7 +244,8 @@ impl<'a> Lexer<'a> {
                 }
             };
             match (c, &mut text) {
-                (Some(c), Some(text)) => text.push(c),
+                (Some(_), Some(Cow::Borrowed(text))) if plain => *text = &source[start..self.at],
+                (Some(c), Some(text)) => text.to_mut().push(c),
                 _ => text = None,
             }
         }
@@ -211,26 +272,26 @@ impl<'a> Lexer<'a> {
     }
 
     /// A string or a keyword after its opening quote.
-    fn quoted(&mut self, quote: &str) -> Result<Token, String> {
+    fn quoted(&mut self, quote: &str) -> Result<Token<'a>, String> {
         if self.eat(&quote.repeat(2)) {
             self.string(&quote.repeat(3), true)?;
             return Ok(Token::Literal(if quote == "\"" {
-                Term::Text
+                Literal::Text
             } else {
-                Term::Opaque
+                Literal::Opaque
             }));
         }
         let text = self.string(quote, true)?;
         Ok(match text {
             text if self.key() => text.map_or(Token::Other, Token::Key),
-            _ if quote != "\"" => Token::Literal(Term::Opaque),
-            Some(text) => Token::Literal(Term::Str(text)),
-            None => Token::Literal(Term::Text),
+            _ if quote != "\"" => Token::Literal(Literal::Opaque),
+            Some(text) => Token::Literal(Literal::Str(text)),
+            None => Token::Literal(Literal::Text),
         })
     }
 
     /// A sigil after its `~`, such as `w(dev test)a`.
-    fn sigil(&mut self) -> Result<Token, String> {
+    fn sigil(&mut self) -> Result<Token<'a>, String> {
         let name = self.take(|c| c.is_ascii_alphanumeric());
         let escapes = name.starts_with(|c: char| c.is_ascii_lowercase());
         let open = self.bump().ok_or("has an unterminated sigil")?;
@@ -250,20 +311,15 @@ impl<'a> Lexer<'a> {
         let text = self.string(end, escapes)?;
         let modifiers = self.take(|c| c.is_ascii_alphanumeric());
         Ok(Token::Literal(match (name, text) {
-            ("w" | "W", Some(text)) if matches!(modifiers, "" | "s" | "a") => {
-                let word = |word: &str| match modifiers {
-                    "a" => Term::Atom(word.into()),
-                    _ => Term::Str(word.into()),
-                };
-                Term::List(text.split_whitespace().map(word).collect())
-            }
-            ("s" | "S", _) => Term::Text,
-            _ => Term::Opaque,
+            ("w" | "W", Some(text)) if matches!(modifiers, "" | "s") => Literal::Strs(text),
+            ("w" | "W", Some(text)) if modifiers == "a" => Literal::Atoms(text),
+            ("s" | "S", _) => Literal::Text,
+            _ => Literal::Opaque,
         }))
     }
 
     /// The next token, or nothing at the end.
-    fn token(&mut self) -> Result<Option<Token>, String> {
+    fn token(&mut self) -> Result<Option<Token<'a>>, String> {
         loop {
             self.take(char::is_whitespace);
             if !self.rest().starts_with('#') {
@@ -314,21 +370,21 @@ impl<'a> Lexer<'a> {
                 if self.bump() == Some('\\') {
                     self.bump();
                 }
-                Token::Literal(Term::Opaque)
+                Token::Literal(Literal::Opaque)
             }
             '~' if self.peek().is_some_and(|c| c.is_ascii_alphabetic()) => self.sigil()?,
             ':' if self.eat("\"") => {
                 let text = self.string("\"", true)?;
-                Token::Literal(text.map_or(Term::Opaque, Term::Atom))
+                Token::Literal(text.map_or(Literal::Opaque, Literal::Atom))
             }
             ':' if self.peek().is_some_and(|c| c.is_alphabetic() || c == '_') => {
                 self.take(|c| name(c) || c == '@');
                 self.mark();
-                Token::Literal(Term::Atom(self.text[start + 1..self.at].into()))
+                Token::Literal(Literal::Atom(self.text[start + 1..self.at].into()))
             }
             c if c.is_ascii_digit() => {
                 self.take(name);
-                Token::Literal(Term::Opaque)
+                Token::Literal(Literal::Opaque)
             }
             c if c.is_alphabetic() || c == '_' => {
                 self.take(name);
@@ -340,8 +396,8 @@ impl<'a> Lexer<'a> {
                 match word {
                     "do" | "fn" => Token::Open(Bracket::Block),
                     "end" => Token::Close(Bracket::Block),
-                    "true" | "false" | "nil" => Token::Literal(Term::Atom(word.into())),
-                    _ => Token::Name(word.into()),
+                    "true" | "false" | "nil" => Token::Literal(Literal::Atom(word.into())),
+                    _ => Token::Name(word),
                 }
             }
             _ => Token::Other,
@@ -358,15 +414,18 @@ impl<'a> Lexer<'a> {
 }
 
 /// The tokens of a source file.
-pub(super) struct Source {
-    tokens: Vec<Token>,
+pub(super) struct Source<'a> {
+    budget: &'a Budget,
+    tokens: Vec<Token<'a>>,
     /// For each opening token, where its closing one is.
     close: Vec<usize>,
 }
 
-impl Source {
-    /// Errors complete a sentence that starts with the name of the file.
-    pub(super) fn new(text: &str) -> Result<Self, String> {
+impl<'a> Source<'a> {
+    /// Errors complete a sentence that starts with the name of the file. `budget`
+    /// also counts what is read from the source later.
+    pub(super) fn new(text: &'a str, budget: &'a Budget) -> Result<Self, String> {
+        budget.spend(text.len())?;
         let mut lexer = Lexer {
             text,
             at: 0,
@@ -398,13 +457,18 @@ impl Source {
                 }
                 _ => {}
             }
+            budget.spend(ITEM)?;
             tokens.push(token);
             close.push(0);
         }
         if !open.is_empty() {
             return Err("has unbalanced brackets".into());
         }
-        Ok(Self { tokens, close })
+        Ok(Self {
+            budget,
+            tokens,
+            close,
+        })
     }
 
     fn all(&self) -> Range<usize> {
@@ -412,46 +476,56 @@ impl Source {
     }
 
     /// The only literal of the file.
-    pub(super) fn term(&self) -> Term {
-        self.value(self.all(), 0)
+    pub(super) fn term(&self) -> Result<Term<'_>, String> {
+        // It has hardly more terms than the file has tokens and words.
+        let mut terms = Terms {
+            name: "",
+            left: usize::MAX,
+            budget: self.budget,
+        };
+        self.value(self.all(), 0, &mut terms)
     }
 
     /// Whether the file has this keyword or atom anywhere.
     pub(super) fn mentions(&self, name: &str) -> bool {
         self.tokens.iter().any(|token| match token {
             Token::Key(key) => key == name,
-            Token::Literal(term) => term.atom() == Some(name),
+            Token::Literal(Literal::Atom(atom)) => atom == name,
             _ => false,
         })
     }
 
     /// Split `range` at the tokens for which `at` holds, but not within brackets.
-    fn split(&self, range: Range<usize>, at: impl Fn(&Token) -> bool) -> Vec<Range<usize>> {
-        let mut parts = Vec::new();
-        let mut start = range.start;
-        let mut next = range.start;
-        while next < range.end {
-            match &self.tokens[next] {
-                Token::Open(_) => next = self.close[next],
-                token if at(token) => {
-                    parts.push(start..next);
-                    start = next + 1;
+    fn split(
+        &self,
+        range: Range<usize>,
+        at: impl Fn(&Token<'_>) -> bool,
+    ) -> impl Iterator<Item = Range<usize>> {
+        let mut start = Some(range.start);
+        std::iter::from_fn(move || {
+            let first = start?;
+            let mut next = first;
+            while next < range.end {
+                match &self.tokens[next] {
+                    Token::Open(_) => next = self.close[next],
+                    token if at(token) => {
+                        start = Some(next + 1);
+                        return Some(first..next);
+                    }
+                    _ => {}
                 }
-                _ => {}
+                next += 1;
             }
-            next += 1;
-        }
-        parts.push(start..range.end);
-        parts
+            start = None;
+            Some(first..range.end)
+        })
     }
 
     /// The elements of a container, which a comma may end.
-    fn elements(&self, range: Range<usize>) -> Vec<Range<usize>> {
-        let mut parts = self.split(range, |token| *token == Token::Comma);
-        if parts.last().is_some_and(Range::is_empty) {
-            parts.pop();
-        }
-        parts
+    fn elements(&self, range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+        let end = range.end;
+        self.split(range, |token| *token == Token::Comma)
+            .filter(move |element| element.start < end)
     }
 
     /// What is within the brackets that `range` consists of.
@@ -461,62 +535,99 @@ impl Source {
             .then(|| range.start + 1..range.end - 1)
     }
 
-    fn value(&self, range: Range<usize>, depth: usize) -> Term {
+    /// Every term within the value counts before it is stored.
+    fn value(
+        &self,
+        range: Range<usize>,
+        depth: usize,
+        terms: &mut Terms<'_>,
+    ) -> Result<Term<'_>, String> {
         if depth > MAX_DEPTH {
-            return Term::Opaque;
+            return Ok(Term::Opaque);
         }
         if range.len() == 1 {
             return match &self.tokens[range.start] {
-                Token::Literal(term) => term.clone(),
-                _ => Term::Opaque,
+                Token::Literal(literal) => self.literal(literal, terms),
+                _ => Ok(Term::Opaque),
             };
         }
         if let Some(inside) = self.inside(&range, Bracket::Map) {
-            let pair = |element: Range<usize>| {
-                if let Token::Key(key) = &self.tokens[element.start] {
-                    let value = self.value(element.start + 1..element.end, depth + 1);
-                    return Some((Term::Atom(key.clone()), value));
+            let mut pairs = Vec::new();
+            for element in self.elements(inside) {
+                if element.is_empty() {
+                    return Ok(Term::Opaque);
                 }
-                let parts = self.split(element, |token| *token == Token::Arrow);
-                let [key, value] = &parts[..] else {
-                    return None;
+                terms.count(2)?;
+                if let Token::Key(key) = &self.tokens[element.start] {
+                    let value = self.value(element.start + 1..element.end, depth + 1, terms)?;
+                    pairs.push((Term::Atom(key), value));
+                    continue;
+                }
+                let mut parts = self.split(element, |token| *token == Token::Arrow);
+                let (Some(key), Some(value), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Ok(Term::Opaque);
                 };
-                let value = self.value(value.clone(), depth + 1);
-                Some((self.value(key.clone(), depth + 1), value))
-            };
-            let elements = self.elements(inside).into_iter();
-            let pairs = elements.map(|element| (!element.is_empty()).then(|| pair(element))?);
-            return pairs.collect::<Option<_>>().map_or(Term::Opaque, Term::Map);
+                let key = self.value(key, depth + 1, terms)?;
+                pairs.push((key, self.value(value, depth + 1, terms)?));
+            }
+            return Ok(Term::Map(pairs));
         }
         let (inside, list) = match self.inside(&range, Bracket::List) {
             Some(inside) => (inside, true),
             None => match self.inside(&range, Bracket::Tuple) {
                 Some(inside) => (inside, false),
-                None => return Term::Opaque,
+                None => return Ok(Term::Opaque),
             },
         };
         let mut items = Vec::new();
         let mut keywords = Vec::new();
         for element in self.elements(inside) {
             match self.tokens.get(element.start) {
-                _ if element.is_empty() => return Term::Opaque,
+                _ if element.is_empty() => return Ok(Term::Opaque),
                 Some(Token::Key(key)) => {
-                    let value = self.value(element.start + 1..element.end, depth + 1);
-                    keywords.push(Term::Tuple(vec![Term::Atom(key.clone()), value]));
+                    terms.count(3)?;
+                    let value = self.value(element.start + 1..element.end, depth + 1, terms)?;
+                    keywords.push(Term::Tuple(vec![Term::Atom(key), value]));
                 }
-                _ if keywords.is_empty() => items.push(self.value(element, depth + 1)),
-                _ => return Term::Opaque,
+                _ if keywords.is_empty() => {
+                    terms.count(1)?;
+                    items.push(self.value(element, depth + 1, terms)?);
+                }
+                _ => return Ok(Term::Opaque),
             }
         }
         if list {
             items.extend(keywords);
-            return Term::List(items);
+            return Ok(Term::List(items));
         }
         // The keywords at the end of a tuple are one list.
         if !keywords.is_empty() {
+            terms.count(1)?;
             items.push(Term::List(keywords));
         }
-        Term::Tuple(items)
+        Ok(Term::Tuple(items))
+    }
+
+    fn literal<'s>(
+        &self,
+        literal: &'s Literal<'_>,
+        terms: &mut Terms<'_>,
+    ) -> Result<Term<'s>, String> {
+        let mut words = |text: &'s str, term: fn(&'s str) -> Term<'s>| {
+            // The same list can be read again for each call of a function.
+            self.budget.spend(text.len())?;
+            terms.count(text.split_whitespace().count())?;
+            Ok(Term::List(text.split_whitespace().map(term).collect()))
+        };
+        match literal {
+            Literal::Atom(name) => Ok(Term::Atom(name)),
+            Literal::Str(text) => Ok(Term::Str(text)),
+            Literal::Strs(text) => words(text, Term::Str),
+            Literal::Atoms(text) => words(text, Term::Atom),
+            Literal::Text => Ok(Term::Text),
+            Literal::Opaque => Ok(Term::Opaque),
+        }
     }
 
     /// Where the value at `start` ends, if it consists of lists and calls
@@ -539,7 +650,7 @@ impl Source {
                 Some(Token::Concat) => at += 1,
                 None | Some(Token::Close(_) | Token::Start) => return Some(at),
                 Some(Token::Name(name))
-                    if !matches!(name.as_str(), "and" | "in" | "not" | "or" | "when") =>
+                    if !matches!(*name, "and" | "in" | "not" | "or" | "when") =>
                 {
                     return Some(at);
                 }
@@ -552,8 +663,8 @@ impl Source {
     fn body(&self, name: &str) -> Result<Range<usize>, String> {
         let mut found = None;
         for (at, token) in self.tokens.iter().enumerate() {
-            let def = matches!(token, Token::Name(def) if def == "def" || def == "defp");
-            if !def || !matches!(self.tokens.get(at + 1), Some(Token::Name(n)) if n == name) {
+            let def = matches!(token, Token::Name("def" | "defp"));
+            if !def || !matches!(self.tokens.get(at + 1), Some(Token::Name(n)) if *n == name) {
                 continue;
             }
             if found.is_some() {
@@ -588,7 +699,7 @@ impl Source {
             let Some(Token::Key(key)) = self.tokens.get(element.start) else {
                 return Err(format!("computes {name}"));
             };
-            fields.push((key.as_str(), element.start + 1..element.end));
+            fields.push((&**key, element.start + 1..element.end));
         }
         Ok(Keywords {
             source: self,
@@ -598,21 +709,17 @@ impl Source {
 
     /// The elements of literal lists, of functions that return one, and of these
     /// joined by `++`.
-    fn list(
-        &self,
-        name: &str,
+    fn list<'s>(
+        &'s self,
         range: Range<usize>,
         calls: &mut usize,
-        terms: &mut usize,
-        items: &mut Vec<Term>,
+        terms: &mut Terms<'_>,
+        items: &mut Vec<Term<'s>>,
     ) -> Result<(), String> {
+        let name = terms.name;
         let computed = || format!("computes {name}");
         for part in self.split(range, |token| *token == Token::Concat) {
-            if let Term::List(list) = self.value(part.clone(), 0) {
-                *terms += list.iter().map(Term::count).sum::<usize>();
-                if *terms > MAX_TERMS {
-                    return Err(format!("has more than {MAX_TERMS} terms in {name}"));
-                }
+            if let Term::List(list) = self.value(part.clone(), 0, terms)? {
                 items.extend(list);
                 continue;
             }
@@ -627,18 +734,18 @@ impl Source {
             };
             let body = self.body(function).map_err(|_| computed())?;
             *calls += 1;
-            self.list(name, body, calls, terms, items)?;
+            self.list(body, calls, terms, items)?;
         }
         Ok(())
     }
 }
 
 pub(super) struct Keywords<'a> {
-    source: &'a Source,
+    source: &'a Source<'a>,
     fields: Vec<(&'a str, Range<usize>)>,
 }
 
-impl Keywords<'_> {
+impl<'a> Keywords<'a> {
     fn field(&self, key: &str) -> Option<Range<usize>> {
         let mut fields = self.fields.iter();
         // Elixir also takes the first one.
@@ -646,15 +753,28 @@ impl Keywords<'_> {
         Some(range.clone())
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<Term> {
-        Some(self.source.value(self.field(key)?, 0))
+    fn terms<'b>(&self, name: &'b str) -> Terms<'b>
+    where
+        'a: 'b,
+    {
+        Terms {
+            name,
+            left: MAX_TERMS,
+            budget: self.source.budget,
+        }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Result<Option<Term<'a>>, String> {
+        let value = |range| self.source.value(range, 0, &mut self.terms(key));
+        self.field(key).map(value).transpose()
     }
 
     /// The elements of a list, or none without this keyword.
-    pub(super) fn list(&self, key: &str) -> Result<Vec<Term>, String> {
+    pub(super) fn list(&self, key: &str) -> Result<Vec<Term<'a>>, String> {
         let mut items = Vec::new();
         if let Some(range) = self.field(key) {
-            self.source.list(key, range, &mut 0, &mut 0, &mut items)?;
+            let mut terms = self.terms(key);
+            self.source.list(range, &mut 0, &mut terms, &mut items)?;
         }
         Ok(items)
     }
@@ -664,16 +784,21 @@ impl Keywords<'_> {
 mod tests {
     use super::*;
 
-    fn atom(name: &str) -> Term {
-        Term::Atom(name.into())
+    fn atom(name: &str) -> Term<'_> {
+        Term::Atom(name)
     }
 
-    fn string(text: &str) -> Term {
-        Term::Str(text.into())
+    fn string(text: &str) -> Term<'_> {
+        Term::Str(text)
     }
 
-    fn term(text: &str) -> Term {
-        Source::new(text).unwrap().term()
+    fn large() -> Budget {
+        Budget::new(1 << 30, "is too large")
+    }
+
+    /// Read `text` with more than enough of everything.
+    fn read(text: &str, check: impl FnOnce(&Source<'_>)) {
+        check(&Source::new(text, &large()).unwrap());
     }
 
     #[test]
@@ -727,7 +852,9 @@ mod tests {
                 ])
             }),
         ] {
-            assert_eq!(term(text), expected, "{text}");
+            read(text, |source| {
+                assert_eq!(source.term(), Ok(expected), "{text}");
+            });
         }
     }
 
@@ -743,16 +870,21 @@ mod tests {
             "~w(a",
             "\"\"\"\na\"\"\"",
         ] {
-            assert!(Source::new(text).is_err(), "{text}");
+            assert!(Source::new(text, &large()).is_err(), "{text}");
         }
         let nested = "\"#{".repeat(100_000);
-        assert_eq!(Source::new(&nested).err().unwrap(), "is nested too deeply");
+        let budget = large();
+        let error = Source::new(&nested, &budget).err().unwrap();
+        assert_eq!(error, "is nested too deeply");
         let brackets = "[".repeat(100_000) + &"]".repeat(100_000);
-        assert!(matches!(term(&brackets), Term::List(_)));
+        read(&brackets, |source| {
+            assert!(matches!(source.term(), Ok(Term::List(_))));
+        });
     }
 
     #[test]
     fn functions_with_literal_lists() {
+        let budget = large();
         let source = Source::new(
             r#"
             defmodule App.MixProject do
@@ -776,12 +908,13 @@ mod tests {
               defp loop, do: [] ++ loop()
               defp loop do loop() end
             end"#,
+            &budget,
         )
         .unwrap();
         let project = source.keywords("project").unwrap();
-        assert_eq!(project.get("app"), Some(atom("app")));
-        assert_eq!(project.get("version"), Some(Term::Opaque));
-        assert_eq!(project.get("name"), None);
+        assert_eq!(project.get("app"), Ok(Some(atom("app"))));
+        assert_eq!(project.get("version"), Ok(Some(Term::Opaque)));
+        assert_eq!(project.get("name"), Ok(None));
         assert_eq!(project.list("name"), Ok(vec![]));
         assert_eq!(
             project.list("deps"),
@@ -793,10 +926,11 @@ mod tests {
         for key in ["other", "twice", "given", "loop", "none"] {
             assert_eq!(project.list(key), Err(format!("computes {key}")), "{key}");
         }
-        let source = Source::new("defp loop do loop() end def project do [x: loop()] end").unwrap();
+        let source = "defp loop do loop() end def project do [x: loop()] end";
+        let source = Source::new(source, &budget).unwrap();
         let project = source.keywords("project").unwrap();
         assert_eq!(project.list("x"), Err("computes x".into()));
-        let source = Source::new("def project do x = 1 [] end").unwrap();
+        let source = Source::new("def project do x = 1 [] end", &budget).unwrap();
         assert!(source.keywords("project").is_err());
     }
 
@@ -805,7 +939,8 @@ mod tests {
         let list = |calls: usize, item: &str| {
             let calls = vec!["d()"; calls].join(" ++ ");
             let text = format!("def project, do: [deps: {calls}] defp d, do: [{item}]");
-            let source = Source::new(&text).unwrap();
+            let budget = large();
+            let source = Source::new(&text, &budget).unwrap();
             let list = source.keywords("project").unwrap().list("deps");
             list.map(|items| items.len())
         };
@@ -820,16 +955,34 @@ mod tests {
         }
     }
 
+    /// Text without a single token or word still takes time.
+    #[test]
+    fn text_counts_each_time_it_is_read() {
+        let budget = Budget::new(5_000, "is too large");
+        assert!(Source::new(&"# ".repeat(3_000), &budget).is_err());
+
+        let spaces = " ".repeat(1_000);
+        let text = format!("def project do [x: d() ++ d()] end def d do ~w({spaces}) end");
+        for (calls, valid) in [(2, true), (1, false)] {
+            let budget = Budget::new(text.len() + 19 * ITEM + calls * 1_000, "is too large");
+            let source = Source::new(&text, &budget).unwrap();
+            let list = source.keywords("project").unwrap().list("x");
+            assert_eq!(list.is_ok(), valid);
+        }
+    }
+
     #[test]
     fn a_body_on_one_line_is_read_to_its_end() {
-        let deps = |body: &str| {
+        let check = |body: &str, expected: Result<Vec<Term<'_>>, String>| {
             let text = format!(
                 "defmodule M do def project, do: [deps: deps()]
                 defp deps, do: {body}
                 defp more, do: [:m] end"
             );
-            let source = Source::new(&text).unwrap();
-            source.keywords("project").unwrap().list("deps")
+            read(&text, |source| {
+                let deps = source.keywords("project").unwrap().list("deps");
+                assert_eq!(deps, expected, "{body}");
+            });
         };
         for (body, expected) in [
             ("[:a]", &["a"][..]),
@@ -841,7 +994,7 @@ mod tests {
             ("[:a]; @x 1", &["a"]),
         ] {
             let expected = expected.iter().map(|name| atom(name)).collect();
-            assert_eq!(deps(body), Ok(expected), "{body}");
+            check(body, Ok(expected));
         }
         for body in [
             "[:a] -- [:b]",
@@ -857,7 +1010,72 @@ mod tests {
             "more().a",
             "if(true, do: [:a])",
         ] {
-            assert_eq!(deps(body), Err("computes deps".into()), "{body}");
+            check(body, Err("computes deps".into()));
         }
+    }
+
+    #[test]
+    fn texts_are_only_copied_with_escapes() {
+        read(r#"["a b", :"c", ~w(d e), "f\"g", ~w(h\ i)a]"#, |source| {
+            let borrowed = source.tokens.iter().filter_map(|token| match token {
+                Token::Literal(
+                    Literal::Str(text)
+                    | Literal::Atom(text)
+                    | Literal::Strs(text)
+                    | Literal::Atoms(text),
+                ) => Some(matches!(text, Cow::Borrowed(_))),
+                _ => None,
+            });
+            assert_eq!(
+                borrowed.collect::<Vec<_>>(),
+                [true, true, true, false, false]
+            );
+            let words = |words: &[&'static str], term: fn(&'static str) -> Term<'static>| {
+                Term::List(words.iter().map(|word| term(word)).collect())
+            };
+            let expected = Term::List(vec![
+                string("a b"),
+                atom("c"),
+                words(&["d", "e"], Term::Str),
+                string("f\"g"),
+                words(&["h", "i"], Term::Atom),
+            ]);
+            assert_eq!(source.term(), Ok(expected));
+        });
+    }
+
+    /// Tokens, terms and words count before they are stored, whatever becomes of
+    /// them.
+    #[test]
+    fn everything_that_is_kept_counts() {
+        let error = |text: &str, items: usize, read: fn(&Source<'_>) -> Result<(), String>| {
+            let budget = Budget::new(text.len() + 10 + items * ITEM, "is too large");
+            let result = Source::new(text, &budget).and_then(|source| read(&source));
+            assert_eq!(budget.exceeded(), result.is_err());
+            result.err()
+        };
+        let term = |source: &Source<'_>| source.term().map(drop);
+        // Tokens and terms. The rest is for the text, also of the words.
+        for (text, items) in [
+            ("[:a, 1,]", 6 + 2),
+            // The tuple, its atom and its value.
+            ("[a: 1]", 4 + 3),
+            ("%{a: 1}", 4 + 2),
+            ("%{1 => 2}", 5 + 2),
+            ("~w(a b c)", 1 + 3),
+            // The keywords are one more list.
+            ("{:a, b: 1}", 6 + 1 + 3 + 1),
+            // Not a list in the end.
+            ("[:a, :b, , ]", 7 + 2),
+        ] {
+            assert_eq!(error(text, items, term), None, "{text}");
+            let reason = Some("is too large".to_owned());
+            assert_eq!(error(text, items - 1, term), reason, "{text}");
+        }
+        // Each call reads the list again.
+        let calls = |source: &Source<'_>| source.keywords("project")?.list("x").map(drop);
+        let text = "def project do [x: d() ++ d()] end def d do ~w(a b) end";
+        assert_eq!(error(text, 19 + 4, calls), None);
+        assert!(error(text, 19 + 3, calls).is_some());
     }
 }

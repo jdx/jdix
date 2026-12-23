@@ -399,7 +399,14 @@ fn refuses_other_projects_before_any_download() {
     let computed = MIX_EXS.replace("deps: deps()", "deps: deps() ++ more()");
     let git = MIX_EXS.replace("\"~> 1.0\"}", "git: \"https://example.invalid/one\"}");
     let git_lock = r#"%{"one": {:git, "https://example.invalid/one", "0123456789abcdef0123456789abcdef01234567", []}}"#;
+    let long = format!("subdir: \"{}\"", "a/".repeat(2049));
+    let long_git = git.replace("/one\"}", &format!("/one\", {long}}}"));
+    let long_lock = git_lock.replace("[]", &format!("[{long}]"));
     for (files, reason) in [
+        (
+            &[("mix.exs", long_git.as_str()), ("mix.lock", &long_lock)][..],
+            "has a too long subdir for one",
+        ),
         (&[("mix.exs", MIX_EXS)][..], "mix.lock"),
         (&[("mix.lock", lock.as_str())], "requires mix.exs in src"),
         (
@@ -417,5 +424,38 @@ fn refuses_other_projects_before_any_download() {
     ] {
         let error = Dirs::new().realize(&drv, files, no_download).err().unwrap();
         assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn refuses_large_files_of_mix_before_any_download() {
+    let drv = deps(output(&["one", "two"]));
+    let lock = lock();
+    let words = format!("~w({})", "a ".repeat(2_200_000));
+    let large_lock = lock.replacen("%{", &format!("%{{\"zero\": {words}, "), 1);
+    // A function with a long text that is called 16 times.
+    let calls = MIX_EXS.replace(
+        "deps: deps()",
+        &format!("deps: d(){}", " ++ d()".repeat(15)),
+    );
+    let list = format!(
+        "  defp d, do: [{{:one, git: \"{}\"}}]\nend\n",
+        "u".repeat(10_000_000)
+    );
+    let calls = calls.trim_end().strip_suffix("end").unwrap().to_owned() + &list;
+    for (exs, lock, name) in [
+        (MIX_EXS, &large_lock, "mix.lock"),
+        (&calls, &lock, "mix.exs"),
+    ] {
+        let files = [("mix.exs", exs), ("mix.lock", lock.as_str())];
+        let error = Dirs::new()
+            .realize(&drv, &files, no_download)
+            .err()
+            .unwrap();
+        let reason = format!("{name} is too large");
+        assert!(
+            matches!(&error, BuildError::Unsupported(error) if error.contains(&reason)),
+            "{error}"
+        );
     }
 }
