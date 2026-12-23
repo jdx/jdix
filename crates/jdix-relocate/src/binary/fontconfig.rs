@@ -78,7 +78,7 @@ pub(super) fn rewrite(
 fn is_in(name: &[u8], directory: &[u8]) -> bool {
     match name.strip_prefix(directory) {
         Some([]) => true,
-        Some([b'/', name @ ..]) => !name.is_empty() && !name.contains(&b'/'),
+        Some([b'/', name @ ..]) => !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/'),
         _ => false,
     }
 }

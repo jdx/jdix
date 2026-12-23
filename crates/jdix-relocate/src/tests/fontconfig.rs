@@ -189,9 +189,9 @@ impl Chain {
         }
     }
 
-    /// Relocates the objects with a cache for the fonts called `fonts`, each
-    /// time to the same path. Returns which of `names` have the time 1.
-    fn relocate(&self, fonts: &'static str, names: &[&str]) -> Vec<bool> {
+    /// The objects with a cache for the fonts called `fonts`, and where they
+    /// are extracted.
+    fn closure(&self, fonts: &'static str) -> (Temp, Vec<StoreObject>) {
         let source = private();
         let mut objects = vec![Self::object("caches"), Self::object(fonts)];
         for (name, ..) in &self.links {
@@ -206,7 +206,8 @@ impl Chain {
         let dir = &objects[1].store_path;
         fs::write(root(&objects[0]).join(file(9, dir)), cache(9, dir, fonts)).unwrap();
         fs::create_dir_all(root(&objects[1]).join("share/fonts/sub")).unwrap();
-        fs::write(root(&objects[1]).join("share/fonts/a.ttf"), "").unwrap();
+        let font = root(&objects[1]).join("share/fonts/a.ttf");
+        fs::write(&font, "").unwrap();
         for (name, link, target) in &self.links {
             let mut target = target.replace("{fonts}", &objects[1].store_path);
             // Between objects, as from one store path to the next.
@@ -219,15 +220,29 @@ impl Chain {
             symlink(target, root(&Self::object(name)).join(link)).unwrap();
         }
         // As in a store, where macOS clones directories with their time.
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        fs::File::open(font).unwrap().set_modified(time).unwrap();
         for object in &objects {
-            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-            crate::tree::seal(&root(object), Some(time)).unwrap();
+            crate::tree::set_times(&root(object), time).unwrap();
+            crate::tree::seal(&root(object)).unwrap();
         }
+        (source, objects)
+    }
+
+    /// The prefix, always at the same path, and empty.
+    fn prefix(&self) -> PathBuf {
         let prefix = self.parent.path().join("prefix12");
         assert_eq!(prefix.as_os_str().len(), PREFIX);
         crate::remove_tree(&prefix).unwrap();
         fs::create_dir(&prefix).unwrap();
         fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+        prefix
+    }
+
+    /// Relocates the closure and returns which of `names` have the time 1.
+    fn relocate(&self, fonts: &'static str, names: &[&str]) -> Vec<bool> {
+        let (source, objects) = self.closure(fonts);
+        let prefix = self.prefix();
         let report = relocate(source.path(), &prefix, &prefix, &objects).unwrap();
         report.verify_at(&prefix).unwrap();
         names
@@ -358,6 +373,40 @@ fn another_prefix_at_the_same_path_has_other_times() {
 }
 
 #[test]
+fn an_interrupted_relocation_is_not_reusable_with_the_wrong_times() {
+    let chain = chain(&[("short", "share/fonts", "{fonts}/share/fonts")]);
+    let (source, mut objects) = chain.closure("fonts");
+    // The fonts last. On macOS they are a clone, with its mode and time.
+    let fonts = objects.remove(1);
+    objects.push(fonts);
+    for steps in 0.. {
+        let prefix = chain.prefix();
+        crate::tree::STEPS.set(steps);
+        #[cfg(target_os = "macos")]
+        crate::tree::TREE_CLONES.set(0);
+        let finished = relocate(source.path(), &prefix, &prefix, &objects);
+        crate::tree::STEPS.set(usize::MAX);
+        #[cfg(target_os = "macos")]
+        assert_ne!(crate::tree::TREE_CLONES.get(), 0);
+        if let Err(error) = &finished {
+            assert_eq!(error.to_string(), "stopped");
+        }
+        // What a later run checks before it uses the prefix.
+        if let Ok(report) = crate::verify_relocated(source.path(), &prefix, &objects) {
+            let fonts = &report.objects[2].path;
+            for dir in ["", "share", "share/fonts", "share/fonts/sub"] {
+                let time = fonts.join(dir).metadata().unwrap().mtime();
+                assert!(time > 1, "{dir} after {steps} steps");
+            }
+        }
+        if finished.is_ok() {
+            assert!(steps > 10);
+            break;
+        }
+    }
+}
+
+#[test]
 fn without_a_font_cache_directories_keep_the_current_time() {
     let mut other = cache(9, "/usr/share/fonts", "Demo Sans");
     let name = file(9, "/usr/share/fonts");
@@ -388,7 +437,7 @@ fn renaming_the_store_keeps_the_names_of_font_caches() {
     let copy = output.path().join("copy");
     let state = &mut crate::tree::CopyState::default();
     crate::tree::copy(&tree, &copy, &paths, &objects[0].store_path, state).unwrap();
-    assert!(!state.font_caches);
+    assert!(!state.font_caches.has_caches());
     for name in files.keys() {
         let bytes = fs::read(copy.join(name)).unwrap();
         assert!(memchr::memmem::find(&bytes, b"/nix/store/").is_none());
@@ -430,6 +479,8 @@ fn font_caches_that_do_not_add_up_are_refused() {
     for family in [
         format!("{source}/a/b"),
         format!("{source}/"),
+        format!("{source}/."),
+        format!("{source}/.."),
         format!("{source}-other"),
         format!("in {source}"),
         "/nix/store/".to_owned(),
@@ -463,7 +514,7 @@ fn other_links_to_a_font_cache_are_refused() {
     let (source, files) = (fonts().store_path, files(12, &fonts().store_path));
     let name = file(12, &source);
     let own = file(9, &source);
-    let elsewhere = "symlink to a Fontconfig cache elsewhere";
+    let elsewhere = "symlink to a Fontconfig cache that is not next to it, or to another link";
     for target in [
         format!("{}/{name}", caches().store_path),
         format!("./{name}"),
@@ -482,12 +533,68 @@ fn other_links_to_a_font_cache_are_refused() {
         (file(9, &source), file(11, &source)),
         (file(11, &source), name.clone()),
     ];
-    refused(&files, &chain, "symlink to a link to a Fontconfig cache");
+    refused(&files, &chain, elsewhere);
+    let chain = [("link".to_owned(), own.clone()), (own, name.clone())];
+    refused(&files, &chain, elsewhere);
     // Any other name next to it can stay.
     let copy = relocated(&files, &[("link".to_owned(), name)]).unwrap();
     let target = file(12, copy.root(&fonts()).to_str().unwrap());
     let link = copy.root(&caches()).join("link");
     assert_eq!(fs::read_link(link).unwrap(), Path::new(&target));
+}
+
+#[test]
+fn links_to_other_files_with_the_name_of_a_font_cache_are_kept() {
+    let name = file(12, "/usr/share/fonts");
+    let [older, oldest] = [11, 9].map(|version| file(version, "/usr/share/fonts"));
+    let own = &caches().store_path["/nix/store/".len()..];
+    let links = [
+        ("elsewhere".to_owned(), format!("./{name}")),
+        (
+            "again".to_owned(),
+            format!("{}/{name}", caches().store_path),
+        ),
+        ("up".to_owned(), format!("../{own}/{name}")),
+        (older.clone(), name.clone()),
+        (oldest.clone(), older.clone()),
+        ("missing".to_owned(), format!("./{}", file(7, "/usr"))),
+    ];
+    // Also beside caches that change.
+    for mut files in [BTreeMap::new(), files(12, &fonts().store_path)] {
+        files.insert(name.clone(), b"text".to_vec());
+        let copy = relocated(&files, &links).unwrap();
+        let root = copy.root(&caches());
+        for link in ["elsewhere", "again", "up", &older, &oldest] {
+            assert_eq!(fs::read(root.join(link)).unwrap(), b"text", "{link}");
+        }
+        for (link, target) in [&links[0], &links[3], &links[4], &links[5]] {
+            assert_eq!(fs::read_link(root.join(link)).unwrap(), Path::new(target));
+        }
+    }
+}
+
+#[test]
+fn links_from_another_object_to_a_font_cache_are_refused() {
+    let source = private();
+    // Before and after the caches.
+    for link in ["a", "g"] {
+        let objects = [object(link, "links-demo-1.0"), caches(), fonts()];
+        let mut sorted = objects.clone();
+        sorted.sort_by(|a, b| a.store_path.cmp(&b.store_path));
+        let [links, root, dir] = objects.each_ref().map(|o| input(source.path(), o));
+        for dir in [&links, &root, &dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let name = file(9, &objects[2].store_path);
+        fs::write(root.join(&name), cache(9, &objects[2].store_path, "Demo")).unwrap();
+        // Through a link to the directory.
+        symlink(&objects[1].store_path, links.join("caches")).unwrap();
+        symlink(format!("caches/{name}"), links.join("cache")).unwrap();
+        let prefix = private();
+        let error = relocate(source.path(), prefix.path(), prefix.path(), &sorted).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("not next to it"), "{error}");
+    }
 }
 
 proptest! {

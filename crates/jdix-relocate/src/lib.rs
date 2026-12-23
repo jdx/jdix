@@ -797,20 +797,25 @@ fn copy_all(
         });
         task.advance(1);
     }
+    state.font_caches.check()?;
     state.report.dangling = paths.dangling();
     // Seal before the device cache flush, which then covers the sealed
     // modes and cleared ACLs too.
-    let font_caches = state.font_caches;
+    let font_caches = state.font_caches.has_caches();
     let report = state.finish(output, |report| {
         if sealing {
-            let times = match font_caches {
-                true => Some(tree::DirectoryTimes::new(output, paths)?),
-                false => None,
-            };
-            for object in &report.objects {
-                let name = object.path.file_name().unwrap();
-                let time = times.as_ref().map(|times| times.of(name));
-                tree::seal(&output.join(name), time)?;
+            let names = || (report.objects.iter()).map(|object| object.path.file_name().unwrap());
+            // All times first. A reused prefix is checked for its modes, not
+            // for its times, and a clone has its final mode from the start.
+            // The caches, which are no clones, don't until they are sealed.
+            if font_caches {
+                let times = tree::DirectoryTimes::new(output, paths)?;
+                for name in names() {
+                    tree::set_times(&output.join(name), times.of(name))?;
+                }
+            }
+            for name in names() {
+                tree::seal(&output.join(name))?;
             }
         }
         Ok(())

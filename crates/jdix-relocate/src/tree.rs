@@ -69,8 +69,7 @@ pub struct CopyState {
     pub(crate) existing: Option<Existing>,
     /// Comparisons with an existing tree, run while the walk goes on.
     pub(crate) checks: Option<Checks>,
-    /// A Fontconfig cache got a new name.
-    pub(crate) font_caches: bool,
+    pub(crate) font_caches: fontconfig::Links,
     #[cfg(target_os = "linux")]
     writes: sync::Writes,
     #[cfg(target_os = "macos")]
@@ -786,11 +785,42 @@ fn sealed_mode(executable: bool) -> u32 {
     if executable { 0o555 } else { 0o444 }
 }
 
+/// Give every directory of a finished object tree the modification `time`.
+pub(crate) fn set_times(path: &Path, time: SystemTime) -> io::Result<()> {
+    #[cfg(test)]
+    step()?;
+    if !path.symlink_metadata()?.is_dir() {
+        return Ok(());
+    }
+    let paths = path
+        .read_dir()?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    for path in paths {
+        set_times(&path, time)?;
+    }
+    File::open(path)?.set_modified(time)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// After how many entries [set_times] and [seal] stop, as if killed.
+    pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[cfg(test)]
+fn step() -> io::Result<()> {
+    let left = STEPS.get().checked_sub(1);
+    STEPS.set(left.ok_or_else(|| io::Error::other("stopped"))?);
+    Ok(())
+}
+
 /// Remove write access from a finished object tree: directories 0555, files
 /// 0444 or 0555. Programs such as CPython otherwise write caches back into
 /// it. Links are never followed. A directory is changed after its entries.
-/// Every directory also gets the modification `time`, if there is one.
-pub(crate) fn seal(path: &Path, time: Option<SystemTime>) -> io::Result<()> {
+pub(crate) fn seal(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    step()?;
     #[cfg(all(test, target_os = "macos"))]
     SEALED_UNFLUSHED.with(|n| n.set(n.get() + 1));
     let meta = path.symlink_metadata()?;
@@ -804,10 +834,7 @@ pub(crate) fn seal(path: &Path, time: Option<SystemTime>) -> io::Result<()> {
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
         for path in paths {
-            seal(&path, time)?;
-        }
-        if let Some(time) = time {
-            File::open(path)?.set_modified(time)?;
+            seal(&path)?;
         }
         0o555
     } else if meta.is_file() {
@@ -1108,7 +1135,7 @@ fn copy_node(
         let (mut renames, fonts) = context::renames(input, depth, paths, source)
             .and_then(|renames| Ok((renames, fontconfig::renames(input, &names, paths)?)))
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
-        state.font_caches |= !fonts.is_empty();
+        state.font_caches.renamed(&fonts);
         renames.extend(fonts);
         copy_directory(
             input,
@@ -1135,7 +1162,12 @@ fn copy_node(
         let old = fs::read_link(input)?;
         let target = context::check_link(&old, paths, &state.roots)
             .and_then(|()| fontconfig::link(input, &old, paths))
-            .and_then(|new| paths.link(new.as_deref().unwrap_or(&old), depth))
+            .and_then(|new| {
+                if new.is_none() {
+                    state.font_caches.kept(input, &old);
+                }
+                paths.link(new.as_deref().unwrap_or(&old), depth)
+            })
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         if let Some(existing) = &state.existing {
             existing.link(output, &target)?;

@@ -64,8 +64,9 @@ impl DirectoryTimes {
 /// The names of the objects that no path through a short name leads to. Walks
 /// only the others, each once.
 ///
-/// A path that leaves the prefix and comes back from outside doesn't count.
-/// What it leads to can change without a new prefix, as in a Nix store.
+/// A link out of the prefix is followed as it is now. If it leads into the
+/// prefix only later, that isn't noticed: what such a path leads to can change
+/// without a new prefix, as in a Nix store.
 fn stored(output: &Path, paths: &Paths) -> io::Result<BTreeSet<OsString>> {
     let names = paths.by_source.values().filter_map(|path| path.file_name());
     let (mut stored, short): (BTreeSet<_>, BTreeSet<_>) = names
@@ -137,25 +138,62 @@ pub(super) fn renames(input: &Path, names: &[OsString], paths: &Paths) -> io::Re
     Ok(renames)
 }
 
+/// What [link] can't tell before every object is copied. A link can lead to a
+/// cache through other links and objects, so the names decide.
+#[derive(Default)]
+pub(crate) struct Links {
+    /// The old names of the caches, and of links to them, that got a new one.
+    renamed: BTreeSet<OsString>,
+    /// Links that keep a target with the name of a cache, with that name.
+    kept: Vec<(PathBuf, OsString)>,
+}
+
+impl Links {
+    /// Whether a cache got a new name.
+    pub(crate) fn has_caches(&self) -> bool {
+        !self.renamed.is_empty()
+    }
+
+    pub(super) fn renamed(&mut self, renames: &Renames) {
+        self.renamed.extend(renames.keys().cloned());
+    }
+
+    /// For a link `input` to `target` that [link] has no new target for.
+    pub(super) fn kept(&mut self, input: &Path, target: &Path) {
+        if let Some(name) = cache_name(target) {
+            self.kept.push((input.to_owned(), name.to_owned()));
+        }
+    }
+
+    /// Refuses a link that keeps the old name of a cache. Fontconfig only
+    /// links to the cache itself, next to the link.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        let mut kept = self.kept.iter();
+        match kept.find(|(_, name)| self.renamed.contains(name)) {
+            Some((input, _)) => Err(unsupported(format!(
+                "{}: symlink to a Fontconfig cache that is not next to it, or to another link",
+                input.display()
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The name of a cache, going by the name alone, that `target` ends with.
+pub(super) fn cache_name(target: &Path) -> Option<&OsStr> {
+    target.file_name().filter(|name| is_cache_name(name))
+}
+
 /// The new target of the link `input` to `target`, if that is the name of a
-/// cache next to it that changes. Refuses any other link to such a name,
-/// because it can lead through other links and objects. Fontconfig links to
-/// the cache itself, never to another link.
+/// cache next to it that changes. [Links] refuses any other link to a cache.
 pub(super) fn link(input: &Path, target: &Path, paths: &Paths) -> io::Result<Option<PathBuf>> {
-    let Some(name) = target.file_name().filter(|name| is_cache_name(name)) else {
+    let Some(name) = cache_name(target) else {
         return Ok(None);
     };
-    if paths.renames_store() {
+    if paths.renames_store() || target.as_os_str() != name {
         return Ok(None);
     }
-    if target.as_os_str() != name {
-        return Err(unsupported("symlink to a Fontconfig cache elsewhere"));
-    }
-    let cache = input.with_file_name(name);
-    if cache.is_symlink() {
-        return Err(unsupported("symlink to a link to a Fontconfig cache"));
-    }
-    let Some(new) = renamed(&cache, paths)? else {
+    let Some(new) = renamed(&input.with_file_name(name), paths)? else {
         return Ok(None);
     };
     let own = input.file_name().filter(|name| is_cache_name(name));
