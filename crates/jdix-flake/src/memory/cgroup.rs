@@ -87,7 +87,7 @@ fn within(
 /// The visible mount point of the hierarchy that limits memory, and the
 /// directory of the group `path` below it. A container may mount only its own
 /// group, but see `path` from outside. Of several mounts, this is the one that
-/// shows the most parents.
+/// shows the most parents, if no other mount is on the way to the group.
 fn locate(mounts: &[u8], path: &str, v1: bool) -> Option<(PathBuf, PathBuf)> {
     let mounts = Mounts::parse(mounts)?;
     let limits_memory = |mount: &Mount| {
@@ -97,18 +97,23 @@ fn locate(mounts: &[u8], path: &str, v1: bool) -> Option<(PathBuf, PathBuf)> {
             mount.filesystem == b"cgroup2"
         }
     };
+    // Another mount on the way to the group would show other groups' limits.
+    let is_clear = |point: &Path, group: &Path| {
+        let on_the_way = |mount: &Mount| {
+            mount.point != point
+                && mount.point.starts_with(point)
+                && group.starts_with(&mount.point)
+        };
+        mounts.visible(on_the_way).next().is_none()
+    };
     let shown = mounts.visible(limits_memory).filter_map(|mount| {
         let below = Path::new(path).strip_prefix(&mount.root).ok()?;
-        Some((&mount.point, below))
+        let group = mount.point.join(below);
+        let clear = is_clear(&mount.point, &group);
+        Some((below.components().count(), clear, &mount.point, group))
     });
-    let (point, below) = shown.max_by_key(|(_, below)| below.components().count())?;
-    let group = point.join(below);
-    // Another mount on the way to the group would show other groups' limits.
-    let on_the_way = |mount: &Mount| {
-        mount.point != *point && mount.point.starts_with(point) && group.starts_with(&mount.point)
-    };
-    let crossed = mounts.visible(on_the_way).next().is_some();
-    (!crossed).then(|| (point.clone(), group))
+    let (_, clear, point, group) = shown.max_by_key(|(depth, clear, ..)| (*depth, *clear))?;
+    clear.then(|| (point.clone(), group))
 }
 
 /// What the tightest limit on `group` and its parents up to `point` leaves,
@@ -288,6 +293,9 @@ mod tests {
             ("b/cgroup.controllers", "memory"),
             ("b/memory.max", "50"),
             ("b/memory.current", "0"),
+            ("clear/a/b/cgroup.controllers", "memory"),
+            ("clear/memory.max", "250"),
+            ("clear/memory.current", "0"),
         ]);
         let within =
             |mounts: &[&str]| within(9000, "0::/a/b\n", mounts.join("\n").as_bytes(), &files);
@@ -313,6 +321,14 @@ mod tests {
         let below = "39 20 0:26 /a /sys/fs/cgroup/part rw - cgroup2 cgroup2 rw";
         let above = "40 20 0:26 /q /sys/fs/cgroup rw - cgroup2 cgroup2 rw";
         assert_eq!(within(&[below, above]), None);
+        // Of two that show as much, one without a mount on the way is used.
+        let same = "41 20 0:26 / /sys/fs/cgroup/same rw - cgroup2 cgroup2 rw";
+        let on_same = "42 41 0:30 / /sys/fs/cgroup/same/a rw - tmpfs tmpfs rw";
+        let clear = "43 20 0:26 / /sys/fs/cgroup/clear rw - cgroup2 cgroup2 rw";
+        assert_eq!(within(&[same, on_same, clear]), Some(250));
+        assert_eq!(within(&[clear, same, on_same]), Some(250));
+        // One that shows less is not, as it hides limits.
+        assert_eq!(within(&[same, on_same, part]), None);
     }
 
     #[test]
