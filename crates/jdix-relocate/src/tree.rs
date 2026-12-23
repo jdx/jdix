@@ -11,7 +11,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 mod clone;
@@ -21,6 +21,7 @@ mod fontconfig;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
 pub(crate) use existing::{Checks, Existing, check_host};
+pub(crate) use fontconfig::DirectoryTimes;
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -788,9 +789,8 @@ fn sealed_mode(executable: bool) -> u32 {
 /// Remove write access from a finished object tree: directories 0555, files
 /// 0444 or 0555. Programs such as CPython otherwise write caches back into
 /// it. Links are never followed. A directory is changed after its entries.
-/// With `store_times` it also gets the modification time of a Nix store, which
-/// a Fontconfig cache for it records.
-pub(crate) fn seal(path: &Path, store_times: bool) -> io::Result<()> {
+/// Every directory also gets the modification `time`, if there is one.
+pub(crate) fn seal(path: &Path, time: Option<SystemTime>) -> io::Result<()> {
     #[cfg(all(test, target_os = "macos"))]
     SEALED_UNFLUSHED.with(|n| n.set(n.get() + 1));
     let meta = path.symlink_metadata()?;
@@ -804,10 +804,10 @@ pub(crate) fn seal(path: &Path, store_times: bool) -> io::Result<()> {
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
         for path in paths {
-            seal(&path, store_times)?;
+            seal(&path, time)?;
         }
-        if store_times {
-            File::open(path)?.set_modified(UNIX_EPOCH + fontconfig::STORE_MTIME)?;
+        if let Some(time) = time {
+            File::open(path)?.set_modified(time)?;
         }
         0o555
     } else if meta.is_file() {

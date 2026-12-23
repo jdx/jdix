@@ -8,23 +8,114 @@
 //! with the names of older versions to the cache next to them.
 //!
 //! It takes a cache only if the directory has the modification time that the
-//! cache records, which is 1 for all in a Nix store ([super::seal]). It reads
+//! cache records, which is 1 for all in a Nix store ([DirectoryTimes]). It reads
 //! the fonts again if there is no such cache.
 
 use super::{context::Renames, input_limit, read_file};
-use crate::{binary, paths::Paths, unsupported};
+use crate::{
+    binary,
+    paths::{Paths, is_hash_alias},
+    unsupported,
+};
 use md5::{Digest as _, Md5};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Every entry of a Nix store has this modification time, since 1970.
-pub(super) const STORE_MTIME: Duration = Duration::from_secs(1);
+const STORE_MTIME: Duration = Duration::from_secs(1);
 
 const MD5_LEN: usize = 32;
+
+/// The modification times for the directories of a prefix with a cache.
+///
+/// Fontconfig also keeps caches of its own, by the path it was given and with
+/// the time of the directory where that leads. A short name comes from a rank,
+/// so it can stand for another object in a later prefix at the same path. If
+/// directories that such a path leads to had the time 1 in both, Fontconfig
+/// would take its cache of the old fonts as valid.
+pub(crate) struct DirectoryTimes {
+    /// The names of the objects with the time that the caches record.
+    stored: BTreeSet<OsString>,
+    now: SystemTime,
+}
+
+impl DirectoryTimes {
+    /// For the complete copy in `output`.
+    pub(crate) fn new(output: &Path, paths: &Paths) -> io::Result<Self> {
+        Ok(Self {
+            stored: stored(output, paths)?,
+            now: SystemTime::now(),
+        })
+    }
+
+    pub(crate) fn of(&self, name: &OsStr) -> SystemTime {
+        match self.stored.contains(name) {
+            true => UNIX_EPOCH + STORE_MTIME,
+            false => self.now,
+        }
+    }
+}
+
+/// The names of the objects that no path through a short name leads to. Walks
+/// only the others, each once.
+///
+/// A path that leaves the prefix and comes back from outside doesn't count.
+/// What it leads to can change without a new prefix, as in a Nix store.
+fn stored(output: &Path, paths: &Paths) -> io::Result<BTreeSet<OsString>> {
+    let names = paths.by_source.values().filter_map(|path| path.file_name());
+    let (mut stored, short): (BTreeSet<_>, BTreeSet<_>) = names
+        .map(OsStr::to_owned)
+        .partition(|name| is_hash_alias(name.as_bytes()));
+    let mut reached = Vec::from_iter(short);
+    let staged = (paths.by_source.values()).any(|path| path.parent() != Some(output));
+    if staged && !reached.is_empty() {
+        // The links lead to where the copy will be.
+        return Ok(BTreeSet::new());
+    }
+    while let Some(name) = reached.pop() {
+        let mut entries = vec![output.join(name)];
+        while let Some(path) = entries.pop() {
+            let kind = path.symlink_metadata()?.file_type();
+            if kind.is_dir() {
+                for entry in path.read_dir()? {
+                    entries.push(entry?.path());
+                }
+            }
+            if !kind.is_symlink() {
+                continue;
+            }
+            let target = match path.canonicalize() {
+                Ok(target) => target,
+                // It leads to no directory, so there is no time either.
+                Err(error) if leads_nowhere(&error) => continue,
+                Err(_) => return Ok(BTreeSet::new()),
+            };
+            // The time is that of the directory with the link to a file.
+            if !target.is_dir() {
+                continue;
+            }
+            if output.starts_with(&target) {
+                return Ok(BTreeSet::new());
+            }
+            let object = target.strip_prefix(output).ok();
+            if let Some(name) = object.and_then(|path| path.iter().next()) {
+                reached.extend(stored.take(name));
+            }
+        }
+    }
+    Ok(stored)
+}
+
+fn leads_nowhere(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    let errno = Errno::from_io_error(error);
+    matches!(errno, Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP))
+}
 
 /// The entries of `names` in the directory `input` to rename.
 pub(super) fn renames(input: &Path, names: &[OsString], paths: &Paths) -> io::Result<Renames> {

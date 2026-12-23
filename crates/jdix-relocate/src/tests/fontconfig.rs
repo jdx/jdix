@@ -167,42 +167,159 @@ fn links_with_older_versions_follow_a_font_cache() {
     }
 }
 
-#[test]
-fn one_short_name_keeps_the_current_time_in_the_whole_prefix() {
-    // Two closures, one after the other at the same path. The object that
-    // leads to the fonts is named by its rank, so it has the same name in
-    // both. If the fonts had the same time too, Fontconfig would take the
-    // user's cache for the first directory as valid for the second.
-    let (parent, linked) = (private(), object("s", "path"));
-    let prefix = parent.path().join("prefix12");
-    let mut seen = Vec::new();
-    for (letter, name) in [
-        ("a", "first-demo-fonts-1.0"),
-        ("g", "second-demo-fonts-1.0"),
-    ] {
-        let objects = [caches(), object(letter, name), linked.clone()];
+/// An object of fonts, and others with links, by the length of the name in a
+/// prefix of [PREFIX] bytes: `short` has 13, the rest at least 26.
+struct Chain {
+    parent: Temp,
+    /// Name, link and its target, where `{name}` is an object.
+    links: Vec<(&'static str, &'static str, &'static str)>,
+}
+
+const PREFIX: usize = 34;
+
+impl Chain {
+    fn object(name: &str) -> StoreObject {
+        let hash = format!("{name:q<32.32}").replace(['e', 'o', 'u', 't'], "x");
+        StoreObject {
+            store_path: match name {
+                "short" => format!("/nix/store/{hash}-path"),
+                _ => format!("/nix/store/{hash}-{name}-demo-package-1.0"),
+            },
+            nar_hash: format!("sha256:{}", "0".repeat(52)),
+        }
+    }
+
+    /// Relocates the objects with a cache for the fonts called `fonts`, each
+    /// time to the same path. Returns which of `names` have the time 1.
+    fn relocate(&self, fonts: &'static str, names: &[&str]) -> Vec<bool> {
         let source = private();
-        let [root, fonts, link] = objects.each_ref().map(|o| input(source.path(), o));
+        let mut objects = vec![Self::object("caches"), Self::object(fonts)];
+        for (name, ..) in &self.links {
+            if !objects.contains(&Self::object(name)) {
+                objects.push(Self::object(name));
+            }
+        }
+        let root = |object: &StoreObject| input(source.path(), object);
+        for object in &objects {
+            fs::create_dir_all(root(object).join("share")).unwrap();
+        }
         let dir = &objects[1].store_path;
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(file(9, dir)), cache(9, dir, name)).unwrap();
-        fs::create_dir_all(fonts.join("share/fonts")).unwrap();
-        fs::create_dir_all(link.join("share")).unwrap();
-        symlink(format!("{dir}/share/fonts"), link.join("share/fonts")).unwrap();
+        fs::write(root(&objects[0]).join(file(9, dir)), cache(9, dir, fonts)).unwrap();
+        fs::create_dir_all(root(&objects[1]).join("share/fonts/sub")).unwrap();
+        fs::write(root(&objects[1]).join("share/fonts/a.ttf"), "").unwrap();
+        for (name, link, target) in &self.links {
+            let mut target = target.replace("{fonts}", &objects[1].store_path);
+            // Between objects, as from one store path to the next.
+            target = target.replace("../../nix/store/", "../../");
+            for object in &objects {
+                let name = object.store_path[44..].split('-').next().unwrap();
+                let name = if name == "path" { "short" } else { name };
+                target = target.replace(&format!("{{{name}}}"), &object.store_path);
+            }
+            symlink(target, root(&Self::object(name)).join(link)).unwrap();
+        }
+        // As in a store, where macOS clones directories with their time.
+        for object in &objects {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            crate::tree::seal(&root(object), Some(time)).unwrap();
+        }
+        let prefix = self.parent.path().join("prefix12");
+        assert_eq!(prefix.as_os_str().len(), PREFIX);
+        crate::remove_tree(&prefix).unwrap();
         fs::create_dir(&prefix).unwrap();
         fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
         let report = relocate(source.path(), &prefix, &prefix, &objects).unwrap();
-        let [.., fonts, link] = &report.objects[..] else {
-            panic!("three objects");
-        };
-        assert!(fonts.path.file_name().unwrap().len() >= 26);
-        assert!(link.path.file_name().unwrap().len() < 26);
-        let used = link.path.join("share/fonts");
-        assert!(used.metadata().unwrap().mtime() > 1);
-        seen.push(used);
-        crate::remove_tree(&prefix).unwrap();
+        report.verify_at(&prefix).unwrap();
+        names
+            .iter()
+            .map(|name| {
+                let object = Self::object(name);
+                let copy = report.objects.iter().find(|o| o.source == object).unwrap();
+                let short = copy.path.file_name().unwrap().len() < 26;
+                assert_eq!(short, *name == "short");
+                let times = ["", "share"].map(|dir| {
+                    let meta = copy.path.join(dir).metadata().unwrap();
+                    (meta.mtime(), meta.mtime_nsec()) == (1, 0)
+                });
+                assert_eq!(times[0], times[1]);
+                times[0]
+            })
+            .collect()
     }
-    assert_eq!(seen[0], seen[1]);
+}
+
+fn chain(links: &[(&'static str, &'static str, &'static str)]) -> Chain {
+    Chain {
+        parent: private(),
+        links: links.to_vec(),
+    }
+}
+
+#[test]
+fn what_a_short_name_leads_to_keeps_the_current_time() {
+    let to_fonts = ("short", "share/fonts", "{fonts}/share/fonts");
+    // Nothing leads from the short name to the fonts.
+    for links in [
+        &[("short", "share/file", "{fonts}/share/fonts/a.ttf")][..],
+        &[("short", "share/none", "{fonts}/share/none")],
+        &[("short", "share/file", "{fonts}/share/fonts/a.ttf/")],
+        &[("short", "share/loop", "loop")],
+        &[("short", "share/other", "/etc/no-such-directory")],
+        &[("short", "share/own", "../share")],
+        &[
+            ("short", "share/own", "."),
+            ("long", "share/fonts", "{fonts}/share/fonts"),
+        ],
+    ] {
+        let times = chain(links).relocate("fonts", &["fonts", "caches", "short"]);
+        assert_eq!(times, [true, true, false], "{links:?}");
+    }
+    for links in [
+        &[to_fonts][..],
+        &[("short", "share/fonts", "{fonts}")],
+        &[("short", "share/fonts", "{fonts}/share/fonts/sub")],
+        // In the middle of a path.
+        &[("long", "share/short", "{short}/share"), to_fonts],
+        // One link after the other, and through a directory of links.
+        &[
+            ("short", "share/fonts", "{long}/share/fonts"),
+            ("long", "share/fonts", "{more}/share/fonts"),
+            ("more", "share/fonts", "{fonts}/share/fonts"),
+        ],
+        &[
+            ("short", "all", "{long}/share"),
+            ("long", "share/more", "{more}/share"),
+            ("more", "share/fonts", "{fonts}/share/fonts"),
+        ],
+        // Relocation refuses a link that climbs after a name.
+        &[("short", "share/fonts", "../..{fonts}/share/fonts")],
+    ] {
+        let times = chain(links).relocate("fonts", &["fonts", "caches", "short"]);
+        assert_eq!(times, [false, true, false], "{links:?}");
+    }
+}
+
+#[test]
+fn another_prefix_at_the_same_path_has_other_times() {
+    let links = [
+        ("short", "share/fonts", "{long}/share/fonts"),
+        ("long", "share/fonts", "{fonts}/share/fonts"),
+    ];
+    let chain = chain(&links);
+    let prefix = chain.parent.path().join("prefix12");
+    let mut times = Vec::new();
+    for fonts in ["first", "second"] {
+        assert_eq!(chain.relocate(fonts, &[fonts, "caches"]), [false, true]);
+        let mut names = fs::read_dir(&prefix)
+            .unwrap()
+            .map(|e| e.unwrap().file_name());
+        let short = names.find(|name| name.len() < 26).unwrap();
+        let path = prefix.join(short).join("share/fonts");
+        let meta = path.metadata().unwrap();
+        times.push((path, meta.mtime(), meta.mtime_nsec()));
+    }
+    assert_eq!(times[0].0, times[1].0);
+    assert_ne!(times[0], times[1]);
 }
 
 #[test]
