@@ -151,6 +151,43 @@ fn run(command: &mut Command) -> Output {
     command.output().unwrap()
 }
 
+/// A reused evaluation fetches no input until something has to be built here.
+/// A response that is unusable by then is still reported.
+#[test]
+fn a_local_build_of_a_saved_evaluation_warns_about_a_skipped_input() {
+    let fx = Fixture::new();
+    let (ca, path) = (fx.base.join("ca.pem"), "/dep.tar.gz");
+    let hash = sri(&nar(&lib_tree()));
+    let source = format!(r#""type": "tarball", "url": "https://src.example{path}""#);
+    write_flake(
+        &fx,
+        &format!(r#"url = "https://src.example{path}";"#),
+        &format!(r#"{{{source}, "narHash": "{hash}"}}"#),
+        &format!("{{{source}}}"),
+    );
+    let build = |body: Vec<u8>, args: &[&str]| {
+        let proxy = serve(BTreeMap::from([(path, body)]), &ca);
+        run(fx
+            .jdix()
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .args(["-v", "build", ".#one"])
+            .args(args))
+    };
+    assert_success(&build(tarball(LIB), &["--dry-run"]));
+    fs::remove_dir_all(fx.base.join("xdg-cache/jdix/inputs")).unwrap();
+    // Nothing can build it, but the inputs are fetched before that shows.
+    let out = build(b"<html>gone</html>".to_vec(), &[]);
+    let log = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert!(log.contains("reusing the saved evaluation of "), "{log}");
+    assert_eq!(
+        log.matches("warning: skipped flake input 'dep'").count(),
+        1,
+        "{log}"
+    );
+}
+
 #[test]
 fn an_unusable_response_for_an_unused_input_is_a_warning() {
     let fx = Fixture::new();

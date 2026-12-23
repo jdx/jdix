@@ -93,6 +93,8 @@ impl Evaluation {
             return Ok(inputs);
         }
         let inputs = session.fetch_inputs(&self.flake, self.missing)?;
+        // The saved evaluation succeeded, so it did not need a skipped one.
+        session.warn_skipped(&self.flake, &inputs);
         Ok(self.inputs.get_or_init(|| inputs))
     }
 }

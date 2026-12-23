@@ -362,11 +362,20 @@ fn a_dev_shell_reuses_its_evaluation() {
     let run = || {
         let out = project.jdix(&["-v", "env", "--bash"]);
         assert_eq!(out.status.code(), Some(1));
-        reused(&out)
+        let log = stderr(&out);
+        let error = log.lines().find(|line| line.starts_with("error:"));
+        (reused(&out), error.unwrap().to_owned())
     };
-    assert!(!run());
+    let (first, failure) = run();
+    assert!(!first);
+    // The saved evaluation gets exactly as far.
+    assert!(failure.contains("no /bin/sh for the sandbox"), "{failure}");
+    assert_eq!(run(), (true, failure));
+    // It needs the inputs for a local build, and only then.
     project.remove_input();
-    assert!(run());
+    let (hit, missing) = run();
+    assert!(hit);
+    assert!(missing.contains("reading the Git repository"), "{missing}");
 }
 
 #[test]
