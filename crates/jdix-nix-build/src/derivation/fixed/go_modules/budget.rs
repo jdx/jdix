@@ -8,7 +8,7 @@ use std::cell::Cell;
 
 /// The names that are kept for one output, each counted before it is stored:
 /// directives of `go.mod` files, import paths, directories and files.
-const MAX_KEPT: usize = 256 << 20;
+pub(super) const MAX_KEPT: usize = 256 << 20;
 /// What one of them takes besides its text.
 pub(super) const ITEM: usize = 128;
 /// The work for one output, for the most part in bytes that are read. The search

@@ -548,7 +548,7 @@ fn proxied(module: &Version) -> Result<GoModule, Stop> {
 
 /// `path` without `.` and `name/..`. As in Go, that does not look at links: the
 /// system would take `link/..` for the parent of the link's target.
-fn clean(path: &str) -> String {
+pub(super) fn clean(path: &str) -> String {
     let mut parts = Vec::new();
     for part in path.split('/') {
         match (part, parts.last()) {

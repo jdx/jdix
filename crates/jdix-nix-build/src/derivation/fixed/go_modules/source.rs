@@ -408,7 +408,7 @@ pub(super) fn embeds(
     while let [b, after @ ..] = rest {
         rest = match b {
             0 => break,
-            b' ' | b'\t' => after,
+            b' ' | b'\t' | b'\r' => after,
             b'\n' => {
                 start = true;
                 after
@@ -695,6 +695,11 @@ var b = "
         assert_eq!(
             embeds(text.as_bytes()),
             ["a.txt", "with space", "raw", "all:dir", "last*"]
+        );
+        // Go 1.27 finds these too.
+        assert_eq!(
+            embeds(b"x\n\r//go:embed a\n \r\t//go:embed b\r\n"),
+            ["a", "b"]
         );
         assert_eq!(embeds(b"x\n//go:embed a\n\0\n//go:embed b\n"), ["a"]);
     }

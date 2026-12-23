@@ -4,7 +4,7 @@
 use super::budget::{Budget, STEP};
 use super::embed::{self, Listed, Work, join};
 use super::gomod::{Version, compare};
-use super::loader::{Loader, Package, is_regular};
+use super::loader::{Loader, Package, clean, is_regular};
 use super::source;
 use super::tree::{Kind, Tree};
 use super::{GoModules, Stop};
@@ -191,11 +191,8 @@ fn module_line(
     }
     let [path, space, version] = name(module);
     if let Some(new) = replacement {
-        let mut parts = new
-            .path
-            .split('/')
-            .filter(|part| !matches!(*part, "" | "."));
-        if parts.next() == Some("vendor") {
+        // As in Go, `./vendor/../local` is not, and is written as it is.
+        if clean(&new.path).split('/').next() == Some("vendor") {
             return Err(format!("the replacement {} is inside vendor", new.path).into());
         }
         let [new, new_space, new_version] = name(new);
@@ -231,6 +228,7 @@ impl Output<'_> {
         let entries = tree.list(dir)?.unwrap_or_default();
         self.directory(path)?;
         let mut patterns = BTreeSet::new();
+        let mut copied = BTreeSet::new();
         for (name, kind) in entries {
             let from = join(dir, &name);
             let test = name.ends_with("_test.go");
@@ -259,6 +257,7 @@ impl Output<'_> {
             }
             if keep {
                 self.copy(tree, &from, &join(path, &name))?;
+                copied.insert(name);
             }
         }
         self.metadata(tree, module, path, dir)?;
@@ -266,7 +265,7 @@ impl Output<'_> {
         let mut listed = Listed::default();
         for pattern in patterns {
             for file in embed::resolve(tree, dir, &pattern, &mut listed, &mut self.work)? {
-                if !embedded.contains(&file) {
+                if !copied.contains(&file) && !embedded.contains(&file) {
                     self.budget.keep(1, file.len())?;
                     embedded.insert(file);
                 }
@@ -425,6 +424,41 @@ mod tests {
         output.write("modules.txt", "list").unwrap();
         assert_eq!((output.files.len(), output.bytes), (2, MAX_BYTES));
         assert_eq!(fs::read_to_string(list).unwrap(), "list");
+    }
+
+    /// A file that is copied with its package is not copied again because a
+    /// pattern names it. What another module puts in its place counts.
+    #[test]
+    fn copies_an_embedded_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let text = "package p\n\nimport _ \"embed\"\n\n//go:embed a.txt go.mod d\nvar p string\n";
+        write("one/p.go", text);
+        write("one/a.txt", "one");
+        write("one/go.mod", "module m\n");
+        write("one/d/b.txt", "below");
+        write("two/a.txt", "other");
+        let root = dir.path().join("out");
+        fs::create_dir(&root).unwrap();
+        let mut output = output(&root, 0, 0, 0);
+        let budget = Rc::new(Budget::new());
+        let tree = |name| {
+            let tree = Directory::new(&dir.path().join(name), "", &budget);
+            Tree::Directory(tree.unwrap().unwrap())
+        };
+        output.package(&tree("one"), "m", "m", "").unwrap();
+        // `go.mod` is only there because it is embedded.
+        let once = (text.len() + "one".len() + "module m\n".len() + "below".len()) as u64;
+        assert_eq!((output.files.len(), output.bytes), (4, once));
+        let read = || fs::read_to_string(root.join("m/a.txt")).unwrap();
+        assert_eq!(read(), "one");
+        output.package(&tree("two"), "m", "m", "").unwrap();
+        assert_eq!((output.files.len(), output.bytes), (4, once + 5));
+        assert_eq!(read(), "other");
     }
 
     /// One path can have very many directories.

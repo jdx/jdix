@@ -892,6 +892,21 @@ fn a_replacement_is_the_directory_go_takes() {
     let line = "# example.org/local v0.0.0 => ./link/.././local\n";
     assert!(vendored["modules.txt"].contains(line));
 
+    // Whether it is inside `vendor` depends on that directory too.
+    let to = |path: &str| Case::new(&go_1_22().replace("=> ./local", &format!("=> {path}")));
+    let vendored = to("./vendor/../local").vendor().unwrap();
+    assert!(vendored.contains_key("example.org/local/pkg/pkg.go"));
+    let line = "# example.org/local v0.0.0 => ./vendor/../local\n";
+    assert!(vendored["modules.txt"].contains(line));
+    for path in ["./vendor/local", "./local/../vendor/local"] {
+        let mut case = to(path);
+        case.write("vendor/local/go.mod", "module example.org/local\n");
+        case.write("vendor/local/pkg/pkg.go", "package pkg\n");
+        case.modules.delete_vendor = true;
+        let stop = case.vendor().unwrap_err();
+        assert_eq!(stop, format!("the replacement {path} is inside vendor"));
+    }
+
     // More of them than names still leave the source.
     let mut case = Case::new(&go_1_22().replace("=> ./local", "=> ./local/../../local"));
     case.write("../local/go.mod", "module example.org/local\n");

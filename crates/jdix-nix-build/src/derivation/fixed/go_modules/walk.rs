@@ -7,7 +7,7 @@
 //! meanwhile.
 
 use super::Stop;
-use super::budget::{Budget, MAX_PATH};
+use super::budget::{Budget, ITEM, MAX_KEPT, MAX_PATH};
 use super::tree::{Entries, Kind, count_entry};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
@@ -64,8 +64,18 @@ impl Place {
     }
 
     /// The entries of a directory, or `None` if it is something else. `path` is
-    /// what it was looked up by.
+    /// what it was looked up by. Its names take at most as much memory as those
+    /// that are kept, but not from what is left for them: a listing is short-lived.
     pub(super) fn list(&self, path: &str, budget: &Budget) -> Result<Option<Entries>, Stop> {
+        self.list_within(path, budget, MAX_KEPT)
+    }
+
+    fn list_within(
+        &self,
+        path: &str,
+        budget: &Budget,
+        mut left: usize,
+    ) -> Result<Option<Entries>, Stop> {
         let Self::Directory(dir, _) = self else {
             return Ok(None);
         };
@@ -78,6 +88,11 @@ impl Place {
             if matches!(name, b"." | b"..") {
                 continue;
             }
+            left = left.checked_sub(ITEM + name.len()).ok_or_else(|| {
+                Stop::Limit(format!(
+                    "{path}: the names of its files take too much memory"
+                ))
+            })?;
             let kind = match entry.file_type() {
                 FileType::Unknown => kind(dir, name)?.ok_or(Errno::NOENT)?,
                 kind => kind.into(),
@@ -542,6 +557,21 @@ mod tests {
             done.store(true, Ordering::Relaxed);
         });
         assert!(read > 0);
+    }
+
+    /// The names of one directory have a limit, too.
+    #[test]
+    fn limits_a_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = fs::canonicalize(tmp.path()).unwrap();
+        for name in ["a", "bc"] {
+            fs::write(source.join(name), "").unwrap();
+        }
+        let budget = Budget::new();
+        let place = find(&source, b"", "", &budget).unwrap().unwrap();
+        let list = |left| place.list_within("", &budget, left);
+        assert_eq!(list(2 * ITEM + 3).unwrap().unwrap().len(), 2);
+        assert!(matches!(list(2 * ITEM + 2), Err(Stop::Limit(_))));
     }
 
     /// Every name in every link counts, and the parents that `..` opens again.
