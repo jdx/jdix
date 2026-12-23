@@ -56,6 +56,8 @@ pub struct Config {
     /// Target free bytes for a `min-free` collection (`0` frees up to
     /// `min-free`). Mirrors `nix.conf` `max-free`.
     pub max_free: u64,
+    /// Supply Mesa to the programs that `run`, `x` and `dev` start.
+    pub gpu: bool,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -85,6 +87,7 @@ impl Default for Config {
             gc_interval_hours: 24,
             min_free: 0,
             max_free: 0,
+            gpu: false,
             ignored: BTreeSet::new(),
         }
     }

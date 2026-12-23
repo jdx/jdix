@@ -14,6 +14,7 @@ mod eval;
 mod flake;
 mod gc;
 mod go_proxy;
+mod gpu;
 mod hold;
 mod mcp;
 mod native;
@@ -414,8 +415,8 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
     let trailing = split.trailing;
     match cli.command {
         Command::Build(cmd) => build::build(&ctx, cmd),
-        Command::Run(cmd) => shell::run(&ctx, cmd, trailing),
-        Command::Shell(cmd) => shell::shell(&ctx, cmd, trailing),
+        Command::Run(cmd) => shell::run(&ctx, cmd, trailing, false),
+        Command::Shell(cmd) => shell::shell(&ctx, cmd, trailing, false),
         Command::Develop(cmd) => shell::develop(&ctx, cmd, trailing),
         Command::PrintDevEnv(cmd) => shell::print_dev_env(&ctx, cmd),
         Command::Eval(cmd) => eval::eval(&ctx, cmd),

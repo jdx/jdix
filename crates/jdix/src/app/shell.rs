@@ -3,8 +3,9 @@ use super::args::{Develop, PrintDevEnv, Run, Shell};
 use super::flakeref::Installable;
 use super::realise::Purpose;
 use super::realise::select_outputs;
-use super::{Context, Error, Result, devenv, store};
+use super::{Context, Error, Result, devenv, gpu, store};
 use jdix_nix_build::{AppProgram, Installable as Select};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -32,7 +33,16 @@ fn exec(mut command: Command, shown: &OsStr) -> Result<()> {
     )))
 }
 
-pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>) -> Result<()> {
+/// Set the drivers' variables for a program that inherits this environment.
+fn supply(command: &mut Command, drivers: &gpu::Drivers) {
+    command.envs(drivers.variables.iter().map(|(name, value)| (name, value)));
+    let current = std::env::var_os(gpu::LIBRARIES);
+    if let Some(path) = drivers.library_path(current.as_deref()) {
+        command.env(gpu::LIBRARIES, path);
+    }
+}
+
+pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>, gpu: bool) -> Result<()> {
     let session = ctx.session()?;
     let text = cmd.installable.unwrap_or_else(|| ".".into());
     let mut args: Vec<OsString> = cmd.args.into_iter().map(OsString::from).collect();
@@ -53,10 +63,17 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>) -> Result<(
     drop(fetches);
     let mut command = Command::new(&realised.path);
     command.args(&args);
+    if gpu {
+        let nixpkgs = || gpu::nixpkgs(&flake, &evaluation.flake);
+        supply(
+            &mut command,
+            &gpu::drivers(ctx, nixpkgs, |name| std::env::var_os(name))?,
+        );
+    }
     exec(command, realised.path.as_os_str())
 }
 
-pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Result<()> {
+pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bool) -> Result<()> {
     let session = ctx.session()?;
     let texts = if cmd.installables.is_empty() {
         vec![".".to_owned()]
@@ -64,6 +81,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
         cmd.installables
     };
     let mut bins: Vec<PathBuf> = Vec::new();
+    let mut evaluations = Vec::new();
     for text in &texts {
         match session.installable(text)? {
             Installable::Flake {
@@ -78,6 +96,9 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
                     let r =
                         session.realise_evaluation(&evaluation, Purpose::Build(&name), &fetches)?;
                     bins.push(r.path.join("bin"));
+                }
+                if gpu {
+                    evaluations.push((flake, evaluation));
                 }
             }
             Installable::StorePath(path) => {
@@ -100,6 +121,13 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
     };
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).env("PATH", path);
+    if gpu {
+        let nixpkgs = || gpu::choose(ctx, &evaluations);
+        supply(
+            &mut command,
+            &gpu::drivers(ctx, nixpkgs, |name| std::env::var_os(name))?,
+        );
+    }
     exec(command, &argv[0])
 }
 
@@ -112,6 +140,7 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
         keep: cmd.keep,
         profile: cmd.profile,
         data_only: false,
+        gpu: false,
     };
     self::enter(ctx, enter, trailing)
 }
@@ -145,6 +174,8 @@ pub struct Enter {
     /// Without an approved hook to run, leave out the variables that carry
     /// code and that the user has not allowed for the project.
     pub data_only: bool,
+    /// Supply Mesa, as `--gpu` asks.
+    pub gpu: bool,
 }
 
 /// Capture a dev shell's environment and run `argv` in it, or an
@@ -164,6 +195,18 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         data_only(ctx, &mut captured)?;
     }
     let cwd = std::env::current_dir()?;
+    let drivers = if enter.gpu {
+        let shell: BTreeMap<String, String> = captured.exported(&cwd).into_iter().collect();
+        let nixpkgs = || gpu::of_installable(&session, enter.installable.as_deref().unwrap_or("."));
+        gpu::drivers(ctx, nixpkgs, |name| {
+            shell
+                .get(name)
+                .map(OsString::from)
+                .or_else(|| std::env::var_os(name))
+        })?
+    } else {
+        gpu::Drivers::default()
+    };
     let script = captured.script_with(&cwd, hook);
     let gcroot = captured.dir(&session.root).display().to_string();
     let prompt = prompt(ctx, &session.applied.borrow());
@@ -188,7 +231,8 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         devenv::quote(&rcfile.path().display().to_string())
     );
     std::io::Write::write_all(&mut rcfile, remove.as_bytes())?;
-    let body = rc_body(&gcroot, &script, &prompt, tail.as_deref());
+    let last = format!("{}{prompt}", append_libraries(&drivers));
+    let body = rc_body(&gcroot, &script, &last, tail.as_deref());
     std::io::Write::write_all(&mut rcfile, &body)?;
     let (_, rcfile) = rcfile.keep().map_err(|e| Error::from(e.error))?;
     let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
@@ -201,6 +245,11 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
             .collect();
         command.env_clear().envs(kept);
     }
+    // Exported here, so that Bash exports what the file assigns.
+    command.envs(drivers.variables.iter().map(|(name, value)| (name, value)));
+    if drivers.libraries.is_some() && std::env::var_os(gpu::LIBRARIES).is_none() {
+        command.env(gpu::LIBRARIES, "");
+    }
     if tail.is_some() {
         command.args(["--noprofile", "--norc"]).arg(&rcfile);
     } else {
@@ -210,6 +259,18 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     // Bash never started, so nothing else removes the file.
     let _ = std::fs::remove_file(&rcfile);
     failed
+}
+
+/// The line of the rc file that puts the drivers' libraries after whatever the
+/// dev shell and its hook made of `LD_LIBRARY_PATH`. An assignment, so nothing
+/// they define can replace it.
+fn append_libraries(drivers: &gpu::Drivers) -> String {
+    let Some(dir) = &drivers.libraries else {
+        return String::new();
+    };
+    let name = gpu::LIBRARIES;
+    let dir = devenv::quote(&dir.display().to_string());
+    format!("{name}=\"${{{name}:+${name}:}}\"{dir}\n")
 }
 
 /// [super::trust::data_only], with a warning for each variable left out.

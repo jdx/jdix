@@ -1,0 +1,283 @@
+//! `--gpu` end to end, with a Mesa of a few empty files. No test needs a GPU.
+use super::support::*;
+use super::{keep_capture, keep_dev_shell};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const NAMES: [&str; 4] = [
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "GBM_BACKENDS_PATH",
+    "VK_ADD_DRIVER_FILES",
+    "LD_LIBRARY_PATH",
+];
+
+/// NixOS has its own drivers, so jdix supplies none.
+fn has_drivers() -> bool {
+    Path::new("/run/opengl-driver").exists()
+}
+
+fn mesa_tree() -> Node {
+    let file = || Node::File(b"{}".to_vec(), false);
+    let dir = |name, node| Node::Dir(vec![(name, node)]);
+    Node::Dir(vec![
+        (
+            "lib",
+            Node::Dir(vec![
+                ("gbm", dir("dri_gbm.so", file())),
+                ("libGLX_mesa.so.0", file()),
+                ("libgallium-1.so", file()),
+            ]),
+        ),
+        (
+            "share",
+            Node::Dir(vec![
+                ("glvnd", dir("egl_vendor.d", dir("50_mesa.json", file()))),
+                ("vulkan", dir("icd.d", dir("test_icd.json", file()))),
+            ]),
+        ),
+    ])
+}
+
+/// A flake in the place of nixpkgs: its `hello` prints its environment.
+fn pkgs() -> Fixture {
+    let fx = Fixture::new();
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("    in {", "      mesa = mk \"mesa-@PAD@\" { };\n    in {")
+        .replace("@PAD@", &"padded-".repeat(12))
+        .replace("inherit hello fail;", "inherit hello fail mesa;");
+    fs::write(&path, text).unwrap();
+    let env = Node::File(b"#!/bin/sh\nexec /usr/bin/env\n".to_vec(), true);
+    let tree = Node::Dir(vec![("bin", Node::Dir(vec![("hello", env)]))]);
+    fx.publish("hello", &tree, &fx.trusted);
+    fx
+}
+
+fn with_mesa() -> Fixture {
+    let fx = pkgs();
+    fx.publish("mesa", &mesa_tree(), &fx.trusted);
+    fx
+}
+
+/// Make `dir` a Git repository with its flake committed.
+fn commit(dir: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "Test"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "flake.nix"],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let status = Command::new("git").current_dir(dir).args(args).status();
+        assert!(status.unwrap().success(), "git {args:?} failed");
+    }
+}
+
+/// A project whose locked `nixpkgs` is the flake of `fx`.
+fn project(fx: &Fixture) -> PathBuf {
+    commit(&fx.flake);
+    let dir = fx.base.join("project");
+    fs::create_dir(&dir).unwrap();
+    let system = system();
+    let text = format!(
+        "{{\n  inputs.nixpkgs.url = \"git+file://{}\";\n  outputs = {{ self, nixpkgs }}: {{\n    \
+         packages.{system}.default = nixpkgs.packages.{system}.hello;\n    apps.{system}.default = nixpkgs.apps.{system}.hello;\n  }};\n}}\n",
+        fx.flake.display()
+    );
+    fs::write(dir.join("flake.nix"), text).unwrap();
+    assert_success(&jdix(fx, &dir, &["lock"]).output().unwrap());
+    dir
+}
+
+fn jdix(fx: &Fixture, dir: &Path, args: &[&str]) -> Command {
+    let mut command = fx.jdix();
+    command.current_dir(dir).args(args);
+    command
+}
+
+/// The values of [NAMES] in the output of `env`.
+#[track_caller]
+fn values(out: &Output) -> [Option<String>; 4] {
+    assert_success(out);
+    let text = stdout(out);
+    NAMES.map(|name| {
+        let mut lines = text.lines().filter_map(|line| line.split_once('='));
+        lines
+            .find(|(found, _)| *found == name)
+            .map(|(_, value)| value.to_owned())
+    })
+}
+
+/// Check that `values` lead to a Mesa under the root, before anything else.
+#[track_caller]
+fn assert_mesa(fx: &Fixture, values: &[Option<String>; 4]) {
+    let [egl, gbm, vulkan, libraries] = values.each_ref().map(|v| v.as_deref().unwrap());
+    let root = fx.canonical_root();
+    for (value, file) in [
+        (egl, "share/glvnd/egl_vendor.d/50_mesa.json"),
+        (gbm, "lib/gbm"),
+        (vulkan, "share/vulkan/icd.d/test_icd.json"),
+    ] {
+        let first = Path::new(value.split(':').next().unwrap());
+        assert!(first.starts_with(&root) && first.ends_with(file), "{value}");
+        assert!(first.exists(), "{value}");
+    }
+    let glx = Path::new(libraries.rsplit(':').next().unwrap());
+    assert_eq!(fs::read_dir(glx).unwrap().count(), 1);
+    assert!(glx.join("libGLX_mesa.so.0").exists());
+}
+
+#[test]
+fn programs_get_the_mesa_of_their_nixpkgs_on_request() {
+    if has_drivers() {
+        return;
+    }
+    let fx = with_mesa();
+    let dir = project(&fx);
+    let none = [None, None, None, None];
+    let run = |args: &[&str]| jdix(&fx, &dir, args).output().unwrap();
+    assert_eq!(values(&run(&["run"])), none);
+    assert_eq!(values(&run(&["x", ".", "--", "hello"])), none);
+
+    assert_mesa(&fx, &values(&run(&["run", "--gpu"])));
+    assert_mesa(&fx, &values(&run(&["x", "--gpu", ".", "--", "hello"])));
+    // Everything is kept, so the network is no longer needed.
+    assert_mesa(&fx, &values(&run(&["--offline", "run", "--gpu"])));
+
+    // The user can ask for it once and for all.
+    let mut command = jdix(&fx, &dir, &["run"]);
+    assert_mesa(
+        &fx,
+        &values(&command.env("JDIX_GPU", "true").output().unwrap()),
+    );
+    fs::create_dir_all(fx.config.join("jdix")).unwrap();
+    fs::write(fx.config.join("jdix/config.toml"), "gpu = true\n").unwrap();
+    assert_mesa(&fx, &values(&run(&["run"])));
+    // The shim behaves as Nix does.
+    let shim = fx.shim().current_dir(&dir).arg("run").output().unwrap();
+    assert_eq!(values(&shim), none);
+}
+
+#[test]
+fn values_the_user_set_are_kept() {
+    if has_drivers() {
+        return;
+    }
+    let fx = with_mesa();
+    let out = fx
+        .jdix()
+        .args(["run", "--gpu", ".#hello"])
+        .env("GBM_BACKENDS_PATH", "/mine")
+        .env("LD_LIBRARY_PATH", "/a:/b")
+        .output()
+        .unwrap();
+    let [_, gbm, _, libraries] = values(&out);
+    assert_eq!(gbm.as_deref(), Some("/mine"));
+    assert!(libraries.unwrap().starts_with("/a:/b:/"));
+    assert!(
+        stderr(&out).contains("--gpu leaves GBM_BACKENDS_PATH as it is"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// A project chooses its nixpkgs, and so what a Mesa from there contains.
+#[test]
+fn a_project_cannot_ask_for_mesa() {
+    let fx = with_mesa();
+    let dir = project(&fx);
+    fs::write(dir.join("jdix.toml"), "gpu = true\n").unwrap();
+    let out = jdix(&fx, &dir, &["run"]).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("gpu"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_program_does_not_start_without_the_mesa_it_asked_for() {
+    if has_drivers() {
+        return;
+    }
+    let refused = |out: Output, message: &str| {
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains(message), "{}", stderr(&out));
+    };
+    // Mesa is in no cache. It is not built instead.
+    let fx = pkgs();
+    let dir = project(&fx);
+    refused(
+        jdix(&fx, &dir, &["run", "--gpu"]).output().unwrap(),
+        "refusing to build",
+    );
+
+    // An override replaces the nixpkgs that Mesa comes from.
+    let fx = with_mesa();
+    let dir = project(&fx);
+    let other = fx.base.join("other");
+    fs::create_dir(&other).unwrap();
+    let text = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    let text = text.replace("inherit hello fail mesa;", "inherit hello fail;");
+    fs::write(other.join("flake.nix"), text).unwrap();
+    commit(&other);
+    let other = format!("git+file://{}", other.display());
+    let args = ["run", "--gpu", "--override-input", "nixpkgs", &other];
+    refused(
+        jdix(&fx, &dir, &args).output().unwrap(),
+        "--gpu could not get Mesa from the program's nixpkgs",
+    );
+
+    // A flake that has neither an input `nixpkgs` nor a `mesa`.
+    let fx = Fixture::cached();
+    refused(
+        fx.jdix()
+            .args(["run", "--gpu", ".#hello"])
+            .output()
+            .unwrap(),
+        "--gpu could not get Mesa",
+    );
+}
+
+#[test]
+fn a_dev_shell_keeps_its_own_values_before_mesa() {
+    if has_drivers() {
+        return;
+    }
+    let fx = with_mesa();
+    keep_dev_shell(&fx, None);
+    let env = ["--", "/usr/bin/env"];
+    let dev = |args: &[&str]| fx.jdix().args([args, &env].concat()).output().unwrap();
+    let [egl, gbm, vulkan, _] = values(&dev(&["dev"]));
+    assert_eq!([egl, gbm, vulkan], [None, None, None]);
+    assert_mesa(&fx, &values(&dev(&["dev", "--gpu"])));
+    assert_mesa(&fx, &values(&dev(&["x", "--gpu"])));
+
+    let drv = fx.eval_raw(&format!(".#devShells.{}.default.drvPath", system()));
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    let variables = serde_json::json!({
+        "LD_LIBRARY_PATH": exported("/s/lib"),
+        "GBM_BACKENDS_PATH": exported("/s/gbm"),
+    });
+    keep_capture(&fx, &drv, variables);
+    let out = dev(&["dev", "--gpu"]);
+    let [_, gbm, _, libraries] = values(&out);
+    assert_eq!(gbm.as_deref(), Some("/s/gbm"));
+    let libraries = libraries.unwrap();
+    assert!(libraries.starts_with("/s/lib:/"), "{libraries}");
+    assert!(stderr(&out).contains("--gpu leaves GBM_BACKENDS_PATH as it is"));
+
+    // What other tools apply on their own never has them.
+    let out = fx
+        .jdix()
+        .args(["env", "--json"])
+        .env("JDIX_GPU", "true")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    for name in ["__EGL_VENDOR_LIBRARY_FILENAMES", "VK_ADD_DRIVER_FILES"] {
+        assert!(!stdout(&out).contains(name));
+    }
+}

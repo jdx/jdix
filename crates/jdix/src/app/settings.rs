@@ -212,6 +212,12 @@ pub struct Settings {
         source("nix-conf", "max-free")
     )]
     pub max_free: u64,
+
+    /// Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.
+    ///
+    /// Linux only; ignored elsewhere. Global/operator only.
+    #[usage(scope = "global", default = false, env = "JDIX_GPU")]
+    pub gpu: bool,
 }
 
 impl Default for Settings {
@@ -620,6 +626,7 @@ fn resolve_native_with_excluded(
         gc_interval_hours: settings.gc_interval_hours,
         min_free: settings.min_free,
         max_free: settings.max_free,
+        gpu: settings.gpu,
         ..Config::default()
     };
 

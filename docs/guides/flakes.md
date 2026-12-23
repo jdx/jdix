@@ -59,6 +59,31 @@ jdix run nixpkgs#jq -- '.version' package.json
 
 Everything after `--` is forwarded verbatim to the command or application.
 
+## OpenGL and Vulkan programs on Linux
+
+Outside NixOS, graphical programs from nixpkgs find no GPU driver, even if your system has one. They fail with messages such as `eglInitialize failed`, `couldn't find RGB GLX visual or fbconfig` or `ERROR_INCOMPATIBLE_DRIVER`. Add `--gpu` to give them Mesa:
+
+```sh
+jdix run --gpu nixpkgs#alacritty
+jdix x --gpu nixpkgs#vulkan-tools -- vulkaninfo --summary
+jdix dev --gpu
+```
+
+`jdix` takes Mesa from the same nixpkgs as the program: the flake's locked `nixpkgs` input, or the flake itself for `nixpkgs#...`. The first use downloads about 250 MB from your binary caches. Mesa is never built locally. If it cannot be had, the program does not start.
+
+To turn it on for every `run`, `x` and `dev`, use your own configuration. A project's `jdix.toml` cannot set it.
+
+```sh
+jdix config set gpu true --global
+```
+
+- **NVIDIA:** Mesa supports AMD and Intel GPUs, and NVIDIA GPUs with the open `nouveau` driver. It does not support NVIDIA's own driver. `jdix` warns when that driver is loaded, and programs use another GPU or render in software.
+- **Programs started by the command** inherit the settings, including your system's own programs in a `jdix dev --gpu` shell. They fall back to your system's drivers if they cannot load this Mesa. The exception is OpenGL through GLX on a system with an older glibc than nixpkgs and no `libGLX_indirect.so.0`, where it can fail.
+- **Variables you or the dev shell already set**, such as `GBM_BACKENDS_PATH`, stay as they are, with a warning.
+- **Not covered:** video decoding (VA-API and VDPAU), OpenCL and CUDA.
+
+`jdix env`, `mise` activation and the `nix` shim never change these variables. On NixOS, or with drivers in `/run/opengl-driver`, `--gpu` does nothing.
+
 ## Inspecting and managing `flake.lock`
 
 `jdix` flattens Nix's nested `flake` subcommands into clean top-level commands and never mutates `flake.lock` silently during `build`, `run`, `x`, or `dev`:

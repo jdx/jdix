@@ -1,6 +1,6 @@
 //! `jdix doctor`: what jdix needs from this machine, one line per check.
 //! Fails when a check that every build depends on fails.
-use super::{Context, Error, Result, dirs, update_check};
+use super::{Context, Error, Result, dirs, gpu, update_check};
 use console::Style;
 use jdix_nix_build::{SandboxCheck, check_sandbox};
 use jdix_ui::Situation;
@@ -132,6 +132,20 @@ pub fn collect(ctx: &Context) -> DoctorReport {
         ),
     }
 
+    let host = Path::new("/");
+    if cfg!(target_os = "linux") {
+        let detail = if !gpu::present(host) {
+            "no GPU found"
+        } else if gpu::provided(host) {
+            "nixpkgs programs use /run/opengl-driver"
+        } else if gpu::nvidia(host) {
+            "nixpkgs programs cannot use NVIDIA's own driver; 'jdix run --gpu' supplies Mesa for other GPUs"
+        } else {
+            "nixpkgs programs need Mesa for OpenGL and Vulkan; supply it with 'jdix run --gpu'"
+        };
+        push(Status::Ok, "gpu drivers", detail.into());
+    }
+
     let healthy = checks.iter().all(|c| c.status != Status::Fail);
     DoctorReport { healthy, checks }
 }
@@ -228,9 +242,11 @@ mod tests {
             config: Config::default(),
         };
         let report = collect(&ctx);
-        assert_eq!(report.checks.len(), 5);
+        // Linux has one more, for GPU drivers.
+        let count = 5 + usize::from(cfg!(target_os = "linux"));
+        assert_eq!(report.checks.len(), count);
         let value = serde_json::to_value(&report).unwrap();
         assert!(value["healthy"].is_boolean());
-        assert_eq!(value["checks"].as_array().unwrap().len(), 5);
+        assert_eq!(value["checks"].as_array().unwrap().len(), count);
     }
 }

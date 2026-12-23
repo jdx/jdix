@@ -50,6 +50,9 @@ warn-dirty = true
 # gc-interval-hours = 24
 # min-free = 0
 # max-free = 0
+
+# Supply Mesa to the programs `run`, `x` and `dev` start on Linux (also global-only)
+# gpu = true
 ```
 
 ### Settings reference
@@ -97,6 +100,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_GC_INTERVAL_HOURS` | Minimum hours between routine auto-GC checks (default `24`) |
 | `JDIX_MIN_FREE` | Minimum free bytes on the store filesystem before auto-GC evicts oldest unrooted prefixes (`0` disables) |
 | `JDIX_MAX_FREE` | Target free bytes when `min-free` triggers auto-GC (`0` frees up to `min-free`) |
+| `JDIX_GPU` | Set to `true` to supply Mesa to `run`, `x` and `dev`, like [`--gpu`](/guides/flakes#opengl-and-vulkan-programs-on-linux) |
 | `JDIX_OFFLINE` | Set to `1` or `true` to enforce offline mode across all commands |
 | `JDIX_SYSTEM` | Default Nix system triple to evaluate for |
 | `JDIX_CONNECT_TIMEOUT` | Connection timeout in seconds for binary cache and source fetches |
