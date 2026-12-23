@@ -26,11 +26,11 @@ const MAX_LINES: usize = 4 << 20;
 const MAX_STEPS: u64 = 1 << 30;
 
 /// What is left of [MAX_STEPS].
-struct Steps(u64);
+pub(super) struct Steps(pub(super) u64);
 
 impl Steps {
     /// Count work before it is done.
-    fn take(&mut self, steps: usize) -> io::Result<()> {
+    pub(super) fn take(&mut self, steps: usize) -> io::Result<()> {
         self.0 = self.0.checked_sub(steps as u64).ok_or_else(|| {
             let reason = "fetched patch has too many long paths for its filters and prefix";
             io::Error::new(io::ErrorKind::Unsupported, reason)
@@ -1131,7 +1131,7 @@ fn any_matches(globs: &[Glob], text: &[u8], steps: &mut Steps) -> io::Result<boo
 /// including `/`), `?` (matching any single byte), `[...]` / `[!...]` /
 /// `[^...]` bracket expressions (including ranges, POSIX C-locale character
 /// classes like `[:digit:]`, and literal leading `]`), and `\` escapes.
-struct Glob {
+pub(super) struct Glob {
     atoms: Vec<Atom>,
     /// The different sets of bytes that the bracket expressions stand for.
     sets: Vec<ByteSet>,
@@ -1177,7 +1177,7 @@ impl ByteSet {
 }
 
 impl Glob {
-    fn new(pattern: &[u8]) -> Self {
+    pub(super) fn new(pattern: &[u8]) -> Self {
         let mut brackets = Brackets::new(pattern);
         let mut glob = Self {
             atoms: Vec::new(),
@@ -1222,8 +1222,12 @@ impl Glob {
         glob
     }
 
+    pub(super) fn is_supported(&self) -> bool {
+        self.supported
+    }
+
     /// Whether it matches all of `text`. Each comparison takes one of `steps`.
-    fn matches(&self, text: &[u8], steps: &mut Steps) -> io::Result<bool> {
+    pub(super) fn matches(&self, text: &[u8], steps: &mut Steps) -> io::Result<bool> {
         let atoms = self.atoms.as_slice();
         let (mut pi, mut ti) = (0, 0);
         let mut star: Option<(usize, usize)> = None;

@@ -16,6 +16,7 @@
 //! `outputHash`. Only pnpm 9, 10, 11 up to 11.27 and 12.9 are known.
 
 mod index_db;
+mod packlist;
 mod workspace;
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_lock, write_file};
@@ -291,6 +292,10 @@ pub(super) struct PnpmDeps {
     /// Whether this pnpm knows `workspace:../path` when it looks for the projects
     /// that one depends on.
     workspace_paths: bool,
+    /// Whether it takes a package from the `path` in a Git repository's archive.
+    git_paths: bool,
+    /// Whether its index of such an archive tells if the package has to be built.
+    git_builds: bool,
 }
 
 /// Recognize nixpkgs' `fetchPnpmDeps`, with or without structured attributes: a
@@ -543,6 +548,8 @@ fn parse(
             whole: before(version, [9, 5, 0]),
             workspace_settings: pnpm != Pnpm::V9 && !before(version, [10, 6, 0]),
             workspace_paths: pnpm.has_database() && !before(version, [11, 19, 0]),
+            git_paths: pnpm.has_database() && !before(version, [11, 7, 0]),
+            git_builds: pnpm.has_database() && !before(version, [11, 25, 0]),
         })),
         fallback: false,
     })
@@ -826,6 +833,9 @@ struct Package {
     integrity: Integrity,
     /// Whether the lockfile spells that as one hash and nothing else.
     plain: bool,
+    /// The directory of the package in the archive of a Git repository, or
+    /// nothing for its root. pnpm packs the package again.
+    repacked: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1076,8 +1086,52 @@ fn tarball_url(id: &str) -> Option<&str> {
     supported.then_some(url)
 }
 
+/// The URL in the `id` of a package from the archive of a repository on GitHub,
+/// with its directory there, and that directory without a slash before it.
+fn git_package<'i>(id: &'i str, package: &Yaml) -> Result<Option<(&'i str, String)>, LockError> {
+    let field = |key: &str| package.get("resolution")?.get(key)?.text();
+    if field("gitHosted") != Some("true") {
+        return Ok(None);
+    }
+    let from = id
+        .split_once("@https://codeload.github.com/")
+        .and_then(|(name, _)| {
+            let from = &id[name.len() + 1..];
+            let url = field("tarball")?;
+            let dir = field("path").unwrap_or_default();
+            let is_dir = |part: &str| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@+".contains(&byte))
+            };
+            let path = dir.strip_prefix('/').unwrap_or(dir);
+            let known = is_package_name(name)
+                && !url.contains('\'')
+                && match dir {
+                    "" => from == url,
+                    _ => {
+                        from.strip_prefix(url) == Some(&format!("#path:{dir}"))
+                            && path.split('/').all(is_dir)
+                    }
+                };
+            known.then(|| (from, path.to_owned()))
+        });
+    match from {
+        Some(from) => Ok(Some(from)),
+        None => Err(UnsupportedLock(format!(
+            "has a Git dependency {}",
+            redact::named(id)
+        ))),
+    }
+}
+
 fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
-    let from_url = tarball_url(id);
+    let git = git_package(id, package)?;
+    let from_url = git
+        .as_ref()
+        .map(|(from, _)| *from)
+        .or_else(|| tarball_url(id));
     let (name, version) = id
         .rsplit_once('@')
         .filter(|(name, version)| {
@@ -1096,10 +1150,10 @@ fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
         })?;
     let resolution = section(package, "resolution")?
         .ok_or_else(|| BadLock(format!("{}: no resolution", redact::named(id))))?;
-    if let Some(key) = resolution
-        .keys()
-        .find(|key| !matches!(key.as_str(), "integrity" | "tarball"))
-    {
+    if let Some(key) = resolution.keys().find(|key| {
+        !matches!(key.as_str(), "integrity" | "tarball")
+            && !(git.is_some() && matches!(key.as_str(), "gitHosted" | "path"))
+    }) {
         return Err(UnsupportedLock(format!(
             "has a resolution of {} with {key}",
             redact::named(id)
@@ -1132,14 +1186,14 @@ fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
             redact::url(&url)
         )));
     }
-    if is_git_host(&url) {
+    if git.is_none() && is_git_host(&url) {
         return Err(UnsupportedLock(format!(
             "has the tarball of a Git host for {}: {}",
             redact::named(id),
             redact::url(&url)
         )));
     }
-    if from_url.is_some_and(|from| from != url) {
+    if git.is_none() && from_url.is_some_and(|from| from != url) {
         return Err(UnsupportedLock(format!(
             "has another URL for {}: {}",
             redact::named(id),
@@ -1151,6 +1205,7 @@ fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
         url,
         plain: integrity.sri() == text,
         integrity,
+        repacked: git.map(|(_, path)| path),
     })
 }
 
@@ -1326,6 +1381,17 @@ pub(super) fn realize(
         ));
     }
 
+    let in_directory =
+        |package: &&Package| package.repacked.as_ref().is_some_and(|p| !p.is_empty());
+    if !deps.git_paths
+        && let Some(package) = packages.iter().find(in_directory)
+    {
+        return Err(unsupported(format!(
+            "with {} is unsupported before pnpm 11.7",
+            package.id
+        )));
+    }
+
     fs::create_dir(out_path)?;
     // Beside the output, so files can be moved into it. The caller removes both
     // on failure.
@@ -1336,6 +1402,7 @@ pub(super) fn realize(
         _ => scratch.join("store"),
     };
     let mut store = Store::create(&root, &scratch, deps.pnpm, deps.tar_names)?;
+    store.git_builds = deps.git_builds;
     let mut downloaded = 0;
     let mut unpacked = 0;
     for package in &packages {
@@ -1714,6 +1781,8 @@ struct Store<'a> {
     /// The directory of the store's own version.
     root: PathBuf,
     scratch: &'a Path,
+    /// [PnpmDeps::git_builds].
+    git_builds: bool,
     /// How many more files packages may have.
     files_left: usize,
     /// The database that has the indexes since pnpm 11.
@@ -1763,6 +1832,7 @@ impl<'a> Store<'a> {
             tar_names,
             root,
             scratch,
+            git_builds: true,
             files_left: MAX_ALL_FILES,
             index_db: match pnpm.has_database() {
                 true => Some(IndexDb::create(scratch.join("index"), pnpm)?),
@@ -1861,20 +1931,15 @@ impl<'a> Store<'a> {
         }
         let mut files = Vec::with_capacity(entries.len() + 1);
         let mut manifest = None;
-        let mut has_script = false;
-        let mut builds_gyp = true;
-        for (name, entry) in entries {
+        let mut json = Js::Undefined;
+        for &(name, entry) in &entries {
             tar.seek(SeekFrom::Start(entry.offset))?;
             let digest = self.add_file((&mut *tar).take(entry.size), entry)?;
             files.push((name.clone(), IndexedFile::new(digest, entry)));
             if name == MANIFEST {
                 let text = package_json(tar, entry)?;
-                let json =
-                    Js::parse(&text).map_err(|err| invalid(format!("package.json: {err}")))?;
+                json = Js::parse(&text).map_err(|err| invalid(format!("package.json: {err}")))?;
                 manifest = Some(index_db::bundled_manifest(&json, self.pnpm)?);
-                has_script = index_db::has_install_script(&json);
-                builds_gyp =
-                    self.pnpm == Pnpm::V11 || json.get("gypfile") != Some(&Js::Bool(false));
             }
         }
         let manifest = match manifest {
@@ -1894,21 +1959,42 @@ impl<'a> Store<'a> {
         if self.pnpm == Pnpm::V12 {
             files.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
-        let requires_build = has_script
-            || has_hooks(
-                files
-                    .iter()
-                    .map(|(name, _)| name)
-                    .filter(|name| builds_gyp || *name != "binding.gyp"),
-            );
-        let index = index_db::package_index(self.pnpm, requires_build, &manifest, &files)?;
-        let row = IndexDb::row(&package.integrity.sri(), &package.id, &index);
-        if row.len() as u64 > limit {
-            return Err(invalid("exceeds the unpacked size limit"));
+        let mut written = 0;
+        let mut add = |key: [&str; 2], index: &[u8]| {
+            let row = IndexDb::row(key[0], key[1], index);
+            written += row.len() as u64;
+            if written > limit {
+                return Err(invalid("exceeds the unpacked size limit"));
+            }
+            let index_db = self.index_db.as_mut().expect("this pnpm has a database");
+            index_db.add(key[0], key[1], &row)
+        };
+        let pnpm = self.pnpm;
+        // pnpm 12 keeps the index of the tarball, and pnpm 11 deletes it.
+        if package.repacked.is_none() || pnpm == Pnpm::V12 {
+            let build = runs_scripts(pnpm, &json, &files);
+            let index = index_db::package_index(pnpm, build, None, &manifest, &files)?;
+            add([&package.integrity.sri(), &package.id], &index)?;
         }
-        let index_db = self.index_db.as_mut().expect("this pnpm has a database");
-        index_db.add(&package.integrity.sri(), &package.id, &row)?;
-        Ok(size + row.len() as u64)
+        if let Some(dir) = &package.repacked {
+            let mut read = |name: &str| {
+                let entry = entries.iter().find(|(known, _)| *known == name);
+                package_json(tar, entry.ok_or(io::ErrorKind::NotFound)?.1)
+            };
+            if let Some(index) = repacked_index(
+                pnpm,
+                self.git_builds,
+                dir,
+                &json,
+                &manifest,
+                &files,
+                &mut read,
+            )? {
+                // None of its scripts ran.
+                add([&package.id, "not-built"], &index)?;
+            }
+        }
+        Ok(size + written)
     }
 
     /// Write what depends on all packages.
@@ -1992,6 +2078,73 @@ fn has_hooks<'f>(mut files: impl Iterator<Item = &'f String>) -> bool {
     files.any(|name| {
         name == "binding.gyp" || name.starts_with(".hooks/") || name.starts_with(".hooks\\")
     })
+}
+
+/// Whether pnpm 11 or 12 finds something that runs when the package is installed.
+fn runs_scripts(pnpm: Pnpm, manifest: &Js, files: &[(String, IndexedFile)]) -> bool {
+    let builds_gyp = pnpm == Pnpm::V11 || manifest.get("gypfile") != Some(&Js::Bool(false));
+    let files = files.iter().map(|(name, _)| name);
+    index_db::has_install_script(manifest)
+        || has_hooks(files.filter(|name| builds_gyp || *name != "binding.gyp"))
+}
+
+/// The index of the package that pnpm makes of a directory of a repository, if it
+/// keeps that. `json` and `manifest` are for the root of the repository, `files`
+/// all files of it, and `read` gives the text of one.
+fn repacked_index(
+    pnpm: Pnpm,
+    git_builds: bool,
+    dir: &str,
+    json: &Js,
+    manifest: &Js,
+    files: &[(String, IndexedFile)],
+    read: &mut dyn FnMut(&str) -> io::Result<String>,
+) -> io::Result<Option<Vec<u8>>> {
+    let prefix = match dir {
+        "" => String::new(),
+        _ => format!("{dir}/"),
+    };
+    let all: BTreeMap<&str, &IndexedFile> = files
+        .iter()
+        .filter_map(|(name, file)| Some((name.strip_prefix(&prefix)?, file)))
+        .collect();
+    let names = all.keys().copied().collect();
+    let own;
+    let (json, manifest) = if dir.is_empty() {
+        (json, manifest)
+    } else {
+        if !all.contains_key(MANIFEST) {
+            return Err(invalid(format!("no package.json in {dir}")));
+        }
+        let text = read(&format!("{prefix}{MANIFEST}"))?;
+        let json = Js::parse(&text).map_err(|err| invalid(format!("package.json: {err}")))?;
+        own = (index_db::bundled_manifest(&json, pnpm)?, json);
+        (&own.1, &own.0)
+    };
+    let packed = packlist::packlist(pnpm, json, &names, |name| read(&format!("{prefix}{name}")))?;
+    let required = packlist::is_built(pnpm, json, &names);
+    let is_whole = dir.is_empty() && packed.len() == files.len();
+    if is_whole && required {
+        return Ok(None);
+    }
+    let is_last = is_whole && pnpm == Pnpm::V11;
+    let prepare = git_builds.then_some(index_db::Prepare { required, is_last });
+    if is_last {
+        let build = runs_scripts(pnpm, json, files);
+        return index_db::package_index(pnpm, build, prepare, manifest, files).map(Some);
+    }
+    let packed: Vec<_> = packed
+        .into_iter()
+        .map(|name| {
+            let file = all[name.as_str()].unpacked();
+            (name, file)
+        })
+        .collect();
+    let (build, manifest) = match pnpm {
+        Pnpm::V12 => (required, &Js::Undefined),
+        _ => (runs_scripts(pnpm, json, &packed), manifest),
+    };
+    index_db::package_index(pnpm, build, prepare, manifest, &packed).map(Some)
 }
 
 /// The text of a package's manifest in its tar archive.
@@ -2419,6 +2572,8 @@ mod tests {
             url: String::new(),
             integrity: Integrity::Sha512([0; 64]),
             plain: true,
+
+            repacked: None,
         };
         store.add(&package, &tarball, u64::MAX).unwrap();
         let index = fs::read_to_string(store.index_path(&package).unwrap()).unwrap();
@@ -2513,6 +2668,105 @@ mod tests {
         ] {
             assert_eq!(changed_directory(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn packs_a_directory_of_a_repository() {
+        let file = |mode| {
+            let entry = TarEntry {
+                offset: 0,
+                size: 1,
+                mode,
+                first: 0,
+            };
+            IndexedFile::new([0; 64], &entry)
+        };
+        let files: Vec<_> = [
+            ("a/.npmignore", 0o664),
+            ("a/b/x.js", 0o775),
+            ("a/package.json", 0o664),
+            ("a/y.log", 0o664),
+            ("package.json", 0o664),
+        ]
+        .map(|(name, mode)| (name.to_owned(), file(mode)))
+        .into();
+        let mut read = |name: &str| match name {
+            "a/.npmignore" => Ok("*.log".to_owned()),
+            "a/package.json" => {
+                Ok(r#"{"version":"1.0.0","name":"a","scripts":{"prepare":"x"}}"#.to_owned())
+            }
+            _ => Err(invalid(name.to_owned())),
+        };
+        for (pnpm, expected) in [
+            (Pnpm::V11, vec![("b/x.js", 0o755), ("package.json", 0o644)]),
+            (
+                Pnpm::V12,
+                vec![
+                    (".npmignore", 0o644),
+                    ("b/x.js", 0o755),
+                    ("package.json", 0o644),
+                ],
+            ),
+        ] {
+            let root = Js::Undefined;
+            let index = repacked_index(pnpm, true, "a", &root, &root, &files, &mut read).unwrap();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(name, mode)| (name.to_owned(), file(mode)))
+                .collect();
+            let prepare = index_db::Prepare {
+                required: true,
+                is_last: false,
+            };
+            let fields = [("version", "1.0.0"), ("name", "a")];
+            let fields = fields.map(|(key, value)| (key.to_owned(), Js::Text(value.into())));
+            let (build, manifest) = match pnpm {
+                Pnpm::V12 => (true, Js::Undefined),
+                _ => (false, Js::Object(fields.into())),
+            };
+            let expected =
+                index_db::package_index(pnpm, build, Some(prepare), &manifest, &expected).unwrap();
+            assert_eq!(index, Some(expected));
+            let error =
+                repacked_index(pnpm, true, "b", &root, &root, &files, &mut read).unwrap_err();
+            assert_eq!(error.to_string(), "no package.json in b");
+        }
+    }
+
+    #[test]
+    fn reads_the_directory_of_a_git_package() {
+        const URL: &str = "https://codeload.github.com/o/r/tar.gz/01";
+        let package = |id: &str, fields: &str| {
+            let sri = format!("sha1-{}=", "A".repeat(27));
+            let text = format!("resolution: {{gitHosted: true, integrity: {sri}, {fields}}}");
+            pinned_package(&format!("x@{id}"), &Yaml::parse(&text).unwrap())
+        };
+        let tarball = format!("tarball: {URL}");
+        assert_eq!(package(URL, &tarball).unwrap().repacked.unwrap(), "");
+        for path in ["/a/b", "a/b"] {
+            let id = format!("{URL}#path:{path}");
+            let package = package(&id, &format!("path: {path}, {tarball}")).unwrap();
+            assert_eq!((package.id, package.url), (id, URL.to_owned()));
+            assert_eq!(package.repacked.unwrap(), "a/b");
+        }
+        for (path, field) in [
+            ("/../a", "/../a"),
+            ("/a//b", "/a//b"),
+            ("/a", "/b"),
+            ("/", "/"),
+        ] {
+            let id = format!("{URL}#path:{path}");
+            assert!(package(&id, &format!("path: {field}, {tarball}")).is_err());
+        }
+        assert!(package(&format!("{URL}#path:/a"), &tarball).is_err());
+        assert!(
+            package(
+                "https://example.com/a.tgz",
+                "tarball: https://example.com/a.tgz"
+            )
+            .is_err()
+        );
+        assert!(package(URL, &format!("{tarball}, commit: a")).is_err());
     }
 
     #[test]
@@ -2693,6 +2947,8 @@ mod tests {
             url: String::new(),
             integrity: Integrity::Sha512([1; 64]),
             plain: true,
+
+            repacked: None,
         };
         // Enough for the files, but not for their index.
         let error = store
@@ -2741,6 +2997,8 @@ mod tests {
                 url: String::new(),
                 integrity: Integrity::Sha512([byte; 64]),
                 plain: true,
+
+                repacked: None,
             };
             store.add(&package, &tarball, MAX_UNPACKED)
         };
