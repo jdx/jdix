@@ -1,5 +1,5 @@
 use super::declarations::{Declaring, check_inputs, direct_urls};
-use super::{Error, Graph, Source, at_node, resolve_lock, wire};
+use super::{Error, Graph, Source, Unavailable, at_node, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,7 +80,7 @@ impl<'a> Prepared<'a> {
         if inputs.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(Error::SourceSet);
         }
-        let urls = direct_urls(&raw, &graph)?;
+        let urls = direct_urls(&raw, &graph, &Unavailable::new())?;
         let mut bundle = Bundle::new(root).map_err(Error::Flake)?;
         let mut trees = BTreeMap::from([(graph.root.clone(), ROOT_TREE)]);
         for (id, node) in &graph.nodes {
@@ -103,7 +103,7 @@ impl<'a> Prepared<'a> {
         check_declarations(
             &raw,
             &urls,
-            prepared.graph.nodes.len(),
+            &Unavailable::new(),
             RootTree::Git { submodules: false },
             overridden_inputs,
             |id| {
@@ -131,6 +131,11 @@ pub(crate) enum RootTree {
 /// Check each flake's declarations against a lock whose nodes are bound to
 /// archive trees. `trees` maps every lock label to its tree and the path
 /// of its `flake.nix` inside that tree.
+///
+/// An `unavailable` label has no tree. Its own declarations cannot be read,
+/// and they may override any input locked below it, so neither its edges nor
+/// those of the flakes locked only through it are compared. Evaluation must
+/// not use those flakes: [withheld] lists them.
 #[cfg(feature = "verified-sources")]
 pub(crate) fn check_archives(
     lock: &str,
@@ -138,21 +143,63 @@ pub(crate) fn check_archives(
     trees: &BTreeMap<String, (TreeId, String)>,
     tree: RootTree,
     overridden_inputs: &[String],
+    unavailable: &Unavailable,
 ) -> Result<Checked, Error> {
     let raw = wire::parse(lock)?;
-    let graph = resolve_lock(&raw)?;
-    let urls = direct_urls(&raw, &graph)?;
-    check_declarations(
-        &raw,
-        &urls,
-        graph.nodes.len(),
-        tree,
-        overridden_inputs,
-        |id| {
-            let (tree, path) = &trees[id];
-            bundle.load(*tree, path).map(|(_, expr)| expr)
-        },
-    )
+    let graph = super::resolve_available(&raw, unavailable)?;
+    let urls = direct_urls(&raw, &graph, unavailable)?;
+    check_declarations(&raw, &urls, unavailable, tree, overridden_inputs, |id| {
+        let (tree, path) = trees.get(id).ok_or(crate::Error::InvalidSourcePath)?;
+        bundle.load(*tree, path).map(|(_, expr)| expr)
+    })
+}
+
+/// The labels evaluation must not use, each with the reason: the
+/// `unavailable` ones, and every node locked below one, as no declaration
+/// that leads to it could be compared with the lock. A relative input inside a
+/// withheld flake has no source either. A label that is not in the lock is an
+/// error.
+#[cfg(feature = "verified-sources")]
+pub fn withheld(
+    lock: &str,
+    unavailable: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, Error> {
+    let raw = wire::parse(lock)?;
+    // A relative input is part of its parent's tree. An untrusted lock can
+    // name a parent that is not the flake it is locked below.
+    let mut inside: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for (label, node) in &raw.nodes {
+        if let Some(relative) = super::relative_path(&raw, label, node)? {
+            inside.entry(relative.parent).or_default().push(label);
+        }
+    }
+    let mut found = unavailable.clone();
+    for (top, reason) in unavailable {
+        // Each label with whether its source is part of the top's.
+        let mut pending = vec![(top, true)];
+        while let Some((label, part)) = pending.pop() {
+            let node = raw.nodes.get(label);
+            let node = node.ok_or_else(|| Error::MissingNode(label.clone()))?;
+            let parts = inside.get(label).into_iter().flatten().copied();
+            let locked = node.inputs.values().filter_map(|edge| match edge {
+                wire::Input::Direct(child) => Some(child),
+                wire::Input::Follows(_) => None,
+            });
+            // The parts come first, so that they get the closer reason.
+            for (child, part) in parts
+                .map(|child| (child, part))
+                .chain(locked.map(|child| (child, false)))
+            {
+                if !found.contains_key(child) {
+                    let how = if part { "part of" } else { "locked below" };
+                    let reason = format!("it is {how} {top:?}, which is unavailable: {reason}");
+                    found.insert(child.clone(), reason);
+                    pending.push((child, part));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// What the declarations of all flakes say beyond the lock.
@@ -245,7 +292,7 @@ fn check_overridden_paths(raw: &wire::Lock, overridden_inputs: &[String]) -> Res
 fn check_declarations<'e>(
     raw: &wire::Lock,
     urls: &BTreeMap<&str, String>,
-    nodes: usize,
+    unavailable: &Unavailable,
     tree: RootTree,
     overridden_inputs: &[String],
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
@@ -263,11 +310,11 @@ fn check_declarations<'e>(
     if !root_overridden.is_empty() {
         overridden_by_node.insert(raw.root.clone(), root_overridden);
     }
-    let mut pending = vec![(&raw.root, Vec::new(), Spelled::ROOT)];
+    let mut pending = vec![(&raw.root, Vec::new(), Spelled::ROOT, true)];
     let mut spellings = BTreeMap::new();
     let mut visited = 0;
     let mut ignored = BTreeSet::new();
-    while let Some((id, prefix, parent)) = pending.pop() {
+    while let Some((id, prefix, parent, checked)) = pending.pop() {
         visited += 1;
         let spelled = if id == &raw.root {
             parent
@@ -287,8 +334,17 @@ fn check_declarations<'e>(
         if !raw.nodes[id].flake {
             continue;
         }
-        let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
         let edges = &raw.nodes[id].inputs;
+        // Still visit every child, so that the reachability check holds.
+        if !checked || unavailable.contains_key(id) {
+            for edge in edges.values() {
+                if let wire::Input::Direct(child) = edge {
+                    pending.push((child, Vec::new(), spelled, false));
+                }
+            }
+            continue;
+        }
+        let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
         let checked = check_inputs(
             expr,
             raw,
@@ -337,11 +393,11 @@ fn check_declarations<'e>(
                             .insert(rest.to_owned());
                     }
                 }
-                pending.push((child, path, spelled));
+                pending.push((child, path, spelled, true));
             }
         }
     }
-    if visited != nodes {
+    if visited != raw.nodes.len() {
         return Err(Error::Unreachable);
     }
     #[cfg(not(feature = "verified-sources"))]

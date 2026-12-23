@@ -572,6 +572,31 @@ def lock_nar_hashes(project):
     })
 
 
+def missing_inputs(project, nars, unavailable):
+    """A line for each locked input whose verified archive is not in `nars`.
+    The tool's `fetch` succeeds without an input it cannot have, because
+    evaluation may not need it, and gives its reason in `unavailable`."""
+    try:
+        lock = json.loads((project / "flake.lock").read_text())
+    except FileNotFoundError:
+        return []  # Seeding reports that.
+    missing = []
+    for label, node in sorted(lock["nodes"].items()):
+        sri = node.get("locked", {}).get("narHash") if label != lock["root"] else None
+        if sri and not (nars / f"{hashlib.sha256(sri.encode()).hexdigest()}.nar").exists():
+            missing.append(f"{label}: {unavailable.get(label, 'never fetched')}")
+    return missing
+
+
+def unavailable_inputs(data, pid):
+    """The reasons that prepare.sh recorded for a project's inputs, by label."""
+    try:
+        report = json.loads((data / "fetch" / f"{pid}.json").read_text().splitlines()[-1])
+        return report.get("unavailable") or {}
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
 IFD_CACHE_LOCK = threading.Lock()
 # The directory Nix 2.36 writes build traces to in a file:// binary cache.
 TRACE = "build-trace-v2"
@@ -873,10 +898,16 @@ def recorded_project(data, results, binary, rows, system):
         row["started"] = time.time()
         row.pop("diff", None)
         row.pop("program_mismatch", None)
+        if recorded.get("verdict") == "not-ready":
+            # The native result replaces the recorded one, which has the reason
+            # only if nothing was evaluated then either.
+            native = recorded.get("native", {})
+            reason = native.get("error") if native.get("status") == "skipped" else None
+            row.setdefault("not_ready", reason or "not ready: no recorded reason")
         row["native"] = native_eval(data, binary, row["id"], row["kind"], row["name"], out, system, nix_root_hash)
         row["native_host"] = platform.system().lower() + "-" + platform.machine()
         if row["nix"].get("status") == "skipped":
-            row["verdict"] = "setup-error"
+            row["verdict"] = "not-ready" if recorded.get("verdict") == "not-ready" else "setup-error"
         else:
             row["verdict"] = verdict(row, out, row["kind"])
         updated.append(row)
@@ -887,6 +918,14 @@ def setup_error(pid, slug, kinds, error):
     return [{"project": slug, "id": pid, "kind": k, "name": "", "nix_attribute": None,
              "native": {"status": "error", "error": f"setup: {error}"}, "nix": {"status": "skipped"},
              "verdict": "setup-error"} for k in kinds]
+
+
+def not_ready(pid, slug, kinds, missing):
+    """Rows for a project that prepare.sh left without some archives. Nix gets
+    every locked input from there, so nothing was evaluated on either side."""
+    error = "not ready: missing input " + "; ".join(missing)
+    return [dict(row, native={"status": "skipped", "error": error}, verdict="not-ready", not_ready=error)
+            for row in setup_error(pid, slug, kinds, error)]
 
 
 def run_project(data, results, binary, nix, pid, slug, kinds, system):
@@ -915,6 +954,9 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
     def failed(error):
         return [dict(row, started=started) for row in setup_error(pid, slug, kinds, error)]
 
+    missing = missing_inputs(data / "git" / pid, data / "nars", unavailable_inputs(data, pid))
+    if missing:
+        return [dict(row, started=started) for row in not_ready(pid, slug, kinds, missing)]
     dirs = Dirs(data, pid, nix.ifd)
     # An IFD run's sidecars never sit behind an ordinary row, even when
     # `--results` names the ordinary directory.
@@ -1459,6 +1501,12 @@ def main():
                 print(f"{row['id']} {row['project']:36} {row['kind']:7} {row['verdict']}"
                       f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
                       file=sys.stderr, flush=True)
+    unready = {row["id"]: row.get("not_ready", "not ready: no recorded reason")
+               for row in produced.values() if row["verdict"] == "not-ready"}
+    for pid, error in sorted(unready.items()):
+        print(f"{pid} {error}", file=sys.stderr)
+    if unready:
+        print(f"{len(unready)} of {len(cohort)} projects were not ready and not compared", file=sys.stderr)
     if produced:
         publish_rows(results_file, produced)
 

@@ -283,3 +283,321 @@ fn a_git_conflict_is_refused_before_any_other_tree_is_downloaded() {
         assert!(cache.0.borrow().is_empty());
     }
 }
+
+type Reasons = std::collections::BTreeMap<String, String>;
+
+/// Substitute what can be had, then fetch the same way without a network.
+fn available(
+    lock: &str,
+    cache: &MemoryCache,
+    fetch: impl FnMut(&str) -> io::Result<Box<dyn io::Read>>,
+) -> Result<(Reasons, FetchedSources), BuildError> {
+    let missing =
+        FetchedSources::substitute_available(lock, digest(lock), cache, &client(), fetch)?;
+    let mut sources = FetchedSources::fetch_available(lock, digest(lock), cache, |_| {
+        Err::<io::Empty, _>(io::Error::other("offline"))
+    })?;
+    sources.explain(missing.clone());
+    Ok((missing.reasons, sources))
+}
+
+fn serve(remote: &Remote, key: &str) -> io::Result<Box<dyn io::Read>> {
+    let bytes = match key.starts_with("nar/") {
+        true => remote.file.clone(),
+        false => remote.info.clone().into_bytes(),
+    };
+    Ok(Box::new(io::Cursor::new(bytes)))
+}
+
+/// A cache whose signed size for `nar` is far over the limit.
+fn oversized(nar: &[u8], seed: [u8; 32]) -> Remote {
+    let mut remote = Remote::sized(nar, nar, seed, 2 << 30);
+    remote.info = remote
+        .info
+        .replace(&format!("FileSize: {}", 2u32 << 30), "FileSize: 9")
+        .replace("Compression: none", "Compression: xz")
+        .replace(".nar\n", ".nar.xz\n");
+    remote
+}
+
+/// Fails after the first bytes of a response.
+struct Cut(bool);
+
+impl io::Read for Cut {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if std::mem::replace(&mut self.0, true) {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        buf[0] = 0;
+        Ok(1)
+    }
+}
+
+#[test]
+fn a_store_path_that_cannot_be_had_leaves_the_others() {
+    let (nar, gone) = (tree(), expected_nar());
+    let remote = Remote::new(&nar, &nar, KEY);
+    let lost = Remote::new(&gone, &gone, KEY);
+    let huge = oversized(&gone, KEY);
+    let mut lock = lock(&nar);
+
+    lock["nodes"]["gone"] = self::lock(&gone)["nodes"]["src"].take();
+    lock["nodes"]["hg"] = json!({
+        "locked":{"type":"hg","url":"https://example.com/r","narHash":nar_hash(&nar)},
+        "original":{"type":"hg","url":"https://example.com/r"}
+    });
+    lock["nodes"]["root"]["inputs"] = json!({"nixpkgs":"src","gone":"gone","hg":"hg"});
+    let lock = lock.to_string();
+    let info = format!(
+        "{}.narinfo",
+        &store_path(&gone)["/nix/store/".len()..][..32]
+    );
+    let gone_nar = format!("nar/{}.nar", nix32(&Sha256::digest(&gone)));
+
+    type Answer<'a> = &'a dyn Fn(&str) -> io::Result<Box<dyn io::Read>>;
+    let cases: [(Answer<'_>, &str); 5] = [
+        (
+            &|_| Err(io::ErrorKind::NotFound.into()),
+            "locked store path is not in the binary cache",
+        ),
+        (&|_| Err(io::ErrorKind::TimedOut.into()), "timed out"),
+        (
+            &|key| match key.starts_with("nar/") {
+                true => Err(io::ErrorKind::NotFound.into()),
+                false => serve(&lost, key),
+            },
+            "entity not found",
+        ),
+        (
+            &|key| match key.starts_with("nar/") {
+                true => Ok(Box::new(Cut(false))),
+                false => serve(&lost, key),
+            },
+            "connection reset",
+        ),
+        (&|key| serve(&huge, key), "limit"),
+    ];
+    for (answer, expected) in cases {
+        let cache = MemoryCache::default();
+        let (reasons, sources) = available(&lock, &cache, |key| match key {
+            key if key == info || key == gone_nar => answer(key),
+            key => serve(&remote, key),
+        })
+        .unwrap();
+        assert_eq!(reasons.keys().collect::<Vec<_>>(), ["gone"]);
+        let reason = &sources.unavailable()["gone"];
+        assert!(reason.contains(expected), "{expected}: {reason}");
+        assert!(sources.unavailable()["hg"].contains("hg"));
+        // Only the cache that has too large a path sent something unusable.
+        let warnings = sources.warnings();
+        assert_eq!(warnings.contains_key("gone"), expected == "limit");
+        assert!(!warnings.contains_key("hg"));
+        assert_eq!(sources.labels().collect::<Vec<_>>(), ["src"]);
+        assert_eq!(
+            cache.0.borrow().keys().collect::<Vec<_>>(),
+            [&nar_hash(&nar)]
+        );
+        // The strict call still refuses the whole lock.
+        assert!(remote.substitute(&lock, &MemoryCache::default()).is_err());
+    }
+}
+
+#[test]
+fn a_wrong_store_path_is_never_only_missing() {
+    let nar = tree();
+    let good = lock(&nar);
+    let mut disputed = good.clone();
+    disputed["nodes"]["root"]["inputs"]["lib"] = json!("lib");
+    disputed["nodes"]["lib"] = json!({"locked":{
+        "type":"git","url":"https://example.com/r.git","lastModified":1,
+        "rev":"0123456789abcdef0123456789abcdef01234567","narHash":nar_hash(&nar)
+    }});
+    let other = expected_nar();
+    for (remote, lock, expected) in [
+        (
+            Remote::new(&nar, &nar, [8; 32]),
+            &good,
+            "no valid trusted signature",
+        ),
+        (
+            Remote::new(&other, &other, KEY),
+            &good,
+            "store path mismatch",
+        ),
+        (Remote::new(&nar, &other, KEY), &good, "signed size"),
+        (
+            Remote::new(&nar, &vec![0; nar.len()], KEY),
+            &good,
+            "substituted source node \"src\"",
+        ),
+        (
+            Remote::sized(&nar, &nar, KEY, nar.len() + 8),
+            &good,
+            "NAR is shorter than its signed size",
+        ),
+        (
+            Remote::new(&nar, &nar, KEY),
+            &disputed,
+            "checks of git node \"lib\"",
+        ),
+    ] {
+        let cache = MemoryCache::default();
+        let result = available(&lock.to_string(), &cache, |key| serve(&remote, key));
+        let err = result.err().unwrap().to_string();
+        assert!(err.contains(expected), "{expected}: {err}");
+        assert!(cache.0.borrow().is_empty());
+    }
+}
+
+#[test]
+fn an_oversized_narinfo_stops_and_an_oversized_tree_does_not() {
+    let nar = tree();
+    let lock = lock(&nar).to_string();
+    let large = oversized(&nar, KEY);
+    let cache = MemoryCache::default();
+    let (reasons, sources) = available(&lock, &cache, |key| serve(&large, key)).unwrap();
+    assert!(reasons["src"].contains("limit"), "{reasons:?}");
+    assert!(sources.warnings().contains_key("src"));
+
+    // Whether its signature is good or not.
+    for seed in [KEY, [8; 32]] {
+        for mut remote in [Remote::new(&nar, &nar, seed), oversized(&nar, seed)] {
+            remote.info += &"Padding: x\n".repeat(6000);
+            let cache = MemoryCache::default();
+            let err = available(&lock, &cache, |key| serve(&remote, key));
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("narinfo exceeds the size limit"), "{err}");
+            // As in 1.2.0.
+            let err = remote.substitute(&lock, &cache).unwrap_err();
+            assert!(
+                matches!(err, BuildError::Cache(jdix_store::Error::Limit)),
+                "{err:?}"
+            );
+            assert!(cache.0.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn failed_store_paths_spend_the_limits_that_all_share() {
+    use crate::sources::fetch::{Budget, MAX_ENTRIES, substitute::substitute};
+    // Paths are requested in the order of their hashes.
+    let mut trees: Vec<Vec<u8>> = (0..2u8)
+        .map(|seed| nar_from_files([("zeros", vec![seed; 1 << 20].as_slice(), false)]).unwrap())
+        .collect();
+    trees.sort_by_key(|nar| nar_hash(nar));
+    let first = Remote::new(&trees[0], &trees[0], KEY);
+    let mut lock = lock(&trees[0]);
+    lock["nodes"]["next"] = self::lock(&trees[1])["nodes"]["src"].take();
+    lock["nodes"]["root"]["inputs"] = json!({"nixpkgs":"src","next":"next"});
+    let lock = lock.to_string();
+    let next = format!(
+        "{}.narinfo",
+        &store_path(&trees[1])["/nix/store/".len()..][..32]
+    );
+
+    // The connection breaks at the end of a small archive that unpacks to 1 MiB.
+    let packed = zstd::encode_all(trees[0].as_slice(), 3).unwrap();
+    assert!(packed.len() < 10_000);
+    let mut broken = Remote::new(&trees[0], &packed, KEY);
+    broken.info = broken
+        .info
+        .replace("Compression: none", "Compression: zstd")
+        .replace(".nar\n", ".nar.zst\n");
+    let size = trees[0].len();
+    for (remote, cut, nar_bytes, entries, requested) in [
+        (&broken, true, 4 * size, MAX_ENTRIES, true),
+        (&broken, true, size, MAX_ENTRIES, false),
+        // Each tree has two entries.
+        (&first, false, 4 * size, 1, false),
+    ] {
+        let asked = std::cell::Cell::new(false);
+        let cache = MemoryCache::default();
+        let fetch = |key: &str| -> io::Result<Box<dyn io::Read>> {
+            if key == next {
+                asked.set(true);
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if cut && key.starts_with("nar/") {
+                let start = io::Cursor::new(remote.file.clone());
+                return Ok(Box::new(io::Read::chain(start, Cut(true))));
+            }
+            serve(remote, key)
+        };
+        let budget = Budget::new(nar_bytes, entries);
+        let (stored, missing) =
+            substitute(&lock, digest(&lock), &cache, &client(), budget, true, fetch).unwrap();
+        assert_eq!(stored, 0);
+        assert_eq!(asked.get(), requested, "{missing:?}");
+        assert_eq!(missing.reasons.len(), 2, "{missing:?}");
+        assert_eq!(missing.reasons["next"].contains("used up"), !requested);
+        // Nothing was received that a warning could blame.
+        assert!(!missing.over_limit.contains("next"));
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_damaged_compressed_store_path_is_never_only_missing() {
+    let nar = tree();
+    let lock = lock(&nar).to_string();
+    let good = zstd::encode_all(nar.as_slice(), 3).unwrap();
+    let mut changed = good.clone();
+    changed[good.len() / 2] ^= 0xff;
+    let page = b"<html>not found</html>".to_vec();
+    for (name, suffix, file) in [
+        ("zstd", "zst", changed),
+        ("zstd", "zst", good[..good.len() / 2].to_vec()),
+        ("zstd", "zst", page.clone()),
+        ("xz", "xz", page.clone()),
+        ("bzip2", "bz2", page),
+    ] {
+        let mut remote = Remote::new(&nar, &file, KEY);
+        remote.info = remote
+            .info
+            .replace("Compression: none", &format!("Compression: {name}"))
+            .replace(".nar\n", &format!(".nar.{suffix}\n"));
+        let cache = MemoryCache::default();
+        let err = available(&lock, &cache, |key| serve(&remote, key))
+            .err()
+            .unwrap();
+        assert!(matches!(err, BuildError::Invalid(_)), "{name}: {err:?}");
+        assert!(remote.substitute(&lock, &cache).is_err());
+        assert!(cache.0.borrow().is_empty());
+    }
+
+    // A connection that breaks inside a good archive is only a failed transfer.
+    let mut remote = Remote::new(&nar, &good, KEY);
+    remote.info = remote
+        .info
+        .replace("Compression: none", "Compression: zstd")
+        .replace(".nar\n", ".nar.zst\n");
+    let start = good[..good.len() / 2].to_vec();
+    let (reasons, _) = available(&lock, &MemoryCache::default(), |key| {
+        match key.starts_with("nar/") {
+            true => Ok(Box::new(io::Read::chain(
+                io::Cursor::new(start.clone()),
+                Cut(true),
+            ))),
+            false => serve(&remote, key),
+        }
+    })
+    .unwrap();
+    assert!(reasons["src"].contains("connection reset"), "{reasons:?}");
+}
+
+#[test]
+fn a_reason_never_makes_an_input_unavailable() {
+    let nar = tree();
+    let lock = lock(&nar).to_string();
+    let cache = MemoryCache::default();
+    cache.0.borrow_mut().insert(nar_hash(&nar), nar.clone());
+    let mut sources = offline(&lock, &cache).unwrap();
+    sources.explain(crate::MissingPaths {
+        reasons: [("src".to_owned(), "gone".to_owned())].into(),
+        over_limit: ["src".to_owned()].into(),
+    });
+    assert!(sources.unavailable().is_empty());
+    assert!(sources.warnings().is_empty());
+}

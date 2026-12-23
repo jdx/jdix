@@ -99,7 +99,7 @@ fn build_one(session: &Session, text: &str) -> Result<Built> {
         } => (flake, attr, outputs),
         Installable::StorePath(path) => return built_store_path(session, &path),
     };
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let resolved = session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
     let names = select_outputs(&resolved.closure, &outputs)?;
@@ -143,7 +143,7 @@ fn dry_run(session: &Session, texts: &[String], as_json: bool) -> Result<()> {
                 continue;
             }
         };
-        let (flake, inputs) = session.open(&flake)?;
+        let (flake, inputs) = session.open_available(&flake)?;
         let fetches = session.fetches();
         let resolved = session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
         let closure = &resolved.closure;

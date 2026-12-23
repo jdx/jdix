@@ -1,7 +1,9 @@
 //! Authenticate a complete directory NAR without retaining unselected bodies.
 use super::{Kind, LargeSource, MAX_LINK_BYTES, ReadNarError, resolve_path};
-use crate::nar::{self, Root, Sink, invalid};
-use crate::source::{MAX_PATH, MAX_PATH_BYTES, TarballLimits, VerifiedSource, validate_path};
+use crate::nar::{self, Root, Sink, invalid, too_large};
+use crate::source::{
+    LimitExceeded, MAX_PATH, MAX_PATH_BYTES, TarballLimits, VerifiedSource, validate_path,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufReader, Read};
 
@@ -103,7 +105,8 @@ impl TarballLimits {
     /// Verify a canonical directory NAR and index its metadata in one pass.
     /// Supply an independently authenticated SHA-256 SRI. The limits and link
     /// policy of [LargeSource] apply, along with these byte and entry budgets.
-    /// At most one extra byte is read to detect overflow.
+    /// At most one extra byte is read to detect overflow. An archive over the
+    /// entry budget is still read to its end and must match the pin.
     ///
     /// Optionally retain one exact relative regular file up to the given size.
     /// No component may be a symlink. A missing file yields no contents. An
@@ -122,8 +125,9 @@ impl TarballLimits {
             inner: reader.take(max as u64 + 1),
             hash: Sha256::new(),
             failed: false,
+            cut_off: false,
         };
-        let mut index = nar::decode(BufReader::with_capacity(64 << 10, &mut stream), |root| {
+        let decoded = nar::decode(BufReader::with_capacity(64 << 10, &mut stream), |root| {
             if !matches!(root, Root::Directory) {
                 return Err(invalid("expected a source directory"));
             }
@@ -134,24 +138,30 @@ impl TarballLimits {
                 entries: self.entries,
                 paths: MAX_PATH_BYTES,
                 links: MAX_LINK_BYTES,
-                max,
             })
-        })
-        .map_err(|err| {
-            if stream.failed {
-                ReadNarError::Read(err)
-            } else {
-                ReadNarError::Invalid(err)
+        });
+        // Report too many entries only for the pinned archive.
+        let decoded = match decoded {
+            Err(limit) if LimitExceeded::is_in(&limit) && !stream.failed => {
+                io::copy(&mut stream, &mut io::sink()).map(|_| Err(limit))
             }
-        })?;
+            decoded => decoded.map(Ok),
+        };
+        let oversized = || ReadNarError::Invalid(too_large("source NAR exceeds size limit"));
+        let index = match decoded {
+            Ok(index) => index,
+            Err(err) if stream.failed => return Err(ReadNarError::Read(err)),
+            // The missing bytes are the ones past the limit.
+            Err(_) if stream.cut_off => return Err(oversized()),
+            Err(err) => return Err(ReadNarError::Invalid(err)),
+        };
         let bytes = max + 1 - stream.inner.limit() as usize;
         if bytes > max {
-            return Err(ReadNarError::Invalid(invalid(
-                "source NAR exceeds size limit",
-            )));
+            return Err(oversized());
         }
         VerifiedSource::check_pin(stream.hash.finalize().into(), pin)
             .map_err(ReadNarError::Invalid)?;
+        let mut index = index.map_err(ReadNarError::Invalid)?;
         index.nodes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let result = SourceIndex {
             nodes: index.nodes,
@@ -177,11 +187,14 @@ impl TarballLimits {
 }
 
 struct HashReader<R> {
-    inner: R,
+    inner: io::Take<R>,
     hash: Sha256,
     // The decoder also reports invalid data as io::Error. Distinguish
     // an error from the reader even when the kinds are identical.
     failed: bool,
+    // The decoder used every byte up to the limit and asked for more.
+    // Malformed data in the bytes it did get is found before that.
+    cut_off: bool,
 }
 impl<R: Read> Read for HashReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -195,6 +208,7 @@ impl<R: Read> Read for HashReader<R> {
                 Ok(n) => break n,
             }
         };
+        self.cut_off |= n == 0 && !buf.is_empty() && self.inner.limit() == 0;
         self.hash.update(&buf[..n]);
         Ok(n)
     }
@@ -205,15 +219,17 @@ struct Scan<'a> {
     entries: usize,
     paths: usize,
     links: usize,
-    max: usize,
     select: Option<(&'a str, usize)>,
     file: Option<Vec<u8>>,
 }
 
 impl Scan<'_> {
     fn insert(&mut self, path: &[u8], kind: Metadata) -> io::Result<()> {
-        if path.len() > MAX_PATH || path.len() > self.paths || self.nodes.len() >= self.entries {
-            return Err(invalid("source index exceeds limits"));
+        if path.len() > MAX_PATH || path.len() > self.paths {
+            return Err(invalid("source NAR paths exceed limits"));
+        }
+        if self.nodes.len() >= self.entries {
+            return Err(too_large("source archive exceeds entry limit"));
         }
         if !matches!(kind, Metadata::File(_))
             && self.select.is_some_and(|(name, _)| name.as_bytes() == path)
@@ -238,9 +254,7 @@ impl<R: Read> Sink<R> for Scan<'_> {
         self.insert(path, Metadata::Link(target.into()))
     }
     fn file(&mut self, path: &[u8], _: bool, input: &mut R, len: u64) -> io::Result<()> {
-        if len > self.max as u64 {
-            return Err(invalid("oversized source file"));
-        }
+        // The reader stops at the size limit, whatever length this claims.
         self.insert(path, Metadata::File(len as usize))?;
         if let Some((name, limit)) = self.select
             && name.as_bytes() == path

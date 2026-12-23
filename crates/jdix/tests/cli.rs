@@ -3,6 +3,7 @@
 //! any builder: every package is substituted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod inputs;
 mod support;
 
 use std::fs;
@@ -1761,6 +1762,74 @@ fn lock_update_and_prefetch_local_inputs() {
         prefetched["hash"], lock["nodes"]["dep"]["locked"]["narHash"],
         "{prefetched}"
     );
+}
+
+/// The user's flake at a relative path can name a local path for an input of a
+/// downloaded flake, and an update of that input reads it.
+#[test]
+fn update_reads_a_local_path_that_a_relative_flake_names() {
+    let fx = Fixture::new();
+    let (lib, top) = (fx.base.join("lib"), fx.base.join("top"));
+    fs::create_dir(&lib).unwrap();
+    fs::create_dir_all(top.join("sub")).unwrap();
+    fs::write(lib.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+    fs::write(
+        top.join("flake.nix"),
+        r#"{ inputs.sub = { type = "path"; path = "./sub"; }; outputs = _: { }; }"#,
+    )
+    .unwrap();
+    let forge = serde_json::json!({
+        "type": "github", "owner": "o", "repo": "dep",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    let mut dep = forge.clone();
+    dep["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
+    let sub = serde_json::json!({ "type": "path", "path": "./sub" });
+    let path = serde_json::json!({ "type": "path", "path": lib });
+    let mut old = path.clone();
+    old["narHash"] = dep["narHash"].clone();
+    let lock = serde_json::json!({ "version": 7, "root": "root", "nodes": {
+        "root": { "inputs": { "sub": "sub" } },
+        "sub": { "inputs": { "dep": "dep" }, "original": sub, "locked": sub, "parent": [] },
+        "dep": { "inputs": { "lib": "lib" }, "original": forge, "locked": dep },
+        "lib": { "original": path, "locked": old },
+    }})
+    .to_string();
+    fs::write(top.join("flake.lock"), &lock).unwrap();
+    let update = |more: &str| {
+        let sub = format!(
+            r#"{{ inputs.dep.url = "github:o/dep/{}"; {more} outputs = _: {{ }}; }}"#,
+            forge["rev"].as_str().unwrap()
+        );
+        fs::write(top.join("sub/flake.nix"), sub).unwrap();
+        fx.jdix()
+            .current_dir(&top)
+            .args(["update", "sub/dep/lib"])
+            .output()
+            .unwrap()
+    };
+
+    // Nothing says that the user named the path.
+    let out = update("");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("input 'sub/dep/lib': cannot update the local path"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(top.join("flake.lock")).unwrap(), lock);
+
+    let out = update(&format!(
+        r#"inputs.dep.inputs.lib.url = "path:{}";"#,
+        lib.display()
+    ));
+    assert_success(&out);
+    let new: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(top.join("flake.lock")).unwrap()).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_str(&lock).unwrap();
+    assert_ne!(new["nodes"]["lib"], expected["nodes"]["lib"]);
+    expected["nodes"]["lib"] = new["nodes"]["lib"].clone();
+    assert_eq!(new, expected);
 }
 
 /// A `#` in a project's path is part of the path, not an attribute: the hook

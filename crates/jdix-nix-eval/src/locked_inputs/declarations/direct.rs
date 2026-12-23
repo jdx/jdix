@@ -1,6 +1,6 @@
 use super::{
-    Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, gitlab_ref, literal,
-    revision, take_dir, unsupported, value, wire,
+    Error, Expr, Fields, Forge, github_archive_ref, github_ref, gitlab_ref, literal, revision,
+    take_dir, unsupported, value, wire,
 };
 use std::borrow::Cow;
 
@@ -42,7 +42,7 @@ pub(super) fn direct_matches(
         {
             return Err(unsupported("unsupported direct input option"));
         }
-        let declared = &*without_trailing_slashes(literal(declaration, "url")?);
+        let declared = &*forge_url(literal(declaration, "url")?);
         // Read an equal FlakeHub range in the lock's own spelling.
         let same_range = super::super::archives::same_range(declared, url);
         let declared = if same_range { url } else { declared };
@@ -60,14 +60,10 @@ pub(super) fn direct_matches(
         if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
             return Ok(declared.strip_prefix("flake:").unwrap_or(declared) == url);
         }
-        let declared = match declared.split_once(':') {
-            Some((forge, locator)) => format!("{forge}:{}", forge_locator(forge, locator)),
-            None => declared.to_owned(),
-        };
         return Ok(declared == url
-            || forge_pin_query(&declared, url)
-            || github_ref_directory(&declared, url)
-            || sourcehut_pin_query(&declared, url));
+            || forge_pin_query(declared, url)
+            || github_ref_directory(declared, url)
+            || sourcehut_pin_query(declared, url));
     }
     fields_match(declaration, original)
 }
@@ -140,15 +136,34 @@ fn null_device_matches(
     ))
 }
 
-// Nix ignores empty components of a GitHub path, so `github:OWNER/REPO/?dir=sub`
-// names the same source without the slash. Drop only those at the path's end.
-pub(super) fn without_trailing_slashes(url: &str) -> Cow<'_, str> {
-    let (path, query) = url.split_at(url.find('?').unwrap_or(url.len()));
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.len() == path.len() || !path.starts_with("github:") {
+// Spell a forge URL's path as Nix locks it. Nix 2.36 ignores its empty
+// components, so `github:/OWNER/REPO` and `github:OWNER//REPO/` both name
+// `github:OWNER/REPO`. The query and any percent-escape stay as they are.
+//
+// After `//` comes a host, which Nix ignores: `github://OWNER/REPO/REF` is
+// repository REF of REPO. Accept only no host or the forge's own, since another
+// one would name a source that is never used. Such a URL stays as it is, and its
+// empty owner matches nothing.
+pub(super) fn forge_url(url: &str) -> Cow<'_, str> {
+    let (base, query) = url.split_at(url.find('?').unwrap_or(url.len()));
+    let Some((forge, path)) = base.split_once(':') else {
         return url.into();
-    }
-    format!("{trimmed}{query}").into()
+    };
+    let own_host = match forge {
+        "github" => "github.com",
+        "gitlab" => "gitlab.com",
+        "sourcehut" => "git.sr.ht",
+        _ => return url.into(),
+    };
+    let path = match path.strip_prefix("//") {
+        None => path,
+        Some(rest) => match rest.split_once('/') {
+            Some((host, path)) if host.is_empty() || host == own_host => path,
+            _ => return url.into(),
+        },
+    };
+    let components: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+    format!("{forge}:{}{query}", components.join("/")).into()
 }
 
 // Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL
@@ -267,7 +282,8 @@ fn hosted_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     {
         return Err(unsupported("unsupported direct input option"));
     }
-    let Some(fields) = hosted_fields(literal(declaration, "url")?) else {
+    let url = forge_url(literal(declaration, "url")?);
+    let Some(fields) = hosted_fields(&url) else {
         return Ok(false);
     };
     Ok(fields.len() == original.len()
@@ -353,7 +369,12 @@ fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
 // 2.36 knows, in lower case only. It also decodes escapes such as `.tar%2Egz`,
 // but no supported original has an escaped extension.
 pub(super) fn names_archive(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    // A host such as `example.zip` is not part of the path either.
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => url,
+    };
     [
         ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
     ]
@@ -398,6 +419,26 @@ mod tests {
                 let url = format!("https://example.org/{name}{suffix}");
                 assert!(!names_archive(&url), "{url}");
             }
+        }
+        // Official Nix 2.36.1 locks these as `file` if they are not flakes.
+        for url in [
+            "http://example.zip",
+            "https://example.zip",
+            "http://example.zip?y=1",
+            "http://example.zip/",
+            "http://example.zip/x",
+            "http://example.org/x?y=.zip",
+            "http://example.org/x.TAR.GZ",
+        ] {
+            assert!(!names_archive(url), "{url}");
+        }
+        // And these as `tarball`. A `file` URL has an empty host.
+        for url in [
+            "http://example.org/x.tar.gz?y=1",
+            "http://example.zip/x.tar.gz",
+            "file:///x.zip",
+        ] {
+            assert!(names_archive(url), "{url}");
         }
     }
 }

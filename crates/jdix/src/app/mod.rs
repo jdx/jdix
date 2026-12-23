@@ -160,7 +160,7 @@ impl Context {
     /// A session over jdix's store, caches and settings.
     pub fn session(&self) -> Result<realise::Session> {
         let mut session = self.session_for_lock()?;
-        session.no_build = self.globals.no_build;
+        session.no_build |= self.globals.no_build;
         session.overrides = self.globals.overrides.clone();
         if self.globals.impure {
             session.environment = Some(eval::environment(std::env::vars_os()));
@@ -207,11 +207,10 @@ impl Context {
                 self.config.bash_prompt_suffix.is_some(),
             ],
         };
-        Ok(realise::Session::new(
-            settings,
-            Box::new(report),
-            Box::new(trust),
-        )?)
+        let mut session = realise::Session::new(settings, Box::new(report), Box::new(trust))?;
+        session.no_build = self.config.no_local_builds;
+        session.max_jobs = self.config.max_jobs;
+        Ok(session)
     }
 }
 

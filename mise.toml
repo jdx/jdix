@@ -166,6 +166,7 @@ run = [
   "bash scripts/check-workspace-lints.sh",
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+  "bash scripts/check-freebsd.sh",
   "bash scripts/check-usage-specs.sh",
   "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings bans licenses sources",
   # fuzz/ is a separate workspace. Check it builds against the current APIs.

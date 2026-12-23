@@ -436,7 +436,7 @@ fn activate(args: &[String]) -> Value {
         Err(err) => return error_json("snapshot", &err),
     };
     let snapshot_us = start.elapsed().as_micros() - check_us;
-    let inputs = match root.fetch_with(&cache, offline) {
+    let inputs = match root.fetch_available(&cache, offline) {
         Ok(inputs) => inputs,
         Err(err) => return error_json("inputs", &err),
     };
@@ -612,7 +612,7 @@ fn eval(args: &[String]) -> Value {
         Err(err) => return error_json("snapshot", &err),
     };
     let snapshot_ms = start.elapsed().as_millis();
-    let inputs = match root.fetch_with(&cache, offline) {
+    let inputs = match root.fetch_available(&cache, offline) {
         Ok(inputs) => inputs,
         Err(err) => return error_json("inputs", &err),
     };
@@ -697,19 +697,24 @@ fn fetch(args: &[String]) -> Value {
         Err(err) => return error_json("snapshot", &err),
     };
     // As the CLI does with its default substituter and key.
-    let substituted = root.substitute_paths(&cache, &jdix_store::Client::default(), |key| {
+    let substituted = root.substitute_available(&cache, &jdix_store::Client::default(), |key| {
         curl_url(&format!("{}{key}", realize::CACHE), &[], None, None)
     });
-    if let Err(err) = substituted {
-        return error_json("fetch", &err);
-    }
-    match root.fetch_with(&cache, curl) {
-        Ok(inputs) => json!({
-            "status": "ok",
-            "root_nar_hash": root.nar_hash(),
-            "downloads": inputs.downloads(),
-            "inputs": inputs.labels().collect::<Vec<_>>(),
-        }),
+    let missing = match substituted {
+        Ok(missing) => missing,
+        Err(err) => return error_json("fetch", &err),
+    };
+    match root.fetch_available(&cache, curl) {
+        Ok(mut inputs) => {
+            inputs.explain(missing);
+            json!({
+                "status": "ok",
+                "root_nar_hash": root.nar_hash(),
+                "downloads": inputs.downloads(),
+                "inputs": inputs.labels().collect::<Vec<_>>(),
+                "unavailable": inputs.unavailable(),
+            })
+        }
         Err(err) => error_json("fetch", &err),
     }
 }

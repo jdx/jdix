@@ -5,16 +5,19 @@
 //! macOS 26 and Linux allow it. Where a rename is refused for that reason, the
 //! owner gets write access for the length of the rename, under an exclusive
 //! lock on the directory that [wait_until_sealed] waits on.
+//!
+//! The renames that refuse to replace exist only where the kernel has them:
+//! Linux, Android and Apple systems.
 
 use rustix::fd::{AsFd, BorrowedFd};
-use rustix::fs::{
-    CWD, FlockOperation, Mode, OFlags, RenameFlags, fchmod, flock, fstat, fsync, openat,
-    renameat_with,
-};
+use rustix::fs::{CWD, FlockOperation, Mode, OFlags, fchmod, flock, fstat, fsync, openat};
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+use rustix::fs::{RenameFlags, renameat_with};
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 /// Rename `from` to `to` unless something is there already, which is
 /// AlreadyExists. A sealed directory keeps its mode at the new name.
 /// An error can also follow the move, if the directory could not be sealed
@@ -31,6 +34,7 @@ pub fn rename_noreplace(
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 /// [rename_noreplace] for two paths.
 pub fn rename_path_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     rename_noreplace(CWD, from, CWD, to)
@@ -151,6 +155,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn a_sealed_directory_is_renamed_and_stays_sealed() {
         let dir = tempfile::tempdir().unwrap();
@@ -190,6 +195,7 @@ mod tests {
         assert_eq!(mode(&path), 0o555);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn an_occupied_name_leaves_both_directories_sealed() {
         let dir = tempfile::tempdir().unwrap();

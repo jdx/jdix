@@ -424,6 +424,20 @@ fn ocaml_archive_refuses_other_references_in_frame_tables() {
 }
 
 #[test]
+fn ocaml_archive_refuses_frame_tables_inside_a_unit() {
+    let mut data = Data::default();
+    data.mark("camlPar.data_begin");
+    let words = ROOT.len() / 8 + 2;
+    data.header(words, 251); // Not a string.
+    data.mark("camlPar.frametable");
+    data.word(8);
+    data.bytes.extend_from_slice(ROOT.as_bytes());
+    data.bytes.resize(8 + words * 8, 0);
+    data.mark("camlPar.data_end");
+    refused("inside its unit", library(&data));
+}
+
+#[test]
 fn ocaml_archive_refuses_references_outside_whole_strings() {
     let good = unit(ROOT);
     let text = memchr::memmem::find(&good.bytes, ROOT.as_bytes()).unwrap();

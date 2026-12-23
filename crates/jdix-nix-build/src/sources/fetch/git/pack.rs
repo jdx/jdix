@@ -123,7 +123,7 @@ pub(super) fn parse(pack: &[u8], limits: Limits) -> io::Result<Objects> {
     }
     let count = cursor.u32()? as usize;
     if count > limits.objects {
-        return Err(invalid("git pack exceeds the object limit"));
+        return Err(super::too_large("git pack exceeds the object limit"));
     }
     let mut budget = Budget(limits.inflated);
     let mut offsets = Vec::with_capacity(count);
@@ -240,7 +240,7 @@ impl Budget {
         self.0 = self
             .0
             .checked_sub(bytes)
-            .ok_or_else(|| invalid("git pack exceeds the inflated size limit"))?;
+            .ok_or_else(|| super::too_large("git pack exceeds the inflated size limit"))?;
         Ok(())
     }
 }

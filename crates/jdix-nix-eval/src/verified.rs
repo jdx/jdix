@@ -16,14 +16,17 @@ mod import;
 mod plan;
 mod references;
 mod relative;
-pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
+pub use attribute::{
+    Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute,
+    evaluate_attribute_with_available,
+};
 pub(crate) use fetch_tree::TreePin;
-pub use fetch_tree::{FetchTree, SourceOptions};
+pub use fetch_tree::{AvailableInputs, FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput, OutputRealizer};
 pub(crate) use import::{Realize, on_worker_realizing};
 pub(crate) use plan::producer;
-pub use plan::{EvaluationStep, plan_installable_at};
+pub use plan::{EvaluationStep, plan_installable_at, plan_installable_with_available};
 pub(crate) use references::References;
 
 pub use crate::archive::ClosureProfile;
@@ -536,6 +539,22 @@ pub fn resolve_installable_at_with_sources(
     installable: Installable<'_>,
     options: SourceOptions<'_>,
 ) -> Result<ResolvedInstallable> {
+    let none = BTreeMap::new();
+    let inputs = AvailableInputs::new(inputs, &none);
+    resolve_installable_with_available(lock, root, root_dir, inputs, system, installable, options)
+}
+
+/// Like [resolve_installable_at_with_sources], but go on without the inputs
+/// that [AvailableInputs::unavailable] names unless evaluation needs one.
+pub fn resolve_installable_with_available(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: AvailableInputs<'_>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<ResolvedInstallable> {
     match evaluate_at::<false>(lock, root, root_dir, inputs, system, installable, options)? {
         EvaluationStep::Resolved(found) => Ok(found),
         EvaluationStep::NeedsOutput { reason, .. } => Err(reason),
@@ -546,7 +565,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     lock: &str,
     root: &LargeSource<'_>,
     root_dir: &str,
-    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    inputs: AvailableInputs<'_>,
     system: &str,
     installable: Installable<'_>,
     options: SourceOptions<'_>,
@@ -606,7 +625,7 @@ fn run_locked(
     lock: &str,
     root: &LargeSource<'_>,
     root_dir: &str,
-    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    inputs: AvailableInputs<'_>,
     system: &str,
     job: Job<'_>,
     options: SourceOptions<'_>,
@@ -637,8 +656,24 @@ fn run_locked(
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
-    let graph = locked_inputs::resolve(lock).map_err(invalid)?;
-    if inputs.len() != graph.pinned_inputs() {
+    let AvailableInputs {
+        sources: inputs,
+        unavailable,
+    } = inputs;
+    let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
+    let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
+    let kept = locked_inputs::kept_hashes(lock, withheld.keys()).map_err(invalid)?;
+    let locks = |label: &String| graph.nodes.get(label).is_some_and(|n| n.source.is_some());
+    // An archive below an unavailable input may be left out, no other.
+    let missing = |label: &String| !inputs.contains_key(label) && !withheld.contains_key(label);
+    if inputs
+        .keys()
+        .any(|label| !locks(label) || unavailable.contains_key(label))
+        || graph
+            .nodes
+            .keys()
+            .any(|label| locks(label) && missing(label))
+    {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
@@ -659,10 +694,13 @@ fn run_locked(
         (TreeId::archive(0), format!("{prefix}flake.nix")),
     )]);
     for (label, node) in &graph.nodes {
+        if unavailable.contains_key(label) {
+            continue;
+        }
         let Some(pin) = &node.source else { continue };
-        let archive = inputs
-            .get(label)
-            .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
+        let Some(archive) = inputs.get(label) else {
+            continue;
+        };
         let file = pin.forge.is_file();
         if archive.nar_hash() != pin.nar_hash
             || !matches!(
@@ -678,6 +716,11 @@ fn run_locked(
         {
             return Err(invalid(locked_inputs::Error::InvalidSource(label.clone())));
         }
+        // Mounting a tree lets any expression reach it by its store path,
+        // so one whose pin was never compared with a declaration stays out.
+        if withheld.contains_key(label) {
+            continue;
+        }
         let path = match pin.directory() {
             dir if dir.is_empty() => "flake.nix".into(),
             dir => format!("{dir}/flake.nix"),
@@ -685,7 +728,8 @@ fn run_locked(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
-    let relative = relative::bind(&graph, root_dir, &sources, &mut trees).map_err(invalid)?;
+    let relative =
+        relative::bind(&graph, root_dir, &sources, &withheld, &mut trees).map_err(invalid)?;
     let limits = options.profile.limits();
     let task = jdix_core::progress::Task::start(job.label());
     // Each output counts like a caller-supplied source, as in the check above.
@@ -721,10 +765,14 @@ fn run_locked(
                 }
             },
             options.overridden_inputs,
+            unavailable,
         )
         .map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
+            if withheld.contains_key(label) {
+                continue;
+            }
             let (tree, _) = trees[label];
             // Nix gives a relative input the sourceInfo of its whole tree.
             let place = relative.get(label);
@@ -759,8 +807,10 @@ fn run_locked(
         }
         let closure_inputs = closure::Inputs {
             nodes: &nodes,
-            archives: sources.len(),
             root: &graph.root,
+            unavailable: &withheld,
+            kept: &kept,
+            archives: sources.len(),
             extras: options.fetch_trees,
             fetcher: options.fetcher,
             realize: realize.as_ref().map(|realize| realize as Realize<'_>),
