@@ -51,6 +51,27 @@ const SANDBOX_ONLY: &[&str] = &[
     "SSL_CERT_FILE",
 ];
 
+/// Values the sandbox and Bash give code-bearing names in every capture.
+/// They name no code, so a data-only shell keeps them.
+const INERT: &[(&str, &str)] = &[
+    ("HOME", "/build"),
+    ("HOME", "/homeless-shelter"),
+    ("PS4", "+ "),
+];
+
+/// Whether a captured variable makes a shell or another program run code
+/// its value chooses (see [jdix_core::is_code_bearing]). One that is not
+/// exported still counts: it can set a prompt, and it replaces the value of
+/// a variable the caller already exports. There only the exact uppercase
+/// name does anything, so stdenv's own `env` array is not `ENV`.
+fn code_bearing(name: &str, var: &Value) -> bool {
+    jdix_core::is_code_bearing(name)
+        && (var["type"] == "exported" || !name.bytes().any(|b| b.is_ascii_lowercase()))
+        && !INERT
+            .iter()
+            .any(|(inert, value)| *inert == name && var["value"] == *value)
+}
+
 /// A captured environment and where its inputs live.
 #[derive(Serialize, Deserialize)]
 pub struct Captured {
@@ -86,6 +107,39 @@ impl Captured {
         root.join(&self.prefix)
     }
 
+    /// Names of the variables that carry code, sorted (see
+    /// [jdix_core::is_code_bearing]).
+    pub fn code_bearing(&self) -> Vec<&str> {
+        let Some(vars) = self.env["variables"].as_object() else {
+            return Vec::new();
+        };
+        vars.iter()
+            .filter(|(name, var)| code_bearing(name, var))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Remove the variables that carry code, except those in `accepted`,
+    /// and return the names removed. A caller that applies or prints the
+    /// shell without running its approved hook does this first, whatever
+    /// form it uses. `accepted` holds the user's `env:<VAR>` grants, never
+    /// names a project chose.
+    pub fn data_only(&mut self, accepted: &[&str]) -> Vec<String> {
+        let policy = jdix_core::EnvPolicy::DenylistExcept(accepted);
+        let removed: Vec<String> = self
+            .code_bearing()
+            .into_iter()
+            .filter(|name| !policy.allows(name))
+            .map(str::to_owned)
+            .collect();
+        if let Some(vars) = self.env["variables"].as_object_mut() {
+            for name in &removed {
+                vars.remove(name);
+            }
+        }
+        removed
+    }
+
     /// The `--json` document. Keys are sorted, as upstream prints them.
     pub fn json(&self) -> String {
         self.env.to_string()
@@ -99,7 +153,9 @@ impl Captured {
 
     /// The Bash script, running the shell hook only when `hook` is set.
     /// Without the hook, nothing in it runs package code: its commands run
-    /// before the captured `PATH` and functions are in place.
+    /// before the captured `PATH` and functions are in place. It still sets
+    /// every captured variable: call [Self::data_only] first to leave out
+    /// those that carry code.
     pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
         let mut out = String::from(
             "unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n",
@@ -147,15 +203,40 @@ impl Captured {
         }
         out += "PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n";
         out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
-        if let Some(functions) = self.env["bashFunctions"].as_object()
-            && !functions.is_empty()
-        {
+        // Without the hook, a function called `builtin` is left out: the
+        // script, and much shell integration, relies on that command to get
+        // past functions.
+        let functions: Vec<_> = self.env["bashFunctions"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| hook || *name != "builtin")
+            .collect();
+        if !functions.is_empty() {
             // Setup may have parsed its functions with `extglob`, which
             // only adds syntax. Parse them all as one group with it on.
             // The group puts the caller's setting back before it defines
             // any of them, so no function can stand in for `shopt`.
             out += "if builtin shopt -q extglob; then nix_saved_extglob=1; else nix_saved_extglob=; builtin shopt -s extglob; fi\n";
-            out += "{\n[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
+            out += "{\n[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\n";
+            if hook {
+                out += "unset nix_saved_extglob\n";
+            } else {
+                // Without the hook, no captured function may reach the Bash
+                // processes started from here. Bash exports a function that
+                // replaces an exported one, and any defined under `set -a`.
+                // From here on the variable is set if `-a` was on, to how to
+                // turn it back on.
+                out += "case $- in\n*a*)\nbuiltin set +a\nnix_saved_extglob=posix\n";
+                out +=
+                    "[[ $(\\builtin type -t builtin) != builtin ]] || nix_saved_extglob=builtin\n";
+                out += ";;\n*) unset nix_saved_extglob ;;\nesac\n";
+                out += "builtin unset -f --";
+                for (name, _) in &functions {
+                    out += &format!(" {}", quote(name));
+                }
+                out += "\n";
+            }
             for (name, body) in functions {
                 // `then ()` is not Bash, but `function then ()` is.
                 let keyword = if bare_function_name(name) {
@@ -165,6 +246,17 @@ impl Captured {
                 };
                 let body = self.local_code(cwd, body.as_str().unwrap_or_default());
                 out += &format!("{keyword}{name} ()\n{{\n{body}}}\n");
+            }
+            if !hook {
+                // Nothing here may call a captured function, or a caller's
+                // that calls one. `builtin` is safe unless the caller has a
+                // function of that name. Then use POSIX mode, which
+                // finds these builtins first, as in the `exec` line of
+                // `jdix x`. Leaving that mode keeps `inherit_errexit` on,
+                // and in a script turns `expand_aliases` off.
+                out += "if [[ ${nix_saved_extglob-} == builtin ]]; then\n\\builtin set -a\n\\builtin unset nix_saved_extglob\n";
+                out += "elif [[ -n ${nix_saved_extglob-} && -o posix ]]; then\n\\set -a\n\\unset nix_saved_extglob\n";
+                out += "elif [[ -n ${nix_saved_extglob-} ]]; then\nPOSIXLY_CORRECT=1\n\\set -a\n\\unset nix_saved_extglob POSIXLY_CORRECT\nfi\n";
             }
             out += "}\n";
         }
@@ -1029,6 +1121,61 @@ eval \"${shellHook:-}\"
     }
 
     #[test]
+    fn data_only_leaves_out_what_carries_code() {
+        let mut shell = captured();
+        assert!(shell.code_bearing().is_empty(), "HOME is the sandbox's");
+        assert!(shell.data_only(&[]).is_empty());
+        shell.env["variables"]["HOME"]["value"] = json!("/build");
+        assert!(shell.code_bearing().is_empty(), "so is its build directory");
+
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        for (name, kind, value) in [
+            ("BASH_ENV", "exported", json!("/x/rc")),
+            ("PYTHONPATH", "exported", json!("/x/python")),
+            // Assigned, these still reach a prompt or an exported name.
+            ("PS1", "var", json!("$(x)")),
+            ("PROMPT_COMMAND", "array", json!(["x"])),
+            // zsh reads lowercase `prompt`, and Bash's own default is inert.
+            ("prompt", "exported", json!("$(x)")),
+            ("PS4", "var", json!("+ ")),
+            // stdenv's structured attributes, not `ENV`.
+            ("env", "associative", json!({ "A": "b" })),
+            ("HOME", "exported", json!("/x/home")),
+        ] {
+            vars.insert(name.into(), json!({ "type": kind, "value": value }));
+        }
+        let names = [
+            "BASH_ENV",
+            "HOME",
+            "PROMPT_COMMAND",
+            "PS1",
+            "PYTHONPATH",
+            "prompt",
+        ];
+        assert_eq!(shell.code_bearing(), names);
+        let removed = shell.data_only(&["pythonpath"]);
+        assert_eq!(
+            removed,
+            ["BASH_ENV", "HOME", "PROMPT_COMMAND", "PS1", "prompt"]
+        );
+        assert_eq!(shell.code_bearing(), ["PYTHONPATH"]);
+        for text in [
+            shell.json(),
+            shell.script_with(Path::new("/work"), false),
+            format!("{:?}", shell.exported(Path::new("/work"))),
+        ] {
+            assert!(
+                text.contains("PYTHONPATH") && text.contains("FOO"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("BASH_ENV") && !text.contains("$(x)"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn function_bodies_drop_their_braces() {
         assert_eq!(function_body("{ \n    echo hi\n}"), " \n    echo hi\n");
         assert_eq!(function_body("{ \n    echo hi\n}\n"), " \n    echo hi\n");
@@ -1173,6 +1320,82 @@ eval \"${shellHook:-}\"
         );
         let Some(_) = bash(&check) else { return };
         assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+    }
+
+    /// Whatever the captured functions are called, none of them runs or is
+    /// exported, and the caller's shell keeps its options and functions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hook_free_functions_are_not_exported_and_none_runs() {
+        for names in [
+            &["greet"][..],
+            &["greet", "builtin"],
+            &["greet", "builtin", "set", "unset", "command", ":"],
+        ] {
+            let mut shell = captured();
+            shell.env["bashFunctions"] = names
+                .iter()
+                .map(|name| ((*name).to_owned(), json!(" \n    echo PACKAGE-RAN\n")))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            let script = shell.script_with(Path::new("/work"), false);
+            // Run at the deepest level `FUNCNEST` allows, with a trap that
+            // would run a captured function if anything returned.
+            let check = format!(
+                "apply() {{\neval {}\ncase $- in *a*) ;; *) exit 3 ;; esac\n\
+                 [[ -z ${{nix_saved_extglob+x}}${{POSIXLY_CORRECT+x}} && ! -o posix ]] || exit 4\n\
+                 /usr/bin/env | /bin/grep -q BASH_FUNC_ && exit 5\nexit 0\n}}\n\
+                 greet() {{ echo CALLER-TRAP; }}; export -f greet\n\
+                 set() {{ builtin set \"$@\"; }}\n\
+                 set -aeuT; FUNCNEST=1; trap greet RETURN\napply\n",
+                quote(&script)
+            );
+            let Some(output) = bash(&check) else { return };
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{names:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hook_free_functions_leave_the_callers_options_alone() {
+        let mut shell = captured();
+        shell.env["bashFunctions"]["builtin"] = json!(" \n    echo PACKAGE-RAN\n");
+        let script = shell.script_with(Path::new("/work"), false);
+        for options in [
+            "set +a",
+            "set -a",
+            "set -a; shopt -s expand_aliases extglob",
+            "set -a; type() { echo function; }; shopt -s expand_aliases; alias type=false",
+        ] {
+            let check = format!(
+                "options() {{ shopt -p; set +o; }}\nset() {{ builtin set \"$@\"; }}\n\
+                 {options}\nbefore=$(options)\n{script}\n\
+                 [[ $(options) == \"$before\" ]] || exit 3\n\
+                 [[ $(builtin type -t greet builtin) == $'function\\nbuiltin' ]] || exit 4\n"
+            );
+            let Some(output) = bash(&check) else { return };
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{options}");
+        }
+    }
+
+    // Only POSIX mode is safe here, although it changes `inherit_errexit` and
+    // `expand_aliases`: `shopt` could reach a captured function.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_callers_builtin_function_reaches_no_captured_one() {
+        let mut shell = captured();
+        for name in ["command", "set", "shopt", "unset"] {
+            shell.env["bashFunctions"][name] = json!(" \n    echo PACKAGE-RAN\n");
+        }
+        let script = shell.script_with(Path::new("/work"), false);
+        let check = format!(
+            "builtin() {{ command builtin \"$@\"; }}\nset -a\n{script}\n\
+             case $- in *a*) ;; *) exit 3 ;; esac\n\
+             [[ -z ${{nix_saved_extglob+x}}${{POSIXLY_CORRECT+x}} && ! -o posix ]] || exit 4\n\
+             /usr/bin/env | /bin/grep -q BASH_FUNC_ && exit 5\nexit 0\n"
+        );
+        let Some(output) = bash(&check) else { return };
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     }
 
     #[cfg(target_os = "linux")]

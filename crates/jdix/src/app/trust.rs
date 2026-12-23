@@ -35,6 +35,26 @@ fn shell_word(text: &str) -> String {
             .all(|b| b.is_ascii_alphanumeric() || b"/._-=:,+@%".contains(&b))
     {
         text.to_owned()
+    } else if text.contains(|c: char| c.is_control() || reorders(c)) {
+        // Print no terminal controls, in a form that Bash, zsh and fish all
+        // read back.
+        let mut word = String::from("\"$(printf '");
+        for c in text.chars() {
+            match c {
+                '%' => word += "%%",
+                c if matches!(c, '\'' | '\\' | '!') || c.is_control() || reorders(c) => {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        word += &format!("\\{byte:03o}");
+                    }
+                }
+                c => word.push(c),
+            }
+        }
+        // `$(..)` drops a newline at the end. Only paths have one.
+        if text.ends_with('\n') {
+            word.push('/');
+        }
+        word + "')\""
     } else {
         devenv::quote(text)
     }
@@ -251,6 +271,55 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
         root.display(),
         allow_command(&root, &grant, grants.project().is_some())
     )))
+}
+
+/// Leave out of `captured` the code-bearing variables that the project has
+/// no `env:<VAR>` grant for. Returns one warning for each, with the command
+/// that allows it.
+pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
+    if captured.code_bearing().is_empty() {
+        return Ok(Vec::new());
+    }
+    // A remote flake has no project to hold grants, so it needs no store.
+    let store = captured.origin.is_some().then(store).transpose()?;
+    data_only_in(store.as_ref(), captured)
+}
+
+fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<Vec<String>> {
+    // Where `jdix trust` records grants. A `path:` flake inside a Git
+    // worktree has its own directory as root.
+    let root = captured
+        .origin
+        .as_ref()
+        .map(|origin| source::project_root(&origin.root))
+        .transpose()?;
+    let grants = store
+        .zip(root.as_deref())
+        .map(|(store, root)| store.load(root).map_err(fail))
+        .transpose()?;
+    let accepted = grants
+        .as_ref()
+        .map(ProjectGrants::env_names)
+        .unwrap_or_default();
+    let trusted = grants.as_ref().is_some_and(|g| g.project().is_some());
+    Ok(captured
+        .data_only(&accepted)
+        .iter()
+        .map(|name| {
+            let what = format!(
+                "left out {} from the dev shell: it can make other programs run code",
+                visible(name)
+            );
+            match (&root, Grant::env(name)) {
+                (Some(root), Ok(grant)) => format!(
+                    "{what}; allow it with: {}",
+                    allow_command(root, &grant, trusted)
+                ),
+                (None, _) => format!("{what}, and this flake has no local project to allow it for"),
+                (_, Err(_)) => what,
+            }
+        })
+        .collect())
 }
 
 /// The kind `--show` names, and the project path. A word after `--show`
@@ -642,6 +711,47 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("\n  jdix trust --allow 'hook:"), "{err}");
+    }
+
+    #[test]
+    fn suggested_commands_print_no_terminal_controls() {
+        let path = "/src/it's\u{1b}[2J\\1!%d\n2\r\u{202e}é";
+        let word = shell_word(path);
+        assert_eq!(
+            word,
+            r#""$(printf '/src/it\047s\033[2J\1341\041%%d\0122\015\342\200\256é')""#
+        );
+        assert_eq!(shell_word("/src/a\n"), r#""$(printf '/src/a\012/')""#);
+        #[cfg(target_os = "linux")]
+        for shell in ["bash", "zsh", "fish"] {
+            // Not every machine has all of them.
+            if let Ok(output) = std::process::Command::new(shell)
+                .args(["-c", &format!("printf %s {word}")])
+                .output()
+            {
+                assert_eq!(output.stdout, path.as_bytes(), "{shell}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_flake_has_no_grants_for_variables() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut shell = captured(&root, "");
+        shell.origin = None;
+        shell.env["variables"]["LD_PRELOAD"] =
+            serde_json::json!({ "type": "exported", "value": "/x.so" });
+        assert_eq!(
+            data_only_in(None, &mut shell).unwrap(),
+            [
+                "left out LD_PRELOAD from the dev shell: it can make other programs run code, and this flake has no local project to allow it for"
+            ]
+        );
+        assert!(shell.code_bearing().is_empty());
+        // Nothing to leave out needs no trust store.
+        assert!(data_only(&mut shell).unwrap().is_empty());
     }
 
     #[test]
