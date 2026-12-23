@@ -3283,6 +3283,66 @@ fn a_printed_hook_command_works_for_a_source_in_a_worktree() {
     assert!(store.load(&fx.flake).unwrap().project().is_none());
 }
 
+/// In a Git worktree, variables are allowed for the whole repository. A grant
+/// for a source in it would have no effect, so it is refused with the command
+/// that works, and nothing is stored.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, None);
+    let source = fx.flake.join("N");
+    let sub = source.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), sub.join("flake.nix")).unwrap();
+    for args in [["init", "-q"], ["add", "-A"]] {
+        assert_success(&fx.command("git").args(args).output().unwrap());
+    }
+    let store = jdix_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap();
+    let reference = format!("path:{}?dir=sub", source.display());
+    let trust = |args: &[&str]| {
+        fx.jdix()
+            .arg("trust")
+            .args(args)
+            .arg(&reference)
+            .output()
+            .unwrap()
+    };
+    let env = || stdout(&fx.jdix().args(["env", &reference]).output().unwrap());
+
+    let out = trust(&["--allow", "project", "--allow", "env:NODE_OPTIONS"]);
+    assert!(!out.status.success());
+    let refusal = stderr(&out);
+    assert!(refusal.contains("Git repository"), "{refusal}");
+    assert!(store.show(&source).unwrap().is_none());
+    assert!(!env().contains("NODE_OPTIONS"));
+
+    // The command that is named works, and is for the repository.
+    let (_, line) = refusal.split_once("with:\n  ").unwrap();
+    run_in_shell(&fx, line);
+    assert!(env().contains("NODE_OPTIONS="));
+    assert_eq!(store.load(&fx.flake).unwrap().env_names(), ["NODE_OPTIONS"]);
+    assert!(store.show(&source).unwrap().is_none());
+
+    // The grants of the source and of the repository stay apart.
+    assert_success(&trust(&[]));
+    assert!(!stdout(&trust(&["--show"])).contains("NODE_OPTIONS"));
+    assert_success(&trust(&["--untrust"]));
+    assert!(store.show(&source).unwrap().is_none());
+    assert!(env().contains("NODE_OPTIONS="));
+
+    // The same for caches that a configuration file asks for.
+    let config = "extra_substituters = [\"https://cache.example.invalid\"]\n";
+    fs::write(source.join("jdix.toml"), config).unwrap();
+    let show = || trust(&["--show", "nix-config"]);
+    let refusal = stderr(&show());
+    let (_, line) = refusal.split_once("with:\n  ").unwrap();
+    run_in_shell(&fx, line);
+    let shown = fx.jdix().args(["trust", "--show"]).output().unwrap();
+    assert!(stdout(&shown).contains("nix-config="), "{}", stdout(&shown));
+    assert!(store.show(&source).unwrap().is_none());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_approved_hook_brings_in_variables_that_carry_code() {

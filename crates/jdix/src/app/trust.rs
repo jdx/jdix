@@ -370,22 +370,40 @@ pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
     data_only_in(store.as_ref(), captured)
 }
 
+/// The project whose `env:` grants count for the source at `root`. A `path:`
+/// flake inside a Git worktree has its own directory as root, but variables are
+/// allowed for the whole worktree. Outside one, the root may have no
+/// `flake.nix` itself, and a project around it is not the same project.
+fn env_project(root: &Path) -> Result<PathBuf> {
+    let project = source::project_root(root)?;
+    Ok(if project.join(".git").exists() {
+        project
+    } else {
+        root.to_owned()
+    })
+}
+
+/// Refuse an `env:` grant for a source whose variables are allowed elsewhere:
+/// nothing would read it.
+fn check_env_project(store: &TrustStore, root: &Path, grant: &Grant) -> Result<()> {
+    let project = env_project(root)?;
+    if project == root {
+        return Ok(());
+    }
+    let trusted = store.load(&project).map_err(fail)?.project().is_some();
+    Err(Error::msg(format!(
+        "{grant} cannot be allowed for {} alone: it belongs to the Git repository {}. Allow it for the whole repository with:\n  {}",
+        root.display(),
+        project.display(),
+        allow_project_command(&project, grant, trusted)
+    )))
+}
+
 fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<Vec<String>> {
-    // Where `jdix trust` records grants. A `path:` flake inside a Git
-    // worktree has its own directory as root. Outside one, the root may have
-    // no `flake.nix` itself, and a project around it is not the same project.
     let root = captured
         .origin
         .as_ref()
-        .map(|origin| {
-            source::project_root(&origin.root).map(|project| {
-                if project.join(".git").exists() {
-                    project
-                } else {
-                    origin.root.clone()
-                }
-            })
-        })
+        .map(|origin| env_project(&origin.root))
         .transpose()?;
     let grants = store
         .zip(root.as_deref())
@@ -457,6 +475,12 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     if !changes && !show {
         return allow(&store, &root, Grant::Project);
+    }
+    // Before anything is changed.
+    for arg in &cmd.allow {
+        if let Ok(AllowRequest::Grant(grant @ Grant::Env { .. })) = AllowRequest::parse(arg) {
+            check_env_project(&store, &root, &grant)?;
+        }
     }
     for arg in &cmd.revoke {
         let revoke = Revoke::parse(arg).map_err(fail)?;
@@ -693,7 +717,11 @@ fn current_caches(ctx: &Context, project: &Project) -> Result<Vec<NixConfig>> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
+    let mut elsewhere = None;
     for dir in within() {
+        // The settings of a file are allowed for its project, which can be one
+        // around a `path:` source.
+        let owner = source::project_root(dir)?;
         for rel in super::settings::PROJECT_FILENAMES.iter().rev() {
             if super::settings::is_home_dotconfig_entry(dir, rel, home.as_deref()) {
                 continue;
@@ -703,12 +731,25 @@ fn current_caches(ctx: &Context, project: &Project) -> Result<Vec<NixConfig>> {
                 continue;
             }
             let (substituters, keys) = super::settings::read_project_caches(&file)?;
-            if let Some(requested) = requested_caches(substituters, keys)? {
-                sets.push(requested);
+            match requested_caches(substituters, keys)? {
+                Some(requested) if owner == *root => sets.push(requested),
+                Some(requested) => elsewhere = Some((file, dir, owner.clone(), requested)),
+                None => {}
             }
         }
     }
     sets.dedup();
+    if sets.is_empty()
+        && let Some((file, dir, owner, requested)) = elsewhere
+    {
+        let trusted = grants(&owner)?.project().is_some();
+        return Err(Error::msg(format!(
+            "the caches and keys in {} belong to the project {}. Allow them for that project with:\n  {}",
+            file.display(),
+            owner.display(),
+            allow_command(dir, &Grant::NixConfig(requested), trusted)
+        )));
+    }
     if sets.is_empty() {
         return Err(Error::msg(format!(
             "{} asks for no caches or keys",
