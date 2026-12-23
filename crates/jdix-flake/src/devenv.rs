@@ -217,7 +217,18 @@ impl Captured {
             // The group puts the caller's setting back before it defines
             // any of them, so no function can stand in for `shopt`.
             out += "if builtin shopt -q extglob; then nix_saved_extglob=1; else nix_saved_extglob=; builtin shopt -s extglob; fi\n";
-            out += "{\n[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
+            // Under `set -a` new functions are exported too. Without the
+            // hook the group is a function, so that Bash itself puts `-a`
+            // back when it returns: a command after the definitions could
+            // be one of them.
+            if !hook {
+                out += "nix_define_functions ()\n";
+            }
+            out += "{\n";
+            if !hook {
+                out += "builtin unset -f nix_define_functions\nbuiltin local -\nbuiltin set +a\n";
+            }
+            out += "[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
             for (name, body) in functions {
                 // `then ()` is not Bash, but `function then ()` is.
                 let keyword = if bare_function_name(name) {
@@ -229,6 +240,9 @@ impl Captured {
                 out += &format!("{keyword}{name} ()\n{{\n{body}}}\n");
             }
             out += "}\n";
+            if !hook {
+                out += "nix_define_functions\n";
+            }
         }
         if hook {
             out += "eval \"${shellHook:-}\"\n";

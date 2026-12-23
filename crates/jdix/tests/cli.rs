@@ -2898,6 +2898,21 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
     assert!(text.starts_with("captured\n"), "{text}");
     assert!(text.contains("PYTHONPATH=/mine\n"), "{text}");
     assert!(!text.contains("BASH_FUNC_greet"), "{text}");
+
+    // `set -a` exports new functions. The caller's setting stays on.
+    let script = "set -a; eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
+         greet; [[ $- == *a* ]] || exit 3\n\
+         ! declare -F nix_define_functions || exit 4\n/usr/bin/env\n";
+    let out = fx
+        .command("bash")
+        .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.starts_with("captured\n"), "{text}");
+    assert!(!text.contains("BASH_FUNC_"), "{text}");
     let out = fx
         .command("bash")
         .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
