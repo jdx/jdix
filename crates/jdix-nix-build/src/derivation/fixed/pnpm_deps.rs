@@ -449,7 +449,7 @@ fn parse(
     let src = source_input(source_directory(&attrs.get("src")?), inputs, input_outputs)
         .ok_or("fetchPnpmDeps requires src among the inputs")?;
     let source_root = attrs.get("sourceRoot")?;
-    let directory = source_directory(&source_root, &src.name)
+    let directory = unpacked_directory(&source_root, &src.name)
         .ok_or_else(|| format!("fetchPnpmDeps sourceRoot {source_root}"))?;
     Ok(Recipe {
         urls: Vec::new(),
@@ -496,7 +496,7 @@ fn before(version: &str, than: [u32; 3]) -> bool {
 
 /// The directory that `sourceRoot` names in the source `name`, whose copy stdenv
 /// names without the hash.
-fn source_directory(root: &str, name: &str) -> Option<String> {
+fn unpacked_directory(root: &str, name: &str) -> Option<String> {
     if root.is_empty() {
         return Some(String::new());
     }
