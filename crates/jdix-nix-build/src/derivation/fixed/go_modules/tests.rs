@@ -962,7 +962,13 @@ fn counts_what_a_source_can_repeat() {
     let mut case = base("", &hundred, plain);
     let (all, _) = check("imports", &mut case, 100 * 2 * ITEM, 100 * STEP);
     case.write("dep/b.go", &format!("package a\nimport ({hundred})\n"));
-    let (same, _) = check("same imports", &mut case, all, 300 * STEP);
+    let (same, twice) = check("same imports", &mut case, all, 300 * STEP);
+    // As many bytes without an import. Each counts for the choice of packages,
+    // and again when the file is copied.
+    let comment = hundred.replace(['"', '\n'], "/");
+    case.write("dep/b.go", &format!("package a\nimport () //{comment}\n"));
+    let (_, none) = check("a comment", &mut case, all, 0);
+    assert!(twice - none > 199 * STEP, "{twice} {none}");
     // Only the file is new.
     assert!(same < all + 2 * ITEM);
     let mut case = base("", &"\"embed\"\n".repeat(100), plain);
