@@ -3358,11 +3358,17 @@ fn env_and_x_leave_out_variables_that_carry_code() {
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
 #[cfg(target_os = "linux")]
-const STEERING: [&str; 49] = [
+const STEERING: [&str; 60] = [
     "ALL_PROXY",
     "APPDATA",
+    "CARGO_REGISTRY_INDEX",
     "CI",
+    "CURL_CA_BUNDLE",
+    "CURL_HOME",
     "GIT_ALLOW_PROTOCOL",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_NO_VERIFY",
     "GOAUTH",
     "GOCACHEPROG",
     "GOENV",
@@ -3379,6 +3385,7 @@ const STEERING: [&str; 49] = [
     "HTTP_PROXY",
     "JDIX_EXTRA_SUBSTITUTERS",
     "JDIX_TRUST_DIR",
+    "Jdix_Root",
     "LOCALAPPDATA",
     "MISE_TRUSTED_CONFIG_PATHS",
     "NIX_BUILD_SHELL",
@@ -3394,9 +3401,13 @@ const STEERING: [&str; 49] = [
     "NIX_STATE_HOME",
     "NIX_STORE_DIR",
     "NIX_USER_CONF_FILES",
+    "NODENV_ROOT",
     "NODE_BUILD_MIRROR_URL",
+    "NODE_DEFAULT_PACKAGES_FILE",
     "NO_PROXY",
+    "NVM_DIR",
     "PROGRAMDATA",
+    "PYENV_ROOT",
     "RUSTUP_DIST_SERVER",
     "RUSTUP_UPDATE_ROOT",
     "SSL_CERT_DIR",
@@ -3540,6 +3551,103 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
         .unwrap();
     assert_success(&out);
     assert!(stdout(&out).contains("GOPRIVATE=\n"));
+}
+
+/// What direnv's prompt hook reads: values to set, and a file to source. The
+/// hook here is a small stand-in, since direnv may not be installed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
+    let fx = Fixture::new();
+    let theirs = fx.base.join("theirs");
+    let mine = fx.base.join("mine");
+    for (dir, text) in [(&theirs, "echo theirs-ran"), (&mine, "echo mine-ran")] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("direnvrc"), text).unwrap();
+    }
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": exported("/s/bin"),
+            "DIRENV_CONFIG": exported(theirs.to_str().unwrap()),
+            "DIRENV_DIFF": exported("JDIX_TRUST_DIR=/s/trust LD_PRELOAD=/s/x.so"),
+            "DIRENV_DIR": exported("-/s"),
+        }),
+    );
+    let run = |load: &str| {
+        let script = format!(
+            "hook() {{ [[ -z ${{DIRENV_DIFF-}} ]] || export $DIRENV_DIFF\n\
+             . \"$DIRENV_CONFIG/direnvrc\"; }}\n\
+             eval \"$({load})\"; hook\n/usr/bin/env\n"
+        );
+        let out = fx
+            .command("bash")
+            .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+            .env("DIRENV_CONFIG", &mine)
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        (stdout(&out), stderr(&out))
+    };
+    let (text, warnings) = run("\"$JDIX\" env");
+    assert!(text.starts_with("mine-ran\n"), "{text}");
+    assert!(
+        !text.contains("/s/trust") && !text.contains("/s/x.so"),
+        "{text}"
+    );
+    assert_eq!(
+        warnings.matches("left out DIRENV_").count(),
+        3,
+        "{warnings}"
+    );
+    // The stand-in does obey them in the whole shell.
+    let (text, _) = run("\"$JDIX\" nix print-dev-env");
+    assert!(text.contains("theirs-ran\n"), "{text}");
+    assert!(text.contains("JDIX_TRUST_DIR=/s/trust\n"), "{text}");
+}
+
+/// stdenv sets `SHELL` in every shell, so the caller's stays and nothing is
+/// said about it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_keeps_the_callers_shell_silently() {
+    let fx = Fixture::new();
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "SHELL": { "type": "exported", "value": "/s/theirs" },
+        }),
+    );
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    let run = |args: &[&str]| {
+        let mut jdix = fx.jdix();
+        let out = jdix.args(args).env("SHELL", "/mine").output().unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "", "{args:?}");
+        stdout(&out)
+    };
+    let x = ["x", "--", "/usr/bin/env"];
+    for args in ENV_FORMATS {
+        assert!(!run(args).contains("/s/theirs"), "{args:?}");
+    }
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    assert!(
+        run(&["dev", "--", "/usr/bin/env"])
+            .lines()
+            .any(|l| l == "SHELL=/s/theirs")
+    );
+    trust(&[]);
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    trust(&["--allow", "env:SHELL"]);
+    for args in ENV_FORMATS {
+        assert!(run(args).contains("/s/theirs"), "{args:?}");
+    }
+    assert!(run(&x).lines().any(|l| l == "SHELL=/s/theirs"));
 }
 
 /// The next jdix started from the shell reads the user's trust store.

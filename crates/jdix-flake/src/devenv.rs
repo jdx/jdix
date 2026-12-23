@@ -143,7 +143,9 @@ impl Captured {
     }
 
     /// Remove the variables that carry code or steer jdix, mise, Nix or Go,
-    /// except those in `accepted`, and return the names removed, sorted. A caller that applies or prints the
+    /// except those in `accepted`, and return the names removed, sorted.
+    /// `SHELL` is removed too but not returned: stdenv sets it in every shell
+    /// to its own Bash, and `jdix dev` and mise start what it names. A caller that applies or prints the
     /// shell without running its approved hook does this first, whatever
     /// form it uses. `accepted` holds the user's `env:<VAR>` grants, never
     /// names a project chose.
@@ -159,6 +161,9 @@ impl Captured {
         if let Some(vars) = self.env["variables"].as_object_mut() {
             for name in &removed {
                 vars.remove(name);
+            }
+            if !accepted.iter().any(|n| n.eq_ignore_ascii_case("SHELL")) {
+                vars.remove("SHELL");
             }
         }
         removed
@@ -1254,15 +1259,43 @@ eval \"${shellHook:-}\"
             ("CI", "var", json!("1")),
             ("GOPROXY", "array", json!(["x"])),
             ("no_proxy", "var", json!("x")),
+            ("JDIX_X", "associative", json!({ "a": "b" })),
+            // Names compare without case, as on Windows.
+            ("Jdix_Root", "exported", json!("x")),
+            ("nix_config", "exported", json!("x")),
             // Not exported and not a name anything reads.
             ("ci", "var", json!("1")),
             ("BASH_ENV", "exported", json!("x")),
         ]);
         assert_eq!(
             shell.data_only(&[]),
-            ["BASH_ENV", "CI", "GOPROXY", "no_proxy"]
+            [
+                "BASH_ENV",
+                "CI",
+                "GOPROXY",
+                "JDIX_X",
+                "Jdix_Root",
+                "nix_config",
+                "no_proxy"
+            ]
         );
         assert!(shell.json().contains("-mod=vendor"));
+    }
+
+    #[test]
+    fn data_only_leaves_out_shell_without_naming_it() {
+        for kind in ["exported", "var"] {
+            let mut shell = captured();
+            let vars = shell.env["variables"].as_object_mut().unwrap();
+            for name in ["SHELL", "shell"] {
+                vars.insert(name.into(), json!({ "type": kind, "value": "/x/sh" }));
+            }
+            assert!(shell.data_only(&["SHELL"]).is_empty());
+            assert!(shell.env["variables"]["SHELL"].is_object());
+            assert!(shell.data_only(&["CI"]).is_empty());
+            assert!(shell.env["variables"]["SHELL"].is_null());
+            assert!(shell.env["variables"]["shell"].is_object());
+        }
     }
 
     #[test]

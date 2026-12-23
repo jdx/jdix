@@ -535,9 +535,6 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
 /// Nix or Go and that the project has no `env:<VAR>` grant for. Returns one warning for each, with the command
 /// that allows it.
 pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
-    if captured.code_bearing().is_empty() && captured.steering().is_empty() {
-        return Ok(Vec::new());
-    }
     // A remote flake has no project to hold grants, so it needs no store.
     let store = captured.origin.is_some().then(store).transpose()?;
     data_only_in(store.as_ref(), captured)
@@ -1201,7 +1198,6 @@ mod tests {
             ]
         );
         assert!(shell.code_bearing().is_empty());
-        // Nothing to leave out needs no trust store.
         assert!(data_only(&mut shell).unwrap().is_empty());
     }
 

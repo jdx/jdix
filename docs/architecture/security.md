@@ -58,7 +58,7 @@ A build that vendors Go modules gets them from the public Go proxy, `proxy.golan
 On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables are dropped by default and reported on stderr with an actionable `trust --allow env:<VAR>` hint:
 
 - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): development shells set these routinely; allow the ones you need with per-project `env:<VAR>` grants.
-- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`): strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
+- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`): strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
 
 `jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook` you approved: in a shell without one it approves nothing, and they are still dropped. A flake that is not a local project has nowhere to record grants, so its code-bearing variables are always dropped on these paths.
 
@@ -66,23 +66,28 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 
 ### Steering variables
 
-`jdix env` and `jdix x` also leave out variables that steer jdix, mise, Nix or Go themselves, so that the next command in that shell follows your settings and not the project's. The rules are the same: every format, one line on stderr for each, an `env:<VAR>` grant lets exactly that name through, and a `shellHook` you approved brings them all in.
+`jdix env` and `jdix x` also leave out variables that steer jdix, mise, Nix or Go themselves, so that the project's values don't replace your settings for the commands you run there. The rules are the same: every format, one line on stderr for each, an `env:<VAR>` grant lets that one variable through, and a `shellHook` you approved brings them all in.
 
 | Variables | What they decide |
 |---|---|
 | `CI` | Whether anybody can be asked |
 | `JDIX_*`, `MISE_*`, `__MISE_*` | Every setting of jdix and mise, such as caches, keys and the trust store |
 | `XDG_CACHE_HOME`, `XDG_CONFIG_DIRS`, `XDG_DATA_HOME`, `XDG_STATE_HOME`; on Windows `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `USERPROFILE` | Where settings, trust records, caches and plugins are |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE` | Which server downloads go through, and which certificates count |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`, `CURL_HOME`, `CURL_CA_BUNDLE`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH` | Which server downloads go through, and which certificates count, also for the Git and curl that these tools run |
 | `NIX_CONFIG`, `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`, `NIX_CONFIG_HOME` | Nix's settings, which jdix reads in part |
 | `NIX_REMOTE`, `NIX_DAEMON_SOCKET_PATH`, `NIX_STORE_DIR`, `NIX_STATE_DIR`, `NIX_STATE_HOME`, `NIX_CACHE_HOME` | Which store Nix uses, and where its records are |
 | `NIX_BUILD_SHELL`, `NIX_SSHOPTS` | What Nix's own commands start |
-| `RUSTUP_DIST_SERVER`, `RUSTUP_UPDATE_ROOT`, `NODE_BUILD_MIRROR_URL` | Where mise gets Rust and Node from |
+| `RUSTUP_DIST_SERVER`, `RUSTUP_UPDATE_ROOT`, `NODE_BUILD_MIRROR_URL`, `CARGO_REGISTRY_INDEX` | Where mise gets Rust, Node and crates from |
+| `NODE_DEFAULT_PACKAGES_FILE`, `NODENV_ROOT`, `NVM_DIR`, `PYENV_ROOT` | Which packages mise adds to Node, and whose tools it takes over |
 | `GOENV`, `GOPROXY`, `GOPRIVATE`, `GONOPROXY` | Which servers learn the names of your Go modules |
 | `GOSUMDB`, `GONOSUMDB`, `GOINSECURE`, `GOVCS`, `GIT_ALLOW_PROTOCOL` | How Go fetches and checks modules |
 | `GOAUTH`, `GOCACHEPROG`, `GOPACKAGESDRIVER`, `GOFLAGS` | What Go's own commands start |
 
-Upper and lower case make no difference, so `https_proxy` is left out too. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. So do search paths and toolchain settings such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
+If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jdix x -- go build` may then ask the public proxy for the names of private modules. Set these variables yourself, for example with `go env -w`, or allow the project's with `jdix trust --allow env:GOPRIVATE`.
+
+`SHELL` is left out without a warning, because nixpkgs sets it to its own Bash in every shell. Yours stays, and `jdix trust --allow env:SHELL` lets the project's through.
+
+Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. So do search paths and toolchain settings such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
 
 ## Single-user store model
 

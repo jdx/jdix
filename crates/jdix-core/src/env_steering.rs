@@ -46,6 +46,12 @@ pub const STEERING: &[&str] = &[
     "NIX_SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "SSL_CERT_FILE",
+    // The same for Git and curl, which mise, Go and their plugins fetch with.
+    "CURL_CA_BUNDLE",
+    "CURL_HOME",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_NO_VERIFY",
     // Nix settings, such as caches and their keys, inline or by file. jdix
     // reads the first three too.
     "NIX_CONFIG",
@@ -62,10 +68,17 @@ pub const STEERING: &[&str] = &[
     // A program and SSH options that Nix's own commands start with.
     "NIX_BUILD_SHELL",
     "NIX_SSHOPTS",
-    // Servers that mise gets rustup, Rust and Node from.
+    // Servers that mise gets crates, rustup, Rust and Node from.
+    "CARGO_REGISTRY_INDEX",
     "NODE_BUILD_MIRROR_URL",
     "RUSTUP_DIST_SERVER",
     "RUSTUP_UPDATE_ROOT",
+    // npm packages that mise installs with every Node, and other version
+    // managers' directories whose tools it takes over.
+    "NODE_DEFAULT_PACKAGES_FILE",
+    "NODENV_ROOT",
+    "NVM_DIR",
+    "PYENV_ROOT",
     // Go's settings file.
     "GOENV",
     // Which servers learn a module's name. jdix is to follow these too.
@@ -154,6 +167,11 @@ mod tests {
         "NIX_SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "CURL_HOME",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_SSL_NO_VERIFY",
         "NIX_CONFIG",
         "NIX_CONF_DIR",
         "NIX_USER_CONF_FILES",
@@ -166,9 +184,14 @@ mod tests {
         "NIX_STORE_DIR",
         "NIX_BUILD_SHELL",
         "NIX_SSHOPTS",
+        "CARGO_REGISTRY_INDEX",
         "NODE_BUILD_MIRROR_URL",
         "RUSTUP_DIST_SERVER",
         "RUSTUP_UPDATE_ROOT",
+        "NODE_DEFAULT_PACKAGES_FILE",
+        "NODENV_ROOT",
+        "NVM_DIR",
+        "PYENV_ROOT",
         "GOENV",
         "GONOPROXY",
         "GOPRIVATE",
@@ -267,6 +290,12 @@ mod tests {
             "-overlay=x.json",
             "-modfile=x.mod",
             "-insecure",
+            "-exec=x",
+            "-mod=vendor -exec=x",
+            "-C=x",
+            "-vettool=x",
+            "-pkgdir=x",
+            "-gccgoflags=x",
             "x",
         ] {
             assert!(steers("GOFLAGS", value), "{value}");
