@@ -122,7 +122,8 @@ impl ProjectGrants {
 
     /// The grants that allow a Go proxy fetch: the grant for
     /// `go_sum_sha256` when there is one, else a granted pattern for each of
-    /// `modules` (which must not be empty). The caller still checks each
+    /// `modules` (which must not be empty). Write a module as `path@version`:
+    /// a grant for one version does not match a path alone. The caller still checks each
     /// `module@version` against the list before fetching.
     pub fn go_proxy<S: AsRef<str>>(
         &self,

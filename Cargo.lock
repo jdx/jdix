@@ -1943,6 +1943,7 @@ dependencies = [
  "toml",
  "usage-config",
  "usage-rs",
+ "zip",
 ]
 
 [[package]]

@@ -4,6 +4,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod evaluations;
+mod go_proxy;
 mod inputs;
 mod support;
 

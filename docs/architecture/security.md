@@ -25,12 +25,24 @@ Rather than scattering separate CLI approval flags across commands, `jdix trust`
 | `project` | Base trust for a directory: flake evaluation, realization, and sandboxed `stdenv` env capture |
 | `hook` | Pinned to the SHA-256 of `shellHook` (auto-reprompts if the hook text changes) |
 | `nix-config` | Exact substituter URLs and trusted public keys declared in `flake.nix` `nixConfig` |
-| `go-proxy` | Reviewed `go.sum` SHA-256 or explicit Go module patterns (prevents leaking private module paths to `proxy.golang.org`, and automatically recognizes Go vendor/toolchain derivations once granted) |
+| `go-proxy` | Reviewed `go.sum` SHA-256 or explicit Go module patterns (prevents leaking private module paths to `proxy.golang.org` and `storage.googleapis.com`, and automatically recognizes Go vendor/toolchain derivations once granted) |
 | `env:<VAR>` | Per-project approval for a specific code-bearing environment variable exported by a flake |
+
+### Go modules
+
+A build that vendors Go modules gets them from the public Go proxy, `proxy.golang.org`, which learns the name and version of each module that it is asked for. It redirects large modules to `storage.googleapis.com`, which then learns the same about them. A private module's name can be a secret, so `jdix` asks first, and sends neither host a name before that. A redirect to any other host is an error. It never contacts Go's checksum database.
+
+- `jdix` first gets only the sources that contain the `go.sum` files. Then one question covers the modules of all Go dependencies of the package. For a project it names up to 40 modules that are not on a well-known public host, and only counts the others. `jdix trust --show go-proxy` lists every name, and sends nothing. For a remote flake the question itself lists every name. It asks again only if a source is itself a Go module, or if a Go fetch has to take over from another recipe that refuses its input, and `jdix build A B` asks for each package.
+- A `go-proxy=sha256:<digest>` grant covers every module version in one exact `go.sum` and nothing else. If the file changes, `jdix` asks again.
+- A `go-proxy:module=<pattern>` grant covers modules by path, in any version. `github.com/acme/*` matches everything below that path. With a version, `go-proxy:module=github.com/acme/lib@v1.2.0`, it covers only that one. All modules of a `go.sum` have to match.
+- With gomod2nix, a flake can fetch a module that no `go.sum` of the project lists. A yes then covers only the module version that was shown.
+- A dependency can have a `go.sum` that is not in your project. Then the build has to run once before `jdix trust` can show and pin it.
+- A remote flake such as `github:owner/repo` has no project to hold a grant. On a terminal, `jdix` asks for that one run. In CI, clone it and grant the modules to the clone.
+- Whatever is granted, each module has to match its hash in `go.sum`, and the output has to match the hash that the flake pins.
 
 ### Interactive vs. CI behavior
 
-- **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or actual Go module names/count + `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
+- **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
 - **Non-interactive / CI:** Fails closed with the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
 - **`env:<VAR>` never prompts:** a variable without a grant is left out, the command goes on, and stderr shows the command that allows it.
 - **Inspect & revoke anytime:**

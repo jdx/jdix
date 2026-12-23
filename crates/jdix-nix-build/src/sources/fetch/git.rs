@@ -322,6 +322,7 @@ pub(super) fn ls_refs<R: Read>(
             headers: &UPLOAD_PACK_HEADERS,
             body: Some(&body),
             final_url: None,
+            hosts: None,
         },
         MAX_REF_LISTING,
         label,
@@ -740,6 +741,7 @@ fn fetch_rev_tree<R: Read>(
                 headers: &UPLOAD_PACK_HEADERS,
                 body: Some(&body),
                 final_url: None,
+                hosts: None,
             },
             MAX_REF_LISTING.min(budget.transfer),
         )?
@@ -770,6 +772,7 @@ fn fetch_rev_tree<R: Read>(
             headers: &UPLOAD_PACK_HEADERS,
             body: Some(&body),
             final_url: None,
+            hosts: None,
         },
         tree_fetch.max_transfer,
     )?
@@ -844,6 +847,7 @@ impl<'a> Remote<'a> {
                 headers: &UPLOAD_PACK_HEADERS,
                 body: Some(&body),
                 final_url: None,
+                hosts: None,
             },
             fetch.max_transfer,
             self.label,
@@ -1019,6 +1023,7 @@ fn advertisement<R: Read>(
             headers: &[("Git-Protocol", "version=2")],
             body: None,
             final_url: Some(&final_url),
+            hosts: None,
         },
         max,
     )?;

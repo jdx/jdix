@@ -36,7 +36,7 @@ pub(super) struct Receipt {
 }
 
 /// One node's result.
-struct Done {
+pub(super) struct Done {
     outputs: StoreOutputs,
     /// Where a fixed output came from.
     source: Option<FixedSource>,
@@ -45,7 +45,7 @@ struct Done {
 }
 
 /// The objects realized so far, and which one each output edge names.
-struct Walk<'g> {
+pub(super) struct Walk<'g> {
     graph: &'g BuildGraph,
     pool: Pool,
     built: BTreeMap<Input, String>,
@@ -97,7 +97,7 @@ impl<'g> Walk<'g> {
 
     /// A fixed output's inputs. The pool may hold an object staged for
     /// another node, which is not this one's input.
-    fn sources(&self, node: &Node) -> Result<Pool, BuildError> {
+    pub(super) fn sources(&self, node: &Node) -> Result<Pool, BuildError> {
         self.pool.only(self.bindings(node).values())
     }
 
@@ -183,18 +183,38 @@ impl BuildGraph {
         &self,
         label: &str,
         cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
+        sandboxed: bool,
+        execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
+    ) -> Result<Vec<NodeOutputs>, BuildError> {
+        let (_, nodes) = self.walk(label, cache, fetcher, sandboxed, None, execute)?;
+        Ok(cache.finish(nodes))
+    }
+
+    /// Realize every node, or only those at `only`, in graph order, one at a
+    /// time. What the nodes at `only` depend on must be among them. The caller
+    /// lists the builds of a whole graph with [BuildCache::finish].
+    pub(super) fn walk(
+        &self,
+        label: &str,
+        cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
         sandboxed: bool,
+        only: Option<&BTreeSet<usize>>,
         mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
-    ) -> Result<Vec<NodeOutputs>, BuildError> {
+    ) -> Result<(Walk<'_>, Vec<Done>), BuildError> {
         self.check_shell(sandboxed)?;
         let one = MaxJobs::Limit(NonZeroU32::MIN);
         let cores = Limits::new(Some(one), self.cores, self.builds()).cores;
         let recording = cache.is_recording();
         let mut walk = Walk::new(self);
-        let mut nodes = Vec::with_capacity(self.nodes.len());
-        let task = Task::counted(label, self.nodes.len() as u64);
-        for node in &self.nodes {
+        let count = only.map_or(self.nodes.len(), BTreeSet::len);
+        let mut nodes = Vec::with_capacity(count);
+        let task = Task::counted(label, count as u64);
+        for (at, node) in self.nodes.iter().enumerate() {
+            if only.is_some_and(|only| !only.contains(&at)) {
+                continue;
+            }
             task.message(format!("{STORE}{}", node.name));
             let done = match &node.recipe {
                 Recipe::Fixed(fixed) => {
@@ -214,7 +234,7 @@ impl BuildGraph {
                     let (outputs, receipt) =
                         build(node, drv, plan, earlier.as_ref(), recording, &mut execute)
                             .inspect_err(|_| {
-                                if label == BUILDING {
+                                if label == BUILDING || only.is_some() {
                                     report_failure(&task, node);
                                 }
                             })?;
@@ -231,7 +251,7 @@ impl BuildGraph {
             task.advance(1);
         }
         task.finish();
-        Ok(cache.finish(nodes))
+        Ok((walk, nodes))
     }
 
     /// Realize every node, up to `limits.jobs` builds at the same time, each
@@ -512,12 +532,7 @@ impl State {
 impl<'g> Queue<'g> {
     fn new(graph: &'g BuildGraph, task: &'g Task, builds: bool) -> Self {
         let nodes = &graph.nodes;
-        let mut index = BTreeMap::new();
-        for (at, node) in nodes.iter().enumerate() {
-            for key in node.aliases.iter().chain([&node.name]) {
-                index.insert(key.as_str(), at);
-            }
-        }
+        let index = graph.index();
         let mut dependents = vec![Vec::new(); nodes.len()];
         let mut state = State {
             waiting: Vec::with_capacity(nodes.len()),

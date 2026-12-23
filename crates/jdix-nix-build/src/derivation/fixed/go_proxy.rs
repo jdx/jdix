@@ -15,12 +15,18 @@ use {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod offline;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod request;
 #[cfg(test)]
 mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use offline::{GoProxyInput, GoProxyLimits};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use offline::{MAX_MOD_BYTES, Pins};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use request::GoProxyRequest;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use request::listed;
 
 pub(super) const PROXY: &str = "https://proxy.golang.org/";
 
@@ -35,15 +41,24 @@ const FETCH_SCRIPTS: &[&str] = &[
 
 /// Explicit host approval to request exact, publicly available Go modules
 /// from proxy.golang.org. Supply only module and version pairs the host
-/// allows sharing with that service.
+/// allows sharing with that service, and with the storage that it redirects to
+/// for large modules: see [Self::HOSTS].
 #[derive(Clone, Debug, Default)]
 pub struct PublicGoProxy {
     approved: BTreeSet<GoModule>,
     // Offline replay can only enable Go for producers selected at recording.
     recorded: Option<BTreeSet<String>>,
+    // Plan what is not approved too, and leave the decision to the run.
+    undecided: bool,
 }
 
 impl PublicGoProxy {
+    /// The hosts that learn the names and versions of approved modules: the
+    /// proxy, and where it redirects to for the archives of large modules.
+    /// [crate::Request::hosts] has them, so that no other redirect is followed.
+    /// A transport that gets only a URL has to see to that itself.
+    pub const HOSTS: &'static [&'static str] = &["proxy.golang.org", "storage.googleapis.com"];
+
     pub fn new<'a>(
         versions: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, BuildError> {
@@ -57,7 +72,7 @@ impl PublicGoProxy {
             .collect::<Result<_, _>>()
             .map(|approved| Self {
                 approved,
-                recorded: None,
+                ..Self::default()
             })
     }
 
@@ -66,6 +81,7 @@ impl PublicGoProxy {
         Self {
             approved: self.approved.clone(),
             recorded: Some(drvs.collect()),
+            undecided: self.undecided,
         }
     }
 
@@ -77,6 +93,10 @@ impl PublicGoProxy {
 
     pub(super) fn allows(&self, module: &GoModule) -> bool {
         self.approved.contains(module)
+    }
+
+    pub(super) fn is_undecided(&self) -> bool {
+        self.undecided
     }
 }
 
@@ -130,6 +150,11 @@ impl GoModule {
             path: path.into(),
             version: version.into(),
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn parts(&self) -> (&str, &str) {
+        (&self.path, &self.version)
     }
 
     fn url(&self) -> String {

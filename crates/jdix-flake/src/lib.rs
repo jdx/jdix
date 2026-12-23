@@ -166,6 +166,20 @@ pub trait TrustPolicy {
         flake: &source::Flake,
         settings: &std::collections::BTreeMap<String, String>,
     ) -> Result<nix_config::Applied>;
+
+    /// Whether a build of `flake` may ask the public Go proxy
+    /// (`proxy.golang.org`) for the modules of all `requests`. The proxy learns
+    /// their names and versions, which can be private, and so does
+    /// `storage.googleapis.com`, where it keeps large modules. Nothing has been
+    /// sent for them yet. `true` allows exactly these for this run. Anything else stops
+    /// the build, with the error if there is one. The default allows nothing.
+    fn go_modules(
+        &self,
+        _flake: &source::Flake,
+        _requests: &[jdix_nix_build::GoProxyRequest],
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Applies no flake setting.

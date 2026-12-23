@@ -541,6 +541,31 @@ fn go_proxy_patterns() {
 }
 
 #[test]
+fn a_module_grant_can_be_for_one_version() {
+    let f = fixture();
+    f.allow(Grant::Project);
+    let AllowRequest::Grant(grant) =
+        AllowRequest::parse("go-proxy:module=corp.example/x@v1.0.0").unwrap()
+    else {
+        panic!("not a grant");
+    };
+    f.allow(grant);
+    f.allow(Grant::go_proxy_module("github.com/acme/*").unwrap());
+    let loaded = f.load();
+    let allowed = |module: &str| loaded.go_proxy(None, &[module]).is_some();
+    assert!(allowed("corp.example/x@v1.0.0"));
+    for other in [
+        "corp.example/x@v1.0.1",
+        "corp.example/x",
+        "corp.example/x/y@v1.0.0",
+    ] {
+        assert!(!allowed(other), "{other}");
+    }
+    assert!(allowed("github.com/acme/a@v2.0.0") && allowed("github.com/acme/a"));
+    assert!(!allowed("github.com/acme@v2.0.0"));
+}
+
+#[test]
 fn every_grant_needs_project() {
     let f = fixture();
     f.allow(Grant::hook(".", "a", A).unwrap());

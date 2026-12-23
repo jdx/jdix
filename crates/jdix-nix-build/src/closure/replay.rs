@@ -802,6 +802,25 @@ impl RecordedPlan {
         self.realize_package_with_fetcher(super::execute::send_upstream(send))
     }
 
+    /// Like [Self::realize_trusted_with_requests], asking the host about the
+    /// Go modules that nothing approves yet. Plan with
+    /// [crate::PublicGoProxy::undecided], or such a plan is refused already.
+    ///
+    /// Only what the sources with their `go.sum` files need is fetched and
+    /// built before the question, never a Go module. `ask` gets all requests
+    /// in one call, and `true` allows exactly the listed modules for this run.
+    /// Anything else stops it with nothing sent to the Go proxy. `ask` is
+    /// called again only for a source that itself needs Go modules, or if a Go
+    /// fetch takes over from another recipe that refuses its input.
+    pub fn realize_trusted_asking<R: Read>(
+        self,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+        ask: impl FnMut(&[crate::GoProxyRequest]) -> Result<bool, BuildError>,
+    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        let upstream = super::execute::send_upstream(send);
+        self.realize_package_with_fetcher(super::execute::asking(upstream, ask))
+    }
+
     fn realize_package_with_fetcher(
         self,
         upstream: impl super::execute::IntoFetcher,
@@ -839,6 +858,18 @@ impl RecordedPlan {
         send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
     ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
         self.realize_dev_shell_with_fetcher(closure, super::execute::send_upstream(send))
+    }
+
+    /// Like [Self::realize_dev_shell_trusted_with_requests], asking the host
+    /// about Go modules as [Self::realize_trusted_asking] does.
+    pub fn realize_dev_shell_trusted_asking<R: Read>(
+        self,
+        closure: &FlakeClosure,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+        ask: impl FnMut(&[crate::GoProxyRequest]) -> Result<bool, BuildError>,
+    ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
+        let upstream = super::execute::send_upstream(send);
+        self.realize_dev_shell_with_fetcher(closure, super::execute::asking(upstream, ask))
     }
 
     fn realize_dev_shell_with_fetcher(

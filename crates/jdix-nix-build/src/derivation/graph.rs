@@ -11,6 +11,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod go_proxy;
 mod limits;
 mod schedule;
 
@@ -690,8 +692,12 @@ impl BuildGraph {
     pub(crate) fn execute_each_trusted(
         &self,
         cache: &mut BuildCache,
-        fetcher: Option<&mut Fetcher<'_>>,
+        mut fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(fetcher) = fetcher.as_deref_mut() {
+            self.ask_for_go_modules(cache, fetcher, true, StorePlan::execute_built)?;
+        }
         let outputs = self.execute(cache, fetcher, StorePlan::execute_built)?;
         Ok(self
             .order()
@@ -710,8 +716,11 @@ impl BuildGraph {
     pub(crate) fn execute_each_unsandboxed(
         &self,
         cache: &mut BuildCache,
-        fetcher: Option<&mut Fetcher<'_>>,
+        mut fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
+        if let Some(fetcher) = fetcher.as_deref_mut() {
+            self.ask_for_go_modules(cache, fetcher, false, StorePlan::execute_unsandboxed)?;
+        }
         let outputs = self.run_each(
             BUILDING,
             cache,

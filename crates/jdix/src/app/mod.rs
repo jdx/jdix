@@ -13,6 +13,7 @@ mod doctor;
 mod eval;
 mod flake;
 mod gc;
+mod go_proxy;
 mod hold;
 mod mcp;
 mod native;
@@ -172,9 +173,10 @@ impl Context {
     /// A session for lock commands, which apply `--override-input`
     /// themselves.
     pub fn session_for_lock(&self) -> Result<realise::Session> {
+        let cache_dir = dirs::cache_from(self.config.cache_dir.as_deref())?;
         let settings = jdix_flake::Settings {
             root: dirs::root_from(self.config.root.as_deref())?,
-            cache_dir: dirs::cache_from(self.config.cache_dir.as_deref())?,
+            cache_dir: cache_dir.clone(),
             substituters: self.config.substituters.clone(),
             trusted_public_keys: self.config.trusted_public_keys.clone(),
             offline: self.globals.offline,
@@ -207,6 +209,9 @@ impl Context {
                 self.config.bash_prompt.is_some(),
                 self.config.bash_prompt_suffix.is_some(),
             ],
+            cache_dir,
+            go_allowed: std::cell::Cell::new(false),
+            offline: self.globals.offline,
         };
         let mut session = realise::Session::new(settings, Box::new(report), Box::new(trust))?;
         session.no_build = self.config.no_local_builds;
