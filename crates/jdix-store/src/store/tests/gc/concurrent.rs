@@ -1,0 +1,545 @@
+//! [Registry::install_concurrent] keeps every guarantee of
+//! [Registry::install] while objects arrive in any order and share one flush.
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+const PROOFS: &str = ".mise-pkg-roots-v1/narinfo-v1";
+
+fn path(index: usize) -> String {
+    format!("{PREFIX}{index:0>32}-pkg-{index}")
+}
+
+fn name(index: usize) -> String {
+    path(index)[PREFIX.len()..].to_owned()
+}
+
+/// A chain of signed objects, the root first. Each links a file of the next
+/// with an absolute store path, which the regular layout must rewrite.
+struct Chain(Vec<Cache>);
+
+impl Chain {
+    fn new(len: usize) -> Self {
+        let last = len - 1;
+        Self::with(len, |index| {
+            if index == last {
+                "file".to_owned()
+            } else {
+                format!("{}/file", path(index + 1))
+            }
+        })
+    }
+
+    fn with(len: usize, target: impl Fn(usize) -> String) -> Self {
+        let object = |index: usize| {
+            // Distinct contents, so that every archive has its own URL.
+            let link = target(index);
+            let id = index.to_string();
+            let bytes = nar(&[
+                "(",
+                "type",
+                "directory",
+                "entry",
+                "(",
+                "name",
+                "file",
+                "node",
+                "(",
+                "type",
+                "regular",
+                "contents",
+                &id,
+                ")",
+                ")",
+                "entry",
+                "(",
+                "name",
+                "link",
+                "node",
+                "(",
+                "type",
+                "symlink",
+                "target",
+                &link,
+                ")",
+                ")",
+                ")",
+            ]);
+            let reference = if index + 1 < len {
+                path(index + 1)
+            } else {
+                String::new()
+            };
+            Cache::signed(&path(index), &reference, &bytes, &bytes)
+        };
+        Self((0..len).map(object).collect())
+    }
+
+    fn client(&self) -> &Client {
+        &self.0[0].client
+    }
+
+    fn url(&self, index: usize) -> &str {
+        let info = &self.0[index].info;
+        info.lines().find_map(|l| l.strip_prefix("URL: ")).unwrap()
+    }
+
+    /// The object an archive request is for, or none for a narinfo.
+    fn archive(&self, key: &str) -> Option<usize> {
+        (0..self.0.len()).find(|&index| self.url(index) == key)
+    }
+
+    fn fetch(&self, key: &str) -> io::Result<&[u8]> {
+        if let Some(index) = self.archive(key) {
+            return Ok(&self.0[index].file);
+        }
+        let index: usize = key
+            .strip_suffix(".narinfo")
+            .and_then(|hash| hash.parse().ok())
+            .unwrap_or_else(|| panic!("unexpected key {key}"));
+        Ok(self.0[index].info.as_bytes())
+    }
+
+    fn install<'a>(&self, registry: &'a Registry) -> Result<gc::LeasedInstall<'a>, Error> {
+        registry.install_concurrent(self.client(), &path(0), 8, |key| self.fetch(key))
+    }
+
+    fn installed(&self, store: &Path) -> Vec<usize> {
+        (0..self.0.len())
+            .filter(|&index| store.join(name(index)).symlink_metadata().is_ok())
+            .collect()
+    }
+}
+
+use crate::gc;
+
+fn setup() -> (tempfile::TempDir, PathBuf, Registry) {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    (temp, store, registry)
+}
+
+fn proofs(store: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut proofs: Vec<_> = fs::read_dir(store.join(PROOFS))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, fs::read(entry.path()).unwrap())
+        })
+        .collect();
+    proofs.sort();
+    proofs
+}
+
+fn stages(store: &Path) -> usize {
+    fs::read_dir(store)
+        .unwrap()
+        .filter(|entry| is_stage_name(&entry.as_ref().unwrap().file_name()))
+        .count()
+}
+
+#[test]
+fn it_matches_a_sequential_install_whatever_order_archives_arrive_in() {
+    let chain = Chain::new(6);
+    let (_first, expected, registry) = setup();
+    let sequential = registry
+        .install(chain.client(), &path(0), |key| chain.fetch(key))
+        .unwrap();
+
+    let (_second, store, registry) = setup();
+    let arrived = AtomicUsize::new(0);
+    let concurrent = registry
+        .install_concurrent(chain.client(), &path(0), 8, |key| {
+            // The root arrives first and its deepest dependency last, the
+            // opposite of the order they are published in.
+            if let Some(index) = chain.archive(key) {
+                while arrived.load(Ordering::SeqCst) < index {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                arrived.fetch_add(1, Ordering::SeqCst);
+            }
+            chain.fetch(key)
+        })
+        .unwrap();
+    assert_eq!(arrived.load(Ordering::SeqCst), 6);
+
+    let objects = |install: &gc::LeasedInstall<'_>| -> Vec<_> {
+        install.objects().iter().map(|o| o.object.clone()).collect()
+    };
+    assert_eq!(objects(&concurrent), objects(&sequential));
+    assert_eq!(concurrent.root().store_path, path(0));
+    for index in 0..6 {
+        let link = |store: &Path| fs::read_link(store.join(name(index)).join("link")).unwrap();
+        assert_eq!(link(&store), link(&expected));
+        assert!(!link(&store).is_absolute());
+        assert!(fs::read(store.join(name(index)).join("link")).is_ok());
+    }
+    assert_eq!(proofs(&store), proofs(&expected));
+    assert_eq!(registry.objects(chain.client()).unwrap().len(), 6);
+    assert_eq!(stages(&store), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_batch_shares_one_flush_and_reports_only_durable_objects() {
+    for len in [3, 12] {
+        let chain = Chain::new(len);
+        let (_temp, store, registry) = setup();
+        if !batched_sync(&File::open(&store).unwrap()).unwrap() {
+            return;
+        }
+        DEVICE_FLUSHES.with(|n| n.set(0));
+        SYNC_LOG.with(|log| log.borrow_mut().clear());
+        drop(chain.install(&registry).unwrap());
+        assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+        // The trees, then every rename, dependencies first, then one sync.
+        let mut expected = vec!["sync".to_owned()];
+        expected.extend((0..len).rev().map(|i| format!("rename {}", name(i))));
+        expected.push("sync".to_owned());
+        assert_eq!(SYNC_LOG.with(|log| log.take()), expected);
+    }
+}
+
+#[test]
+fn a_link_to_a_missing_dependency_file_is_refused_before_its_object_is_published() {
+    // Object 1 links a file object 2 does not have. Its own NAR is intact.
+    let chain = Chain::with(4, |index| match index {
+        3 => "file".to_owned(),
+        1 => format!("{}/absent", path(2)),
+        _ => format!("{}/file", path(index + 1)),
+    });
+    let (_first, sequential_store, registry) = setup();
+    let sequential = registry
+        .install(chain.client(), &path(0), |key| chain.fetch(key))
+        .err()
+        .unwrap();
+    let (_second, store, registry) = setup();
+    let concurrent = chain.install(&registry).err().unwrap();
+    assert_eq!(concurrent.to_string(), sequential.to_string());
+    assert!(concurrent.to_string().contains(&path(1)), "{concurrent}");
+    assert_eq!(chain.installed(&store), [2, 3]);
+    assert_eq!(proofs(&store), proofs(&sequential_store));
+    assert_eq!(stages(&store), 0);
+}
+
+#[test]
+fn a_link_outside_the_signed_references_is_refused() {
+    // Object 0 references only object 1.
+    let chain = Chain::with(3, |index| match index {
+        0 => format!("{}/file", path(2)),
+        1 => format!("{}/file", path(2)),
+        _ => "file".to_owned(),
+    });
+    let (_temp, store, registry) = setup();
+    let error = chain.install(&registry).err().unwrap();
+    let Error::Store { path: at, source } = error else {
+        panic!("unexpected {error}");
+    };
+    assert_eq!(at, path(0));
+    assert_eq!(source.to_string(), "unverified symlink dependency");
+    assert_eq!(chain.installed(&store), [1, 2]);
+}
+
+#[test]
+fn a_failed_archive_keeps_what_precedes_it_and_a_retry_fetches_the_rest() {
+    let chain = Chain::new(6);
+    let (_temp, store, registry) = setup();
+    let error = registry
+        .install_concurrent(chain.client(), &path(0), 8, |key| {
+            match chain.archive(key) {
+                // Two failures: the one a sequential install meets first is
+                // reported, though the other happens earlier.
+                Some(2) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    Err(io::Error::other("connection reset"))
+                }
+                Some(0) => Err(io::Error::other("too late")),
+                _ => chain.fetch(key),
+            }
+        })
+        .err()
+        .unwrap();
+    let Error::Store { path: at, source } = error else {
+        panic!("unexpected {error}");
+    };
+    assert_eq!(
+        (at, source.to_string()),
+        (path(2), "connection reset".into())
+    );
+    assert_eq!(chain.installed(&store), [3, 4, 5]);
+    assert_eq!(stages(&store), 0);
+    // Each has its proof, so nothing left behind blocks a collection.
+    assert_eq!(proofs(&store).len(), 3);
+    assert_eq!(registry.objects(chain.client()).unwrap().len(), 3);
+
+    let fetched = Mutex::new(BTreeSet::new());
+    let install = registry
+        .install_concurrent(chain.client(), &path(0), 8, |key| {
+            if let Some(index) = chain.archive(key) {
+                fetched.lock().unwrap().insert(index);
+            }
+            chain.fetch(key)
+        })
+        .unwrap();
+    assert_eq!(*fetched.lock().unwrap(), BTreeSet::from([0, 1, 2]));
+    assert_eq!(install.objects().len(), 6);
+    assert_eq!(registry.objects(chain.client()).unwrap().len(), 6);
+}
+
+#[test]
+fn a_corrupt_archive_is_never_published() {
+    let chain = Chain::new(4);
+    let (_temp, store, registry) = setup();
+    let wrong = Chain::with(4, |_| "elsewhere".to_owned());
+    let error = registry
+        .install_concurrent(chain.client(), &path(0), 8, |key| {
+            match chain.archive(key) {
+                Some(1) => Ok(wrong.0[1].file.as_slice()),
+                _ => chain.fetch(key),
+            }
+        })
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains(&path(1)), "{error}");
+    assert_eq!(chain.installed(&store), [2, 3]);
+    assert_eq!(stages(&store), 0);
+}
+
+// The identity of object `index` with the same path but other contents.
+fn conflicting(index: usize) -> Object {
+    let bytes = nar(&["(", "type", "regular", "contents", "edit", ")"]);
+    let cache = Cache::signed(&path(index), "", &bytes, &bytes);
+    cache.client.parse(&path(index), &cache.info).unwrap()
+}
+
+#[test]
+fn a_conflicting_root_stops_the_install_before_any_archive() {
+    let chain = Chain::new(4);
+    let (_temp, store, registry) = setup();
+    let wrong = conflicting(2);
+    let lease = registry.lease(&wrong).unwrap();
+    let attempt = |archives: &AtomicUsize| {
+        registry
+            .install_concurrent(chain.client(), &path(0), 8, |key| {
+                archives.fetch_add(usize::from(chain.archive(key).is_some()), Ordering::SeqCst);
+                chain.fetch(key)
+            })
+            .map(drop)
+    };
+    let archives = AtomicUsize::new(0);
+    let error = attempt(&archives).unwrap_err();
+    assert!(
+        error.to_string().contains("registered root disagrees"),
+        "{error}"
+    );
+    assert_eq!(archives.load(Ordering::SeqCst), 0);
+    assert!(chain.installed(&store).is_empty());
+    drop(lease);
+    attempt(&archives).unwrap();
+    assert_eq!(archives.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn a_root_claimed_during_the_downloads_stops_publication() {
+    let chain = Chain::new(4);
+    let (_temp, store, registry) = setup();
+    let wrong = conflicting(1);
+    let claimed = Mutex::new(None);
+    let error = registry
+        .install_concurrent(chain.client(), &path(0), 8, |key| {
+            if chain.archive(key) == Some(0) {
+                *claimed.lock().unwrap() = Some(registry.lease(&wrong).unwrap());
+            }
+            chain.fetch(key)
+        })
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("registered root disagrees"),
+        "{error}"
+    );
+    assert!(store.join(name(1)).symlink_metadata().is_err());
+    assert!(store.join(name(0)).symlink_metadata().is_err());
+    assert_eq!(stages(&store), 0);
+    // Every object that was published has its proof.
+    let recorded = registry.signed(&path(3)).unwrap().is_some();
+    assert_eq!(recorded, store.join(name(3)).exists());
+    drop(claimed.into_inner().unwrap());
+    chain
+        .install(&registry)
+        .unwrap()
+        .publish(|| Ok(()))
+        .unwrap();
+    // The other way round, the installed object keeps the claim out.
+    assert!(registry.pin(&wrong).is_err());
+    assert!(registry.lease(&wrong).is_err());
+}
+
+#[test]
+fn a_proof_for_other_contents_is_never_replaced() {
+    let chain = Chain::new(2);
+    let (_temp, store, registry) = setup();
+    let bytes = nar(&["(", "type", "regular", "contents", "edit", ")"]);
+    let other = Cache::signed(&path(1), "", &bytes, &bytes);
+    drop(
+        registry
+            .install_concurrent(&other.client, &path(1), 8, |key| Ok(other.fetch(key)))
+            .unwrap(),
+    );
+    let before = proofs(&store);
+    assert!(chain.install(&registry).is_err());
+    // Not even once its tree is gone, as after a collection.
+    fs::remove_file(store.join(name(1))).unwrap();
+    assert!(chain.install(&registry).is_err());
+    assert_eq!(proofs(&store), before);
+    assert!(chain.installed(&store).is_empty());
+}
+
+#[test]
+fn installs_of_one_closure_at_once_agree() {
+    let chain = Chain::new(12);
+    let (_temp, store, registry) = setup();
+    let barrier = Barrier::new(3);
+    std::thread::scope(|scope| {
+        let installs: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    registry
+                        .install_concurrent(chain.client(), &path(0), 4, |key| {
+                            // Everyone has decided to download everything.
+                            if key == chain.url(11) {
+                                barrier.wait();
+                            }
+                            chain.fetch(key)
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        for install in installs {
+            assert_eq!(install.join().unwrap().objects().len(), 12);
+        }
+    });
+    assert_eq!(registry.objects(chain.client()).unwrap().len(), 12);
+    assert_eq!(proofs(&store).len(), 12);
+    assert_eq!(stages(&store), 0);
+}
+
+#[test]
+fn a_reused_object_waits_for_a_dependency_downloaded_again() {
+    let chain = Chain::new(4);
+    let (_temp, store, registry) = setup();
+    drop(chain.install(&registry).unwrap());
+    // Object 1 stays installed while the object it links into is replaced.
+    let lost = store.join(name(2));
+    fs::set_permissions(&lost, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&lost).unwrap();
+    let install = registry
+        .install_concurrent(chain.client(), &path(0), 8, |key| {
+            assert!(matches!(chain.archive(key), None | Some(2)));
+            chain.fetch(key)
+        })
+        .unwrap();
+    assert_eq!(install.objects().len(), 4);
+    assert_eq!(fs::read(store.join(name(1)).join("link")).unwrap(), b"2");
+}
+
+#[test]
+fn reuse_verifies_contents_and_accepts_only_recorded_links() {
+    let chain = Chain::new(3);
+    let (temp, store, registry) = setup();
+    registry.enable_links().unwrap();
+    let install = chain.install(&registry).unwrap();
+    let objects: Vec<_> = install.objects().iter().map(|o| &o.object).collect();
+    let linked = temp.path().join("prefix");
+    let file = store.join(name(1)).join("file");
+    fs::hard_link(&file, &linked).unwrap();
+    assert!(chain.install(&registry).is_err());
+    fs::remove_file(&linked).unwrap();
+    registry.record_links(&objects).unwrap();
+    fs::hard_link(&file, &linked).unwrap();
+    drop(chain.install(&registry).unwrap());
+    // An edit through the prefix reaches the store and is caught.
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&linked, "x").unwrap();
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(chain.install(&registry).is_err());
+}
+
+#[test]
+fn missing_proofs_are_recorded_on_reuse() {
+    let chain = Chain::new(3);
+    let (_temp, store, registry) = setup();
+    // As an install leaves them that stops between the renames of its trees
+    // and those of their proofs.
+    chain
+        .client()
+        .install(&path(0), &store, |key| chain.fetch(key))
+        .unwrap();
+    assert!(registry.objects(chain.client()).unwrap().is_empty());
+    let install = registry
+        .install_concurrent(chain.client(), &path(0), 8, |key| {
+            assert!(chain.archive(key).is_none());
+            chain.fetch(key)
+        })
+        .unwrap();
+    assert_eq!(install.objects().len(), 3);
+    assert_eq!(registry.objects(chain.client()).unwrap().len(), 3);
+}
+
+#[test]
+fn interrupted_install_process() {
+    if std::env::var_os("MISE_PKG_TEST_CONCURRENT_CHILD").is_none() {
+        return;
+    }
+    let registry = Registry::open(Path::new("store")).unwrap();
+    let chain = Chain::new(6);
+    let staged = AtomicBool::new(false);
+    let _ = registry.install_concurrent(chain.client(), &path(0), 8, |key| {
+        if chain.archive(key) == Some(0) {
+            // Let the others reach staging, then lose the process.
+            std::thread::sleep(Duration::from_millis(200));
+            staged.store(stages(Path::new("store")) > 0, Ordering::SeqCst);
+            std::process::exit(if staged.load(Ordering::SeqCst) { 17 } else { 1 });
+        }
+        chain.fetch(key)
+    });
+    unreachable!("the install outlived its process");
+}
+
+#[test]
+fn an_interrupted_install_is_recovered() {
+    let (temp, store, registry) = setup();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::gc::concurrent::interrupted_install_process",
+        ])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("MISE_PKG_TEST_CONCURRENT_CHILD", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    assert!(stages(&store) > 0);
+    // A crash can also leave proofs written but not yet named.
+    let stale = store.join(PROOFS).join(".pending-0123456789abcdef");
+    fs::write(&stale, "unfinished").unwrap();
+
+    let chain = Chain::new(6);
+    let install = chain.install(&registry).unwrap();
+    assert_eq!(install.objects().len(), 6);
+    assert_eq!(stages(&store), 0);
+    drop(install);
+    // Collection removes what nothing can finish, and no committed proof.
+    let reclaimed = registry
+        .reclaim(chain.client(), 1, 0, 0, || Ok(vec![]))
+        .unwrap();
+    assert_eq!(reclaimed.objects, 0);
+    assert!(!stale.exists());
+    assert_eq!(registry.objects(chain.client()).unwrap().len(), 6);
+}

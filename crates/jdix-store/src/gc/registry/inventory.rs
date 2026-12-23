@@ -5,14 +5,15 @@ use super::{
     read_private_record, store, sync_directory,
 };
 use crate::gc::{Entry, Inventory, Plan, Root};
-use crate::{Client, Error, Installed, MAX_INFO, Object};
+use crate::{CachedObject, Client, Error, Installed, MAX_INFO, Object};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tempfile::{NamedTempFile, TempPath};
 
 pub(super) const DIRECTORY: &str = "narinfo-v1";
 const HEADER: u64 = 64 + 1; // hex identity and newline
@@ -86,6 +87,25 @@ pub(super) fn has_record(registry: &Path, path: &str) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Remove proofs an interrupted install left under their temporary names,
+/// which nothing reads. The caller holds the store's exclusive lock, so no
+/// install is still writing one.
+pub(super) fn clear_pending(registry: &Path) -> io::Result<()> {
+    let directory = registry.join(DIRECTORY);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if super::is_pending(&entry.file_name()) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// The signed object whose proof is recorded for `path`, as the proof
@@ -259,118 +279,243 @@ impl Observation<'_> {
     }
 }
 
+/// The exact narinfos an install fetched, by cache key, until each is written
+/// as its object's proof. Only collects bounded narinfos, never an archive.
+#[derive(Default)]
+struct Infos(Mutex<HashMap<String, Vec<u8>>>);
+
+enum Response<R> {
+    Info(Cursor<Vec<u8>>),
+    Archive(R),
+}
+
+impl<R: Read> Read for Response<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Info(input) => input.read(buf),
+            Self::Archive(input) => input.read(buf),
+        }
+    }
+}
+
+impl Infos {
+    fn keep<R: Read>(&self, key: &str, input: R) -> io::Result<Response<R>> {
+        if !key.ends_with(".narinfo") {
+            return Ok(Response::Archive(input));
+        }
+        let mut data = Vec::new();
+        input.take(MAX_INFO + 1).read_to_end(&mut data)?;
+        let mut infos = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        infos.insert(key.to_owned(), data.clone());
+        Ok(Response::Info(Cursor::new(data)))
+    }
+
+    fn take(&self, key: &str) -> io::Result<Vec<u8>> {
+        let mut infos = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        infos.remove(key).ok_or_else(|| invalid("missing narinfo"))
+    }
+}
+
+/// Checks an install against the registry and records its proofs, as the
+/// installer reports each step.
+struct Recorder<'a> {
+    registry: &'a Registry,
+    client: &'a Client,
+    infos: &'a Infos,
+    /// Where the proofs go, and the registry above it.
+    directory: PathBuf,
+    parent: PathBuf,
+    /// Proofs written before the flush of their batch, by name, which only
+    /// need a rename once their object is published.
+    prepared: HashMap<String, TempPath>,
+}
+
+impl<'a> Recorder<'a> {
+    fn new(registry: &'a Registry, client: &'a Client, infos: &'a Infos) -> Self {
+        let parent = registry.store.join(super::DIRECTORY);
+        Self {
+            registry,
+            client,
+            infos,
+            directory: parent.join(DIRECTORY),
+            parent,
+            prepared: HashMap::new(),
+        }
+    }
+
+    fn event(&mut self, event: store::InstallEvent<'_>) -> io::Result<()> {
+        use store::InstallEvent;
+        match event {
+            InstallEvent::Selected(selection) => self.selected(selection),
+            InstallEvent::Staged(objects) => self.staged(objects),
+            InstallEvent::Publishing(objects) => {
+                // Leases can start even for an absent tree. Check again
+                // under the rename lock, after the last transport call.
+                self.registry.check_objects(objects.iter().copied())?;
+                for object in objects {
+                    has_proof(&self.directory, self.client, object)?;
+                }
+                Ok(())
+            }
+            InstallEvent::Verified(object, publication) => self.verified(object, publication),
+            InstallEvent::Reported => sync_directory(&store::open_private(&self.directory)?),
+        }
+    }
+
+    fn selected(&self, selection: &[CachedObject]) -> io::Result<()> {
+        let guard = StoreLock::exclusive(store::open_private(&self.parent)?)?;
+        if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&self.directory)
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err);
+        }
+        // Persist any proofs left visible by a failed writer
+        // before allowing transport callbacks to take pins.
+        sync_directory(&store::open_private(&self.directory)?)?;
+        sync_directory(guard.file())?;
+        // Reject known conflicts before requesting any archive.
+        let objects = selection.iter().map(|item| &item.object);
+        self.registry.check_objects(objects.clone())?;
+        for object in objects {
+            has_proof(&self.directory, self.client, object)?;
+            super::links::recorded(&self.registry.store, object)?;
+        }
+        Ok(())
+    }
+
+    // The flush of the staged trees also makes these durable. Nothing reads
+    // one under its temporary name, and an install that fails removes it.
+    fn staged(&mut self, objects: &[&Object]) -> io::Result<()> {
+        for object in objects {
+            let name = key(&object.store_path)?;
+            // A proof outlives a reclaimed tree. It is checked before the
+            // tree is published again.
+            if has_record(&self.parent, &object.store_path)? {
+                continue;
+            }
+            let file = self.write(object, &name)?;
+            self.prepared.insert(name, file.into_temp_path());
+        }
+        Ok(())
+    }
+
+    fn write(&self, object: &Object, name: &str) -> io::Result<NamedTempFile> {
+        let mut file = pending_record(&self.directory)?;
+        file.write_all(header(object)?.as_bytes())?;
+        file.write_all(&self.infos.take(name)?)?;
+        Ok(file)
+    }
+
+    fn verified(&mut self, object: &Object, publication: Option<&StoreLock>) -> io::Result<()> {
+        // A new tree is still locked. For warm reuse an earlier
+        // writer may have left a tree without evidence. Check
+        // its current owners before filling that gap.
+        let _warm = if publication.is_none() {
+            Some(StoreLock::exclusive(store::open_private(&self.parent)?)?)
+        } else {
+            None
+        };
+        let name = key(&object.store_path)?;
+        let prepared = self.prepared.remove(&name);
+        if has_proof(&self.directory, self.client, object)? {
+            return Ok(());
+        }
+        if publication.is_none() {
+            self.registry.check_objects([object])?;
+        }
+        // A link record is a commitment too. Both are written
+        // under this registry lock, so neither can contradict
+        // the other.
+        super::links::recorded(&self.registry.store, object)?;
+        // The report of the whole batch syncs the names of its proofs.
+        let batched = prepared.is_some() && publication.is_some();
+        let mut file = match prepared {
+            Some(file) => file,
+            None => {
+                let file = self.write(object, &name)?;
+                file.as_file().sync_all()?;
+                file.into_temp_path()
+            }
+        };
+        renameat_with(
+            CWD,
+            &*file,
+            CWD,
+            self.directory.join(name),
+            RenameFlags::NOREPLACE,
+        )?;
+        file.disable_cleanup(true);
+        if batched {
+            return Ok(());
+        }
+        sync_directory(&store::open_private(&self.directory)?)
+    }
+
+    // Another writer can rename a proof after our initial check and
+    // fail its directory sync. Reused proofs are immutable, so one
+    // final sync after all reads covers every such handoff.
+    fn finish(self) -> Result<(), Error> {
+        store::open_private(&self.directory)
+            .and_then(|dir| sync_directory(&dir))
+            .map_err(|source| Error::Store {
+                path: self.directory.display().to_string(),
+                source,
+            })
+    }
+}
+
 impl Registry {
-    // Only collect bounded narinfos, never buffer an archive. The installer's
-    // normal per-closure limits apply. Persist the exact bytes it authenticated.
+    // The installer's normal per-closure limits apply. Persist the exact
+    // bytes it authenticated.
     pub(super) fn install_recorded<R: Read>(
         &self,
         client: &Client,
         root: &str,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        use store::InstallEvent;
-        let infos = RefCell::new(HashMap::new());
-        let registry = self.store.join(super::DIRECTORY);
-        let directory = registry.join(DIRECTORY);
+        let infos = Infos::default();
+        let mut recorder = Recorder::new(self, client, &infos);
         let installed = client.install_roots(
             &[root],
             &self.store,
-            |key| -> io::Result<Box<dyn Read + '_>> {
-                let input = fetch(key)?;
-                if !key.ends_with(".narinfo") {
-                    return Ok(Box::new(input));
-                }
-                let mut data = Vec::new();
-                input.take(MAX_INFO + 1).read_to_end(&mut data)?;
-                infos.borrow_mut().insert(key.to_owned(), data.clone());
-                Ok(Box::new(Cursor::new(data)))
-            },
+            |key| infos.keep(key, fetch(key)?),
             false,
-            |event| match event {
-                InstallEvent::Selected(selection) => {
-                    let guard = StoreLock::exclusive(store::open_private(&registry)?)?;
-                    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&directory)
-                        && err.kind() != io::ErrorKind::AlreadyExists
-                    {
-                        return Err(err);
-                    }
-                    // Persist any proofs left visible by a failed writer
-                    // before allowing transport callbacks to take pins.
-                    sync_directory(&store::open_private(&directory)?)?;
-                    sync_directory(guard.file())?;
-                    // Reject known conflicts before requesting any archive.
-                    let objects: HashMap<_, _> = selection
-                        .iter()
-                        .map(|item| (item.object.store_path.as_str(), &item.object))
-                        .collect();
-                    self.check_roots(|path, _| Ok(objects.get(path).copied()))?;
-                    for object in objects.into_values() {
-                        has_proof(&directory, client, object)?;
-                        super::links::recorded(&self.store, object)?;
-                    }
-                    Ok(())
-                }
-                InstallEvent::Publishing(object) => {
-                    // Leases can start even for an absent tree. Check again
-                    // under the rename lock, after the last transport call.
-                    self.check_object(object)?;
-                    has_proof(&directory, client, object)?;
-                    Ok(())
-                }
-                InstallEvent::Verified(object, publication) => {
-                    // A new tree is still locked. For warm reuse an earlier
-                    // writer may have left a tree without evidence. Check
-                    // its current owners before filling that gap.
-                    let _warm = if publication.is_none() {
-                        Some(StoreLock::exclusive(store::open_private(&registry)?)?)
-                    } else {
-                        None
-                    };
-                    if has_proof(&directory, client, object)? {
-                        return Ok(());
-                    }
-                    if publication.is_none() {
-                        self.check_object(object)?;
-                    }
-                    // A link record is a commitment too. Both are written
-                    // under this registry lock, so neither can contradict
-                    // the other.
-                    super::links::recorded(&self.store, object)?;
-                    let name = key(&object.store_path)?;
-                    let bytes = infos
-                        .borrow_mut()
-                        .remove(&name)
-                        .ok_or_else(|| invalid("missing narinfo"))?;
-                    let mut file = pending_record(&directory)?;
-                    file.write_all(header(object)?.as_bytes())?;
-                    file.write_all(&bytes)?;
-                    file.as_file().sync_all()?;
-                    renameat_with(
-                        CWD,
-                        file.path(),
-                        CWD,
-                        directory.join(name),
-                        RenameFlags::NOREPLACE,
-                    )?;
-                    file.disable_cleanup(true);
-                    sync_directory(&store::open_private(&directory)?)
-                }
-            },
+            |event| recorder.event(event),
         )?;
-        // Another writer can rename a proof after our initial check and
-        // fail its directory sync. Reused proofs are immutable, so one
-        // final sync after all reads covers every such handoff.
-        store::open_private(&directory)
-            .and_then(|dir| sync_directory(&dir))
-            .map_err(|source| Error::Store {
-                path: directory.display().to_string(),
-                source,
-            })?;
+        recorder.finish()?;
         Ok(installed)
     }
 
-    pub(super) fn check_object(&self, object: &Object) -> io::Result<()> {
-        self.check_roots(|path, _| Ok((path == object.store_path).then_some(object)))
+    pub(super) fn install_recorded_concurrent<R: Read>(
+        &self,
+        client: &Client,
+        root: &str,
+        max_in_flight: usize,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<Vec<Installed>, Error> {
+        let infos = Infos::default();
+        let mut recorder = Recorder::new(self, client, &infos);
+        let installed = client.install_concurrent(
+            root,
+            &self.store,
+            max_in_flight,
+            |key| infos.keep(key, fetch(key)?),
+            |event| recorder.event(event),
+        )?;
+        recorder.finish()?;
+        Ok(installed)
+    }
+
+    /// Check every live and durable root that names one of `objects`.
+    pub(super) fn check_objects<'o>(
+        &self,
+        objects: impl IntoIterator<Item = &'o Object>,
+    ) -> io::Result<()> {
+        let objects: HashMap<_, _> = objects
+            .into_iter()
+            .map(|object| (object.store_path.as_str(), object))
+            .collect();
+        self.check_roots(|path, _| Ok(objects.get(path).copied()))
     }
 }
 

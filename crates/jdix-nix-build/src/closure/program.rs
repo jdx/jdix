@@ -1,14 +1,14 @@
 //! Run a package at its original store paths inside a Linux sandbox.
 
-use super::{STORE, Transport, check_imports};
+use super::{STORE, SharedTransport, Transport, check_imports};
 use crate::{
     AppProgram, BuildError, LocalObject, SandboxError, check_sandbox,
     derivation::store::store_name, sandbox,
 };
-use jdix_store::{CacheSource, Client, Installed};
+use jdix_store::{CacheSource, Client, DEFAULT_CONCURRENCY, Installed, SharedCacheSource};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -69,6 +69,47 @@ impl AppProgram<'_> {
         )
     }
 
+    /// Like [Self::stage_recorded], but fetches and verifies reachable
+    /// narinfos and downloads archives concurrently with up to
+    /// [jdix_store::DEFAULT_CONCURRENCY] in-flight requests.
+    pub fn stage_recorded_concurrent<R: Read>(
+        &self,
+        store: &Path,
+        clients: &[&Client],
+        fetch: impl Fn(usize, &str) -> io::Result<R> + Sync,
+    ) -> Result<Option<(CachedProgram, CachedProgramReceipt)>, BuildError> {
+        let executable = executable_path(self.store_path(), self.relative_executable())?;
+        let fetch = &fetch;
+        let transports: Vec<_> = (0..clients.len())
+            .map(|index| SharedTransport::new(move |key: &str| fetch(index, key)))
+            .collect();
+        let getters: Vec<_> = transports
+            .iter()
+            .map(|transport| move |key: &str| transport.get(key))
+            .collect();
+        let caches: Vec<_> = clients
+            .iter()
+            .zip(&getters)
+            .map(|(client, get)| SharedCacheSource::new(client, get))
+            .collect();
+        let Some(objects) = Client::install_verbatim_from_caches_checked_concurrent(
+            self.store_path(),
+            store,
+            &caches,
+            DEFAULT_CONCURRENCY,
+            |objects| check_imports(self.imported_outputs, objects),
+        )?
+        else {
+            return Ok(None);
+        };
+        let program = CachedProgram::verified(executable, objects)?;
+        let narinfos = transports
+            .into_iter()
+            .map(SharedTransport::into_raw_narinfos);
+        let receipt = CachedProgramReceipt::new(self.store_path(), narinfos)?;
+        Ok(Some((program, receipt)))
+    }
+
     /// Reauthenticate a receipt against the current app selection and its
     /// generated imports. Apply [CachedProgramReceipt::replay]'s requirements.
     pub fn replay(
@@ -84,6 +125,30 @@ impl AppProgram<'_> {
             store,
             clients,
         )
+    }
+}
+
+impl CachedProgramReceipt {
+    /// Record what each cache, in order, answered for the closure of `root`.
+    fn new(
+        root: &str,
+        caches: impl Iterator<Item = HashMap<String, Option<Vec<u8>>>>,
+    ) -> Result<Self, BuildError> {
+        let mut narinfos = BTreeMap::new();
+        for (cache, answers) in caches.enumerate() {
+            for (key, bytes) in answers {
+                if let Some(bytes) = bytes {
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        BuildError::Invalid(format!("missing verified metadata for {key}"))
+                    })?;
+                    narinfos.insert(key, Narinfo { cache, text });
+                }
+            }
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            narinfos,
+        })
     }
 }
 
@@ -146,21 +211,8 @@ impl CachedProgram {
             return Ok(None);
         };
         let program = Self::verified(executable, objects)?;
-        let mut narinfos = BTreeMap::new();
-        for (cache, transport) in transports.into_iter().enumerate() {
-            for (key, bytes) in transport.narinfos {
-                if let Some(bytes) = bytes {
-                    let text = String::from_utf8(bytes).map_err(|_| {
-                        BuildError::Invalid(format!("missing verified metadata for {key}"))
-                    })?;
-                    narinfos.insert(key, Narinfo { cache, text });
-                }
-            }
-        }
-        let receipt = CachedProgramReceipt {
-            root: root.to_owned(),
-            narinfos,
-        };
+        let narinfos = transports.into_iter().map(|transport| transport.narinfos);
+        let receipt = CachedProgramReceipt::new(root, narinfos)?;
         Ok(Some((program, receipt)))
     }
 

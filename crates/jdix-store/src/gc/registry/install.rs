@@ -26,6 +26,39 @@ impl Registry {
         root: &str,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<LeasedInstall<'_>, Error> {
+        self.leased(|| self.install_recorded(client, root, fetch))
+    }
+
+    /// Like [Self::install], but fetches and verifies narinfos concurrently,
+    /// then downloads, verifies and stages the missing objects concurrently
+    /// with up to `max_in_flight` requests (clamped to `1..=64`, see
+    /// [crate::DEFAULT_CONCURRENCY]). `fetch` runs on worker threads.
+    ///
+    /// Output order, trust requirements, limits, root checks and proofs match
+    /// [Self::install]. Objects are published in the same order, dependencies
+    /// first, and a failure still leaves every object before the failed one
+    /// installed with its proof. On Linux filesystems that report lost writes
+    /// themselves, such as ext4, XFS and Btrfs, a batch of objects shares one
+    /// flush and one hold of the registry lock.
+    ///
+    /// Installs that run at once in one process share its open files: each
+    /// then stages fewer objects ahead. The caller bounds their requests
+    /// together, for example by having `fetch` wait for a permit that the
+    /// reader it returns holds.
+    pub fn install_concurrent<R: Read>(
+        &self,
+        client: &Client,
+        root: &str,
+        max_in_flight: usize,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<LeasedInstall<'_>, Error> {
+        self.leased(|| self.install_recorded_concurrent(client, root, max_in_flight, fetch))
+    }
+
+    fn leased(
+        &self,
+        install: impl FnOnce() -> Result<Vec<Installed>, Error>,
+    ) -> Result<LeasedInstall<'_>, Error> {
         let local = |source| Error::Store {
             path: self.store.display().to_string(),
             source,
@@ -36,7 +69,7 @@ impl Registry {
             .and_then(StoreLock::shared)
             .map_err(local)?;
         store::open_private(&self.store.join(super::DIRECTORY)).map_err(local)?;
-        let objects = self.install_recorded(client, root, fetch)?;
+        let objects = install()?;
         let lease = self
             .register(&objects[0].object, RootKind::Lease)
             .map_err(local)?;

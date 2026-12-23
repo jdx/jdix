@@ -132,12 +132,15 @@ pub(crate) fn lock_reuse(store: &Path) -> io::Result<Option<StoreLock>> {
     StoreLock::exclusive(directory).map(Some)
 }
 
-pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<StoreLock>> {
+pub(crate) fn lock_publication<'a>(
+    store: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<Option<StoreLock>> {
     let Some(directory) = open_registry(store)? else {
         return Ok(None);
     };
     let guard = StoreLock::exclusive(directory)?;
-    missing_names(store, [name])?;
+    missing_names(store, names)?;
     Ok(Some(guard))
 }
 
