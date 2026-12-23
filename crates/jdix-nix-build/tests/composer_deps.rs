@@ -415,6 +415,23 @@ fn realizes_a_repository() {
 }
 
 #[test]
+fn accepts_a_slash_after_a_directory_only() {
+    let mut drv = deps(repository(false));
+    drv["env"]["src"] = json!(format!("{STORE}{SRC}/"));
+    let dirs = Dirs::new();
+    dirs.realize(&drv, &dirs.inputs(&lock(), None), get)
+        .unwrap();
+
+    // A file, which cannot be opened by such a path.
+    let mut drv = with_lock_file(deps(repository(false)));
+    drv["env"]["composerLock"] = json!(format!("{STORE}{LOCK_FILE}/"));
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs("{}", Some(&lock()));
+    let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+    assert!(error.to_string().contains("composerLock among"), "{error}");
+}
+
+#[test]
 fn rejects_wrong_archives_and_outputs() {
     let dirs = Dirs::new();
     let inputs = dirs.inputs(&lock(), None);
