@@ -232,6 +232,18 @@ impl Named {
         }
     }
 
+    /// The flake in `flake` below the source at `root`, so that `jdix trust` finds
+    /// just that one.
+    pub(super) fn flake(root: &Path, flake: &str, path_source: bool) -> Self {
+        // Outside Git, a directory with a flake would be a project of its own.
+        let source = path_source || !root.join(".git").exists();
+        match flake {
+            "." => Self::source(root, flake, path_source),
+            dir if !source => Self::path(&root.join(dir)),
+            _ => Self::reference(root, flake),
+        }
+    }
+
     /// The source at `root`, whose flake is in `flake`, `.` for the top. Its
     /// path if that means the same, else the `path:` reference. `path_source`
     /// tells whether the user named it with `path:`: at the top of a Git
@@ -241,6 +253,10 @@ impl Named {
         if own && !(path_source && root.join(".git").exists()) {
             return Self::path(root);
         }
+        Self::reference(root, flake)
+    }
+
+    fn reference(root: &Path, flake: &str) -> Self {
         let query = match flake {
             "." => String::new(),
             dir => format!("?dir={}", source::encode_dir(dir)),
@@ -1179,6 +1195,9 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
             ));
         }
     }
+    if cmd.digest.is_some() && cmd.attribute.is_none() {
+        return Err(Error::Usage("--digest needs --attribute".into()));
+    }
     let store = store()?;
     let no = match (cmd.untrust, cmd.ignore) {
         (true, _) => Some(Answer::Revoked),
@@ -1212,8 +1231,14 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     if !changes && !show && ctx.config.strict_trust {
         let flake = project.flake(&project.start);
         let attribute = cmd.attribute.as_deref();
-        if strict::trust_now(ctx, &store, (&root, &flake), attribute)
-            .map_err(|err| strict_hint(attribute, err))?
+        if strict::trust_now(
+            ctx,
+            &store,
+            (&root, &flake),
+            attribute,
+            cmd.digest.as_deref(),
+        )
+        .map_err(|err| strict_hint(attribute, err))?
         {
             repository_refuses(&store, &root)?;
         }

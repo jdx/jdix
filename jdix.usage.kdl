@@ -186,6 +186,9 @@ cmd trust help="Trust a project, take trust back, ignore it, or show its answer 
     flag --attribute help="With strict-trust, trust the current code of this attribute (default: the default dev shell)" {
         arg <ATTR>
     }
+    flag --digest help="With --attribute, record nothing unless its code has this SHA-256, as in the command that a refusal prints" {
+        arg <SHA256>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[PATH]" help="The project (default: the one here), or a local flake reference, such as `path:<dir>`"
 }

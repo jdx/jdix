@@ -753,7 +753,35 @@ fn dangles(path: &Path) -> bool {
 fn names_strict_trust(text: &str) -> bool {
     text.split(['\n', '\r'])
         .filter_map(|line| line.split('#').next())
+        .map(unescaped)
         .any(|line| line.contains("strict-trust") || line.contains("strict_trust"))
+}
+
+/// `text` with the characters that TOML strings and quoted keys can give by
+/// their number.
+fn unescaped(text: &str) -> String {
+    let mut parts = text.split('\\');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let digits = match part.chars().next() {
+            Some('x') => 2,
+            Some('u') => 4,
+            Some('U') => 8,
+            _ => 0,
+        };
+        let c = part
+            .get(1..=digits)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        match c {
+            Some(c) => {
+                out.push(c);
+                out += &part[digits + 1..];
+            }
+            None => out += part,
+        }
+    }
+    out
 }
 
 /// Fail if a variable that says where `config.toml` is can't be read.
@@ -1344,6 +1372,11 @@ mod tests {
             ("strict-trust = false\n[broken\n", None),
             ("[broken\nstrict_trust = true # on\n", None),
             ("# a comment\rstrict-trust = true\r", None),
+            ("[broken\n\"strict\\u002dtrust\" = true\n", None),
+            ("[broken\n\"strict\\U0000002Dtrust\" = true\n", None),
+            ("[broken\n\"\\x73trict-trust\" = true\n", None),
+            ("\"strict\\u002dtrust\" = true\n", Some(true)),
+            ("[broken\n\"\\u00\" = \"\\ü\"\n", Some(false)),
         ] {
             std::fs::write(&user, text).unwrap();
             assert_eq!(strict_trust_in(&files).ok(), expected, "{text}");

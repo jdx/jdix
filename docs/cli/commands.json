@@ -1927,6 +1927,25 @@
             }
           },
           {
+            "name": "digest",
+            "usage": "--digest <SHA256>",
+            "help": "With --attribute, record nothing unless its code has this SHA-256, as in the command that a refusal prints",
+            "help_first_line": "With --attribute, record nothing unless its code has this SHA-256, as in the command that a refusal prints",
+            "short": [],
+            "long": [
+              "digest"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "SHA256",
+              "usage": "<SHA256>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
             "name": "help",
             "usage": "-h --help",
             "help": "Print help",

@@ -154,7 +154,11 @@ impl Code {
         let shown = format!(
             "the {} {}#{}",
             self.kind,
-            self.root.display(),
+            match &*self.flake {
+                "." => self.root.clone(),
+                dir => self.root.join(dir),
+            }
+            .display(),
             self.attribute
         );
         visible(&shown)
@@ -211,8 +215,11 @@ impl Code {
         let how = match &self.name {
             Some(name) => format!(
                 "Review it, then run:\n  {}",
-                Named::source(&self.root, &self.flake, path_source)
-                    .trust(&format!("--attribute {} ", trust::shell_word(name)))
+                Named::flake(&self.root, &self.flake, path_source).trust(&format!(
+                    "--attribute {} --digest {} ",
+                    trust::shell_word(name),
+                    self.sha256
+                ))
             ),
             None => "Run the same command on a terminal to review it".into(),
         };
@@ -332,12 +339,14 @@ pub fn data_only(
 }
 
 /// `jdix trust` with strict trust: a yes to `attribute` as it is now, or to the
-/// default dev shell. On a terminal it asks. Returns false after a no.
+/// default dev shell. With a digest, only to that code. On a terminal it asks.
+/// Returns false after a no.
 pub fn trust_now(
     ctx: &Context,
     store: &TrustStore,
     (root, flake): (&Path, &jdix_flake::flakeref::FlakeRef),
     attribute: Option<&str>,
+    digest: Option<&str>,
 ) -> Result<bool> {
     let session = ctx.session()?;
     let attribute = attribute.unwrap_or_default();
@@ -370,6 +379,15 @@ pub fn trust_now(
             code.shown(),
             visible(&code.root.display().to_string()),
             visible(&root.display().to_string())
+        )));
+    }
+    if let Some(digest) = digest
+        && !digest.eq_ignore_ascii_case(&code.sha256)
+    {
+        return Err(Error::msg(format!(
+            "nothing was recorded: the code of {} is not the one with the digest {}. It has changed, or the digest is for something else. Run the refused command again to see what to review",
+            code.shown(),
+            visible(digest)
         )));
     }
     if super::prompter().can_ask() {

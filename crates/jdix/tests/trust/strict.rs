@@ -20,29 +20,38 @@ fn refused(fx: &Fixture, args: &[&str], attribute: &str) {
     assert_eq!(stdout(&out), "", "{args:?}");
     let err = stderr(&out);
     assert!(err.contains("strict trust is on"), "{args:?}: {err}");
-    let command = format!("jdix trust --attribute {attribute} {}", fx.flake.display());
-    assert_eq!(err.lines().last().unwrap().trim(), command);
+    let command = err.lines().last().unwrap().trim();
+    let start = format!("jdix trust --attribute {attribute} --digest ");
+    let rest = command.strip_prefix(&start).expect(command);
+    let (digest, path) = rest.split_once(' ').unwrap();
+    assert_eq!((digest.len(), path), (64, &*fx.flake.display().to_string()));
 }
 
-/// Refused with a command that is typed as printed, and then allowed.
-/// `recorded` is what that command says that it recorded.
+/// Refused with a command, which is run as printed. `recorded` is what that says
+/// that it recorded.
 fn printed_command_leads_back(fx: &Fixture, args: &[&str], recorded: &str) {
-    let out = run(fx, args);
+    let recorded = recorded.replace('#', &format!("{}#", fx.flake.display()));
+    leads_back(&|program| fx.command(program), args, &recorded);
+}
+
+/// The same in the environment that `command` starts a program in.
+fn leads_back(command: &dyn Fn(&str) -> std::process::Command, args: &[&str], recorded: &str) {
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let out = command(jdix).args(args).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("strict trust is on"), "{args:?}: {err}");
-    let command = err.lines().last().unwrap().trim();
-    assert!(command.starts_with("jdix trust --attribute "), "{err}");
-    let jdix = env!("CARGO_BIN_EXE_jdix");
-    let line = format!("jdix() {{ '{jdix}' \"$@\"; }}; {command}");
-    let out = fx.command("sh").args(["-c", &line]).output().unwrap();
-    assert_success(&out);
-    let said = format!(
-        "trusted exactly the current code of the {}\n",
-        recorded.replace('#', &format!("{}#", fx.flake.display()))
-    );
-    assert_eq!(stdout(&out), said, "{command}");
-    assert_success(&run(fx, args));
+    let printed = err.lines().last().unwrap().trim();
+    assert!(printed.contains("jdix trust --attribute "), "{err}");
+    let line = format!("jdix() {{ '{jdix}' \"$@\"; }}; {printed}");
+    let out = command("sh").args(["-c", &line]).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {line}: {}", stderr(&out));
+    let said = format!("trusted exactly the current code of the {recorded}\n");
+    assert_eq!(stdout(&out), said, "{args:?}: {printed}");
+    let out = command(jdix).args(args).output().unwrap();
+    // `fail` is a program that ran, too.
+    let ran = out.status.success() || stderr(&out) == "failing\n";
+    assert!(ran, "{args:?}: {}", stderr(&out));
 }
 
 /// The shell command `line` on a terminal, run by `script`, which is script(1)
@@ -743,4 +752,262 @@ fn an_unreadable_setting_stops_every_program() {
     for args in programs {
         assert_success(&run(&fx, args));
     }
+}
+
+/// However a flake is named, and whatever else has the same name in it or in
+/// another flake of the project, the printed command means what was refused.
+#[test]
+fn the_printed_command_means_the_refused_flake() {
+    every_way_to_name_a_flake(false);
+}
+
+#[test]
+fn the_printed_command_means_the_refused_flake_in_git() {
+    every_way_to_name_a_flake(true);
+}
+
+fn every_way_to_name_a_flake(git: bool) {
+    let fx = Fixture::cached();
+    let system = system();
+    let top = fx.flake.clone();
+    let text = fs::read_to_string(top.join("flake.nix")).unwrap();
+    let (start, _) = text.split_once("    in {").unwrap();
+    let flake = |own: &str, other: &str| {
+        format!(
+            r#"{start}
+      app = drv: {{ type = "app"; program = "${{drv}}/bin/${{if drv == hello then "hello" else "fail"}}"; }};
+    in {{
+      devShells.{system} = {{
+        s = mk "shell-{own}" {{ }};
+        hello = mk "lure-{own}" {{ }};
+        packages.{system}.hello = mk "lure-package-{own}" {{ }};
+        devShells.{system}.s = mk "lure-shell-{own}" {{ }};
+      }};
+      packages.{system} = {{
+        hello = {own};
+        s = {other};
+        packages.{system}.hello = {other};
+      }};
+      apps.{system} = {{
+        hello = app {own};
+        apps.{system}.hello = app {other};
+      }};
+    }};
+}}
+"#
+        )
+    };
+    let sub = top.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(top.join("flake.nix"), flake("fail", "hello")).unwrap();
+    fs::write(sub.join("flake.nix"), flake("hello", "fail")).unwrap();
+    let link = fx.base.join("link");
+    std::os::unix::fs::symlink(&top, &link).unwrap();
+    let worktree = fx.base.join("linked worktree");
+    if git {
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "c",
+            ],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                worktree.to_str().unwrap(),
+            ],
+        ] {
+            assert_success(&fx.command("git").args(args).output().unwrap());
+        }
+    }
+    if cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        for dir in [".", "./sub"] {
+            for attribute in ["devShells", "packages", "apps"] {
+                let names: &[&str] = match attribute {
+                    "devShells" => &["s", "hello", "packages.SYS.hello", "devShells.SYS.s"],
+                    "packages" => &["hello"],
+                    _ => &[],
+                };
+                for name in names {
+                    let name = name.replace("SYS", &system);
+                    let drv = fx.eval_raw(&format!("{dir}#.{attribute}.{system}.{name}.drvPath"));
+                    crate::keep_capture(
+                        &fx,
+                        &drv,
+                        serde_json::json!({
+                            "shellHook": { "type": "exported", "value": "echo hook" },
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    strict(&fx);
+
+    // Each way to name a flake, with the source and the directory it means.
+    let (at, in_worktree) = (top.display(), worktree.display());
+    let mut forms = vec![
+        (".".to_owned(), &top, ""),
+        (format!("path:{at}"), &top, ""),
+        (link.display().to_string(), &top, ""),
+        (format!("{at}?dir=sub"), &top, "sub"),
+        (format!("path:{at}?dir=sub"), &top, "sub"),
+        (format!("{}?dir=sub", link.display()), &top, "sub"),
+        (format!("path:{at}/sub"), &sub, ""),
+    ];
+    if git {
+        forms.extend([
+            ("./sub".to_owned(), &top, "sub"),
+            (format!("{at}/sub"), &top, "sub"),
+            (format!("{}/sub", link.display()), &top, "sub"),
+            (format!("git+file://{at}"), &top, ""),
+            (format!("git+file://{at}?dir=sub"), &top, "sub"),
+            (in_worktree.to_string(), &worktree, ""),
+            (format!("{in_worktree}/sub"), &worktree, "sub"),
+        ]);
+    } else {
+        forms.extend([
+            ("./sub".to_owned(), &sub, ""),
+            (format!("{at}/sub"), &sub, ""),
+        ]);
+    }
+    let package = format!("packages.{system}.hello");
+    let mut kinds = vec![
+        (
+            "app",
+            vec!["run"],
+            "hello".to_owned(),
+            format!("apps.{system}.hello"),
+        ),
+        ("package", vec!["x"], "hello".to_owned(), package.clone()),
+    ];
+    if cfg!(target_os = "linux") {
+        kinds.push((
+            "dev shell",
+            vec!["dev"],
+            "s".to_owned(),
+            format!("devShells.{system}.s"),
+        ));
+        kinds.push(("dev shell", vec!["dev"], format!(".{package}"), package));
+    }
+    let args = |kind: &(&str, Vec<&str>, String, String), form: &str| {
+        let mut args: Vec<String> = kind.1.iter().map(|&word| word.into()).collect();
+        args.push(format!("{form}#{}", kind.2));
+        if kind.1[0] != "run" {
+            args.extend(["--", "/bin/echo", "in"].map(String::from));
+        }
+        args
+    };
+    for (i, (form, root, dir)) in forms.iter().enumerate() {
+        for (k, kind) in kinds.iter().enumerate() {
+            let trust = fx.base.join(format!("trust-{i}-{k}"));
+            let command = |program: &str| {
+                let mut command = fx.command(program);
+                command.env("JDIX_TRUST_DIR", &trust);
+                command
+            };
+            let dir_of = |root: &std::path::Path, dir: &str| match dir {
+                "" => root.to_owned(),
+                dir => root.join(dir),
+            };
+            let recorded = format!("{} {}#{}", kind.0, dir_of(root, dir).display(), kind.3);
+            let words = args(kind, form);
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            leads_back(&command, &words, &recorded);
+            // One other name for everything that is something else.
+            let mut seen = vec![(*root, *dir, k)];
+            for (other, other_root, other_dir) in &forms {
+                for (l, other_kind) in kinds.iter().enumerate() {
+                    if seen.contains(&(*other_root, *other_dir, l)) {
+                        continue;
+                    }
+                    seen.push((*other_root, *other_dir, l));
+                    // The outputs and the dev shell of a package share a record.
+                    let out = command(env!("CARGO_BIN_EXE_jdix"))
+                        .args(args(other_kind, other))
+                        .output()
+                        .unwrap();
+                    assert_eq!(out.status.code(), Some(1), "{words:?}: {other}: {l}");
+                    assert!(
+                        stderr(&out).contains("strict trust is on"),
+                        "{}",
+                        stderr(&out)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The printed command records nothing for other code than the refused one.
+#[test]
+fn a_digest_names_the_code() {
+    let fx = Fixture::cached();
+    strict(&fx);
+    let app = format!("apps.{}.hello", system());
+    let refusal = || stderr(&run(&fx, &["run", ".#hello"]));
+    let err = refusal();
+    let digest = err.split("--digest ").nth(1).unwrap()[..64].to_owned();
+    let flake = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap();
+    fs::write(
+        &flake,
+        text.replace("${hello}/bin/hello", "${fail}/bin/fail"),
+    )
+    .unwrap();
+    let records = |digest: &str| {
+        let (code, text) = trust(&fx, &["--attribute", &app, "--digest", digest]);
+        if code != Some(0) {
+            assert!(text.contains("nothing was recorded"), "{text}");
+        }
+        code == Some(0)
+    };
+    assert!(!records(&digest) && !records("") && !records(&digest[..63]));
+    assert!(refusal().contains("strict trust is on"));
+    assert_eq!(super::store(&fx).answer(&fx.flake).unwrap(), None);
+    fs::write(&flake, &text).unwrap();
+    assert!(refusal().contains(&digest));
+    assert!(records(&digest));
+    assert_success(&run(&fx, &["run", ".#hello"]));
+    let (code, text) = trust(&fx, &["--digest", &digest]);
+    assert_ne!(code, Some(0));
+    assert!(text.contains("--attribute"), "{text}");
+}
+
+/// A no and `--show` need no settings, and a yes does.
+#[test]
+fn a_no_works_with_broken_settings() {
+    let fx = Fixture::new();
+    done(&fx, &[]);
+    fs::create_dir_all(fx.config.join("jdix")).unwrap();
+    fs::write(fx.config.join("jdix/config.toml"), "[broken\n").unwrap();
+    let (code, text) = trust(&fx, &["--show"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("answer: trusted"), "{text}");
+    for args in [&[][..], &["--allow", "project"], &["--show", "hook"]] {
+        assert_ne!(trust(&fx, args).0, Some(0), "{args:?}");
+    }
+    let answer = || super::store(&fx).answer(&fx.flake).unwrap();
+    for (flag, expected) in [
+        (&["--ignore"][..], jdix_trust::Answer::Declined),
+        (&["--untrust"], jdix_trust::Answer::Revoked),
+    ] {
+        done(&fx, flag);
+        assert_eq!(answer(), Some(expected));
+    }
+    fs::write(fx.config.join("jdix/config.toml"), "").unwrap();
+    done(&fx, &[]);
+    fs::write(fx.flake.join("jdix.toml"), "[broken\n").unwrap();
+    done(&fx, &["--revoke", "project"]);
+    assert_eq!(answer(), Some(jdix_trust::Answer::Revoked));
 }
