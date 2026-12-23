@@ -106,7 +106,7 @@ impl Journal {
                 // A detach that stopped before its rename can have left
                 // the live entry opened up. Whatever else holds the name by
                 // now is not this journal's to change.
-                if tree::opened_up_root(store, name, tx.size, &tx.nodes) {
+                if tree::opened_up_root(store, name, tx.size, &tx.nodes)? {
                     jdix_core::sealed::reseal(store, Path::new(name))?;
                 }
                 let signed = live.is_some() && inventory::has_record(registry, &path)?;
