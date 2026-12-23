@@ -18,6 +18,26 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 
 Rather than scattering separate CLI approval flags across commands, `jdix trust` and `mise trust` share **one scoped, persistent per-project trust store**.
 
+### One answer for each project
+
+| Command | Answer | Effect |
+|---|---|---|
+| `jdix trust [DIR]` | trusted | The project's grants count. It ends an earlier `--untrust` or `--ignore`, and brings no grant from before that back |
+| `jdix trust --untrust [DIR]` | not trusted | Every grant is removed. `jdix` may ask again |
+| `jdix trust --ignore [DIR]` | ignored | Every grant is removed, and `jdix` doesn't ask about this project's grants again |
+| `jdix trust --show [DIR]` | | Shows the answer, when and by what it was recorded, the grants and the store |
+
+- **A yes is not enough for everything yet.** A trusted project's `shellHook`, code-bearing variables, Go modules and caches still need a grant each, from the table below.
+- **A no wins.** While a project is ignored or not trusted, no grant for it counts in any command, not even one that an earlier release of `jdix` adds later. `jdix dev` and `--hook` don't run its `shellHook` and fail, `jdix env` and `jdix x` leave out its code-bearing variables, its caches are not used, and its Go module names are not sent.
+- **A no does not stop everything yet.** `jdix run`, builds, and `jdix dev` without a hook or with `--no-hook` still work for an ignored project, and `--accept-flake-config` still uses its caches. The commands under `jdix nix` run hooks as Nix does, without asking for trust.
+- A Git repository's no also counts for a `path:` flake inside it.
+- `--allow` and `--revoke` record and remove single grants as before, and never make a project trusted as a whole. After `--untrust`, `--allow`, or a yes to a question, ends that no and starts anew with only that grant. `jdix` prints a line about it. The project is then no longer recorded as not trusted, but not trusted as a whole either. For an ignored project it fails: run `jdix trust` first. `--revoke project` on a trusted project takes the whole answer back, like `--untrust`.
+- `--untrust` and `--ignore` also work when the directory is gone, if you name it by the path that was trusted.
+- As root through `sudo`, `doas` or `pkexec`, `jdix` creates no trust store in the home of the account that became root, which could not read it. Run it as that account, or set `JDIX_TRUST_DIR` to a directory of root. A store that is there and belongs to root still works. `jdix` finds that account in `SUDO_UID`, `PKEXEC_UID`, or `DOAS_USER` with `/etc/passwd`, so without these, as in most containers, it creates the store.
+- The answer belongs to one exact directory. If that directory later becomes part of a Git repository, the answer of the repository counts instead.
+- If there is nothing to take back and the store can't be written, `--untrust` prints a warning that it recorded nothing, and succeeds. If there may be a yes, it fails.
+- `mise` and releases of `jdix` that don't know these answers yet find the grants removed, but not the no itself.
+
 ### Grant kinds
 
 | Grant | Scope & pinning |
@@ -52,15 +72,16 @@ Your own Go settings come before the question. If they keep one of the modules f
 
 ### Interactive vs. CI behavior
 
-- **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
+- **Interactive TTY:** Unless the project is ignored, prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
 - **Non-interactive / CI:** Fails closed with the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
 - **`env:<VAR>` never prompts:** a variable without a grant is left out, the command goes on, and stderr shows the command that allows it.
 - **Inspect & revoke anytime:**
   ```sh
-  jdix trust --show                # list active grants and pinned digests
+  jdix trust --show                # show the answer, grants and pinned digests
   jdix trust --allow env:PYTHONPATH
   jdix trust --revoke hook
-  jdix trust --untrust             # revoke all grants for the project
+  jdix trust --untrust             # take trust back, with all grants for the project
+  jdix trust --ignore              # the same, and never ask about the project again
   ```
 
 ### Code-bearing environment variables

@@ -333,15 +333,18 @@ impl ProjectGrants {
         first.is_none_or(|first| self.new_project().is_some_and(|partner| partner < first))
     }
 
-    /// Remove what a new yes would bring back to life: a yes that was taken
-    /// back, and grants that count for nothing because the `project` grant was
-    /// taken back. Entries of unknown kinds stay.
+    /// Remove what a new yes or grant would bring back to life: a yes that was
+    /// taken back, with every grant beside it, and grants that count for nothing
+    /// because the `project` grant was taken back. A `project` grant that an
+    /// older release added later doesn't tell which grants are from before.
+    /// Entries of unknown kinds stay.
     fn drop_taken_back(&mut self) {
-        if matches!(self.yes(), Yes::Broken) {
+        let broken = matches!(self.yes(), Yes::Broken);
+        if broken {
             self.entries
                 .retain(|e| e.kind != TRUST && e.kind != CONTENTS);
         }
-        if self.project().is_none() {
+        if broken || self.project().is_none() {
             self.entries.retain(|e| e.grant.is_none());
         }
     }
@@ -418,8 +421,7 @@ impl ProjectGrants {
         true
     }
 
-    /// Forget a yes that was taken back, with the grants taken back along with
-    /// it. When one `trust` entry does not count, none does, so none may be
+    /// Forget a yes that was taken back, with every grant beside it. When one `trust` entry does not count, none does, so none may be
     /// left to count alone, nor a `contents` entry beside it. A `trust` entry
     /// this version doesn't understand stays, and then everything does.
     /// Returns whether there was one to forget.

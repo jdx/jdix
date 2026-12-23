@@ -2,7 +2,7 @@
 //! their names, so each project needs a `go-proxy` grant in the shared store:
 //! for one exact `go.sum`, for one version of a module, or for module paths.
 //! Without one, the user's own Go settings can refuse a module unasked.
-use super::trust::{Named, fail, record, shell_word, store, visible};
+use super::trust::{Named, fail, record, shell_word, standing, store, visible};
 use super::{Error, Result, dirs};
 use jdix_flake::http::redact_url;
 use jdix_flake::source::{self, Flake};
@@ -506,23 +506,31 @@ fn project_allowed(
     ask: Option<Ask>,
     earlier: bool,
 ) -> Result<bool> {
-    let grants = store.load(root).map_err(fail)?;
-    needs.retain_ungranted(&grants);
+    let standing = standing(store, root)?;
+    if let Some(grants) = standing.grants() {
+        needs.retain_ungranted(grants);
+    }
     if needs.is_empty() {
         return Ok(true);
+    }
+    if let Some(ignored) = standing.ignored() {
+        return Err(Error::msg(format!(
+            "this build needs Go modules from the public Go proxy. {} {ignored}",
+            sent(earlier)
+        )));
     }
     // For `jdix trust`, which evaluates nothing to find these.
     Asked::new(&needs).write(cache_dir, root)?;
     let private = respect(settings, &needs, earlier)?;
     let mut list = learns(&root.display().to_string(), &needs, &private, false);
-    let trusted = grants.project().is_some();
+    let first = standing.first(named);
     let show = named.trust("--show go-proxy ");
     let wanted = needs.grants()?;
     if let Some(ask) = ask {
         let text = format!("{list}To see every name, run: {show}\n");
         if ask(&text, "Allow them for this project?")? {
             for (grant, _) in wanted {
-                record(store, root, grant, trusted, named)?;
+                record(store, root, grant, &first)?;
             }
             return Ok(true);
         }
@@ -531,7 +539,7 @@ fn project_allowed(
     Err(Error::msg(format!(
         "{list}{} To see every name, run:\n  {show}\nThen allow them with:\n  {}",
         sent(earlier),
-        allow_commands(root, named, &wanted, trusted)
+        allow_commands(root, named, &wanted, &first)
     )))
 }
 
@@ -541,7 +549,7 @@ fn allow_commands(
     root: &Path,
     named: &Named,
     wanted: &[(Grant, Option<&Path>)],
-    trusted: bool,
+    first: &[Named],
 ) -> String {
     let mut by_dir = BTreeMap::<PathBuf, Vec<&Grant>>::new();
     for (grant, file) in wanted {
@@ -557,10 +565,7 @@ fn allow_commands(
             .or_default()
             .push(grant);
     }
-    let mut commands = Vec::new();
-    if !trusted {
-        commands.push(named.trust(""));
-    }
+    let mut commands: Vec<String> = first.iter().map(|named| named.trust("")).collect();
     for (dir, grants) in by_dir {
         let grants: String = grants
             .iter()
@@ -992,6 +997,55 @@ mod tests {
 
     /// What the user's Go settings refuse is not asked, unless a grant for just
     /// that module says otherwise.
+    /// A no comes first: beside one no grant overrules the settings, and for an
+    /// ignored project nothing reads them or asks.
+    #[test]
+    fn a_no_comes_before_the_go_settings_and_the_question() {
+        use jdix_trust::Answer;
+        let (_tmp, store, cache, root) = project();
+        let text = go_sum(&["corp.example/x"]);
+        let allowed = |settings: Settings, ask: Option<Ask>| {
+            let listed = listed(&text).unwrap();
+            let requests = [(Some(&*text), listed.clone(), listed)];
+            let needs = Needs::new(requests.into_iter(), &[]);
+            let project = (&*root, &Named::path(&root));
+            project_allowed(&store, &cache, project, needs, settings, ask, false)
+        };
+        let grant = || {
+            // An earlier release writes these beside a no.
+            let pin = Grant::go_proxy_sum(&sha256_hex(&text)).unwrap();
+            for grant in [Grant::Project, pin] {
+                store.allow(&root, grant, "jdix trust").unwrap();
+            }
+        };
+        let private = || Ok(GoSettings::new("", "corp.example", ""));
+        let never_read = || panic!("read the Go settings");
+        let mut never = |_: &str, _: &str| panic!("asked");
+        grant();
+        assert!(allowed(&never_read, None).unwrap());
+
+        store
+            .set_answer(&root, Answer::Declined, "jdix 1.4.0")
+            .unwrap();
+        grant();
+        let error = allowed(&never_read, Some(&mut never))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is ignored: you chose"), "{error}");
+        assert!(error.contains("No module name was sent."), "{error}");
+
+        store
+            .set_answer(&root, Answer::Revoked, "jdix 1.4.0")
+            .unwrap();
+        grant();
+        let error = allowed(&private, Some(&mut never)).unwrap_err().to_string();
+        assert!(error.contains("is private (GOPRIVATE)"), "{error}");
+        // Without a reason not to, it asks, and a yes ends that no.
+        let mut yes = |_: &str, _: &str| Ok(true);
+        assert!(allowed(&unset, Some(&mut yes)).unwrap());
+        assert_eq!(store.answer(&root).unwrap(), None);
+    }
+
     #[test]
     fn a_grant_overrules_the_go_settings_for_its_modules() {
         let (_tmp, store, cache, root) = project();

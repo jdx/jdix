@@ -7,6 +7,7 @@ mod evaluations;
 mod go_proxy;
 mod inputs;
 mod support;
+mod trust;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1367,7 +1368,10 @@ fn flake_cache_grants_apply_without_the_flag() {
 
     let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
     assert_success(&out);
-    assert_eq!(stdout(&out), format!("removed every grant for {root}\n"));
+    assert_eq!(
+        stdout(&out),
+        format!("removed every grant for {root}\nrecorded that {root} is not trusted\n")
+    );
 }
 
 /// A cache grant for a flake that `dir` selects is pinned to that flake's
@@ -1700,10 +1704,8 @@ fn untrust_removes_an_unreadable_project_file() {
     assert_eq!(out.status.code(), Some(1));
     let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
     assert_success(&out);
-    assert_eq!(
-        stdout(&out),
-        format!("removed every grant for {}\n", fx.flake.display())
-    );
+    let first = format!("removed every grant for {}\n", fx.flake.display());
+    assert!(stdout(&out).starts_with(&first), "{}", stdout(&out));
     assert!(!file.exists());
 }
 
@@ -1716,23 +1718,38 @@ fn trust_records_and_revokes_grants() {
         assert_success(&out);
         stdout(&out)
     };
-    assert_eq!(trust(&["--show"]), format!("{root} has no grants\n"));
-    assert_eq!(trust(&[]), format!("allowed project for {root}\n"));
+    let shown = trust(&["--show"]);
+    let first = format!("{root} has no grants\n  answer: no answer for the whole project\n");
+    assert!(shown.starts_with(&first), "{shown}");
     assert_eq!(
-        trust(&[]),
+        trust(&["--allow", "project"]),
+        format!("allowed project for {root}\n")
+    );
+    assert_eq!(
+        trust(&["--allow", "project"]),
         format!("project was already allowed for {root}\n")
     );
+    let said = trust(&[]).starts_with(&format!("trusted {root}\n"));
+    assert!(said, "the first line names the project");
+    assert_eq!(trust(&[]), format!("{root} was already trusted\n"));
     assert_eq!(
         trust(&["--allow", "env:API_URL"]),
         format!("allowed env:API_URL for {root}\n")
     );
     assert_eq!(
         trust(&["--revoke", "env:api_url"]),
-        "revoked 1 grant(s) matching env:api_url\n"
+        format!(
+            "revoked 1 grant(s) matching env:api_url\n\
+             {root} is still trusted; to take that back, run:\n  jdix trust --untrust {root}\n"
+        )
     );
     assert_eq!(
         trust(&["--untrust"]),
-        format!("removed every grant for {root}\n")
+        format!("removed every grant for {root}\nrecorded that {root} is not trusted\n")
+    );
+    assert_eq!(
+        trust(&["--untrust"]),
+        format!("{root} had no grants\n{root} was recorded as not trusted already\n")
     );
 
     let out = fx
@@ -4372,13 +4389,7 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
     // Nothing that is removed from the source changes what the repository
     // allows, so the output says so, with the command that does.
     let mut line = String::new();
-    for args in [
-        &["--show"][..],
-        &["--revoke", "env:node_options"],
-        &["--revoke", "project"],
-        &["--untrust"],
-        &["--untrust"],
-    ] {
+    for args in [&["--show"][..], &["--revoke", "env:node_options"]] {
         let out = trust(args);
         assert_success(&out);
         let text = stdout(&out);
@@ -4389,6 +4400,20 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
         assert!(what.contains(&owner), "{args:?}: {text}");
         assert!(env().contains("NODE_OPTIONS="));
         line = command.to_owned();
+    }
+    // A no to the source also takes what the repository allows from it.
+    for (args, before, allowed) in [
+        (["--revoke", "project"], "--allow=project", true),
+        (["--untrust", "--"], "--allow=project", false),
+        (["--revoke", "project"], "--", false),
+    ] {
+        store.untrust(&source).unwrap();
+        store.clear_revoked(&source).unwrap();
+        assert_success(&trust(&[before]));
+        let out = trust(&args);
+        assert_success(&out);
+        assert_eq!(stdout(&out).contains("repository"), allowed, "{args:?}");
+        assert_eq!(env().contains("NODE_OPTIONS="), allowed, "{args:?}");
     }
     assert!(store.show(&source).unwrap().is_none());
     // Not for a variable or a kind that the repository does not allow.
