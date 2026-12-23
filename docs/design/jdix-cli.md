@@ -228,16 +228,21 @@ jdix and the other way round.
 
 Grants belong to the project root: the Git worktree around the flake, else the flake's
 own directory. A `path:` flake in a subdirectory of a worktree uses the worktree's root
-too, so its hook grant names that subdirectory (`hook:sub#…`). jdix 1.3 and earlier
-recorded such a flake's hook and cache grants under the subdirectory itself. Those
-still count, with the same pins, once either place has the `project` grant, until the
-hook or the caches are approved again. `jdix trust --show`, `--revoke` and `--untrust`
-include them when given the flake's directory. Given only the Git root, they leave them:
+too, so its hook grant names that subdirectory (`hook:sub#…`). A grant cannot name some
+directories, such as `a#b`. The hook grants of a `path:` flake there are recorded under
+that directory, by this version too: a bare `--revoke hook` at the Git root leaves them,
+so pass the flake's directory.
+
+jdix 1.3 and earlier recorded the hook and cache grants of every `path:` flake in a
+subdirectory of a worktree under the subdirectory itself. Those still count, with the
+same pins, once either place has the `project` grant, until the hook or the caches are
+approved again. `jdix trust --show`, `--revoke` and `--untrust` include them when given
+the flake's directory. Given only the Git root, they leave them:
 
 - After a bare `--revoke hook` or `--revoke nix-config` they stay in force, since the root
   keeps its `project` grant. `--revoke hook:sub#<attribute>` does remove the hook's,
-  unless `sub` is a Git repository of its own: that is another project, so pass its
-  directory.
+  unless `sub` is a Git repository of its own. That is another project, whose hook is
+  revoked with `jdix trust --revoke 'hook:.#<attribute>' sub`.
 - After `--untrust` they apply only if the subdirectory has its own `project` grant, or
   once the root is trusted again.
 

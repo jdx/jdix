@@ -3378,14 +3378,18 @@ fn script() -> Option<&'static str> {
 /// [env_hook] on a terminal, with `y` typed at its prompt.
 #[cfg(target_os = "linux")]
 fn env_hook_answering_yes(fx: &Fixture) {
-    answer_yes(fx, &format!("env --hook {}", fx.flake_url()));
+    answer_yes(fx, &["env", "--hook", &fx.flake_url()]);
 }
 
 /// Run `jdix <args>` on a terminal, with `y` typed at its prompt.
 #[cfg(target_os = "linux")]
-fn answer_yes(fx: &Fixture, args: &str) {
+fn answer_yes(fx: &Fixture, args: &[&str]) {
     use std::io::Write;
-    let run = format!("{} {args}", env!("CARGO_BIN_EXE_jdix"));
+    // `script -c` gives this to a shell.
+    let run: String = std::iter::once(&env!("CARGO_BIN_EXE_jdix"))
+        .chain(args)
+        .map(|arg| format!("'{}' ", arg.replace('\'', r"'\''")))
+        .collect();
     let mut child = fx
         .command(script().unwrap())
         .args(["-qec", &run, "/dev/null"])
@@ -3497,6 +3501,9 @@ fn revoking_a_hook_leaves_other_projects_alone() {
     assert!(revoke(".", ".").starts_with("revoked 0 "));
     git_in(&fx, &fx.flake, &["init", "-q"]);
     assert!(revoke("flake", &base).starts_with("revoked 0 "));
+    let nested = fx.flake.display().to_string();
+    assert!(revoke(".", &nested).starts_with("revoked 1 "));
+    store.allow(&fx.flake, grant, "test").unwrap();
     fs::remove_dir_all(fx.flake.join(".git")).unwrap();
     assert!(revoke("flake", &base).starts_with("revoked 1 "));
 }
@@ -3660,7 +3667,8 @@ fn a_new_cache_grant_replaces_only_the_flakes_own() {
         return;
     }
     // Read as a Git flake, not as a `path:` one.
-    answer_yes(&fx, &format!("nix eval {}#number", fx.flake.display()));
+    let number = format!("{}#number", fx.flake.display());
+    answer_yes(&fx, &["nix", "eval", &number]);
     assert_eq!(store.load(&fx.flake).unwrap().grants().count(), 0);
 }
 
