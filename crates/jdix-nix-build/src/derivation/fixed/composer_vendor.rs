@@ -228,9 +228,9 @@ pub(super) fn realize(
         &composer_dir.join("installed.json"),
         installed_json.as_bytes(),
     )?;
-    let packages = order::installed(&installed.packages)
+    let order::Order { packages, recorded } = order::installed(&installed.packages)
         .ok_or_else(|| context.unsupported(&format!("{COMPOSER_LOCK} has too many links")))?;
-    let installed_php = installed.php(&packages, &root, !vendor.deps.no_dev, vendor.composer);
+    let installed_php = installed.php(&recorded, &root, !vendor.deps.no_dev, vendor.composer);
     write_file(
         &composer_dir.join("installed.php"),
         installed_php.as_bytes(),
@@ -424,6 +424,9 @@ fn composer_file(
     Ok(text)
 }
 
+/// What Composer writes for any number in the version of a branch.
+const ANY: &str = "9999999";
+
 /// The project itself, from its `composer.json`.
 #[derive(Debug)]
 struct Root {
@@ -436,6 +439,21 @@ struct Root {
     /// Whether the binaries of packages are in `vendor/bin`. They are not in the
     /// output otherwise.
     bin_dir: bool,
+}
+
+/// Another version of a package, which only `installed.php` has.
+#[derive(Debug)]
+struct Alias {
+    pretty_version: String,
+    /// The package's links with this version filled in.
+    links: Links,
+}
+
+impl Alias {
+    /// Whether it is the one of a default branch without another alias.
+    fn is_default(&self) -> bool {
+        self.pretty_version.strip_suffix("-dev") == Some(ANY)
+    }
 }
 
 /// The packages that a package replaces and provides, with their versions.
@@ -571,6 +589,8 @@ struct Entry {
     dev: bool,
     binaries: Vec<String>,
     links: Links,
+    /// The version that a branch is also known as.
+    alias: Option<Alias>,
     /// The names that it requires, in the lockfile's order.
     requires: Vec<String>,
     /// A plugin that Composer installs before all other plugins.
@@ -722,9 +742,14 @@ impl Installed {
     /// `vendor/composer/installed.php`.
     ///
     /// The lists of what others replace and provide have the order in which
-    /// Composer installed the packages, which `packages` has. It sorts them since
-    /// version 2.8.4.
-    fn php(&self, packages: &[&Entry], root: &Root, dev: bool, composer: [u32; 3]) -> String {
+    /// Composer `recorded` the packages. It sorts them since version 2.8.4.
+    fn php(
+        &self,
+        recorded: &[(&Links, &Entry)],
+        root: &Root,
+        dev: bool,
+        composer: [u32; 3],
+    ) -> String {
         /// Versions with their place.
         type List<'a> = BTreeMap<&'a str, usize>;
         /// What a version of a package is recorded for.
@@ -744,6 +769,14 @@ impl Installed {
         let flag = |value: bool| if value { "true" } else { "false" };
         let root_path = "__DIR__ . '/../../'";
 
+        let list = |key: &str, items: &[&str]| {
+            let mut php = format!("            '{key}' => array(\n");
+            for (index, item) in items.iter().enumerate() {
+                php += &format!("                {index} => {},\n", export_string(item));
+            }
+            php + "            ),\n"
+        };
+
         let mut versions = BTreeMap::<&str, Version>::new();
         for entry in &self.packages {
             let path = if entry.has_files {
@@ -759,7 +792,10 @@ impl Installed {
                 line(3, "reference", &nullable(entry.reference.as_deref())),
                 line(3, "type", &string(&entry.kind)),
                 line(3, "install_path", &path),
-                line(3, "aliases", "array()"),
+                match &entry.alias {
+                    Some(alias) => list("aliases", &[&alias.pretty_version]),
+                    None => line(3, "aliases", "array()"),
+                },
             ]
             .concat();
             versions.insert(
@@ -787,7 +823,7 @@ impl Installed {
                 ..Version::default()
             },
         );
-        let links = packages.iter().map(|entry| (&entry.links, entry.dev));
+        let links = recorded.iter().map(|(links, entry)| (*links, entry.dev));
         for (links, dev) in links.chain([(&root.links, false)]) {
             for (links, replaced) in [(&links.replace, true), (&links.provide, false)] {
                 for (target, version) in links.iter().filter(|(target, _)| !is_platform(target)) {
@@ -821,23 +857,20 @@ impl Installed {
             php += &format!("        {} => array(\n", export_string(name));
             php += &version.package;
             php += &line(3, "dev_requirement", flag(version.dev.unwrap_or_default()));
-            for (key, list) in [
-                ("replaced", version.replaced),
-                ("provided", version.provided),
+            for (key, items) in [
+                ("replaced", &version.replaced),
+                ("provided", &version.provided),
             ] {
-                if list.is_empty() {
+                if items.is_empty() {
                     continue;
                 }
-                let mut list: Vec<_> = list.into_iter().collect();
-                list.sort_by_key(|(_, place)| *place);
+                let mut items: Vec<_> = items.iter().collect();
+                items.sort_by_key(|(_, place)| **place);
                 if composer >= [2, 8, 4] {
-                    list.sort_by(|(a, _), (b, _)| natural_order(a, b));
+                    items.sort_by(|(a, _), (b, _)| natural_order(a, b));
                 }
-                php += &format!("            '{key}' => array(\n");
-                for (index, (item, _)) in list.iter().enumerate() {
-                    php += &format!("                {index} => {},\n", export_string(item));
-                }
-                php += "            ),\n";
+                let items: Vec<_> = items.iter().map(|(item, _)| **item).collect();
+                php += &list(key, &items);
             }
             php += "        ),\n";
         }
@@ -881,12 +914,13 @@ impl Entry {
         let pretty_version = &package.version;
         let unsupported =
             |version: &str| UnsupportedLock(format!("has version {version:?} of {}", package.name));
-        let version = normalize(pretty_version).ok_or_else(|| unsupported(pretty_version))?;
+        let version =
+            normalize_package(pretty_version).ok_or_else(|| unsupported(pretty_version))?;
         // Composer prefers the normalized version of a lockfile that has one, unless
         // it is the one with which Composer 1 marked a default branch.
         let given = entry.get("version_normalized").and_then(Value::as_str);
         let version = match given.filter(|given| *given != "9999999-dev") {
-            Some(given) if normalize(given).as_deref() == Some(given) => given.to_owned(),
+            Some(given) if normalize_package(given).as_deref() == Some(given) => given.to_owned(),
             Some(given) => return Err(unsupported(given)),
             None => version,
         };
@@ -1063,7 +1097,22 @@ impl Entry {
                 .and_then(Value::as_object)
                 .and_then(|extra| extra.get("plugin-modifies-downloads"))
                 == Some(&Value::Bool(true));
+        let alias = match branch_alias(entry, pretty_version) {
+            // It is copied for each of the links.
+            Some(alias) if alias.len() > MAX_VERSION => {
+                return Err(UnsupportedLock(format!(
+                    "has a branch alias of {} with more than {MAX_VERSION} bytes",
+                    package.name
+                )));
+            }
+            Some(alias) => Some(Alias {
+                links: Links::of(entry, &name, &alias, budget)?,
+                pretty_version: alias,
+            }),
+            None => None,
+        };
         Ok(Self {
+            alias,
             links: Links::of(entry, &name, pretty_version, budget)?,
             requires,
             modifies_downloads,
@@ -1179,15 +1228,20 @@ fn is_date(numbers: &str) -> bool {
     year >= 4 && rest(&numbers[4..], 0, 0)
 }
 
+/// The version without its build metadata. Nothing if that is empty.
+fn without_build(version: &str) -> Option<&str> {
+    let Some((version, build)) = version.split_once('+') else {
+        return Some(version);
+    };
+    let is_space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+    let is_valid = !build.is_empty() && !version.ends_with(is_space) && !build.contains(is_space);
+    is_valid.then_some(version)
+}
+
 /// `VersionParser::normalize` for a release or prerelease. Nothing for the
 /// version of a branch.
 fn normalize(version: &str) -> Option<String> {
-    let version = version.trim();
-    // Build metadata.
-    let version = version
-        .split_once('+')
-        .map_or(version, |(version, _)| version);
-    let version = version.to_ascii_lowercase();
+    let version = without_build(version.trim())?.to_ascii_lowercase();
     let version = version.strip_prefix('v').unwrap_or(&version);
     let end = version
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -1246,6 +1300,105 @@ fn normalize(version: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// `VersionParser::normalize` for a package, whose version can also be a branch.
+fn normalize_package(version: &str) -> Option<String> {
+    let version = version.trim();
+    let prefix = version.get(..4).unwrap_or_default();
+    if prefix.eq_ignore_ascii_case("dev-") {
+        return Some(format!("dev-{}", &version[4..]));
+    }
+    let version = without_build(version)?.to_ascii_lowercase();
+    let Some(branch) = version.strip_suffix("dev") else {
+        return normalize(&version);
+    };
+    let branch = branch.strip_suffix(['.', '-']).unwrap_or(branch);
+    let version = match normalize(branch) {
+        // Composer ignores what follows `stable`.
+        Some(_) if branch.contains("stable") => return None,
+        Some(version) => version,
+        None => numeric_branch(branch)?.join("."),
+    };
+    Some(version + "-dev")
+}
+
+/// The parts of the version for a branch like `1.2.x`, as `VersionParser::normalizeBranch`
+/// finds them. Nothing for a branch with a name.
+fn numeric_branch(branch: &str) -> Option<[&str; 4]> {
+    let branch = branch.trim();
+    let mut version = [ANY; 4];
+    let mut parts = branch.strip_prefix(['v', 'V']).unwrap_or(branch).split('.');
+    for (index, part) in parts.by_ref().take(4).enumerate() {
+        match part {
+            "x" | "X" | "*" if index > 0 => {}
+            _ if is_number(part) => version[index] = part,
+            _ => return None,
+        }
+    }
+    parts.next().is_none().then_some(version)
+}
+
+fn is_number(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The version that a package's branch is also known as, from
+/// `ArrayLoader::getBranchAlias`, in the form for users.
+fn branch_alias(package: &Object, version: &str) -> Option<String> {
+    /// The numbers of a branch like `1.2.x-dev`, with a dot after each, from
+    /// `VersionParser::parseNumericAliasPrefix`. Other forms, like `1.x.x-dev`,
+    /// `1.*-dev` or `v1.x-dev`, have none.
+    fn numbers(branch: &str) -> Option<String> {
+        let branch = branch.to_ascii_lowercase();
+        let branch = branch.strip_suffix("-dev")?;
+        let branch = branch.strip_suffix(".x").unwrap_or(branch);
+        branch
+            .split('.')
+            .all(is_number)
+            .then(|| format!("{branch}."))
+    }
+    if !version.starts_with("dev-") && !version.ends_with("-dev") {
+        return None;
+    }
+    let default = || format!("{ANY}-dev");
+    let aliases = package
+        .get("extra")
+        .and_then(Value::as_object)
+        .and_then(|extra| extra.get("branch-alias"))
+        .and_then(Value::as_object);
+    for (branch, alias) in aliases.into_iter().flat_map(Object::iter) {
+        let Some(alias) = alias
+            .as_str()
+            .filter(|_| version.eq_ignore_ascii_case(branch))
+        else {
+            continue;
+        };
+        let pretty = if alias == default() {
+            default()
+        } else {
+            let Some(parts) = alias.strip_suffix("-dev").and_then(numeric_branch) else {
+                continue;
+            };
+            // Composer looks for these digits, not for whole parts.
+            let any = format!(".{ANY}");
+            let mut version = parts.join(".");
+            while version.contains(&any.repeat(2)) {
+                version = version.replace(&any.repeat(2), &any);
+            }
+            version.replace(&any, ".x") + "-dev"
+        };
+        // A branch with numbers can only be a version of its own.
+        if let (Some(branch), Some(alias)) = (numbers(branch), numbers(alias))
+            && !alias.starts_with(&branch)
+        {
+            continue;
+        }
+        return Some(pretty);
+    }
+    let is_default = package.get("default-branch") == Some(&Value::Bool(true));
+    let branch = version.strip_prefix('v').unwrap_or(version);
+    (is_default && numbers(branch).is_none()).then(default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,18 +1443,15 @@ mod tests {
     /// The lists that Composer 2.7.9 and 2.8.12 write for these packages.
     #[test]
     fn orders_the_versions_that_packages_provide() {
-        let provided = |composer: [u32; 3], versions: &[&str]| {
-            let packages: Vec<_> = (10..)
-                .zip(versions)
-                .map(|(n, version)| {
-                    serde_json::json!({
-                        "name": format!("z/p{n}"),
-                        "version": version,
-                        "type": "metapackage",
-                        "provide": { "y/y": "self.version" },
-                    })
-                })
-                .collect();
+        let metapackage = |name: &str, version: &str| {
+            serde_json::json!({
+                "name": name,
+                "version": version,
+                "type": "metapackage",
+                "provide": { "y/y": "self.version" },
+            })
+        };
+        let provided = |composer: [u32; 3], packages: &[serde_json::Value]| {
             let lock = serde_json::json!({ "packages": packages }).to_string();
             let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
             let packages = packages.expect("packages of the lock");
@@ -1310,8 +1460,8 @@ mod tests {
             let installed = Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new())
                 .expect("a lock");
             let root = Root::parse(b"{}", &vendor, &Budget::new()).expect("a project");
-            let packages = order::installed(&installed.packages).expect("few links");
-            let php = installed.php(&packages, &root, false, composer);
+            let order = order::installed(&installed.packages).expect("few links");
+            let php = installed.php(&order.recorded, &root, false, composer);
             let (_, list) = php.split_once("'provided' => array(").expect("a list");
             let (list, _) = list.split_once(')').expect("its end");
             let items = list.lines().filter_map(|line| line.split('\'').nth(1));
@@ -1321,16 +1471,49 @@ mod tests {
             "1.010", "1.9", "1.09", "1.10", "1.01", "1.1", "0.9.0", "0.10.0", "1.2.03", "1.2.3",
             "01.2", "1.9",
         ];
+        let packages: Vec<_> = (10..)
+            .zip(&installed)
+            .map(|(n, version)| metapackage(&format!("z/p{n}"), version))
+            .collect();
         for composer in [[2, 7, 9], [2, 8, 3]] {
-            assert_eq!(provided(composer, &installed), installed[..11]);
+            assert_eq!(provided(composer, &packages), installed[..11]);
         }
         let sorted = [
             "0.9.0", "0.10.0", "1.01", "1.010", "1.09", "1.1", "01.2", "1.2.03", "1.2.3", "1.9",
             "1.10",
         ];
         for composer in [[2, 8, 4], [2, 8, 12]] {
-            assert_eq!(provided(composer, &installed), sorted);
+            assert_eq!(provided(composer, &packages), sorted);
         }
+
+        // The alias of a default branch also provides the branch itself, so that
+        // comes before a metapackage, which needs no unpacking.
+        let default_branch = |more: serde_json::Value| {
+            let mut package = serde_json::json!({
+                "name": "a/a",
+                "version": "dev-main",
+                "type": "library",
+                "default-branch": true,
+                "dist": {
+                    "type": "zip", "url": "https://example.invalid/a.zip", "shasum": "",
+                },
+                "provide": { "y/y": "self.version" },
+            });
+            package["extra"] = more;
+            [package, metapackage("b/b", "2.0")]
+        };
+        let packages = default_branch(serde_json::json!({}));
+        let installed = ["9999999-dev", "dev-main", "2.0"];
+        assert_eq!(provided([2, 7, 9], &packages), installed);
+        assert_eq!(provided([2, 8, 3], &packages), installed);
+        let sorted = ["2.0", "9999999-dev", "dev-main"];
+        assert_eq!(provided([2, 8, 4], &packages), sorted);
+        assert_eq!(provided([2, 9, 2], &packages), sorted);
+        let packages = default_branch(serde_json::json!({
+            "branch-alias": { "dev-main": "2.1.x-dev" },
+        }));
+        let installed = ["2.1.x-dev", "2.0", "dev-main"];
+        assert_eq!(provided([2, 7, 9], &packages), installed);
     }
 
     /// As Composer 2.7.9 to 2.11.4 do. Without development packages they leave
@@ -1380,7 +1563,8 @@ mod tests {
         let packages = packages.expect("packages of the lock");
         let installed =
             Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new()).expect("a lock");
-        let packages = order::installed(&installed.packages).expect("few links");
+        let order = order::installed(&installed.packages).expect("few links");
+        let packages = order.packages;
 
         let dir = tempfile::tempdir().expect("a directory");
         let (src, vendor_dir) = (dir.path().join("src"), dir.path().join("vendor"));
@@ -1452,7 +1636,9 @@ mod tests {
         let root = Root::parse(project, &vendor, &budget).map_err(text)?;
         let installed =
             Installed::parse(lock.as_bytes(), &packages, &vendor, budget).map_err(text)?;
-        let packages = order::installed(&installed.packages).expect("few links");
+        let packages = order::installed(&installed.packages)
+            .expect("few links")
+            .packages;
         let dir = tempfile::tempdir().expect("a directory");
         fs::create_dir_all(dir.path().join("vendor/a/b")).expect("a directory");
         let context = Context {
@@ -1464,6 +1650,31 @@ mod tests {
             .autoloader(&packages, &context, &root, &vendor, &beneath(), &beneath())
             .map_err(|error| format!("{error:?}"))?;
         Ok(installed.budget.0.get())
+    }
+
+    /// The alias of a branch is copied for each link that has the package's version.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn limits_the_alias_of_a_branch_and_counts_its_links() {
+        let branch = |numbers: usize, replace: &[&str]| {
+            let alias = format!("{}.x-dev", "1".repeat(numbers));
+            let replace = replace.iter().map(|name| (*name, "self.version"));
+            serde_json::json!({
+                "version": "dev-main",
+                "extra": { "branch-alias": { "dev-main": alias } },
+                "replace": replace.collect::<BTreeMap<_, _>>(),
+            })
+        };
+        let left = |more| budget_left(&more, MAX_KEPT);
+        let used = left(branch(200, &[])).unwrap() - left(branch(200, &["c/d"])).unwrap();
+        // The link is there for the branch and for its alias.
+        assert!(used >= 2 * (ITEM + "c/dself.version".len()) + "dev-main".len() + 206);
+        assert!(left(branch(249, &[])).is_ok());
+        let error = left(branch(250, &[])).expect_err("a long alias");
+        assert!(
+            error.contains("a branch alias of a/b with more than 255 bytes"),
+            "{error}"
+        );
     }
 
     /// Everything that a lockfile can have many of is in one budget, with what is
@@ -1697,6 +1908,135 @@ mod tests {
             "1.0-beta1.-2",
         ] {
             assert_eq!(normalize(version), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn normalizes_branches() {
+        for (version, normalized) in [
+            ("1.2.3", "1.2.3.0"),
+            ("dev-main", "dev-main"),
+            ("DEV-Feature/a+b", "dev-Feature/a+b"),
+            ("5.2.x-dev", "5.2.9999999.9999999-dev"),
+            ("v3.X-dev", "3.9999999.9999999.9999999-dev"),
+            ("2.*-dev", "2.9999999.9999999.9999999-dev"),
+            ("1.0.0-dev", "1.0.0.0-dev"),
+            ("5-dev", "5.0.0.0-dev"),
+            ("1.0.0-beta2-dev", "1.0.0.0-beta2-dev"),
+            ("1.0+build-dev", "1.0.0.0"),
+            ("1.0+b-dev+c", "1.0.0.0"),
+            ("dev-main+build", "dev-main+build"),
+            ("1.x-dev+build", "1.9999999.9999999.9999999-dev"),
+            ("v2.X-DEV+B.1", "2.9999999.9999999.9999999-dev"),
+            ("1.x-dev+a+b-dev", "1.9999999.9999999.9999999-dev"),
+            ("1.0-dev+build", "1.0.0.0-dev"),
+            ("1.0-beta2-dev+b", "1.0.0.0-beta2-dev"),
+        ] {
+            let found = normalize_package(version);
+            assert_eq!(found.as_deref(), Some(normalized), "{version}");
+        }
+        for version in [
+            "",
+            "dev",
+            "main-dev",
+            "x.1-dev",
+            "1.2.3.4.x-dev",
+            "1.0-stable-dev",
+            "1.0+",
+            "1.0-dev+",
+            "1.x-dev+",
+            "1.x-dev+a b",
+            "1.x-dev +b",
+            "1.x+build",
+            "1.x+build-dev",
+            "main-dev+b",
+            "1.0-dev-+b",
+            "dev+b",
+            "+b",
+        ] {
+            assert_eq!(normalize_package(version), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn finds_the_alias_of_a_branch() {
+        let alias = |version: &str, more: serde_json::Value| {
+            let package: Value = serde_json::from_value(more).expect("a package");
+            branch_alias(package.as_object().expect("an object"), version)
+        };
+        let extra = |branch: &str, alias: &str| {
+            let aliases = Map::from_iter([(branch.to_owned(), alias.into())]);
+            serde_json::json!({"extra": {"branch-alias": aliases}, "default-branch": true})
+        };
+        for (version, branch, target, expected) in [
+            ("dev-main", "dev-main", "2.1.x-dev", Some("2.1.x-dev")),
+            ("dev-main", "dev-MAIN", "2.1-dev", Some("2.1.x-dev")),
+            ("dev-main", "dev-main", "3.x-dev", Some("3.x-dev")),
+            ("dev-main", "dev-main", "9999999-dev", Some("9999999-dev")),
+            // Not an alias of this branch, or no version of a branch.
+            ("dev-main", "dev-other", "2.1.x-dev", Some("9999999-dev")),
+            ("dev-main", "dev-main", "2.1.x", Some("9999999-dev")),
+            ("dev-main", "dev-main", "next-dev", Some("9999999-dev")),
+            ("2.x-dev", "2.x-dev", "2.3.x-dev", Some("2.3.x-dev")),
+            ("2.x-dev", "2.x-dev", "3.0.x-dev", None),
+            ("2.x-dev", "2.x-dev", "20.x-dev", None),
+            ("1.0.0", "1.0.0", "1.0.x-dev", None),
+            ("v2.x-dev", "v2.x-dev", "3.x-dev", Some("3.x-dev")),
+            ("V2.x-dev", "V2.x-dev", "3.x-dev", Some("3.x-dev")),
+            ("2.x.x-dev", "2.x.x-dev", "3.0.x-dev", Some("3.0.x-dev")),
+            ("2.*-dev", "2.*-dev", "3.0.x-dev", Some("3.0.x-dev")),
+            ("2.x-dev", "2.x-dev", "3.X-dev", None),
+            ("2.X-dev", "2.X-dev", "3.x-dev", None),
+            ("2.X-dev", "2.X-dev", "2.1.X-dev", Some("2.1.x-dev")),
+            ("2.x-dev", "2.x-dev", "v3.x-dev", Some("3.x-dev")),
+            ("2.x-dev", "2.x-dev", "3.*-dev", Some("3.x-dev")),
+            ("2.x-dev", "2.x-dev", "9999999-dev", None),
+            ("v2.x-dev", "v2.x-dev", "9999999-dev", Some("9999999-dev")),
+            ("2-dev", "2-dev", "2.1.x-dev", Some("2.1.x-dev")),
+            ("2.1-dev", "2.1-dev", "2.x-dev", None),
+            ("2.1-dev", "2.1-dev", "2.10.x-dev", None),
+            ("2.x-dev", "2.x-dev", "2.x.1-dev", Some("2.x.1.x-dev")),
+            ("2.x-dev", "2.x-dev", "2.x.3.x-dev", Some("2.x.3.x-dev")),
+            ("dev-main", "dev-main", "2.99999990-dev", Some("2.x0.x-dev")),
+            ("dev-main", "dev-main", "2.0.9999999-dev", Some("2.0.x-dev")),
+            (
+                "1.0.0-beta-dev",
+                "1.0.0-beta-dev",
+                "1.1.x-dev",
+                Some("1.1.x-dev"),
+            ),
+            ("1.0dev", "1.0dev", "1.1.x-dev", None),
+            ("1.0.dev", "1.0.dev", "1.1.x-dev", None),
+            ("dev-3.x", "dev-3.x", "4.x-dev", Some("4.x-dev")),
+            ("2.x-DEV", "2.x-DEV", "3.x-dev", None),
+            ("dev-main", "dev-main", "3.x-DEV", Some("9999999-dev")),
+        ] {
+            let found = alias(version, extra(branch, target));
+            assert_eq!(found.as_deref(), expected, "{version} {branch} {target}");
+        }
+        assert_eq!(alias("dev-main", serde_json::json!({})), None);
+        // The default branch, unless it has numbers.
+        for (version, expected) in [
+            ("dev-main", true),
+            ("dev-1.x", true),
+            ("dev-v1", true),
+            ("V1.0-dev", true),
+            ("V2.x-dev", true),
+            ("1.x.x-dev", true),
+            ("1.*-dev", true),
+            ("1.0.0-beta-dev", true),
+            ("v2.x-dev", false),
+            ("1.x-dev", false),
+            ("1.X-dev", false),
+            ("v1.X-dev", false),
+            ("1.0-dev", false),
+            ("v1.0-dev", false),
+            ("1.2.3.4-dev", false),
+            ("1.0dev", false),
+        ] {
+            let found = alias(version, serde_json::json!({"default-branch": true}));
+            assert_eq!(found.is_some(), expected, "{version}");
+            assert!(found.is_none_or(|found| found == "9999999-dev"));
         }
     }
 

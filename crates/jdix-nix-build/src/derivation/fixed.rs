@@ -223,7 +223,7 @@ enum Kind {
     Unpack(Fetchzip),
     /// fetchNupkg: remove the signature from a NuGet package.
     Unsign,
-    /// fetchpatch: normalize and filter a unified diff.
+    /// fetchpatch and fetchpatch2: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
     Git(GitCheckout),
@@ -1941,6 +1941,11 @@ fn recipe(
     let executable = flag("executable")?;
     let to_temp = flag("downloadToTemp")?;
     let post_fetch = string("postFetch")?;
+    let tools: Vec<&str> = match attrs.get("nativeBuildInputs") {
+        Some(Value::Array(tools)) => tools.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(tools)) => tools.split_ascii_whitespace().collect(),
+        _ => Vec::new(),
+    };
     let kind = if post_fetch.is_empty() && !to_temp {
         if executable && method == Method::Flat {
             return Err("a flat output cannot be executable".into());
@@ -1959,7 +1964,7 @@ fn recipe(
     } else if !to_temp
         && !executable
         && method == Method::Flat
-        && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?)
+        && let Some(patch) = FetchPatch::parse(post_fetch, string("outputHash")?, &tools)
     {
         Kind::Patch(patch)
     } else if to_temp && !executable && method == Method::Flat && nupkg::is_unsign(post_fetch) {
@@ -2385,6 +2390,7 @@ fn unstructured_fetchurl(
         }
         for key in [
             "curlOpts",
+            "nativeBuildInputs",
             "netrcPhase",
             "postFetch",
             "outputHash",

@@ -419,6 +419,74 @@ fn realizes_a_vendor_directory() {
     }
 }
 
+#[test]
+fn records_branches_and_their_aliases() {
+    let edit = |text: &str, edits: &[(&str, &str)]| {
+        edits.iter().fold(text.to_owned(), |text, (from, to)| {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            text.replace(from, to)
+        })
+    };
+    // The URL of the archive has the commit, so it doesn't matter where the branch is now.
+    let lock = edit(
+        VENDOR_LOCK,
+        &[
+            (r#""version": "v1.2.0""#, r#""version": "dev-main""#),
+            (
+                r#"{ "weight": 2.50, "size": 1e2 }"#,
+                r#"{ "branch-alias": { "dev-main": "2.1.x-dev" } }"#,
+            ),
+            ("1.0.0-beta.2", "5.2.x-dev"),
+        ],
+    );
+    let json = edit(
+        INSTALLED_JSON,
+        &[
+            (r#""version": "v1.2.0""#, r#""version": "dev-main""#),
+            ("1.2.0.0", "dev-main"),
+            (r#""a/a": "v1.2.0""#, r#""a/a": "dev-main""#),
+            (
+                r#""weight": 2.5,
+                "size": 100
+"#,
+                r#""branch-alias": {
+                    "dev-main": "2.1.x-dev"
+                }
+"#,
+            ),
+            ("1.0.0-beta.2", "5.2.x-dev"),
+            ("1.0.0.0-beta2", "5.2.9999999.9999999-dev"),
+        ],
+    );
+    let php = edit(
+        INSTALLED_PHP,
+        &[
+            (
+                "                0 => 'v1.2.0',\n",
+                "                0 => '2.1.x-dev',\n                1 => 'dev-main',\n",
+            ),
+            ("=> 'v1.2.0'", "=> 'dev-main'"),
+            ("1.2.0.0", "dev-main"),
+            (
+                "__DIR__ . '/../acme/One',\n            'aliases' => array(),\n",
+                "__DIR__ . '/../acme/One',
+            'aliases' => array(
+                0 => '2.1.x-dev',
+            ),\n",
+            ),
+            ("1.0.0-beta.2", "5.2.x-dev"),
+            ("1.0.0.0-beta2", "5.2.9999999.9999999-dev"),
+        ],
+    );
+    let drv = vendor(vendor_hash_of(&lock, json, php, false));
+    let dirs = Dirs::new();
+    let inputs = dirs.source(
+        &[("composer.json", PROJECT), ("composer.lock", &lock)],
+        None,
+    );
+    dirs.realize(&drv, &inputs, vendor_get).unwrap();
+}
+
 /// Composer writes the normalized version of a lockfile that has one.
 #[test]
 fn keeps_the_normalized_versions_of_a_lockfile() {
@@ -443,10 +511,12 @@ fn keeps_the_normalized_versions_of_a_lockfile() {
         // Composer normalizes the version again.
         (r#""9999999-dev""#, "1.0.0.0-beta2"),
         ("1", "1.0.0.0-beta2"),
+        (r#""dev-main""#, "dev-main"),
+        (r#""1.0.0.0-dev""#, "1.0.0.0-dev"),
     ] {
         realize(&lock(normalized), written).unwrap();
     }
-    for normalized in ["dev-main", "1.0.0.0-dev", "1.0", ""] {
+    for normalized in ["1.0", "1.x-dev", "main", ""] {
         let error = realize(&lock(&format!("{normalized:?}")), "").unwrap_err();
         let reason = format!("has version {normalized:?} of acme/meta");
         assert!(
@@ -741,8 +811,8 @@ fn fails_closed_on_projects_that_composer_installs_otherwise() {
         (
             &drv,
             "1.0.0-beta.2",
-            "dev-main",
-            "has version \"dev-main\" of acme/meta",
+            "main-dev",
+            "has version \"main-dev\" of acme/meta",
         ),
         (
             &drv,
