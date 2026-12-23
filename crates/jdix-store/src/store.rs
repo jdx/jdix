@@ -1373,6 +1373,20 @@ fn commit_item_sequential<'a, R: Read, E: From<Error>>(
     Ok(())
 }
 
+/// How many objects staging may run ahead of the commits.
+///
+/// A batched commit stops for the flush of [STAGE_BATCH] objects, which is
+/// bound by the disk, so let the workers stage the next batch meanwhile. At
+/// most two batches, and an object per worker, then hold a stage and its
+/// lock descriptor. A process that may open few files, by its soft limit
+/// `descriptors`, goes without the second batch rather than run out.
+fn stage_ahead(workers: usize, batched: bool, descriptors: Option<u64>) -> usize {
+    // The usual soft limit on Linux.
+    const ROOM: u64 = 1024;
+    let next_batch = batched && descriptors.is_none_or(|limit| limit >= ROOM);
+    workers + if next_batch { STAGE_BATCH } else { 0 }
+}
+
 fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
     plan: &[PlannedObject<'a>],
     fetch_indices: &[usize],
@@ -1393,6 +1407,8 @@ fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
 
     let fetch_len = fetch_indices.len();
     let batched = commit.ctx.batched;
+    let descriptors = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let ahead = stage_ahead(workers, batched, descriptors);
     let window = Mutex::new(StageWindow {
         next: 0,
         commit: 0,
@@ -1427,7 +1443,7 @@ fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
                                     stop_guard.armed = false;
                                     return;
                                 }
-                                if guard.next < guard.commit + workers {
+                                if guard.next < guard.commit + ahead {
                                     let pos = guard.next;
                                     guard.next += 1;
                                     break pos;
@@ -1656,11 +1672,16 @@ impl Drop for SealedDirs {
     }
 }
 
+/// A sealed tree in private staging that [verify_staged] has checked against
+/// its signed NAR. Only its flush and rename are left.
 struct Staged {
     // Restore sealed directories to writable before `stage` removes the tree.
     directories: SealedDirs,
     stage: Stage,
     tree: PathBuf,
+    /// A verbatim object's fingerprint, taken before its full hash, so that
+    /// its first reuse need not hash it again.
+    fingerprint: Option<fingerprint::Staged>,
 }
 
 fn restore_writable(directories: &[PathBuf]) -> io::Result<()> {
@@ -1756,21 +1777,28 @@ fn stage_one<R: Read>(
     batched: bool,
 ) -> io::Result<Staged> {
     let open = || open_verified(object, links.store, fetch, budget);
-    stage_archive(links, basename.len(), batched, open)
+    let expected = (object.nar_size, object.nar_hash.as_str());
+    stage_archive(links, basename, expected, batched, open)
 }
 
+/// Extract, seal and verify an object for the store name `basename`.
+/// Concurrent installs run this on their workers, so everything whose cost
+/// grows with the object belongs here rather than in [publish_staged], which
+/// runs for one object at a time.
 fn stage_archive<R: Read>(
     links: &nar::Links,
-    basename_len: usize,
+    basename: &str,
+    expected: (u64, &str),
     batched: bool,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Staged> {
     let mut directories = Vec::new();
-    let (stage, tree) = nar::extract(open()?, links, basename_len, &mut directories, batched)?;
-    let staged = Staged {
+    let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories, batched)?;
+    let mut staged = Staged {
         directories: SealedDirs(directories),
         stage,
         tree,
+        fingerprint: None,
     };
     for dir in &staged.directories.0 {
         // Extraction records directories in postorder. Seal them after the
@@ -1779,9 +1807,35 @@ fn stage_archive<R: Read>(
         nar::normalize_mtime(dir)?;
         sync_directory(dir, batched)?;
     }
+    verify_staged(&mut staged, basename, links, expected)?;
     Ok(staged)
 }
 
+/// Check what the filesystem retained, including filename bytes on
+/// filesystems that normalize Unicode, before anything can publish it.
+///
+/// This reads the tree back before the flush that precedes the rename. The
+/// flush reports a lost write itself, and reading after it would be served
+/// from the same page cache. The tree stays in its private stage until then.
+fn verify_staged(
+    staged: &mut Staged,
+    basename: &str,
+    links: &nar::Links,
+    (nar_size, nar_hash): (u64, &str),
+) -> io::Result<()> {
+    if links.verbatim {
+        staged.fingerprint = fingerprint::stage(
+            links.store,
+            &staged.tree,
+            OsStr::new(basename),
+            (nar_size, nar_hash),
+        );
+    }
+    // Nothing links a tree that has not been published yet.
+    verify_existing(&staged.tree, links, nar_size, nar_hash, false)
+}
+
+/// Rename a verified tree to its final path. The caller has flushed it.
 fn publish_staged(
     mut staged: Staged,
     path: &Path,
@@ -1797,21 +1851,7 @@ fn publish_staged(
         .ok_or_else(|| invalid("invalid store name"))?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     let mut publication = None;
-    // A verbatim object's fingerprint is taken before its full hash, so its
-    // first reuse need not hash it again.
-    let mut fp = None;
     let published = (|| {
-        // Check what the filesystem retained, including filename bytes on
-        // filesystems that normalize Unicode, before exposing the final path.
-        if links.verbatim {
-            fp = fingerprint::stage(
-                links.store,
-                &staged.tree,
-                OsStr::new(basename),
-                (nar_size, nar_hash),
-            );
-        }
-        verify(&staged.tree)?;
         publication = crate::gc::lock_publication(links.store, basename)?;
         admit()?;
         jdix_core::sealed::rename_path_noreplace(&staged.tree, path)
@@ -1830,7 +1870,7 @@ fn publish_staged(
     if staged.tree == staged.stage.dir.path() {
         let _ = staged.stage.dir.keep();
     }
-    if let Some(fp) = fp {
+    if let Some(fp) = staged.fingerprint.take() {
         fingerprint::record_published(fp, path);
     }
     #[cfg(test)]
@@ -1915,7 +1955,7 @@ fn install_archive<R: Read>(
         }
     };
     let batched = batched_sync(store_dir)?;
-    let staged = stage_archive(links, basename.len(), batched, open)?;
+    let staged = stage_archive(links, basename, (nar_size, nar_hash), batched, open)?;
     // Make the whole object durable before the rename can publish it.
     flush_device(store_dir, batched)?;
     publish_staged(
