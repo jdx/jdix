@@ -563,7 +563,7 @@ pub(super) fn shown(path: &Path) -> String {
 }
 
 /// [visible] text that cannot start another line or column either.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     visible(text).replace('\n', "\\n").replace('\t', "\\t")
 }
 
