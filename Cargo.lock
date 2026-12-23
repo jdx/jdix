@@ -2168,6 +2168,7 @@ dependencies = [
  "exacl",
  "flate2",
  "jdix-core",
+ "md-5",
  "memchr",
  "object",
  "proptest",
