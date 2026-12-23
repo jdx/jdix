@@ -36,7 +36,7 @@ jdix env --fish
 jdix env --json
 ```
 
-`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and leaves out [code-bearing variables](#how-shellhook-and-code-bearing-env-vars-work) in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`.
+`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work) in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`.
 
 ## How `shellHook` and code-bearing env vars work
 
@@ -47,6 +47,7 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
 3. **Code-bearing variable filtering:** On data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`), code-bearing variables are dropped by default so entering a directory never runs untrusted code:
    - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): can be approved per-project with `jdix trust --allow env:PYTHONPATH`. Grants apply only once the project itself is trusted (`jdix trust`).
    - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`): stay strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
+   - **Steering variables** (`CI`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. `jdix env` and `jdix x` leave them out in the same way, and `jdix trust --allow env:GOPROXY` lets one through.
    - Whenever a variable is dropped on a data-only path, `jdix` prints one actionable line on stderr with the exact `trust --allow env:<VAR>` command. A flake that is not a local project has nowhere to record a grant, so the line says that instead.
 
 ::: tip Never runs on `cd`

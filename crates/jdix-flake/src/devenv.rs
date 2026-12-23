@@ -69,6 +69,20 @@ fn code_bearing(name: &str, var: &Value) -> bool {
             .any(|(inert, value)| *inert == name && var["value"] == *value)
 }
 
+/// Whether a captured variable steers jdix, mise, Nix or Go (see
+/// [jdix_core::steers]). One that is not exported counts as in
+/// [code_bearing], and proxies are read in lowercase too.
+fn steering(name: &str, var: &Value) -> bool {
+    var["value"]
+        .as_str()
+        .map_or(jdix_core::is_steering(name), |value| {
+            jdix_core::steers(name, value)
+        })
+        && (var["type"] == "exported"
+            || !name.bytes().any(|b| b.is_ascii_lowercase())
+            || name.ends_with("_proxy"))
+}
+
 /// A captured environment and where its inputs live.
 #[derive(Serialize, Deserialize)]
 pub struct Captured {
@@ -116,19 +130,32 @@ impl Captured {
             .collect()
     }
 
-    /// Remove the variables that carry code, except those in `accepted`,
-    /// and return the names removed. A caller that applies or prints the
+    /// Names of the variables that steer jdix, mise, Nix or Go, sorted (see
+    /// [jdix_core::steers]).
+    pub fn steering(&self) -> Vec<&str> {
+        let Some(vars) = self.env["variables"].as_object() else {
+            return Vec::new();
+        };
+        vars.iter()
+            .filter(|(name, var)| steering(name, var))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Remove the variables that carry code or steer jdix, mise, Nix or Go,
+    /// except those in `accepted`, and return the names removed, sorted. A caller that applies or prints the
     /// shell without running its approved hook does this first, whatever
     /// form it uses. `accepted` holds the user's `env:<VAR>` grants, never
     /// names a project chose.
     pub fn data_only(&mut self, accepted: &[&str]) -> Vec<String> {
-        let policy = jdix_core::EnvPolicy::DenylistExcept(accepted);
-        let removed: Vec<String> = self
+        let mut removed: Vec<String> = self
             .code_bearing()
             .into_iter()
-            .filter(|name| !policy.allows(name))
+            .chain(self.steering())
+            .filter(|name| !accepted.iter().any(|n| n.eq_ignore_ascii_case(name)))
             .map(str::to_owned)
             .collect();
+        removed.sort();
         if let Some(vars) = self.env["variables"].as_object_mut() {
             for name in &removed {
                 vars.remove(name);
@@ -152,7 +179,7 @@ impl Captured {
     /// Without the hook, nothing in it runs package code: its commands run
     /// before the captured `PATH` and functions are in place. It still sets
     /// every captured variable: call [Self::data_only] first to leave out
-    /// those that carry code.
+    /// those that carry code or steer the user's tools.
     pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
         let mut out = String::from(
             "unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n",
@@ -1186,6 +1213,56 @@ eval \"${shellHook:-}\"
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn data_only_leaves_out_what_steers_the_users_tools() {
+        let set = |entries: &[(&str, &str, Value)]| {
+            let mut shell = captured();
+            let vars = shell.env["variables"].as_object_mut().unwrap();
+            for (name, kind, value) in entries {
+                vars.insert((*name).into(), json!({ "type": kind, "value": value }));
+            }
+            shell
+        };
+        let mut names = jdix_core::STEERING.to_vec();
+        names.extend(["JDIX_X", "MISE_X", "__MISE_X", "https_proxy"]);
+        for name in &names {
+            let mut shell = set(&[
+                (name, "exported", json!("x")),
+                ("GOROOT", "exported", json!("x")),
+            ]);
+            assert!(shell.code_bearing().is_empty(), "{name}");
+            // A grant for a similar name does not help, one for this does.
+            let similar = format!("{name}_");
+            assert!(shell.data_only(&[name]).is_empty(), "{name}");
+            assert_eq!(shell.steering(), [*name]);
+            assert_eq!(shell.data_only(&[&similar, "GOROOT"]), [*name]);
+            assert!(shell.steering().is_empty());
+            for text in [
+                shell.json(),
+                shell.script_with(Path::new("/work"), false),
+                format!("{:?}", shell.exported(Path::new("/work"))),
+            ] {
+                assert!(text.contains("GOROOT") && !text.contains(name), "{text}");
+            }
+        }
+
+        let mut shell = set(&[
+            ("GOFLAGS", "exported", json!("-mod=vendor -trimpath")),
+            // Assigned, these replace what the caller exports.
+            ("CI", "var", json!("1")),
+            ("GOPROXY", "array", json!(["x"])),
+            ("no_proxy", "var", json!("x")),
+            // Not exported and not a name anything reads.
+            ("ci", "var", json!("1")),
+            ("BASH_ENV", "exported", json!("x")),
+        ]);
+        assert_eq!(
+            shell.data_only(&[]),
+            ["BASH_ENV", "CI", "GOPROXY", "no_proxy"]
+        );
+        assert!(shell.json().contains("-mod=vendor"));
     }
 
     #[test]

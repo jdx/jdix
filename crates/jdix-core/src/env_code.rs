@@ -269,7 +269,9 @@ pub fn code_class(name: &str) -> Option<CodeClass> {
     })
 }
 
-/// Which captured variables a data-only consumer applies.
+/// Which captured variables a data-only consumer applies. This is only about
+/// [is_code_bearing] variables: for a project the user has not approved, also
+/// leave out those that [steer](crate::steers) jdix, mise, Nix or Go.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum EnvPolicy<'a> {
     /// Every variable except the [is_code_bearing] ones.
