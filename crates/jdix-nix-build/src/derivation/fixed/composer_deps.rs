@@ -314,6 +314,11 @@ pub(super) const MAX_VERSION: usize = 255;
 /// How long a package name may be, since URLs can repeat it with `%package%`.
 const MAX_NAME: usize = 255;
 
+/// How long the URL of an archive may be with the package filled in. With the
+/// limit on packages this bounds all of them to about 40 MiB. GitHub's have about
+/// 120 bytes.
+const MAX_URL: usize = 4096;
+
 pub(super) fn packages(
     text: &[u8],
     no_dev: bool,
@@ -321,7 +326,12 @@ pub(super) fn packages(
 ) -> Result<Vec<Package>, LockError> {
     let lock: Lock = serde_json::from_slice(text).map_err(|err| BadLock(err.to_string()))?;
     let dev = lock.packages_dev.unwrap_or_default();
-    let dev = dev.into_iter().filter(|_| !no_dev);
+    let dev = if no_dev { Vec::new() } else { dev };
+    if lock.packages.len() + dev.len() > MAX_PACKAGES {
+        return Err(UnsupportedLock(format!(
+            "has more than {MAX_PACKAGES} packages"
+        )));
+    }
     let mut seen = BTreeSet::new();
     lock.packages
         .into_iter()
@@ -389,11 +399,19 @@ fn archive(name: &str, version: &str, dist: &Dist) -> Result<Archive, LockError>
             dist.kind
         )));
     }
-    let url = github_archive(&dist.url).unwrap_or_else(|| {
-        // Gitea's registry of packages has such URLs.
-        let url = dist.url.replace("%package%", name);
-        url.replace("%prettyVersion%", version)
-    });
+    // Gitea's registry of packages has such URLs.
+    let url = github_archive(&dist.url)
+        .or_else(|| {
+            fill_in(
+                &dist.url,
+                &[("%package%", name), ("%prettyVersion%", version)],
+            )
+        })
+        .ok_or_else(|| {
+            UnsupportedLock(format!(
+                "has a URL of {name} with more than {MAX_URL} bytes"
+            ))
+        })?;
     let unknown = ["%version%", "%reference%", "%type%"];
     if unknown.iter().any(|name| url.contains(name))
         || !normal_url(url.split('?').next().unwrap_or_default())
@@ -415,6 +433,20 @@ fn archive(name: &str, version: &str, dist: &Dist) -> Result<Archive, LockError>
         ),
     };
     Ok(Archive { url, integrity })
+}
+
+/// Replace each of `values` in a URL. Nothing if it is then longer than
+/// [MAX_URL], which is known before there is any longer text.
+fn fill_in(url: &str, values: &[(&str, &str)]) -> Option<String> {
+    let mut url = url.to_owned();
+    for (key, value) in values {
+        let count = url.matches(key).count();
+        if url.len() - count * key.len() + count * value.len() > MAX_URL {
+            return None;
+        }
+        url = url.replace(key, value);
+    }
+    (url.len() <= MAX_URL).then_some(url)
 }
 
 /// Where `https://api.github.com/repos/<owner>/<repo>/zipball/<commit>` redirects
@@ -488,9 +520,6 @@ pub(super) fn bind(
         .map_err(|err| context.failed(format!("invalid {COMPOSER_JSON}: {err}")))?;
     let packages =
         packages(&lock, deps.no_dev, &preferred).map_err(|error| context.lock_error(error))?;
-    if packages.len() > MAX_PACKAGES {
-        return Err(context.failed(format!("{COMPOSER_LOCK} exceeds {MAX_PACKAGES} packages")));
-    }
     Ok(Bound {
         src,
         lock,

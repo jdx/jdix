@@ -707,6 +707,25 @@ fn bounds_the_directories_of_packages() {
         json!({ "packages": packages, "packages-dev": [], "plugin-api-version": "2.6.0" })
             .to_string()
     };
+    let archives = |count: usize, url: &str| {
+        let packages: Vec<_> = (0..count)
+            .map(|n| {
+                json!({
+                    "name": format!("acme/p{n}"),
+                    "version": "1",
+                    "dist": { "type": "zip", "url": url },
+                })
+            })
+            .collect();
+        json!({ "packages": packages }).to_string()
+    };
+    let url = "https://example.invalid/";
+    // Few bytes in the lockfile, and many with the package filled in.
+    let name = format!("acme/{}", "p".repeat(250));
+    let long_url = archives(1, &format!("{url}{}", "%package%".repeat(17)));
+    let long_url = long_url.replace("acme/p0", &name);
+    let long_version = archives(1, &format!("{url}{}", "%prettyVersion%".repeat(17)));
+    let long_version = long_version.replace("\"1\"", &format!("\"{}\"", "1".repeat(255)));
     let long_name = packages(1, 1).replace("acme/p0", &format!("acme/{}", "p".repeat(251)));
     for (lock, reason) in [
         (packages(4_000, 100), "too many files and directories"),
@@ -715,6 +734,13 @@ fn bounds_the_directories_of_packages() {
             "a version of acme/p0 with more than 255 bytes",
         ),
         (long_name, "a package name with more than 255 bytes"),
+        (long_url, "with more than 4096 bytes"),
+        (long_version, "with more than 4096 bytes"),
+        (
+            archives(1, &format!("{url}{}", "a".repeat(4096))),
+            "a URL of acme/p0 with more than 4096 bytes",
+        ),
+        (archives(10_001, url), "more than 10000 packages"),
     ] {
         let dirs = Dirs::new();
         let inputs = dirs.inputs(&lock, None);
@@ -723,4 +749,15 @@ fn bounds_the_directories_of_packages() {
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
     }
+}
+
+/// A URL of the longest size is requested.
+#[test]
+fn accepts_long_urls_of_archives() {
+    let url = format!("https://example.invalid/{}", "a".repeat(4096 - 24));
+    assert_eq!(url.len(), 4096);
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs(&lock().replace(TWO_URL, &url), None);
+    let result = dirs.realize(&deps(repository(false)), &inputs, get);
+    assert!(matches!(result, Err(BuildError::Fetch { url: requested, .. }) if requested == url));
 }
