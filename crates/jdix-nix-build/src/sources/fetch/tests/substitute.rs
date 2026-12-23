@@ -441,6 +441,55 @@ fn a_wrong_store_path_is_never_only_missing() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_damaged_compressed_store_path_is_never_only_missing() {
+    let nar = tree();
+    let lock = lock(&nar).to_string();
+    let good = zstd::encode_all(nar.as_slice(), 3).unwrap();
+    let mut changed = good.clone();
+    changed[good.len() / 2] ^= 0xff;
+    let page = b"<html>not found</html>".to_vec();
+    for (name, suffix, file) in [
+        ("zstd", "zst", changed),
+        ("zstd", "zst", good[..good.len() / 2].to_vec()),
+        ("zstd", "zst", page.clone()),
+        ("xz", "xz", page.clone()),
+        ("bzip2", "bz2", page),
+    ] {
+        let mut remote = Remote::new(&nar, &file, KEY);
+        remote.info = remote
+            .info
+            .replace("Compression: none", &format!("Compression: {name}"))
+            .replace(".nar\n", &format!(".nar.{suffix}\n"));
+        let cache = MemoryCache::default();
+        let err = available(&lock, &cache, |key| serve(&remote, key))
+            .err()
+            .unwrap();
+        assert!(matches!(err, BuildError::Invalid(_)), "{name}: {err:?}");
+        assert!(cache.0.borrow().is_empty());
+    }
+
+    // A connection that breaks inside a good archive is only a failed transfer.
+    let mut remote = Remote::new(&nar, &good, KEY);
+    remote.info = remote
+        .info
+        .replace("Compression: none", "Compression: zstd")
+        .replace(".nar\n", ".nar.zst\n");
+    let start = good[..good.len() / 2].to_vec();
+    let (reasons, _) = available(&lock, &MemoryCache::default(), |key| {
+        match key.starts_with("nar/") {
+            true => Ok(Box::new(io::Read::chain(
+                io::Cursor::new(start.clone()),
+                Cut(true),
+            ))),
+            false => serve(&remote, key),
+        }
+    })
+    .unwrap();
+    assert!(reasons["src"].contains("connection reset"), "{reasons:?}");
+}
+
+#[test]
 fn a_reason_never_makes_an_input_unavailable() {
     let nar = tree();
     let lock = lock(&nar).to_string();

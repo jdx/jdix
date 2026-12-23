@@ -2,7 +2,9 @@
 use crate::identity::{self, append_nix32};
 use crate::metadata::{MAX_FILE_SIZE, path_hash};
 use crate::{CacheSource, Client, Compression, Error, MAX_INFO, open_narinfo};
+use std::cell::Cell;
 use std::io::{self, Read};
+use std::rc::Rc;
 
 impl Client {
     /// Open the uncompressed NAR of the source tree with this recursive
@@ -15,7 +17,9 @@ impl Client {
     /// The digest of the returned bytes is not checked yet: read them with
     /// [crate::source::TarballLimits::read_nar] before using any. The reader
     /// fails with [io::ErrorKind::InvalidData] unless the NAR ends at exactly
-    /// the signed size, and decodes at most one byte more to find out.
+    /// the signed size, and decodes at most one byte more to find out. It
+    /// also gives that kind for an archive it cannot decompress. An error of
+    /// the transfer itself keeps its kind.
     ///
     /// Return [io::ErrorKind::NotFound] from `fetch` for a definite miss.
     /// Only a missing narinfo gives `None`; every other failure is an error.
@@ -64,7 +68,11 @@ impl Client {
             source,
         };
         // FileSize is unsigned, so bound the transfer without it.
-        let transfer = fetch(&object.url).map_err(failed)?.take(MAX_FILE_SIZE);
+        let broken = Rc::new(Cell::new(false));
+        let transfer = Transfer {
+            inner: fetch(&object.url).map_err(failed)?.take(MAX_FILE_SIZE),
+            broken: broken.clone(),
+        };
         let nar: Box<dyn Read + 'a> = match object.compression {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Compression::Zstd => {
@@ -88,7 +96,25 @@ impl Client {
             inner: nar.take(object.nar_size + 1),
             size: object.nar_size,
             read: 0,
+            broken,
         })))
+    }
+}
+
+// Notes a failed read, to tell it from an archive that is damaged. The
+// decoders report damage with various error kinds.
+struct Transfer<R> {
+    inner: R,
+    broken: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Transfer<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        if let Err(err) = &result {
+            self.broken.set(err.kind() != io::ErrorKind::Interrupted);
+        }
+        result
     }
 }
 
@@ -98,6 +124,8 @@ struct SignedSize<R> {
     inner: R,
     size: u64,
     read: u64,
+    // Whether the transfer below the decoder failed.
+    broken: Rc<Cell<bool>>,
 }
 
 impl<R: Read> Read for SignedSize<R> {
@@ -106,7 +134,13 @@ impl<R: Read> Read for SignedSize<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let count = self.inner.read(buf)?;
+        let count = self.inner.read(buf).map_err(|err| {
+            if self.broken.get() || err.kind() == io::ErrorKind::Interrupted {
+                err
+            } else {
+                io::Error::new(io::ErrorKind::InvalidData, err)
+            }
+        })?;
         self.read += count as u64;
         if self.read > self.size {
             return invalid("NAR exceeds its signed size");
