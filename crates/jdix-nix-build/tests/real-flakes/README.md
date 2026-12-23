@@ -193,7 +193,8 @@ each with a smoke command. A package's or app's smoke command is the
 arguments for its program (`-` builds only); a shell's is a `bash -c`
 script run inside it. `select` drafts the file from the enumerated outputs,
 choosing each shell's smoke command from the tools its compared derivation
-lists; it was then reviewed by hand. The defaults are realized, and the
+lists; it was then reviewed by hand. `PROJECT_SMOKE` in `scoreboard.py` has
+the commands of programs that do not accept `--version`. The defaults are realized, and the
 first named shell or package of a kind with no default; the rest are
 compared only. A selection with the same derivation and smoke command as
 one already realized (a `nix run` of the default package, say) is not
