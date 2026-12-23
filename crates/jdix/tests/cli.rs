@@ -55,6 +55,28 @@ fn version_names_the_program() {
     }
 }
 
+/// Release builds are profiled on this workload, so it must keep evaluating.
+/// The expected paths are the ones that Nix 2.36.1 computes for it.
+#[test]
+fn pgo_training_workload_evaluates_like_nix() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pgo/train.sh");
+    let out = std::process::Command::new(script)
+        .arg(env!("CARGO_BIN_EXE_jdix"))
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let expected = [
+        "fszh3nayfi4ikjymwsli3630x5hw6rzr-all-1",
+        "zir7ngfzp78s1s5gpx2j1vfhjmlzjrny-system-1",
+        "3dk7da552mfqaffcnwqzd5f4m1ffyzl2-all-1",
+        "rs335hd6r0jk8hvw8q6pjj1q8s9c7gfa-system-1",
+        "xp2yg1bxhhrig00dm0ri1laljs7w8dy2-all-1",
+        "48088wdgslww8rmnlvz74wqjk4lw2lp5-system-1",
+    ]
+    .map(|name| format!("/nix/store/{name}.drv\n"));
+    assert_eq!(stdout(&out), expected.concat());
+}
+
 #[test]
 fn usage_errors() {
     let fx = Fixture::new();

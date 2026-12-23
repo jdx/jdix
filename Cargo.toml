@@ -17,6 +17,14 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# The binaries attached to a release. Slow to build, so everyday release builds
+# and the benchmarks don't use it. Where a target can run on the build machine,
+# release.yml also optimizes with a profile that scripts/pgo/record.sh made.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # Optimize pure-Rust crypto, decompression, and byte-scanning dependencies in
 # dev/test builds. Workspace crates stay at opt-level = 0 for fast incremental
 # compiles, while tests and catalog:check avoid ~15-20x slower debug hashing,
