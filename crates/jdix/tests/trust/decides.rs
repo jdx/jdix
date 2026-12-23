@@ -795,7 +795,8 @@ fn an_ignore_during_the_evaluation_counts() {
         // In front of the proxy, so that it is recorded before the answer.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let front = format!("http://{}", listener.local_addr().unwrap());
-        let to = proxy.strip_prefix("http://").unwrap().to_owned();
+        let (_, to) = proxy.rsplit_once('@').unwrap();
+        let to = to.to_owned();
         let (records, root) = (store(&fx), fx.flake.clone());
         std::thread::spawn(move || {
             for mut client in listener.incoming().flatten() {

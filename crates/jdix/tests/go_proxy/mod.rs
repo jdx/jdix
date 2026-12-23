@@ -383,6 +383,29 @@ fn urls(modules: &[Module], kinds: &[&str]) -> Vec<String> {
     urls
 }
 
+/// A `jdix` can outlive its test, if that is killed at its time limit. By then
+/// this proxy can have the port of the old one, and gets what that `jdix` sends.
+#[test]
+fn a_request_of_another_test_does_not_count() {
+    let (go, other) = (Go::new(&[LIB]), Go::new(&[LIB]));
+    let (_, port) = go.proxy.rsplit_once(':').unwrap();
+    let (host, _) = other.proxy.rsplit_once(':').unwrap();
+    let late = format!("{host}:{port}");
+    let out = other.with(&[("https_proxy", &late)], &["build", ".#one"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("getting"), "{err}");
+    assert_eq!(go.sent(), [""; 0], "{err}");
+
+    // One that does not say whose it is counts, as the one of this test does.
+    let unknown = format!("http://127.0.0.1:{port}");
+    for proxy in [&go.proxy, &unknown] {
+        assert_success(&go.fresh(&[("https_proxy", proxy)], &["build", ".#one"]));
+        let sent = go.sent();
+        assert!(sent.contains(&"proxy.golang.org:443".into()), "{sent:?}");
+    }
+}
+
 /// Nobody is asked, wherever the command runs. One line says so, and a build that
 /// has everything says and sends nothing.
 #[test]
