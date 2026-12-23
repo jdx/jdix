@@ -861,10 +861,17 @@ fn installs_only_the_filtered_workspaces() {
     type Cases<'a> = &'a [(&'a str, &'a [(&'a str, &'a [Entry])])];
     let filters = |pnpm: &str, settings: [&str; 2], lock: String, cases: Cases| {
         for (filter, packages) in cases {
+            // pnpm looks for what `...` adds in the manifest.
+            let specifier = match lock.contains("specifier: link:../web") {
+                true => "link:../web",
+                false => "workspace:*",
+            };
+            let other = json!({"name": "other", "dependencies": {"@app/web": specifier}});
+            let other = other.to_string();
             let dirs = Dirs::new();
             let inputs = dirs.source(&[
                 ("package.json", "{\"name\":\"app\"}"),
-                ("packages/other/package.json", "{\"name\":\"other\"}"),
+                ("packages/other/package.json", &other),
                 ("packages/web/package.json", "{\"name\":\"@app/web\"}"),
                 ("pnpm-lock.yaml", &lock),
                 (".npmrc", settings[0]),
@@ -1008,6 +1015,41 @@ fn installs_only_the_filtered_workspaces() {
         (pnpm_10_5, ["", "nodeLinker: hoisted"], &ALL[..2]),
     ] {
         filters(pnpm, settings, unlinked(), &[("--filter=app", packages)]);
+    }
+}
+
+#[test]
+fn filters_find_projects_that_the_lockfile_does_not_link() {
+    for (specifier, settings, packages) in [
+        ("workspace:*", "", ALL),
+        ("^1.0.0", "link-workspace-packages=true", ALL),
+        ("^1.0.0", "link-workspace-packages = deep", ALL),
+        ("^1.0.0", "link-workspace-packages=false", &ALL[..2]),
+        ("^1.0.0", "", &ALL[..2]),
+        // Only this spelling is a setting there.
+        ("^1.0.0", "linkWorkspacePackages=true", &ALL[..2]),
+    ] {
+        let other = json!({"name": "other", "peerDependencies": {"@app/web": specifier}});
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[
+            (".npmrc", settings),
+            ("package.json", "{\"name\":\"app\"}"),
+            ("packages/other/package.json", &other.to_string()),
+            (
+                "packages/web/package.json",
+                "{\"name\":\"@app/web\",\"version\":\"1.0.0\"}",
+            ),
+            (
+                "pnpm-lock.yaml",
+                &lock()
+                    .replace("version: link:packages/web", "version: link:elsewhere")
+                    .replace("\npackages:\n", "\n  packages/other: {}\n\npackages:\n"),
+            ),
+        ]);
+        let drv = deps(&expected(2, 9, packages), 2, PNPM_9, "--filter=other...");
+        if let Err(error) = dirs.realize(&drv, &inputs, get) {
+            panic!("{specifier} {settings}: {error}");
+        }
     }
 }
 
@@ -1538,18 +1580,6 @@ fn fails_closed_on_unsupported_sources() {
             ],
             "'--filter=web'",
             "workspace web is not in the lockfile",
-        ),
-        (
-            vec![
-                ("package.json", "{\"name\":\"app\"}".into()),
-                (
-                    "packages/web/package.json",
-                    "{\"name\":\"web\",\"peerDependencies\":{\"tool\":\"*\",\"app\":\"workspace:*\"}}".into(),
-                ),
-                ("pnpm-lock.yaml", lock.clone()),
-            ],
-            "'--filter=web...'",
-            "does not have app, a workspace peer of packages/web",
         ),
     ] {
         let dirs = Dirs::new();

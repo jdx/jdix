@@ -16,6 +16,7 @@
 //! `outputHash`. Only pnpm 9, 10 and 11 up to 11.27 are known.
 
 mod index_db;
+mod workspace;
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_lock, write_file};
 use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, TarRules, decompress, invalid, walk_tar};
@@ -36,6 +37,7 @@ use std::fs;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use workspace::{Project, Workspace};
 
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
 const REGISTRY: &str = "https://registry.npmjs.org/";
@@ -266,6 +268,9 @@ pub(super) struct PnpmDeps {
     whole: bool,
     /// Whether this pnpm reads settings from the workspace file.
     workspace_settings: bool,
+    /// Whether this pnpm knows `workspace:../path` when it looks for the projects
+    /// that one depends on.
+    workspace_paths: bool,
 }
 
 /// Recognize nixpkgs' `fetchPnpmDeps`, with or without structured attributes: a
@@ -462,6 +467,7 @@ fn parse(
             environment: pnpm != Pnpm::V9 && !before(version, [10, 33, 0]),
             whole: before(version, [9, 5, 0]),
             workspace_settings: pnpm != Pnpm::V9 && !before(version, [10, 6, 0]),
+            workspace_paths: pnpm == Pnpm::V11 && !before(version, [11, 19, 0]),
         }),
         fallback: false,
     })
@@ -611,38 +617,13 @@ enum Selection {
     WithLinked,
 }
 
-/// The project directory that the `version` of a dependency of the project `path`
-/// names, if it does.
-fn linked_project(path: &str, version: &str) -> Option<String> {
-    // A copy is relative to the root and has its peers after it.
-    let (path, link) = match version.strip_prefix("file:") {
-        Some(copy) => (".", copy.split('(').next().unwrap_or_default()),
-        None => (path, version.strip_prefix("link:")?),
-    };
-    let mut parts: Vec<&str> = path.split('/').filter(|part| *part != ".").collect();
-    for part in link.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            _ => parts.push(part),
-        }
-    }
-    Some(if parts.is_empty() {
-        ".".into()
-    } else {
-        parts.join("/")
-    })
-}
-
 /// The packages reached from the projects that `selected` takes, by the project
-/// directories the lockfile names. `peers` has the names of the projects that a
-/// project wants from the one that uses it.
+/// directories the lockfile names. `dependencies` gives the projects that a filter
+/// finds for one.
 fn packages<E: From<LockError>>(
     lock: &Yaml,
     mut selected: impl FnMut(&str) -> Result<Selection, E>,
-    mut peers: impl FnMut(&str) -> Result<Vec<String>, E>,
+    dependencies: impl Fn(&str) -> Result<Vec<String>, E>,
 ) -> Result<Vec<Package>, E> {
     if lock.get("lockfileVersion").and_then(Yaml::text) != Some("9.0") {
         return Err(UnsupportedLock("has a lockfileVersion other than 9.0".into()).into());
@@ -666,37 +647,15 @@ fn packages<E: From<LockError>>(
     }
     let mut followed: BTreeSet<&str> = linking.iter().copied().collect();
     while let Some(path) = linking.pop() {
-        let importer = &importers.expect("a project of the lockfile")[path];
-        let mut peers = peers(path)?;
-        for kind in ["dependencies", "devDependencies", "optionalDependencies"] {
-            for (name, dependency) in section(importer, kind)?.into_iter().flatten() {
-                peers.retain(|peer| peer != name);
-                // A plain link does not make it a dependency for a filter.
-                let specifier = dependency.get("specifier").and_then(Yaml::text);
-                if specifier.is_some_and(|specifier| specifier.starts_with("link:")) {
-                    continue;
-                }
-                if let Some(linked) = dependency
-                    .get("version")
-                    .and_then(Yaml::text)
-                    .and_then(|version| linked_project(path, version))
-                    && let Some((linked, _)) = importers.and_then(|i| i.get_key_value(&linked))
-                    && followed.insert(linked)
-                {
-                    linking.push(linked);
-                    if taken.insert(linked) {
-                        projects.push(linked);
-                    }
+        for linked in dependencies(path)? {
+            if let Some((linked, _)) = importers.and_then(|i| i.get_key_value(&linked))
+                && followed.insert(linked)
+            {
+                linking.push(linked);
+                if taken.insert(linked) {
+                    projects.push(linked);
                 }
             }
-        }
-        // pnpm follows these too, but the lockfile only has them if they are
-        // also installed.
-        if let Some(peer) = peers.first() {
-            return Err(UnsupportedLock(format!(
-                "does not have {peer}, a workspace peer of {path}"
-            ))
-            .into());
         }
     }
     let mut queue = Vec::new();
@@ -1004,13 +963,28 @@ pub(super) fn realize(
         TOO_MANY_FLOWS => unsupported(format!("lockfile {reason}")),
         _ => bad_lock(reason),
     })?;
-    let whole = deps.whole
-        | check_settings(&src, deps.pnpm, deps.workspace_settings).map_err(
-            |error| match error {
-                Failure::Lock(BadLock(reason) | UnsupportedLock(reason)) => unsupported(reason),
-                Failure::Build(error) => error,
-            },
-        )?;
+    let settings =
+        check_settings(&src, deps.pnpm, deps.workspace_settings).map_err(|error| match error {
+            Failure::Lock(BadLock(reason) | UnsupportedLock(reason)) => unsupported(reason),
+            Failure::Build(error) => error,
+        })?;
+    let whole = deps.whole | settings.hoisted;
+    let bad_selection = |error| match error {
+        Failure::Lock(UnsupportedLock(reason)) => unsupported(format!("lockfile {reason}")),
+        Failure::Lock(BadLock(reason)) => bad_lock(reason),
+        Failure::Build(error) => error,
+    };
+    let mut projects = BTreeMap::new();
+    // Without filters no manifest is needed.
+    if !deps.filters.is_empty() {
+        let importers =
+            section(&lock, "importers").map_err(|error| bad_selection(Failure::Lock(error)))?;
+        for path in importers.into_iter().flat_map(BTreeMap::keys) {
+            let manifest = project_manifest(&src, path).map_err(bad_selection)?;
+            projects.insert(path.clone(), Project::new(&manifest));
+        }
+    }
+    let workspace = Workspace::new(projects, settings.links, deps.workspace_paths);
 
     let mut unmatched = deps.filters.clone();
     let selected = |importer: &str| {
@@ -1026,12 +1000,12 @@ pub(super) fn realize(
             unmatched.remove(".");
             selected = Selection::Project;
         }
-        if let Some(name) = project_name(&src, importer)? {
-            if deps.filters.contains(&name) {
-                unmatched.remove(&name);
+        if let Some(name) = workspace.name(importer) {
+            if deps.filters.contains(name) {
+                unmatched.remove(name);
                 selected = Selection::Project;
             }
-            let name = name + "...";
+            let name = format!("{name}...");
             if deps.filters.contains(&name) {
                 unmatched.remove(&name);
                 selected = Selection::WithLinked;
@@ -1039,14 +1013,8 @@ pub(super) fn realize(
         }
         Ok(selected)
     };
-    let packages =
-        packages(&lock, selected, |importer| project_peers(&src, importer)).map_err(|error| {
-            match error {
-                Failure::Lock(UnsupportedLock(reason)) => unsupported(format!("lockfile {reason}")),
-                Failure::Lock(BadLock(reason)) => bad_lock(reason),
-                Failure::Build(error) => error,
-            }
-        })?;
+    let packages = packages(&lock, selected, |path| workspace.dependencies(path, &lock))
+        .map_err(|error| bad_selection(Failure::Lock(error)))?;
     // pnpm would look for a scoped name next.
     if let Some(name) = unmatched.first() {
         return Err(unsupported(format!(
@@ -1181,12 +1149,22 @@ fn main_document(text: &str, pnpm: Pnpm) -> &str {
     text
 }
 
+/// The settings of a project that tell which of its projects are installed.
+struct Installed {
+    /// `nodeLinker=hoisted`, for which pnpm installs the whole workspace whatever
+    /// its filters are.
+    hoisted: bool,
+    /// `linkWorkspacePackages`, with which a filter takes a project for one that is
+    /// named like it.
+    links: bool,
+}
+
 /// Refuse project settings that change which packages are in the store, or that
-/// take them from a registry which the lockfile does not name. Returns whether
-/// pnpm installs the whole workspace whatever its filters are.
-fn check_settings(src: &Path, pnpm: Pnpm, workspace_settings: bool) -> Result<bool, Failure> {
-    // What each file says about `nodeLinker=hoisted`.
+/// take them from a registry which the lockfile does not name.
+fn check_settings(src: &Path, pnpm: Pnpm, workspace_settings: bool) -> Result<Installed, Failure> {
+    // What each file says about these.
     let mut hoisted = [None; 2];
+    let mut links = [None; 2];
     let mut check = |file: &str, key: &str, value: &str| {
         // The files spell a setting `node-linker` and `nodeLinker`.
         let name = key.replace('-', "").to_ascii_lowercase();
@@ -1214,6 +1192,22 @@ fn check_settings(src: &Path, pnpm: Pnpm, workspace_settings: bool) -> Result<bo
                     *linker = Some(text == "hoisted");
                 }
                 matches!(text, "hoisted" | "isolated")
+            }
+            "linkworkspacepackages" => {
+                let (known, link) = match file {
+                    NPMRC => (
+                        key == "link-workspace-packages" && pnpm != Pnpm::V11,
+                        &mut links[1],
+                    ),
+                    _ => (
+                        key == "linkWorkspacePackages" && workspace_settings,
+                        &mut links[0],
+                    ),
+                };
+                if known {
+                    *link = Some(value != "false");
+                }
+                matches!(value, "true" | "false") || text == "deep"
             }
             _ if name.ends_with("registry") => is_registry(text),
             // The environment decides which setting it is, except for the
@@ -1264,8 +1258,11 @@ fn check_settings(src: &Path, pnpm: Pnpm, workspace_settings: bool) -> Result<bo
         }
     }
     // The workspace's own setting comes first.
-    let [workspace, npmrc] = hoisted;
-    Ok(workspace.or(npmrc).unwrap_or(false))
+    let setting = |[workspace, npmrc]: [Option<bool>; 2]| workspace.or(npmrc).unwrap_or(false);
+    Ok(Installed {
+        hoisted: setting(hoisted),
+        links: setting(links),
+    })
 }
 
 /// `text` without one pair of quotes around it.
@@ -1368,31 +1365,6 @@ fn npmrc_value(value: &str) -> String {
     };
     // pnpm looks for JSON in double quotes once more.
     json(text)
-}
-
-/// The name in the `package.json` of the project at `importer`.
-fn project_name(src: &Path, importer: &str) -> Result<Option<String>, Failure> {
-    let manifest = project_manifest(src, importer)?;
-    Ok(manifest
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::to_owned))
-}
-
-/// The projects among the peer dependencies of the project at `importer`.
-fn project_peers(src: &Path, importer: &str) -> Result<Vec<String>, Failure> {
-    let manifest = project_manifest(src, importer)?;
-    let peers = manifest.get("peerDependencies").and_then(Value::as_object);
-    let is_project = |specifier: &Value| {
-        let specifier = specifier.as_str().unwrap_or_default();
-        specifier.starts_with("workspace:") || specifier.starts_with("file:")
-    };
-    Ok(peers
-        .into_iter()
-        .flatten()
-        .filter(|(_, specifier)| is_project(specifier))
-        .map(|(name, _)| name.clone())
-        .collect())
 }
 
 /// The `package.json` of the project at `importer`, a path that the lockfile
