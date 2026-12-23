@@ -134,6 +134,10 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
         check_linked_python_cache(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
         let target = fs::read_link(input).ok()?;
         super::context::check_link(&target, ctx.paths, ctx.roots).ok()?;
+        // The copy decides about it once it knows every cache.
+        if super::fontconfig::cache_name(&target).is_some() {
+            return None;
+        }
         if ctx.paths.link(&target, depth).ok()? != target {
             return None;
         }
