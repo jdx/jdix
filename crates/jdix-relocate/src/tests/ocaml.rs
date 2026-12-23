@@ -316,6 +316,10 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("runtime.byte", chosen_runtime(path)),
         ("runtime-launch-info", launch_info(path)),
         (
+            "oxcaml/runtime-launch-info",
+            format!("sh\n{path}/bin\0\n").into_bytes(),
+        ),
+        (
             "darwin/runtime-launch-info",
             darwin_launch_info(path, "/usr/lib"),
         ),
@@ -774,6 +778,16 @@ fn relocates_the_program_of_a_launcher_like_a_file_of_its_own() {
     binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
     binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
     assert_eq!(launcher[start..], program);
+}
+
+#[test]
+fn refuses_launchers_with_anything_else_after_the_directory() {
+    let (store, paths) = fixture();
+    for end in ["\0", "\0\n\0", "\0\nx", "\0\0\n"] {
+        let mut bytes = format!("sh\n{}/bin{end}\x01", store.store_path).into_bytes();
+        let error = binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{end:?}");
+    }
 }
 
 #[test]
