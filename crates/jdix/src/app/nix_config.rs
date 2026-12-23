@@ -107,8 +107,9 @@ pub struct Trust {
     pub conf_prompts: [bool; 3],
     /// Where [super::go_proxy] keeps what a build was refused.
     pub cache_dir: std::path::PathBuf,
-    /// Whether [super::go_proxy] allowed a fetch, which may have been sent.
-    pub go_allowed: std::cell::Cell<bool>,
+    /// Whether [super::go_proxy] said that modules are fetched, so that names may
+    /// have been sent.
+    pub go_said: std::cell::Cell<bool>,
     pub offline: bool,
 }
 
@@ -126,12 +127,15 @@ impl jdix_flake::TrustPolicy for Trust {
         flake: &Flake,
         requests: &[jdix_nix_build::GoProxyRequest],
     ) -> jdix_flake::Result<Option<jdix_nix_build::PublicGoProxy>> {
-        let earlier = self.go_allowed.get();
-        let allowed =
-            super::go_proxy::allowed(&self.cache_dir, flake, requests, earlier, self.offline)
-                .map_err(|err| jdix_flake::Error::msg(err.to_string()))?;
-        self.go_allowed.set(true);
-        Ok(Some(allowed))
+        super::go_proxy::allowed(
+            &self.cache_dir,
+            flake,
+            requests,
+            &self.go_said,
+            self.offline,
+        )
+        .map(Some)
+        .map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
 }
 

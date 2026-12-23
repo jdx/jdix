@@ -1241,7 +1241,7 @@ fn every_message_with_a_trust_command_is_tested() {
         (
             "go_proxy.rs",
             "note_withheld",
-            "a_message_about_go_modules_allows_no_code",
+            "keeps what `command` above would print",
         ),
         (
             "native.rs",

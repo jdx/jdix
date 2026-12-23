@@ -215,7 +215,7 @@ impl Context {
                 self.config.bash_prompt_suffix.is_some(),
             ],
             cache_dir,
-            go_allowed: std::cell::Cell::new(false),
+            go_said: std::cell::Cell::new(false),
             offline: self.globals.offline,
         };
         let mut session = realise::Session::new(settings, Box::new(report), Box::new(trust))?;

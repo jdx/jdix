@@ -293,16 +293,11 @@ fn an_old_line_of_a_private_module_is_never_sent() {
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(err.contains("no required module has the package"), "{err}");
-    let why = "git.corp.example/secret/tool@v0.1.0 is only listed in a go.sum, and your GOPRIVATE \
-               keeps it private, so jdix did not ask for it.";
-    assert!(err.contains(why), "{err}");
-    // What it prints is a command that works, and names this module alone.
-    let command = err.lines().last().unwrap().trim();
-    let allow = "--allow go-proxy:module=git.corp.example/secret/tool@v0.1.0";
-    assert!(
-        command.ends_with(&format!("jdix trust {allow} {}", go.root())),
-        "{command}"
-    );
+    // No grant would help, so it prints no command.
+    let why = "\n       git.corp.example/secret/tool is only listed in a go.sum. For a build to use it, \
+               go.mod must require it.\n";
+    assert!(err.ends_with(why), "{err}");
+    assert!(!err.contains("jdix trust"), "{err}");
     let sent = go.sent();
     assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
     fs::write(&main, before).unwrap();
@@ -343,6 +338,51 @@ fn a_build_that_needs_no_module_says_nothing() {
     fs::write(&file, kept.collect::<Vec<_>>().join("\n") + "\n").unwrap();
     let err = stderr(&go.fresh(&[], &["build", ".#one"]));
     assert!(!err.contains("getting"), "{err}");
+    assert_eq!(go.sent(), [""; 0]);
+}
+
+/// The line comes before the first request, also if another package came first
+/// that needs no module from the proxy.
+#[test]
+fn a_package_without_modules_does_not_hide_the_line() {
+    let go = Go::new(&[LIB]);
+    let file = go.fx.flake.join("go.mod");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{text}replace {} => ./local\n", LIB.0)).unwrap();
+    let local = go.fx.flake.join("local");
+    fs::create_dir(&local).unwrap();
+    fs::write(local.join("go.mod"), mod_text(LIB)).unwrap();
+    fs::write(local.join("lib.go"), "package lib\n").unwrap();
+    // What `go mod vendor` writes for a replacement.
+    let list = format!(
+        "# {0} {1} => ./local\n## explicit; go 1.20\n{0}\n# {0} => ./local\n",
+        LIB.0, LIB.1
+    );
+    let lib = Node::Dir(vec![("lib.go", Node::File(b"package lib\n".into(), false))]);
+    let tree = Node::Dir(vec![
+        (
+            "github.com",
+            Node::Dir(vec![("acme", Node::Dir(vec![("lib", lib)]))]),
+        ),
+        ("modules.txt", Node::File(list.into(), false)),
+    ]);
+    let two = write_go(&go.fx.flake.join("two"), &[PRIVATE]);
+    let flake = packages(&sri(&nar(&tree)), &two);
+    fs::write(go.fx.flake.join("flake.nix"), flake).unwrap();
+
+    let out = go.fresh(&[], &["build", ".#one"]);
+    assert_success(&out);
+    assert!(!stderr(&out).contains("getting"), "{}", stderr(&out));
+    assert_eq!(go.sent(), [""; 0]);
+    let out = go.fresh(&[], &["build", ".#one", ".#two"]);
+    assert_success(&out);
+    let err = stderr(&out);
+    assert_eq!(err.matches("getting").count(), 1, "{err}");
+    assert!(err.contains(&getting("1 Go module", "its name")), "{err}");
+    assert_eq!(go.zips(), 1);
+    // Nothing was sent if the second one is refused.
+    let out = go.fresh(PRIVATE_ALL, &["build", ".#one", ".#two"]);
+    assert!(stderr(&out).contains(NAMED), "{}", stderr(&out));
     assert_eq!(go.sent(), [""; 0]);
 }
 

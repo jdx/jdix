@@ -167,20 +167,20 @@ fn own_sums(flake: &Flake) -> Result<Vec<(PathBuf, Vec<u8>)>> {
 /// What a build of `flake` may ask the public Go proxy for: every module that
 /// the user's Go settings don't keep from it, and what the project's grants name.
 /// Fail before anything is sent if the build needs another one. A project that
-/// the user ignores gets none. `earlier` tells whether this run was already
-/// allowed other modules. The first time it says what is fetched, but not
-/// `offline`, where nothing is.
+/// the user ignores gets none. `said` tells whether this run said already that it
+/// fetches modules. Until then nothing was sent, and this says so before the first
+/// request, but not `offline`, where there is none.
 pub fn allowed(
     cache_dir: &Path,
     flake: &Flake,
     requests: &[GoProxyRequest],
-    earlier: bool,
+    said: &std::cell::Cell<bool>,
     offline: bool,
 ) -> Result<PublicGoProxy> {
     super::decide::still(flake).map_err(|err| {
         Error::msg(format!(
             "this build needs Go modules from the public Go proxy. {} {err}",
-            sent(earlier)
+            sent(said.get())
         ))
     })?;
     let granted = match flake.is_remote() {
@@ -196,7 +196,7 @@ pub fn allowed(
         let mut text = visible(&format!(
             "{}. {} {}",
             refusal.reason(),
-            sent(earlier),
+            sent(said.get()),
             refusal.advice()
         ));
         if let (GoRefusal::Private { others, .. }, false) = (&refusal, flake.is_remote()) {
@@ -217,8 +217,8 @@ pub fn allowed(
         Error::msg(text)
     })?;
     note_withheld(flake, requests, &chosen, &granted)?;
-    if !earlier && !offline {
-        tell(requests);
+    if !said.get() && !offline {
+        said.set(tell(requests));
     }
     Ok(chosen)
 }
@@ -272,36 +272,40 @@ fn note_withheld(
 /// What to add to an error about a Go module or package that a build doesn't
 /// have, if the user's settings kept its name from the proxy.
 pub fn explain(error: &str) -> Option<String> {
-    let list = withheld();
-    let found = list
-        .iter()
-        .find(|withheld| lacks(error, &withheld.module))?;
-    let mut text = format!(
-        "{} is only listed in a go.sum, and your {} keeps it private, so jdix did not ask for it. \
-         If the build needs it, require it in go.mod.",
-        name(&found.module),
-        found.setting
-    );
-    if let Some(command) = &found.command {
-        text += &format!(" If the public proxy may learn this name, run:\n  {command}");
-    }
-    Some(visible(&text))
+    explain_from(&withheld(), error)
 }
 
-/// Whether the error of a build is about `module`, or a package that is in it if
-/// it is anywhere.
-fn lacks(error: &str, module: &Module) -> bool {
+fn explain_from(list: &[Withheld], error: &str) -> Option<String> {
     let word = |before: &str| {
         let (_, rest) = error.split_once(before)?;
         rest.split([' ', '\n', ',', ';', ':']).next()
     };
     if let Some(asked) = word("requires host approval to get ") {
-        return asked == name(module);
+        let found = list.iter().find(|one| name(&one.module) == asked)?;
+        let mut text = format!(
+            "{asked} is only listed in a go.sum, and your {} keeps it private, so jdix did not \
+             ask for it.",
+            found.setting
+        );
+        if let Some(command) = &found.command {
+            text += &format!(" If the public proxy may learn this name, run:\n  {command}");
+        }
+        return Some(visible(&text));
     }
-    let package = word("no required module has the package ");
-    package
-        .and_then(|package| package.strip_prefix(&*module.0))
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    // No grant helps here, as the module isn't used at all.
+    let package = word("no required module has the package ")?;
+    let holds = |path: &str| {
+        let rest = package.strip_prefix(path);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let paths = list.iter().map(|one| &*one.module.0);
+    // As Go does, the module with the longest path that fits.
+    let path = paths
+        .filter(|path| holds(path))
+        .max_by_key(|path| path.len())?;
+    Some(visible(&format!(
+        "{path} is only listed in a go.sum. For a build to use it, go.mod must require it."
+    )))
 }
 
 /// Why nothing may be sent.
@@ -328,18 +332,19 @@ fn approve(
 
 /// One line about what the proxy gets to know. A module counts once, and only if
 /// it seems to be needed. Every such module is allowed, or the build stopped.
-/// If none is needed, the build fails without a request.
-fn tell(requests: &[GoProxyRequest]) {
+/// If none is needed, nothing is requested, and this returns false.
+fn tell(requests: &[GoProxyRequest]) -> bool {
     let required = requests.iter().flat_map(GoProxyRequest::required);
     let paths: BTreeSet<&str> = required.map(|(path, _)| path).collect();
     let (count, names) = match paths.len() {
-        0 => return,
+        0 => return false,
         1 => ("1 Go module".into(), "its name"),
         count => (format!("{count} Go modules"), "their names"),
     };
     jdix_ui::progress::eprintln(&format!(
         "jdix: getting {count} from proxy.golang.org, which learns {names}. GOPRIVATE keeps names private."
     ));
+    true
 }
 
 /// What the grants of a local project cover.
@@ -766,6 +771,50 @@ mod tests {
         let store = jdix_trust::TrustStore::new(base.join("trust")).unwrap();
         store.allow(&root, Grant::Project, "test").unwrap();
         (tmp, store, base.join("cache"), root)
+    }
+
+    /// The hint names the module that the build lacks, and a command only where
+    /// that helps.
+    #[test]
+    fn a_hint_names_the_right_module() {
+        let paths = ["c.example/lib", "c.example/lib/v2", "c.example/lib/v2/x"];
+        for paths in [paths, [paths[2], paths[1], paths[0]]] {
+            let list = paths.map(|path| Withheld {
+                module: module(path),
+                setting: "GOPRIVATE",
+                command: Some(format!("allow {path}")),
+            });
+            let lacks = |path: &str| {
+                explain_from(&list, &format!("no required module has the package {path}"))
+            };
+            for (package, path) in [
+                ("c.example/lib", "c.example/lib"),
+                ("c.example/lib/v2", "c.example/lib/v2"),
+                ("c.example/lib/v2/y", "c.example/lib/v2"),
+                ("c.example/lib/v3", "c.example/lib"),
+            ] {
+                let expected = format!(
+                    "{path} is only listed in a go.sum. For a build to use it, go.mod must require it."
+                );
+                assert_eq!(lacks(package), Some(expected));
+            }
+            assert_eq!(lacks("c.example/library"), None);
+
+            let refused = |module: &str| {
+                let error =
+                    format!("requires host approval to get {module} from the public Go proxy");
+                explain_from(&list, &error)
+            };
+            let text = refused("c.example/lib/v2@v1.0.0").unwrap();
+            assert!(
+                text.starts_with("c.example/lib/v2@v1.0.0 is only"),
+                "{text}"
+            );
+            assert!(text.contains("your GOPRIVATE keeps it private"), "{text}");
+            assert!(text.ends_with("run:\n  allow c.example/lib/v2"), "{text}");
+            assert_eq!(refused("c.example/lib/v2@v1.0.1"), None);
+        }
+        assert_eq!(explain_from(&[], "anything else"), None);
     }
 
     /// Earlier grants still cover what they did, by name or for a `go.sum`.
