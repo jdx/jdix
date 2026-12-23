@@ -2591,6 +2591,55 @@ fn a_lock_with_a_hash_can_be_repeated_before_the_first_commit() {
 }
 
 #[test]
+fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
+    let fx = Fixture::new();
+    for sub in ["", "sub"] {
+        let root = fx.base.join(format!("untracked-{sub}"));
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &fx.base)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        let lock = dir.canonicalize().unwrap().join("flake.lock");
+        let warning = format!("run: git add '{}'", lock.display());
+        let warns = |args: &[&str]| {
+            let out = fx.jdix().current_dir(&dir).args(args).output().unwrap();
+            assert_success(&out);
+            String::from_utf8(out.stderr).unwrap().contains(&warning)
+        };
+        // Outside a repository, every file is part of the source.
+        assert!(!warns(&["lock"]));
+        fs::remove_file(&lock).unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "flake.nix"]);
+        // The new lock, the kept one and an ignored one.
+        assert!(warns(&["lock"]));
+        let text = fs::read_to_string(&lock).unwrap();
+        assert!(warns(&["lock"]) && warns(&["update"]));
+        assert!(!warns(&["-q", "lock"]));
+        fs::write(dir.join(".gitignore"), "flake.lock\n").unwrap();
+        assert!(warns(&["lock"]));
+        assert_eq!(fs::read_to_string(&lock).unwrap(), text);
+        // The index has it, with or without its contents.
+        git(&["add", "-f", "-N", "flake.lock"]);
+        assert!(!warns(&["lock"]));
+        git(&["add", "-f", "flake.lock"]);
+        assert!(!warns(&["lock"]) && !warns(&["update"]));
+    }
+}
+
+#[test]
 fn lock_commands_warn_about_a_dirty_tree() {
     let fx = Fixture::new();
     let dir = fx.base.join("dirty");
