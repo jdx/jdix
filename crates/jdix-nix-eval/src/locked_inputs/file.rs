@@ -37,7 +37,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     let url = text("url")?;
     if NULL_DEVICE.contains(&url) {
         if text("narHash")? != EMPTY_FILE_NAR
-            || pin.is_some_and(|hash| hash.as_str() != Some(EMPTY_FILE_NAR))
+            || pin.is_some_and(|hash| !hash.as_str().is_some_and(is_empty_file))
         {
             return Err(Error::InvalidSource(id.into()));
         }
@@ -124,15 +124,22 @@ pub(super) fn null_device_matches(
         (Some("file"), pin) => (url, pin.map(str::to_owned)),
         (None, None) => {
             let url = url.strip_prefix("file+").unwrap_or(url);
-            match url.split_once('?') {
-                None => (url, None),
-                Some((base, query)) => {
-                    match query.strip_prefix("narHash=").and_then(percent_decoded) {
-                        Some(hash) => (base, Some(hash)),
-                        None => return false,
+            let (base, query) = url.split_once('?').unwrap_or((url, ""));
+            let mut parts = query.split('&').filter(|part| !part.is_empty());
+            let pin = match (parts.next(), parts.next()) {
+                (None, _) => None,
+                (Some(part), None) => match part.split_once('=') {
+                    Some((name, hash)) if percent_decoded(name).as_deref() == Some("narHash") => {
+                        let Some(hash) = percent_decoded(hash) else {
+                            return false;
+                        };
+                        Some(hash)
                     }
-                }
-            }
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            (base, pin)
         }
         _ => return false,
     };
@@ -140,6 +147,18 @@ pub(super) fn null_device_matches(
     is_null_device(original)
         && recorded("url") == Some(base)
         && recorded("narHash") == pin.as_deref()
+}
+
+// `original` has a pin as it was declared, so compare its digest.
+#[cfg(feature = "verified-sources")]
+fn is_empty_file(pin: &str) -> bool {
+    jdix_store::source::canonical_nar_hash(pin).as_deref() == Some(EMPTY_FILE_NAR)
+}
+
+// Nothing decodes a hash without that feature, so accept only the usual text.
+#[cfg(not(feature = "verified-sources"))]
+fn is_empty_file(pin: &str) -> bool {
+    pin == EMPTY_FILE_NAR
 }
 
 pub(super) fn is_null_device(original: &wire::Attrs) -> bool {

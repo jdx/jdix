@@ -1338,6 +1338,34 @@ fn locks_the_null_device_without_opening_it() {
             assert_eq!(lock["nodes"]["n"]["original"]["narHash"], hash);
             jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
         }
+        // The evaluator reads a pin and a query as this does.
+        let bare = hash.trim_end_matches('=');
+        for (declared, pin) in [
+            (format!(r#"url = "{url}?";"#), None),
+            (format!(r#"url = "{url}?&narHash={encoded}&";"#), Some(hash)),
+            (format!(r#"url = "{url}?n%61rHash={encoded}";"#), Some(hash)),
+            (
+                format!(r#"type = "file"; url = "{url}"; narHash = "{bare}";"#),
+                Some(bare),
+            ),
+        ] {
+            let flake =
+                format!(r#"{{ inputs.n = {{ {declared} flake = false; }}; outputs = _: {{ }}; }}"#);
+            let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+            let mut lock = json(outcome.lock());
+            assert_eq!(lock["nodes"]["n"]["locked"]["narHash"], hash);
+            assert_eq!(
+                lock["nodes"]["n"]["original"]
+                    .get("narHash")
+                    .and_then(Value::as_str),
+                pin
+            );
+            jdix_nix_eval::locked_inputs::reconcile(&flake, outcome.lock()).unwrap();
+            jdix_nix_eval::locked_inputs::resolve(outcome.lock()).unwrap();
+            // Another digest is refused.
+            lock["nodes"]["n"]["original"]["narHash"] = sri(b"other").into();
+            assert!(jdix_nix_eval::locked_inputs::resolve(&lock.to_string()).is_err());
+        }
         for kind in ["git", "tarball"] {
             let flake = format!(
                 r#"{{ inputs.n = {{ type = "{kind}"; url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#

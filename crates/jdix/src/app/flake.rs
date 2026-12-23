@@ -497,14 +497,8 @@ fn relock(
     let guard = lock_dir(&dir)?;
     // Opening the source warns about a dirty Git tree, as upstream does.
     let flake = source::open(&ctx.report(), ctx.config.warn_dirty, &reference)?;
-    let flake_nix = std::fs::read_to_string(dir.join("flake.nix"))
-        .map_err(|err| Error::msg(format!("{}: {err}", dir.join("flake.nix").display())))?;
     let lock_path = dir.join("flake.lock");
-    let old = match std::fs::read_to_string(&lock_path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(Error::msg(format!("{}: {err}", lock_path.display()))),
-    };
+    let (flake_nix, old) = flake_files(&dir, &reference, &flake)?;
     let mut locker = update(jdix_nix_build::FlakeLocker::new(&flake_nix, old.as_deref()));
     for (input, reference) in &ctx.globals.overrides {
         locker = locker.override_input(input, reference);
@@ -521,6 +515,55 @@ fn relock(
         publish(&guard, &lock_path, old.as_deref(), outcome.lock())?;
     }
     Ok(())
+}
+
+/// The `flake.nix` and `flake.lock` to lock `flake` from, which is open and in `dir`.
+/// If the reference has a hash, they are what the hash was checked for: a file that
+/// has changed since is not used.
+fn flake_files(
+    dir: &Path,
+    reference: &flakeref::FlakeRef,
+    flake: &source::Flake,
+) -> Result<(String, Option<String>)> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .or_else(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(Error::msg(format!("{}: {err}", path.display()))),
+            })
+    };
+    let old = read("flake.lock")?;
+    let pinned = matches!(reference, flakeref::FlakeRef::Local { params, .. } if params.contains_key("narHash"));
+    if !pinned {
+        let path = dir.join("flake.nix");
+        let flake_nix = std::fs::read_to_string(&path)
+            .map_err(|err| Error::msg(format!("{}: {err}", path.display())))?;
+        return Ok((flake_nix, old));
+    }
+    let tree = flake.snapshot.source()?;
+    let checked = |name: &str| {
+        let path = Path::new(&flake.flake_dir).join(name);
+        match tree.file(&path.to_string_lossy()) {
+            Ok(bytes) => String::from_utf8(bytes.to_vec())
+                .map(Some)
+                .map_err(|_| Error::msg(format!("'{}' is not UTF-8", path.display()))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(Error::msg(format!("'{}': {err}", path.display()))),
+        }
+    };
+    // Git can leave out a new lock, which the hash then does not cover.
+    let checked_lock = checked("flake.lock")?;
+    if checked_lock != old && (checked_lock.is_some() || flake.git.is_none()) {
+        return Err(Error::msg(format!(
+            "{} changed while the flake was read; run the command again",
+            dir.join("flake.lock").display()
+        )));
+    }
+    let flake_nix = checked("flake.nix")?
+        .ok_or_else(|| Error::msg(format!("'{}' has no flake.nix", dir.display())))?;
+    Ok((flake_nix, old))
 }
 
 /// Open `dir` and hold an exclusive `flock` on it until the file is
@@ -702,6 +745,80 @@ mod tests {
             assert_eq!(flake.root, dir.join("old"), "{text}");
             assert_eq!(flake.flake_dir, sub, "{text}");
             assert_eq!(chosen, flake.root.join(sub), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_lock_with_a_hash_is_made_from_what_was_checked() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let input = |name: &str| {
+            format!("{{ inputs.{name}.url = \"path:./{name}\"; outputs = _: {{ }}; }}")
+        };
+        let write = |path: &str, text: &str| std::fs::write(base.join(path), text).unwrap();
+        for path in [
+            "src",
+            "src/s",
+            "src/one",
+            "src/two",
+            "src/s/one",
+            "src/s/two",
+        ] {
+            std::fs::create_dir(base.join(path)).unwrap();
+        }
+        for path in ["src/one", "src/two", "src/s/one", "src/s/two"] {
+            write(&format!("{path}/flake.nix"), "{ outputs = _: { }; }");
+        }
+        let offline = |_: &jdix_nix_build::Request<'_>| -> std::io::Result<std::io::Empty> {
+            Err(std::io::Error::other("offline"))
+        };
+        for (query, dir) in [("?", "src"), ("?dir=s&", "src/s")] {
+            let declared = format!("{dir}/flake.nix");
+            let lock = format!("{dir}/flake.lock");
+            let open = |text: &str| {
+                let (chosen, reference) = local_dir(Some(text)).unwrap();
+                let flake = source::open(&jdix_flake::Quiet, false, &reference).unwrap();
+                (chosen, reference, flake)
+            };
+            let plain = format!("path:{}{query}", base.join("src").display());
+            let plain = plain.trim_end_matches(['?', '&']);
+            for pinned in [false, true] {
+                write(&declared, &input("one"));
+                write(&lock, "{}");
+                let hash = open(plain).2.snapshot.nar_hash().replace('+', "%2B");
+                let text = match pinned {
+                    true => format!("path:{}{query}narHash={hash}", base.join("src").display()),
+                    false => plain.to_owned(),
+                };
+                let (chosen, reference, flake) = open(&text);
+                // The file changes right after the hash was checked.
+                write(&declared, &input("two"));
+                let (flake_nix, old) = flake_files(&chosen, &reference, &flake).unwrap();
+                assert_eq!(
+                    flake_nix,
+                    input(if pinned { "one" } else { "two" }),
+                    "{text}"
+                );
+                assert_eq!(old.as_deref(), Some("{}"));
+                if pinned {
+                    let locker = jdix_nix_build::FlakeLocker::new(&flake_nix, None);
+                    let new = locker
+                        .resolve_with_source(&flake.snapshot, offline)
+                        .unwrap();
+                    assert!(new.lock().contains("./one") && !new.lock().contains("./two"));
+                }
+                for change in [Some("{ }"), None] {
+                    match change {
+                        Some(text) => write(&lock, text),
+                        None => std::fs::remove_file(base.join(&lock)).unwrap(),
+                    }
+                    match flake_files(&chosen, &reference, &flake) {
+                        Ok((_, old)) => assert!(!pinned && old.as_deref() == change),
+                        Err(err) => assert!(pinned && err.to_string().contains("changed while")),
+                    }
+                }
+            }
+            std::fs::remove_file(base.join(&declared)).unwrap();
         }
     }
 
