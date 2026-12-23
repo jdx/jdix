@@ -227,9 +227,12 @@ too, so its hook grant names that subdirectory (`hook:sub#…`). jdix 1.3 and ea
 recorded such a flake's hook and cache grants under the subdirectory itself. Those
 still count, with the same pins, once either place has the `project` grant, until the
 hook or the caches are approved again. `jdix trust --show`, `--revoke` and `--untrust`
-include them when given the flake's directory. Given only the Git root, `--untrust` and a
-bare `--revoke hook` or `--revoke nix-config` leave them: they apply again when the root is
-trusted again, or at once if the subdirectory has its own `project` grant.
+include them when given the flake's directory. Given only the Git root, they leave them:
+
+- After a bare `--revoke hook` or `--revoke nix-config` they stay in force, since the root
+  keeps its `project` grant. `--revoke hook:sub#<attribute>` does remove the hook's.
+- After `--untrust` they apply only if the subdirectory has its own `project` grant, or
+  once the root is trusted again.
 
 ### Sandboxing
 

@@ -3113,12 +3113,14 @@ fn script() -> Option<&'static str> {
 /// [env_hook] on a terminal, with `y` typed at its prompt.
 #[cfg(target_os = "linux")]
 fn env_hook_answering_yes(fx: &Fixture) {
+    answer_yes(fx, &format!("env --hook {}", fx.flake_url()));
+}
+
+/// Run `jdix <args>` on a terminal, with `y` typed at its prompt.
+#[cfg(target_os = "linux")]
+fn answer_yes(fx: &Fixture, args: &str) {
     use std::io::Write;
-    let run = format!(
-        "{} env --hook {}",
-        env!("CARGO_BIN_EXE_jdix"),
-        fx.flake_url()
-    );
+    let run = format!("{} {args}", env!("CARGO_BIN_EXE_jdix"));
     let mut child = fx
         .command(script().unwrap())
         .args(["-qec", &run, "/dev/null"])
@@ -3302,6 +3304,68 @@ fn hook_grants_recorded_under_a_nested_path_flake_still_work() {
     assert!(store.show(&fx.flake).unwrap().is_none());
 }
 
+/// A grant cannot name a directory with a `#` in it, so a `path:` flake there
+/// keeps the grants under its own directory, as in jdix 1.3.
+#[cfg(target_os = "linux")]
+#[test]
+fn hook_grants_work_for_a_directory_that_a_grant_cannot_name() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, Some("echo hook-ran"));
+    git_in(&fx, &fx.base, &["init", "-q"]);
+    let dir = fx.base.join("a#b");
+    fs::create_dir(&dir).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), dir.join("flake.nix")).unwrap();
+    let env_hook = || {
+        let mut env = fx.jdix();
+        env.current_dir(&dir).args(["env", "--hook", "path:."]);
+        env.output().unwrap()
+    };
+    // The same hook of the flake at the root is another grant.
+    let store = trust_store(&fx);
+    let grant = hook_grant(".", "echo hook-ran");
+    for grant in [jdix_trust::Grant::Project, grant.clone()] {
+        store.allow(&fx.base, grant, "test").unwrap();
+    }
+    let out = env_hook();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("it is not trusted"));
+    store.allow(&dir, grant, "test").unwrap();
+    assert_success(&env_hook());
+}
+
+/// Approving the caches of a flake replaces its older grant however the flake
+/// is read, and approving those of a configuration file does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_cache_grant_replaces_only_the_flakes_own() {
+    use jdix_trust::{Grant, NixConfig};
+    let fx = Fixture::new();
+    other_cache_in_nix_config(&fx);
+    git_in(&fx, &fx.base, &["init", "-q"]);
+    git_in(&fx, &fx.base, &["add", "flake/flake.nix"]);
+    let store = trust_store(&fx);
+    let set = |url: &str| NixConfig::new([url], Vec::<String>::new()).unwrap();
+    let older = Grant::NixConfig(set("https://older.invalid"));
+    store.allow(&fx.flake, older.clone(), "test").unwrap();
+
+    let toml = "https://toml.invalid";
+    let text = format!("extra-substituters = [\"{toml}\"]\n");
+    fs::write(fx.base.join("jdix.toml"), text).unwrap();
+    let grant = format!("nix-config=sha256:{}", set(toml).digest());
+    let args = ["trust", "--allow", &grant];
+    assert_success(&fx.jdix().args(args).output().unwrap());
+    let left = store.load(&fx.flake).unwrap();
+    assert_eq!(left.grants().collect::<Vec<_>>(), [&older]);
+
+    if script().is_none() {
+        eprintln!("skipped the prompt: no script(1)");
+        return;
+    }
+    // Read as a Git flake, not as a `path:` one.
+    answer_yes(&fx, &format!("nix eval {}#number", fx.flake.display()));
+    assert_eq!(store.load(&fx.flake).unwrap().grants().count(), 0);
+}
+
 /// A flake's caches are granted at the Git root too, and a grant recorded
 /// under the flake's own directory still counts.
 #[test]
@@ -3309,12 +3373,16 @@ fn flake_cache_grants_work_for_a_path_flake_in_a_worktree() {
     let fx = Fixture::new();
     other_cache_in_nix_config(&fx);
     git_in(&fx, &fx.base, &["init", "-q"]);
-    let url = format!("{}#number", fx.flake_url());
+    let url = format!("{}#hello", fx.flake_url());
+    // Only the flake's cache has hello. Without it, hello has to be built.
     let granted = || {
-        let out = fx.shim().args(["eval", &url]).output().unwrap();
+        let args = ["build", &url, "--dry-run"];
+        let out = fx.shim().args(args).output().unwrap();
         assert_success(&out);
-        !stderr(&out)
-            .contains("ignoring untrusted flake configuration setting 'extra-substituters'")
+        let err = stderr(&out);
+        let ignored = err.contains("ignoring untrusted flake configuration setting");
+        assert_eq!(err.contains("will be built"), ignored, "{err}");
+        !ignored
     };
     assert!(!granted());
     let show = ["trust", "--show", "nix-config"];

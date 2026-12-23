@@ -131,7 +131,7 @@ jdix trust --untrust               # revoke all grants for the project
 
 Grants persist across online and offline runs and automatically re-prompt only if the pinned digest or value changes.
 
-They are recorded for the project root: the Git worktree around the flake, or the flake's own directory outside Git. This includes `path:` flakes in a subdirectory of a worktree.
+They are recorded for the project root: the Git worktree around the flake, or the flake's own directory outside Git. This includes `path:` flakes in a subdirectory of a worktree. jdix 1.3 and earlier recorded some grants of such a flake under its own directory: pass that directory to `--revoke` or `--untrust` to remove those too.
 
 ## `mise.toml` configuration
 
