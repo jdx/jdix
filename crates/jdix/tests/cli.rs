@@ -2624,6 +2624,120 @@ fn a_lock_with_a_hash_can_be_repeated_before_the_first_commit() {
 }
 
 #[test]
+fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
+    let fx = Fixture::new();
+    for sub in ["", "sub", "it's"] {
+        let root = fx.base.join(format!("untracked-{sub}"));
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &fx.base)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        let lock = dir.canonicalize().unwrap().join("flake.lock");
+        // The command that a warning prints, if there is one.
+        let command = |args: &[&str]| {
+            let out = fx.jdix().current_dir(&dir).args(args).output().unwrap();
+            assert_success(&out);
+            let text = String::from_utf8(out.stderr).unwrap();
+            let line = text.lines().find(|line| line.contains("does not track"))?;
+            assert!(line.contains(&lock.display().to_string()), "{line}");
+            Some(line.split_once("; run: ").unwrap().1.to_owned())
+        };
+        let warns = |args: &[&str]| command(args).is_some();
+        // Outside a repository, every file is part of the source.
+        assert!(!warns(&["lock"]));
+        fs::remove_file(&lock).unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "flake.nix"]);
+        // The new lock, the kept one and an ignored one.
+        assert!(warns(&["lock"]));
+        let text = fs::read_to_string(&lock).unwrap();
+        assert!(warns(&["lock"]) && warns(&["update"]));
+        assert!(!warns(&["-q", "lock"]));
+        fs::write(dir.join(".gitignore"), "flake.lock\n").unwrap();
+        let printed = command(&["lock"]).unwrap();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), text);
+        // The command works as it is, in any directory and for an ignored file too.
+        let status = std::process::Command::new("sh")
+            .args(["-c", &printed])
+            .current_dir(&fx.base)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{printed}");
+        assert!(!warns(&["lock"]));
+        git(&["rm", "-q", "--cached", "flake.lock"]);
+        assert!(warns(&["lock"]));
+        // The index has it, with or without its contents.
+        git(&["add", "-f", "-N", "flake.lock"]);
+        assert!(!warns(&["lock"]));
+        git(&["add", "-f", "flake.lock"]);
+        assert!(!warns(&["lock"]) && !warns(&["update"]));
+    }
+}
+
+// Git reads a path as a pattern, unless it is told not to.
+#[test]
+fn the_printed_command_adds_only_the_lock_that_it_names() {
+    let fx = Fixture::new();
+    let root = fx.base.join("patterns");
+    let git = |script: &str| {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for name in ["a[1]", "a1"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(
+            root.join(name).join("flake.nix"),
+            "{ outputs = { self }: { }; }\n",
+        )
+        .unwrap();
+        fs::write(root.join(name).join("flake.lock"), "{}\n").unwrap();
+    }
+    fs::remove_file(root.join("a[1]/flake.lock")).unwrap();
+    git("git init -q && git add '*flake.nix'");
+    let out = fx
+        .jdix()
+        .current_dir(root.join("a[1]"))
+        .arg("lock")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = String::from_utf8(out.stderr).unwrap();
+    let (_, command) = text.split_once("; run: ").unwrap();
+    git(command.lines().next().unwrap());
+    assert_eq!(
+        git("git ls-files"),
+        "a1/flake.nix\na[1]/flake.lock\na[1]/flake.nix\n"
+    );
+}
+
+#[test]
 fn lock_commands_warn_about_a_dirty_tree() {
     let fx = Fixture::new();
     let dir = fx.base.join("dirty");

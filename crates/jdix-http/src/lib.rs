@@ -231,10 +231,16 @@ pub fn is_not_found(err: &io::Error) -> bool {
 pub struct Body {
     reader: BodyReader<'static>,
     url: String,
+    link: Option<String>,
     task: Option<Task>,
 }
 
 impl Body {
+    /// The `Link` headers of the response that answered, one per line.
+    pub fn link(&self) -> Option<&str> {
+        self.link.as_deref()
+    }
+
     /// The URL that answered, after any redirects.
     pub fn url(&self) -> &str {
         &self.url
@@ -706,6 +712,11 @@ fn request(
         return Err(io::Error::other(Status(status)));
     }
     let final_url = response.get_uri().to_string();
+    let links = response.headers().get_all("link").iter();
+    let links: Vec<_> = links
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
+        .collect();
+    let link = (!links.is_empty()).then(|| links.join("\n"));
     let body = response.into_body();
     let task = Task::bytes(
         format!("downloading {}", redact_url(url)),
@@ -714,6 +725,7 @@ fn request(
     Ok(Body {
         reader: body.into_reader(),
         url: final_url,
+        link,
         task: Some(task),
     })
 }
@@ -815,6 +827,7 @@ mod tests {
         status: u16,
         location: Option<String>,
         retry_after: Option<&'static str>,
+        links: &'static [&'static str],
         body: Vec<u8>,
     }
 
@@ -823,6 +836,7 @@ mod tests {
             status: 200,
             location: None,
             retry_after: None,
+            links: &[],
             body: body.into(),
         }
     }
@@ -832,6 +846,7 @@ mod tests {
             status: 302,
             location: Some(location),
             retry_after: None,
+            links: &[],
             body: Vec::new(),
         }
     }
@@ -841,6 +856,7 @@ mod tests {
             status,
             location: None,
             retry_after: None,
+            links: &[],
             body: b"error page".to_vec(),
         }
     }
@@ -939,6 +955,9 @@ mod tests {
         if let Some(seconds) = response.retry_after {
             head.push_str(&format!("retry-after: {seconds}\r\n"));
         }
+        for link in response.links {
+            head.push_str(&format!("link: {link}\r\n"));
+        }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
         stream.write_all(&response.body)?;
@@ -979,6 +998,7 @@ mod tests {
                 status: code,
                 location: None,
                 retry_after,
+                links: &[],
                 body: b"body".to_vec(),
             }
         });
@@ -1191,7 +1211,13 @@ mod tests {
     fn a_body_names_the_url_that_answered() {
         let server = Server::start(|req, _| match req.path.as_str() {
             "/old?q=1" => redirect("/new?q=1".into()),
-            _ => ok("x"),
+            _ => Response {
+                links: &[
+                    "<https://a.org/1>; rel=\"next\"",
+                    "<https://a.org/2>; title=\"\u{e9}\"",
+                ],
+                ..ok("x")
+            },
         });
         let token = [("PRIVATE-TOKEN", "glpat-top-secret")];
         for headers in [&[][..], &token] {
@@ -1206,6 +1232,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(body.url(), server.url(answered));
+                let links = "<https://a.org/1>; rel=\"next\"\n<https://a.org/2>; title=\"\u{e9}\"";
+                assert_eq!(body.link(), Some(links));
             }
         }
     }
