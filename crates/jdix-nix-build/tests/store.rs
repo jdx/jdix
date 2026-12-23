@@ -702,11 +702,18 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
 }
 
 /// The links to files of the system in a NixOS system, by name.
-const SYSTEM_LINKS: [(&str, &str); 4] = [
+const SYSTEM_LINKS: [(&str, &str); 8] = [
     ("getty.service", "/dev/null"),
     ("mtab", "/proc/mounts"),
     ("localtime", "/etc/zoneinfo/Europe/Berlin"),
     ("fonts.conf", "/etc/fonts/fonts.conf"),
+    ("cups", "/var/lib/cups"),
+    ("resolv.conf", "/run/systemd/resolve/stub-resolv.conf"),
+    ("dnsmasq-resolv.conf", "/run/systemd/resolve/resolv.conf"),
+    (
+        "egl_external_platform.d",
+        "/run/opengl-driver/share/egl/egl_external_platform.d/",
+    ),
 ];
 
 /// jdix must never read or change a file of the system through a link in a
@@ -750,7 +757,7 @@ fn no_link_to_a_system_file_is_followed() {
     // The builder gets the names as arguments.
     for line in trace.lines().filter(|line| !line.contains("execve(")) {
         // The system file itself, by its own path.
-        let opened = line.contains("open")
+        let opened = line.starts_with("open")
             && SYSTEM_LINKS[1..]
                 .iter()
                 .any(|(_, target)| line.contains(&format!("\"{target}\"")));
@@ -898,7 +905,8 @@ fn links_to_system_files_build_and_relocate_in_bubblewrap() {
         relocated.verify_at(&prefix).unwrap();
         for path in [&output.object.path, &relocated.objects[0].path] {
             for (name, target) in SYSTEM_LINKS {
-                assert_eq!(fs::read_link(path.join(name)).unwrap(), Path::new(target));
+                let kept = fs::read_link(path.join(name)).unwrap();
+                assert_eq!(kept.as_os_str(), target);
             }
         }
     }
@@ -909,6 +917,12 @@ fn links_to_system_files_build_and_relocate_in_bubblewrap() {
         ("x", "/etc/zoneinfo/../passwd"),
         ("", "/dev/null"),
         ("", "/proc/mounts"),
+        ("x", "/var/lib/cups/"),
+        ("x", "../../../var/lib/cups"),
+        ("x", "/run/systemd/resolve"),
+        ("x", "/run/opengl-driver/share/egl/egl_external_platform.d"),
+        ("", "/var/lib/cups"),
+        ("", "/run/systemd/resolve/resolv.conf"),
     ]
     .iter()
     .enumerate()

@@ -1464,7 +1464,7 @@ fn outputs_may_be_unwritable_or_unreadable() {
     assert_eq!(outputs["dev"].object.path.read_dir().unwrap().count(), 0);
 }
 
-/// A disabled systemd unit and `/etc/mtab`.
+/// A disabled systemd unit, `/etc/mtab`, `/etc/cups` and `/etc/egl`.
 #[test]
 fn links_nixos_makes_are_kept_and_relocated() {
     let _serial = serial();
@@ -1483,6 +1483,10 @@ fn links_nixos_makes_are_kept_and_relocated() {
         "$run" -ln TARGET "$dev/getty.service"
         "$run" -ln /proc/mounts "$out/mtab"
         "$run" -ln /proc/mounts "$dev/mtab"
+        "$run" -ln /var/lib/cups "$out/cups"
+        "$run" -ln /var/lib/cups "$dev/cups"
+        "$run" -ln /run/opengl-driver/share/egl/egl_external_platform.d/ "$out/egl"
+        "$run" -ln /run/opengl-driver/share/egl/egl_external_platform.d/ "$dev/egl"
         "#;
         doc["derivations"][MULTI]["args"][2] = json!(script.replace("TARGET", target));
         let json = serde_json::to_vec(&doc).unwrap();
@@ -1514,6 +1518,16 @@ fn links_nixos_makes_are_kept_and_relocated() {
             fs::read_link(path.join("mtab")).unwrap(),
             Path::new("/proc/mounts")
         );
+        for (name, target) in [
+            ("cups", "/var/lib/cups"),
+            (
+                "egl",
+                "/run/opengl-driver/share/egl/egl_external_platform.d/",
+            ),
+        ] {
+            let kept = fs::read_link(path.join(name)).unwrap();
+            assert_eq!(kept.as_os_str(), target);
+        }
     }
     assert!(outputs["out"].object.references.is_empty());
     let _ = jdix_relocate::remove_tree(prefix.path());
