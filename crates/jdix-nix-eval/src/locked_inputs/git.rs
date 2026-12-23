@@ -246,7 +246,14 @@ mod tests {
 
     #[test]
     fn generic_git_refs_allow_slashes_and_reject_invalid_names() {
-        for name in ["main", "refs/heads/main", "release/v1.0", "feature/a-b_c"] {
+        for name in [
+            "main",
+            "refs/heads/main",
+            "release/v1.0",
+            "feature/a-b_c",
+            "Main",
+            "V3",
+        ] {
             assert!(valid_ref(name), "{name}");
             assert!(
                 replaced_url(&format!("https://example.org/tools/helpers.git?ref={name}")),
