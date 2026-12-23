@@ -209,12 +209,17 @@ fn an_option_wins_over_the_flake_above() {
 // the input's own declaration. That matters only if the input still exists.
 #[test]
 fn an_override_that_cannot_be_locked_stops_the_update() {
-    for relative in [r#""path:./x""#, "./x"] {
+    for (rule, reason) in [
+        (r#".url = "path:./x""#, "relative path"),
+        (".url = ./x", "relative path"),
+        (r#" = "y""#, "it is not an attribute set"),
+        (".inputs = 1", "its 'inputs' is not an attribute set"),
+    ] {
         let mut repos = Repos::new();
         let root = repos.mine("");
         let old = lock(&root);
         let mut old: Value = json(old.lock());
-        repos.mine(&format!("inputs.dep.inputs.x.url = {relative};"));
+        repos.mine(&format!("inputs.dep.inputs.x{rule};"));
         let mine = &repos.repos["mine"];
         let attrs = json!({ "type": "git", "url": format!("file://{}", mine.path().display()) });
         let attrs = attrs.as_object().unwrap().clone();
@@ -229,7 +234,7 @@ fn an_override_that_cannot_be_locked_stops_the_update() {
         let err = locker.resolve(offline).unwrap_err().to_string();
         assert!(
             err.contains("input 'mine/dep/x': the override in the flake of input 'mine'")
-                && err.contains("relative path"),
+                && err.contains(reason),
             "{err}"
         );
         repos.commit("dep", "");
@@ -359,6 +364,63 @@ fn an_update_does_not_open_a_kept_local_flake_of_a_downloaded_one() {
     assert_eq!(json(new.lock())["nodes"]["dep"]["locked"]["rev"], REV_B);
     assert_eq!(new.warnings().len(), 1, "{:?}", new.warnings());
     assert!(new.warnings()[0].contains("input 'far/near' cannot be read here"));
+}
+
+// An entry can be the user's own flake only if it is locked to what its reference names.
+// Another directory is not read, although the flake there overrides `x`.
+#[test]
+fn an_update_does_not_open_another_place_than_the_reference_names() {
+    let mut fake = Fake::default();
+    serve_new_dep(&mut fake);
+    fake.github("o", "z", REV_C, &[("flake.nix", LEAF)]);
+    let mine = flake(&format!(
+        r#"inputs.dep.url = "github:o/dep"; inputs.dep.inputs.x.url = "github:o/z/{REV_C}";"#
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flake.nix"), &mine).unwrap();
+    let repo = GitRepo::new();
+    repo.commit(&[("flake.nix", mine.as_bytes())], TIME);
+    let path = format!("path:{}", dir.path().canonicalize().unwrap().display());
+    let git = format!("git+file://{}", repo.path().display());
+    let remote = json!({ "type": "github", "owner": "o", "repo": "mine" });
+    let relative = json!({ "type": "path", "path": "./mine" });
+    let other = json!({ "type": "git", "url": "file:///missing/jdix-test" });
+    for (reference, url) in [
+        (&remote, &path),
+        (&remote, &git),
+        (&relative, &path),
+        (&relative, &git),
+        (&other, &path),
+        (&other, &git),
+    ] {
+        let field = |name: &str| reference[name].as_str().unwrap_or_default();
+        let attrs = match field("type") {
+            "git" => format!(r#"inputs.mine.url = "git+{}";"#, field("url")),
+            "path" => format!(
+                r#"inputs.mine = {{ type = "path"; path = "{}"; }};"#,
+                field("path")
+            ),
+            _ => r#"inputs.mine.url = "github:o/mine";"#.to_owned(),
+        };
+        let root = flake(&attrs);
+        let alone = flake(&format!(r#"inputs.mine.url = "{url}";"#));
+        let alone = FlakeLocker::new(&alone, None)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        let mut old = json(alone.lock());
+        old["nodes"]["mine"]["original"] = reference.clone();
+        old["nodes"]["dep"] = old_dep();
+        let new = FlakeLocker::new(&root, Some(&old.to_string()))
+            .update_inputs(["mine/dep"])
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        assert_eq!(json(new.lock())["nodes"]["x"]["original"]["repo"], "x");
+        assert!(
+            new.warnings()[0].contains("input 'mine' cannot be read here"),
+            "{:?}",
+            new.warnings()
+        );
+    }
 }
 
 // What CodeRabbit found on #901: the updated flake names a local path itself, but

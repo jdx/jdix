@@ -82,10 +82,14 @@ pub(super) fn overrides(flake_nix: &str, dir: &str) -> Result<Vec<NamedOverride>
 }
 
 fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverride>) {
+    // The first name is an input of the flake itself.
+    let is_override = path.len() > 1;
     let Value::Attrs(mut fields) = value else {
+        if is_override {
+            out.push((path, Err("it is not an attribute set".to_owned())));
+        }
         return;
     };
-    // The first name is an input of the flake itself.
     if path.len() - 1 > MAX_DEPTH {
         out.push((
             path,
@@ -93,12 +97,19 @@ fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverrid
         ));
         return;
     }
-    if let Some(Value::Attrs(children)) = fields.remove("inputs") {
-        for (name, value) in children {
-            collect_overrides([path.as_slice(), &[name]].concat(), value, out);
+    match fields.remove("inputs") {
+        Some(Value::Attrs(children)) => {
+            for (name, value) in children {
+                collect_overrides([path.as_slice(), &[name]].concat(), value, out);
+            }
         }
+        Some(_) if is_override => {
+            out.push((path, Err("its 'inputs' is not an attribute set".to_owned())));
+            return;
+        }
+        _ => {}
     }
-    if path.len() > 1 {
+    if is_override {
         let declaration = if fields.get("url") == Some(&Value::Bool(true)) {
             Err("relative path inputs".to_owned())
         } else {

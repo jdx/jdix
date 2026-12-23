@@ -862,9 +862,17 @@ where
     fn create(&mut self, node: Node, origin: Origin) -> Result<usize, BuildError> {
         // A user's registry can resolve a name to a local path. In the store that
         // is a copy of some other flake.
-        let copied = optional(&node.original, "type") == Some("indirect")
+        let named = optional(&node.original, "type") == Some("indirect");
+        let copied = named
             && optional(&node.locked, "path").is_some_and(|path| path.starts_with("/nix/store/"));
-        let local = is_local(&node.original) || is_local(&node.locked);
+        // Any other reference says itself what it is locked to.
+        let local = if named {
+            is_local(&node.locked)
+        } else {
+            is_local(&node.original)
+                && optional(&node.original, "type") == optional(&node.locked, "type")
+                && names_local_path(&node.original) == names_local_path(&node.locked)
+        };
         self.entries.push(Entry {
             downloaded: origin.downloaded || !local || copied,
             origin,
@@ -1244,8 +1252,13 @@ where
         }
         let (original, locked) = (node.original.clone(), node.locked.clone());
         // An entry that a downloaded flake names can be in the user's lock, but
-        // nothing here opens it.
-        if self.entries[id].downloaded && (names_local_path(&original) || names_local_path(&locked))
+        // nothing here opens it, nor one that is locked to another place.
+        let elsewhere = optional(&original, "type") != Some("indirect")
+            && ["type", "path", "url"]
+                .iter()
+                .any(|key| original.get(*key) != locked.get(*key));
+        if (names_local_path(&original) || names_local_path(&locked))
+            && (self.entries[id].downloaded || elsewhere)
         {
             return Ok(None);
         }
