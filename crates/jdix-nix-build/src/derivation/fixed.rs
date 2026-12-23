@@ -723,7 +723,8 @@ impl Fixed {
     }
 
     /// Whether another ready recipe for the same output should be used
-    /// instead: this one tries a single URL that a script only predicts.
+    /// instead: this one tries a single URL that a script only predicts, or can
+    /// still refuse its source.
     pub(super) fn fallback(&self) -> bool {
         self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
     }
