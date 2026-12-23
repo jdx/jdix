@@ -12,7 +12,7 @@ shellcheck = { version = "0.11.0", lazy = true }
 cargo-deny = { version = "latest", lazy = true }
 # Reads rustdoc's JSON, whose format changes with new stable Rust releases, so
 # it has to keep up with the toolchain.
-"github:obi1kenobi/cargo-semver-checks" = { version = "latest", lazy = true }
+"github:obi1kenobi/cargo-semver-checks" = { version = "latest", lazy = true, lazy_bins = ["cargo-semver-checks"] }
 # Built from crates.io: the GitHub releases have no arm64 builds.
 "cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
 communique = { version = "latest", minimum_release_age = "0s" }
