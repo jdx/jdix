@@ -487,7 +487,10 @@ impl IndexDb {
         self.spool.write_all(row.as_bytes())?;
         let key = format!("{integrity}\t{id}");
         if self.rows.insert(key, (self.written, len)).is_some() {
-            return Err(invalid(format!("{id} is in the lockfile twice")));
+            return Err(invalid(format!(
+                "{} is in the lockfile twice",
+                jdix_core::redact::named(id)
+            )));
         }
         self.written += len;
         Ok(())

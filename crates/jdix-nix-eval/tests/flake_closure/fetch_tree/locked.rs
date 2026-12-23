@@ -960,6 +960,8 @@ fn no_error_shows_the_secret_in_a_url() {
     for url in [
         "https://user:SECRET@h.example/a.tgz",
         "https://user:pa/SECRET@h.example/a.tgz",
+        "https://user:12 SECRET@h.example/a.tgz",
+        "https://user:12'SECRET@h.example/a.tgz",
         "http://user:SECRET@h.example/a.tgz",
         "https://h.example/a.tgz?token=SECRET",
     ] {

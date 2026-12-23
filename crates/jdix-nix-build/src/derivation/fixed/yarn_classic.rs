@@ -310,7 +310,12 @@ fn tarball(entry: &Entry) -> Result<Option<(String, Tarball)>, LockError> {
         match key.matches("@file:").count() + key.matches("@link:").count() {
             0 => {}
             1 => local += 1,
-            _ => return Err(UnsupportedLock(format!("has an unsupported key {key:?}"))),
+            _ => {
+                return Err(UnsupportedLock(format!(
+                    "has an unsupported key {:?}",
+                    redact::named(key)
+                )));
+            }
         }
     }
     let resolved = entry.fields.get("resolved");
@@ -320,21 +325,27 @@ fn tarball(entry: &Entry) -> Result<Option<(String, Tarball)>, LockError> {
     }
     if local > 0 {
         return Err(UnsupportedLock(format!(
-            "has a local package {key:?} with a URL"
+            "has a local package {:?} with a URL",
+            redact::named(key)
         )));
     }
-    let resolved = resolved.ok_or_else(|| BadLock(format!("{key}: no resolved URL")))?;
+    let resolved =
+        resolved.ok_or_else(|| BadLock(format!("{}: no resolved URL", redact::named(key))))?;
     let (url, fragment) = match resolved.split_once('#') {
         Some((url, fragment)) => (url, Some(fragment)),
         None => (resolved.as_str(), None),
     };
     // These become a tar archive of a Git checkout.
     if is_git(url) {
-        return Err(UnsupportedLock(format!("has a Git dependency {key}")));
+        return Err(UnsupportedLock(format!(
+            "has a Git dependency {}",
+            redact::named(key)
+        )));
     }
     if !normal_url(url) {
         return Err(UnsupportedLock(format!(
-            "has an unsupported URL for {key}: {:?}",
+            "has an unsupported URL for {}: {:?}",
+            redact::named(key),
             redact::url(url)
         )));
     }
@@ -347,7 +358,7 @@ fn tarball(entry: &Entry) -> Result<Option<(String, Tarball)>, LockError> {
         // download nothing that the lockfile has no hash for.
         (None, None) => Err("neither integrity nor a SHA-1".into()),
     }
-    .map_err(|reason| BadLock(format!("{key}: {reason}")))?;
+    .map_err(|reason| BadLock(format!("{}: {reason}", redact::named(key))))?;
     let name = file_name(url);
     // The tool would write the lockfile over a tarball of that name.
     if matches!(name.as_str(), "" | "." | ".." | YARN_LOCK) || name.len() > 255 {
@@ -418,7 +429,7 @@ fn entries(lock: &str, mut each: impl FnMut(Entry)) -> Result<(), LockError> {
                 loop {
                     let (key, after) = token(rest).ok_or_else(bad)?;
                     if !keys.insert(key.clone()) {
-                        return Err(BadLock(format!("{key} appears twice")));
+                        return Err(BadLock(format!("{} appears twice", redact::named(&key))));
                     }
                     entry.keys.push(key);
                     if after == ":" {

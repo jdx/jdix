@@ -9,6 +9,10 @@ pub fn urls(path: &str) -> Vec<String> {
         format!("https://SECRET@{path}"),
         format!("https://user:pa/SECRET@{path}"),
         format!("https://user%3ASECRET%40{path}"),
+        // What is before the space or quote looks like a host.
+        format!("https://user:12 SECRET@{path}"),
+        format!("https://user:12'SECRET@{path}"),
+        format!("https://user:12 SECRET?SECRET@{path}"),
         format!("http://user:SECRET@{path}"),
         format!("ftp://user:SECRET@{path}"),
         format!("https://{path}?private_token=SECRET"),

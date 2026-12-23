@@ -3190,6 +3190,10 @@ fn no_output_shows_the_secret_of_a_url() {
         "tarball+https://user:pa/SECRET@h.example/a?token=SECRET",
         "git+https://user:SECRET@h.example/a?token=SECRET",
         "github:o/r?host=user:SECRET@h.example",
+        "https://user:12 SECRET@h.example/a.tar.gz",
+        "https://user:12'SECRET@h.example/a.tar.gz",
+        "git+https://user:12 SECRET@h.example/a",
+        "git+https://user:12'SECRET@h.example/a?ref=x",
     ] {
         fs::write(
             dir.join("flake.nix"),
@@ -3292,4 +3296,34 @@ fn a_cache_without_a_certain_host_does_not_disable_the_others() {
             assert!(!err.contains('\u{202e}'), "{err}");
         }
     }
+}
+
+/// A flake whose only cache is left out keeps the user's caches and their keys.
+#[test]
+fn a_left_out_cache_does_not_replace_the_keys_of_the_others() {
+    let fx = Fixture::cached();
+    let flake = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap();
+    let key = support::base64(
+        ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let config = format!(
+        "{{ nixConfig = {{ substituters = [ \"daemon\" ]; trusted-public-keys = [ \"other-1:{key}\" ]; }};"
+    );
+    fs::write(&flake, text.replacen('{', &config, 1)).unwrap();
+    let run = |args: &[&str]| fx.jdix().args(args).output().unwrap();
+    let shown = run(&["trust", "--show", "nix-config"]);
+    assert_success(&shown);
+    let shown = stdout(&shown);
+    let grant = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("current: "))
+        .unwrap();
+    assert_success(&run(&["trust"]));
+    assert_success(&run(&["trust", "--allow", grant]));
+    let out = run(&["--offline", "build", ".#hello"]);
+    assert_success(&out);
+    assert!(stderr(&out).contains("ignoring a cache"));
 }

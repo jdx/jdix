@@ -88,6 +88,17 @@ pub fn query(text: &str) -> String {
     out
 }
 
+/// `text` for a message if it is a name in a lockfile that can go on with a
+/// URL, such as `pkg@https://h/x`. Unlike in [text], the URL goes on to the
+/// end, also after a space or a quote.
+pub fn named(text: &str) -> String {
+    let Some(found) = text.find("://") else {
+        return text.to_owned();
+    };
+    let start = scheme_start(text, found);
+    format!("{}{}", &text[..start], url(&text[start..]))
+}
+
 /// `text` with [url] applied to every `scheme://` URL in it. Use [url] where
 /// the whole text is one, because spaces and quotes can end a URL here.
 pub fn text(text: &str) -> Cow<'_, str> {
@@ -542,34 +553,55 @@ mod tests {
         ("https://h/get/u%3ASECRET%40i/x", "https://h/get/***"),
     ];
 
+    // A failure names the case by its number, so that no test prints what it
+    // checks is hidden.
     #[test]
     fn a_url_loses_its_secrets() {
-        for (secret, expected) in CASES {
-            let shown = url(secret);
-            assert_eq!(shown, expected, "{secret}");
-            assert!(!shown.contains("SECRET"), "{shown}");
+        for (number, (given, expected)) in CASES.into_iter().enumerate() {
+            let shown = url(given);
+            assert!(shown == expected, "case {number}");
+            assert!(!shown.contains("SECRET"), "case {number}");
             // Several layers may do this to one URL.
-            assert!(!url(&shown).contains("SECRET"));
-            assert!(url(&shown).len() <= shown.len(), "{shown}");
+            assert!(!url(&shown).contains("SECRET"), "case {number}");
+            assert!(url(&shown).len() <= shown.len(), "case {number}");
+        }
+    }
+
+    #[test]
+    fn a_name_loses_the_secrets_of_its_url() {
+        for (number, (given, expected)) in [
+            ("left@~1.0.0", "left@~1.0.0"),
+            ("@scope/left@npm:1.0.0", "@scope/left@npm:1.0.0"),
+            ("a@https://u:12 SECRET@h/x", "a@https://***"),
+            ("a@https://u:12'SECRET@h/x", "a@https://***@h/x"),
+            ("a@git+https://u:SECRET@h/x#b", "a@git+https://***@h/x#***"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(named(given) == expected, "case {number}");
         }
     }
 
     #[test]
     fn a_text_loses_the_secrets_of_its_urls() {
-        for (secret, _) in CASES {
-            if scheme_end(secret.trim_start()).is_none() {
+        for (number, (given, _)) in CASES.into_iter().enumerate() {
+            if scheme_end(given.trim_start()).is_none() {
                 continue;
             }
-            for message in [
-                format!("has the URL {secret:?} of the kind \"x\""),
-                format!("{secret} exceeds the limit"),
-                format!("'{secret}': HTTP status 404"),
-                format!("{:?}", format!("a {secret:?}, b")),
-                format!("('https://a.example/x','{secret}')"),
-                format!("a@{secret}, b@{secret}: no integrity"),
-            ] {
+            for (form, message) in [
+                format!("has the URL {given:?} of the kind \"x\""),
+                format!("{given} exceeds the limit"),
+                format!("'{given}': HTTP status 404"),
+                format!("{:?}", format!("a {given:?}, b")),
+                format!("('https://a.example/x','{given}')"),
+                format!("a@{given}, b@{given}: no integrity"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let shown = text(&message);
-                assert!(!shown.contains("SECRET"), "{message}: {shown}");
+                assert!(!shown.contains("SECRET"), "case {number}, form {form}");
             }
         }
         for (message, expected) in [

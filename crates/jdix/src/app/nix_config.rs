@@ -159,6 +159,11 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
         ],
         policy.conf_prompts,
     ) || (!policy.refuse && policy.accept);
+    // With all of its caches left out, the flake does not replace the user's
+    // caches, and so not their keys either.
+    let none_left = settings
+        .get("substituters")
+        .is_some_and(|value| !value.trim().is_empty() && urls(value).is_empty());
     for (name, value) in settings {
         let is_cache = CACHES.contains(&name.as_str());
         if !PROMPTS.contains(&name.as_str()) && !is_cache {
@@ -173,11 +178,11 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
             continue;
         }
         match name.as_str() {
-            // Do not replace the user's caches by none if all were left out.
-            "substituters" if value.trim().is_empty() || !urls(value).is_empty() => {
-                applied.substituters = Some(urls(value));
+            "substituters" if none_left => {}
+            "trusted-public-keys" if none_left => {
+                applied.extra_trusted_public_keys.extend(keys(value));
             }
-            "substituters" => {}
+            "substituters" => applied.substituters = Some(urls(value)),
             "extra-substituters" => applied.extra_substituters = urls(value),
             "trusted-public-keys" => applied.trusted_public_keys = Some(keys(value)),
             "extra-trusted-public-keys" => applied.extra_trusted_public_keys = keys(value),
