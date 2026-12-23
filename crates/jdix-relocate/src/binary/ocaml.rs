@@ -9,7 +9,8 @@
 //   have store references. A compiler with the flambda optimizer marks its
 //   `.cmx` and `.cmxa` files with another letter and lays them out alike.
 //   OxCaml, whose files have version 561, puts a section of values before the
-//   three of an interface, with its length in eight little-endian bytes.
+//   three of an interface, with its length in eight little-endian bytes, and
+//   can put more values after the first of a `.cmx`.
 // - `#!` bytecode programs: code and marshalled sections, then a table of
 //   their names and lengths, a count and a magic.
 // - `runtime-launch-info`: the directory of the runtime, then a program. An
@@ -34,7 +35,9 @@ use std::ops::Range;
 
 const MAGIC: &[u8] = b"Caml1999";
 const MAGIC_LEN: usize = 12;
-const OXCAML_INTERFACE: &[u8] = b"Caml1999I561";
+const OXCAML_VERSION: &[u8] = b"561";
+/// The length of the digest that ends a `.cmx`.
+const DIGEST_LEN: usize = 16;
 const VALUE_MAGIC: &[u8] = &[0x84, 0x95, 0xa6, 0xbe];
 const VALUE_HEADER_LEN: usize = 20;
 const LAUNCH_INFO: &[u8] = b"sh\n/";
@@ -146,10 +149,11 @@ fn kind(bytes: &[u8], at: usize) -> Option<u8> {
 fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
     let mut walk = Walk::new(bytes);
     let mut magic = kind(bytes, 0);
+    let oxcaml = bytes[..MAGIC_LEN].ends_with(OXCAML_VERSION);
     walk.at = MAGIC_LEN;
     // The interface, with a typed tree after it in a `.cmti`.
     if magic == Some(b'I') {
-        if bytes.starts_with(OXCAML_INTERFACE) {
+        if oxcaml {
             walk.section()?;
         }
         for _ in 0..3 {
@@ -165,7 +169,14 @@ fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
         Some(b'T' | b'Z' | b'z') => walk.value()?,
         Some(b'Y' | b'y') => {
             walk.value()?;
-            walk.skip(16)?;
+            while oxcaml && bytes.len() - walk.at > DIGEST_LEN {
+                walk.value()?;
+            }
+            // A value cut short would pass for the digest.
+            let digest = walk.take(DIGEST_LEN)?;
+            if oxcaml && bytes[digest].starts_with(VALUE_MAGIC) {
+                return Err(malformed());
+            }
         }
         // The offset of a table of contents, which says where the code and
         // the debugging values of each unit in between are.

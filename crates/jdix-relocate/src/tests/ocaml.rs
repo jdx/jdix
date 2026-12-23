@@ -117,6 +117,14 @@ fn oxcaml_interface(len: usize, section: &[Vec<u8>], values: &[Vec<u8>]) -> Vec<
     bytes
 }
 
+/// A `.cmx` from OxCaml.
+fn oxcaml_code(values: &[Vec<u8>], digest: usize) -> Vec<u8> {
+    let mut bytes = b"Caml1999Y561".to_vec();
+    bytes.extend(values.concat());
+    bytes.extend(vec![0x41; digest]);
+    bytes
+}
+
 /// An integer in its four-byte form.
 fn wide_int(n: usize) -> Value {
     let mut bytes = vec![2];
@@ -272,6 +280,11 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
                 [b"Caml1999T561".to_vec(), value()].concat(),
             ]
             .concat(),
+        ),
+        ("oxcaml/a.cmx", oxcaml_code(&[value()], 16)),
+        (
+            "oxcaml/more.cmx",
+            oxcaml_code(&[plain(), value(), value()], 16),
         ),
         ("a.cmx", object(b'Y', &[value(), vec![0x41; 16]])),
         ("a.cmxa", object(b'Z', &[value()])),
@@ -467,6 +480,17 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
         (
             "section that is no value",
             oxcaml_interface(8, &[vec![0; 8]], &three),
+        ),
+        (
+            "OxCaml code that ends in a value cut short",
+            oxcaml_code(&[value(), value()[..16].to_vec()], 0),
+        ),
+        ("OxCaml code without a digest", oxcaml_code(&three, 0)),
+        ("OxCaml code with a short digest", oxcaml_code(&three, 15)),
+        ("OxCaml code with a long digest", oxcaml_code(&three, 17)),
+        (
+            "more values in another version",
+            object(b'Y', &[three.concat(), vec![0x41; 16]]),
         ),
         ("missing digest", object(b'Y', &[value()])),
         ("missing flambda digest", object(b'y', &[value()])),
@@ -799,7 +823,7 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
 proptest! {
     #[test]
     fn fuzz_damaged_compiled_ocaml_files_never_panic_or_resize(
-        file in 0..14usize,
+        file in 0..16usize,
         damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
     ) {
         let (store, paths) = fixture();
