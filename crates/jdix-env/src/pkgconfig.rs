@@ -93,7 +93,7 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
     let written =
         write_overlay(&dirs, &allowed, &partial, &mut created).and_then(
             |complete| match complete {
-                true => fs::rename(&partial, dest).map(|()| true),
+                true => jdix_core::sealed::rename(&partial, dest).map(|()| true),
                 false => Ok(false),
             },
         );

@@ -9,7 +9,7 @@ task=$1
 # waiting after a minute. Callers treat a failure as "check everything".
 pr_base_fetched=0
 pr_merge_base=
-fetch_base() {
+fetch_refs() {
   # Bound the fetch without leaving an orphaned sleep holding pipes open.
   python3 -I -c '
 import subprocess, sys
@@ -17,14 +17,14 @@ try:
     raise SystemExit(subprocess.run(sys.argv[1:], timeout=60, stdout=subprocess.DEVNULL).returncode)
 except subprocess.TimeoutExpired:
     raise SystemExit(124)
-' git fetch --quiet --no-tags origin "+refs/heads/$1:refs/remotes/origin/$1"
+' git fetch --quiet --no-tags origin "$1"
 }
 ensure_pr_base() {
   [[ ${BUILDKITE_PULL_REQUEST:-false} == false ]] && return 1
   if ((pr_base_fetched == 0)); then
     pr_base_fetched=1
     local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
-    if fetch_base "$branch"; then
+    if fetch_refs "+refs/heads/$branch:refs/remotes/origin/$branch"; then
       pr_merge_base=$(git merge-base "origin/$branch" HEAD 2>/dev/null || true)
     fi
   fi
@@ -154,7 +154,7 @@ source .buildkite/bootstrap.sh
 # (communique, hk) cannot stop it. mise run and mise x would otherwise install
 # every tool in mise.toml first. The cargo wrapper needs mr-boxington.
 case $task in
-  lint) tools=(mr-boxington cargo-deny arbitre shellcheck) ;;
+  lint) tools=(mr-boxington cargo-deny arbitre shellcheck github:obi1kenobi/cargo-semver-checks) ;;
   test) tools=(mr-boxington bats cargo-nextest) ;;
   test:cargo) tools=(mr-boxington cargo-nextest) ;;
   catalog:check) tools=(mr-boxington) ;;
@@ -206,6 +206,13 @@ if [[ $task == catalog:check ]]; then
   if ((${BUILDKITE_PARALLEL_JOB_COUNT:-1} > 1)); then
     args+=(--shard "$BUILDKITE_PARALLEL_JOB/$BUILDKITE_PARALLEL_JOB_COUNT")
   fi
+fi
+
+# The API check compares with the newest release tag, which a reused checkout
+# may not have. An older tag could report breaks that were already released.
+if [[ $task == lint ]]; then
+  echo "--- Fetch release tags"
+  fetch_refs '+refs/tags/v*:refs/tags/v*'
 fi
 
 status=0

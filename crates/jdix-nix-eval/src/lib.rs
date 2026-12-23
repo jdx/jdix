@@ -86,7 +86,11 @@
 //! empty string, or null when skipped throughout.
 //! The 1024-byte pattern limit counts each additional copy of an atom in
 //! a bounded repetition. Matching charges the shared work budget for the
-//! entire table before allocating it.
+//! record of its visits before allocating it, then for every attempt to visit
+//! a pattern step at a subject offset. Each pair is expanded at most once; a
+//! repeated attempt is charged and goes no further. Whatever the budget, the
+//! record takes at most 64 MiB, and a match holds at most 16,777,216 untried
+//! edges and capture positions at once.
 //!
 //! `builtins.hashString` and `__hashString` accept context-free algorithm
 //! names `md5`, `sha1`, `sha256` and `sha512` and a string. They return
@@ -434,6 +438,27 @@ type Result<T> = std::result::Result<T, Error>;
 /// ```
 pub fn evaluate(source: &str) -> Result<Value> {
     eval::run(source, None, &[], None)
+}
+
+/// Evaluate only the `inputs` attribute of a `flake.nix` to plain data, for
+/// creating a lock. A flake without the attribute yields an empty set.
+///
+/// The whole file must parse, but the outputs function is never called. Path
+/// literals and lookup paths parse anywhere. The result is plain data, so a
+/// path as an input's value is an error, and so is an unresolved lookup path.
+/// Nothing is fetched or read from disk.
+///
+/// ```
+/// use jdix_nix_eval::{Value, evaluate_flake_inputs};
+/// let flake = "{ inputs = { }; outputs = { self }: import ./lib; }";
+/// assert_eq!(evaluate_flake_inputs(flake), Ok(Value::Attrs([].into())));
+/// let is_path = "{ inputs.a.flake = builtins.isPath ./sub; }";
+/// assert!(evaluate_flake_inputs(is_path).is_ok());
+/// assert!(evaluate_flake_inputs("{ inputs.a.url = ./sub; }").is_err());
+/// ```
+#[cfg(feature = "verified-sources")]
+pub fn evaluate_flake_inputs(source: &str) -> Result<Value> {
+    eval::flake_inputs(source)
 }
 
 /// An explicit target for pure expressions that probe the evaluator.

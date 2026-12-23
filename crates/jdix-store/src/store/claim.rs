@@ -876,6 +876,12 @@ fn private(file: &File, made: &rustix::fs::Stat) -> io::Result<()> {
     }
 }
 
+/// Rename within `dir`, where what moves may be sealed.
+fn rename_sealed(dir: &File, from: impl AsRef<CStr>, to: impl AsRef<CStr>) -> io::Result<()> {
+    let path = |name: &CStr| Path::new(OsStr::from_bytes(name.to_bytes())).to_owned();
+    jdix_core::sealed::rename_noreplace(dir, &path(from.as_ref()), dir, &path(to.as_ref()))
+}
+
 /// Whether `name` in `dir` is the entry whose stat was `made`.
 fn same_entry(dir: &File, name: &CStr, made: &rustix::fs::Stat) -> bool {
     rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -1259,26 +1265,24 @@ impl Claim {
                  output stays in the store",
             ))
         };
+        let to_c = c_name(name.as_bytes())?;
         if !same_entry(parent, &copy, &made) {
             self.reseal(store_lock, c, &loosened);
             return Err(replaced());
         }
         #[cfg(test)]
         BEFORE_RENAME.get()(parent, &copy);
-        if let Err(error) =
-            rustix::fs::renameat_with(parent, &copy, parent, name, RenameFlags::NOREPLACE)
-        {
+        if let Err(error) = rename_sealed(parent, &copy, &to_c) {
             if same_entry(parent, &copy, &made) {
                 let _ = remove_tree_at(parent, &copy);
             }
             self.reseal(store_lock, c, &loosened);
-            return Err(context(errno(error)));
+            return Err(context(error));
         }
-        let to_c = c_name(name.as_bytes())?;
         if !same_entry(parent, &to_c, &made) {
             // Replaced after the check: what was renamed is not the copy,
             // so it goes back out of the destination.
-            let _ = rustix::fs::renameat_with(parent, &to_c, parent, &copy, RenameFlags::NOREPLACE);
+            let _ = rename_sealed(parent, &to_c, &copy);
             self.reseal(store_lock, c, &loosened);
             return Err(replaced());
         }

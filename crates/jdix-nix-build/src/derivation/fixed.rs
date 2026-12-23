@@ -20,6 +20,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod beneath;
 mod cargo_vendor;
 mod composer_deps;
 mod composer_vendor;
@@ -1511,8 +1512,12 @@ fn mirror_list(
 }
 
 /// The contents of a mirrors list at `path`, if it is a readable file of at
-/// most [MAX_MIRRORS] bytes.
+/// most [MAX_MIRRORS] bytes. A link is not followed: its target is a path of the
+/// logical store, which is not the private one.
 pub(crate) fn read_list(path: &Path) -> io::Result<Vec<u8>> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("mirrors list is not a regular file"));
+    }
     let mut text = Vec::new();
     fs::File::open(path)?
         .take(MAX_MIRRORS + 1)
@@ -2480,6 +2485,18 @@ fn parse_inline_shell_file(script: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mirrors_list_is_not_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, list) = (dir.path().join("outside"), dir.path().join("list"));
+        fs::write(&outside, "https://example.org\n").unwrap();
+        assert_eq!(read_list(&outside).unwrap(), b"https://example.org\n");
+        std::os::unix::fs::symlink(&outside, &list).unwrap();
+        assert!(read_list(&list).is_err());
+        assert!(read_list(dir.path()).is_err());
+    }
 
     #[test]
     fn fetchzip_script_matches_the_pinned_nixpkgs() {

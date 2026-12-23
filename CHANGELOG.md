@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/jdx/jdix/compare/v1.1.0...v1.2.0) - 2026-12-23
+
+### Added
+
+- *(nix-build)* realize fetchPnpmDeps natively ([#755](https://github.com/jdx/jdix/pull/755))
+- *(relocate)* support PHP phar archives ([#786](https://github.com/jdx/jdix/pull/786))
+- *(nix-eval)* read files in the closure of a built output ([#844](https://github.com/jdx/jdix/pull/844))
+- *(nix-build)* support exportReferencesGraph ([#821](https://github.com/jdx/jdix/pull/821))
+- *(store)* unpack bzip2-compressed source tarballs ([#834](https://github.com/jdx/jdix/pull/834))
+
+### Fixed
+
+- *(nix)* publish sealed store directories on macOS 15 ([#893](https://github.com/jdx/jdix/pull/893))
+- *(deps)* update gix to 0.91 to pick up the .git protection fix ([#718](https://github.com/jdx/jdix/pull/718))
+
+### Other
+
+- simplify implementation and licensing wording ([#783](https://github.com/jdx/jdix/pull/783))
+- drop pre-1.0 wording and fix install instructions
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/v0.0.4...v1.0.0) - 2026-12-20
 
 ### Added

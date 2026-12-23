@@ -4,6 +4,8 @@ mod env_code;
 mod file_lock;
 mod policy;
 pub mod progress;
+#[cfg(unix)]
+pub mod sealed;
 
 pub use env_code::{
     CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy,

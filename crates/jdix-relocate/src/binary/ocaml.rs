@@ -6,7 +6,8 @@
 //   `.cmxa`, `.cmo` and `.cma`): marshalled values after a 12-byte magic.
 //   `.cmo` and `.cma` files hold bytecode too. Their table records where the
 //   code and the debugging values of each unit are, and only the values can
-//   have store references.
+//   have store references. A compiler with the flambda optimizer marks its
+//   `.cmx` and `.cmxa` files with another letter and lays them out alike.
 // - `#!` bytecode programs: code and marshalled sections, then a table of
 //   their names and lengths, a count and a magic.
 // - `runtime-launch-info`: the directory of the runtime, then a program. An
@@ -155,8 +156,8 @@ fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
         walk.at += MAGIC_LEN;
     }
     match magic {
-        Some(b'T' | b'Z') => walk.value()?,
-        Some(b'Y') => {
+        Some(b'T' | b'Z' | b'z') => walk.value()?,
+        Some(b'Y' | b'y') => {
             walk.value()?;
             walk.skip(16)?;
         }
