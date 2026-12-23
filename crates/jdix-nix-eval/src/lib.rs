@@ -275,6 +275,12 @@ pub enum Error {
         expected: &'static str,
     },
     Unsupported(&'static str),
+    /// Evaluation needs a locked flake input that was not fetched.
+    UnavailableInput {
+        /// The input's lock label.
+        input: String,
+        reason: String,
+    },
     Duplicate(String),
     Undefined(String),
     Missing(String),
@@ -350,6 +356,12 @@ impl fmt::Display for Error {
         match self {
             Self::Syntax { offset, expected } => write!(f, "expected {expected} at byte {offset}"),
             Self::Unsupported(feature) => write!(f, "unsupported Nix feature: {feature}"),
+            Self::UnavailableInput { input, reason } => {
+                write!(
+                    f,
+                    "flake input {input:?} is needed but unavailable: {reason}"
+                )
+            }
             Self::Duplicate(name) => write!(f, "duplicate binding {name:?}"),
             Self::Undefined(name) => write!(f, "undefined variable {name:?}"),
             Self::Missing(name) => write!(f, "missing attribute {name:?}"),

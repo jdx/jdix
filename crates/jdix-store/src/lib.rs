@@ -235,7 +235,9 @@ impl Client {
     }
 }
 
-const MAX_INFO: u64 = 64 * 1024;
+/// The size in bytes over which a narinfo is refused before it is parsed.
+pub const MAX_NARINFO_SIZE: u64 = 64 * 1024;
+const MAX_INFO: u64 = MAX_NARINFO_SIZE;
 const MAX_PATHS: usize = 4096;
 const MAX_METADATA_SIZE: usize = 16 << 20;
 

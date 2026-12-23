@@ -2,9 +2,9 @@
 //! (gitprotocol-http and gitprotocol-v2), through the caller's transport.
 //! No `git` binary, SSH or local repository is involved.
 
-use super::Request;
+use super::{Request, budget::Work, failure::Failure};
 use crate::BuildError;
-use jdix_store::source::{PinnedArchive, TarballLimits};
+use jdix_store::source::{LimitExceeded, PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::sync::OnceLock;
@@ -24,6 +24,10 @@ use pkt::{Packet, Reader};
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn too_large(reason: &'static str) -> io::Error {
+    LimitExceeded::new(reason).into()
 }
 
 fn unsupported(reason: &'static str) -> io::Error {
@@ -93,15 +97,45 @@ pub(super) fn download<R: Read>(
     nar_hash: &str,
     limits: TarballLimits,
     label: &str,
-) -> Result<(PinnedArchive, usize), BuildError> {
-    let fail = |e| failure(label, e);
+) -> Result<(PinnedArchive, usize), Failure> {
+    download_counted(send, pin, nar_hash, limits, label, &mut Work::default())
+}
+
+/// Like [download], and also count in `work` what the packs unpacked to, up to
+/// `limits`. That matters when the repository is refused afterwards.
+pub(super) fn download_counted<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    pin: &Pin<'_>,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+    work: &mut Work,
+) -> Result<(PinnedArchive, usize), Failure> {
+    let mut budget = FetchBudget::new(limits, pin.submodules);
+    let whole = budget.pack;
+    let result = download_within(send, pin, nar_hash, limits, &mut budget, label);
+    *work = Work {
+        bytes: (whole.inflated - budget.pack.inflated).min(limits.nar_bytes),
+        entries: (whole.objects - budget.pack.objects).min(limits.entries),
+    };
+    result
+}
+
+fn download_within<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    pin: &Pin<'_>,
+    nar_hash: &str,
+    limits: TarballLimits,
+    budget: &mut FetchBudget,
+    label: &str,
+) -> Result<(PinnedArchive, usize), Failure> {
+    let fail = |e| remote_failure(label, pin.url, e);
     let rev = tree::hex_id(pin.rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("source node {label:?}: invalid git rev")))?;
     let remote = Remote::connect(send, pin.url, label)?;
 
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
-    let mut budget = FetchBudget::new(limits, pin.submodules);
     budget.charge_transfer(remote.advertised);
     let tree_fetch = Fetch {
         deepen: remote.caps.shallow,
@@ -119,7 +153,7 @@ pub(super) fn download<R: Read>(
     let (archive, entries, _) = if pin.submodules {
         let commit = locked_commit(&objects, rev, pin.last_modified, label)?;
         let (nar, entries) =
-            expand_submodules(send, &objects, &commit, pin.url, limits, &mut budget, label)?;
+            expand_submodules(send, &objects, &commit, pin.url, limits, budget, label)?;
         let (archive, entries) = pin_nar(nar, entries, Some(nar_hash), limits, label)?;
         (archive, entries, commit.time)
     } else {
@@ -147,7 +181,8 @@ pub(super) fn download<R: Read>(
         if count != locked {
             return Err(BuildError::Invalid(format!(
                 "source node {label:?}: revCount mismatch: locked {locked}, history has {count}"
-            )));
+            ))
+            .into());
         }
     }
     Ok((archive, entries))
@@ -159,9 +194,9 @@ fn history_count<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     remote: &Remote<'_>,
     rev: Oid,
-) -> Result<u64, BuildError> {
-    let fail = |e| failure(remote.label, e);
-    let mut upload = |fetch: Fetch| -> Result<io::Result<Objects>, BuildError> {
+) -> Result<u64, Failure> {
+    let fail = |e| remote_failure(remote.label, remote.url, e);
+    let mut upload = |fetch: Fetch| -> Result<io::Result<Objects>, Failure> {
         let response = remote.upload(send, rev, fetch)?;
         Ok(packfile(&response).and_then(|pack| pack::parse(&pack, fetch.limits)))
     };
@@ -205,8 +240,8 @@ pub(super) fn resolve<R: Read>(
     shallow: bool,
     limits: TarballLimits,
     label: &str,
-) -> Result<Resolved, BuildError> {
-    let fail = |e| failure(label, e);
+) -> Result<Resolved, Failure> {
+    let fail = |e| remote_failure(label, url, e);
     let rev = tree::hex_id(rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
     let remote = Remote::connect(send, url, label)?;
@@ -260,8 +295,8 @@ pub(super) fn ls_refs<R: Read>(
     url: &str,
     prefixes: &[String],
     label: &str,
-) -> Result<Vec<RemoteRef>, BuildError> {
-    let fail = |e| failure(label, e);
+) -> Result<Vec<RemoteRef>, Failure> {
+    let fail = |e| remote_failure(label, url, e);
     let remote = Remote::connect(send, url, label)?;
     if !remote.caps.ls_refs {
         return Err(fail(unsupported(
@@ -335,11 +370,22 @@ fn parse_ref_listing(response: &[u8]) -> io::Result<Vec<RemoteRef>> {
     Ok(refs)
 }
 
-fn failure(label: &str, err: io::Error) -> BuildError {
-    let message = format!("source node {label:?}: {err}");
-    match err.kind() {
-        io::ErrorKind::Unsupported => BuildError::Unsupported(message),
-        _ => BuildError::Invalid(message),
+fn failure(label: &str, err: io::Error) -> Failure {
+    Failure::archive(&err, format!("source node {label:?}: {err}"))
+}
+
+// As [failure], for data from a Git server. A server that refuses the
+// request has sent nothing to verify, so that is a failed fetch.
+fn remote_failure(label: &str, url: &str, err: io::Error) -> Failure {
+    if pkt::is_server_error(&err) {
+        let error = BuildError::Invalid(format!("source node {label:?}: {err}"));
+        let refused = BuildError::Fetch {
+            url: super::lock::reference::redact_url(url),
+            source: err,
+        };
+        Failure::refused(error, refused.to_string())
+    } else {
+        failure(label, err)
     }
 }
 
@@ -462,8 +508,8 @@ fn serialize_tree_with_submodules<R: Read>(
     objects: &Objects,
     root_tree: &Oid,
     ctx: &mut SubmoduleContext<'_>,
-    fail: &impl Fn(io::Error) -> BuildError,
-) -> Result<(Vec<u8>, usize), BuildError> {
+    fail: &impl Fn(io::Error) -> Failure,
+) -> Result<(Vec<u8>, usize), Failure> {
     let tree_limits = tree::Limits {
         bytes: ctx.limits.nar_bytes,
         entries: ctx.limits.entries,
@@ -527,16 +573,19 @@ fn serialize_tree_with_submodules<R: Read>(
                 )));
             };
             if req.sub_depth >= MAX_SUBMODULE_DEPTH {
-                return Err(fail(invalid("git submodule nesting exceeds limit")));
+                return Err(fail(too_large("git submodule nesting exceeds limit")));
             }
             if fetched_submodules >= MAX_SUBMODULES {
-                return Err(fail(invalid("git submodule count exceeds limit")));
+                return Err(fail(too_large("git submodule count exceeds limit")));
             }
             let sub_url = submodules::resolve_url(req.repo_url, raw_url).map_err(fail)?;
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
             let (sub_objects, sub_tree) =
-                fetch_rev_tree(send, &sub_url, &sub_rev, false, ctx.budget, fail)?;
+                fetch_rev_tree(send, &sub_url, &sub_rev, false, ctx.budget, &|err| {
+                    let url = super::lock::reference::redact_url(&sub_url);
+                    fail(pkt::in_submodule(err, &url))
+                })?;
             Ok(tree::SubmoduleCheckout::Tree {
                 objects: sub_objects,
                 tree: sub_tree,
@@ -583,7 +632,7 @@ pub(crate) fn fetch_fixed<R: Read>(
         submodules: fetch_submodules,
         attributes,
     } = checkout.into();
-    let fail = |err| fixed_failure(drv, err);
+    let fail = |err| Failure::from(fixed_failure(drv, err));
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
     let mut budget = FetchBudget::new(limits, fetch_submodules);
     budget.pack.objects = budget.pack.objects.saturating_add(8);
@@ -614,7 +663,7 @@ pub(crate) fn fetch_fixed<R: Read>(
         serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?
     };
     drop(objects);
-    limits.verify_nar(nar, nar_hash).map_err(fail)
+    Ok(limits.verify_nar(nar, nar_hash).map_err(fail)?)
 }
 
 /// Fetch `rev` and return its objects and root tree. With `bare_tree`, `rev`
@@ -626,8 +675,8 @@ fn fetch_rev_tree<R: Read>(
     rev: &str,
     bare_tree: bool,
     budget: &mut FetchBudget,
-    fail: &impl Fn(io::Error) -> BuildError,
-) -> Result<(Objects, Oid), BuildError> {
+    fail: &impl Fn(io::Error) -> Failure,
+) -> Result<(Objects, Oid), Failure> {
     let max = MAX_ADVERTISEMENT.min(budget.transfer);
     let (advertisement, upload_url) = advertisement(send, url, max)?.map_err(fail)?;
     budget.charge_transfer(advertisement.len());
@@ -725,6 +774,7 @@ fn fetch_rev_tree<R: Read>(
 
 struct Remote<'a> {
     label: &'a str,
+    url: &'a str,
     caps: Capabilities,
     upload_url: String,
     // Size of the capability advertisement.
@@ -734,14 +784,15 @@ struct Remote<'a> {
 impl<'a> Remote<'a> {
     fn connect<R: Read>(
         send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
-        url: &str,
+        url: &'a str,
         label: &'a str,
-    ) -> Result<Self, BuildError> {
-        let (advertisement, upload_url) =
-            advertisement(send, url, MAX_ADVERTISEMENT)?.map_err(|e| failure(label, e))?;
-        let caps = capabilities(&advertisement).map_err(|e| failure(label, e))?;
+    ) -> Result<Self, Failure> {
+        let (advertisement, upload_url) = advertisement(send, url, MAX_ADVERTISEMENT)?
+            .map_err(|e| remote_failure(label, url, e))?;
+        let caps = capabilities(&advertisement).map_err(|e| remote_failure(label, url, e))?;
         Ok(Self {
             label,
+            url,
             caps,
             upload_url,
             advertised: advertisement.len(),
@@ -755,7 +806,7 @@ impl<'a> Remote<'a> {
         send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
         rev: Oid,
         fetch: Fetch,
-    ) -> Result<Vec<u8>, BuildError> {
+    ) -> Result<Vec<u8>, Failure> {
         let body = request(&self.caps, &rev, fetch);
         transfer(
             send,
@@ -785,14 +836,14 @@ pub(super) fn snapshot<R: Read>(
     nar_hash: Option<&str>,
     limits: TarballLimits,
     label: &str,
-) -> Result<(PinnedArchive, String, u64), BuildError> {
+) -> Result<(PinnedArchive, String, u64), Failure> {
     let rev = tree::hex_id(rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
     let remote = Remote::connect(send, url, label)?;
     if !remote.caps.shallow {
-        return Err(BuildError::Unsupported(
-            "Git server does not support shallow fetch".into(),
-        ));
+        return Err(
+            BuildError::Unsupported("Git server does not support shallow fetch".into()).into(),
+        );
     }
     let mut budget = FetchBudget::new(limits, submodules);
     budget.charge_transfer(remote.advertised);
@@ -805,7 +856,7 @@ pub(super) fn snapshot<R: Read>(
     let response = remote.upload(send, rev, fetch)?;
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, fetch.limits))
-        .map_err(|e| failure(label, e))?;
+        .map_err(|e| remote_failure(label, url, e))?;
     budget.charge(response.len(), &objects);
     drop(response);
     let (archive, time) = if submodules {
@@ -832,7 +883,7 @@ fn verify_tree(
     nar_hash: Option<&str>,
     limits: TarballLimits,
     label: &str,
-) -> Result<(PinnedArchive, usize, u64), BuildError> {
+) -> Result<(PinnedArchive, usize, u64), Failure> {
     let commit = locked_commit(objects, rev, last_modified, label)?;
     let (nar, entries) = tree::nar(
         objects,
@@ -853,7 +904,7 @@ fn locked_commit(
     rev: Oid,
     last_modified: Option<u64>,
     label: &str,
-) -> Result<tree::Commit, BuildError> {
+) -> Result<tree::Commit, Failure> {
     let fail = |e| failure(label, e);
     let commit = match objects.get(&rev) {
         Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
@@ -865,7 +916,8 @@ fn locked_commit(
             "source node {label:?}: lastModified mismatch: locked {}, commit has {}",
             last_modified.unwrap_or_default(),
             commit.time
-        )));
+        ))
+        .into());
     }
     Ok(commit)
 }
@@ -881,7 +933,7 @@ fn expand_submodules<R: Read>(
     limits: TarballLimits,
     budget: &mut FetchBudget,
     label: &str,
-) -> Result<(Vec<u8>, usize), BuildError> {
+) -> Result<(Vec<u8>, usize), Failure> {
     let mut ctx = SubmoduleContext {
         url,
         limits,
@@ -890,7 +942,7 @@ fn expand_submodules<R: Read>(
         submodule_update: false,
     };
     serialize_tree_with_submodules(send, objects, &commit.tree, &mut ctx, &|e| {
-        failure(label, e)
+        remote_failure(label, url, e)
     })
 }
 
@@ -900,7 +952,7 @@ fn pin_nar(
     nar_hash: Option<&str>,
     limits: TarballLimits,
     label: &str,
-) -> Result<(PinnedArchive, usize), BuildError> {
+) -> Result<(PinnedArchive, usize), Failure> {
     // Git object IDs already authenticate an unpinned tree.
     let computed;
     let nar_hash = match nar_hash {
@@ -911,7 +963,10 @@ fn pin_nar(
         }
     };
     let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
-        BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
+        Failure::archive(
+            &err,
+            format!("source node {label:?} locked to {nar_hash}: {err}"),
+        )
     })?;
     let entries = archive.entries().max(entries);
     Ok((archive, entries))
@@ -925,7 +980,7 @@ fn advertisement<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     max: usize,
-) -> Result<io::Result<(Vec<u8>, String)>, BuildError> {
+) -> Result<io::Result<(Vec<u8>, String)>, Failure> {
     let base = url.trim_end_matches('/');
     let final_url = OnceLock::new();
     let response = transfer_raw(
@@ -967,7 +1022,7 @@ fn transfer<R: Read>(
     request: &Request<'_>,
     max: usize,
     label: &str,
-) -> Result<Vec<u8>, BuildError> {
+) -> Result<Vec<u8>, Failure> {
     transfer_raw(send, request, max)?.map_err(|e| failure(label, e))
 }
 
@@ -975,7 +1030,7 @@ fn transfer_raw<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     request: &Request<'_>,
     max: usize,
-) -> Result<io::Result<Vec<u8>>, BuildError> {
+) -> Result<io::Result<Vec<u8>>, Failure> {
     let mut bytes = Vec::new();
     send(request)
         .and_then(|r| r.take(max as u64 + 1).read_to_end(&mut bytes))
@@ -984,7 +1039,7 @@ fn transfer_raw<R: Read>(
             source,
         })?;
     if bytes.len() > max {
-        return Ok(Err(invalid("git response exceeds the remaining budget")));
+        return Ok(Err(too_large("git response exceeds the remaining budget")));
     }
     Ok(Ok(bytes))
 }

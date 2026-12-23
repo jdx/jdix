@@ -103,5 +103,10 @@ while IFS=$'\t' read -r id slug commit _ || [[ -n ${id:-} ]]; do
     read -r rev modified < "$dir.meta"
     "$binary" fetch "$data/nars" "$dir" "$dir.tracked" "$rev" "$modified" > "$data/fetch/$id.json"
     echo "$id $slug $(cat "$data/fetch/$id.json")" >&2
+    # Not an error: evaluation may not need the input, and the scoreboard lets
+    # Nix fetch it. run.py needs every input.
+    if [[ $(< "$data/fetch/$id.json") != *'"unavailable":{}'* ]]; then
+        echo "$id: not every input was fetched, so it is not ready for run.py" >&2
+    fi
 done < "$data/cohort.tsv"
 echo "$binary"

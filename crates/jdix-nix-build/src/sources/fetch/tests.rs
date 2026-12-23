@@ -570,8 +570,9 @@ fn cached_inputs_obey_both_remaining_budgets() {
     };
     let nodes = check(nar.len(), 5).unwrap().1;
     assert_eq!(nodes, 5);
-    assert!(check(nar.len() - 1, nodes).is_err());
-    assert!(check(nar.len(), nodes - 1).is_err());
+    for err in [check(nar.len() - 1, nodes), check(nar.len(), nodes - 1)] {
+        assert!(err.is_err_and(|err| err.is_limit()));
+    }
 }
 
 #[test]
@@ -702,6 +703,7 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
 mod files;
 mod pinned;
 mod substitute;
+mod unavailable;
 
 // FlakeSources::verify borrows each archive.
 pub(super) fn borrowed<'a>(
@@ -808,7 +810,7 @@ fn reopenable_caches_keep_a_bounded_number_of_files_open() {
         &lock,
         digest(&lock),
         &Exhausted(&cache),
-        false,
+        Accept::ARCHIVES,
         2,
         |_| panic!("unexpected network"),
     )
@@ -823,7 +825,7 @@ fn reopenable_caches_keep_a_bounded_number_of_files_open() {
                 &lock,
                 digest(&lock),
                 cache,
-                false,
+                Accept::ARCHIVES,
                 files,
                 |_| panic!("unexpected network"),
             )
@@ -928,11 +930,15 @@ fn a_low_descriptor_limit_degrades_to_resident_inputs() {
     setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
     let quarter = usize::try_from((open + 4) / 4).unwrap();
     assert_eq!(super::max_files(), quarter, "a quarter of the soft limit");
-    let fetched =
-        FetchedSources::fetch_inner::<&[u8]>(&lock, digest(&lock), &cache, false, 64, |_| {
-            panic!("unexpected network")
-        })
-        .unwrap();
+    let fetched = FetchedSources::fetch_inner::<&[u8]>(
+        &lock,
+        digest(&lock),
+        &cache,
+        Accept::ARCHIVES,
+        64,
+        |_| panic!("unexpected network"),
+    )
+    .unwrap();
     let retained = fetched.nars.iter().filter(|nar| !nar.is_resident()).count();
     assert!(retained < nars.len(), "{retained} files retained");
     for (i, nar) in nars.iter().enumerate() {
@@ -1006,17 +1012,18 @@ fn download_releases_retained_cache_files_when_headroom_is_low() {
     )
     .unwrap();
     let mut called = false;
-    let fetched = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, false, 64, |req| {
-        assert_eq!(req.url, miss_url);
-        called = true;
-        // Verify the transport can open descriptors (all 4 retained files
-        // were released to make room).
-        let _fds: Vec<_> = (0..4)
-            .map(|_| std::fs::File::open("/dev/null").unwrap())
-            .collect();
-        Ok(io::Cursor::new(miss_tarball.clone()))
-    })
-    .unwrap();
+    let fetched =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, Accept::ARCHIVES, 64, |req| {
+            assert_eq!(req.url, miss_url);
+            called = true;
+            // Verify the transport can open descriptors (all 4 retained files
+            // were released to make room).
+            let _fds: Vec<_> = (0..4)
+                .map(|_| std::fs::File::open("/dev/null").unwrap())
+                .collect();
+            Ok(io::Cursor::new(miss_tarball.clone()))
+        })
+        .unwrap();
     assert!(called);
     assert_eq!(fetched.downloads(), 1);
     assert!(fetched.nars.iter().all(PinnedArchive::is_resident));
@@ -1114,14 +1121,20 @@ fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
     // First input from the full aggregate budget is still clamped to the
     // per-archive cap (so git pack parsing and tree serialization cannot
     // exceed 400,000 entries for a single input).
-    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 1), per_archive);
+    assert_eq!(
+        Budget::new(MAX_NAR_BYTES, MAX_ENTRIES).limits(1),
+        per_archive
+    );
     // Two labels sharing a pin still fit under the per-archive cap when the
     // aggregate budget has room.
-    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 2), per_archive);
+    assert_eq!(
+        Budget::new(MAX_NAR_BYTES, MAX_ENTRIES).limits(2),
+        per_archive
+    );
     // Enough shared copies divide the aggregate budget below the per-archive
     // cap.
     assert_eq!(
-        input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 6).entries,
+        Budget::new(MAX_NAR_BYTES, MAX_ENTRIES).limits(6).entries,
         MAX_ENTRIES / 6
     );
 
@@ -1129,14 +1142,14 @@ fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
     let remaining_nar = 200 << 20;
     let remaining_entries = 250_000;
     assert_eq!(
-        input_limits(remaining_nar, remaining_entries, 1),
+        Budget::new(remaining_nar, remaining_entries).limits(1),
         TarballLimits {
             nar_bytes: remaining_nar,
             entries: remaining_entries,
         }
     );
     assert_eq!(
-        input_limits(remaining_nar, remaining_entries, 2),
+        Budget::new(remaining_nar, remaining_entries).limits(2),
         TarballLimits {
             nar_bytes: remaining_nar / 2,
             entries: remaining_entries / 2,
