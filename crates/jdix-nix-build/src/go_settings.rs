@@ -94,6 +94,43 @@ impl GoSettings {
         self.check_proxy(modules.len())
     }
 
+    /// What the public proxy may be asked for in a build that nobody is asked
+    /// about: every module but the private ones that are only listed, which seem
+    /// to be old lines of a `go.sum`. Return it from
+    /// [crate::RecordedPlan::realize_trusted_choosing], which then never sends
+    /// their names.
+    ///
+    /// It fails as [Self::check] does for the [crate::GoProxyRequest::required]
+    /// modules, and with another proxy for all. `granted` has the modules, by path
+    /// and version, that somebody allowed by name. These settings don't matter
+    /// for them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn approve(
+        &self,
+        requests: &[crate::GoProxyRequest],
+        granted: impl Fn(&str, &str) -> bool,
+    ) -> Result<crate::PublicGoProxy, GoRefusal> {
+        let all = requests.iter().flat_map(crate::GoProxyRequest::modules);
+        let mut open: std::collections::BTreeSet<_> = all.collect();
+        open.retain(|(path, version)| !granted(path, version));
+        if open.is_empty() {
+            return Ok(crate::PublicGoProxy::for_requests(requests));
+        }
+        let mut private = self.private_modules(open.iter().copied())?;
+        for module in &private {
+            open.remove(module);
+        }
+        let kept: std::collections::BTreeSet<_> = private.iter().copied().collect();
+        let required = requests.iter().flat_map(crate::GoProxyRequest::required);
+        let required: std::collections::BTreeSet<_> = required.collect();
+        private.retain(|module| required.contains(module));
+        self.check(private)?;
+        self.check_proxy(open.len())?;
+        let all = requests.iter().flat_map(crate::GoProxyRequest::modules);
+        crate::PublicGoProxy::new(all.filter(|module| !kept.contains(module)))
+            .map_err(|_| unreachable!("requests have valid modules"))
+    }
+
     /// The half of [Self::check] about `GOPROXY`, which is the same for every
     /// module. `modules` is how many there are, for the message.
     pub fn check_proxy(&self, modules: usize) -> Result<(), GoRefusal> {

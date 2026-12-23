@@ -66,10 +66,13 @@ Use `jdix_lib::group` to solve, lock, and install a coherent set of native libra
 
 ## Go modules and the public proxy
 
-A build that vendors Go modules sends their names to `proxy.golang.org`, so the libraries send none without a yes from your code:
+A build that vendors Go modules sends their names to `proxy.golang.org`, so the libraries send none that your code did not approve:
 
-- **`jdix-flake`:** `TrustPolicy::go_modules` allows nothing unless you implement it. Before it is called, the modules are checked against `TrustPolicy::go_settings`. By default that is `GoSettings::from_env()`: `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from the environment of your process and from the user's `go env -w` file. A module that they keep from the public proxy stops the build, even if `go_modules` would allow it. Return other settings to replace them. If you keep approvals that overrule them, return `GoSettings::default()`, which has nothing set, and call `GoSettings::check` for the other modules in `go_modules`. The default check covers every module that a `go.sum` lists. `GoProxyRequest::required` leaves out those that `go.mod` doesn't require: if your policy lets such a private module pass, name it to the person who decides (`GoSettings::private_modules`). A policy that checks only the required modules and returns true approves every listed one.
-- **`jdix-nix-build`:** the modules in a `PublicGoProxy`, and the ones that the callback of `realize_trusted_asking` allows, are approved as they are. This crate doesn't look at the user's settings by itself. Call `GoSettings::from_env()?.check(modules)` first for all of them.
+- **`jdix-flake`:** a build calls `TrustPolicy::go_proxy` with all modules before it requests one, and only those in the `PublicGoProxy` that it returns can be requested. To get public modules without a question, as `jdix` does, return `GoSettings::from_env()?.approve(requests, granted)`. This leaves out private modules that the build doesn't seem to need, and fails if it needs one, or if `GOPROXY` names another proxy. `granted` tells for which modules the user overruled the settings. Refuse a local project that the user ignores, and tell the user that names are sent.
+- **Without `go_proxy`**, `TrustPolicy::go_modules` decides about all modules at once, and allows nothing unless you implement it. Before that they are checked against `TrustPolicy::go_settings`, by default `GoSettings::from_env()`: a private module anywhere in a `go.sum` stops the build.
+- **`jdix-nix-build`:** the modules in a `PublicGoProxy`, and the ones that the callback of `realize_trusted_choosing` returns, are approved as they are. This crate doesn't look at the user's settings by itself.
+
+`GoSettings` reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from the environment of your process and from the user's `go env -w` file. `GoProxyRequest::required` has the modules that `go.mod` requires, or all if that is unknown.
 
 ## Safety & dependency policy
 

@@ -32,6 +32,15 @@ impl GoProxyRequest {
         }
     }
 
+    /// One for these modules, of whose paths `go.mod` requires some.
+    #[cfg(test)]
+    pub(crate) fn of(modules: &[(&str, &str)], required: Option<&[&str]>) -> Self {
+        let modules = modules.iter();
+        let modules = modules.map(|(path, version)| GoModule::new(path, version).unwrap());
+        let required = required.map(|paths| paths.iter().map(|path| (*path).into()).collect());
+        Self::new("x.drv".into(), None, modules.collect(), required)
+    }
+
     /// The full `.drv` path of the fixed output.
     pub fn drv(&self) -> &str {
         &self.drv
@@ -56,15 +65,20 @@ impl GoProxyRequest {
     /// `go.mod` file that Go reads. All of them, if this cannot be told, as with
     /// `proxyVendor`.
     ///
-    /// This is only for telling people what is needed. An approval is always for
-    /// all of [Self::modules]: a policy that checks only the required ones and
-    /// returns true approves every listed one, and the proxy may learn its name.
-    /// So name the others to whoever decides.
+    /// A yes from [crate::RecordedPlan::realize_trusted_asking] is for all of
+    /// [Self::modules], so name the others to whoever decides. With
+    /// [crate::RecordedPlan::realize_trusted_choosing] the host can leave the
+    /// others out, and then the proxy never learns their names.
     pub fn required(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.modules().filter(|(path, _)| {
-            let required = self.required.as_ref();
-            required.is_none_or(|required| required.contains(*path))
-        })
+        let modules = self.modules.iter();
+        modules
+            .filter(|module| self.requires(module))
+            .map(GoModule::parts)
+    }
+
+    fn requires(&self, module: &GoModule) -> bool {
+        let required = self.required.as_ref();
+        required.is_none_or(|required| required.contains(&module.path))
     }
 }
 
@@ -90,7 +104,8 @@ impl PublicGoProxy {
 
     /// Approve nothing, but plan fetches of Go modules instead of refusing
     /// them. [crate::RecordedPlan::realize_trusted_asking] then asks the host
-    /// about all of them, and any other way to run the plan refuses them.
+    /// about all of them, as [crate::RecordedPlan::realize_trusted_choosing]
+    /// does, and any other way to run the plan refuses them.
     /// It also lets a receipt with such fetches be restored, which sends
     /// nothing.
     pub fn undecided() -> Self {
@@ -110,8 +125,23 @@ impl PublicGoProxy {
         request.modules.is_subset(&self.approved)
     }
 
-    /// Approve what the host allowed.
-    pub(crate) fn approve(&mut self, request: &GoProxyRequest) {
-        self.approved.extend(request.modules.iter().cloned());
+    /// Approve every module of these requests.
+    pub fn for_requests(requests: &[GoProxyRequest]) -> Self {
+        Self {
+            approved: requests.iter().flat_map(|r| &r.modules).cloned().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether every module that the request certainly needs is approved.
+    pub(crate) fn has_required(&self, request: &GoProxyRequest) -> bool {
+        let mut modules = request.modules.iter();
+        modules.all(|module| self.approved.contains(module) || !request.requires(module))
+    }
+
+    /// Approve what the host `allowed` of the request, and no other module.
+    pub(crate) fn approve(&mut self, request: &GoProxyRequest, allowed: &Self) {
+        let both = request.modules.intersection(&allowed.approved);
+        self.approved.extend(both.cloned());
     }
 }

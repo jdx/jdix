@@ -105,7 +105,7 @@ pub struct Trust {
     /// Whether nix.conf sets `bash-prompt-prefix`, `bash-prompt` and
     /// `bash-prompt-suffix`, which the flake's values join.
     pub conf_prompts: [bool; 3],
-    /// Where [super::go_proxy] keeps what a build asked about.
+    /// Where [super::go_proxy] keeps what a build was refused.
     pub cache_dir: std::path::PathBuf,
     /// Whether [super::go_proxy] allowed a fetch, which may have been sent.
     pub go_allowed: std::cell::Cell<bool>,
@@ -121,20 +121,17 @@ impl jdix_flake::TrustPolicy for Trust {
         decide(self, flake, settings).map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
 
-    fn go_modules(
+    fn go_proxy(
         &self,
         flake: &Flake,
         requests: &[jdix_nix_build::GoProxyRequest],
-    ) -> jdix_flake::Result<bool> {
+    ) -> jdix_flake::Result<Option<jdix_nix_build::PublicGoProxy>> {
         let earlier = self.go_allowed.get();
-        super::go_proxy::allowed(&self.cache_dir, flake, requests, earlier, self.offline)
-            .inspect(|allowed| self.go_allowed.set(earlier || *allowed))
-            .map_err(|err| jdix_flake::Error::msg(err.to_string()))
-    }
-
-    /// [super::go_proxy] checks them itself, as a grant overrules them.
-    fn go_settings(&self) -> jdix_flake::Result<jdix_nix_build::GoSettings> {
-        Ok(jdix_nix_build::GoSettings::default())
+        let allowed =
+            super::go_proxy::allowed(&self.cache_dir, flake, requests, earlier, self.offline)
+                .map_err(|err| jdix_flake::Error::msg(err.to_string()))?;
+        self.go_allowed.set(true);
+        Ok(Some(allowed))
     }
 }
 

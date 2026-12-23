@@ -10,12 +10,16 @@ use jdix_nix_build::{GoProxyRequest, Installable};
 const NOTHING_SENT: &str = "is private (GOPRIVATE), and jdix gets Go modules only from \
                             proxy.golang.org. No module name was sent. Vendor it: run 'go mod \
                             vendor', add 'vendor' to Git, and set 'vendorHash = null' in \
-                            buildGoModule.";
+                            buildGoModule. If the public proxy may learn this name, run:\n         \
+                            jdix trust --allow go-proxy:module=git.corp.example/secret/tool@v0.1.0 ";
+/// The same without the command, which first trusts the project.
+const NAMED: &str = "is private (GOPRIVATE), and jdix gets Go modules only from proxy.golang.org. No \
+                     module name was sent.";
 const GRANT_LIB: &str = "go-proxy:module=github.com/acme/*";
 const GRANT_PRIVATE: &str = "go-proxy:module=git.corp.example/*";
 
 impl Go {
-    fn with(&self, vars: &[(&str, &str)], args: &[&str]) -> Output {
+    pub(super) fn with(&self, vars: &[(&str, &str)], args: &[&str]) -> Output {
         let mut command = self.command(env!("CARGO_BIN_EXE_jdix"));
         command.envs(vars.iter().copied()).args(args);
         command.output().unwrap()
@@ -27,7 +31,7 @@ impl Go {
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(1), "{vars:?}: {err}");
         assert_eq!(self.sent(), [""; 0], "{vars:?}: {err}");
-        assert!(!err.contains("may learn the name and version"), "{err}");
+        assert!(!err.contains("getting"), "{err}");
         err
     }
 
@@ -49,16 +53,20 @@ impl Go {
     }
 }
 
-/// `both` needs a public module that has a grant, and a private one.
+/// `both` needs a public module and a private one.
 #[test]
 fn a_private_module_stops_the_build_before_any_request() {
     let go = Go::new(&[LIB]);
     if !go.can_build() {
         return;
     }
+    // The printed command is only for the private one.
     go.allow(&[GRANT_LIB]);
     let private = [("GOPRIVATE", "*.corp.example")];
-    let expected = format!("error: git.corp.example/secret/tool@v0.1.0 {NOTHING_SENT}\n");
+    let expected = format!(
+        "error: git.corp.example/secret/tool@v0.1.0 {NOTHING_SENT}{}\n",
+        go.root()
+    );
     for args in [
         &["build", ".#both"][..],
         // Again, after an attempt that was refused.
@@ -136,7 +144,7 @@ fn each_setting_of_the_user_counts() {
         assert!(err.contains(expected), "{vars:?} {text}: {err}");
         assert!(!err.contains("s3cret"), "{err}");
     }
-    // These leave the decision to the question.
+    // These keep nothing from it.
     for (vars, text) in [
         (
             &[("GONOPROXY", "none")][..],
@@ -147,9 +155,8 @@ fn each_setting_of_the_user_counts() {
         (&[("GOPRIVATE", "corp.example")], "GONOSUMDB=*\n"),
     ] {
         fs::write(&file, text).unwrap();
-        let err = stderr(&go.with(vars, &["build", ".#one"]));
-        assert!(err.contains("may learn the name and version"), "{err}");
-        assert_eq!(go.sent(), [""; 0]);
+        assert_success(&go.fresh(vars, &["build", ".#one"]));
+        assert_eq!(go.zips(), 2);
     }
 }
 
@@ -180,7 +187,7 @@ fn a_project_cannot_change_the_settings() {
         &["nix", "build", "--accept-flake-config", ".#one"],
     ] {
         let err = go.kept(&private, args);
-        assert!(err.contains(NOTHING_SENT), "{err}");
+        assert!(err.contains(NAMED), "{err}");
     }
     // No such setting is known, so it is an error by itself.
     let file = go.fx.flake.join("flake.nix");
@@ -195,9 +202,8 @@ fn a_project_cannot_change_the_settings() {
     );
 
     set("*", "off");
-    let err = stderr(&go.jdix(&["build", ".#one"]));
-    assert!(err.contains("may learn the name and version"), "{err}");
-    assert_eq!(go.sent(), [""; 0]);
+    assert_success(&go.jdix(&["build", ".#one"]));
+    assert_eq!(go.zips(), 1);
 }
 
 #[test]
@@ -230,19 +236,17 @@ fn a_flake_from_elsewhere_is_no_exception() {
     check(stderr(&go.jdix(&["build", &nested])));
 }
 
-/// `go.sum` keeps lines of modules that nothing needs any more.
+/// `go.sum` keeps lines of modules that nothing needs any more. The name of a
+/// private one is never sent.
 #[test]
-fn an_old_line_of_a_private_module_does_not_stop_the_build() {
+fn an_old_line_of_a_private_module_is_never_sent() {
     let go = Go::new(&[LIB]);
     let sum = go.fx.flake.join("go.sum");
     fs::write(&sum, go_sum(&[PRIVATE, LIB])).unwrap();
     let private = [("GOPRIVATE", "git.corp.example")];
-    let named = "1 that the build does not seem to need, and that GOPRIVATE keeps private:\n";
-    let refused = |mod_text: &str| {
+    let build = |mod_text: &str| {
         fs::write(go.fx.flake.join("go.mod"), mod_text).unwrap();
-        let out = go.with(&private, &["build", ".#one"]);
-        assert_eq!(go.sent(), [""; 0]);
-        stderr(&out)
+        go.fresh(&private, &["build", ".#one"])
     };
     let text = fs::read_to_string(go.fx.flake.join("go.mod")).unwrap();
     let required = format!("require {} {}\n", PRIVATE.0, PRIVATE.1);
@@ -252,20 +256,38 @@ fn an_old_line_of_a_private_module_does_not_stop_the_build() {
         format!("{text}replace {} => {} {}\n", LIB.0, PRIVATE.0, PRIVATE.1),
         text.replace("go 1.24", "go 1.16"),
     ] {
-        let err = refused(&text);
-        assert!(err.contains(NOTHING_SENT), "{text}: {err}");
+        let err = stderr(&build(&text));
+        assert!(err.contains(NAMED), "{text}: {err}");
+        assert_eq!(go.sent(), [""; 0]);
     }
-    let err = refused(&format!("{text}{required}replace {} => ./two\n", PRIVATE.0));
-    assert!(err.contains(named), "{err}");
-    let err = refused(&text);
-    assert!(err.contains(named), "{err}");
+    let out = build(&text);
+    assert_success(&out);
+    let line = getting("1 Go module", "its name");
+    assert!(stderr(&out).contains(&line), "{}", stderr(&out));
+    let sent = go.sent();
     assert!(
-        err.contains("git.corp.example/secret/tool@v0.1.0\n"),
-        "{err}"
+        sent.iter().any(|url| url.ends_with("/v1.2.3.zip")),
+        "{sent:?}"
     );
-    let command = err.lines().last().unwrap().to_owned();
+    assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
+    // A package that imports it is refused by the proxy's list, not by the proxy.
+    let main = go.fx.flake.join("main.go");
+    let imports = format!(
+        "package main\n\nimport _ \"{}\"\nfunc main() {{}}\n",
+        PRIVATE.0
+    );
+    let before = fs::read_to_string(&main).unwrap();
+    fs::write(&main, imports).unwrap();
+    assert_eq!(build(&text).status.code(), Some(1));
+    let sent = go.sent();
+    assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
+    fs::write(&main, before).unwrap();
+    // A replacement in the source has no name to send.
+    build(&format!("{text}{required}replace {} => ./two\n", PRIVATE.0));
+    let sent = go.sent();
+    assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
 
-    // Every way to the grant names it.
+    // `jdix trust` still names it, as a grant for the go.sum covers it.
     let show = go.with(&private, &["trust", "--show", "go-proxy"]);
     let kept = "GOPRIVATE keeps these private. A grant for the whole go.sum covers their names \
                 too:\n  git.corp.example/secret/tool@v0.1.0\n";
@@ -283,15 +305,6 @@ fn an_old_line_of_a_private_module_does_not_stop_the_build() {
         assert!(text.contains(kept), "{text}");
     }
     assert_eq!(go.sent(), [""; 0]);
-
-    go.run_printed(&command);
-    assert_success(&go.with(&private, &["build", ".#one"]));
-    let sent = go.sent();
-    assert!(
-        sent.iter().any(|url| url.ends_with("/v1.2.3.zip")),
-        "{sent:?}"
-    );
-    assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
 }
 
 /// `go mod download` can ask for modules that `go.mod` does not list, so there
@@ -324,7 +337,7 @@ fn a_private_module_that_is_only_listed_stops_a_download() {
         err.contains("git.corp.example/secret/tool@v0.1.0 is private (GOPRIVATE)"),
         "{err}"
     );
-    assert!(err.contains(NOTHING_SENT), "{err}");
+    assert!(err.contains(NAMED), "{err}");
     assert_eq!(go.sent(), [""; 0]);
 }
 
@@ -362,7 +375,7 @@ fn a_development_shell_respects_the_settings() {
     let out = go.with(&[("GOPRIVATE", "*"), ("GOPROXY", "off")], commands[1]);
     let err = stderr(&out);
     assert!(
-        !err.contains("GOPRIVATE") && !err.contains("GOPROXY"),
+        !err.contains("is private") && !err.contains("GOPROXY"),
         "{err}"
     );
     let zips = go.sent().iter().filter(|url| url.ends_with(".zip")).count();
