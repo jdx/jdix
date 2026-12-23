@@ -465,7 +465,7 @@ pub struct Trust {
     /// Remove every grant for the project
     #[usage(long, effect = "destructive")]
     pub untrust: bool,
-    /// The project (default: the one here)
+    /// The project (default: the one here), or `path:<dir>` for exactly that source
     #[usage(arg)]
     pub path: Option<PathBuf>,
 }

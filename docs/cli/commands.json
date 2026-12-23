@@ -1707,8 +1707,8 @@
           {
             "name": "PATH",
             "usage": "[PATH]",
-            "help": "The project (default: the one here)",
-            "help_first_line": "The project (default: the one here)",
+            "help": "The project (default: the one here), or `path:<dir>` for exactly that source",
+            "help_first_line": "The project (default: the one here), or `path:<dir>` for exactly that source",
             "required": false,
             "double_dash": "Optional",
             "hide": false
