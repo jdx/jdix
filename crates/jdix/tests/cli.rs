@@ -3248,3 +3248,48 @@ fn no_settings_error_shows_the_secret_of_a_url() {
     );
     run(&["eval", "--expr", &format!("throw \"no {url}\"")], "", "");
 }
+
+/// Only the cache whose host is not certain is ignored, and the grant for the
+/// others does not cover it.
+#[test]
+fn a_cache_without_a_certain_host_does_not_disable_the_others() {
+    for in_flake in [true, false] {
+        let fx = Fixture::new();
+        let file = if in_flake {
+            other_cache_in_nix_config(&fx);
+            "flake.nix"
+        } else {
+            other_cache_in_jdix_toml(&fx, &fx.flake);
+            "jdix.toml"
+        };
+        let file = fx.flake.join(file);
+        let text = fs::read_to_string(&file).unwrap();
+        let comma = if in_flake { "" } else { "," };
+        let more = format!("\"https://\u{202e}a.example\"{comma} \"daemon\"{comma} \"file://");
+        fs::write(&file, text.replacen("\"file://", &more, 1)).unwrap();
+
+        let run = |args: &[&str]| fx.jdix().args(args).output().unwrap();
+        let shown = run(&["trust", "--show", "nix-config"]);
+        assert_success(&shown);
+        let text = stdout(&shown);
+        assert!(
+            text.contains("other-cache") && !text.contains("daemon"),
+            "{text}"
+        );
+        let grant = text
+            .lines()
+            .find_map(|line| line.strip_prefix("current: "))
+            .unwrap();
+        assert_success(&run(&["trust"]));
+        assert_success(&run(&["trust", "--allow", grant]));
+
+        let out = run(&["-v", "--offline", "build", ".#hello"]);
+        assert_success(&out);
+        for err in [stderr(&shown), stderr(&out)] {
+            assert!(err.contains("ignoring a cache"), "{err}");
+            assert!(err.contains("'daemon'"), "{err}");
+            assert!(err.contains("\\u{202e}a.example"), "{err}");
+            assert!(!err.contains('\u{202e}'), "{err}");
+        }
+    }
+}

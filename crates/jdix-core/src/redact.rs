@@ -258,7 +258,9 @@ struct NextAt<'a> {
 
 impl NextAt<'_> {
     fn from(&mut self, place: usize) -> usize {
-        if self.found < place || !self.text[self.found..].starts_with('@') {
+        // At the end of the text there is none left to search for.
+        let stale = self.found < place || !self.text[self.found..].starts_with('@');
+        if stale && self.found < self.text.len() {
             let found = self.text[place..].find('@');
             self.found = found.map_or(self.text.len(), |at| place + at);
         }
@@ -614,6 +616,13 @@ mod tests {
                 assert!(took < 10, "{part}: {took} s");
             }
         }
+        // Each of these may go on up to an `@`, and there is none. This took
+        // 22 seconds in a release build.
+        let long = "https://a:b ".repeat((4 << 20) / 12);
+        let start = std::time::Instant::now();
+        assert_eq!(text(&long).len(), long.len() + long.len() / 12 * 2);
+        let took = start.elapsed().as_secs();
+        assert!(took < 10, "{took} s");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use super::{Result, trust, warn};
 use jdix_flake::http::redact_url;
 use jdix_flake::nix_config::Applied;
 use jdix_flake::source::Flake;
+use jdix_trust::NixConfig;
 use std::collections::BTreeMap;
 
 /// Only change an interactive prompt, so upstream applies them unasked.
@@ -124,23 +125,31 @@ fn untrusted(name: &str) {
 
 fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) -> Result<Applied> {
     let mut applied = Applied::default();
-    let list =
-        |value: &str| -> Vec<String> { value.split_whitespace().map(str::to_owned).collect() };
+    let mut only = None;
     let caches = if policy.refuse {
         false
     } else if policy.accept {
         true
     } else {
         match trust::flake_caches(settings) {
-            Ok(Some(requested)) if !flake.is_remote() => trust::caches_allowed(
-                &flake.root,
-                &format!("flake '{}'", redact_url(&flake.url())),
-                &requested,
-            )?,
+            Ok(Some(requested)) if !flake.is_remote() => {
+                let what = format!("flake '{}'", redact_url(&flake.url()));
+                only = trust::caches_allowed(&flake.root, &what, &requested)?;
+                only.is_some()
+            }
             // Nothing to grant, a remote flake, or a value a grant cannot hold.
             Ok(_) | Err(_) => false,
         }
     };
+    // Only what was allowed, which can be less than what the flake asks for.
+    let words = |value: &str, allowed: Option<&[String]>| -> Vec<String> {
+        let words = value.split_whitespace().map(str::to_owned);
+        words
+            .filter(|word| allowed.is_none_or(|allowed| allowed.contains(word)))
+            .collect()
+    };
+    let urls = |value: &str| words(value, only.as_ref().map(NixConfig::substituters));
+    let keys = |value: &str| words(value, only.as_ref().map(NixConfig::trusted_public_keys));
     let flake_prompt = |name: &str| settings.get(name).map(String::as_str);
     let prompts = inert_prompts(
         [
@@ -164,10 +173,14 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
             continue;
         }
         match name.as_str() {
-            "substituters" => applied.substituters = Some(list(value)),
-            "extra-substituters" => applied.extra_substituters = list(value),
-            "trusted-public-keys" => applied.trusted_public_keys = Some(list(value)),
-            "extra-trusted-public-keys" => applied.extra_trusted_public_keys = list(value),
+            // Do not replace the user's caches by none if all were left out.
+            "substituters" if value.trim().is_empty() || !urls(value).is_empty() => {
+                applied.substituters = Some(urls(value));
+            }
+            "substituters" => {}
+            "extra-substituters" => applied.extra_substituters = urls(value),
+            "trusted-public-keys" => applied.trusted_public_keys = Some(keys(value)),
+            "extra-trusted-public-keys" => applied.extra_trusted_public_keys = keys(value),
             "bash-prompt" => applied.bash_prompt = Some(value.clone()),
             "bash-prompt-prefix" => applied.bash_prompt_prefix = Some(value.clone()),
             "bash-prompt-suffix" => applied.bash_prompt_suffix = Some(value.clone()),
