@@ -639,6 +639,10 @@ mod shells {
         let jdix = format!("DIRENV_IN_ENVRC=1 '{}'", env!("CARGO_BIN_EXE_jdix"));
         let text = typed(&fx, "--version", &format!("; {jdix} env"), None).unwrap();
         assert!(text.contains("left out"), "{text}");
+        for args in ["dev -- /bin/true", "env --hook"] {
+            let text = typed(&fx, "--version", &format!("; {jdix} {args}"), None).unwrap();
+            assert!(text.contains("strict trust is on"), "{args}: {text}");
+        }
         typed(&fx, "env", "", Some("n")).unwrap();
         let text = typed(&fx, "dev -- /bin/echo entered", "", Some("n")).unwrap();
         for shown in [

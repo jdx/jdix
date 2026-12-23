@@ -848,13 +848,12 @@ pub(super) fn hook_once(captured: &Captured) -> Result<bool> {
     let Some(hook) = captured.shell_hook() else {
         return Ok(false);
     };
-    let prompter = super::prompter();
-    if prompter.can_ask() {
+    if super::asks_about_code() {
         eprintln!(
             "This dev shell has a shellHook with no local project:\n{}\n",
             visible(hook.trim_end())
         );
-        if prompter
+        if super::prompter()
             .confirm_trust("Run this shellHook once?", false)?
             .is_yes()
         {
@@ -1013,7 +1012,7 @@ fn gone(store: &TrustStore, path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// What a declined project can't do in this version, and what it still can.
-const IGNORE_STOPS: &str = "jdix doesn't run its code, use its caches or send its Go module names, also not in CI, and doesn't ask about any of this. 'jdix env' and 'jdix x' leave out variables that carry code. It does not stop 'jdix build' and 'jdix eval', which run nothing of it outside of the sandbox, or caches with --accept-flake-config";
+const IGNORE_STOPS: &str = "jdix doesn't run its code, use its caches or send its Go module names, also not in CI, and doesn't ask about any of this. 'jdix env' and 'jdix x' leave out variables that carry code, but keep its PATH: 'jdix x -- CMD' can start a CMD of the project. It does not stop 'jdix build' and 'jdix eval', which run nothing of it outside of the sandbox, or caches with --accept-flake-config";
 
 /// Record a no, which takes every grant along.
 fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {

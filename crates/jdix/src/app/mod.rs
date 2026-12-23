@@ -239,6 +239,12 @@ pub fn prompter() -> jdix_ui::prompt::Prompter {
     }
 }
 
+/// Whether somebody can answer a question about code that would run. Entering a
+/// directory asks none, although all three are terminals in an `.envrc`.
+pub fn asks_about_code() -> bool {
+    prompter().can_ask() && std::env::var_os("DIRENV_IN_ENVRC").is_none()
+}
+
 pub fn warn(message: &str) {
     jdix_ui::progress::eprintln(&redact_text(&format!("warning: {message}")));
 }

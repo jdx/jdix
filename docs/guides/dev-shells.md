@@ -43,15 +43,15 @@ jdix env --json
 A flake's `shellHook` and certain environment variables can trigger arbitrary code execution. `jdix` separates **environment assembly** from **code execution** using its unified per-project trust store (`jdix trust`, shared with `mise trust`):
 
 1. **Sandboxed capture:** `stdenv` setup runs once inside a sandbox with no network, no credentials, and no access to your home directory. The resulting environment is recorded as plain, verifiable data.
-2. **One answer for the project:** when you type `jdix dev` in a project of your own, `jdix` trusts it, says so, and runs its `shellHook`. After that nothing asks again, also when the hook changes. In CI it runs without recording anything. Elsewhere, such as in a script, `jdix dev` fails with the command to run until the project is trusted. Pass `--no-hook` to skip the hook. The [security page](/architecture/security#one-answer-for-each-project) has the whole table.
+2. **One answer for the project:** when you type `jdix dev` in a project of your own, `jdix` trusts it, says so, and runs its `shellHook`. After that nothing asks again, also when the hook changes. In CI it runs without recording anything. If `make` or a script runs it on your terminal, it asks. Without a terminal, `jdix dev` fails with the command to run until the project is trusted. Pass `--no-hook` to skip the hook. The [security page](/architecture/security#one-answer-for-each-project) has the whole table.
 3. **Code-bearing variable filtering:** without a yes to the project, data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`) leave these variables out, so entering a directory never runs untrusted code:
    - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`).
    - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
-   - **Steering variables** (`CI`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
+   - **Steering variables** (`CI`, `CLAUDECODE`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
    - `jdix` names them in one line on stderr, with the `jdix trust` command that lets them through. To allow only one, run `jdix trust --allow project --allow env:PYTHONPATH`.
 
 ::: tip Never runs on `cd`
-Merely discovering or entering a directory with a `flake.nix` never executes `shellHook`, never asks and never trusts it. Its code-bearing variables apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there. To never run anything of a project, run `jdix trust --ignore`.
+Merely discovering or entering a directory with a `flake.nix` never executes `shellHook`, never asks to and never trusts it. Its code-bearing variables apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there. To never run anything of a project, run `jdix trust --ignore`.
 :::
 
 ## `direnv` (`use flake`) & `devenv`

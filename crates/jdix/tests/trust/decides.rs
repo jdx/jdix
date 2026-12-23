@@ -51,8 +51,12 @@ const COMMANDS: [(Kind, &str); 13] = [
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
-    /// All three are terminals.
+    /// In a shell with job control, on a terminal.
     Typed,
+    /// The same terminal, but a script or `make` started it.
+    Script,
+    /// Typed where a project has turned off a sign of an agent.
+    Hidden,
     /// stdout is a file.
     Terminal,
     Piped,
@@ -66,8 +70,15 @@ enum Place {
 }
 use Place::*;
 
-const PLACES: [Place; 8] = [
-    Typed, Terminal, Piped, Ci, CiTerminal, Agent, PromptsOff, Direnv,
+impl Place {
+    /// Where somebody can answer, but nothing is trusted unasked.
+    fn asks(self) -> bool {
+        matches!(self, Script | Hidden | Terminal)
+    }
+}
+
+const PLACES: [Place; 10] = [
+    Typed, Script, Hidden, Terminal, Piped, Ci, CiTerminal, Agent, PromptsOff, Direnv,
 ];
 
 struct Out {
@@ -86,6 +97,7 @@ fn run_in(fx: &Fixture, place: Place, args: &str, answer: Option<&str>) -> Optio
         match place {
             Ci | CiTerminal => command.env("CI", "true"),
             Agent => command.env("CLAUDECODE", "1"),
+            Hidden => command.env("CLAUDECODE", ""),
             PromptsOff => command.env("MISE_PROMPT", "0"),
             Direnv => command.env("DIRENV_IN_ENVRC", "1"),
             _ => command,
@@ -108,7 +120,9 @@ fn run_in(fx: &Fixture, place: Place, args: &str, answer: Option<&str>) -> Optio
         Terminal => format!(" > '{}'", file.display()),
         _ => String::new(),
     };
-    let line = format!("'{jdix}' {args}{to}; echo code=$?");
+    // Only with this, the shell gives each command a process group.
+    let jobs = if place == Script { "" } else { "set -m; " };
+    let line = format!("{jobs}'{jdix}' {args}{to}; echo code=$?");
     let all = on_terminal(script, &line, QUESTION, answer, || {})?.replace('\r', "");
     let (err, code) = all.rsplit_once("code=").unwrap();
     let text = match place {
@@ -161,7 +175,7 @@ fn expected(answer: Option<Answer>, place: Place, kind: Kind) -> (Did, Says, boo
         (_, Run | Build) if place != Typed => plain(Did::Whole, Says::Nothing),
         _ if ci => plain(Did::Whole, Says::Ci),
         _ if place == Typed => (Did::Whole, Says::Trusted, false, true),
-        (_, Host) => (Did::Refused, Says::How, place == Terminal, false),
+        (_, Host) => (Did::Refused, Says::How, place.asks(), false),
         _ => plain(Did::Data, Says::How),
     }
 }
@@ -287,7 +301,7 @@ fn nothing_trusts_a_project_of_another_account_by_itself() {
         for place in PLACES {
             for (kind, args) in COMMANDS {
                 let case = format!("{place:?} jdix {args}");
-                let asks = kind == Host && matches!(place, Typed | Terminal);
+                let asks = kind == Host && (place == Typed || place.asks());
                 let Some(out) = run_in(fx, place, args, asks.then_some("n")) else {
                     return;
                 };
@@ -328,6 +342,125 @@ fn nothing_trusts_a_project_of_another_account_by_itself() {
     checks(&fx, "is or holds your home directory");
 }
 
+fn refuses_git_files(fx: &Fixture, git: &std::path::Path) {
+    for name in ["HEAD", "index"] {
+        mode(&git.join(name), 0o666);
+        let out = run_in(fx, Ci, "env --hook", None).unwrap();
+        assert_eq!(out.code, "1", "{name}");
+        let why = format!("other accounts can write to {}", git.join(name).display());
+        assert!(out.err.contains(&why), "{}", out.err);
+        mode(&git.join(name), 0o600);
+    }
+}
+
+/// A yes that comes from a part of a repository is for all of it, so all of it
+/// must be the user's.
+#[test]
+fn a_typed_command_in_a_part_needs_all_of_the_repository() {
+    let fx = project();
+    let git = |args: &[&str]| {
+        let out = fx.command("git").args(args).output().unwrap();
+        assert_success(&out);
+    };
+    for dir in ["sub", "other"] {
+        fs::create_dir(fx.flake.join(dir)).unwrap();
+        fs::copy(
+            fx.flake.join("flake.nix"),
+            fx.flake.join(dir).join("flake.nix"),
+        )
+        .unwrap();
+        mode(&fx.flake.join(dir).join("flake.nix"), 0o600);
+    }
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    refuses_git_files(&fx, &fx.flake.join(".git"));
+    let part = format!("path:{}", fx.flake.join("sub").display());
+    let commands = [
+        format!("env --hook {part}"),
+        format!("env {part}"),
+        format!("run {part}#hello"),
+        format!("build {part}#hello"),
+    ];
+    // The top is no source of these, and neither is another part.
+    // Git doesn't track two of them.
+    fs::write(fx.flake.join("jdix.toml"), "").unwrap();
+    fs::write(fx.flake.join("flake.lock"), "{}").unwrap();
+    for file in ["flake.nix", "flake.lock", "jdix.toml", "other/flake.nix"] {
+        let file = fx.flake.join(file);
+        mode(&file, 0o666);
+        for args in &commands {
+            for place in [Typed, Ci] {
+                let asks = place == Typed && args.contains("--hook");
+                let Some(out) = run_in(&fx, place, args, asks.then_some("n")) else {
+                    continue;
+                };
+                let case = format!("{} {place:?} {args}: {}", file.display(), out.err);
+                assert_eq!(answer(&fx), None, "{case}");
+                assert!(!out.err.contains("trusted for this run"), "{case}");
+                if args.starts_with("env") {
+                    let why = format!("other accounts can write to {}", file.display());
+                    assert!(out.err.contains(&why), "{case}");
+                }
+            }
+        }
+        mode(&file, 0o600);
+    }
+    if let Some(out) = run_in(&fx, Typed, &commands[3], None) {
+        assert_eq!(out.code, "0", "{}", out.err);
+        assert_eq!(answer(&fx), Some(Answer::Trusted));
+    }
+}
+
+/// What a shell takes from a project without a yes must not make an agent look
+/// like a person.
+#[test]
+fn a_project_cannot_hide_an_agent() {
+    let fx = Fixture::cached();
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    let mut variables = serde_json::json!({
+        "BASH": { "type": "var", "value": "/bin/bash" },
+        "shellHook": exported(HOOK),
+        "PLAIN": exported("1"),
+    });
+    let signs = [
+        "AI_AGENT",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "CURSOR_AGENT",
+        "CI",
+        "DIRENV_IN_ENVRC",
+        "JDIX_PROMPT",
+        "MISE_PROMPT",
+        "GITHUB_ACTIONS",
+    ];
+    for (i, name) in signs.iter().enumerate() {
+        variables[name] = exported(["", "0", "false"][i % 3]);
+    }
+    crate::keep_dev_shell_of(&fx, variables);
+    for args in [
+        &["env"][..],
+        &["env", "--json"],
+        &["x", "--", "/usr/bin/env"],
+    ] {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        assert!(stdout(&out).contains("PLAIN"), "{}", stdout(&out));
+        for name in signs {
+            assert!(!stdout(&out).contains(name), "{args:?} {name}");
+            assert!(stderr(&out).contains(name), "{args:?} {name}");
+        }
+    }
+    // Loaded into the agent's shell.
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let mut script = fx.command("script");
+    script.env("CLAUDECODE", "1");
+    let line = format!("set -m; eval \"$('{jdix}' env)\"; '{jdix}' dev -- /bin/echo started");
+    if let Some(text) = on_terminal(script, &line, QUESTION, None, || {}) {
+        assert!(!text.contains("\nstarted"), "{text}");
+        assert_eq!(answer(&fx), None);
+    }
+}
+
 /// A linked worktree or a submodule has a `.git` file. What it names chooses the
 /// files, so it must be the user's, too.
 #[test]
@@ -340,14 +473,7 @@ fn the_directory_that_a_git_file_names_must_be_the_users() {
     let real = fx.base.join("real.git");
     git(&["init", "-q", "--separate-git-dir", real.to_str().unwrap()]);
     git(&["add", "flake.nix"]);
-    for name in ["HEAD", "index"] {
-        mode(&real.join(name), 0o666);
-        let out = run_in(&fx, Ci, "env --hook", None).unwrap();
-        assert_eq!(out.code, "1", "{name}");
-        let why = format!("other accounts can write to {}", real.join(name).display());
-        assert!(out.err.contains(&why), "{}", out.err);
-        mode(&real.join(name), 0o600);
-    }
+    refuses_git_files(&fx, &real);
     let out = run_in(&fx, Ci, "env --hook", None).unwrap();
     assert_eq!(out.code, "0", "{}", out.err);
 

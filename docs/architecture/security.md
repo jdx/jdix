@@ -31,19 +31,19 @@ Without a yes, it depends on who runs the command:
 
 | Situation | `jdix dev`, `jdix x --hook`, `jdix env --hook` with a `shellHook` | `jdix env`, `jdix x -- CMD` | `jdix run`, `jdix x REF`, `jdix build`, a shell without a hook |
 |---|---|---|---|
-| You type the command on a terminal | trusts the project, says so, and runs | trusts the project, says so, and applies every variable | runs, trusts the project and says so |
-| A terminal, but the output goes elsewhere, as in `jdix dev > log` | asks | leaves variables out | runs |
-| A script, an `.envrc` or a shell integration, an AI coding agent, or questions turned off | fails with the command to run | leaves variables out | runs |
+| You [type the command](#what-counts-as-typed) on a terminal | trusts the project, says so, and runs | trusts the project, says so, and applies every variable | runs, trusts the project and says so |
+| A terminal, but not typed: `make` or a script runs it there, or the output goes elsewhere, as in `jdix dev > log` | asks | leaves variables out | runs |
+| No terminal, as in many scripts, an `.envrc` or a shell integration, an AI coding agent, or questions turned off | fails with the command to run | leaves variables out | runs |
 | CI | runs, for this run only | applies every variable, for this run only | runs |
 | The project belongs to another account, or is or holds your home directory | asks on a terminal, else fails, also in CI | leaves variables out, also in CI | runs |
 | Ignored | fails | leaves variables out | fails, but `jdix build` works |
 
-- **Entering a directory never asks and never trusts.** `jdix env` for a shell, or anything in an `.envrc`, uses only an answer that is already there. After you typed `jdix dev` in a project, or trusted it, its variables also apply when you enter it.
+- **Entering a directory never asks to run code and never trusts.** `jdix env` for a shell, or anything in an `.envrc`, uses only an answer that is already there, also with strict trust. A question about a cache or Go modules can still come up in an `.envrc`. After you typed `jdix dev` in a project, or trusted it, its variables also apply when you enter it.
 - **`jdix dev --no-hook`** runs without an answer and records none, unless the project is ignored. The commands under `jdix nix` run hooks as Nix does, without asking for trust, but not for an ignored project.
 - **CI** means that `CI` is set to anything but an empty value, `0` or `false`. `jdix` prints a line when it trusts a project for that reason, and records nothing.
 - **A flake from the internet**, such as `github:owner/repo`, runs once when you name it in a command, and nothing is recorded. `jdix env` leaves its variables out.
 - **A yes is not enough for everything yet.** Go modules and caches still need a grant each, from the table below.
-- **A no wins.** While a project is ignored or not trusted, no grant for it counts in any command, not even one that an earlier release of `jdix` adds later. Its caches are not used and its Go module names are not sent. `--ignore` is the lasting no: nothing of the project runs outside of the sandbox. `jdix build` and `jdix eval` still work, and `--accept-flake-config` still uses its caches.
+- **A no wins.** While a project is ignored or not trusted, no grant for it counts in any command, not even one that an earlier release of `jdix` adds later. Its caches are not used and its Go module names are not sent. `--ignore` is the lasting no: `jdix` starts nothing of the project outside of the sandbox by itself. `jdix x -- CMD` runs the `CMD` that you name with the project's `PATH`, so it can be a program of the project. `jdix build` and `jdix eval` still work, and `--accept-flake-config` still uses its caches.
 - **Earlier grants** keep their meaning. A `hook` grant covers exactly its text and an `env:<VAR>` grant one variable, and neither trusts the project.
 - A Git repository's answer also counts for a `path:` flake inside it. Such a flake can have an answer of its own, and a no to either one wins.
 - `--allow` and `--revoke` record and remove single grants as before, and never make a project trusted as a whole. After `--untrust`, `--allow`, or a yes to a question about caches or Go modules, ends that no and starts anew with only that grant. `jdix` prints a line about it. The project is then no longer recorded as not trusted, but not trusted as a whole either. For an ignored project it fails: run `jdix trust` first. `--revoke project` on a trusted project takes the whole answer back, like `--untrust`.
@@ -52,6 +52,11 @@ Without a yes, it depends on who runs the command:
 - The answer belongs to one exact directory. If that directory later becomes part of a Git repository, the answer of the repository counts instead.
 - If there is nothing to take back and the store can't be written, `--untrust` prints a warning that it recorded nothing, and succeeds. If there may be a yes, it fails.
 - `mise` and releases of `jdix` that don't know these answers yet find the grants removed, but not the no itself.
+
+### What counts as typed
+
+- **You type a command** means that a shell started `jdix` directly on your terminal: stdin, stdout and stderr are terminals, `jdix` leads the terminal's foreground process group, `CI` and the variables of AI coding agents are unset, and questions are not turned off. A shell with job control arranges this for a command, an alias or a function that you type. What `make`, a script or another program starts is in that program's group, so `jdix` only asks there. It can't tell these from typing: a function such as a changed `cd`, `PROMPT_COMMAND` or `chpwd` that runs `jdix`, a script that replaces itself with `jdix` (`exec jdix dev`), and a program that opens a new terminal for `jdix`. The other way round, it asks after `(cd DIR; jdix dev; true)` or `timeout 60 jdix dev`.
+- **Loading a project's environment doesn't change who you are.** Without a yes, `jdix env` and `jdix x` leave out every variable that these checks read. If one of them is set but empty, `0`, `false`, `no` or `off`, `jdix` doesn't take a command as typed either, and asks.
 
 ### Strict trust
 
@@ -75,7 +80,7 @@ By default a grant for a project outlives most changes to it. With `strict-trust
 
 ### Projects of another account
 
-If a project, or a file that decides what `jdix` runs from it, belongs to another account or can be changed by one, every question and error about its grants says so and names the owner. What works without a question still does, for example in a container where the checkout has another user ID, and so does every grant. But neither a typed command nor CI trusts such a project: that needs `jdix trust`, or a yes to the question. The same goes for your home directory, a directory that holds it, and `/`.
+If a project, or a file that decides what `jdix` runs from it, belongs to another account or can be changed by one, every question and error about its grants says so and names the owner. A `path:` flake inside a Git repository gets the answer of the repository, so all files that Git tracks there count, not only its own. What works without a question still does, for example in a container where the checkout has another user ID, and so does every grant. But neither a typed command nor CI trusts such a project: that needs `jdix trust`, or a yes to the question. The same goes for your home directory, a directory that holds it, and `/`.
 
 ### Grant kinds
 
@@ -144,6 +149,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 | Variables | What they decide |
 |---|---|
 | `CI` | Whether anybody can be asked |
+| `AGENT_CONTEXT_OUT`, `AGENT_DISPLAY_OUT`, `AI_AGENT`, `AMP_CURRENT_THREAD_ID`, `ANTIGRAVITY_AGENT`, `AUGMENT_AGENT`, `AWS_EXECUTION_ENV`, `CLAUDECODE`, `CLAUDE_CODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_EXECPATH`, `CLAUDE_CODE_IS_COWORK`, `CLAUDE_CODE_SESSION_ID`, `CLINE_ACTIVE`, `CLINE_TASK_ID`, `CODEBUDDY`, `CODEBUDDY_PROJECT_DIR`, `CODEBUDDY_SESSION_ID`, `CODEX_CI`, `CODEX_SANDBOX`, `CODEX_SANDBOX_NETWORK_DISABLED`, `CODEX_THREAD_ID`, `COPILOT_AGENT`, `COPILOT_AGENT_JOB_ID`, `COPILOT_AGENT_SESSION_ID`, `COPILOT_CLI`, `CRUSH`, `CURSOR_AGENT`, `CURSOR_EXTENSION_HOST_ROLE`, `CURSOR_SANDBOX`, `CURSOR_TRACE_ID`, `FIREBENDER_TERMINAL`, `GEMINI_CLI`, `GOOSE_TERMINAL`, `GROK_AGENT`, `IFLOW_CLI`, `KIRO_AGENT_PATH`, `OPENCODE`, `OPENCODE_APP_INFO`, `OPENCODE_BIN_PATH`, `OPENCODE_CLIENT`, `OPENCODE_MODES`, `OPENCODE_PID`, `OPENCODE_SERVER`, `OZ_RUN_ID`, `PI_CODING_AGENT`, `QWEN_CODE`, `REPLIT_MODE`, `REPL_ID`, `ROO_CODE_TASK_ID`, `TRAE_AI_SHELL_ID`, `VECLI_DIR`, `VECLI_SANDBOX` | The same: they show that an AI coding agent runs the command, not a person |
 | `AC_APPCIRCLE`, `AGOLA_REPOSITORY_URL`, `APPCENTER_BUILD_ID`, `APPVEYOR`, `bamboo_planKey`, `BITBUCKET_COMMIT`, `BITRISE_IO`, `BUDDY_WORKSPACE_ID`, `BUILDER_OUTPUT`, `BUILDKITE`, `BUILD_NUMBER`, `CF_BUILD_ID`, `CIRCLECI`, `CIRRUS_CI`, `CI_NAME`, `CI_XCODE_PROJECT`, `CM_BUILD_ID`, `CODEBUILD_BUILD_ARN`, `CONTINUOUS_INTEGRATION`, `DRONE`, `DSARI`, `EARTHLY_CI`, `FLOWCI_JOB_BUILD_NUM`, `GERRIT_PROJECT`, `GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`, `GO_PIPELINE_LABEL`, `HARNESS_BUILD_ID`, `HUDSON_URL`, `JENKINS_URL`, `JX_CHART_REPOSITORY`, `LAYERCI`, `MAGNUM`, `NETLIFY`, `NEVERCODE`, `NOW_BUILDER`, `PROW_JOB_ID`, `RENDER`, `RUN_ID`, `SAILCI`, `SCREWDRIVER`, `SEMAPHORE`, `STRIDER`, `TEAMCITY_VERSION`, `TF_BUILD`, `TRAVIS`, `VELA_BUILD_NUMBER`, `VERCEL`, `XCS`; `NODE` if it contains `heroku`, `JOB_URL` if it contains `builds.sr.ht` | The same: mise takes these names of CI services for CI and then doesn't ask |
 | `JDIX_*`, `MISE_*`, `__MISE_*` | Every setting of jdix and mise, such as caches, keys and the trust store |
 | `XDG_CACHE_HOME`, `XDG_CONFIG_DIRS`, `XDG_DATA_HOME`, `XDG_STATE_HOME`; on Windows `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `USERPROFILE` | Where settings, trust records, caches and plugins are |
