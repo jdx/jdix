@@ -5,6 +5,7 @@ use std::io::BufRead;
 use std::process::{Command, Stdio};
 
 mod auto;
+mod concurrent;
 #[cfg(target_os = "linux")]
 mod foreign;
 mod history;

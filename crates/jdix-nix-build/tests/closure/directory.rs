@@ -3,6 +3,7 @@ use super::{
 };
 use jdix_store::source::Entry;
 use std::fs;
+use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 #[test]
@@ -88,17 +89,36 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
     populate(&mut cache, b"unused", &[BUSYBOX, OUT]);
     let client = cache.client();
     let dirs = Dirs::new();
+    let mut answers = std::collections::HashMap::new();
     let plan = RecordedPlan::for_source(
         &root,
         &producer,
         &client,
         dirs.build_dirs(),
         PlanOptions::new(),
-        |key| cache.fetch(key),
+        |key| {
+            let mut body = Vec::new();
+            io::Read::read_to_end(&mut cache.fetch(key)?, &mut body)?;
+            answers.insert(key.to_owned(), body.clone());
+            Ok(io::Cursor::new(body))
+        },
     )
     .unwrap();
     assert!(plan.plan().builds().is_empty() && plan.plan().fetches().is_empty());
+    // Concurrent planning asks for the same things and reads the same source.
+    let concurrent_dirs = Dirs::new();
+    let concurrent = RecordedPlan::for_source_concurrent(
+        &root,
+        &producer,
+        &client,
+        concurrent_dirs.build_dirs(),
+        PlanOptions::new(),
+        |key| Ok(answers[key].as_slice()),
+    )
+    .unwrap();
     let (original, receipt) = plan.execute_source_trusted().unwrap();
+    let (same, _) = concurrent.execute_source_trusted().unwrap();
+    assert_eq!(same.nar_hash(), original.nar_hash());
     let path = dirs.builds.parent().unwrap().join("receipt");
     let pin = receipt.publish(&path).unwrap();
     assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());

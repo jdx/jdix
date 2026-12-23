@@ -9,13 +9,13 @@ use crate::{
 use jdix_core::progress::Task;
 use rustix::fs::fsync;
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 mod claim;
@@ -293,6 +293,7 @@ fn publish_verified_nar(
         verbatim,
         check_root_reference: true,
         fingerprinted: false,
+        deferred: None,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
@@ -353,6 +354,7 @@ pub(crate) fn import_verbatim<R: Read>(
         verbatim: true,
         check_root_reference: false,
         fingerprinted: false,
+        deferred: None,
     };
     let open = || Ok(BufReader::with_capacity(COPY_BUF_LEN, nar));
     // A stale record goes under the name's publication lock, held until
@@ -379,10 +381,15 @@ pub(crate) fn import_verbatim<R: Read>(
 
 pub(crate) enum InstallEvent<'a> {
     Selected(&'a [crate::CachedObject]),
+    // These trees are complete in private staging. One flush of the
+    // filesystem follows, which also covers anything written here.
+    Staged(&'a [&'a Object]),
     // Both the admission check and the proof for a newly published tree
     // are serialized with other writers by the same publication lock.
-    Publishing(&'a Object),
+    Publishing(&'a [&'a Object]),
     Verified(&'a Object, Option<&'a StoreLock>),
+    // Every object published under this lock has been reported.
+    Reported,
 }
 
 impl Client {
@@ -544,6 +551,32 @@ impl Client {
                 store,
                 InstallCaches::Sequential(&mut caches),
                 (verbatim, &mut VerifiedObjects::default()),
+                |_| Ok(()),
+                check,
+            )?,
+        )
+    }
+
+    /// Like [Self::install_roots] with the regular layout, downloading and
+    /// staging on up to `max_in_flight` workers. `check` runs only on the
+    /// calling thread, in the order of a sequential install, for a batch of
+    /// objects at a time.
+    pub(crate) fn install_concurrent<R: Read>(
+        &self,
+        root: &str,
+        store: &Path,
+        max_in_flight: usize,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+        check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
+    ) -> Result<Vec<Installed>, Error> {
+        let caches = [SharedCacheSource::new(self, &fetch)];
+        require_root(
+            root,
+            Self::install_with::<_, Error>(
+                &[root],
+                store,
+                InstallCaches::Concurrent(&caches, max_in_flight),
+                (false, &mut VerifiedObjects::default()),
                 |_| Ok(()),
                 check,
             )?,
@@ -754,7 +787,7 @@ impl Client {
         let transfer_budget = TransferBudget::new(MAX_CLOSURE_SIZE);
         let mut pending: Vec<_> = objects.iter().rev().map(|record| (record, false)).collect();
         let batch_stage = verbatim && batched;
-        let mut staged_batch: Vec<(&Object, PathBuf, nar::Links<'_>, Staged)> = Vec::new();
+        let mut staged_batch: Vec<StagedObject<'_, '_>> = Vec::new();
         // Dependencies staged earlier in the current verbatim batch have already
         // been fetched and verified against their signed NAR, and will be
         // published in postorder before any dependent in the batch.
@@ -766,7 +799,7 @@ impl Client {
             system,
             missing: &missing,
         };
-        if verbatim && let InstallCaches::Concurrent(shared_caches, max_in_flight) = caches {
+        if let InstallCaches::Concurrent(shared_caches, max_in_flight) = caches {
             let mut order = Vec::with_capacity(objects.len());
             let mut prior = HashSet::new();
             let mut fetch_indices = Vec::new();
@@ -791,9 +824,10 @@ impl Client {
                         .filter(|r| prior.contains(r.as_str()))
                         .map(|r| &r[PREFIX.len()..])
                         .collect(),
-                    verbatim: true,
+                    verbatim,
                     check_root_reference: true,
                     fingerprinted: fingerprinted.contains(object.store_path.as_str()),
+                    deferred: None,
                 };
                 let needs_fetch = match path.symlink_metadata() {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -820,9 +854,10 @@ impl Client {
                 unsynced: &mut unsynced,
                 verified: &mut verified,
                 staged_batch: &mut staged_batch,
+                share: &StagingShare::new(&STAGING),
                 check: &mut check,
             };
-            install_verbatim_plan_concurrent(
+            install_plan_concurrent(
                 &order,
                 &fetch_indices,
                 shared_caches,
@@ -859,6 +894,7 @@ impl Client {
                     verbatim,
                     check_root_reference: true,
                     fingerprinted: fingerprinted.contains(object.store_path.as_str()),
+                    deferred: None,
                 };
                 let local = |source| Error::Store {
                     path: object.store_path.clone(),
@@ -926,7 +962,7 @@ impl Client {
                     &mut |key| caches.fetch(record.cache_index, key),
                     &transfer_budget,
                     Some(&store_dir),
-                    || check(InstallEvent::Publishing(object)),
+                    || check(InstallEvent::Publishing(&[object])),
                 )
                 .map_err(local)?;
                 finish_one(
@@ -941,7 +977,7 @@ impl Client {
                 task.advance(1);
             }
         }
-        flush_staged_batch(
+        let flushed: Result<(), E> = flush_staged_batch(
             &mut staged_batch,
             &store_dir,
             &install_ctx,
@@ -949,17 +985,13 @@ impl Client {
             &mut unsynced,
             &mut verified,
             &mut check,
-        )?;
+        );
         staged_paths.clear();
-        // Each object's contents were synced before its rename, so syncing
-        // the store directory, which holds every rename, covers them all.
-        // With nothing left to write back it costs next to nothing.
-        if !unsynced.is_empty() {
-            sync_store(&store_dir).map_err(store_error)?;
-            for object in unsynced {
-                report_verified(object, None, &mut check)?;
-            }
-        }
+        // A refused batch does not concern the objects still waiting. After a
+        // failed sync none are.
+        let settled = settle_unsynced(&mut unsynced, &store_dir, &install_ctx, &mut check);
+        flushed?;
+        settled?;
         task.finish();
         let installed = objects
             .into_iter()
@@ -1178,8 +1210,11 @@ fn report_verified<E: From<Error>>(
     })
 }
 
+/// An object in private staging, waiting for its batch to be published.
+type StagedObject<'a, 'l> = (&'a Object, PathBuf, nar::Links<'l>, Staged);
+
 fn flush_staged_batch<'a, E: From<Error>>(
-    batch: &mut Vec<(&'a Object, PathBuf, nar::Links<'_>, Staged)>,
+    batch: &mut Vec<StagedObject<'a, '_>>,
     store_dir: &File,
     ctx: &InstallContext<'_>,
     trusted: &mut VerifiedObjects,
@@ -1190,38 +1225,202 @@ fn flush_staged_batch<'a, E: From<Error>>(
     if batch.is_empty() {
         return Ok(());
     }
-    flush_device(store_dir, true).map_err(|source| Error::Store {
+    let store_error = |source| Error::Store {
         path: ctx.store.display().to_string(),
         source,
-    })?;
-    for (index, (object, path, links, staged)) in batch.drain(..).enumerate() {
+    };
+    // Taken before the flush: a second one would not report the same lost
+    // write again, so a batch whose flush failed must never be published.
+    let mut batch = std::mem::take(batch).into_iter();
+    let objects: Vec<_> = batch.as_slice().iter().map(|entry| entry.0).collect();
+    check(InstallEvent::Staged(&objects)).map_err(store_error)?;
+    if let Err(source) = flush_device(store_dir, true) {
+        // Nor can a later sync vouch for the renames waiting on one.
+        unsynced.clear();
+        return Err(store_error(source).into());
+    }
+    let mut synced_before = true;
+    while !batch.as_slice().is_empty() {
+        let objects: Vec<_> = batch.as_slice().iter().map(|entry| entry.0).collect();
+        let lock = crate::gc::lock_registry(ctx.store).map_err(store_error)?;
+        let Some(lock) = lock else {
+            // Without a registry nothing serializes publications.
+            let Some((object, path, links, staged)) = batch.next() else {
+                break;
+            };
+            let local = |source| Error::Store {
+                path: object.store_path.clone(),
+                source,
+            };
+            let shared = shared(ctx, object).map_err(local)?;
+            let publication = publish_staged(
+                staged,
+                &path,
+                &links,
+                (object.nar_size, object.nar_hash.as_str()),
+                shared,
+                (store_dir, true),
+                || check(InstallEvent::Publishing(&[object])),
+            )
+            .map_err(local)?;
+            // Only the first object's rename follows the batch's syncfs directly;
+            // later objects in the batch share that sync and do not cover each other.
+            let publication = (publication, std::mem::take(&mut synced_before));
+            finish_one(object, ctx, publication, trusted, unsynced, verified, check)?;
+            continue;
+        };
+        let (published, stopped) = publish_locked(
+            &mut batch,
+            &objects,
+            (store_dir, &lock),
+            ctx,
+            unsynced,
+            check,
+        );
+        for object in &published {
+            if ctx.verbatim {
+                trusted.record(object, ctx.store);
+            }
+            verified.insert(object.store_path.as_str());
+        }
+        // Never report a reused object under the publication lock: the
+        // registry takes it again to record one.
+        drop(lock);
+        if !published.is_empty() {
+            // The sync of these renames covers every earlier one, also when
+            // the install stops here.
+            for earlier in std::mem::take(unsynced) {
+                report_verified(earlier, None, check)?;
+            }
+        }
+        let Some((object, path, links, staged)) = stopped? else {
+            continue;
+        };
+        drop(staged);
         let local = |source| Error::Store {
             path: object.store_path.clone(),
             source,
         };
-        let publication = publish_staged(
-            staged,
-            &path,
-            &links,
-            (object.nar_size, object.nar_hash.as_str()),
-            false,
-            (store_dir, true),
-            || check(InstallEvent::Publishing(object)),
-        )
-        .map_err(local)?;
-        // Only the first object's rename follows the batch's syncfs directly;
-        // later objects in the batch share that sync and do not cover each other.
-        finish_one(
-            object,
-            ctx,
-            (publication, index == 0),
-            trusted,
-            unsynced,
-            verified,
-            check,
-        )?;
+        // Another installer won publication. Verify its tree before anything
+        // that links into it is published.
+        shared(ctx, object)
+            .and_then(|shared| {
+                verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
+            })
+            .map_err(local)?;
+        let publication = (Publication::Reused, true);
+        finish_one(object, ctx, publication, trusted, unsynced, verified, check)?;
     }
     Ok(())
+}
+
+/// Whether managed prefixes may link this object's files. Only a regular
+/// store records that.
+fn shared(ctx: &InstallContext<'_>, object: &Object) -> io::Result<bool> {
+    Ok(!ctx.verbatim && crate::gc::linked(ctx.store, object)?)
+}
+
+/// Publish objects from a flushed `batch` under one hold of the registry's
+/// publication lock, with one sync for all their renames before any is
+/// reported. Stops before an object that another installer published first,
+/// and returns it to be verified without the lock. An object the registry
+/// refuses fails the install, but not the ones before it.
+///
+/// Also returns the objects that were renamed and reported, which a later
+/// failure in the batch leaves in the store.
+fn publish_locked<'a, 'l>(
+    batch: &mut std::vec::IntoIter<StagedObject<'a, 'l>>,
+    objects: &[&'a Object],
+    (store_dir, lock): (&File, &StoreLock),
+    ctx: &InstallContext<'_>,
+    unsynced: &mut Vec<&'a Object>,
+    check: &mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
+) -> (Vec<&'a Object>, Result<Option<StagedObject<'a, 'l>>, Error>) {
+    let store_error = |source| Error::Store {
+        path: ctx.store.display().to_string(),
+        source,
+    };
+    // The lock keeps every other claim on these names out until it is
+    // released, so one check covers the batch. Only after a failure look for
+    // the first object it concerns.
+    let mut admit = |objects: &[&Object]| {
+        let names = objects.iter().map(|o| &o.store_path[PREFIX.len()..]);
+        crate::gc::missing_names(ctx.store, names)?;
+        check(InstallEvent::Publishing(objects))
+    };
+    let mut admitted = objects.len();
+    let mut stopped = Ok(None);
+    if let Err(source) = admit(objects) {
+        let refused = objects.iter().enumerate().find_map(|(index, object)| {
+            let refusal = admit(&[object]).err()?;
+            Some((index, object.store_path.clone(), refusal))
+        });
+        // Trust none of them if each passes by itself.
+        let (index, path, source) =
+            refused.unwrap_or_else(|| (0, ctx.store.display().to_string(), source));
+        admitted = index;
+        stopped = Err(Error::Store { path, source });
+    }
+    let mut published = Vec::new();
+    for (object, path, links, mut staged) in batch.by_ref().take(admitted) {
+        match rename_staged(&mut staged, &path, &links) {
+            Ok(true) => published.push(object),
+            Ok(false) => {
+                stopped = Ok(Some((object, path, links, staged)));
+                break;
+            }
+            Err(source) => {
+                stopped = Err(Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                });
+                break;
+            }
+        }
+    }
+    if published.is_empty() {
+        return (published, stopped);
+    }
+    if let Err(source) = sync_store(store_dir) {
+        // No later sync reports this failure again.
+        unsynced.clear();
+        return (Vec::new(), Err(store_error(source)));
+    }
+    let verified = published
+        .iter()
+        .try_for_each(|object| report_verified(object, Some(lock), check));
+    // Also covers what was reported before a failure.
+    let reported = check(InstallEvent::Reported).map_err(store_error);
+    match verified.and(reported) {
+        Ok(()) => (published, stopped),
+        // An object that is not reported is not verified either. This matters
+        // more than why the batch stopped.
+        Err(error) => (Vec::new(), Err(error)),
+    }
+}
+
+/// Sync the store directory and report the objects that waited for that.
+///
+/// Each object's contents were synced before its rename, so syncing the
+/// directory, which holds every rename, covers them all. With nothing left
+/// to write back it costs next to nothing.
+fn settle_unsynced<E: From<Error>>(
+    unsynced: &mut Vec<&Object>,
+    store_dir: &File,
+    ctx: &InstallContext<'_>,
+    check: &mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
+) -> Result<(), E> {
+    let waiting = std::mem::take(unsynced);
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    sync_store(store_dir).map_err(|source| Error::Store {
+        path: ctx.store.display().to_string(),
+        source,
+    })?;
+    waiting
+        .into_iter()
+        .try_for_each(|object| report_verified(object, None, check))
 }
 
 struct PlannedObject<'a> {
@@ -1238,7 +1437,8 @@ struct CommitState<'a, 'b, 'c> {
     trusted: &'b mut VerifiedObjects,
     unsynced: &'b mut Vec<&'a Object>,
     verified: &'b mut HashSet<&'a str>,
-    staged_batch: &'b mut Vec<(&'a Object, PathBuf, nar::Links<'a>, Staged)>,
+    staged_batch: &'b mut Vec<StagedObject<'a, 'a>>,
+    share: &'b StagingShare<'b>,
     check: &'c mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
 }
 
@@ -1255,14 +1455,25 @@ impl<'a> CommitState<'a, '_, '_> {
         )
     }
 
+    /// Publish the batch if `item` is installed already and links into an
+    /// object still in it: a reused object is verified against its published
+    /// dependencies, and never reported before them.
+    fn settle_dependencies<E: From<Error>>(&mut self, item: &PlannedObject<'a>) -> Result<(), E> {
+        let staged = self.staged_batch.iter().any(|(object, ..)| {
+            let name = &object.store_path[PREFIX.len()..];
+            item.links.dependencies.contains(name)
+        });
+        if staged && item.path.symlink_metadata().is_ok() {
+            self.flush_batch()?;
+        }
+        Ok(())
+    }
+
     fn finish_reused<E: From<Error>>(
         &mut self,
         object: &'a Object,
         publication: Publication,
     ) -> Result<(), E> {
-        // Publish earlier staged dependencies before finishing a reused
-        // dependent, preserving postorder durability.
-        self.flush_batch()?;
         finish_one(
             object,
             self.ctx,
@@ -1283,7 +1494,7 @@ impl<'a> CommitState<'a, '_, '_> {
         if self.ctx.batched {
             self.staged_batch
                 .push((object, item.path.clone(), item.links.clone(), staged));
-            if self.staged_batch.len() >= STAGE_BATCH {
+            if self.staged_batch.len() >= self.share.batch() {
                 self.flush_batch()?;
             }
             return Ok(());
@@ -1293,14 +1504,15 @@ impl<'a> CommitState<'a, '_, '_> {
             source,
         };
         flush_device(self.store_dir, false).map_err(local)?;
+        let shared = shared(self.ctx, object).map_err(local)?;
         let publication = publish_staged(
             staged,
             &item.path,
             &item.links,
             (object.nar_size, object.nar_hash.as_str()),
-            false,
+            shared,
             (self.store_dir, true),
-            || (self.check)(InstallEvent::Publishing(object)),
+            || (self.check)(InstallEvent::Publishing(&[object])),
         )
         .map_err(local)?;
         finish_one(
@@ -1352,7 +1564,9 @@ fn commit_item_sequential<'a, R: Read, E: From<Error>>(
         path: object.store_path.clone(),
         source,
     };
-    match check_existing(object, &item.path, &item.links, false).map_err(local)? {
+    commit.settle_dependencies(item)?;
+    let shared = shared(commit.ctx, object).map_err(local)?;
+    match check_existing(object, &item.path, &item.links, shared).map_err(local)? {
         Some(publication) => {
             commit.finish_reused(object, publication)?;
         }
@@ -1373,21 +1587,92 @@ fn commit_item_sequential<'a, R: Read, E: From<Error>>(
     Ok(())
 }
 
-/// How many objects staging may run ahead of the commits.
-///
-/// A batched commit stops for the flush of [STAGE_BATCH] objects, which is
-/// bound by the disk, so let the workers stage the next batch meanwhile. At
-/// most two batches, and an object per worker, then hold a stage and its
-/// lock descriptor. A process that may open few files, by its soft limit
-/// `descriptors`, goes without the second batch rather than run out.
-fn stage_ahead(workers: usize, batched: bool, descriptors: Option<u64>) -> usize {
-    // The usual soft limit on Linux.
-    const ROOM: u64 = 1024;
-    let next_batch = batched && descriptors.is_none_or(|limit| limit >= ROOM);
-    workers + if next_batch { STAGE_BATCH } else { 0 }
+/// Concurrent installs running in this process.
+static STAGING: AtomicUsize = AtomicUsize::new(0);
+
+/// One concurrent install's part of the stages this process may keep, each
+/// with a lock descriptor. It shrinks while other installs run.
+struct StagingShare<'a> {
+    installs: &'a AtomicUsize,
+    /// The process's soft limit of open files.
+    descriptors: Option<u64>,
 }
 
-fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
+impl<'a> StagingShare<'a> {
+    fn new(installs: &'a AtomicUsize) -> Self {
+        installs.fetch_add(1, Ordering::Relaxed);
+        Self {
+            installs,
+            descriptors: rustix::process::getrlimit(rustix::process::Resource::Nofile).current,
+        }
+    }
+
+    /// How many staged objects to publish with one flush.
+    ///
+    /// A batched commit stops for that flush, which is bound by the disk, so
+    /// the workers stage as many again meanwhile. At most two batches, and an
+    /// object per worker, then hold a stage.
+    fn batch(&self) -> usize {
+        #[cfg(test)]
+        if let Some(batch) = tests::BATCH_SIZE.with(|size| size.get()) {
+            return batch;
+        }
+        stage_batch(self.installs.load(Ordering::Relaxed), self.descriptors)
+    }
+}
+
+impl Drop for StagingShare<'_> {
+    fn drop(&mut self) {
+        self.installs.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The batch size at which `installs` together keep the stages of their two
+/// batches within a quarter of the open files the process may have.
+fn stage_batch(installs: usize, descriptors: Option<u64>) -> usize {
+    let room = descriptors.map_or(u64::MAX, |limit| limit / 4);
+    let share = room / (2 * installs.max(1) as u64);
+    share.clamp(1, STAGE_BATCH as u64) as usize
+}
+
+/// Install `plan` in order, downloading and staging the objects at
+/// `fetch_indices` on up to `max_in_flight` workers.
+///
+/// Every object before the one that fails is still published, as a
+/// sequential install does, so a retry need not download it again.
+fn install_plan_concurrent<'a, R: Read, E: From<Error>>(
+    plan: &[PlannedObject<'a>],
+    fetch_indices: &[usize],
+    caches: &[SharedCacheSource<'_, R>],
+    max_in_flight: usize,
+    transfer_budget: &TransferBudget,
+    task: &Task,
+    commit: &mut CommitState<'a, '_, '_>,
+) -> Result<(), E> {
+    let result = run_plan_concurrent(
+        plan,
+        fetch_indices,
+        caches,
+        max_in_flight,
+        transfer_budget,
+        task,
+        commit,
+    );
+    if result.is_err() {
+        // What is left holds only verified objects that precede the failed
+        // one. Its failure is the one to report.
+        let _ = commit.flush_batch::<E>();
+        let _ = settle_unsynced::<E>(
+            commit.unsynced,
+            commit.store_dir,
+            commit.ctx,
+            &mut *commit.check,
+        );
+    }
+    result
+}
+
+fn run_plan_concurrent<'a, R: Read, E: From<Error>>(
     plan: &[PlannedObject<'a>],
     fetch_indices: &[usize],
     caches: &[SharedCacheSource<'_, R>],
@@ -1407,8 +1692,9 @@ fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
 
     let fetch_len = fetch_indices.len();
     let batched = commit.ctx.batched;
-    let descriptors = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-    let ahead = stage_ahead(workers, batched, descriptors);
+    let share = commit.share;
+    // How many objects staging may run ahead of the commits.
+    let ahead = || workers + if batched { share.batch() } else { 0 };
     let window = Mutex::new(StageWindow {
         next: 0,
         commit: 0,
@@ -1425,6 +1711,7 @@ fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
             let window = &window;
             let cvar = &cvar;
             let progress = progress.as_ref();
+            let ahead = &ahead;
             let work = move || {
                 jdix_core::progress::enter(progress, || {
                     let mut stop_guard = StopStageOnPanic {
@@ -1443,7 +1730,7 @@ fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
                                     stop_guard.armed = false;
                                     return;
                                 }
-                                if guard.next < guard.commit + ahead {
+                                if guard.next < guard.commit + ahead() {
                                     let pos = guard.next;
                                     guard.next += 1;
                                     break pos;
@@ -1569,11 +1856,7 @@ fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
         early
     });
 
-    if let Some(result) = early_result {
-        commit.staged_batch.clear();
-        return result;
-    }
-    Ok(())
+    early_result.unwrap_or(Ok(()))
 }
 
 struct InstallContext<'a> {
@@ -1682,6 +1965,8 @@ struct Staged {
     /// A verbatim object's fingerprint, taken before its full hash, so that
     /// its first reuse need not hash it again.
     fingerprint: Option<fingerprint::Staged>,
+    /// Links into dependencies that [rename_staged] has yet to check.
+    deferred: BTreeSet<String>,
 }
 
 fn restore_writable(directories: &[PathBuf]) -> io::Result<()> {
@@ -1768,6 +2053,8 @@ fn check_existing(
     }
 }
 
+/// Fetch and stage an object whose dependencies may not be published yet.
+/// Its links into them are checked when it is.
 fn stage_one<R: Read>(
     object: &Object,
     basename: &str,
@@ -1778,7 +2065,15 @@ fn stage_one<R: Read>(
 ) -> io::Result<Staged> {
     let open = || open_verified(object, links.store, fetch, budget);
     let expected = (object.nar_size, object.nar_hash.as_str());
-    stage_archive(links, basename, expected, batched, open)
+    let deferred = Mutex::new(BTreeSet::new());
+    let links = nar::Links {
+        // Nothing checks or follows a verbatim link.
+        deferred: (!links.verbatim).then_some(&deferred),
+        ..links.clone()
+    };
+    let mut staged = stage_archive(&links, basename, expected, batched, open)?;
+    staged.deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
+    Ok(staged)
 }
 
 /// Extract, seal and verify an object for the store name `basename`.
@@ -1799,6 +2094,7 @@ fn stage_archive<R: Read>(
         stage,
         tree,
         fingerprint: None,
+        deferred: BTreeSet::new(),
     };
     for dir in &staged.directories.0 {
         // Extraction records directories in postorder. Seal them after the
@@ -1835,7 +2131,38 @@ fn verify_staged(
     verify_existing(&staged.tree, links, nar_size, nar_hash, false)
 }
 
-/// Rename a verified tree to its final path. The caller has flushed it.
+/// Rename a verified tree to its final path, or return false if another
+/// installer published one there first. The caller has flushed the tree and
+/// holds any publication lock.
+fn rename_staged(staged: &mut Staged, path: &Path, links: &nar::Links) -> io::Result<bool> {
+    let renamed = links.check_deferred(&staged.deferred).and_then(|()| {
+        match jdix_core::sealed::rename_path_noreplace(&staged.tree, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    });
+    if !matches!(renamed, Ok(true)) {
+        restore_writable(&staged.directories.0)?;
+        staged.directories.0.clear();
+        return renamed;
+    }
+    staged.directories.0.clear();
+    if staged.tree == staged.stage.dir.path() {
+        staged.stage.dir.disable_cleanup(true);
+    }
+    if let Some(fp) = staged.fingerprint.take() {
+        fingerprint::record_published(fp, path);
+    }
+    #[cfg(test)]
+    if let Some(name) = path.file_name() {
+        let entry = format!("rename {}", name.display());
+        tests::SYNC_LOG.with(|log| log.borrow_mut().push(entry));
+    }
+    Ok(true)
+}
+
+/// Publish a verified tree at its final path. The caller has flushed it.
 fn publish_staged(
     mut staged: Staged,
     path: &Path,
@@ -1849,32 +2176,15 @@ fn publish_staged(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
-    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
-    let mut publication = None;
-    let published = (|| {
-        publication = crate::gc::lock_publication(links.store, basename)?;
-        admit()?;
-        jdix_core::sealed::rename_path_noreplace(&staged.tree, path)
-    })();
-    if let Err(error) = published {
+    let publication = crate::gc::lock_publication(links.store, basename)?;
+    admit()?;
+    if !rename_staged(&mut staged, path, links)? {
         drop(publication);
-        restore_writable(&staged.directories.0)?;
-        staged.directories.0.clear();
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            // A concurrent installer won publication. Verify its tree too.
-            return verify(path).map(|()| Publication::Reused);
-        }
-        return Err(error);
+        drop(staged);
+        // A concurrent installer won publication. Verify its tree too.
+        return verify_existing(path, links, nar_size, nar_hash, shared)
+            .map(|()| Publication::Reused);
     }
-    staged.directories.0.clear();
-    if staged.tree == staged.stage.dir.path() {
-        let _ = staged.stage.dir.keep();
-    }
-    if let Some(fp) = staged.fingerprint.take() {
-        fingerprint::record_published(fp, path);
-    }
-    #[cfg(test)]
-    tests::SYNC_LOG.with(|log| log.borrow_mut().push(format!("rename {basename}")));
     // A batched rename can be left to the caller's next sync. A registry
     // lock is held through the caller's report, so it cannot wait for the
     // next object's publication: sync the rename now.
@@ -2086,6 +2396,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
         verbatim: crate::system::is_system_store(store),
         check_root_reference: true,
         fingerprinted: false,
+        deferred: None,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)

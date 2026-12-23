@@ -398,6 +398,28 @@ impl RecordedPlan {
         )
     }
 
+    /// Like [Self::for_source], but fetches and verifies reachable narinfos
+    /// and downloads archives concurrently with up to
+    /// [jdix_store::DEFAULT_CONCURRENCY] in-flight requests.
+    pub fn for_source_concurrent<R: Read>(
+        root: &LocalFlake,
+        producer: &FlakeClosure,
+        client: &Client,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<Self, BuildError> {
+        Self::prepare_concurrent(
+            root,
+            producer,
+            Target::source(producer)?,
+            client,
+            dirs,
+            options,
+            fetch,
+        )
+    }
+
     fn reject_go_vendors(options: &PlanOptions<'_>) -> Result<(), BuildError> {
         #[cfg(target_os = "linux")]
         if !options.go_vendors.is_empty() {

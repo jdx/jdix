@@ -143,6 +143,7 @@ impl Registry {
         // even if another install has since left a missing proof. Only the
         // fully verified live snapshot below can authorize a new detach.
         Journal::recover_pending(store, &parent, &registry, client)?;
+        inventory::clear_pending(&registry)?;
 
         let roots = external_roots()?;
         // The callback runs host code. Never plan against different paths
