@@ -11,6 +11,7 @@ mod gpu;
 mod inputs;
 mod support;
 mod trust;
+mod untracked;
 
 use std::fs;
 use std::path::{Path, PathBuf};

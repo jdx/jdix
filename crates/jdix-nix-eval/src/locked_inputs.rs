@@ -145,6 +145,19 @@ impl Error {
     }
 }
 
+impl Error {
+    /// Whether a flake uses an input that its lock does not have, by its
+    /// `inputs` or only by the arguments of `outputs`. That is the error for a
+    /// flake that has inputs and no lock.
+    pub fn is_undeclared(&self) -> bool {
+        matches!(self, Self::AtNode { error, .. } if matches!(
+            **error,
+            Self::DeclarationMismatch(_)
+                | Self::Flake(crate::Error::Unsupported("implicit flake inputs"))
+        ))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

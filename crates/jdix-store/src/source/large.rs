@@ -86,6 +86,15 @@ impl<'a> LargeSource<'a> {
         }
     }
 
+    /// Note that a reader fails because this archive has no `path`, unlike a
+    /// reader that only asked whether it exists. This does nothing for an
+    /// untraced index.
+    pub fn record_missing(&self, path: &str) {
+        if let Some(trace) = self.1 {
+            trace.miss(path);
+        }
+    }
+
     /// Whether reads through this index are recorded.
     pub fn is_traced(&self) -> bool {
         self.1.is_some()

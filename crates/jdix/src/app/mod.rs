@@ -475,8 +475,8 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         Command::Flake(flake) => match flake.command {
             FlakeCommand::Metadata(cmd) => flake::metadata(&ctx, cmd),
             FlakeCommand::Show(cmd) => flake::show(&ctx, cmd),
-            FlakeCommand::Lock(cmd) => flake::lock(&ctx, cmd),
-            FlakeCommand::Update(cmd) => flake::update(&ctx, cmd),
+            FlakeCommand::Lock(cmd) => flake::lock(&ctx, cmd, flake::Untracked::Add),
+            FlakeCommand::Update(cmd) => flake::update(&ctx, cmd, flake::Untracked::Add),
             FlakeCommand::Prefetch(cmd) => flake::prefetch(&ctx, cmd),
         },
         Command::Store(store) => match store.command {

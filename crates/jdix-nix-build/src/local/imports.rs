@@ -123,7 +123,7 @@ impl LocalFlake {
             system,
             installable,
             Some(fetcher),
-            |root, fetcher| {
+            |root, _, fetcher| {
                 self.with_planner_at(root, inputs, system, installable, fetcher, |plan| {
                     resolve_outputs(installable, &[], plan, |producer| {
                         imported.set(true);
@@ -252,6 +252,7 @@ impl LocalFlake {
                     fetcher,
                     ..self.source_options()
                 },
+                |err| err,
             );
         }
         self.with_planner(inputs, system, installable, fetcher, |plan| {

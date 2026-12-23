@@ -99,6 +99,7 @@ case_ cfg-metadata-json /work/cfg 'nix flake metadata --json'
 # lock files
 case_ lock-new /work/fx 'nix flake lock'
 case_ lock-file /work/fx 'cat flake.lock'
+case_ lock-index /work/fx 'git status --short; git ls-files --stage flake.lock'
 step 'cd /work/fx && git add flake.lock && git commit -qm lock'
 case_ lock-noop /work/fx 'nix flake lock'
 case_ update /work/fx 'nix flake update'
