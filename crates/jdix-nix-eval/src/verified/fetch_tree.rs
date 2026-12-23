@@ -104,6 +104,11 @@ pub struct SourceOptions<'a> {
     pub profile: super::ClosureProfile,
     /// Caller-authenticated Git metadata for the local root.
     pub git: Option<&'a LocalGitRevision>,
+    /// The root is an archive, such as a GitHub tarball, or a plain directory
+    /// and not a Git tree. As in Nix, `inputs.self.submodules` and
+    /// `inputs.self.lfs` then have no effect and `self` has no `submodules`
+    /// attribute. The default requires a Git tree to satisfy both options.
+    pub archive: bool,
     /// Modification timestamp for a non-Git root (such as a fetched tarball).
     /// Ignored when `git` is set.
     pub last_modified: Option<u64>,
@@ -111,6 +116,9 @@ pub struct SourceOptions<'a> {
     pub fetch_trees: &'a [FetchTree<'a>],
     /// Directory outputs that may be read through exact derivation references.
     pub imports: &'a [super::ImportedOutput<'a>],
+    /// Realizes further outputs while evaluation waits, so that it can go on
+    /// from the read that needed them. `None` stops at the first such read.
+    pub realizer: Option<&'a dyn super::OutputRealizer<'a>>,
     /// Fetch requests the evaluated code locks itself, as pure Nix does:
     /// GitHub commits and HTTPS tarballs with a NAR hash. Only called when
     /// no verified tree matches and evaluation forces the call. `None`
@@ -126,7 +134,43 @@ pub struct SourceOptions<'a> {
     pub overridden_inputs: &'a [String],
 }
 
+/// The locked inputs of an evaluation that can go on without some of them.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct AvailableInputs<'a> {
+    /// One archive per lock label, as for [super::flake_closure].
+    pub sources: &'a BTreeMap<String, &'a LargeSource<'a>>,
+    /// Locked inputs without a verified archive: lock label to reason, such
+    /// as [crate::locked_inputs::fetch_available_pins] reports. Leave their
+    /// labels out of `sources`. Evaluation fails with
+    /// [crate::Error::UnavailableInput] once it needs one of them, which
+    /// `builtins.tryEval` cannot catch. Listing input names does not need
+    /// them. Declarations inside an unavailable flake cannot be compared with
+    /// the lock, so inputs locked below it are unavailable too, even when
+    /// another flake follows one of them. Their archives may be left out of
+    /// `sources`. One that is supplied must match its pin, but evaluation
+    /// cannot read it, not even by its store path.
+    pub unavailable: &'a BTreeMap<String, String>,
+}
+
+impl<'a> AvailableInputs<'a> {
+    pub fn new(
+        sources: &'a BTreeMap<String, &'a LargeSource<'a>>,
+        unavailable: &'a BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            sources,
+            unavailable,
+        }
+    }
+}
+
 impl SourceOptions<'_> {
+    /// How many more sources one evaluation can hold.
+    pub(super) fn sources_left(&self, graph: &Graph) -> usize {
+        MAX_NODES.saturating_sub(self.fetch_trees.len() + self.imports.len() + graph.nodes.len())
+    }
+
     pub(super) fn check(&self, graph: &Graph) -> Result<()> {
         if self.fetch_trees.is_empty() && self.imports.is_empty() {
             return Ok(());

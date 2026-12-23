@@ -16,7 +16,7 @@ use super::go_proxy::PublicGoProxy;
 use super::npm_deps::Attributes;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
-    source_root, stdenv_script,
+    stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -24,6 +24,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod budget;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod embed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -38,6 +40,8 @@ mod tests;
 mod tree;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod vendor;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod walk;
 
 const HOOK: &str = "buildGoModule";
 
@@ -109,7 +113,9 @@ pub(super) fn recipe(
                 urls: Vec::new(),
                 mirrors: None,
                 kind: Kind::GoModules(Box::new(parse(&attrs, method, inputs, input_outputs)?)),
-                fallback: false,
+                // What is refused, such as a module without an approval, is only
+                // known once the source is read, and then no sibling is asked.
+                fallback: true,
             })
         })
 }
@@ -166,8 +172,16 @@ fn parse(
     let src = attrs.get("src")?;
     let src = source_input(&src, inputs, input_outputs)
         .ok_or_else(|| format!("{HOOK} requires src among the inputs"))?;
-    let root = attrs.get("sourceRoot")?;
-    let source_root = source_root(&root, &src).ok_or_else(|| unsupported("sourceRoot"))?;
+    let source_root = attrs.get("sourceRoot")?;
+    let source_root = if source_root.is_empty() {
+        ""
+    } else {
+        // stdenv unpacks to the store name without its hash.
+        let (_, name) = src.name.split_once('-').unwrap_or_default();
+        let rest = source_root.strip_prefix(name);
+        rest.filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .ok_or_else(|| unsupported("sourceRoot"))?
+    };
     let mut dir = Vec::new();
     for part in source_root.split('/').chain(mod_root.split('/')) {
         match part {
@@ -222,9 +236,23 @@ fn go_version(tools: &str) -> Option<u32> {
 enum Stop {
     /// Go would fail too, or it is not supported here.
     Reason(String),
+    /// The source or a module goes over a limit.
+    Limit(String),
     /// The host does not let the proxy know of this module.
     Unapproved(String),
     Error(BuildError),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Stop {
+    /// Put `place` in front of the reason.
+    fn in_file(self, place: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Reason(reason) => Self::Reason(format!("{place} {reason}")),
+            Self::Limit(reason) => Self::Limit(format!("{place} {reason}")),
+            other => other,
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -268,6 +296,7 @@ pub(super) fn realize(
     }
     vendor::vendor(modules, &src.path, out_path, policy, upstream).map_err(|stop| match stop {
         Stop::Reason(reason) => context.failed(format!("{HOOK}: {reason}")),
+        Stop::Limit(reason) => context.unsupported(&reason),
         Stop::Unapproved(module) => context.unsupported(&format!(
             "requires host approval to get {module} from the public Go proxy"
         )),

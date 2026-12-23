@@ -1,16 +1,20 @@
 use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, declared_out, is_fixed};
-use super::store::nix32;
-use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
+use super::store::{Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::{Derivation, STORE};
-use crate::output::{nar_digest, nar_size};
+use crate::output::nar_size;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
-use jdix_core::progress::Task;
+use limits::Limits;
+use schedule::Receipt;
 use serde::Deserialize;
-use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+mod limits;
+mod schedule;
+
+pub use limits::MaxJobs;
 
 /// The progress label of a graph walk that may build.
 const BUILDING: &str = "building derivations";
@@ -21,17 +25,12 @@ const BUILDING: &str = "building derivations";
 /// trees as well as the recipe.
 #[derive(Debug, Default)]
 pub struct BuildCache {
-    /// The NAR hash of every output, by output name.
-    nar_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    receipts: BTreeMap<PathBuf, Receipt>,
     fixed: BTreeMap<PathBuf, (LocalObject, FixedSource)>,
     // A fresh recorded execution needs the raw hash of every builder output,
     // including copies superseded by signed objects in the final report.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) recording: Option<Vec<crate::LocalBuild>>,
-    // The records of each recorded build, so a later recorded execution
-    // that reuses the directory can list it in its own receipt.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    records: BTreeMap<PathBuf, Vec<crate::LocalBuild>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -84,6 +83,7 @@ pub struct BuildGraph {
     leaves: BTreeMap<Input, String>,
     sandbox_paths: BTreeMap<String, String>,
     cores: Option<u32>,
+    max_jobs: Option<MaxJobs>,
     pinned_outputs: BTreeMap<String, String>,
     nodes: Vec<Node>,
 }
@@ -585,6 +585,7 @@ impl BuildGraph {
             leaves: leaves.clone(),
             sandbox_paths: inputs.sandbox_paths.clone(),
             cores: inputs.cores,
+            max_jobs: None,
             pinned_outputs: BTreeMap::new(),
             nodes,
         })
@@ -610,6 +611,16 @@ impl BuildGraph {
         self
     }
 
+    /// Build at most this many derivations at the same time. Without it, the
+    /// number follows from the available CPUs and [StoreInputs::cores], so
+    /// that together the builds use no more than every CPU. Neither setting
+    /// changes a recipe ID, a build directory or a receipt.
+    #[must_use]
+    pub fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
+        self.max_jobs = Some(max_jobs);
+        self
+    }
+
     /// Each local .drv key appears once, with the requested root last.
     /// Fixed-output derivations with the same output path, such as one file
     /// from different URLs, are realized once under a single key.
@@ -617,19 +628,23 @@ impl BuildGraph {
         self.nodes.iter().map(|node| node.name.as_str())
     }
 
-    /// Run trusted builders sequentially, as [StorePlan::execute_trusted]
-    /// does. Keep the build
+    /// Run trusted builders as [StorePlan::execute_trusted] does, each once
+    /// everything it depends on is built, and as many at the same time as
+    /// [Self::with_max_jobs] allows. Keep the build
     /// directory and all input objects immutable and exclusively held
     /// throughout. Revalidate cached outputs before any consumer sees them. A
-    /// failed node stops execution and successful dependencies remain available
-    /// for retry. Returns every output of the root by name, except outputs
+    /// failed node stops execution: no other build starts, those already
+    /// running finish, and every successful one remains available
+    /// for retry. What is returned and recorded never depends on which build
+    /// finished first. If several fail, the error is that of the first in
+    /// [Self::order]. Returns every output of the root by name, except outputs
     /// bound as already valid.
     ///
     /// A graph with a fixed-output node needs network access: use
     /// [Self::execute_trusted_with_fetcher]. Here, a fixed output without a
     /// receipt in `cache` fails with [BuildError::Unsupported].
     pub fn execute_trusted(&self, cache: &mut BuildCache) -> Result<StoreOutputs, BuildError> {
-        self.run(cache, None, StorePlan::execute_built)
+        Ok(root(self.execute(cache, None, StorePlan::execute_built)?))
     }
 
     /// Like [Self::execute_trusted], realizing fixed-output nodes through
@@ -637,13 +652,16 @@ impl BuildGraph {
     /// access. Each fixed output is installed from the binary cache if it has
     /// one, or else downloaded by a supported fetcher and checked against the
     /// pinned hash. An unsupported fetcher fails with
-    /// [BuildError::Unsupported] naming the derivation.
+    /// [BuildError::Unsupported] naming the derivation. The transports of
+    /// `fetcher` are only called on this thread, one at a time, while other
+    /// threads build.
     pub fn execute_trusted_with_fetcher(
         &self,
         cache: &mut BuildCache,
         fetcher: &mut Fetcher<'_>,
     ) -> Result<StoreOutputs, BuildError> {
-        self.run(cache, Some(fetcher), StorePlan::execute_built)
+        let outputs = self.execute(cache, Some(fetcher), StorePlan::execute_built)?;
+        Ok(root(outputs))
     }
 
     /// Like [Self::execute_trusted_with_fetcher], but return every node's
@@ -654,7 +672,7 @@ impl BuildGraph {
         cache: &mut BuildCache,
         fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
-        let outputs = self.run_each(BUILDING, cache, fetcher, true, StorePlan::execute_built)?;
+        let outputs = self.execute(cache, fetcher, StorePlan::execute_built)?;
         Ok(self
             .order()
             .zip(outputs)
@@ -664,7 +682,10 @@ impl BuildGraph {
 
     /// Like [Self::execute_each_trusted], running each builder on the host
     /// without a sandbox, straight into the system store: see
-    /// [crate::ClosurePlan::without_sandbox].
+    /// [crate::ClosurePlan::without_sandbox]. These builds run one at a
+    /// time. Each claims the store paths of its inputs for itself, so two
+    /// that share an input would refuse each other, and finds what its
+    /// builder left behind among all of this process's descendants.
     #[cfg(target_os = "linux")]
     pub(crate) fn execute_each_unsandboxed(
         &self,
@@ -771,164 +792,14 @@ impl BuildGraph {
         let outputs = outputs.into_iter().map(|(outputs, _)| outputs).collect();
         Ok((outputs, effective))
     }
+}
 
-    fn run(
-        &self,
-        cache: &mut BuildCache,
-        fetcher: Option<&mut Fetcher<'_>>,
-        execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
-    ) -> Result<StoreOutputs, BuildError> {
-        let mut outputs = self.run_each(BUILDING, cache, fetcher, true, execute)?;
-        Ok(outputs
-            .pop()
-            .expect("a validated graph always contains its root")
-            .0)
-    }
-
-    fn run_each(
-        &self,
-        label: &str,
-        cache: &mut BuildCache,
-        mut fetcher: Option<&mut Fetcher<'_>>,
-        sandboxed: bool,
-        mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
-    ) -> Result<Vec<(StoreOutputs, Option<FixedSource>)>, BuildError> {
-        if sandboxed
-            && !self.sandbox_paths.contains_key("/bin/sh")
-            && self
-                .nodes
-                .iter()
-                .any(|node| matches!(&node.recipe, Recipe::Build(drv) if drv.builder == "/bin/sh"))
-        {
-            return Err(Unsupported(
-                "builder /bin/sh requires sandbox /bin/sh".into(),
-            ));
-        }
-        let mut pool = self.pool.clone();
-        let mut built = BTreeMap::new();
-        let mut results = Vec::with_capacity(self.nodes.len());
-        let task = Task::counted(label, self.nodes.len() as u64);
-        for (index, node) in self.nodes.iter().enumerate() {
-            task.message(format!("{STORE}{}", node.name));
-            let bindings = node
-                .edges
-                .iter()
-                .map(|key| {
-                    let path = self.leaves.get(key).unwrap_or_else(|| &built[key]);
-                    (key.clone(), path.clone())
-                })
-                .collect::<BTreeMap<_, _>>();
-            let (outputs, source) = match &node.recipe {
-                Recipe::Fixed(fixed) => {
-                    // The pool may hold an object staged for another node, which
-                    // is not this one's input.
-                    let inputs = pool.only(bindings.values())?;
-                    let (output, source) = fixed.realize(
-                        &self.builds,
-                        &inputs,
-                        fetcher.as_deref_mut(),
-                        &mut cache.fixed,
-                    )?;
-                    (BTreeMap::from([("out".to_owned(), output)]), Some(source))
-                }
-                Recipe::Build(drv) => {
-                    let context = Context {
-                        builds: &self.builds,
-                        pool: &pool,
-                        sandbox_paths: &self.sandbox_paths,
-                        sandboxed,
-                        cores: self.cores,
-                    };
-                    // Only this recipe and its own closure affect its key, never
-                    // unrelated siblings or the input document's map ordering.
-                    let identity = serde_json::to_vec(&("graph-v2", &node.name, drv))?;
-                    let mut plan = StorePlan::prepare(drv, &identity, &context, &bindings)?;
-                    plan.keep(node.kept.clone(), &pool)?;
-                    let outputs = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
-                        let outputs = Self::reuse(&plan, expected)?;
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        if let Some(records) = &mut cache.recording {
-                            // A receipt must list every build of its graph.
-                            let earlier = cache.records.get(&plan.directory).ok_or_else(|| {
-                                Invalid(
-                                    "cannot record a build reused from an unrecorded run".into(),
-                                )
-                            })?;
-                            records.extend(earlier.iter().cloned());
-                        }
-                        outputs
-                    } else {
-                        let directory = plan.directory.clone();
-                        let result = execute(plan)?;
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        if let Some(records) = &mut cache.recording {
-                            // keep() always leaves at least one effective output.
-                            let (_, first) = result
-                                .outputs
-                                .first_key_value()
-                                .ok_or_else(|| Invalid("no local outputs".into()))?;
-                            let these: Vec<_> = result
-                                .nar_hashes
-                                .iter()
-                                .map(|(output, hash)| crate::LocalBuild {
-                                    drv: format!("{STORE}{}", node.name),
-                                    output: output.clone(),
-                                    store_path: format!("{STORE}{}", drv.outputs[output].path),
-                                    recipe_id: first.recipe_id.clone(),
-                                    nar_hash: hash.clone(),
-                                })
-                                .collect();
-                            records.extend(these.iter().cloned());
-                            cache.records.insert(directory.clone(), these);
-                        }
-                        cache.nar_hashes.insert(directory, result.nar_hashes);
-                        result.outputs
-                    };
-                    (outputs, None)
-                }
-            };
-            for output in outputs.values() {
-                for object in std::iter::once(&output.object).chain(&output.runtime_closure) {
-                    if let Some(expected) = self.pinned_outputs.get(&object.store_path)
-                        && &object.nar_hash != expected
-                    {
-                        return Err(Invalid(format!(
-                            "realized object {} has NAR hash {}, expected {expected} from evaluation",
-                            object.store_path, object.nar_hash
-                        )));
-                    }
-                }
-            }
-            if index + 1 < self.nodes.len() {
-                for (name, output) in &outputs {
-                    pool.insert(output.object.clone())?;
-                    for key in node.aliases.iter().chain([&node.name]) {
-                        built.insert(edge(key, name), output.object.store_path.clone());
-                    }
-                }
-            }
-            results.push((outputs, source));
-            task.advance(1);
-        }
-        task.finish();
-        Ok(results)
-    }
-
-    /// Audit a receipt's outputs again. Each must still have its NAR hash.
-    /// An output that is missing or changed is named as such. Any other
-    /// failure of the audit keeps its own error.
-    fn reuse(
-        plan: &StorePlan,
-        expected: &BTreeMap<String, String>,
-    ) -> Result<StoreOutputs, BuildError> {
-        for (name, path) in plan.output_paths() {
-            let hash = nar_digest::<Sha256>(&path).map(|digest| nix32(&digest.into()));
-            if hash.ok().as_ref() != expected.get(&name) {
-                return Err(BuildError::Output(path));
-            }
-        }
-        Ok(plan.audit()?.outputs)
-    }
+/// The outputs of the last node, the requested root.
+fn root(mut outputs: Vec<(StoreOutputs, Option<FixedSource>)>) -> StoreOutputs {
+    outputs
+        .pop()
+        .expect("a validated graph always contains its root")
+        .0
 }
 
 #[cfg(all(test, target_os = "linux"))]

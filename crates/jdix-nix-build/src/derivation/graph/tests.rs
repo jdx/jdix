@@ -1,9 +1,23 @@
 use super::*;
 use crate::LocalObject;
-use crate::derivation::store::{nix32, placeholder};
+use crate::derivation::store::{Built, Context, nix32, placeholder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+impl BuildGraph {
+    /// Run the graph one node at a time with a simulated builder, and
+    /// return the root's outputs.
+    fn run(
+        &self,
+        cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
+        execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
+    ) -> Result<StoreOutputs, BuildError> {
+        self.run_each("test", cache, fetcher, true, execute)
+            .map(root)
+    }
+}
 
 const GRAPH: &[u8] = include_bytes!("../../../tests/fixtures/graph.json");
 const ROOT: &str = "44444444444444444444444444444444-root.drv";
@@ -446,8 +460,10 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     let graph = plan(&document());
     let mut broken = document();
     broken["derivations"][LEFT]["args"][2] = json!("exit 7");
+    // One job, so that the other side never starts.
+    let one = MaxJobs::Limit(std::num::NonZeroU32::MIN);
     assert!(matches!(
-        plan(&broken).execute_trusted(&mut cache),
+        plan(&broken).with_max_jobs(one).execute_trusted(&mut cache),
         Err(BuildError::Failed(status)) if status.code() == Some(7)
     ));
     // Only the successfully built seed remains.
@@ -493,7 +509,112 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     ));
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn isolated_builds_overlap_and_keep_their_logs_apart() {
+    use jdix_core::progress::{Event, Recorder};
+
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), &shell);
+    std::os::unix::fs::symlink("sh", inputs.objects[0].path.join("bin/sleep")).unwrap();
+    let mut doc = document();
+    for side in [LEFT, RIGHT] {
+        let script = &mut doc["derivations"][side]["args"][2];
+        *script = json!(format!(
+            "echo {side} begins; {TOOL}/bin/sleep 2; echo {side} ends; {}",
+            script.as_str().unwrap()
+        ));
+    }
+    let graph = BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), ROOT, &builds, &inputs)
+        .unwrap()
+        .with_max_jobs(MaxJobs::Limit(std::num::NonZeroU32::new(2).unwrap()));
+    let (built, events) = Recorder::record(|| graph.execute_trusted(&mut BuildCache::default()));
+    let output = &built.unwrap()["out"].object.path;
+    assert_eq!(fs::read_to_string(output).unwrap(), "42\n");
+    let lines: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { id, line } => Some((*id, line.as_str())),
+            _ => None,
+        })
+        .collect();
+    let line = |text: String| lines.iter().position(|(_, line)| *line == text).unwrap();
+    for (side, other) in [(LEFT, RIGHT), (RIGHT, LEFT)] {
+        let (begins, ends) = (line(format!("{side} begins")), line(format!("{side} ends")));
+        assert!(begins < line(format!("{other} ends")), "{lines:?}");
+        // Each builder's lines belong to its own task.
+        assert_eq!(lines[begins].0, lines[ends].0);
+        assert_ne!(lines[begins].0, lines[line(format!("{other} begins"))].0);
+    }
+}
+
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
+/// Nix finds references by hash part alone. An input's hash under another name
+/// keeps that input in the closure, although the path itself names no object.
+/// The sandbox test in tests/store.rs runs a builder that does the same.
+#[test]
+fn an_input_hash_under_another_name_references_the_input() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, mut inputs) = fixture(&root, b"never executed");
+    let tool = &mut inputs.objects[0];
+    crate::output::canonicalize(&tool.path, 0).unwrap();
+    tool.nar_hash = nix32(
+        &crate::output::nar_digest::<Sha256>(&tool.path)
+            .unwrap()
+            .into(),
+    );
+    let renamed = format!("{}-other", &TOOL[..43]);
+    let doc = serde_json::to_vec(&document()).unwrap();
+    let output = BuildGraph::from_json(&doc, ROOT, &builds, &inputs)
+        .unwrap()
+        .run(&mut BuildCache::default(), None, |plan| {
+            fs::create_dir(&plan.directory)?;
+            let path = plan.output_paths()["out"].clone();
+            fs::write(&path, format!("{renamed}\n"))?;
+            crate::output::canonicalize(&path, 0)?;
+            plan.audit()
+        })
+        .unwrap()["out"]
+        .clone();
+    assert_eq!(output.object.references, BTreeSet::from([TOOL.to_owned()]));
+    assert_eq!(output.dangling, BTreeSet::from([renamed.clone()]));
+    let closure: Vec<_> = output
+        .runtime_closure
+        .iter()
+        .map(|o| o.store_path.as_str())
+        .collect();
+    assert_eq!(closure, [output.object.store_path.as_str(), TOOL]);
+
+    // The relocated directories are read-only, so the temporary directory
+    // cannot remove them, also when an assertion fails.
+    struct Prefix(PathBuf);
+    impl Drop for Prefix {
+        fn drop(&mut self) {
+            let _ = jdix_relocate::remove_tree(&self.0);
+        }
+    }
+    let prefix = Prefix(root.join("p"));
+    fs::create_dir(&prefix.0).unwrap();
+    fs::set_permissions(&prefix.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = output.relocate(&prefix.0, &prefix.0).unwrap();
+    assert_eq!(report.dangling, BTreeSet::from([renamed.clone()]));
+    let text = fs::read_to_string(&report.objects[0].path).unwrap();
+    let missing = Path::new(text.trim_end());
+    assert_eq!(missing.as_os_str().len(), renamed.len());
+    assert!(missing.starts_with(&prefix.0) && missing.symlink_metadata().is_err());
+    // The name says that the reference dangles.
+    let name = missing.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with('_'), "{name}");
+}
+
 // Only the opt-in sandbox test above launches a builder.
 #[test]
 fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
@@ -702,3 +823,4 @@ fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
 
 mod attributes;
 mod multi;
+mod schedule;

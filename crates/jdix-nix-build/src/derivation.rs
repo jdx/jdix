@@ -33,7 +33,7 @@ pub(crate) use fixed::{
 pub use fixed::{Fetcher, PublicGoProxy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fixed::{GoProxyInput, GoProxyLimits};
-pub use graph::{BuildCache, BuildGraph};
+pub use graph::{BuildCache, BuildGraph, MaxJobs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
@@ -258,7 +258,6 @@ impl Derivation {
                 | "__propagatedImpureHostDeps"
                 | "disallowedReferences"
                 | "disallowedRequisites"
-                | "requiredSystemFeatures"
                     if value.is_empty() => {}
                 // As in Nix, a derivation's HOME replaces /homeless-shelter for
                 // its builder. The sandbox grants nothing for it. Development
@@ -266,6 +265,13 @@ impl Derivation {
                 // HOME=/homeless-shelter, and a build with relocated inputs
                 // sets its own.
                 "HOME" if purpose != Purpose::Build => {}
+                "requiredSystemFeatures" => {
+                    check_system_features(
+                        value
+                            .split([' ', '\t', '\n', '\r'])
+                            .filter(|feature| !feature.is_empty()),
+                    )?;
+                }
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -288,8 +294,7 @@ impl Derivation {
                 | "disallowedReferences"
                 | "disallowedRequisites"
                     if purpose != Purpose::Build => {}
-                "requiredSystemFeatures"
-                | references::ATTRIBUTE
+                references::ATTRIBUTE
                 | "allowedReferences"
                 | "allowedRequisites"
                 | "disallowedReferences"
@@ -407,6 +412,25 @@ impl Derivation {
         }
         Ok(out)
     }
+}
+
+/// The system features official Nix 2.36 grants by default on x86_64-linux,
+/// aarch64-linux and aarch64-darwin alike. They only choose a builder and ask
+/// nothing of the sandbox. Linux Nix also lists `uid-range`, and `kvm` where
+/// the device exists, but this sandbox provides neither.
+const SYSTEM_FEATURES: [&str; 3] = ["benchmark", "big-parallel", "nixos-test"];
+
+/// Refuse a derivation that requires any other feature, as Nix does when the
+/// machine lacks it.
+fn check_system_features<'a>(
+    required: impl IntoIterator<Item = &'a str>,
+) -> Result<(), BuildError> {
+    for feature in required {
+        if !SYSTEM_FEATURES.contains(&feature) {
+            return Err(Unsupported(format!("requiredSystemFeatures {feature:?}")));
+        }
+    }
+    Ok(())
 }
 
 /// An output name Nix accepts that cannot also name a variable the build

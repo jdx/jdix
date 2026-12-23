@@ -6,6 +6,8 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
+//! An `or` that directly follows a simple expression without an attribute
+//! path is an argument, the variable of that name: `f g or x` is `f (g or) x`.
 //! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings, paths and lists.
 //! `builtins.lessThan` is the curried form of `<`.
 //! Paths compare by the bytes of their absolute text, and never with strings.
@@ -21,7 +23,10 @@
 //! When planning a verified flake closure, `/. + text` can construct a
 //! lexical path from a plain absolute string of up to 512 bytes. This
 //! supports option validation with `dirOf`, `baseNameOf`, `isPath` and
-//! `toString`. The path cannot authorize imports, copies or reads.
+//! `toString`. The path cannot authorize imports, copies or reads. The
+//! exception is text that `toString` or `unsafeDiscardStringContext` returned
+//! for a verified source, or for a build output this evaluation has read.
+//! `/. + text` then names that source entry, and interpolation copies it.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -81,7 +86,11 @@
 //! empty string, or null when skipped throughout.
 //! The 1024-byte pattern limit counts each additional copy of an atom in
 //! a bounded repetition. Matching charges the shared work budget for the
-//! entire table before allocating it.
+//! record of its visits before allocating it, then for every attempt to visit
+//! a pattern step at a subject offset. Each pair is expanded at most once; a
+//! repeated attempt is charged and goes no further. Whatever the budget, the
+//! record takes at most 64 MiB, and a match holds at most 16,777,216 untried
+//! edges and capture positions at once.
 //!
 //! `builtins.hashString` and `__hashString` accept context-free algorithm
 //! names `md5`, `sha1`, `sha256` and `sha512` and a string. They return
@@ -120,6 +129,11 @@
 //! features. A lookup path such as `<nixpkgs>` parses, but no search path is
 //! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
 //! unsupported because Nix resolves them from files built into the evaluator.
+//! A lexical binding of `__sub`, `__mul`, `__div` or `__lessThan` replaces the
+//! operators it is behind, including unary minus and all four orderings, and
+//! `__findFile` replaces `<name>`. As in Nix, `with`, an importing file and
+//! builtins have no effect, and operands are passed unevaluated. Lookup
+//! paths under a binding of `__nixPath` alone are unsupported.
 //! `builtins.addErrorContext` preserves the primary error. Error traces
 //! are not rendered, so the context expression remains unevaluated.
 //! `builtins.trace` and `__trace` evaluate the message to its outer value and
@@ -261,6 +275,12 @@ pub enum Error {
         expected: &'static str,
     },
     Unsupported(&'static str),
+    /// Evaluation needs a locked flake input that was not fetched.
+    UnavailableInput {
+        /// The input's lock label.
+        input: String,
+        reason: String,
+    },
     Duplicate(String),
     Undefined(String),
     Missing(String),
@@ -336,6 +356,12 @@ impl fmt::Display for Error {
         match self {
             Self::Syntax { offset, expected } => write!(f, "expected {expected} at byte {offset}"),
             Self::Unsupported(feature) => write!(f, "unsupported Nix feature: {feature}"),
+            Self::UnavailableInput { input, reason } => {
+                write!(
+                    f,
+                    "flake input {input:?} is needed but unavailable: {reason}"
+                )
+            }
             Self::Duplicate(name) => write!(f, "duplicate binding {name:?}"),
             Self::Undefined(name) => write!(f, "undefined variable {name:?}"),
             Self::Missing(name) => write!(f, "missing attribute {name:?}"),
@@ -426,6 +452,27 @@ pub fn evaluate(source: &str) -> Result<Value> {
     eval::run(source, None, &[], None)
 }
 
+/// Evaluate only the `inputs` attribute of a `flake.nix` to plain data, for
+/// creating a lock. A flake without the attribute yields an empty set.
+///
+/// The whole file must parse, but the outputs function is never called. Path
+/// literals and lookup paths parse anywhere. The result is plain data, so a
+/// path as an input's value is an error, and so is an unresolved lookup path.
+/// Nothing is fetched or read from disk.
+///
+/// ```
+/// use jdix_nix_eval::{Value, evaluate_flake_inputs};
+/// let flake = "{ inputs = { }; outputs = { self }: import ./lib; }";
+/// assert_eq!(evaluate_flake_inputs(flake), Ok(Value::Attrs([].into())));
+/// let is_path = "{ inputs.a.flake = builtins.isPath ./sub; }";
+/// assert!(evaluate_flake_inputs(is_path).is_ok());
+/// assert!(evaluate_flake_inputs("{ inputs.a.url = ./sub; }").is_err());
+/// ```
+#[cfg(feature = "verified-sources")]
+pub fn evaluate_flake_inputs(source: &str) -> Result<Value> {
+    eval::flake_inputs(source)
+}
+
 /// An explicit target for pure expressions that probe the evaluator.
 /// Selecting a target does not provide all of that Nix version's features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +545,10 @@ impl CompatibilityTarget {
     /// no store hash. The string can have a context of plain paths, such as
     /// `"${dirOf (builtins.toFile "a" "")}/url"`, but not of derivation
     /// outputs. Strings for other store paths fail.
+    /// `builtins.scopedImport` takes the same archive paths as `import`, but not
+    /// `<nix/fetchurl.nix>`. Its set adds names over the globals for that file
+    /// alone, and each call evaluates the file again. Names such as `__sub` in the
+    /// set replace operators in the file, as a `let` around it would.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.
@@ -515,6 +566,9 @@ impl CompatibilityTarget {
     /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
     /// and one-based line and byte column. Expression-only bindings and fields
     /// without positions yield null. Internal derivation positions are unsupported.
+    /// The filename is plain text and cannot be opened here. In a flake
+    /// closure, the filename and strings that extend it or its `dirOf` can be
+    /// read within the source tree they name, like those from `toString ./x`.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
     ///

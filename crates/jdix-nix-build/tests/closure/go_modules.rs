@@ -196,6 +196,27 @@ fn plans_the_first_sibling_that_can_be_vendored() {
     }
 }
 
+/// Whether each module is approved is only known when it is too late for another
+/// choice, so also a sibling that reads a lockfile comes first.
+#[test]
+fn any_other_sibling_is_chosen_before_vendoring() {
+    let mut npm = modules(GO_SRC);
+    let env = npm["env"].as_object_mut().unwrap();
+    for key in ["configurePhase", "dontFixup", "installPhase", "modRoot"] {
+        env.remove(key);
+    }
+    env.insert("buildPhase".into(), json!(npm_deps::BUILD_PHASE));
+    env.insert("dontInstall".into(), json!("1"));
+    env.insert("nativeBuildInputs".into(), json!(npm_deps::NPM_TOOL));
+    let go = modules(GO_SRC);
+    for (first, second, chosen) in [(go.clone(), npm.clone(), SRC2_DRV), (npm, go, SRC_DRV)] {
+        let closure = siblings(first, second);
+        let dirs = Dirs::new();
+        let plan = plan(&dirs, &closure, &cache(LIB), &PublicGoProxy::default()).unwrap();
+        assert_eq!(plan.fetches(), [chosen]);
+    }
+}
+
 #[test]
 fn vendors_only_approved_modules_from_a_cached_source() {
     let mut closure = siblings(modules(GO_SRC), modules(GO_SRC));

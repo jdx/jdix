@@ -1,27 +1,35 @@
 //! The files that `composer install --optimize-autoloader` writes for its
 //! autoloader: `vendor/autoload.php` and `vendor/composer/autoload_*.php`.
 
+use super::super::beneath::{Beneath, Found};
 use super::super::composer_deps::Context;
-use super::classes::Syntax;
+use super::classes::{CLASS, Syntax};
 use super::platform::{self, Check};
 use super::templates::{self, fill};
-use super::{Links, LockError, Object, Value, export_string, natural_order};
+use super::{Budget, ITEM, Links, LockError, Object, Value, export_string, natural_order};
 use crate::BuildError;
 use LockError::Unsupported;
 use md5::{Digest, Md5};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, Read};
 use std::rc::Rc;
 
 /// Files and directories to visit in all scans together. The largest project
 /// known, with Drupal, has 32,470.
 const MAX_VISITED: usize = 2_000_000;
+/// The paths of all scans together. A few links back to a directory with many
+/// files make a long path for each of them each time.
+const MAX_PATHS: usize = 256 << 20;
 const MAX_FILE: u64 = 64 << 20;
-/// The names of all classes, and their lines in the class map.
+/// The names of all classes, and their lines in the class map, with [`CLASS`] for
+/// each of both. A whole project with Magento has 7.8 MB, and the largest package
+/// known, `google/apiclient-services`, 12.7 MB.
 const MAX_CLASSES: usize = 64 << 20;
-/// Comparisons with the patterns of `exclude-from-classmap`.
+/// Comparisons with the patterns of `exclude-from-classmap`, and of the bytes of
+/// classes with the paths that autoload rules have for them. A whole project with
+/// Magento takes 35,000,000.
 const MAX_STEPS: u64 = 4_000_000_000;
 
 /// What an installed package, or the project, has for the autoloader.
@@ -31,62 +39,97 @@ pub(super) struct Package<'a> {
     /// Its directory from the project's, which has an empty path. A metapackage
     /// has none.
     path: Option<String>,
-    rules: Rules,
-    include_paths: Vec<String>,
+    rules: Rules<'a>,
     pub(super) requires: BTreeMap<String, String>,
     pub(super) links: &'a Links,
     pub(super) dev: bool,
 }
 
-/// The `autoload` section of a `composer.json`.
+/// The `autoload` section and `include-path` of a `composer.json`.
 #[derive(Debug, Default)]
-struct Rules {
+pub(super) struct Rules<'a> {
     /// Namespaces with their directories.
-    psr_0: Vec<(String, String)>,
-    psr_4: Vec<(String, String)>,
-    classmap: Vec<String>,
-    files: Vec<String>,
-    exclude: Vec<String>,
+    psr_0: Vec<(&'a str, &'a str)>,
+    psr_4: Vec<(&'a str, &'a str)>,
+    classmap: Vec<&'a str>,
+    files: Vec<&'a str>,
+    exclude: Vec<&'a str>,
+    include_paths: Vec<&'a str>,
 }
 
-impl Rules {
-    fn add(&mut self, autoload: &Object) -> Result<(), String> {
+/// The items of an array and their keys, if it has any.
+fn items(value: &Value) -> impl Iterator<Item = (Option<&str>, &Value)> {
+    let (list, object) = match value {
+        Value::List(items) => (Some(items), None),
+        Value::Object(object) => (None, Some(object)),
+        _ => (None, None),
+    };
+    let list = list.into_iter().flatten().map(|item| (None, item));
+    let object = object.into_iter().flat_map(Object::iter);
+    list.chain(object.map(|(key, item)| (Some(key), item)))
+}
+
+impl<'a> Rules<'a> {
+    /// `json` is the `composer.json` of the package with this `name`, or its entry
+    /// in a lockfile. Those of the project's `autoload-dev` only count `with_dev`.
+    pub(super) fn parse(
+        name: &str,
+        json: &'a Object,
+        with_dev: bool,
+        budget: &Budget,
+    ) -> Result<Self, LockError> {
+        let mut rules = Self::default();
+        for (key, used) in [("autoload", true), ("autoload-dev", with_dev)] {
+            if used && let Some(autoload) = json.get(key).and_then(Value::as_object) {
+                rules.add(name, autoload, budget)?;
+            }
+        }
+        if let Some(Value::List(paths)) = json.get("include-path") {
+            for path in paths {
+                let path = path
+                    .as_str()
+                    .ok_or_else(|| unsupported(name, "include-path is not a list of strings"))?;
+                budget.keep(ITEM + path.len())?;
+                rules.include_paths.push(path);
+            }
+        }
+        Ok(rules)
+    }
+
+    /// The package's `name` is for errors.
+    fn add(
+        &mut self,
+        package: &str,
+        autoload: &'a Object,
+        budget: &Budget,
+    ) -> Result<(), LockError> {
+        let unsupported = |reason: String| unsupported(package, &reason);
         for (name, value) in autoload.iter() {
-            let items: Vec<(Option<&str>, &Value)> = match value {
-                Value::List(items) => items.iter().map(|item| (None, item)).collect(),
-                Value::Object(object) => {
-                    object.iter().map(|(key, item)| (Some(key), item)).collect()
-                }
-                // Composer skips it.
-                _ => continue,
-            };
-            for (key, item) in items {
-                let paths = match item {
-                    Value::List(items) => items.iter().collect(),
-                    Value::Object(object) => object.iter().map(|(_, item)| item).collect(),
-                    item => vec![item],
-                };
-                for path in paths {
+            // Composer skips what is not an array.
+            for (key, item) in items(value) {
+                let single = (!item.is_array()).then_some((None, item));
+                for (_, path) in items(item).chain(single) {
                     let path = path
                         .as_str()
-                        .ok_or_else(|| format!("path in {name} is not a string"))?;
+                        .ok_or_else(|| unsupported(format!("path in {name} is not a string")))?;
                     let list = match name {
                         "psr-0" | "psr-4" => {
-                            let namespace =
-                                key.ok_or_else(|| format!("{name} without namespaces"))?;
+                            let namespace = key
+                                .ok_or_else(|| unsupported(format!("{name} without namespaces")))?;
                             if name == "psr-4"
                                 && !namespace.is_empty()
                                 && !namespace.ends_with('\\')
                             {
-                                return Err(format!("{name} namespace {namespace:?}"));
+                                return Err(unsupported(format!("{name} namespace {namespace:?}")));
                             }
-                            let namespace = namespace.trim_start_matches('\\').to_owned();
+                            // The namespace is compared again for each of its paths.
+                            budget.keep(ITEM + namespace.len() + path.len())?;
                             let list = if name == "psr-0" {
                                 &mut self.psr_0
                             } else {
                                 &mut self.psr_4
                             };
-                            list.push((namespace, path.to_owned()));
+                            list.push((namespace.trim_start_matches('\\'), path));
                             continue;
                         }
                         "classmap" => &mut self.classmap,
@@ -94,7 +137,8 @@ impl Rules {
                         "exclude-from-classmap" => &mut self.exclude,
                         _ => continue,
                     };
-                    list.push(path.to_owned());
+                    budget.keep(ITEM + path.len())?;
+                    list.push(path);
                 }
             }
         }
@@ -102,43 +146,27 @@ impl Rules {
     }
 }
 
+fn unsupported(package: &str, reason: &str) -> LockError {
+    Unsupported(format!("has an autoload of {package}: {reason}"))
+}
+
 impl<'a> Package<'a> {
-    /// `json` is its `composer.json`, or its entry in a lockfile. Those of the
-    /// project's `autoload-dev` only count `with_dev`.
     pub(super) fn new(
         name: &'a str,
         path: Option<String>,
-        json: &Object,
+        rules: Rules<'a>,
         links: &'a Links,
         requires: BTreeMap<String, String>,
         dev: bool,
-        with_dev: bool,
-    ) -> Result<Self, LockError> {
-        let unsupported =
-            |reason: String| Unsupported(format!("has an autoload of {name}: {reason}"));
-        let mut rules = Rules::default();
-        for (key, used) in [("autoload", true), ("autoload-dev", with_dev)] {
-            if used && let Some(autoload) = json.get(key).and_then(Value::as_object) {
-                rules.add(autoload).map_err(unsupported)?;
-            }
-        }
-        let include_paths = match json.get("include-path") {
-            Some(Value::List(paths)) => paths
-                .iter()
-                .map(|path| path.as_str().map(str::to_owned))
-                .collect::<Option<_>>()
-                .ok_or_else(|| unsupported("include-path is not a list of strings".into()))?,
-            _ => Vec::new(),
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             name,
             path,
             rules,
-            include_paths,
             requires,
             links,
             dev,
-        })
+        }
     }
 
     /// The name of the package and of each that it replaces or provides.
@@ -224,8 +252,9 @@ pub(super) fn dump(
     packages: &[Package<'_>],
     filter: bool,
     settings: &Settings,
-    src: &Path,
-    vendor: &Path,
+    budget: &Budget,
+    src: &Beneath,
+    out: &Beneath,
 ) -> Result<Vec<(&'static str, Vec<u8>)>, BuildError> {
     let Settings {
         suffix, composer, ..
@@ -233,6 +262,10 @@ pub(super) fn dump(
     let (root, installed) = packages
         .split_first()
         .ok_or_else(|| context.unsupported("no project"))?;
+    let resolve = |directory: &str, path: &str| resolve(context, budget, directory, path);
+    // It is in the names of the generated classes, about 20 times.
+    let keep = |len| budget.keep(len).map_err(|error| context.lock_error(error));
+    keep(32 * suffix.len())?;
     let mut installed: Vec<_> = installed.iter().collect();
     if filter {
         installed = required(root, installed);
@@ -248,8 +281,8 @@ pub(super) fn dump(
     } else {
         reversed.clone()
     };
-    let psr_0 = namespaces(context, &psr_order, |rules| &rules.psr_0)?;
-    let psr_4 = namespaces(context, &psr_order, |rules| &rules.psr_4)?;
+    let psr_0 = namespaces(context, budget, &psr_order, |rules| &rules.psr_0)?;
+    let psr_4 = namespaces(context, budget, &psr_order, |rules| &rules.psr_4)?;
     let forward = || sorted.iter().copied().chain([root]);
 
     let mut files: Vec<(String, String)> = Vec::new();
@@ -257,9 +290,10 @@ pub(super) fn dump(
     let mut excluded = Vec::new();
     let mut tree = Tree {
         context,
-        src: src.canonicalize()?,
-        vendor: vendor.canonicalize()?,
+        src,
+        out,
         visited: 0,
+        paths: 0,
     };
     for package in forward() {
         let Some(directory) = &package.path else {
@@ -267,12 +301,13 @@ pub(super) fn dump(
         };
         for path in &package.rules.files {
             let identifier = hex::encode(Md5::digest(format!("{}:{path}", package.name)));
-            let path = resolve(context, directory, path)?;
+            let path = resolve(directory, path)?;
             if identifiers.insert(identifier.clone()) {
                 files.push((identifier, path));
             }
         }
         for pattern in &package.rules.exclude {
+            keep(Exclusion::size(directory, pattern))?;
             excluded.extend(Exclusion::parse(&tree, directory, pattern));
         }
     }
@@ -284,7 +319,7 @@ pub(super) fn dump(
         steps: 0,
         parsed: HashMap::new(),
         scanned: HashSet::new(),
-        size: 0,
+        left: MAX_CLASSES,
         classes: BTreeMap::new(),
     };
     for package in reversed {
@@ -292,7 +327,7 @@ pub(super) fn dump(
             continue;
         };
         for path in &package.rules.classmap {
-            scan.classmap(&resolve(context, directory, path)?)?;
+            scan.classmap(&resolve(directory, path)?)?;
         }
     }
     let names: BTreeSet<_> = psr_0.keys().chain(psr_4.keys()).collect();
@@ -312,7 +347,7 @@ pub(super) fn dump(
     let code = Code {
         phar_name: *composer >= [2, 8, 7],
     };
-    let namespace_lines = |namespaces: &BTreeMap<String, Vec<String>>| -> String {
+    let namespace_lines = |namespaces: &BTreeMap<&str, Vec<String>>| -> String {
         let namespaces = namespaces.iter().rev().map(|(namespace, paths)| {
             let paths: Vec<_> = paths.iter().map(|path| code.of(path)).collect();
             format!(
@@ -344,8 +379,8 @@ pub(super) fn dump(
         let Some(directory) = &package.path else {
             continue;
         };
-        for path in &package.include_paths {
-            let path = resolve(context, directory, path.trim_matches('/'))?;
+        for path in &package.rules.include_paths {
+            let path = resolve(directory, path.trim_matches('/'))?;
             include_lines += &format!("    {},\n", code.of(&path));
         }
     }
@@ -507,8 +542,8 @@ impl Code {
         &self,
         suffix: &str,
         files: &[(String, String)],
-        psr_4: &BTreeMap<String, Vec<String>>,
-        psr_0: &BTreeMap<String, Vec<String>>,
+        psr_4: &BTreeMap<&str, Vec<String>>,
+        psr_0: &BTreeMap<&str, Vec<String>>,
         classes: &BTreeMap<Vec<u8>, Rc<str>>,
     ) -> Vec<u8> {
         // `var_export` of an array at a level of indentation.
@@ -528,18 +563,18 @@ impl Code {
             )
         };
         // The namespaces but the empty one, by their first letter.
-        let letters = |namespaces: &BTreeMap<String, Vec<String>>| {
+        fn letters<'a>(namespaces: &BTreeMap<&'a str, Vec<String>>) -> Vec<(char, Vec<&'a str>)> {
             let names = namespaces.keys().rev().filter(|name| !name.is_empty());
-            let mut letters: Vec<(char, Vec<String>)> = Vec::new();
+            let mut letters: Vec<(char, Vec<&str>)> = Vec::new();
             for name in names {
                 let letter = name.chars().next().unwrap_or_default();
                 match letters.last_mut() {
-                    Some((last, names)) if *last == letter => names.push(name.clone()),
-                    _ => letters.push((letter, vec![name.clone()])),
+                    Some((last, names)) if *last == letter => names.push(name),
+                    _ => letters.push((letter, vec![name])),
                 }
             }
             letters
-        };
+        }
         let mut values = Vec::new();
         if !files.is_empty() {
             let files = files
@@ -628,7 +663,16 @@ pub(super) fn normalize(path: &str) -> Option<String> {
 }
 
 /// A path of an autoload rule from the project's directory.
-fn resolve(context: &Context<'_>, directory: &str, path: &str) -> Result<String, BuildError> {
+fn resolve(
+    context: &Context<'_>,
+    budget: &Budget,
+    directory: &str,
+    path: &str,
+) -> Result<String, BuildError> {
+    let size = ITEM + directory.len() + path.len();
+    budget
+        .keep(size)
+        .map_err(|error| context.lock_error(error))?;
     let resolved = if directory.is_empty() {
         (!path.starts_with(['/', '\\']))
             .then(|| normalize(path))
@@ -642,11 +686,12 @@ fn resolve(context: &Context<'_>, directory: &str, path: &str) -> Result<String,
 }
 
 /// The directories of each namespace.
-fn namespaces(
+fn namespaces<'a>(
     context: &Context<'_>,
-    packages: &[&Package<'_>],
-    rules: impl Fn(&Rules) -> &Vec<(String, String)>,
-) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+    budget: &Budget,
+    packages: &[&Package<'a>],
+    rules: impl for<'r> Fn(&'r Rules<'a>) -> &'r [(&'a str, &'a str)],
+) -> Result<BTreeMap<&'a str, Vec<String>>, BuildError> {
     let mut namespaces = BTreeMap::<_, Vec<_>>::new();
     for package in packages {
         let Some(directory) = &package.path else {
@@ -657,9 +702,9 @@ fn namespaces(
                 return Err(context.unsupported(&format!("autoload namespace {namespace:?}")));
             }
             namespaces
-                .entry(namespace.clone())
+                .entry(*namespace)
                 .or_default()
-                .push(resolve(context, directory, path)?);
+                .push(resolve(context, budget, directory, path)?);
         }
     }
     Ok(namespaces)
@@ -761,34 +806,55 @@ fn natural_case_order(left: &str, right: &str) -> Ordering {
 /// directories is there.
 struct Tree<'a> {
     context: &'a Context<'a>,
-    src: PathBuf,
-    vendor: PathBuf,
+    src: &'a Beneath,
+    out: &'a Beneath,
     visited: usize,
+    /// The bytes in the paths of what is visited.
+    paths: usize,
 }
 
 impl Tree<'_> {
-    fn real(&self, path: &str) -> PathBuf {
-        match in_vendor(path) {
-            Some(rest) => self.vendor.join(rest.trim_start_matches('/')),
-            None => self.src.join(path),
-        }
+    /// The file or directory at a path, and its path without links. Nothing if
+    /// there is none.
+    fn find(&self, path: &str) -> io::Result<Option<(String, Node)>> {
+        let vendor = in_vendor(path).is_some();
+        let root = if vendor { self.out } else { self.src };
+        let (real, node) = match root.find(path)? {
+            Found::File(real, file) => (real, Node::File(file)),
+            Found::Directory(real, directory) => (real, Node::Directory(directory)),
+            Found::Special | Found::Missing | Found::Outside => return Ok(None),
+        };
+        let real = String::from_utf8(real).ok();
+        let real = real.filter(|real| !vendor || in_vendor(real).is_some());
+        Ok(real.map(|real| (real, node)))
     }
 
     /// The path without links. Nothing if there is no such file.
     fn canonical(&self, path: &str) -> Option<String> {
-        let real = self.real(path).canonicalize().ok()?;
-        if let Ok(path) = real.strip_prefix(&self.vendor) {
-            let path = path.to_str()?;
-            return Some(if path.is_empty() {
-                "vendor".into()
-            } else {
-                format!("vendor/{path}")
-            });
+        Some(self.find(path).ok()??.0)
+    }
+
+    /// Count a file or directory with a path of `len` bytes, before the path is
+    /// stored.
+    fn visit(&mut self, len: usize) -> Result<(), BuildError> {
+        self.visited += 1;
+        if self.visited > MAX_VISITED {
+            return Err(self
+                .context
+                .unsupported("the autoloader covers more than 2,000,000 files"));
         }
-        real.strip_prefix(&self.src)
-            .ok()?
-            .to_str()
-            .map(str::to_owned)
+        self.keep(len)
+    }
+
+    /// Count the bytes of paths before they are stored.
+    fn keep(&mut self, len: usize) -> Result<(), BuildError> {
+        self.paths += len;
+        if self.paths > MAX_PATHS {
+            return Err(self
+                .context
+                .unsupported("the paths of the files for the autoloader exceed 256 MiB"));
+        }
+        Ok(())
     }
 
     /// The PHP files in a directory, also through links, as `symfony/finder`
@@ -805,52 +871,76 @@ impl Tree<'_> {
             ".git",
             ".hg",
         ];
+        self.visit(directory.len())?;
         let mut files = Vec::new();
-        let mut open = vec![directory.to_owned()];
-        while let Some(path) = open.pop() {
-            self.visited += 1;
-            if self.visited > MAX_VISITED {
-                return Err(self
-                    .context
-                    .unsupported("the autoloader covers more than 2,000,000 files"));
-            }
-            let real = self.real(&path);
-            if real.symlink_metadata()?.is_symlink() && self.canonical(&path).is_none() {
+        // Whether the directory that a path is in has it as a regular file.
+        let mut open = vec![(directory.to_owned(), false)];
+        while let Some((path, regular)) = open.pop() {
+            let directory = match regular {
+                true => None,
+                false => match self.find(&path)? {
+                    Some((_, Node::Directory(directory))) => Some(directory),
+                    Some((_, Node::File(_))) => None,
+                    None => continue,
+                },
+            };
+            let Some(directory) = directory else {
+                if is_php(&path) {
+                    files.push(path);
+                }
                 continue;
-            }
-            let meta = fs::metadata(&real)?;
-            if meta.is_file() && is_php(&path) {
-                files.push(path);
-                continue;
-            }
-            if !meta.is_dir() {
-                continue;
-            }
-            let mut names = Vec::new();
-            for entry in fs::read_dir(&real)? {
-                let name = entry?.file_name();
-                let name = name.to_str().ok_or_else(|| {
+            };
+            let prefix = match path.as_str() {
+                "" => String::new(),
+                path => format!("{path}/"),
+            };
+            let mut paths = Vec::new();
+            for entry in list(&directory)? {
+                let (name, regular) = entry?;
+                // Also those that are not followed, since a link can lead to them again.
+                self.visit(prefix.len() + name.len())?;
+                let name = String::from_utf8(name).map_err(|_| {
                     self.context
                         .unsupported(&format!("file name in {path:?} is not UTF-8"))
                 })?;
-                if !name.starts_with('.') && !VERSION_CONTROL.contains(&name) {
-                    names.push(name.to_owned());
+                if !name.starts_with('.') && !VERSION_CONTROL.contains(&name.as_str()) {
+                    paths.push((format!("{prefix}{name}"), regular));
                 }
             }
             if path.is_empty() && with_vendor {
-                names.push("vendor".into());
+                paths.push(("vendor".into(), false));
             }
-            names.sort_unstable();
-            open.extend(names.into_iter().rev().map(|name| {
-                if path.is_empty() {
-                    name
-                } else {
-                    format!("{path}/{name}")
-                }
-            }));
+            paths.sort_unstable();
+            open.extend(paths.into_iter().rev());
         }
         Ok(files)
     }
+}
+
+/// An open file or directory of a [Tree].
+enum Node {
+    File(File),
+    Directory(File),
+}
+
+/// The names in a directory, and whether each is a regular file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn list(directory: &File) -> io::Result<impl Iterator<Item = io::Result<(Vec<u8>, bool)>>> {
+    let entries = rustix::fs::Dir::read_from(directory)?;
+    Ok(entries.filter_map(|entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => return Some(Err(err.into())),
+        };
+        let name = entry.file_name().to_bytes();
+        let regular = entry.file_type() == rustix::fs::FileType::RegularFile;
+        (!matches!(name, b"." | b"..")).then(|| Ok((name.to_vec(), regular)))
+    }))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn list(_: &File) -> io::Result<std::iter::Empty<io::Result<(Vec<u8>, bool)>>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Whether Composer looks for classes in a file.
@@ -880,6 +970,14 @@ enum Token {
 }
 
 impl Exclusion {
+    /// About the bytes that it takes.
+    fn size(directory: &str, pattern: &str) -> usize {
+        let wildcards = pattern.bytes().filter(|b| *b == b'*').count();
+        // Each can have text after it, which is allocated.
+        let tokens = 2 * wildcards + 1;
+        ITEM + directory.len() + pattern.len() + tokens * 2 * size_of::<Token>()
+    }
+
     /// Nothing for a pattern in a directory that is not there.
     fn parse(tree: &Tree<'_>, directory: &str, pattern: &str) -> Option<Self> {
         let pattern = pattern.replace('\\', "/");
@@ -917,35 +1015,47 @@ impl Exclusion {
             path.strip_prefix(self.directory.as_str())
                 .and_then(|rest| rest.strip_prefix('/'))
         };
-        *steps += 1;
+        // For long texts what a comparison takes depends on their length.
+        let compare = |len: usize| 1 + (len / 32) as u64;
+        *steps += compare(self.directory.len().min(path.len()));
         let Some(rest) = rest.map(str::as_bytes) else {
             return false;
         };
+        // Most patterns end here, before anything is allocated.
+        let (start, tokens) = match self.pattern.as_slice() {
+            [Token::Text(text), tokens @ ..] => {
+                *steps += compare(text.len().min(rest.len()));
+                if !rest.starts_with(text.as_bytes()) {
+                    return false;
+                }
+                (text.len(), tokens)
+            }
+            tokens => (0, tokens),
+        };
         // Where what is matched so far can end, in order.
-        let mut ends = vec![0];
-        for token in &self.pattern {
-            *steps += ends.len() as u64;
-            let mut next = Vec::new();
+        let mut ends = vec![start];
+        for token in tokens {
             match token {
                 Token::Text(text) => {
+                    *steps += ends.len() as u64 * compare(text.len().min(rest.len()));
                     ends.retain(|end| rest[*end..].starts_with(text.as_bytes()));
-                    next.extend(ends.iter().map(|end| end + text.len()));
+                    ends.iter_mut().for_each(|end| *end += text.len());
                 }
                 Token::Name | Token::Path => {
+                    *steps += ends.len() as u64;
                     let stop = if *token == Token::Name { b'/' } else { b'\n' };
+                    let mut next = Vec::new();
                     for end in ends {
+                        // Up to the last match from an earlier end there is no `stop`,
+                        // so each byte is only looked at once.
                         let from = next.last().map_or(end, |last| end.max(*last));
-                        // A longer match from an earlier end covers this one.
-                        if from > end && rest[end..from].contains(&stop) {
-                            continue;
-                        }
                         let run = rest[from..].iter().take_while(|b| **b != stop).count();
                         next.extend(from + 1..=from + run);
                         *steps += run as u64;
                     }
+                    ends = next;
                 }
             }
-            ends = next;
             if ends.is_empty() {
                 return false;
             }
@@ -955,8 +1065,35 @@ impl Exclusion {
     }
 }
 
+/// Whether Composer's optimized class map has a class that is in the file `name`,
+/// without its extension, of a directory for `namespace`.
+///
+/// Composer doesn't compare the namespace: for PSR-4 it only leaves out as many
+/// bytes of the class, and for PSR-0 the path has the whole name. So `Bar\X` in
+/// `src/X.php` is in the map with `"Foo\\": "src/"`, and leaving it out would
+/// change the output.
+fn complies(class: &[u8], namespace: &str, name: &str, psr_4: bool) -> bool {
+    let separator = |b: &u8| if *b == b'\\' { b'/' } else { *b };
+    if psr_4 {
+        let class = class.get(namespace.len()..).unwrap_or_default();
+        return class.iter().map(separator).eq(name.bytes());
+    }
+    let start = class.iter().rposition(|b| *b == b'\\');
+    let (namespace, class) = class.split_at(start.map_or(0, |end| end + 1));
+    let class = class.iter().map(|b| if *b == b'_' { b'/' } else { *b });
+    namespace
+        .iter()
+        .map(separator)
+        .chain(class)
+        .eq(name.bytes())
+}
+
 /// The names of the classes in a file.
-type Names = Rc<[Vec<u8>]>;
+struct Names {
+    names: Vec<Vec<u8>>,
+    /// What comparing all of them once takes.
+    steps: u64,
+}
 
 /// The class map while it is generated.
 struct Scan<'a, 'b> {
@@ -965,10 +1102,11 @@ struct Scan<'a, 'b> {
     excluded: Vec<Exclusion>,
     steps: u64,
     /// The classes in each file, by its path without links.
-    parsed: HashMap<String, Names>,
+    parsed: HashMap<String, Rc<Names>>,
     /// The files that no other rule applies to.
     scanned: HashSet<String>,
-    size: usize,
+    /// What is left of [`MAX_CLASSES`].
+    left: usize,
     classes: BTreeMap<Vec<u8>, Rc<str>>,
 }
 
@@ -989,7 +1127,7 @@ impl Scan<'_, '_> {
                 continue;
             };
             self.scanned.insert(real);
-            self.add(&file, &classes)?;
+            self.add(&file, classes.names.iter())?;
         }
         Ok(())
     }
@@ -1001,13 +1139,9 @@ impl Scan<'_, '_> {
         namespace: &str,
         psr_4: bool,
     ) -> Result<(), BuildError> {
-        if !self
-            .tree
-            .canonical(directory)
-            .is_some_and(|path| self.tree.real(&path).is_dir())
-        {
+        let Ok(Some((_, Node::Directory(_)))) = self.tree.find(directory) else {
             return Ok(());
-        }
+        };
         for file in self.tree.files(directory, false)? {
             let Some((real, classes)) = self.candidates(&file)? else {
                 continue;
@@ -1017,26 +1151,15 @@ impl Scan<'_, '_> {
             }
             let name = file[directory.len()..].trim_start_matches('/');
             let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
-            let expected = |class: &Vec<u8>| {
-                let separator = |b: &u8| if *b == b'\\' { b'/' } else { *b };
-                if psr_4 {
-                    let class = class.get(namespace.len()..).unwrap_or_default();
-                    class.iter().map(separator).eq(name.bytes())
-                } else {
-                    let start = class.iter().rposition(|b| *b == b'\\');
-                    let (namespace, class) = class.split_at(start.map_or(0, |end| end + 1));
-                    let class = class.iter().map(|b| if *b == b'_' { b'/' } else { *b });
-                    namespace
-                        .iter()
-                        .map(separator)
-                        .chain(class)
-                        .eq(name.bytes())
-                }
-            };
-            let classes: Vec<_> = classes.iter().filter(|c| expected(c)).cloned().collect();
-            if !classes.is_empty() {
+            // Another rule for the file compares what doesn't comply again.
+            self.work(classes.steps, "the autoload rules take too long")?;
+            let classes = classes.names.iter();
+            let mut classes = classes
+                .filter(|class| complies(class, namespace, name, psr_4))
+                .peekable();
+            if classes.peek().is_some() {
                 self.scanned.insert(real);
-                self.add(&file, &classes)?;
+                self.add(&file, classes)?;
             }
         }
         Ok(())
@@ -1044,9 +1167,9 @@ impl Scan<'_, '_> {
 
     /// The path without links and the classes of a file, unless an earlier rule
     /// had it or it is excluded.
-    fn candidates(&mut self, file: &str) -> Result<Option<(String, Names)>, BuildError> {
+    fn candidates(&mut self, file: &str) -> Result<Option<(String, Rc<Names>)>, BuildError> {
         let context = self.tree.context;
-        let Some(real) = self.tree.canonical(file) else {
+        let Some((real, Node::File(text))) = self.tree.find(file)? else {
             return Ok(None);
         };
         if self.scanned.contains(&real) {
@@ -1054,12 +1177,13 @@ impl Scan<'_, '_> {
         }
         for path in [real.as_str(), file] {
             for exclusion in &self.excluded {
-                if exclusion.matches(path, &mut self.steps) {
+                let matches = exclusion.matches(path, &mut self.steps);
+                if self.steps > MAX_STEPS {
+                    return Err(context.unsupported("exclude-from-classmap takes too long"));
+                }
+                if matches {
                     return Ok(None);
                 }
-            }
-            if self.steps > MAX_STEPS {
-                return Err(context.unsupported("exclude-from-classmap takes too long"));
             }
             if real == file {
                 break;
@@ -1068,23 +1192,35 @@ impl Scan<'_, '_> {
         if let Some(classes) = self.parsed.get(&real) {
             return Ok(Some((real, classes.clone())));
         }
-        let path = self.tree.real(&real);
-        if fs::metadata(&path)?.len() > MAX_FILE {
-            return Err(context.unsupported(&format!("{file:?} exceeds 64 MiB")));
+        let too_large = || context.unsupported(&format!("{file:?} exceeds 64 MiB"));
+        if text.metadata()?.len() > MAX_FILE {
+            return Err(too_large());
         }
-        let classes = self.syntax.classes(&fs::read(&path)?);
-        self.spend(classes.iter().map(Vec::len).sum())?;
-        let classes: Names = classes.into();
+        let mut bytes = Vec::new();
+        text.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(too_large());
+        }
+        let names = self.syntax.classes(&bytes, &mut self.left);
+        let names = names.map_err(|reason| context.unsupported(reason))?;
+        // Here and in `scanned`. It can be much longer than `file`.
+        self.tree.keep(2 * real.len())?;
+        let steps = names.iter().map(|name| 1 + name.len() as u64).sum();
+        let classes = Rc::new(Names { names, steps });
         self.parsed.insert(real.clone(), classes.clone());
         Ok(Some((real, classes)))
     }
 
     /// The first file with a class has it.
-    fn add(&mut self, file: &str, classes: &[Vec<u8>]) -> Result<(), BuildError> {
+    fn add<'n>(
+        &mut self,
+        file: &str,
+        classes: impl Iterator<Item = &'n Vec<u8>>,
+    ) -> Result<(), BuildError> {
         let file: Rc<str> = file.into();
         for class in classes {
             if !self.classes.contains_key(class) {
-                self.spend(class.len() + file.len())?;
+                self.spend(CLASS + class.len() + file.len())?;
                 self.classes.insert(class.clone(), file.clone());
             }
         }
@@ -1092,10 +1228,17 @@ impl Scan<'_, '_> {
     }
 
     fn spend(&mut self, size: usize) -> Result<(), BuildError> {
-        self.size += size;
-        if self.size > MAX_CLASSES {
-            let context = self.tree.context;
-            return Err(context.unsupported("the class map exceeds 64 MiB"));
+        let context = self.tree.context;
+        let left = self.left.checked_sub(size);
+        self.left = left.ok_or_else(|| context.unsupported("the class map exceeds 64 MiB"))?;
+        Ok(())
+    }
+
+    /// Count comparisons before they are made.
+    fn work(&mut self, steps: u64, reason: &str) -> Result<(), BuildError> {
+        self.steps += steps;
+        if self.steps > MAX_STEPS {
+            return Err(self.tree.context.unsupported(reason));
         }
         Ok(())
     }
@@ -1108,6 +1251,296 @@ mod tests {
     fn matches(pattern: Vec<Token>, path: &str) -> bool {
         let directory = "src".into();
         Exclusion { directory, pattern }.matches(path, &mut 0)
+    }
+
+    /// As in the maps that Composer 2.7.7 and 2.8.11 write for such projects.
+    #[test]
+    fn maps_classes_outside_the_namespace_like_composer() {
+        for (class, name, foo, any) in [
+            (r"Foo\A", "A", true, false),
+            (r"Foo\Sub\H", "Sub/H", true, false),
+            // Other namespaces of the same length.
+            (r"Bar\B", "B", true, false),
+            (r"Bar\Sub\I", "Sub/I", true, false),
+            (r"foo\E", "E", true, false),
+            ("AbcdD", "D", true, false),
+            // Of another length.
+            (r"LongName\C", "Name/C", true, false),
+            (r"Quuxx\F", "F", false, false),
+            ("G", "G", false, true),
+        ] {
+            let psr_4 = |namespace| complies(class.as_bytes(), namespace, name, true);
+            assert_eq!((psr_4(r"Foo\"), psr_4("")), (foo, any), "{class}");
+        }
+        for (class, name, expected) in [
+            (r"Foo\A", "Foo/A", true),
+            (r"Bar\B", "Bar/B", true),
+            (r"foo\D", "foo/D", true),
+            (r"LongName\C", "LongName/C", true),
+            (r"FooBar\G", "FooBar/G", true),
+            ("Foo_E", "Foo/E", true),
+            ("Bar_F", "Bar/F", true),
+            ("G", "G", true),
+            (r"Foo\H", "H", false),
+        ] {
+            for namespace in [r"Foo\", "Foo", "Foo_", ""] {
+                let found = complies(class.as_bytes(), namespace, name, false);
+                assert_eq!(found, expected, "{class} for {namespace:?}");
+            }
+        }
+    }
+
+    /// Links between packages are followed, as `symfony/finder` does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn finds_no_files_outside() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |path: &str| dir.path().join(path);
+        for directory in ["src", "out/vendor/a/b/d", "out/vendor/a/c", "outside"] {
+            fs::create_dir_all(path(directory)).unwrap();
+        }
+        for file in [
+            "out/secret.php",
+            "out/vendor/a/b/d/in.php",
+            "out/vendor/a/c/other.php",
+            "outside/x.php",
+        ] {
+            fs::write(path(file), "<?php").unwrap();
+        }
+        let fifo = path("out/vendor/a/b/fifo.php");
+        let status = std::process::Command::new("mkfifo").arg(fifo).status();
+        assert!(status.unwrap().success());
+        for (link, target) in [
+            ("file.php", "d/in.php"),
+            ("dir", "d"),
+            ("package", "../c"),
+            ("gone.php", "nothing"),
+            ("absolute", "/etc"),
+            ("absolute.php", path("outside/x.php").to_str().unwrap()),
+            ("outside", "../../../../outside"),
+            ("secret.php", "../../../secret.php"),
+        ] {
+            symlink(target, path("out/vendor/a/b").join(link)).unwrap();
+        }
+        let context = Context {
+            drv: "a.drv",
+            hook: "hook",
+        };
+        let mut tree = Tree {
+            context: &context,
+            src: &Beneath::open(&path("src")).unwrap(),
+            out: &Beneath::open(&path("out")).unwrap(),
+            visited: 0,
+            paths: 0,
+        };
+        let files = tree.files("vendor/a/b", false).unwrap();
+        // The FIFO is not opened, which would block.
+        assert_eq!(
+            files,
+            ["d/in.php", "dir/in.php", "file.php", "package/other.php"]
+                .map(|file| format!("vendor/a/b/{file}"))
+        );
+        for (file, real) in [
+            ("dir/in.php", Some("vendor/a/b/d/in.php")),
+            ("package/other.php", Some("vendor/a/c/other.php")),
+            ("absolute.php", None),
+            ("outside/x.php", None),
+            ("secret.php", None),
+            ("fifo.php", None),
+        ] {
+            let found = tree.canonical(&format!("vendor/a/b/{file}"));
+            assert_eq!(found.as_deref(), real, "{file}");
+        }
+
+        // `a/b` with its 10 names, `c` with 1 and `d` twice with 1.
+        tree.visited = MAX_VISITED - 14;
+        tree.files("vendor/a/b", false).unwrap();
+        assert_eq!(tree.visited, MAX_VISITED);
+        // The names of a directory count before they are followed.
+        tree.visited = MAX_VISITED - 3;
+        let error = tree.files("vendor/a/b", false).unwrap_err();
+        assert!(error.to_string().contains("2,000,000 files"), "{error}");
+        assert_eq!(tree.visited, MAX_VISITED + 1);
+    }
+
+    /// Each link back to a directory gives all its files another, longer path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn limits_the_bytes_of_paths() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let context = Context {
+            drv: "a.drv",
+            hook: "hook",
+        };
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let package = dir.path().join("out/vendor/a/b");
+        fs::create_dir_all(package.join("long")).unwrap();
+        for file in ["x.php", "y.php"] {
+            fs::write(package.join(file), "<?php class A {}").unwrap();
+        }
+        symlink("..", package.join("long/l")).unwrap();
+        let src = &Beneath::open(&dir.path().join("src")).unwrap();
+        let out = &Beneath::open(&dir.path().join("out")).unwrap();
+        let tree = |paths| Tree {
+            context: &context,
+            src,
+            out,
+            visited: 0,
+            paths,
+        };
+
+        // A path can lead through 40 links. The last `l` counts, but leads nowhere.
+        let mut all = tree(0);
+        let files = all.files("vendor/a/b", false).unwrap();
+        assert_eq!(files.len(), 41 * 2);
+        let base = "vendor/a/b".len();
+        let paths =
+            |round: usize| 4 * (base + round * "/long/l".len()) + "/long/long/l/x.php/y.php".len();
+        let size = base + (0..=40).map(paths).sum::<usize>();
+        assert_eq!(all.paths, size);
+
+        let reason = "the paths of the files for the autoloader exceed 256 MiB";
+        tree(MAX_PATHS - size).files("vendor/a/b", false).unwrap();
+        let mut limited = tree(MAX_PATHS - size + 1);
+        let error = limited.files("vendor/a/b", false).unwrap_err();
+        assert!(matches!(&error, BuildError::Unsupported(text) if text.contains(reason)));
+        // Nothing is listed after the path that is too much.
+        let mut limited = tree(MAX_PATHS - base);
+        limited.files("vendor/a/b", false).unwrap_err();
+        assert_eq!(limited.visited, 2);
+
+        // The class map keeps the paths without links as well.
+        let real = 2 * 2 * "vendor/a/b/x.php".len();
+        for (paths, expected) in [(size + real, true), (size + real - 1, false)] {
+            let mut tree = tree(MAX_PATHS - paths);
+            let mut scan = Scan {
+                tree: &mut tree,
+                syntax: Syntax {
+                    attributes: true,
+                    enums: true,
+                    checks_backslash: true,
+                },
+                excluded: Vec::new(),
+                steps: 0,
+                parsed: HashMap::new(),
+                scanned: HashSet::new(),
+                left: MAX_CLASSES,
+                classes: BTreeMap::new(),
+            };
+            assert_eq!(scan.classmap("vendor/a/b").is_ok(), expected);
+        }
+    }
+
+    /// Classes that no rule applies to are compared again for each rule.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn limits_the_comparisons_of_all_rules() {
+        let context = Context {
+            drv: "a.drv",
+            hook: "hook",
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.php"), "<?php class A {} class Bcd {}").unwrap();
+        let src = &Beneath::open(dir.path()).unwrap();
+        let mut tree = Tree {
+            context: &context,
+            src,
+            out: src,
+            visited: 0,
+            paths: 0,
+        };
+        let mut scan = Scan {
+            tree: &mut tree,
+            syntax: Syntax {
+                attributes: true,
+                enums: true,
+                checks_backslash: true,
+            },
+            excluded: vec![Exclusion {
+                directory: String::new(),
+                pattern: vec![Token::Text("y".into())],
+            }],
+            steps: 0,
+            parsed: HashMap::new(),
+            scanned: HashSet::new(),
+            left: MAX_CLASSES,
+            classes: BTreeMap::new(),
+        };
+        // Both names with one more for each, and the pattern.
+        let once = 1 + 1 + 3 + 1 + 2;
+        for round in 1..=3 {
+            scan.namespace("", "", round == 1).unwrap();
+            assert_eq!(scan.steps, round * once);
+        }
+        let mut fails = |steps: u64, reason: &str| {
+            scan.steps = MAX_STEPS - steps;
+            let error = scan.namespace("", "", true).unwrap_err();
+            assert!(matches!(&error, BuildError::Unsupported(text) if text.contains(reason)));
+        };
+        fails(once - 1, "the autoload rules take too long");
+        fails(1, "exclude-from-classmap takes too long");
+        scan.steps = MAX_STEPS - once;
+        scan.namespace("", "", true).unwrap();
+        assert_eq!(scan.left, MAX_CLASSES - 2 * CLASS - 1 - 3);
+
+        // One pattern too many is the last one that is compared.
+        let pattern = || Exclusion {
+            directory: String::new(),
+            pattern: vec![Token::Text("y".into())],
+        };
+        scan.excluded = (0..100).map(|_| pattern()).collect();
+        scan.steps = MAX_STEPS;
+        scan.namespace("", "", true).unwrap_err();
+        assert_eq!(scan.steps, MAX_STEPS + 2);
+    }
+
+    /// All short patterns and paths, against a matcher that tries everything.
+    #[test]
+    fn matches_like_a_simple_matcher() {
+        fn simple(pattern: &[Token], path: &[u8]) -> bool {
+            let any = |stop: u8, rest: &[Token]| {
+                let run = path.iter().take_while(|b| **b != stop).count();
+                (1..=run).any(|len| simple(rest, &path[len..]))
+            };
+            match pattern {
+                [] => path.first().is_none_or(|b| *b == b'/'),
+                [Token::Text(text), rest @ ..] => path
+                    .strip_prefix(text.as_bytes())
+                    .is_some_and(|path| simple(rest, path)),
+                [Token::Name, rest @ ..] => any(b'/', rest),
+                [Token::Path, rest @ ..] => any(b'\n', rest),
+            }
+        }
+        let words = |count: usize, len: u32| {
+            (0..=len).flat_map(move |len| {
+                (0..count.pow(len))
+                    .map(move |word| (0..len).map(move |at| word / count.pow(at) % count))
+            })
+        };
+        let paths: Vec<String> = words(3, 5)
+            .map(|path| path.map(|index| ['a', '/', '\n'][index]).collect())
+            .collect();
+        for pattern in words(4, 4) {
+            let token = |index| match index {
+                0 => Token::Name,
+                1 => Token::Path,
+                2 => Token::Text("a".into()),
+                _ => Token::Text("/".into()),
+            };
+            let exclusion = Exclusion {
+                directory: String::new(),
+                pattern: pattern.map(token).collect(),
+            };
+            for path in &paths {
+                let expected = simple(&exclusion.pattern, path.as_bytes());
+                let found = exclusion.matches(path, &mut 0);
+                assert_eq!(found, expected, "{exclusion:?} {path:?}");
+            }
+        }
     }
 
     #[test]
@@ -1159,8 +1592,8 @@ mod tests {
             ..Links::default()
         };
         let package = |name, links, requires| {
-            let json = Object::default();
-            Package::new(name, None, &json, links, names(requires), false, false).unwrap()
+            let requires = names(requires);
+            Package::new(name, None, Rules::default(), links, requires, false)
         };
         let root = package("acme/app", &none, &["virtual/a", "virtual/b"]);
         let packages = [

@@ -121,6 +121,7 @@ impl<'a> Eval<'a> {
                         return Ok(Printed::Repeated(number));
                     }
                 }
+                self.all_certain(&fields)?;
                 let mut attrs = BTreeMap::new();
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
@@ -140,7 +141,7 @@ impl<'a> Eval<'a> {
                 let position = lambda
                     .pos
                     .as_ref()
-                    .map(|pos| format!("{}:{}:{}", pos.file, pos.line, pos.column));
+                    .map(|pos| format!("{}:{}:{}", pos.file.name, pos.line, pos.column));
                 let name = lambda.name.as_deref();
                 self.charge(name.map_or(0, str::len) + position.as_ref().map_or(0, String::len))?;
                 Printed::Lambda {
@@ -210,6 +211,7 @@ impl<'a> Eval<'a> {
                         return Ok(Printed::Repeated(number));
                     }
                 }
+                self.all_certain(&fields)?;
                 let mut attrs = BTreeMap::new();
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;

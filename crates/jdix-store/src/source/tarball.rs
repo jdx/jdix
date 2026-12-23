@@ -2,7 +2,7 @@
 //! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
 //! No host path is created, read or followed.
 
-use super::{Limited, MAX_PATH, invalid};
+use super::{Limited, MAX_PATH, invalid, too_large};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use bzip2::bufread::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
 use std::io::{self, Read, Write};
 use std::ops::Range;
+
+mod zip;
+pub use zip::nar_from_zip;
 
 /// Per-archive budgets. Both are capped at the store's own limits:
 /// [super::LargeSource::MAX_NAR] (1 GiB on 64-bit, 512 MiB on 32-bit) of NAR
@@ -69,13 +72,35 @@ pub fn nar_from_tarball(
     nar_hash: &str,
     limits: TarballLimits,
 ) -> io::Result<TarballNar> {
-    let (nar, top_level, last_modified) = unpack(archive, limits)?;
-    // Authenticate the exact bytes and re-check them with the shared decoder.
-    Ok(TarballNar {
-        archive: limits.verify_nar(nar, nar_hash)?,
-        top_level,
-        last_modified,
-    })
+    limits.unpack_tarball(archive, nar_hash, &mut TarballWork::default())
+}
+
+/// What an archive unpacked to, even if it was refused in the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TarballWork {
+    /// Decompressed bytes that were read.
+    pub bytes: usize,
+    pub entries: usize,
+}
+
+impl TarballLimits {
+    /// Like [nar_from_tarball], and also add to `work` what was unpacked,
+    /// so that a caller can charge a refused archive to a shared limit.
+    pub fn unpack_tarball(
+        self,
+        archive: &[u8],
+        nar_hash: &str,
+        work: &mut TarballWork,
+    ) -> io::Result<TarballNar> {
+        let (nar, top_level, last_modified) = read_counted(archive, self, work)?.finish()?;
+        // Authenticate the exact bytes and re-check them with the shared decoder.
+        Ok(TarballNar {
+            archive: self.verify_nar(nar, nar_hash)?,
+            top_level,
+            last_modified,
+        })
+    }
 }
 
 /// Like [nar_from_tarball] for an archive with no pinned hash, such as a
@@ -97,29 +122,91 @@ pub fn nar_from_unpinned_tarball(
     ))
 }
 
+/// How nixpkgs' `fetchzip` with `stripRoot = true` unpacks a download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fetchzip {
+    /// Read a ZIP archive as [nar_from_zip] does instead of a tar archive.
+    pub zip: bool,
+    /// Leave out top-level entries whose name starts with a dot. Before
+    /// December 2022, `fetchzip` listed the archive with `ls` and `echo *`,
+    /// which do not show them. They still count toward [TarballLimits], which
+    /// bounds the work of reading an archive.
+    ///
+    /// A lone entry whose name `echo` takes as an option, such as `-n`, is
+    /// refused as [io::ErrorKind::Unsupported]. The script then moves the
+    /// whole directory instead of that entry.
+    pub skip_hidden: bool,
+}
+
+impl Fetchzip {
+    /// Unpack an archive like [nar_from_tarball] or [nar_from_zip], but
+    /// require exactly one top-level entry, as the `fetchzip` script does.
+    pub fn unpack(
+        self,
+        archive: &[u8],
+        nar_hash: &str,
+        limits: TarballLimits,
+    ) -> io::Result<TarballNar> {
+        let mut tree = if self.zip {
+            zip::read(archive, limits)?
+        } else {
+            read(archive, limits)?
+        };
+        if self.skip_hidden {
+            tree.root.retain(|name, _| !name.starts_with(b"."));
+        }
+        if tree.root.len() != 1 {
+            return Err(invalid("fetchzip requires exactly one top-level entry"));
+        }
+        if self.skip_hidden && tree.root.keys().any(|name| is_echo_option(name)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the fetchzip script reads the top-level name as an option of echo",
+            ));
+        }
+        let (nar, top_level, last_modified) = tree.finish()?;
+        Ok(TarballNar {
+            archive: limits.verify_nar(nar, nar_hash)?,
+            top_level,
+            last_modified,
+        })
+    }
+}
+
+/// Whether bash's `echo` takes a word as options instead of printing it.
+fn is_echo_option(word: &[u8]) -> bool {
+    word.strip_prefix(b"-")
+        .is_some_and(|flags| !flags.is_empty() && flags.iter().all(|flag| b"neE".contains(flag)))
+}
+
 fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, u64)> {
-    let limits = TarballLimits {
-        nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
-        entries: limits.entries.min(nar::MAX_NODES),
-    };
+    read(archive, limits)?.finish()
+}
+
+fn read(archive: &[u8], limits: TarballLimits) -> io::Result<Tree> {
+    read_counted(archive, limits, &mut TarballWork::default())
+}
+
+fn read_counted(archive: &[u8], limits: TarballLimits, work: &mut TarballWork) -> io::Result<Tree> {
+    let mut tree = Tree::new(limits);
+    let result = fill(&mut tree, archive, &mut work.bytes);
+    work.entries = work.entries.saturating_add(tree.entries);
+    result.map(|()| tree)
+}
+
+fn fill(tree: &mut Tree, archive: &[u8], bytes: &mut usize) -> io::Result<()> {
+    let limits = tree.limits;
     let decoded = Bounded {
-        inner: decompress(archive)?,
+        inner: Counted {
+            inner: decompress(archive)?,
+            bytes,
+        },
         // Content is charged against the NAR budget. Headers, extension
         // records and padding take at most a few blocks per entry.
         remaining: limits
             .nar_bytes
             .saturating_add(limits.entries.saturating_mul(4 << 10))
             .saturating_add(64 << 10),
-    };
-    let mut tree = Tree {
-        // Counted separately if it becomes the result's root.
-        root: BTreeMap::new(),
-        entries: 0,
-        content: 0,
-        data: FileData::new(),
-        top: None,
-        limits,
-        last_modified: 0,
     };
     let mut tar = tar::Archive::new(decoded);
     // Raw iteration keeps the tar crate from buffering GNU long names and
@@ -142,30 +229,7 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
         rest.remaining = MAX_PADDING;
         io::copy(&mut rest, &mut io::sink())?;
     }
-    drop(rest);
-    let mut top = std::mem::take(&mut tree.root);
-    let top_level = top.len();
-    let root = match top.pop_first() {
-        Some((_, Node::Directory(root))) if top.is_empty() => root,
-        first => {
-            if let Some((name, node)) = first {
-                top.insert(name, node);
-            }
-            // The archive root is an additional node.
-            if tree.entries >= limits.entries {
-                return Err(invalid("source archive exceeds entry limit"));
-            }
-            top
-        }
-    };
-    let mut out = Limited {
-        bytes: Vec::new(),
-        max: limits.nar_bytes,
-    };
-    write_string(&mut out, MAGIC)?;
-    encode(&mut out, &Node::Directory(root), &tree.data)?;
-    drop(tree.data);
-    Ok((out.bytes, top_level, tree.last_modified))
+    Ok(())
 }
 
 /// Serialize regular files as the canonical NAR of a source directory, as
@@ -392,12 +456,32 @@ impl Extensions {
 // Retained contents, names and link targets, checked while reading. The
 // encoded NAR has its own check with a different reason.
 fn content_limit() -> io::Error {
-    invalid("source archive content exceeds size limit")
+    too_large("source archive content exceeds size limit")
 }
 
 // Fail, rather than truncate, once the decompressed stream exceeds its bound.
 // More padding than any usual tar record size leaves after the end blocks.
 const MAX_PADDING: usize = 4 << 20;
+
+// Adds up what a decoder gave. A read that fails later in the stream may have
+// decoded as much as was asked for, so it counts in full.
+struct Counted<'a, R> {
+    inner: R,
+    bytes: &'a mut usize,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        let read = match &result {
+            Ok(read) => *read,
+            Err(_) if *self.bytes > 0 => buf.len(),
+            Err(_) => 0,
+        };
+        *self.bytes = self.bytes.saturating_add(read);
+        result
+    }
+}
 
 struct Bounded<R> {
     inner: R,
@@ -409,7 +493,7 @@ impl<R: Read> Read for Bounded<R> {
         if self.remaining == 0 {
             return match self.inner.read(&mut [0])? {
                 0 => Ok(0),
-                _ => Err(invalid("decompressed source archive exceeds limit")),
+                _ => Err(too_large("decompressed source archive exceeds limit")),
             };
         }
         let len = buf.len().min(self.remaining);
@@ -570,6 +654,50 @@ struct Tree {
 }
 
 impl Tree {
+    fn new(limits: TarballLimits) -> Self {
+        Self {
+            // Counted separately if it becomes the result's root.
+            root: BTreeMap::new(),
+            entries: 0,
+            content: 0,
+            data: FileData::new(),
+            top: None,
+            limits: TarballLimits {
+                nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
+                entries: limits.entries.min(nar::MAX_NODES),
+            },
+            last_modified: 0,
+        }
+    }
+
+    // Strip a lone top-level directory. Return the NAR, the number of
+    // top-level entries and the newest modification time.
+    fn finish(self) -> io::Result<(Vec<u8>, usize, u64)> {
+        let mut top = self.root;
+        let top_level = top.len();
+        let root = match top.pop_first() {
+            Some((_, Node::Directory(root))) if top.is_empty() => root,
+            first => {
+                if let Some((name, node)) = first {
+                    top.insert(name, node);
+                }
+                // The archive root is an additional node.
+                if self.entries >= self.limits.entries {
+                    return Err(too_large("source archive exceeds entry limit"));
+                }
+                top
+            }
+        };
+        let mut out = Limited {
+            bytes: Vec::new(),
+            max: self.limits.nar_bytes,
+        };
+        write_string(&mut out, MAGIC)?;
+        encode(&mut out, &Node::Directory(root), &self.data)?;
+        drop(self.data);
+        Ok((out.bytes, top_level, self.last_modified))
+    }
+
     fn add<R: Read>(&mut self, mut entry: tar::Entry<'_, R>, ext: Extensions) -> io::Result<()> {
         let kind = entry.header().entry_type();
         // Raw iteration reads data by the header size. Reject a PAX size
@@ -693,7 +821,7 @@ impl Tree {
         let mut count = |name: &[u8], depth: usize| {
             *entries += 1;
             if *entries > limits.entries {
-                return Err(invalid("source archive exceeds entry limit"));
+                return Err(too_large("source archive exceeds entry limit"));
             }
             let charge = match (depth, *top) {
                 (0, None) => {

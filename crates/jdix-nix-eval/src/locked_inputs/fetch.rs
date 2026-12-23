@@ -1,4 +1,4 @@
-use super::source::{component, sha256_sri};
+use super::source::{component, sha256_sri, subdirectory};
 use super::{Error, Forge, at_node, wire};
 use std::collections::BTreeMap;
 
@@ -12,6 +12,9 @@ pub enum Location {
     CachedPath,
     /// Fetch literal bytes and authenticate a regular-file NAR.
     File { url: String },
+    /// The null device: one empty regular file. Never open a host path or
+    /// try a download. [FetchPin::nar_hash] is always that of an empty file.
+    EmptyFile,
     /// A full commit on a forge. `host` is `None` for github.com, gitlab.com or git.sr.ht.
     Forge {
         forge: Forge,
@@ -25,9 +28,10 @@ pub enum Location {
     Tarball { url: String },
     /// A full commit of a Git repository served over smart HTTP(S) or `file://`.
     Git {
-        /// The repository URL exactly as locked: HTTPS without credentials,
-        /// query or fragment, or an absolute `file://` path without query or
-        /// fragment.
+        /// The repository URL as locked: HTTPS without credentials, query or
+        /// fragment, or an absolute `file://` path without query or fragment.
+        /// A `?dir=` that repeats the locked `dir` is left out, because it
+        /// selects a flake in the tree and is not part of the request.
         url: String,
         rev: String,
         /// Whether the lock was made from a shallow clone. Nix then records
@@ -93,15 +97,40 @@ impl FetchPin {
             && !rev.bytes().all(|b| b == b'0'))
         .then_some(())
     }
+
+    /// Whether [Self::shallow_request] refuses an HTTPS URL for its host. A
+    /// request with credentials, an invalid revision or hash or an overlong
+    /// URL has another reason. Only selects an error message.
+    pub(crate) fn unsupported_git_host(url: &str, rev: &str, hash: Option<&str>) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        if url.len() > 4096
+            || rest.contains('@')
+            || !super::source::revision(rev)
+            || rev.bytes().all(|b| b == b'0')
+            || hash.is_some_and(|h| !sha256_sri(h))
+        {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.split(':').next().unwrap_or_default();
+        !host.is_empty()
+            && !["github.com", "gitlab.com", "codeberg.org", "git.sr.ht"]
+                .iter()
+                .any(|known| host.eq_ignore_ascii_case(known))
+    }
 }
 
 /// List the independently pinned sources of a v7 lock, keyed by node
-/// label. In-snapshot ancestors share the caller-supplied root NAR
+/// label. Relative `path` inputs share the NAR of the flake declaring them
 /// and have no independent fetch pin. Unlike [super::resolve], this accepts `github`, `gitlab` and
 /// `sourcehut` nodes on any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
-/// or absolute `file://` URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
-/// With `verified-sources`, an indirect nixpkgs lock pointing to the
-/// exact content-addressed store path can return [Location::CachedPath].
+/// or absolute `file://` URL. `file` nodes need an identical original HTTPS URL and `flake = false`.
+/// So does the null device, `file:///dev/null` or `file:/dev/null`, which returns
+/// [Location::EmptyFile]. No other local file is accepted.
+/// With `verified-sources`, an indirect lock of `nixpkgs`, `nixpkgs-unstable`,
+/// `nixos-unstable` or `nixos-unstable-small` pointing to the exact content-addressed store path can return [Location::CachedPath].
 /// This never grants filesystem access. Other input types
 /// fail with [Error::UnsupportedType]. It does not resolve or check edges.
 ///
@@ -125,12 +154,144 @@ pub fn fetch_pins(lock: &str) -> Result<BTreeMap<String, FetchPin>, Error> {
     let raw = wire::parse(lock)?;
     raw.nodes
         .iter()
-        .filter(|(id, node)| **id != raw.root && node.ancestor().is_none())
+        .filter(|(id, node)| **id != raw.root && node.relative().is_none())
         .map(|(id, node)| {
             let pin = parse(id, node)?;
             Ok((id.clone(), pin))
         })
         .collect()
+}
+
+/// The nodes of a lock that can and cannot be fetched, by label.
+#[cfg(feature = "verified-sources")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AvailablePins {
+    pub pins: BTreeMap<String, FetchPin>,
+    /// Why each other node is unavailable. The labels and messages suit
+    /// [AvailableInputs::unavailable](crate::verified::AvailableInputs::unavailable).
+    pub unavailable: BTreeMap<String, Error>,
+}
+
+/// Like [fetch_pins], but set aside each node that this crate cannot fetch or
+/// cannot evaluate, with the reason. So is a node that locks a `rev` without a
+/// `narHash`, because nothing could verify its source. Any other malformed or
+/// unlocked node still fails the whole lock.
+///
+/// ```
+/// use jdix_nix_eval::locked_inputs::fetch_available_pins;
+/// let lock = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{"src":"src"}},
+///   "src":{"flake":false,"locked":{"type":"mercurial","url":"https://example.com/src",
+///   "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}}"#;
+/// let found = fetch_available_pins(lock).unwrap();
+/// assert!(found.pins.is_empty());
+/// assert!(found.unavailable["src"].to_string().contains("mercurial"));
+/// ```
+#[cfg(feature = "verified-sources")]
+pub fn fetch_available_pins(lock: &str) -> Result<AvailablePins, Error> {
+    let raw = wire::parse(lock)?;
+    let mut found = AvailablePins::default();
+    for (id, node) in &raw.nodes {
+        if *id == raw.root || node.relative().is_some() {
+            continue;
+        }
+        if let Some(copy) = super::unhashed(node) {
+            match parse(id, &copy) {
+                Err(err) if !err.is_unsupported() => return Err(err),
+                _ => found
+                    .unavailable
+                    .insert(id.clone(), Error::Unlocked(id.clone())),
+            };
+            continue;
+        }
+        // Some sources can be fetched, but evaluation does not support them.
+        let usable = || super::declarations::supported(id, node);
+        match parse(id, node).and_then(|pin| usable().map(|()| pin)) {
+            Ok(pin) => {
+                found.pins.insert(id.clone(), pin);
+            }
+            Err(err) if err.is_unsupported() => {
+                found.unavailable.insert(id.clone(), err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(found)
+}
+
+/// A source that evaluated code can also request, with the hash its lock node
+/// gives. The node itself has no archive that evaluation may read.
+#[cfg(feature = "verified-sources")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeptHash {
+    pub source: KeptSource,
+    /// The text of the lock. A request for a hash that is not canonical fails.
+    pub nar_hash: String,
+}
+
+#[cfg(feature = "verified-sources")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeptSource {
+    /// The archive of a commit on github.com.
+    GitHub {
+        owner: String,
+        repo: String,
+        rev: String,
+    },
+    /// The tree of a Git commit. Its ID names the same tree at every URL.
+    Git { rev: String, submodules: bool },
+}
+
+/// The hashes that `labels` of a lock give for sources which a request without
+/// a hash can name. Every other request has a hash of its own. This includes
+/// nodes that this crate does not support otherwise.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn kept_hashes<'l>(
+    lock: &str,
+    labels: impl Iterator<Item = &'l String>,
+) -> Result<Vec<KeptHash>, Error> {
+    let raw = wire::parse(lock)?;
+    Ok(labels
+        .filter_map(|label| raw.nodes.get(label)?.locked.as_ref())
+        .filter_map(kept_hash)
+        .collect())
+}
+
+#[cfg(feature = "verified-sources")]
+fn kept_hash(attrs: &wire::Attrs) -> Option<KeptHash> {
+    let text = |key| attrs.get(key).and_then(|v| v.as_str());
+    let set = |key| attrs.get(key).is_some_and(|v| v.as_bool() != Some(false));
+    let github = |owner: &str, repo: &str, rev: &str| KeptSource::GitHub {
+        owner: owner.into(),
+        repo: repo.into(),
+        rev: rev.into(),
+    };
+    let source = match text("type")? {
+        "github" if !attrs.contains_key("host") || text("host") == Some("github.com") => {
+            github(text("owner")?, text("repo")?, text("rev")?)
+        }
+        // The URL that a `github` request downloads.
+        "tarball" => {
+            let path = text("url")?.strip_prefix("https://github.com/")?;
+            let mut parts = path.split('/');
+            let (owner, repo) = (parts.next()?, parts.next()?);
+            let rev = match (parts.next()?, parts.next()?, parts.next()) {
+                ("archive", file, None) => file.strip_suffix(".tar.gz")?,
+                _ => return None,
+            };
+            github(owner, repo, rev)
+        }
+        // These options select another tree of the same commit.
+        "git" if !set("lfs") && !set("exportIgnore") => KeptSource::Git {
+            rev: text("rev")?.into(),
+            submodules: set("submodules"),
+        },
+        _ => return None,
+    };
+    Some(KeptHash {
+        source,
+        nar_hash: text("narHash")?.into(),
+    })
 }
 
 fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
@@ -151,8 +312,12 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
         {
             let source = super::file::source(id, node)?;
             return Ok(FetchPin {
-                location: Location::File {
-                    url: text("url")?.into(),
+                location: if source.forge == Forge::EmptyFile {
+                    Location::EmptyFile
+                } else {
+                    Location::File {
+                        url: text("url")?.into(),
+                    }
                 },
                 nar_hash: source.nar_hash,
             });
@@ -186,7 +351,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     if !sha256_sri(nar_hash)
         || attrs
             .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+            .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory))
         || ["lastModified", "revCount"]
             .iter()
             .any(|key| attrs.get(*key).is_some_and(|v| !v.is_u64()))
@@ -283,7 +448,7 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
         || attrs.get("ref").is_some_and(|r| !r.is_string())
         || attrs
             .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+            .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory))
         // Nix rejects a shallow fetch whose result lacks a locked revCount.
         || (shallow && rev_count.is_some())
     {
@@ -295,6 +460,10 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
     if flag("exportIgnore")? {
         return Err(unsupported("git export-ignore filtering"));
     }
+    // The server never sees a directory that the URL repeats.
+    let dir = attrs.get("dir").and_then(|v| v.as_str());
+    let url = super::git::without_directory(url, dir)
+        .ok_or_else(|| unsupported("git URL whose dir option differs from the locked dir"))?;
     if !(https_url(url) && !url.contains('?')) && !file_url(url) {
         return Err(unsupported(
             "git URL must be HTTPS or absolute file:// without credentials, query or fragment",

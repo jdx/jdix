@@ -25,9 +25,10 @@ mod platform;
 mod proxy;
 mod templates;
 
+use super::beneath::{Beneath, Found};
 use super::composer_deps::{
-    Archives, COMPOSER_JSON, COMPOSER_LOCK, ComposerDeps, Context, LockError, Package, bind,
-    has_hook, parse,
+    Archives, COMPOSER_JSON, COMPOSER_LOCK, ComposerDeps, Context, LockError, MAX_VERSION, Package,
+    bind, has_hook, parse,
 };
 use super::npm_deps::{Attributes, read_file, write_file};
 use super::php::{self, Object, Value, export_string, natural_order};
@@ -37,6 +38,8 @@ use crate::{BuildError, Input};
 use LockError::{Invalid as BadLock, Unsupported as UnsupportedLock};
 use serde::Deserialize;
 use serde_json::Map;
+use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
@@ -45,6 +48,37 @@ use std::path::Path;
 const HOOK: &str = "composerVendorHook";
 /// The largest file from Composer's sources has about 17 KiB.
 const MAX_SOURCE_FILE: u64 = 1 << 20;
+
+/// What is kept for the links, binaries and autoload rules of the lockfile and
+/// `composer.json`. Each can take much more than its bytes there, for a few of which
+/// a package's version, its directory or a namespace is copied. A whole project with
+/// Magento, with 214 packages, takes 0.7 MB.
+const MAX_KEPT: usize = 64 << 20;
+/// What one of them takes besides its text, in memory and in the generated files.
+const ITEM: usize = 128;
+/// The packages of the lockfile with the indentation that Composer writes, also in
+/// `installed.json`. So this refuses no lockfile that Composer wrote, since one has
+/// at most 16 MiB.
+const MAX_INDENTED: usize = 64 << 20;
+
+/// What is left of [`MAX_KEPT`].
+#[derive(Debug)]
+struct Budget(Cell<usize>);
+
+impl Budget {
+    fn new() -> Self {
+        Self(Cell::new(MAX_KEPT))
+    }
+
+    /// Count bytes before they are stored.
+    fn keep(&self, len: usize) -> Result<(), LockError> {
+        let left = self.0.get().checked_sub(len).ok_or_else(|| {
+            UnsupportedLock("needs over 64 MiB for links, binaries and autoload rules".into())
+        })?;
+        self.0.set(left);
+        Ok(())
+    }
+}
 
 /// What `composerVendorHook` reads.
 #[derive(Debug)]
@@ -160,11 +194,12 @@ pub(super) fn realize(
     }
     let project = read_file(&src.join(COMPOSER_JSON), COMPOSER_JSON, drv)?
         .ok_or_else(|| context.failed(format!("src has no {COMPOSER_JSON}")))?;
-    let root = Root::parse(&project, vendor).map_err(|error| match error {
+    let budget = Budget::new();
+    let root = Root::parse(&project, vendor, &budget).map_err(|error| match error {
         UnsupportedLock(reason) => context.unsupported(&format!("{COMPOSER_JSON} {reason}")),
         BadLock(reason) => context.failed(format!("invalid {COMPOSER_JSON}: {reason}")),
     })?;
-    let installed = Installed::parse(&bound.lock, &bound.packages, vendor)
+    let installed = Installed::parse(&bound.lock, &bound.packages, vendor, budget)
         .map_err(|error| context.lock_error(error))?;
 
     let archives = bound.packages.iter().filter(|p| p.archive.is_some());
@@ -217,7 +252,10 @@ pub(super) fn realize(
         }
     }
     archives.finish(&context)?;
-    let binaries = binaries(&context, &packages, &vendor_dir)?;
+    // The archives can have any links. From here on, no path of an archive or the
+    // lockfile is opened but through this.
+    let out = Beneath::open(out_path)?;
+    let binaries = binaries(&context, &packages, &out)?;
     // Nixpkgs had the newer version of the hook, which generates no autoloader,
     // before Composer 2.10.
     if vendor.composer >= [2, 10, 0] || matches(out_path)? {
@@ -231,13 +269,18 @@ pub(super) fn realize(
         let text = composer_file(&context, vendor.composer, path, upstream)?;
         write_file(&composer_dir.join(name), &text)?;
     }
-    for (name, text) in
-        installed.autoloader(&packages, &context, &root, vendor, src, &vendor_dir)?
-    {
+    for (name, text) in installed.autoloader(
+        &packages,
+        &context,
+        &root,
+        vendor,
+        &Beneath::open(src)?,
+        &out,
+    )? {
         write_file(&vendor_dir.join(name), &text)?;
     }
     if root.bin_dir {
-        write_proxies(&context, &binaries, vendor.composer, &vendor_dir)?;
+        write_proxies(&context, &binaries, vendor.composer, &out, &vendor_dir)?;
     }
     Ok(())
 }
@@ -255,64 +298,99 @@ fn is_executable(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// The binaries of all packages, by their name in `vendor/bin` with their path
-/// in `vendor`. Composer makes them executable. It ignores missing ones and
-/// those with the name of an earlier one.
+/// The binary of a package.
+struct Binary {
+    /// Its path in `vendor`, as Composer writes it in the proxy.
+    path: String,
+    /// The SHA-256 of the file's own path in the output, without links. Links
+    /// can lead many binaries to a file with a long path.
+    real: [u8; 32],
+}
+
+/// The binaries of all packages, by their name in `vendor/bin`. Composer makes
+/// them executable. It ignores missing ones and those with the name of an
+/// earlier one.
 fn binaries(
     context: &Context<'_>,
     packages: &[&Entry],
-    vendor_dir: &Path,
-) -> Result<BTreeMap<String, String>, BuildError> {
+    out: &Beneath,
+) -> Result<BTreeMap<String, Binary>, BuildError> {
     let mut binaries = BTreeMap::new();
     for entry in packages {
         let Some(package) = entry.path() else {
             continue;
         };
-        let directory = vendor_dir.join(package);
+        let directory = format!("vendor/{package}");
+        let inside = |real: &[u8]| {
+            real.strip_prefix(directory.as_bytes())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        };
         for bin in &entry.binaries {
+            let outside = || context.failed(format!("binary {bin:?} is outside of its package"));
             // A binary can be a link.
-            let real = match directory.join(bin).canonicalize() {
-                Ok(path) => path,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    continue;
+            let (real, file) = match out.find(&format!("{directory}/{bin}"))? {
+                Found::Missing => continue,
+                Found::File(real, file) => (real, Some(file)),
+                Found::Directory(real, _) => (real, None),
+                Found::Outside => return Err(outside()),
+                Found::Special => {
+                    return Err(context.failed(format!("binary {bin:?} is not a regular file")));
                 }
-                Err(err) => return Err(err.into()),
             };
-            let inside = real.starts_with(directory.canonicalize()?);
-            let Some(path) = autoload::normalize(bin).filter(|_| inside) else {
-                return Err(context.failed(format!("binary {bin:?} is outside of its package")));
-            };
+            let path = autoload::normalize(bin).filter(|_| inside(&real));
+            let path = path.ok_or_else(outside)?;
             let name = path.rsplit('/').next().unwrap_or_default();
-            if real.is_file() && !binaries.contains_key(name) {
-                set_mode(&real, 0o555)?;
-                binaries.insert(name.to_owned(), format!("{package}/{path}"));
+            if let Some(file) = file
+                && !binaries.contains_key(name)
+            {
+                make_executable(&file)?;
+                let path = format!("{package}/{path}");
+                let name = name.to_owned();
+                let real = Sha256::digest(&real).into();
+                binaries.insert(name, Binary { path, real });
             }
         }
     }
     Ok(binaries)
 }
 
+fn make_executable(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o555))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
 /// Write `vendor/bin`.
 fn write_proxies(
     context: &Context<'_>,
-    binaries: &BTreeMap<String, String>,
+    binaries: &BTreeMap<String, Binary>,
     composer: [u32; 3],
+    out: &Beneath,
     vendor_dir: &Path,
 ) -> Result<(), BuildError> {
     let directory = vendor_dir.join("bin");
     if !binaries.is_empty() {
         fs::create_dir_all(&directory)?;
     }
-    for (name, path) in binaries {
+    for (name, Binary { path, real }) in binaries {
+        // With a link before a `..`, the path in the proxy can be of another file.
+        let file = match out.find(&format!("vendor/{path}"))? {
+            Found::File(found, file) if Sha256::digest(&found)[..] == real[..] => file,
+            _ => {
+                return Err(context.unsupported(&format!(
+                    "{COMPOSER_LOCK} has a binary that is not the file at {path:?}"
+                )));
+            }
+        };
         let mut head = Vec::new();
-        fs::File::open(vendor_dir.join(path))?
-            .take(proxy::HEAD)
-            .read_to_end(&mut head)?;
+        file.take(proxy::HEAD).read_to_end(&mut head)?;
         let text = proxy::proxy(path, &head, composer).ok_or_else(|| {
             context.unsupported(&format!("{COMPOSER_LOCK} has the binary {path:?}"))
         })?;
@@ -368,11 +446,16 @@ struct Links {
 }
 
 impl Links {
-    fn of(package: &Object, name: &str, pretty_version: &str) -> Self {
-        Self {
-            replace: Self::to(package, "replace", name, pretty_version),
-            provide: Self::to(package, "provide", name, pretty_version),
-        }
+    fn of(
+        package: &Object,
+        name: &str,
+        pretty_version: &str,
+        budget: &Budget,
+    ) -> Result<Self, LockError> {
+        Ok(Self {
+            replace: Self::to(package, "replace", name, pretty_version, budget)?,
+            provide: Self::to(package, "provide", name, pretty_version, budget)?,
+        })
     }
 
     /// The name of the package and of each that it replaces or provides.
@@ -387,23 +470,25 @@ impl Links {
         key: &str,
         name: &str,
         pretty_version: &str,
-    ) -> BTreeMap<String, String> {
-        let mut links = links(package, key, name);
+        budget: &Budget,
+    ) -> Result<BTreeMap<String, String>, LockError> {
+        let mut links = links(package, key, name, budget)?;
         for version in links.values_mut() {
             if version == "self.version" {
+                budget.keep(pretty_version.len())?;
                 pretty_version.clone_into(version);
             }
         }
-        links
+        Ok(links)
     }
 }
 
 impl Root {
-    fn parse(text: &[u8], vendor: &ComposerVendor) -> Result<Self, LockError> {
-        let json: Value = serde_json::from_slice(text).map_err(|err| BadLock(err.to_string()))?;
-        let json = json
-            .as_object()
-            .ok_or_else(|| BadLock("not an object".into()))?;
+    fn parse(text: &[u8], vendor: &ComposerVendor, budget: &Budget) -> Result<Self, LockError> {
+        let json = serde_json::from_slice(text).map_err(|err| BadLock(err.to_string()))?;
+        let Value::Object(json) = json else {
+            return Err(BadLock("not an object".into()));
+        };
         let nested = |outer: &str, inner: &str| {
             let value = json.get(outer).and_then(Value::as_object)?.get(inner)?;
             (!value.is_empty()).then_some(value)
@@ -424,6 +509,10 @@ impl Root {
                 }
             }
         };
+        // Composer also writes a `.bat` file for each binary then.
+        if nested("config", "bin-compat").is_some_and(|value| value.as_str() == Some("full")) {
+            return Err(UnsupportedLock("has bin-compat full".into()));
+        }
         if json.get("target-dir").is_some() {
             return Err(UnsupportedLock("has a target-dir".into()));
         }
@@ -439,14 +528,19 @@ impl Root {
         let text = |key: &str| json.get(key).and_then(Value::as_str);
         let name = text("name").unwrap_or("__root__").to_lowercase();
         let pretty_version = text("version").unwrap_or(&vendor.version).to_owned();
+        if pretty_version.len() > MAX_VERSION {
+            return Err(UnsupportedLock(format!(
+                "has a version with more than {MAX_VERSION} bytes"
+            )));
+        }
         Ok(Self {
             version: normalize(&pretty_version)
                 .ok_or_else(|| UnsupportedLock(format!("has version {pretty_version:?}")))?,
             kind: text("type").unwrap_or("library").to_lowercase(),
-            links: Links::of(json, &name, &pretty_version),
+            links: Links::of(&json, &name, &pretty_version, budget)?,
             pretty_version,
             name,
-            json: json.clone(),
+            json,
             bin_dir,
         })
     }
@@ -460,6 +554,7 @@ struct Installed {
     content_hash: Option<String>,
     /// Whether the lockfile has packages for development, even if they are left out.
     has_dev: bool,
+    budget: Budget,
 }
 
 #[derive(Debug)]
@@ -488,6 +583,7 @@ impl Installed {
         lock: &[u8],
         packages: &[Package],
         vendor: &ComposerVendor,
+        budget: Budget,
     ) -> Result<Self, LockError> {
         #[derive(Deserialize)]
         struct Lock {
@@ -506,6 +602,13 @@ impl Installed {
         let dev = lock.packages_dev.unwrap_or_default();
         let has_dev = !dev.is_empty();
         let dev = dev.iter().filter(|_| !vendor.deps.no_dev);
+        let used = lock.packages.iter().chain(dev.clone());
+        // In the list `packages` of an object.
+        if used.map(|entry| indented(entry, 2)).sum::<usize>() > MAX_INDENTED {
+            return Err(UnsupportedLock(
+                "has packages that take over 64 MiB with indentation".into(),
+            ));
+        }
         let entries = lock.packages.iter().map(|entry| (entry, false));
         let packages = entries
             .chain(dev.map(|entry| (entry, true)))
@@ -514,7 +617,7 @@ impl Installed {
                 let object = entry
                     .as_object()
                     .ok_or_else(|| BadLock(format!("{} is not an object", package.name)))?;
-                let entry = Entry::parse(object, package, dev, vendor.composer)?;
+                let entry = Entry::parse(object, package, dev, vendor.composer, &budget)?;
                 // A plugin could install packages elsewhere.
                 if !vendor.no_plugins && entry.kind == "composer-plugin" {
                     return Err(UnsupportedLock(format!(
@@ -529,6 +632,7 @@ impl Installed {
             packages,
             content_hash: lock.content_hash,
             has_dev,
+            budget,
         })
     }
 
@@ -540,8 +644,8 @@ impl Installed {
         context: &Context<'_>,
         root: &Root,
         vendor: &ComposerVendor,
-        src: &Path,
-        vendor_dir: &Path,
+        src: &Beneath,
+        out: &Beneath,
     ) -> Result<Vec<(&'static str, Vec<u8>)>, BuildError> {
         let dev = !vendor.deps.no_dev;
         let parse = || {
@@ -549,35 +653,40 @@ impl Installed {
             let content_hash = self.content_hash.as_deref();
             let settings =
                 autoload::Settings::parse(config, content_hash, vendor.composer, vendor.php)?;
-            let requires = Links::to(&root.json, "require", &root.name, &root.pretty_version);
+            let budget = &self.budget;
+            let requires = |json, name, version| Links::to(json, "require", name, version, budget);
             let mut packages = vec![autoload::Package::new(
                 &root.name,
                 Some(String::new()),
-                &root.json,
+                autoload::Rules::parse(&root.name, &root.json, dev, budget)?,
                 &root.links,
-                requires,
+                requires(&root.json, &root.name, &root.pretty_version)?,
                 false,
-                dev,
-            )?];
+            )];
             for entry in installed {
-                let requires =
-                    Links::to(&entry.json, "require", &entry.name, &entry.pretty_version);
                 packages.push(autoload::Package::new(
                     &entry.name,
                     entry.path().map(|path| format!("vendor/{path}")),
-                    &entry.json,
+                    autoload::Rules::parse(&entry.name, &entry.json, false, budget)?,
                     &entry.links,
-                    requires,
+                    requires(&entry.json, &entry.name, &entry.pretty_version)?,
                     entry.dev,
-                    false,
-                )?);
+                ));
             }
             Ok((packages, settings))
         };
         let (packages, settings) = parse().map_err(|error| context.lock_error(error))?;
         // The lockfile tells what is only for development if there is any of it.
         let filter = !dev && !self.has_dev;
-        autoload::dump(context, &packages, filter, &settings, src, vendor_dir)
+        autoload::dump(
+            context,
+            &packages,
+            filter,
+            &settings,
+            &self.budget,
+            src,
+            out,
+        )
     }
 
     /// `vendor/composer/installed.json`.
@@ -617,15 +726,15 @@ impl Installed {
     /// version 2.8.4.
     fn php(&self, packages: &[&Entry], root: &Root, dev: bool, composer: [u32; 3]) -> String {
         /// Versions with their place.
-        type List = BTreeMap<String, usize>;
+        type List<'a> = BTreeMap<&'a str, usize>;
         /// What a version of a package is recorded for.
         #[derive(Default)]
-        struct Version {
+        struct Version<'a> {
             /// The lines of a package that is there.
             package: String,
             dev: Option<bool>,
-            replaced: List,
-            provided: List,
+            replaced: List<'a>,
+            provided: List<'a>,
         }
         let line = |level: usize, key: &str, value: &str| {
             format!("{}'{key}' => {value},\n", "    ".repeat(level))
@@ -690,7 +799,7 @@ impl Installed {
                         &mut entry.provided
                     };
                     let place = list.len();
-                    list.entry(version.clone()).or_insert(place);
+                    list.entry(version).or_insert(place);
                 }
             }
         }
@@ -765,16 +874,22 @@ impl Entry {
         package: &Package,
         dev: bool,
         composer: [u32; 3],
+        budget: &Budget,
     ) -> Result<Self, LockError> {
         let invalid = |what: &str| BadLock(format!("{}: {what}", package.name));
         let name = package.name.to_lowercase();
         let pretty_version = &package.version;
-        let version = normalize(pretty_version).ok_or_else(|| {
-            UnsupportedLock(format!(
-                "has version {pretty_version:?} of {}",
-                package.name
-            ))
-        })?;
+        let unsupported =
+            |version: &str| UnsupportedLock(format!("has version {version:?} of {}", package.name));
+        let version = normalize(pretty_version).ok_or_else(|| unsupported(pretty_version))?;
+        // Composer prefers the normalized version of a lockfile that has one, unless
+        // it is the one with which Composer 1 marked a default branch.
+        let given = entry.get("version_normalized").and_then(Value::as_str);
+        let version = match given.filter(|given| *given != "9999999-dev") {
+            Some(given) if normalize(given).as_deref() == Some(given) => given.to_owned(),
+            Some(given) => return Err(unsupported(given)),
+            None => version,
+        };
         if entry.get("target-dir").is_some() {
             return Err(UnsupportedLock(format!(
                 "has a target-dir of {}",
@@ -815,7 +930,7 @@ impl Entry {
         let [source, dist] = references;
 
         for key in ["require", "conflict", "provide", "replace", "require-dev"] {
-            let links = links(entry, key, &name);
+            let links = links(entry, key, &name, budget)?;
             if !links.is_empty() {
                 let links = links
                     .into_iter()
@@ -828,17 +943,15 @@ impl Entry {
             let suggest = suggest.into_iter().map(|(key, reason)| {
                 let own = reason.as_str().map(str::trim) == Some("self.version");
                 let reason = if own {
+                    budget.keep(ITEM + key.len() + pretty_version.len())?;
                     pretty_version.as_str().into()
                 } else {
                     reason.clone()
                 };
-                (key.to_owned(), reason)
+                Ok((key.to_owned(), reason))
             });
-            push(
-                &mut json,
-                "suggest",
-                Some(suggest.collect::<Object>().into()),
-            );
+            let suggest: Object = suggest.collect::<Result<_, LockError>>()?;
+            push(&mut json, "suggest", Some(suggest.into()));
         }
         for (key, since) in [("time", [2, 0, 0]), ("published-time", [2, 11, 0])] {
             if let Some(time) = entry.get(key).filter(|_| composer >= since) {
@@ -857,15 +970,12 @@ impl Entry {
         let array = |key: &str| entry.get(key).filter(|value| value.is_array()).cloned();
         let filled = |key: &str| entry.get(key).filter(|value| !value.is_empty()).cloned();
         let text = |key: &str| filled(key).filter(|value| value.as_str().is_some());
-        let binaries = entry.get("bin").map(list).unwrap_or_default();
-        let binaries = binaries
-            .iter()
-            .map(|bin| {
-                bin.as_str()
-                    .map(|bin| bin.trim_start_matches('/').to_owned())
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| invalid("bin"))?;
+        let mut binaries = Vec::new();
+        for bin in entry.get("bin").map(list).unwrap_or_default() {
+            let bin = bin.as_str().ok_or_else(|| invalid("bin"))?;
+            budget.keep(ITEM + package.name.len() + bin.len())?;
+            binaries.push(bin.trim_start_matches('/').to_owned());
+        }
         let bin: Vec<Value> = binaries.iter().map(|bin| bin.as_str().into()).collect();
         push(&mut json, "bin", Some(bin.into()));
         json.push("type", kind.as_str());
@@ -893,7 +1003,7 @@ impl Entry {
         if let Some(scripts) = entry.get("scripts").and_then(Value::as_object) {
             let scripts = scripts
                 .iter()
-                .map(|(event, listeners)| (event.to_owned(), list(listeners).into()));
+                .map(|(event, listeners)| (event.to_owned(), list(listeners).to_vec().into()));
             push(
                 &mut json,
                 "scripts",
@@ -941,9 +1051,12 @@ impl Entry {
         let requires = requires
             .into_iter()
             .flat_map(Object::iter)
-            .map(|(target, _)| target.to_lowercase())
-            .filter(|target| *target != name)
-            .collect();
+            .map(|(target, _)| {
+                budget.keep(ITEM + target.len())?;
+                Ok(target.to_lowercase())
+            })
+            .filter(|target| target.as_ref() != Ok(&name))
+            .collect::<Result<_, LockError>>()?;
         let modifies_downloads = kind == "composer-plugin"
             && entry
                 .get("extra")
@@ -951,7 +1064,7 @@ impl Entry {
                 .and_then(|extra| extra.get("plugin-modifies-downloads"))
                 == Some(&Value::Bool(true));
         Ok(Self {
-            links: Links::of(entry, &name, pretty_version),
+            links: Links::of(entry, &name, pretty_version, budget)?,
             requires,
             modifies_downloads,
             json,
@@ -977,22 +1090,49 @@ fn push(json: &mut Object, key: &str, value: Option<Value>) {
 }
 
 /// PHP's `(array)` of a value.
-fn list(value: &Value) -> Vec<Value> {
+fn list(value: &Value) -> &[Value] {
     match value {
-        Value::List(items) => items.clone(),
-        value => vec![value.clone()],
+        Value::List(items) => items,
+        value => std::slice::from_ref(value),
+    }
+}
+
+/// About how many bytes [`Value::to_json`] writes for a value at a level of
+/// indentation.
+fn indented(value: &Value, level: usize) -> usize {
+    let line = |item: &Value| 4 * (level + 1) + 2 + indented(item, level + 1);
+    let end = 4 * level + 3;
+    match value {
+        Value::String(text) => text.len() + 2,
+        Value::List(items) => items.iter().map(line).sum::<usize>() + end,
+        Value::Object(object) => {
+            let lines = object.iter().map(|(key, item)| key.len() + 4 + line(item));
+            lines.sum::<usize>() + end
+        }
+        _ => 1,
     }
 }
 
 /// The links of a package to others, by their name in lower case.
-fn links(package: &Object, key: &str, name: &str) -> BTreeMap<String, String> {
-    let links = package.get(key).and_then(Value::as_object);
-    links
-        .into_iter()
-        .flat_map(Object::iter)
-        .filter_map(|(target, version)| Some((target.to_lowercase(), version.as_str()?.to_owned())))
-        .filter(|(target, _)| target != name)
-        .collect()
+fn links(
+    package: &Object,
+    key: &str,
+    name: &str,
+    budget: &Budget,
+) -> Result<BTreeMap<String, String>, LockError> {
+    let mut links = BTreeMap::new();
+    let all = package.get(key).and_then(Value::as_object);
+    for (target, version) in all.into_iter().flat_map(Object::iter) {
+        let Some(version) = version.as_str() else {
+            continue;
+        };
+        budget.keep(ITEM + target.len() + version.len())?;
+        let target = target.to_lowercase();
+        if target != name {
+            links.insert(target, version.to_owned());
+        }
+    }
+    Ok(links)
 }
 
 /// Whether Composer takes a name for PHP itself, an extension or a library.
@@ -1141,7 +1281,8 @@ mod tests {
         for (composer, kept) in [([2, 10, 3], false), ([2, 11, 0], true)] {
             let mut vendor = ComposerVendor::for_tests();
             vendor.composer = composer;
-            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
+            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new())
+                .expect("a lock");
             assert_eq!(installed.json(false).to_json().contains(time), kept);
         }
     }
@@ -1166,8 +1307,9 @@ mod tests {
             let packages = packages.expect("packages of the lock");
             let mut vendor = ComposerVendor::for_tests();
             vendor.composer = composer;
-            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
-            let root = Root::parse(b"{}", &vendor).expect("a project");
+            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new())
+                .expect("a lock");
+            let root = Root::parse(b"{}", &vendor, &Budget::new()).expect("a project");
             let packages = order::installed(&installed.packages).expect("few links");
             let php = installed.php(&packages, &root, false, composer);
             let (_, list) = php.split_once("'provided' => array(").expect("a list");
@@ -1194,6 +1336,7 @@ mod tests {
     /// As Composer 2.7.9 to 2.11.4 do. Without development packages they leave
     /// the rules of a package that nothing requires out, but not its include
     /// paths. Files with other extensions have no classes, listed or not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn maps_the_files_and_include_paths_that_composer_does() {
         let package = |name: &str, autoload: serde_json::Value| {
@@ -1232,10 +1375,11 @@ mod tests {
         let lock = lock.to_string();
         let vendor = ComposerVendor::for_tests();
         let project = br#"{ "require": { "a/map": "*" } }"#;
-        let root = Root::parse(project, &vendor).expect("a project");
+        let root = Root::parse(project, &vendor, &Budget::new()).expect("a project");
         let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
         let packages = packages.expect("packages of the lock");
-        let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
+        let installed =
+            Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new()).expect("a lock");
         let packages = order::installed(&installed.packages).expect("few links");
 
         let dir = tempfile::tempdir().expect("a directory");
@@ -1252,7 +1396,14 @@ mod tests {
             hook: HOOK,
         };
         let output = installed
-            .autoloader(&packages, &context, &root, &vendor, &src, &vendor_dir)
+            .autoloader(
+                &packages,
+                &context,
+                &root,
+                &vendor,
+                &Beneath::open(&src).expect("src"),
+                &Beneath::open(dir.path()).expect("the output"),
+            )
             .expect("an autoloader");
         let paths = |name: &str| {
             let (_, text) = output.iter().find(|(path, _)| *path == name).expect(name);
@@ -1278,6 +1429,238 @@ mod tests {
             paths("composer/include_paths.php"),
             ["map/lib", "unused/lib"]
         );
+    }
+
+    /// A lockfile with `more` in the entry of one package, and what is left after
+    /// everything that is kept for it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn budget_left(more: &serde_json::Value, budget: usize) -> Result<usize, String> {
+        let mut entry = serde_json::json!({
+            "name": "a/b",
+            "version": "1.0",
+            "dist": { "type": "zip", "url": "https://example.invalid/a.zip" },
+        });
+        let more = more.as_object().expect("an object").clone();
+        entry.as_object_mut().expect("an object").extend(more);
+        let lock = serde_json::json!({ "content-hash": "0a", "packages": [entry] }).to_string();
+        let vendor = ComposerVendor::for_tests();
+        let budget = Budget(Cell::new(budget));
+        let project = br#"{ "require": { "a/b": "*" } }"#;
+        let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
+        let packages = packages.expect("packages of the lock");
+        let text = |error| format!("{error:?}");
+        let root = Root::parse(project, &vendor, &budget).map_err(text)?;
+        let installed =
+            Installed::parse(lock.as_bytes(), &packages, &vendor, budget).map_err(text)?;
+        let packages = order::installed(&installed.packages).expect("few links");
+        let dir = tempfile::tempdir().expect("a directory");
+        fs::create_dir_all(dir.path().join("vendor/a/b")).expect("a directory");
+        let context = Context {
+            drv: "a.drv",
+            hook: HOOK,
+        };
+        let beneath = || Beneath::open(dir.path()).expect("a directory");
+        installed
+            .autoloader(&packages, &context, &root, &vendor, &beneath(), &beneath())
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(installed.budget.0.get())
+    }
+
+    /// Everything that a lockfile can have many of is in one budget, with what is
+    /// copied for it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn counts_what_is_kept_of_a_lockfile() {
+        let with = |more| budget_left(&more, MAX_KEPT).expect("little");
+        let namespace = format!("{}\\", "N".repeat(1000));
+        let own = "self.version";
+        // Two of each kind, and what each of these takes besides `ITEM`.
+        for (more, text) in [
+            // Once as it is, and once with the package's directory.
+            (
+                serde_json::json!({ "autoload": { "psr-4": { (&namespace): ["x", "x"] } } }),
+                ITEM + 1001 + "x".len() + "vendor/a/bx".len(),
+            ),
+            (
+                serde_json::json!({ "autoload": { "psr-0": { (&namespace): ["x", "x"] } } }),
+                ITEM + 1001 + "x".len() + "vendor/a/bx".len(),
+            ),
+            (
+                serde_json::json!({ "autoload": { "files": ["x", "y"] } }),
+                ITEM + "x".len() + "vendor/a/bx".len(),
+            ),
+            (
+                serde_json::json!({ "autoload": { "classmap": ["", "."] } }),
+                ITEM + "vendor/a/b".len(),
+            ),
+            (
+                serde_json::json!({ "autoload": { "exclude-from-classmap": ["**x", "*x*"] } }),
+                ITEM + "**x".len() + "vendor/a/b**x".len() + 5 * 48,
+            ),
+            (
+                serde_json::json!({ "include-path": ["x", "x"] }),
+                ITEM + "x".len() + "vendor/a/bx".len(),
+            ),
+            (serde_json::json!({ "bin": ["x", "y"] }), "a/bx".len()),
+            // For the lockfile's entry, the order of the packages and the autoloader.
+            (
+                serde_json::json!({ "require": { "c/d": "1", "c/e": "2" } }),
+                2 * ITEM + 2 * "c/d1".len() + "c/d".len(),
+            ),
+            // The version of the package is there instead.
+            (
+                serde_json::json!({ "replace": { "c/d": own, "c/e": own } }),
+                ITEM + 2 * "c/dself.version".len() + "1.0".len(),
+            ),
+            (
+                serde_json::json!({ "suggest": { "c/d": own, "c/e": own } }),
+                "c/d1.0".len(),
+            ),
+        ] {
+            let used = with(serde_json::json!({})) - with(more.clone());
+            assert!(used >= 2 * (ITEM + text), "{more}: {used}");
+            let all = MAX_KEPT - with(more.clone());
+            assert_eq!(budget_left(&more, all), Ok(0), "{more}");
+            for budget in [all - 1, all - used, all - used / 2] {
+                let error = budget_left(&more, budget).expect_err("too much");
+                assert!(error.contains("Unsupported"), "{error}");
+                assert!(error.contains("needs over 64 MiB"), "{error}");
+            }
+        }
+    }
+
+    /// Lists in each other make a small lockfile large in `installed.json`.
+    #[test]
+    fn limits_the_indentation_of_a_lockfile() {
+        let lock = |count: usize| {
+            let values = vec!["1"; count].join(",");
+            let (open, close) = ("[".repeat(100), "]".repeat(100));
+            format!(
+                r#"{{ "packages": [{{
+                    "name": "a/b", "version": "1.0", "type": "metapackage",
+                    "funding": {open}{values}{close}
+                }}] }}"#
+            )
+        };
+        let parse = |count| {
+            let lock = lock(count);
+            let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
+            let packages = packages.expect("packages of the lock");
+            let vendor = ComposerVendor::for_tests();
+            Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new())
+        };
+        let small = parse(1000).expect("a lock");
+        let text = small.json(false).to_json().len();
+        let counted = indented(&Value::Object(small.packages[0].json.clone()), 2);
+        assert!(
+            (text - 1000..text + 1000).contains(&counted),
+            "{text} {counted}"
+        );
+        let error = parse(200_000).expect_err("too much");
+        assert!(matches!(error, UnsupportedLock(text) if text.contains("with indentation")));
+    }
+
+    /// Links inside a package work as in Composer. No path or link leads the
+    /// proxies to another file than the one that is checked.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn follows_the_links_of_binaries_inside_their_package() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("a directory");
+        let out = dir.path().join("out");
+        let package = out.join("vendor/a/b");
+        for path in ["d/e", "bin"] {
+            fs::create_dir_all(package.join(path)).expect("a directory");
+        }
+        fs::create_dir_all(out.join("vendor/a/c")).expect("a directory");
+        for (path, text) in [
+            ("vendor/a/b/d/x", "<?php echo 1;"),
+            ("vendor/a/b/d/sh", "#!/bin/sh"),
+            ("vendor/a/c/other", "<?php"),
+            ("composer.json", "{}"),
+            ("../secret", "<?php secret();"),
+        ] {
+            write_file(&out.join(path), text.as_bytes()).expect("a file");
+        }
+        let mut mkfifo = std::process::Command::new("mkfifo");
+        let status = mkfifo.arg(package.join("fifo")).status();
+        assert!(status.expect("mkfifo").success());
+        for (link, target) in [
+            ("bin/run", "../d/x"),
+            ("bin/again", "run"),
+            ("dir", "d"),
+            ("l", "d/e"),
+            ("gone", "nothing"),
+            // What `l/../…` is without its link.
+            ("x", "/etc"),
+            ("sh", "../../../../secret"),
+            ("absolute", "/etc/passwd"),
+            ("other", "../c/other"),
+            ("project", "../../../composer.json"),
+            ("up", "../../.."),
+        ] {
+            symlink(target, package.join(link)).expect("a link");
+        }
+        let context = Context {
+            drv: "a.drv",
+            hook: HOOK,
+        };
+        let beneath = Beneath::open(&out).expect("the output");
+        let proxies = |bins: &[&str]| {
+            let package = serde_json::json!({
+                "name": "a/b", "version": "1.0", "bin": bins,
+                "dist": { "type": "zip", "url": "https://example.invalid/a.zip" },
+            });
+            let lock = serde_json::json!({ "packages": [package] }).to_string();
+            let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
+            let packages = packages.expect("packages of the lock");
+            let vendor = ComposerVendor::for_tests();
+            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor, Budget::new())
+                .expect("a lock");
+            let packages: Vec<_> = installed.packages.iter().collect();
+            let _ = fs::remove_dir_all(out.join("vendor/bin"));
+            let binaries = binaries(&context, &packages, &beneath)?;
+            let vendor_dir = out.join("vendor");
+            write_proxies(&context, &binaries, vendor.composer, &beneath, &vendor_dir)
+        };
+
+        proxies(&["bin/run", "bin/again", "dir/sh", "gone", "d", "d/x/"]).expect("proxies");
+        let proxy = |name: &str| fs::read_to_string(out.join("vendor/bin").join(name));
+        // By its contents, a PHP proxy and not one for a shell.
+        for name in ["run", "again"] {
+            let text = proxy(name).expect("a proxy");
+            assert!(text.starts_with("#!/usr/bin/env php\n<?php"), "{text}");
+            assert!(text.contains(&format!("'/a/b/bin/{name}'")), "{text}");
+        }
+        assert!(proxy("sh").expect("a proxy").contains("'../a/b/dir'"));
+        let names = fs::read_dir(out.join("vendor/bin")).expect("proxies");
+        assert_eq!(names.count(), 3);
+        for (path, executable) in [("d/x", true), ("d/sh", true), ("../c/other", false)] {
+            let meta = fs::metadata(package.join(path)).expect("a file");
+            assert_eq!(is_executable(&meta), executable, "{path}");
+        }
+
+        for (bin, reason) in [
+            ("l/../x", "not the file at \"a/b/x\""),
+            ("l/../sh", "not the file at \"a/b/sh\""),
+            ("x", "outside of its package"),
+            ("x/passwd", "outside of its package"),
+            ("sh", "outside of its package"),
+            ("absolute", "outside of its package"),
+            ("other", "outside of its package"),
+            ("../c/other", "outside of its package"),
+            ("project", "outside of its package"),
+            ("up/composer.json", "outside of its package"),
+            ("../../../../secret", "outside of its package"),
+            ("fifo", "is not a regular file"),
+        ] {
+            let error = proxies(&[bin]).expect_err(bin).to_string();
+            assert!(error.contains(reason), "{bin}: {error}");
+        }
+        for path in ["secret", "out/composer.json", "out/vendor/a/c/other"] {
+            let meta = fs::metadata(dir.path().join(path)).expect("a file");
+            assert!(!is_executable(&meta), "{path}");
+        }
     }
 
     #[test]

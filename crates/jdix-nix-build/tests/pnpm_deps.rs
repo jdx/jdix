@@ -686,6 +686,160 @@ fn realizes_the_store_of_each_fetcher_version() {
     }
 }
 
+#[test]
+fn installs_from_a_directory_of_the_source() {
+    let realize = |root: &str, files: &[(&str, &str)]| {
+        let dirs = Dirs::new();
+        let lock = lock();
+        let mut all = vec![
+            ("app/ui/package.json", "{}"),
+            ("app/ui/pnpm-lock.yaml", &lock),
+        ];
+        all.extend(files);
+        all.sort_unstable();
+        let inputs = dirs.source(&all);
+        let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+        drv["env"]["sourceRoot"] = json!(root);
+        dirs.realize(&drv, &inputs, get).map_err(|e| e.to_string())
+    };
+    realize("source/app/ui", &[("pnpm-lock.yaml", "other")]).unwrap();
+    for (root, files, reason) in [
+        ("source", vec![], "pnpm-lock.yaml"),
+        ("other/app/ui", vec![], "sourceRoot other/app/ui"),
+        ("source/app/web", vec![], "no directory app/web"),
+        // pnpm would install the workspace above.
+        (
+            "source/app/ui",
+            vec![("app/pnpm-workspace.yaml", "packages: []\n")],
+            "is in another workspace",
+        ),
+        (
+            "source/app/ui",
+            vec![("app/ui/.npmrc", "production=true")],
+            "production in .npmrc",
+        ),
+    ] {
+        let error = realize(root, &files).unwrap_err();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
+fn accepts_options_that_change_nothing_in_the_store() {
+    let with = |filter: &str, setting: &str| {
+        let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, filter);
+        let install = drv["env"]["installPhase"].as_str().unwrap();
+        let install = install.replace("pnpm install", &format!("{setting}\npnpm install"));
+        drv["env"]["installPhase"] = json!(install);
+        let dirs = Dirs::new();
+        let inputs = dirs.workspace();
+        dirs.realize(&drv, &inputs, get).map_err(|e| e.to_string())
+    };
+    with(
+        "--shamefully-hoist '--network-concurrency=2'",
+        "pnpm config set fetch-timeout 300000",
+    )
+    .unwrap();
+    for (flags, setting) in [
+        ("--prod", ""),
+        ("--shamefully-hoist --prod", ""),
+        ("'--network-concurrency=2 --prod'", ""),
+        ("", "pnpm config set fetch-timeout $(id)"),
+        ("", "pnpm config set registry 1"),
+    ] {
+        let error = with(flags, setting).unwrap_err();
+        assert!(error.contains("installPhase"), "{flags} {setting}: {error}");
+    }
+}
+
+/// What pnpm 11 and later write before a lockfile, for a project that pins its
+/// pnpm.
+const ENVIRONMENT: &str = "---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.0.0
+        version: 12.0.0
+
+packages:
+
+  pnpm@12.0.0:
+    resolution: {integrity: sha512-AA==}
+
+snapshots:
+
+  pnpm@12.0.0: {}
+
+---
+";
+
+#[test]
+fn skips_the_document_before_the_lockfile() {
+    let realize = |pnpm: &str, lock: &str| {
+        // pnpm since 10.27 needs a fixup that removes its links.
+        let mut drv = deps(&expected(3, 10, ALL), 3, pnpm, "");
+        let fixup = drv["env"]["fixupPhase"].as_str().unwrap();
+        let links = "rm -rf $storePath/{v3,v10}/projects\n\nrunHook postFixup";
+        drv["env"]["fixupPhase"] = json!(fixup.replace("runHook postFixup", links));
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("package.json", "{}"), ("pnpm-lock.yaml", lock)]);
+        let mut requested = BTreeSet::new();
+        dirs.realize(&drv, &inputs, |url| {
+            requested.insert(url.to_owned());
+            get(url)
+        })
+        .map(|_| requested)
+    };
+    let new = PNPM_10.replace("10.26.1", "10.33.0");
+    let old = PNPM_10.replace("10.26.1", "10.32.1");
+    let lock = lock();
+    let both = format!("{ENVIRONMENT}{lock}");
+    // Nothing of the first document is downloaded, and nothing in it is read.
+    let urls = BTreeSet::from([LEFT_URL, RIGHT_URL, TOOL_URL].map(str::to_owned));
+    for lock in [&lock, &both, &format!("---\n&a [\n---\n{lock}")] {
+        assert_eq!(realize(&new, lock).unwrap(), urls);
+    }
+    assert_eq!(realize(&old, &lock).unwrap(), urls);
+    for (pnpm, lock, reason) in [
+        // pnpm before 10.33 takes only one document.
+        (&old, both.clone(), "invalid pnpm-lock.yaml: line 1"),
+        // Later ones look for no more than two.
+        (
+            &new,
+            format!("{ENVIRONMENT}{both}"),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        (&new, format!("{both}---\n"), "invalid pnpm-lock.yaml: line"),
+        // No pnpm writes a marker without a first document, or another one.
+        (
+            &new,
+            format!("---\n{lock}"),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        (
+            &new,
+            both.replacen("---", "--- #", 1),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        // pnpm 10 does not find these either.
+        (
+            &new,
+            both.replace('\n', "\r\n"),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        // The first document alone is no lockfile.
+        (&new, ENVIRONMENT.to_owned(), "lockfileVersion"),
+    ] {
+        let error = realize(pnpm, &lock).unwrap_err().to_string();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
 /// The lockfile of a workspace whose root project does not link to another one,
 /// but `packages/other` does.
 fn unlinked() -> String {
@@ -740,7 +894,30 @@ fn installs_only_the_filtered_workspaces() {
             ("'--filter=.' '--filter=@app/web'", ALL),
             // pnpm does not follow a link between two other projects.
             ("--filter=other", &ALL[..2]),
+            // It does if asked for the dependencies.
+            ("--filter=other...", ALL),
+            ("'--filter=@app/web...'", ALL),
+            ("--filter=app...", &ALL[..2]),
         ],
+    );
+    // A project can depend on a copy of another one, with its peers.
+    let copied = unlinked()
+        .replace("link:../web", "file:packages/web(left@1.0.0)")
+        .replace(
+            "packages:\n\n",
+            "packages:\n\n  '@app/web@file:packages/web':\n    resolution: {directory: packages/web, type: directory}\n\n",
+        )
+        .replace(
+            "snapshots:\n\n",
+            "snapshots:\n\n  '@app/web@file:packages/web(left@1.0.0)': {}\n\n",
+        )
+        .replacen("      web:\n", "      '@app/web':\n", 1);
+    assert_eq!(copied.matches("file:packages/web").count(), 3);
+    filters(
+        PNPM_9,
+        ["", ""],
+        copied,
+        &[("--filter=other", &ALL[..2]), ("--filter=other...", ALL)],
     );
     // So is a project it links to.
     filters(
@@ -884,8 +1061,8 @@ fn fails_closed_on_unsupported_derivations() {
         ),
         (
             "sourceRoot",
-            "source/web".into(),
-            "sourceRoot is unsupported",
+            "source/../web".into(),
+            "fetchPnpmDeps sourceRoot source/../web",
         ),
         ("dontUnpack", "1".into(), "dontUnpack is unsupported"),
         ("dontBuild", String::new(), "requires dontBuild"),
@@ -1065,16 +1242,18 @@ packages:
         // The document before the last one is for pnpm itself, which does not
         // install from it: nixpkgs sets `pm_on_fail=ignore`, and settings with
         // `configDependencies` are refused.
-        (own + &lock(), "", "", None),
+        (format!("{own}{}", lock()), "", "", None),
+        (
+            format!("\u{feff}{own}{}", lock()).replace('\n', "\r\n"),
+            "",
+            "",
+            None,
+        ),
+        (format!("{own}{own}{}", lock()), "", "", Some("line 1")),
         // Only pnpm-workspace.yaml has settings.
         (lock(), "node-linker=hoisted", "", None),
         (lock(), "", "nodeLinker: hoisted\n", None),
-        (
-            format!("---\n{}", lock()),
-            "",
-            "",
-            Some("lockfileVersion other than 9.0"),
-        ),
+        (format!("---\n{}", lock()), "", "", Some("line 1")),
         (
             twice,
             "",

@@ -1,5 +1,8 @@
-//! An indirect nixpkgs lock can designate an immutable source in the
-//! logical Nix store. Validate the identity without opening that path.
+//! An indirect lock of `nixpkgs`, or of a nixpkgs channel name, can designate
+//! an immutable source in the logical Nix store. Validate the identity without
+//! opening that path. The lock doesn't show which channel the source came from.
+//! Its `narHash` alone fixes the contents, for either kind of name.
+use super::release::unstable_channel;
 use super::source::{revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
 use jdix_store::{derivation::FixedHash, identity};
@@ -11,10 +14,14 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     if !node.flake
         || original.len() != 2
         || original.get("type").and_then(|x| x.as_str()) != Some("indirect")
-        || original.get("id").and_then(|x| x.as_str()) != Some("nixpkgs")
     {
         return Err(unsupported());
     }
+    let name = original
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|name| *name == "nixpkgs" || unstable_channel(name))
+        .ok_or_else(unsupported)?;
     let attrs = node.locked.as_ref().ok_or_else(unsupported)?;
     if attrs.keys().any(|k| {
         !matches!(
@@ -53,7 +60,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     Ok(Source {
         forge: Forge::CachedPath,
         host: None,
-        owner: "nixpkgs".into(),
+        owner: name.into(),
         repo: path,
         rev,
         nar_hash: hash.into(),

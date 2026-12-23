@@ -4,7 +4,7 @@ mod structured;
 
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
-use super::{Error, Forge, Graph, Source, resolve_lock, wire};
+use super::{Error, Forge, Graph, Source, Unavailable, resolve_lock, wire};
 use crate::bundle::Origin;
 use crate::parse::{self, Binding, Expr, Param, ParseState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,15 +31,22 @@ use std::collections::{BTreeMap, BTreeSet};
 /// An indirect input may likewise spell out `type`, `id` and any `ref` or
 /// `rev`, or write its shorthand with the `flake:` scheme.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
-/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
+/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query, and
+/// `dir=SUBDIR` when the original and locked records both name that directory.
 /// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
 /// can pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
 /// `nixpkgs/CHANNEL` must match the original ID and channel.
+/// The bare names `nixpkgs-unstable`, `nixos-unstable` and `nixos-unstable-small`
+/// must match an indirect original with that ID, locked to a release of the
+/// channel of the same name.
 /// A literal GitHub `/archive/FULL_REV.tar.gz` URL must match the lock
-/// byte for byte. The bare `nixpkgs` shorthand can also use a pinned
+/// byte for byte. Any other plain HTTPS archive URL must equal the original,
+/// and the lock records it again or the server's immutable link for it.
+/// The bare `nixpkgs` shorthand can also use a pinned
 /// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
-/// whose logical store path matches its SHA-256 NAR identity.
+/// whose logical store path matches its SHA-256 NAR identity. The three
+/// unstable channel names above can use such a source too.
 /// A FlakeHub release URL must match the original organization, project and
 /// version range, with range operators literal or percent-encoded.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
@@ -47,8 +54,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Every forge URL accepts a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
 /// Names can be dotted or hyphenated numbers such as `24.05` or `2026-09-23`,
-/// or start with a lowercase ASCII letter followed by ASCII letters, digits,
-/// dots, underscores or hyphens.
+/// or start with an ASCII letter followed by ASCII letters, digits, dots,
+/// underscores or hyphens. A name of only capitals, underscores and hyphens,
+/// such as `HEAD`, is not accepted.
+/// `file:///dev/null` and `file:/dev/null` must be locked as a non-flake with the hash
+/// of an empty file. They are always empty and never opened.
 /// GitHub raw JSON files require `flake = false`, an identical original and
 /// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
 /// The declaration URL may include the explicit `file+` prefix.
@@ -74,6 +84,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A replaced URL can also be a registry name: `ID`, `ID/REF`, `ID/FULL_REV` or
 /// `ID/REF/FULL_REV`, optionally after `flake:`. Only its spelling is checked.
 /// Relative paths, queries, fragments, percent-escapes and authorities are refused.
+/// A replaced literal `follows` path only needs valid input names, as Nix
+/// never resolves it.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert, however deep `inputs` nests them.
 /// A checked parent override may supply a required child output parameter
@@ -82,12 +94,18 @@ use std::collections::{BTreeMap, BTreeSet};
 /// argument can omit its declaration when the original is exactly the matching
 /// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
 /// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
-/// respectively, or the matching bare nixpkgs archive or cached path described above. No registry is consulted.
-/// Other implicit inputs are unsupported. The root and its shared ancestor may declare
-/// `inputs.self.submodules`, and it must be a literal boolean. This check
+/// respectively, or the matching bare nixpkgs archive or cached path described above.
+/// An argument named after one of the three unstable channels above works the same way.
+/// No registry is consulted.
+/// Other implicit inputs are unsupported. The root and relative inputs may declare
+/// `inputs.self.submodules`, and it must be a literal boolean. As in Nix, only
+/// the root's has an effect. This check
 /// never activates Git fetching. Evaluation requires a matching snapshot
-/// supplied by the caller. One direct ancestor input may declare an exact
-/// `path:../..`-style URL with a root-relative parent and no other options.
+/// supplied by the caller. A relative input is declared as `path:./sub`,
+/// `./sub` in a string, a literal `type` and `path`, or a path literal. The
+/// lock must repeat a string byte for byte, except that it stores a run of
+/// slashes in a URL as one. It stores a path literal in normal form,
+/// relative to the directory of the declaring flake.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -102,6 +120,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `commit-lock-file-summary` string and `allow-import-from-derivation = false`.
 /// Flakes cannot enable imports from derivations, change the caller's cache
 /// configuration or grant trust to a signing key.
+/// The root may otherwise declare only `description`, `inputs` and `outputs`.
+/// [super::reconcile_all] ignores other attributes of a locked input, such
+/// as an old `edition`. They are never part of the input's value, but in a
+/// recursive set its outputs can still refer to them.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. The outputs body uses the verified source grammar. Path literals
@@ -114,7 +136,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
-    let urls = direct_urls(&raw, &graph)?;
+    let urls = direct_urls(&raw, &graph, &Unavailable::new())?;
     // Match the grammar used for a verified flake without raising the
     // standalone limits. This check never evaluates the outputs body.
     let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
@@ -123,8 +145,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &expr,
         &raw,
         &urls,
-        &raw.root,
-        &[],
+        Declaring {
+            id: &raw.root,
+            prefix: &[],
+        },
         &BTreeMap::new(),
         &mut BTreeSet::new(),
     )?;
@@ -136,37 +160,62 @@ pub(crate) fn requests_submodules(expr: &Expr) -> Result<bool, Error> {
     let Some(binding) = literal_fields(expr)?.get("inputs") else {
         return Ok(false);
     };
-    Ok(submodule_flag(nested_fields(value(binding)?)?)?.unwrap_or(false))
+    let options = self_options(nested_fields(value(binding)?)?)?.unwrap_or_default();
+    if options.lfs == Some(true) {
+        return Err(unsupported("local flake self option"));
+    }
+    Ok(options.submodules.unwrap_or(false))
 }
 
-fn submodule_flag(inputs: &Fields) -> Result<Option<bool>, Error> {
+/// What a flake asks of its own source with `inputs.self`. Nix 2.36 has these
+/// two options and applies them only to a flake that it fetches with Git.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SelfOptions {
+    pub submodules: Option<bool>,
+    pub lfs: Option<bool>,
+}
+
+fn self_options(inputs: &Fields) -> Result<Option<SelfOptions>, Error> {
     let Some(binding) = inputs.get("self") else {
         return Ok(None);
     };
-    let fields = nested_fields(value(binding)?)?;
-    if fields.len() == 1
-        && let Some(option) = fields.get("submodules")
-        && let Expr::Var(flag, _) = value(option)?
-        && matches!(flag.as_str(), "true" | "false")
-    {
-        return Ok(Some(flag == "true"));
+    let mut options = SelfOptions::default();
+    for (name, binding) in nested_fields(value(binding)?)? {
+        let option = match name.as_str() {
+            "submodules" => &mut options.submodules,
+            "lfs" => &mut options.lfs,
+            _ => return Err(unsupported("local flake self option")),
+        };
+        *option = match value(binding)? {
+            Expr::Var(flag, _) if flag == "true" => Some(true),
+            Expr::Var(flag, _) if flag == "false" => Some(false),
+            _ => return Err(unsupported("local flake self option")),
+        };
     }
-    Err(unsupported("local flake self option"))
+    Ok(Some(options))
+}
+
+/// The flake whose input declarations are checked.
+pub(super) struct Declaring<'a> {
+    pub id: &'a str,
+    /// Input names leading here from the root.
+    pub prefix: &'a [&'a str],
 }
 
 pub(super) struct CheckedInputs {
     pub overrides: BTreeMap<String, BTreeSet<String>>,
-    pub submodules: Option<bool>,
+    /// The options that apply to the root tree. Only the root flake sets them.
+    pub root_options: SelfOptions,
 }
 pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
     urls: &BTreeMap<&str, String>,
-    id: &str,
-    prefix: &[&str],
+    flake: Declaring<'_>,
     overridden_by_node: &BTreeMap<String, BTreeSet<String>>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
+    let Declaring { id, prefix, .. } = flake;
     let node = &raw.nodes[id];
     let empty_overridden = BTreeSet::new();
     let overridden = overridden_by_node.get(id).unwrap_or(&empty_overridden);
@@ -174,14 +223,19 @@ pub(super) fn check_inputs(
     let mut children = BTreeMap::new();
     let empty = Fields::default();
     let root = literal_fields(expr)?;
-    let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    let submodules = if prefix.is_empty() || node.ancestor().is_some() {
-        submodule_flag(inputs)?
-    } else {
-        None
-    };
+    let inputs = declared_inputs(root, edges, prefix.is_empty(), ignored)?.unwrap_or(&empty);
+    // The lock already says how to fetch any other flake, and a relative input
+    // is part of its parent's tree. Nix ignores the options of both.
+    let options = self_options(inputs)?;
+    // Only the option can explain a lock with submodules that the URL omits.
+    if super::git::submodules_from_flake(node)
+        && options.and_then(|options| options.submodules) != Some(true)
+    {
+        return Err(Error::DeclarationMismatch("self.submodules".into()));
+    }
+    let root_options = options.filter(|_| prefix.is_empty()).unwrap_or_default();
     for name in inputs.keys() {
-        if name == "self" && submodules.is_some() {
+        if name == "self" && options.is_some() {
             continue;
         }
         if !edges.contains_key(name) {
@@ -195,7 +249,9 @@ pub(super) fn check_inputs(
             // A direct edge needs the same bare indirect ID as the argument.
             // For follows, the parent already checked the exact replacement.
             let implicit = match edge {
-                Input::Direct(id) => raw.nodes[id].flake && urls[id.as_str()] == *name,
+                Input::Direct(id) => {
+                    raw.nodes[id].flake && urls.get(id.as_str()).is_some_and(|url| url == name)
+                }
                 Input::Follows(path) => overridden.contains(name) && !path.is_empty(),
             };
             if implicit
@@ -230,7 +286,7 @@ pub(super) fn check_inputs(
                 if overridden.contains(name) {
                     overridden_declaration_valid(declaration)?
                 } else {
-                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                    direct_declaration(declaration, urls, id, &raw.nodes[id], prefix)?
                 }
             }
             // The parent already checked this exact edge. Its replacement
@@ -244,7 +300,7 @@ pub(super) fn check_inputs(
     }
     Ok(CheckedInputs {
         overrides: children,
-        submodules,
+        root_options,
     })
 }
 
@@ -299,11 +355,8 @@ fn check_input_overrides(
                     let nested = nested_fields(value(nested_binding)?)?;
                     check_input_overrides(ctx, dep_id, nested, children, depth + 1, mismatch)?;
                 } else {
-                    if !direct::direct_matches(
-                        fields,
-                        &ctx.urls[dep_id.as_str()],
-                        &ctx.raw.nodes[dep_id],
-                    )? {
+                    let node = &ctx.raw.nodes[dep_id];
+                    if !direct_declaration(fields, ctx.urls, dep_id, node, ctx.prefix)? {
                         return Err(mismatch());
                     }
                     if let Some(nested_binding) = fields.get("inputs") {
@@ -399,6 +452,57 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
     Ok(prefix.iter().copied().chain(components).eq(path))
 }
 
+// Compare a declaration with the pin it locks. Only an unavailable node can
+// lack a URL, because its pin is of a kind this crate does not read. Nothing
+// can be evaluated from it, so require a literal reference of its own and no
+// more. As in direct_matches, the lock's own `flake` flag decides. The caller
+// has checked any overrides of its inputs.
+fn direct_declaration(
+    declaration: &Fields,
+    urls: &BTreeMap<&str, String>,
+    id: &str,
+    node: &wire::Node,
+    prefix: &[&str],
+) -> Result<bool, Error> {
+    if let Some(url) = urls.get(id) {
+        return direct::direct_matches(declaration, url, node, prefix);
+    }
+    if !declaration.contains_key("url") && !declaration.contains_key("type") {
+        return Ok(false);
+    }
+    let mut declared_flake = true;
+    for (key, binding) in declaration {
+        match (key.as_str(), value(binding)?) {
+            ("inputs", _) => {}
+            ("follows", _) => return Ok(false),
+            ("flake", Expr::Var(flag, _)) if flag == "true" || flag == "false" => {
+                declared_flake = flag == "true";
+            }
+            ("flake", _) => return Ok(false),
+            ("url" | "type", _) => {
+                literal(declaration, key)?;
+            }
+            (_, expr) if literal_scalar(expr) => {}
+            _ => return Ok(false),
+        }
+    }
+    // The declared flag selects the type of a plain URL that names no archive.
+    if declaration.contains_key("type") {
+        return Ok(true);
+    }
+    let url = literal(declaration, "url")?;
+    let plain = ["http://", "https://", "file://"];
+    if !plain.iter().any(|scheme| url.starts_with(scheme)) || direct::names_archive(url) {
+        return Ok(true);
+    }
+    let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    Ok(match original.get("type").and_then(|v| v.as_str()) {
+        Some("file") => !declared_flake,
+        Some("tarball") => declared_flake,
+        _ => true,
+    })
+}
+
 // An input overridden via `--override-input` may originally have been declared
 // with `url`, `follows`, or attribute-style fields (`type`/`owner`/`repo`/etc.).
 // Validate that every field is a static literal without requiring a specific URL
@@ -416,6 +520,18 @@ fn overridden_declaration_valid(declaration: &Fields) -> Result<bool, Error> {
             },
             "inputs" => {
                 if !replaced_overrides(expr, 0)? {
+                    return Ok(false);
+                }
+            }
+            // Only `url` can be a path literal. The override replaces it, so
+            // it is never read.
+            "url" if let Expr::Path(path) = expr => {
+                let options = ["url", "flake", "inputs", "shallow", "submodules"];
+                if !wire::relative_path(&path.relative_to_importer())
+                    || !declaration
+                        .keys()
+                        .all(|key| options.contains(&key.as_str()))
+                {
                     return Ok(false);
                 }
             }
@@ -453,13 +569,22 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if attributes == 0 {
         return Ok(true);
     }
+    // A path names nothing in this lock either, and is never read.
+    if let Some(path) = direct::declared_path(declaration)? {
+        return Ok(wire::relative_path(&path));
+    }
     if declaration.contains_key("type") {
         return structured::valid(declaration);
     }
     if attributes != 1 {
         return Ok(false);
     }
-    let url = literal(declaration, "url")?;
+    // Nix 2.36 never resolves the replaced path either, even when it names
+    // nothing, so it is as inert as a replaced URL.
+    if declaration.contains_key("follows") {
+        return Ok(follows_path(literal(declaration, "follows")?));
+    }
+    let url = &*direct::forge_url(literal(declaration, "url")?);
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
     }
@@ -485,7 +610,6 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(registry::replaced_name(url));
     };
-    let locator = forge_locator(forge, locator);
     let (path, query_pins_ref) = match locator.split_once('?') {
         Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => {
             (path, false)
@@ -556,19 +680,6 @@ fn take_dir(query: &str) -> (&str, Option<&str>) {
     }
 }
 
-// Nix ignores the host in `sourcehut://git.sr.ht/~OWNER/REPO` and records the
-// same original as for `sourcehut:~OWNER/REPO`. Accept only the forge's own
-// host, since another one would name a source that is never used.
-fn forge_locator<'a>(forge: &str, locator: &'a str) -> &'a str {
-    let host = match forge {
-        "github" => "//github.com/",
-        "gitlab" => "//gitlab.com/",
-        "sourcehut" => "//git.sr.ht/",
-        _ => return locator,
-    };
-    locator.strip_prefix(host).unwrap_or(locator)
-}
-
 // Validate a replaced `sourcehut:` query string. Returns `Some(true)` when it
 // pins a `ref` or `rev`, `Some(false)` when it only sets `host` and/or `dir`,
 // and `None` when invalid.
@@ -611,16 +722,18 @@ fn replaced_overrides(inputs: &Expr, depth: usize) -> Result<bool, Error> {
         if !fields.contains_key("follows") {
             return Ok(false);
         }
-        let path = literal(fields, "follows")?;
-        if !path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .all(input_name)
-        {
+        if !follows_path(literal(fields, "follows")?) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A follows path is empty, for the root, or slash-separated input names.
+// Nix ignores empty components, so "a//b" is "a/b" and "/" is the root.
+fn follows_path(path: &str) -> bool {
+    path.split('/')
+        .all(|name| name.is_empty() || input_name(name))
 }
 
 /// `self` names the flake itself. Nix refuses it as an input at any depth, but
@@ -713,10 +826,18 @@ fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Res
 fn declared_inputs<'a>(
     root: &'a Fields,
     edges: &BTreeMap<String, Input>,
+    is_root: bool,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<Option<&'a Fields>, Error> {
     let mut inputs = None;
     for (key, binding) in root {
+        // Nix refuses other attributes only when it reads a flake to lock
+        // it. For an input with a lock entry it uses just the outputs, so
+        // an old `edition` or `epoch` there matters only if the set is
+        // recursive and the outputs refer to it.
+        if !is_root && !matches!(key.as_str(), "nixConfig" | "inputs" | "outputs") {
+            continue;
+        }
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
             ("nixConfig", config) => ignore_nix_config(config, ignored)?,
@@ -799,11 +920,23 @@ fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Er
 
 // Work with the original edges. Resolving follows loses both the spelling
 // of an alias and the distinction between an alias and a shared direct node.
+/// Whether evaluation supports the node's source. Report no other problem,
+/// as the check of the whole lock does.
+#[cfg(feature = "verified-sources")]
+pub(super) fn supported(id: &str, node: &wire::Node) -> Result<(), Error> {
+    match Source::parse(id, node).and_then(|source| canonical_url(id, &source, node)) {
+        Err(err) if err.is_unsupported() => Err(err),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn direct_urls<'a>(
     raw: &'a Lock,
     graph: &Graph,
+    unavailable: &Unavailable,
 ) -> Result<BTreeMap<&'a str, String>, Error> {
     let mut urls = BTreeMap::new();
+    let mut direct = BTreeSet::new();
     for node in raw.nodes.values() {
         for (name, edge) in &node.inputs {
             if name.ends_with('.')
@@ -816,15 +949,29 @@ pub(super) fn direct_urls<'a>(
                 return Err(unsupported("input name"));
             }
             if let Input::Direct(id) = edge {
-                if urls.contains_key(id.as_str()) {
+                if !direct.insert(id.as_str()) {
                     return Err(Error::SharedNode(id.clone()));
                 }
-                if let Some(path) = raw.nodes[id].ancestor() {
+                if let Some(path) = raw.nodes[id].relative() {
                     urls.insert(id.as_str(), format!("path:{path}"));
                     continue;
                 }
-                let source = graph.nodes[id].source.as_ref().ok_or(Error::InvalidLock)?;
-                urls.insert(id.as_str(), canonical_url(id, source, &raw.nodes[id])?);
+                let node = &raw.nodes[id];
+                let url = match (&graph.nodes[id].source, super::unhashed(node)) {
+                    (Some(source), _) => canonical_url(id, source, node),
+                    // Compare the declaration even though nothing is fetched.
+                    (None, Some(copy)) => {
+                        Source::parse(id, &copy).and_then(|source| canonical_url(id, &source, node))
+                    }
+                    (None, None) => Err(Error::UnsupportedSource(id.clone())),
+                };
+                match url {
+                    Ok(url) => {
+                        urls.insert(id.as_str(), url);
+                    }
+                    Err(err) if unavailable.contains_key(id) && err.is_unsupported() => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
     }
@@ -922,9 +1069,12 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Sourcehut => "sourcehut",
         Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
-        Forge::GithubFile => return super::file::declaration(id, source, original),
-        Forge::CachedPath => return Ok("nixpkgs".into()),
-        Forge::GithubTarball | Forge::FlakeHub => {
+        Forge::GithubFile | Forge::EmptyFile | Forge::File => {
+            return super::file::declaration(id, source, original);
+        }
+        // The registry ID of the original, checked when the lock was read.
+        Forge::CachedPath => return Ok(source.owner.clone()),
+        Forge::GithubTarball | Forge::FlakeHub | Forge::Tarball => {
             return super::archives::declaration(id, source, original);
         }
     };
@@ -1031,10 +1181,11 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
 
 // Dotted numbers and dates are literal refs, never compared as versions, and
 // so are maintenance branches such as `2.36-maintenance`. Keep symbolic names
-// like HEAD and even abbreviated hexadecimal IDs out.
+// like HEAD and FETCH_HEAD, which have no small letter or digit, and even
+// abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
-        && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && (name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             || name
                 .split(['.', '-'])
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
@@ -1043,6 +1194,9 @@ pub(super) fn github_ref(name: &str) -> bool {
                     .bytes()
                     .any(|b| b.is_ascii_lowercase() && !b.is_ascii_hexdigit()))
         && component(name)
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || matches!(b, b'-' | b'_'))
         && !name.contains("..")
         && !name.ends_with('.')
         && !name.ends_with(".lock")

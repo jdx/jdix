@@ -3,12 +3,14 @@ use super::{
     BuildError, FetchedSources, Installable, LocalFlake, ResolvedInstallable, SourceSnapshot,
 };
 use crate::DerivationImports;
-use crate::sources::{GitDemands, retry};
+use crate::sources::{GitDemands, Narrow, Sources, retry};
 use crate::{
-    EvaluationStep, FetchTree, ImportedOutput, LockedFetcher, Request, ShallowGitPolicy,
-    ShallowGitResolution, ShallowGitSources,
+    EvaluationStep, FetchTree, LockedFetcher, Request, ShallowGitPolicy, ShallowGitResolution,
+    ShallowGitSources,
 };
-use jdix_nix_eval::verified::{FlakeClosure, SourceOptions, plan_installable_at};
+use jdix_nix_eval::verified::{
+    AvailableInputs, FlakeClosure, SourceOptions, plan_installable_with_available,
+};
 use std::io::{self, Read};
 
 impl LocalFlake {
@@ -26,7 +28,12 @@ impl LocalFlake {
         imports: &[crate::ImportedOutput<'_>],
     ) -> Result<crate::EvaluationStep, BuildError> {
         self.with_planner(inputs, system, installable, None, |plan| {
-            plan(trees, imports).map_err(|err| FetchedSources::selection_error(installable, err))
+            plan(Sources {
+                trees,
+                imports,
+                realizer: None,
+            })
+            .map_err(|err| FetchedSources::selection_error(installable, err))
         })
     }
 
@@ -83,7 +90,14 @@ impl LocalFlake {
                 installable,
                 GitDemands::default(),
                 |_| -> io::Result<io::Empty> { Err(io::ErrorKind::PermissionDenied.into()) },
-                |_, imports| plan(trees, imports),
+                |held| {
+                    let realizer = held.realizer.map(Narrow);
+                    plan(Sources {
+                        trees,
+                        imports: held.imports,
+                        realizer: realizer.as_ref().map(|narrow| narrow as _),
+                    })
+                },
                 |producer, _| realize(producer),
             )
             .map(|answer| answer.resolved)
@@ -200,7 +214,7 @@ impl LocalFlake {
                 installable,
                 GitDemands::default(),
                 |_| -> io::Result<io::Empty> { Err(io::ErrorKind::PermissionDenied.into()) },
-                |_, outputs| plan(&[], outputs),
+                plan,
                 |producer, _| imports.realize_output(self, inputs, producer),
             )
             .map(|answer| answer.resolved)
@@ -215,25 +229,24 @@ impl LocalFlake {
         installable: Installable<'_>,
         fetcher: Option<&dyn LockedFetcher>,
         f: impl FnOnce(
-            &dyn Fn(
-                &[FetchTree<'_>],
-                &[ImportedOutput<'_>],
-            ) -> Result<EvaluationStep, jdix_nix_eval::Error>,
+            &dyn Fn(Sources<'_>) -> Result<EvaluationStep, jdix_nix_eval::Error>,
         ) -> Result<T, BuildError>,
     ) -> Result<T, BuildError> {
         let root = self.bound_source(inputs)?;
         inputs.with_sources(|sources| {
-            f(&|trees, imports| {
-                plan_installable_at(
+            f(&|held| {
+                let realizer = held.realizer.map(Narrow);
+                plan_installable_with_available(
                     &self.lock,
                     &root,
                     &self.flake_dir,
-                    sources,
+                    AvailableInputs::new(sources, inputs.unavailable()),
                     system,
                     installable,
                     SourceOptions {
-                        fetch_trees: trees,
-                        imports,
+                        fetch_trees: held.trees,
+                        imports: held.imports,
+                        realizer: realizer.as_ref().map(|narrow| narrow as _),
                         fetcher,
                         ..self.source_options()
                     },

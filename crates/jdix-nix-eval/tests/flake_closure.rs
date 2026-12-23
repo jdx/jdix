@@ -16,18 +16,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "flake_closure/copies.rs"]
 mod copies;
+#[path = "flake_closure/directory.rs"]
+mod directory;
 #[path = "flake_closure/fetch_tree.rs"]
 mod fetch_tree;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 #[path = "support/nar.rs"]
 mod nar;
+#[path = "flake_closure/positions.rs"]
+mod positions;
 #[path = "flake_closure/recipes.rs"]
 mod recipes;
 #[path = "flake_closure/references.rs"]
 mod references;
+#[path = "flake_closure/relative.rs"]
+mod relative;
 #[path = "flake_closure/tails.rs"]
 mod tails;
+#[path = "flake_closure/unavailable.rs"]
+mod unavailable;
 #[path = "flake_closure/unrealized.rs"]
 mod unrealized;
 
@@ -1687,6 +1695,75 @@ fn github_name_case_in_a_lock_matches_nix_2_36() {
     );
 }
 
+/// Inputs that follow each other or themselves evaluate until their outputs
+/// demand each other.
+#[test]
+fn inputs_that_follow_each_other_are_lazy() {
+    let flake = |other: &str| {
+        archive(&[(
+            "flake.nix",
+            &format!(
+                r#"{{
+                  inputs.{other}.url = "github:example/{other}";
+                  inputs.own.url = "github:example/elsewhere";
+                  outputs = {{ self, own, {other} }}: {{
+                    name = "not {other}";
+                    others = {other}.name + ", " + own.name;
+                    loop = {other}.loop;
+                  }};
+                }}"#
+            ),
+        )])
+    };
+    let (devenv, cachix) = (flake("cachix"), flake("devenv"));
+    let node = |name: &str, other: &str, archive: &Archive| {
+        let mut node = github(name, &archive.hash);
+        node["inputs"] = json!({ "own": [name], other: [other] });
+        node
+    };
+    let lock = lock(
+        json!({
+            "devenv": node("devenv", "cachix", &devenv),
+            "cachix": node("cachix", "devenv", &cachix),
+        }),
+        json!({ "devenv": "devenv", "cachix": "cachix" }),
+    );
+    let root = r#"{
+      inputs.devenv = {
+        url = "github:example/devenv";
+        inputs = { cachix.follows = "cachix"; own.follows = "devenv"; };
+      };
+      inputs.cachix = {
+        url = "github:example/cachix";
+        inputs = { devenv.follows = "devenv"; own.follows = "cachix"; };
+      };
+      outputs = { self, devenv, cachix }:
+        let
+          named = arg: derivation {
+            name = "follows";
+            system = "x86_64-linux";
+            builder = "/ignore";
+            args = arg;
+          };
+        in {
+          packages.x86_64-linux.default = named [ devenv.others cachix.others ];
+          packages.x86_64-linux.loop = named [ devenv.loop ];
+        };
+    }"#;
+    let inputs = [("devenv", &devenv), ("cachix", &cachix)];
+    let result = closure(root, &lock, &inputs, "default").unwrap();
+    assert_eq!(
+        result.derivations[&result.drv_path].json["args"],
+        json!(["not devenv, not cachix", "not cachix, not devenv"])
+    );
+    let error = closure(root, &lock, &inputs, "loop").unwrap_err();
+    assert!(error.to_string().contains("infinite recursion"), "{error}");
+    // The declarations are still compared with the lock.
+    let stale = root.replace(r#"cachix.follows = "cachix"; "#, "");
+    let error = closure(&stale, &lock, &inputs, "default").unwrap_err();
+    assert!(matches!(error, Error::Inputs(_)), "{error:?}");
+}
+
 #[test]
 fn rejects_mismatched_archives_locks_and_declarations() {
     let pkgs = nixpkgs();
@@ -1826,14 +1903,20 @@ fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
         drv.outputs["out"],
         "/nix/store/lyjr1s2x9ycq3d6j99pjmn7w2ky5dzwf-hash-probe"
     );
-    for invalid in [
+    // Nix 2.36.0 gives each of these the same output path too.
+    for loose in [
         padded.replace("8==", "9=="), // nonzero trailing bits
-        padded.replace("8==", "=="),  // short digest
         padded.replace("8==", "8=A"),
         format!("{padded}="),
     ] {
-        assert!(plan(&invalid).is_err(), "{invalid}");
+        let result = plan(&loose).unwrap();
+        let actual = &result.derivations[&result.drv_path];
+        assert_eq!(actual.json["env"]["outputHash"], loose);
+        assert_eq!(actual.json["outputs"]["out"]["hash"], canonical);
+        assert_eq!(actual.outputs["out"], drv.outputs["out"]);
     }
+    let short = padded.replace("8==", "==");
+    assert!(plan(&short).is_err(), "{short}");
 }
 
 #[test]
@@ -1869,12 +1952,14 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
         drv.outputs["out"],
         "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
     );
-    // Padded SRI accepts trailing ASCII whitespace (space, tab, CRLF, LF LF, FF).
+    // Nix ignores whatever follows the padding.
     for (suffix_expr, suffix_raw) in [
         (format!("\"{canonical} \""), " "),
         (format!("\"{canonical}\\t\""), "\t"),
         (format!("\"{canonical}\\r\\n\""), "\r\n"),
         (format!("\"{canonical}\\n\\n\""), "\n\n"),
+        // nixpkgs' azure-mgmt-devtestlabs 4.0.0 ends in a stray letter.
+        (format!("\"{canonical}r\""), "r"),
         (
             format!("builtins.fromJSON \"\\\"{canonical}\\\\u000c\\\"\""),
             "\x0c",
@@ -2124,6 +2209,76 @@ fn nested_parent_follows_is_lazy_as_in_nix_2_36() {
     );
     let error = run(&parent.replace("\"via-parent\"", "child.result")).unwrap_err();
     assert_eq!(error.root(), &Error::Recursion);
+}
+
+#[test]
+fn an_input_that_follows_its_own_flake_is_lazy_as_in_nix_2_36() {
+    const ROOT: &str = r#"{
+      inputs.dep.url = "github:example/dep";
+      outputs = { self, dep }: {
+        packages.x86_64-linux.default = derivation {
+          name = "${dep.viaStub}-${if dep.same then "same" else "other"}";
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let child = r#"{
+      inputs.stub.follows = "";
+      outputs = { self, stub }: {
+        label = "own";
+        same = stub.narHash == self.narHash;
+        viaStub = stub.label;
+      };
+    }"#;
+    let mid = archive(&[(
+        "flake.nix",
+        r#"{
+      inputs.child.url = "github:example/child";
+      outputs = { self, child }: { inherit (child) same viaStub; };
+    }"#,
+    )]);
+    let run = |child: &str, nested: bool, stub: Value| {
+        let child = archive(&[("flake.nix", child)]);
+        let node = |repo: &str, hash: &str, inputs: Value| {
+            let mut node = github(repo, hash);
+            node["inputs"] = inputs;
+            node
+        };
+        let inputs = json!({ "stub": stub });
+        let (nodes, dep) = if nested {
+            let mid = node("dep", &mid.hash, json!({"child":"child"}));
+            let child = node("child", &child.hash, inputs);
+            (json!({"mid":mid,"child":child}), "mid")
+        } else {
+            (json!({"child":node("dep", &child.hash, inputs)}), "child")
+        };
+        let lock = lock(nodes, json!({ "dep": dep }));
+        let all = [("mid", &mid), ("child", &child)];
+        closure(ROOT, &lock, &all[usize::from(!nested)..], "default")
+    };
+    for (nested, path) in [(false, json!(["dep"])), (true, json!(["dep", "child"]))] {
+        assert_eq!(
+            run(child, nested, path.clone()).unwrap().drv_path,
+            "/nix/store/dkrrsnwxh1fn7fnkikjk24ack7fl15s5-own-same.drv"
+        );
+        let loops = child.replace("\"own\"", "stub.label");
+        let error = run(&loops, nested, path).unwrap_err();
+        assert_eq!(error.root(), &Error::Recursion);
+        // Only an alias can lead back, never a second copy of the node.
+        let error = run(child, nested, json!("child")).unwrap_err();
+        let Error::Inputs(error) = error.root() else {
+            panic!("{error}");
+        };
+        assert_eq!(**error, jdix_nix_eval::locked_inputs::Error::Cycle);
+    }
+    // The declaration names the flake itself, not the one around it. Nix 2.36
+    // uses such an edited lock as written, but jdix checks it against flake.nix.
+    let error = run(child, true, json!(["dep"])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "checking flake inputs: flake node \"child\": input \"stub\" does not match its lock declaration"
+    );
 }
 
 #[test]

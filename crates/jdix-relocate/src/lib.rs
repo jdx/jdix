@@ -8,6 +8,7 @@ mod binary;
 mod fingerprint;
 mod paths;
 mod restore;
+mod shell;
 mod source;
 mod terminfo;
 #[cfg(test)]
@@ -182,11 +183,19 @@ pub struct Report {
     pub ghc_pkg_db_files_changed: usize,
     /// OpenJDK `jimage` module archives (`lib/modules`).
     pub jimage_files_changed: usize,
+    /// Compiled OCaml files (`.cmt`, `.cmti`, `.cmi`, `.cmx`, `.cmxa`, `.cmo`,
+    /// `.cma`), and bytecode programs and `runtime-launch-info` files except
+    /// when only the store directory is renamed.
+    pub ocaml_files_changed: usize,
+    /// Compiled Erlang modules (`.beam`).
+    pub beam_files_changed: usize,
+    /// PHP archives (`.phar`), with their checksums and valid signatures.
+    pub phar_files_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
-    /// Nix ignores such text when it scans for references, so these are
-    /// never dependencies.
+    /// They are never dependencies themselves. Nix scans for hash parts, so
+    /// one with an object's hash part counts as a reference to that object.
     pub dangling: BTreeSet<String>,
 }
 
@@ -256,7 +265,8 @@ impl Report {
 /// whose syntax allows only ASCII at that point, such as Python bytes
 /// literals. Relocation cannot tell source languages apart and still
 /// succeeds, but such a file no longer parses. Use an ASCII prefix for
-/// closures that may contain one.
+/// closures that may contain one. A compiled Erlang module with a reference
+/// in a list of characters is refused with any other prefix.
 ///
 /// Only verbatim references are rewritten. A value a compiler derived from a
 /// path keeps its original form, such as a C character or a CPython constant
@@ -264,14 +274,16 @@ impl Report {
 /// the relocated source's hash although recompiling would fold differently.
 ///
 /// A complete store path whose hash part names no object of the closure is
-/// plain text to Nix, which finds references by hash. Relocation points it
+/// plain text to Nix, which finds references by hash. A path with an object's
+/// hash part that neither matches nor extends that object's path names nothing
+/// that exists. Relocation points either one
 /// at `prefix/_<digest>`, a path of the same length that depends only on the
 /// reference. Relocation never creates a name starting with `_` in the prefix,
 /// so the path never exists, and it lists each one in [Report::dangling]. Its
 /// name may be any length. One relocation rewrites at most 4096 distinct
 /// dangling paths of at most about 16 MiB in total, and fails past that. A
-/// path that shares an object's hash part, a symlink to a missing object, and
-/// any reference in [relocate_store] still fail.
+/// symlink to a missing object and any such path in [relocate_store] still
+/// fail.
 ///
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix,
@@ -283,34 +295,48 @@ impl Report {
 /// in the report for comparisons.
 ///
 /// This version handles UTF-8 text (and NUL-free non-UTF-8 text whose store
-/// references sit between ASCII boundaries), classic terminfo tabset paths,
+/// references sit between ASCII boundaries), lists of printable strings with a
+/// NUL after each whose store references are whole strings, classic terminfo tabset paths,
 /// strings in
 /// hash-based CPython 3.10 to 3.15 bytecode (checked files record the
 /// relocated source's hash and must match the original source; a source
 /// that relocates may be reached through one relative link to a file of its
 /// object, but not through other links, a linked cache or a linked
 /// `__pycache__`),
-/// little-endian ELF64 and little-endian
+/// the stub and uncompressed text files of PHP archives without a signature
+/// or signed with SHA-1, SHA-256 or SHA-512, whose checksums and signature are
+/// recorded again (a signature that did not match before is kept, so PHP
+/// still refuses the archive; one with a reference anywhere else, GZIP files
+/// included, or with bytes the format does not explain is refused),
+/// little-endian ELF64, little-endian ELF32 for x86 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
 /// In static archives only references in object string literals can change:
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
-/// and arm64 ELF relocatable objects; in BSD archives, the C string section
-/// of unsigned arm64 Mach-O objects. These members are linker inputs and are
-/// never individually signed. Compressed sections, including GCC's LTO
+/// and arm64 ELF relocatable objects, and the strings in the data of units
+/// compiled by `ocamlopt`, when the whole unit reads as OCaml blocks and no
+/// relocation touches the string, with the source file names in the frame
+/// table after such a unit, when the table points at them; in BSD archives,
+/// the C string section of unsigned arm64 Mach-O objects. These members are
+/// linker inputs and are never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
-/// bytecode compiles them in.
+/// bytecode compiles them in. An ELF relocatable object outside an archive
+/// follows the same rules, and is refused if it is a signed kernel module.
 /// A file up to 512 MiB is read whole. A larger one, up to 4 GiB, is streamed
-/// if it is an ELF image, a static archive with no member over 512 MiB or
-/// UTF-8 text, or in any format but CPython bytecode if it has no store
-/// reference. Any other is refused, including a Mach-O image that needs
+/// if it is an ELF image with segments, a static archive with no member over
+/// 512 MiB or UTF-8 text, or in any format but CPython bytecode if it has no
+/// store reference. Any other is refused, including a Mach-O image that needs
 /// signing again. So is a checked CPython file of any size whose source is over
 /// 512 MiB, because its source hash needs the whole source; renaming the store
 /// directory instead keeps the hash. A streamed archive may have up to
 /// 1,048,576 members, and an ELF member with references as many sections. A
 /// signed Mach-O image may grow to 528 MiB. Verification streams files of up to
 /// 4 GiB.
+/// A ZIP or tar archive whose bytes would change is refused, as its checksums
+/// cover them. A script before a ZIP, as in an Erlang escript or a Python
+/// zipapp, is rewritten if the store paths are only in the script, which no
+/// checksum covers: members are inflated to look for others.
 /// Unrecognized binaries without store references are copied unchanged.
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with

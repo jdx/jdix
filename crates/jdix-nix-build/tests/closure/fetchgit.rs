@@ -5,23 +5,23 @@ use jdix_store::source::nar_from_files;
 use sha1::Sha1;
 use std::io::Write;
 
-pub(super) const REPO_URL: &str = "https://git.example.invalid/tree-sitter/tree-sitter-json.git";
+const REPO_URL: &str = "https://git.example.invalid/tree-sitter/tree-sitter-json.git";
 const FETCHGIT_BUILDER: &str = "h445hjgw9yqxc3yib4pd8flhpr22adjb-builder.sh";
 const PREFETCH_GIT: &str = "55555555555555555555555555555555-nix-prefetch-git";
 const WRAPPER: &str = "44444444444444444444444444444444-source-stdenv.sh";
-pub(super) const GRAMMAR: &[u8] = b"module.exports = grammar({ name: 'json' });\n";
-pub(super) const BUILD_SCRIPT: &[u8] = b"#!/bin/sh\necho ok\n";
+const GRAMMAR: &[u8] = b"module.exports = grammar({ name: 'json' });\n";
+const BUILD_SCRIPT: &[u8] = b"#!/bin/sh\necho ok\n";
 
-pub(super) type Oid = [u8; 20];
+type Oid = [u8; 20];
 
-pub(super) struct SyntheticGit {
+struct SyntheticGit {
     objects: Vec<(u8, Oid, Vec<u8>)>,
     refs: BTreeMap<String, (Oid, Option<Oid>)>,
     log: RefCell<Vec<String>>,
 }
 
 impl SyntheticGit {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             objects: Vec::new(),
             refs: BTreeMap::new(),
@@ -40,11 +40,11 @@ impl SyntheticGit {
         id
     }
 
-    pub(super) fn blob(&mut self, bytes: &[u8]) -> Oid {
+    fn blob(&mut self, bytes: &[u8]) -> Oid {
         self.add("blob", 3, bytes.to_vec())
     }
 
-    pub(super) fn tree(&mut self, entries: &[(&str, &str, Oid)]) -> Oid {
+    fn tree(&mut self, entries: &[(&str, &str, Oid)]) -> Oid {
         let mut sorted = entries.to_vec();
         sorted.sort_by_key(|(mode, name, _)| {
             let mut key = name.as_bytes().to_vec();
@@ -61,7 +61,7 @@ impl SyntheticGit {
         self.add("tree", 2, data)
     }
 
-    pub(super) fn commit(&mut self, tree: Oid) -> Oid {
+    fn commit(&mut self, tree: Oid) -> Oid {
         let text = format!(
             "tree {}\n\
              author A U Thor <a@example.invalid> 1700000000 +0000\n\
@@ -107,15 +107,11 @@ impl SyntheticGit {
         out
     }
 
-    pub(super) fn respond(&self, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+    fn respond(&self, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         self.respond_at(REPO_URL, request)
     }
 
-    pub(super) fn respond_at(
-        &self,
-        base_url: &str,
-        request: &Request<'_>,
-    ) -> io::Result<Cursor<Vec<u8>>> {
+    fn respond_at(&self, base_url: &str, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         let write_line = |buf: &mut Vec<u8>, line: &str| {
             let len = line.len() + 5;
             buf.extend_from_slice(format!("{len:04x}{line}\n").as_bytes());
@@ -170,19 +166,7 @@ impl SyntheticGit {
     }
 }
 
-/// A repository with these files in its root.
-pub(super) fn repo_with(files: &[(&str, &[u8])]) -> (SyntheticGit, Oid) {
-    let mut git = SyntheticGit::new();
-    let entries: Vec<_> = files
-        .iter()
-        .map(|(name, bytes)| ("100644", *name, git.blob(bytes)))
-        .collect();
-    let root = git.tree(&entries);
-    let commit = git.commit(root);
-    (git, commit)
-}
-
-pub(super) fn repo_fixture(with_submodule: bool) -> (SyntheticGit, Oid, Vec<u8>) {
+fn repo_fixture(with_submodule: bool) -> (SyntheticGit, Oid, Vec<u8>) {
     let mut git = SyntheticGit::new();
     let grammar = git.blob(GRAMMAR);
     let script = git.blob(BUILD_SCRIPT);

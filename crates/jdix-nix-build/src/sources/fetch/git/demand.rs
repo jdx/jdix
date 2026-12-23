@@ -1,12 +1,12 @@
 //! Demand-driven shallow Git fetchTree resolution outside the evaluator.
-use super::{Fetch, Remote, failure, pack, packfile, tree, verify_tree};
+use super::{Fetch, Remote, pack, packfile, remote_failure, tree, verify_tree};
 use crate::{
     BuildError, EvaluationStep, FetchTree, FetchedSources, Installable, Request,
     ResolvedInstallable, ShallowGitSources,
 };
 use jdix_nix_eval::Error;
 use jdix_nix_eval::locked_inputs::FetchPin;
-use jdix_nix_eval::verified::{self, SourceOptions};
+use jdix_nix_eval::verified::{self, AvailableInputs, SourceOptions};
 use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -92,16 +92,16 @@ impl FetchedSources {
                 installable,
                 git,
                 send,
-                |trees, _| {
-                    verified::resolve_installable_at_with_sources(
+                |held| {
+                    verified::resolve_installable_with_available(
                         &self.lock,
                         root,
                         "",
-                        sources,
+                        AvailableInputs::new(sources, self.unavailable()),
                         system,
                         installable,
                         SourceOptions {
-                            fetch_trees: trees,
+                            fetch_trees: held.trees,
                             ..Default::default()
                         },
                     )
@@ -285,7 +285,7 @@ fn load<R: Read>(
         time,
     } = *grant;
     let fetch = Fetch::snapshot(true, *limits, *packs);
-    let fail = |e| failure(LABEL, e);
+    let fail = |e| remote_failure(LABEL, url, e);
     let (bytes, downloaded, consumed) = match cache.open(pin)? {
         Some(reader) => {
             let mut bytes = Vec::new();

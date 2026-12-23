@@ -1,0 +1,650 @@
+//! Run a graph's nodes, one at a time or several builds at once.
+//!
+//! Both walks give each node only the outputs of its own dependencies, keep
+//! a receipt of every build that succeeded and report the results in graph
+//! order. They differ only in when a node may start.
+
+use super::{BUILDING, BuildCache, BuildGraph, Limits, MaxJobs, Node, Recipe, edge};
+use crate::derivation::fixed::{Fetcher, Fixed, FixedSource};
+use crate::derivation::store::{Built, Context, Pool, StoreOutputs, StorePlan, nix32};
+use crate::derivation::{Derivation, STORE};
+use crate::output::nar_digest;
+use crate::{BuildError, Input, LocalObject};
+use BuildError::{Invalid, Unsupported};
+use jdix_core::progress::{self, Task};
+use sha2::Sha256;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+use std::panic::resume_unwind;
+use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::thread;
+
+/// The stack of a thread that runs builds, that of a usual main thread:
+/// audits and copies recurse into the trees they read.
+const STACK_BYTES: usize = 8 << 20;
+
+/// A node's outputs, with a fixed output's source.
+type NodeOutputs = (StoreOutputs, Option<FixedSource>);
+
+/// What a successful build leaves in a [BuildCache].
+#[derive(Debug, Clone)]
+pub(super) struct Receipt {
+    /// The NAR hash of every output, by output name.
+    nar_hashes: BTreeMap<String, String>,
+    /// What a recorded execution lists for this build, so that a later one
+    /// that reuses the directory can list it too. `None` if the build ran
+    /// without recording.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    records: Option<Vec<crate::LocalBuild>>,
+}
+
+/// One node's result.
+struct Done {
+    outputs: StoreOutputs,
+    /// Where a fixed output came from.
+    source: Option<FixedSource>,
+    /// A build's receipt, also one that was reused.
+    receipt: Option<Receipt>,
+}
+
+/// The objects realized so far, and which one each output edge names.
+struct Walk<'g> {
+    graph: &'g BuildGraph,
+    pool: Pool,
+    built: BTreeMap<Input, String>,
+}
+
+impl<'g> Walk<'g> {
+    fn new(graph: &'g BuildGraph) -> Self {
+        Self {
+            graph,
+            pool: graph.pool.clone(),
+            built: BTreeMap::new(),
+        }
+    }
+
+    /// The object bound to each of the node's own edges.
+    fn bindings(&self, node: &Node) -> BTreeMap<Input, String> {
+        node.edges
+            .iter()
+            .map(|key| {
+                let leaf = self.graph.leaves.get(key);
+                let path = leaf.unwrap_or_else(|| &self.built[key]);
+                (key.clone(), path.clone())
+            })
+            .collect()
+    }
+
+    /// Plan a build once all its dependencies are here.
+    fn plan(
+        &self,
+        node: &Node,
+        drv: &Derivation,
+        sandboxed: bool,
+        cores: u32,
+    ) -> Result<StorePlan, BuildError> {
+        let context = Context {
+            builds: &self.graph.builds,
+            pool: &self.pool,
+            sandbox_paths: &self.graph.sandbox_paths,
+            sandboxed,
+            cores: Some(cores),
+        };
+        // Only this recipe and its own closure affect its key, never
+        // unrelated siblings or the input document's map ordering.
+        let identity = serde_json::to_vec(&("graph-v2", &node.name, drv))?;
+        let mut plan = StorePlan::prepare(drv, &identity, &context, &self.bindings(node))?;
+        plan.keep(node.kept.clone(), &self.pool)?;
+        Ok(plan)
+    }
+
+    /// A fixed output's inputs. The pool may hold an object staged for
+    /// another node, which is not this one's input.
+    fn sources(&self, node: &Node) -> Result<Pool, BuildError> {
+        self.pool.only(self.bindings(node).values())
+    }
+
+    /// Check a node's outputs against the pinned hashes, then hand them to
+    /// the nodes that depend on it.
+    fn finish(&mut self, node: &Node, outputs: &StoreOutputs) -> Result<(), BuildError> {
+        for output in outputs.values() {
+            for object in std::iter::once(&output.object).chain(&output.runtime_closure) {
+                if let Some(expected) = self.graph.pinned_outputs.get(&object.store_path)
+                    && &object.nar_hash != expected
+                {
+                    return Err(Invalid(format!(
+                        "realized object {} has NAR hash {}, expected {expected} from evaluation",
+                        object.store_path, object.nar_hash
+                    )));
+                }
+            }
+        }
+        for (name, output) in outputs {
+            self.pool.insert(output.object.clone())?;
+            for key in node.aliases.iter().chain([&node.name]) {
+                self.built
+                    .insert(edge(key, name), output.object.store_path.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BuildCache {
+    fn is_recording(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return self.recording.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        false
+    }
+
+    /// List every build of a finished graph, in graph order, and return the
+    /// nodes' outputs.
+    fn finish(&mut self, nodes: Vec<Done>) -> Vec<NodeOutputs> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(recording) = &mut self.recording {
+            let receipts = nodes.iter().filter_map(|node| node.receipt.as_ref());
+            recording.extend(
+                receipts
+                    .filter_map(|r| r.records.as_ref())
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        nodes
+            .into_iter()
+            .map(|node| (node.outputs, node.source))
+            .collect()
+    }
+}
+
+impl BuildGraph {
+    /// How many of this graph's nodes are builds, not fixed outputs.
+    fn builds(&self) -> usize {
+        let build = |node: &&Node| matches!(node.recipe, Recipe::Build(_));
+        self.nodes.iter().filter(build).count()
+    }
+
+    /// Realize every node in the sandbox, with as many builds at once as
+    /// the limits allow.
+    pub(super) fn execute(
+        &self,
+        cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
+        execute: impl Fn(StorePlan) -> Result<Built, BuildError> + Sync,
+    ) -> Result<Vec<NodeOutputs>, BuildError> {
+        let limits = Limits::new(self.max_jobs, self.cores, self.builds());
+        if limits.jobs > 1 {
+            self.run_concurrently(cache, fetcher, limits, execute)
+        } else {
+            self.run_each(BUILDING, cache, fetcher, true, execute)
+        }
+    }
+
+    /// Realize every node in graph order, one at a time.
+    pub(super) fn run_each(
+        &self,
+        label: &str,
+        cache: &mut BuildCache,
+        mut fetcher: Option<&mut Fetcher<'_>>,
+        sandboxed: bool,
+        mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
+    ) -> Result<Vec<NodeOutputs>, BuildError> {
+        self.check_shell(sandboxed)?;
+        let one = MaxJobs::Limit(NonZeroU32::MIN);
+        let cores = Limits::new(Some(one), self.cores, self.builds()).cores;
+        let recording = cache.is_recording();
+        let mut walk = Walk::new(self);
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        let task = Task::counted(label, self.nodes.len() as u64);
+        for node in &self.nodes {
+            task.message(format!("{STORE}{}", node.name));
+            let done = match &node.recipe {
+                Recipe::Fixed(fixed) => {
+                    let inputs = walk.sources(node)?;
+                    self.fetch(fixed, &inputs, fetcher.as_deref_mut(), &mut cache.fixed)?
+                }
+                Recipe::Build(drv) => {
+                    let plan = walk.plan(node, drv, sandboxed, cores)?;
+                    let directory = plan.directory.clone();
+                    let earlier = cache.receipts.get(&directory).cloned();
+                    let (outputs, receipt) =
+                        build(node, drv, plan, earlier.as_ref(), recording, &mut execute)
+                            .inspect_err(|_| {
+                                if label == BUILDING {
+                                    report_failure(&task, node);
+                                }
+                            })?;
+                    cache.receipts.insert(directory, receipt.clone());
+                    Done {
+                        outputs,
+                        source: None,
+                        receipt: Some(receipt),
+                    }
+                }
+            };
+            walk.finish(node, &done.outputs)?;
+            nodes.push(done);
+            task.advance(1);
+        }
+        task.finish();
+        Ok(cache.finish(nodes))
+    }
+
+    /// Realize every node, up to `limits.jobs` builds at the same time, each
+    /// on a thread of its own, and one fixed output on this thread: the
+    /// transports of a [Fetcher] can't move to another one. A node starts
+    /// once every node it depends on is done, the first in graph order
+    /// first.
+    ///
+    /// Once a node fails, no other starts. Those already running finish, so
+    /// each either leaves a receipt for a retry or cleans up after itself,
+    /// as it does alone.
+    pub(super) fn run_concurrently(
+        &self,
+        cache: &mut BuildCache,
+        mut fetcher: Option<&mut Fetcher<'_>>,
+        limits: Limits,
+        execute: impl Fn(StorePlan) -> Result<Built, BuildError> + Sync,
+    ) -> Result<Vec<NodeOutputs>, BuildError> {
+        self.check_shell(true)?;
+        let recording = cache.is_recording();
+        let task = Task::counted(BUILDING, self.nodes.len() as u64);
+        // Taken with the task running, so what the threads report nests
+        // under it.
+        let context = progress::context();
+        let queue = Queue::new(self, &task);
+        let walk = RwLock::new(Walk::new(self));
+        let receipts = Mutex::new(&mut cache.receipts);
+        let fixed = &mut cache.fixed;
+        let finish = |node: &Node, done: Done| {
+            let mut walk = walk.write().unwrap_or_else(PoisonError::into_inner);
+            walk.finish(node, &done.outputs).map(|()| done)
+        };
+        let run_build = |node: &Node| {
+            let Recipe::Build(drv) = &node.recipe else {
+                unreachable!("only builds are in this lane")
+            };
+            let plan = walk.read().unwrap_or_else(PoisonError::into_inner).plan(
+                node,
+                drv,
+                true,
+                limits.cores,
+            )?;
+            let directory = plan.directory.clone();
+            let earlier = lock(&receipts).get(&directory).cloned();
+            let (outputs, receipt) = build(node, drv, plan, earlier.as_ref(), recording, &execute)?;
+            lock(&receipts).insert(directory, receipt.clone());
+            let done = Done {
+                outputs,
+                source: None,
+                receipt: Some(receipt),
+            };
+            finish(node, done)
+        };
+        let run_fetch = |node: &Node| {
+            let Recipe::Fixed(recipe) = &node.recipe else {
+                unreachable!("only fixed outputs are in this lane")
+            };
+            let inputs = walk
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sources(node)?;
+            let done = self.fetch(recipe, &inputs, fetcher.as_deref_mut(), fixed)?;
+            finish(node, done)
+        };
+        thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for _ in 0..limits.jobs.min(self.builds()) {
+                let (queue, context, run_build) = (&queue, context.as_ref(), &run_build);
+                let spawned = thread::Builder::new()
+                    .name("jdix-build".into())
+                    .stack_size(STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        progress::enter(context, || queue.work(Lane::Build, run_build));
+                    });
+                match spawned {
+                    Ok(thread) => threads.push(thread),
+                    // Fewer builds at once still finish the graph.
+                    Err(_) if !threads.is_empty() => break,
+                    Err(error) => {
+                        queue.stop(Some((0, error.into())));
+                        break;
+                    }
+                }
+            }
+            queue.work(Lane::Fetch, run_fetch);
+            // Joined here so that a panic in a build keeps its own message.
+            for thread in threads {
+                if let Err(panic) = thread.join() {
+                    resume_unwind(panic);
+                }
+            }
+        });
+        let nodes = queue.finish()?;
+        task.finish();
+        Ok(cache.finish(nodes))
+    }
+
+    /// Refuse a graph whose builders need a `/bin/sh` the sandbox lacks,
+    /// before any of them starts.
+    fn check_shell(&self, sandboxed: bool) -> Result<(), BuildError> {
+        if sandboxed
+            && !self.sandbox_paths.contains_key("/bin/sh")
+            && self
+                .nodes
+                .iter()
+                .any(|node| matches!(&node.recipe, Recipe::Build(drv) if drv.builder == "/bin/sh"))
+        {
+            return Err(Unsupported(
+                "builder /bin/sh requires sandbox /bin/sh".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fetch(
+        &self,
+        fixed: &Fixed,
+        inputs: &Pool,
+        fetcher: Option<&mut Fetcher<'_>>,
+        receipts: &mut BTreeMap<PathBuf, (LocalObject, FixedSource)>,
+    ) -> Result<Done, BuildError> {
+        let (output, source) = fixed.realize(&self.builds, inputs, fetcher, receipts)?;
+        Ok(Done {
+            outputs: BTreeMap::from([("out".to_owned(), output)]),
+            source: Some(source),
+            receipt: None,
+        })
+    }
+}
+
+/// Say which build failed: errors such as a builder's exit status don't,
+/// and with several builds running, the log around them doesn't either.
+fn report_failure(task: &Task, node: &Node) {
+    task.log(format!("{STORE}{} failed to build", node.name));
+}
+
+/// Reuse the build that `earlier` describes, or run the plan.
+fn build(
+    node: &Node,
+    drv: &Derivation,
+    plan: StorePlan,
+    earlier: Option<&Receipt>,
+    recording: bool,
+    execute: impl FnOnce(StorePlan) -> Result<Built, BuildError>,
+) -> Result<(StoreOutputs, Receipt), BuildError> {
+    if let Some(earlier) = earlier {
+        let outputs = reuse(&plan, &earlier.nar_hashes)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if recording && earlier.records.is_none() {
+            // A receipt must list every build of its graph.
+            return Err(Invalid(
+                "cannot record a build reused from an unrecorded run".into(),
+            ));
+        }
+        return Ok((outputs, earlier.clone()));
+    }
+    let result = execute(plan)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let records = if recording {
+        // keep() always leaves at least one effective output.
+        let (_, first) = result
+            .outputs
+            .first_key_value()
+            .ok_or_else(|| Invalid("no local outputs".into()))?;
+        let records = result
+            .nar_hashes
+            .iter()
+            .map(|(output, hash)| crate::LocalBuild {
+                drv: format!("{STORE}{}", node.name),
+                output: output.clone(),
+                store_path: format!("{STORE}{}", drv.outputs[output].path),
+                recipe_id: first.recipe_id.clone(),
+                nar_hash: hash.clone(),
+            })
+            .collect();
+        Some(records)
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (node, drv, recording);
+    let receipt = Receipt {
+        nar_hashes: result.nar_hashes,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        records,
+    };
+    Ok((result.outputs, receipt))
+}
+
+/// Audit a receipt's outputs again. Each must still have its NAR hash.
+/// An output that is missing or changed is named as such. Any other
+/// failure of the audit keeps its own error.
+fn reuse(
+    plan: &StorePlan,
+    expected: &BTreeMap<String, String>,
+) -> Result<StoreOutputs, BuildError> {
+    for (name, path) in plan.output_paths() {
+        let hash = nar_digest::<Sha256>(&path).map(|digest| nix32(&digest.into()));
+        if hash.ok().as_ref() != expected.get(&name) {
+            return Err(BuildError::Output(path));
+        }
+    }
+    Ok(plan.audit()?.outputs)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic stops the queue, and nothing is read from it after that.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The threads a node can run on.
+#[derive(Clone, Copy)]
+enum Lane {
+    /// A thread of its own.
+    Build,
+    /// The thread that has the [Fetcher].
+    Fetch,
+}
+
+impl Lane {
+    fn of(node: &Node) -> Self {
+        match node.recipe {
+            Recipe::Build(_) => Self::Build,
+            Recipe::Fixed(_) => Self::Fetch,
+        }
+    }
+}
+
+/// Which nodes can start, for the threads that run them.
+struct Queue<'g> {
+    nodes: &'g [Node],
+    /// The nodes that use each node's outputs.
+    dependents: Vec<Vec<usize>>,
+    task: &'g Task,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+struct State {
+    /// How many nodes each node still waits for.
+    waiting: Vec<usize>,
+    /// Nodes that can start, by [Lane].
+    ready: [BTreeSet<usize>; 2],
+    /// How many nodes of each [Lane] have not started.
+    left: [usize; 2],
+    /// Nodes that started, oldest first.
+    running: Vec<usize>,
+    done: Vec<Option<Done>>,
+    /// Nothing starts any more.
+    stopped: bool,
+    /// The failed node that comes first in graph order.
+    failed: Option<(usize, BuildError)>,
+}
+
+impl State {
+    /// Start nothing more, and keep the failure that is first in graph order.
+    fn stop(&mut self, failed: Option<(usize, BuildError)>) {
+        self.stopped = true;
+        if let Some((at, error)) = failed
+            && self.failed.as_ref().is_none_or(|(first, _)| at < *first)
+        {
+            self.failed = Some((at, error));
+        }
+    }
+}
+
+impl<'g> Queue<'g> {
+    fn new(graph: &'g BuildGraph, task: &'g Task) -> Self {
+        let nodes = &graph.nodes;
+        let mut index = BTreeMap::new();
+        for (at, node) in nodes.iter().enumerate() {
+            for key in node.aliases.iter().chain([&node.name]) {
+                index.insert(key.as_str(), at);
+            }
+        }
+        let mut dependents = vec![Vec::new(); nodes.len()];
+        let mut state = State {
+            waiting: Vec::with_capacity(nodes.len()),
+            ready: Default::default(),
+            left: [0; 2],
+            running: Vec::new(),
+            done: nodes.iter().map(|_| None).collect(),
+            stopped: false,
+            failed: None,
+        };
+        for (at, node) in nodes.iter().enumerate() {
+            // A bound output is here already, even one of a local node.
+            let needs: BTreeSet<usize> = node
+                .edges
+                .iter()
+                .filter(|edge| !graph.leaves.contains_key(edge))
+                .map(|edge| match edge {
+                    Input::Output { drv, .. } => index[drv.as_str()],
+                    Input::Source(name) => unreachable!("validated source {name} is bound"),
+                })
+                .collect();
+            state.waiting.push(needs.len());
+            let lane = Lane::of(node) as usize;
+            state.left[lane] += 1;
+            if needs.is_empty() {
+                state.ready[lane].insert(at);
+            }
+            for need in needs {
+                dependents[need].push(at);
+            }
+        }
+        Self {
+            nodes,
+            dependents,
+            task,
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Run this lane's nodes until none is left or one failed.
+    fn work(&self, lane: Lane, mut run: impl FnMut(&Node) -> Result<Done, BuildError>) {
+        /// Lets the other threads end when a node panics.
+        struct StopOnPanic<'q, 'g>(&'q Queue<'g>);
+        impl Drop for StopOnPanic<'_, '_> {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    self.0.stop(None);
+                }
+            }
+        }
+        let _guard = StopOnPanic(self);
+        while let Some(at) = self.start(lane) {
+            let result = run(&self.nodes[at]);
+            self.end(at, result);
+        }
+    }
+
+    /// Wait for a node of this lane that can start.
+    fn start(&self, lane: Lane) -> Option<usize> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.stopped || state.left[lane as usize] == 0 {
+                return None;
+            }
+            if let Some(at) = state.ready[lane as usize].pop_first() {
+                state.left[lane as usize] -= 1;
+                state.running.push(at);
+                self.show(at);
+                return Some(at);
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn end(&self, at: usize, result: Result<Done, BuildError>) {
+        let mut state = lock(&self.state);
+        let shown = state.running.last() == Some(&at);
+        state.running.retain(|running| *running != at);
+        match result {
+            Ok(done) => {
+                state.done[at] = Some(done);
+                for &dependent in &self.dependents[at] {
+                    state.waiting[dependent] -= 1;
+                    if state.waiting[dependent] == 0 {
+                        let lane = Lane::of(&self.nodes[dependent]) as usize;
+                        state.ready[lane].insert(dependent);
+                    }
+                }
+                self.task.advance(1);
+                // Never name a finished node while others still run.
+                if shown
+                    && !state.stopped
+                    && let Some(&latest) = state.running.last()
+                {
+                    self.show(latest);
+                }
+            }
+            Err(error) => {
+                // Before the lock is free, or another thread could start a
+                // node while this one reports the failure.
+                state.stop(Some((at, error)));
+                drop(state);
+                self.changed.notify_all();
+                if matches!(self.nodes[at].recipe, Recipe::Build(_)) {
+                    report_failure(self.task, &self.nodes[at]);
+                }
+                return;
+            }
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Start nothing more.
+    fn stop(&self, failed: Option<(usize, BuildError)>) {
+        lock(&self.state).stop(failed);
+        self.changed.notify_all();
+    }
+
+    fn show(&self, at: usize) {
+        self.task.message(format!("{STORE}{}", self.nodes[at].name));
+    }
+
+    /// Every node's result in graph order, or the first failure.
+    fn finish(self) -> Result<Vec<Done>, BuildError> {
+        let state = self
+            .state
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, error)) = state.failed {
+            return Err(error);
+        }
+        Ok(state
+            .done
+            .into_iter()
+            .map(|done| done.expect("every node ran"))
+            .collect())
+    }
+}

@@ -50,7 +50,7 @@ pub fn develop(args: &[String]) -> Value {
         Ok(root) => root,
         Err(err) => return super::error_json("snapshot", &err),
     };
-    let inputs = match root.fetch_with(&nars, offline) {
+    let inputs = match root.fetch_available(&nars, offline) {
         Ok(inputs) => inputs,
         Err(err) => return super::error_json("inputs", &err),
     };

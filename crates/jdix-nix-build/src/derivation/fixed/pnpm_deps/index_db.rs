@@ -47,6 +47,11 @@ const SCRIPTS: [&str; 3] = ["preinstall", "install", "postinstall"];
 /// Keys that JavaScript or msgpackr give a meaning of their own.
 const REFUSED_KEYS: [&str; 3] = ["__proto__", "__keys__", "constructor"];
 
+/// Most commas in a `package.json`, and most opening brackets and braces. Each
+/// value follows one of them, so together they bound its memory.
+const MAX_VALUES: usize = 1 << 20;
+const MAX_COLLECTIONS: usize = 1 << 18;
+
 /// JavaScript's `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -64,8 +69,13 @@ pub(super) enum Js {
 }
 
 impl Js {
-    /// `JSON.parse`, except that it refuses what serde refuses.
+    /// `JSON.parse`, except that it refuses what serde refuses and documents
+    /// with too many values.
     pub(super) fn parse(text: &str) -> serde_json::Result<Self> {
+        let count = |bytes: &[u8]| text.bytes().filter(|byte| bytes.contains(byte)).count();
+        if count(b",") > MAX_VALUES || count(b"[{") > MAX_COLLECTIONS {
+            return Err(Error::custom("too many values"));
+        }
         serde_json::from_str(text)
     }
 
@@ -585,6 +595,19 @@ mod tests {
             object(&[("version", text("0.0.0")), ("name", text("x"))])
         );
         assert!(bundled_manifest(&Js::parse("[]").unwrap()).is_err());
+    }
+
+    #[test]
+    fn bounds_the_values_of_a_manifest() {
+        for (open, others, close, most) in [
+            ("[0", ",0", "]", MAX_VALUES),
+            ("[0", ",[]", "]", MAX_COLLECTIONS - 1),
+        ] {
+            let text = |count: usize| format!("{open}{}{close}", others.repeat(count));
+            assert!(Js::parse(&text(most)).is_ok(), "{others}");
+            let error = Js::parse(&text(most + 1)).unwrap_err().to_string();
+            assert_eq!(error, "too many values");
+        }
     }
 
     #[test]

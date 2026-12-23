@@ -9,21 +9,24 @@ use crate::nix_config;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::progress::Task;
+use jdix_http::Retry;
 use jdix_nix_build::{
-    AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
-    LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+    AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, Installable,
+    LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, Request,
+    ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
 };
 use jdix_relocate::Report;
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// The transport for locked inputs: HTTPS responses streamed as they arrive.
 pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<http::Body> + std::marker::Send>;
@@ -35,7 +38,7 @@ const ID_LEN: usize = 2;
 pub struct Session {
     pub settings: Settings,
     pub report: Box<dyn Reporter>,
-    trust: Box<dyn TrustPolicy>,
+    pub(crate) trust: Box<dyn TrustPolicy>,
     pub http: Http,
     pub client: RefCell<Client>,
     pub substituters: RefCell<Vec<String>>,
@@ -49,9 +52,42 @@ pub struct Session {
     /// Refuse local builds; only realised outputs, signed substitutions, and
     /// fixed-output fetches may succeed.
     pub no_build: bool,
+    /// How many derivations build at the same time. `None` chooses a number
+    /// from the CPUs and [Settings::cores](crate::Settings::cores).
+    pub max_jobs: Option<crate::MaxJobs>,
     /// In-memory `--override-input <name> <ref>` overrides applied during
     /// `Session::open` without modifying `flake.lock` on disk.
     pub overrides: Vec<(String, String)>,
+    /// Resource limits for evaluating every flake this session opens. The
+    /// default is [ClosureProfile::Standard]. A NixOS system needs
+    /// [ClosureProfile::Nixpkgs], which can use over 2 GiB of memory.
+    pub profile: ClosureProfile,
+    // Flake URL and input of each skipped input already reported.
+    skipped: RefCell<BTreeSet<(String, String)>>,
+}
+
+/// The lock of `flake` with the inputs given on the command line. A downloaded
+/// flake cannot name local paths; the command line can.
+fn override_locker(
+    flake: &Flake,
+    overrides: &[(String, String)],
+) -> Result<jdix_nix_build::FlakeLocker> {
+    let flake_nix_path = if flake.flake_dir.is_empty() {
+        "flake.nix".to_owned()
+    } else {
+        format!("{}/flake.nix", flake.flake_dir)
+    };
+    let source = flake.snapshot.source()?;
+    let flake_nix = std::str::from_utf8(source.file(&flake_nix_path)?)
+        .map_err(|_| Error::msg("flake.nix is not valid UTF-8"))?;
+    let mut locker = jdix_nix_build::FlakeLocker::new(flake_nix, Some(flake.snapshot.lock()));
+    if flake.is_remote() {
+        locker = locker.downloaded_root();
+    }
+    for (input, reference) in overrides {
+        locker = locker.override_input(input, reference);
+    }
+    Ok(locker)
 }
 
 impl Session {
@@ -82,7 +118,10 @@ impl Session {
             cache: Cache::open(&settings.cache_dir)?,
             environment: None,
             no_build: false,
+            max_jobs: None,
             overrides: Vec::new(),
+            profile: ClosureProfile::default(),
+            skipped: RefCell::default(),
             settings,
             report,
             trust,
@@ -119,39 +158,112 @@ impl Session {
                 let mut headers = Vec::with_capacity(request.headers.len() + 1);
                 headers.extend_from_slice(request.headers);
                 headers.push((name, value.as_str()));
-                return http.send(request.url, &headers, request.body).map(answered);
+                return http
+                    .send_retrying(request.url, &headers, request.body)
+                    .map(answered);
             }
-            http.send(request.url, request.headers, request.body)
+            http.send_retrying(request.url, request.headers, request.body)
                 .map(answered)
         })
     }
 
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
+    /// Fails if one of them cannot be had.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        let mut send = self.sender();
-        let mut flake =
-            source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
-                send(request)
-            })?;
+        let mut flake = self.read(&*self.report, flake)?;
         self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
-        if !self.overrides.is_empty() {
-            let flake_nix_path = if flake.flake_dir.is_empty() {
-                "flake.nix".to_owned()
-            } else {
-                format!("{}/flake.nix", flake.flake_dir)
-            };
-            let source = flake.snapshot.source()?;
-            let flake_nix = std::str::from_utf8(source.file(&flake_nix_path)?)
-                .map_err(|_| Error::msg("flake.nix is not valid UTF-8"))?
-                .to_owned();
-            let old_lock = flake.snapshot.lock().to_owned();
-            let mut locker = jdix_nix_build::FlakeLocker::new(&flake_nix, Some(&old_lock));
-            for (input, reference) in &self.overrides {
-                locker = locker.override_input(input, reference);
+        let inputs = self.inputs(&*self.report, &mut flake)?;
+        Ok((flake, inputs))
+    }
+
+    /// Like [Self::open], but only record an input that cannot be had.
+    /// Evaluation fails once it needs that input. A downloaded flake whose lock
+    /// has a local path is still an error, whether or not that path exists.
+    pub fn open_available(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
+        let mut flake = self.read(&*self.report, flake)?;
+        self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
+        let inputs = self.available_inputs(&*self.report, &mut flake)?;
+        Ok((flake, inputs))
+    }
+
+    /// The part of [Self::open] before the trust decision: the flake's own
+    /// source. Changes nothing in this session.
+    pub(crate) fn read(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
+        let flake = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
+        self.admit(flake)
+    }
+
+    /// Refuse a downloaded flake that names local inputs, before anything
+    /// opens them. Every flake comes through here.
+    fn admit(&self, mut flake: Flake) -> Result<Flake> {
+        // With overrides, the locker makes this check for the inputs that they
+        // do not replace.
+        if flake.is_remote() && self.overrides.is_empty() {
+            flake.snapshot.refuse_local_inputs()?;
+        }
+        flake.snapshot = flake.snapshot.with_closure_profile(self.profile);
+        Ok(flake)
+    }
+
+    /// The part of [Self::open] after the trust decision: apply the
+    /// overrides and fetch the locked inputs.
+    fn inputs(
+        &self,
+        report: &dyn Reporter,
+        flake: &mut Flake,
+    ) -> std::result::Result<FetchedSources, InputError> {
+        self.override_inputs(report, flake)?;
+        flake
+            .snapshot
+            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
+                self.substitute_reporting(report, key)
+            })?;
+        let mut send = self.sender();
+        Ok(flake
+            .snapshot
+            .fetch_with(&self.cache, |request| send(request))?)
+    }
+
+    /// [Self::inputs] for [Self::open_available].
+    pub(crate) fn available_inputs(
+        &self,
+        report: &dyn Reporter,
+        flake: &mut Flake,
+    ) -> std::result::Result<FetchedSources, InputError> {
+        self.override_inputs(report, flake)?;
+        let missing =
+            flake
+                .snapshot
+                .substitute_available(&self.cache, &self.client.borrow(), |key| {
+                    self.substitute_reporting(report, key)
+                })?;
+        let mut send = self.sender();
+        let mut inputs = flake
+            .snapshot
+            .fetch_available(&self.cache, |request| send(request))?;
+        inputs.explain(missing);
+        let warned = inputs.warnings();
+        for (input, reason) in inputs.unavailable() {
+            // Reported once evaluation has shown whether it is needed.
+            if warned.contains_key(input.as_str()) {
+                continue;
             }
+            report.debug(&format!("flake input '{input}' is unavailable: {reason}"));
+        }
+        Ok(inputs)
+    }
+
+    fn override_inputs(
+        &self,
+        report: &dyn Reporter,
+        flake: &mut Flake,
+    ) -> std::result::Result<(), InputError> {
+        let mut send = self.sender();
+        if !self.overrides.is_empty() {
+            let locker = override_locker(flake, &self.overrides)?;
             let outcome = locker.resolve(|request| send(request))?;
             for warning in outcome.warnings() {
-                self.report.warn(warning);
+                report.warn(warning);
             }
             let overridden_inputs: Vec<String> = self
                 .overrides
@@ -162,14 +274,11 @@ impl Session {
                 .snapshot
                 .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
         }
-        let inputs = flake
-            .snapshot
-            .fetch_with(&self.cache, |request| send(request))?;
-        Ok((flake, inputs))
+        Ok(())
     }
 
     /// Use the trusted cache settings of a flake for this command.
-    fn apply(&self, applied: nix_config::Applied) -> Result<()> {
+    pub(crate) fn apply(&self, applied: nix_config::Applied) -> Result<()> {
         let mut substituters = applied
             .substituters
             .clone()
@@ -206,12 +315,16 @@ impl Session {
     /// error. Offline, a network substituter has nothing, so only local
     /// caches can hit. Callers verify what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
+        self.substitute_reporting(&*self.report, key)
+    }
+
+    fn substitute_reporting(&self, report: &dyn Reporter, key: &str) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
         let result = substitute_from(&self.substituters.borrow(), &self.http, key, |msg| {
             debug.push(msg)
         });
         for msg in debug {
-            self.report.debug(&msg);
+            report.debug(&msg);
         }
         result
     }
@@ -245,18 +358,85 @@ impl Session {
         installable: Installable<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<ResolvedInstallable> {
-        let resolved = flake
-            .snapshot
-            .resolve_installable_with_env(
-                inputs,
-                &self.system(),
-                installable,
-                fetches,
-                self.environment.as_ref(),
-            )
-            .map_err(|err| self.flake_error(flake, err))?;
+        let resolved = evaluate(
+            flake,
+            inputs,
+            &self.system(),
+            installable,
+            fetches,
+            self.environment.as_ref(),
+        )
+        .map_err(|err| self.flake_error(flake, err))?;
+        self.warn_skipped(flake, inputs);
         Ok(resolved)
     }
+
+    /// Warn about each input that a server answered for with something
+    /// unusable, once. Call this only after an evaluation of `inputs`
+    /// succeeded, and so did without them. [Self::resolve] does it itself.
+    pub fn warn_skipped(&self, flake: &Flake, inputs: &FetchedSources) {
+        for (input, warning) in inputs.warnings() {
+            let key = (flake.url(), input.to_owned());
+            if self.skipped.borrow_mut().insert(key) {
+                self.report.warn(&warning);
+            }
+        }
+    }
+}
+
+/// Why the locked inputs of a flake did not open.
+pub(crate) struct InputError {
+    pub error: Error,
+    /// Nothing was refused: a source could not be had, and may be later.
+    pub unavailable: bool,
+}
+
+impl From<Error> for InputError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            unavailable: false,
+        }
+    }
+}
+
+impl From<jdix_nix_build::BuildError> for InputError {
+    fn from(err: jdix_nix_build::BuildError) -> Self {
+        use jdix_nix_build::BuildError;
+        // Bytes that do not verify are reported as invalid data.
+        let unavailable = match &err {
+            BuildError::Fetch { source, .. }
+            | BuildError::Io(source)
+            | BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => {
+                source.kind() != io::ErrorKind::InvalidData
+            }
+            _ => false,
+        };
+        Self {
+            error: err.into(),
+            unavailable,
+        }
+    }
+}
+
+impl From<InputError> for Error {
+    fn from(err: InputError) -> Self {
+        err.error
+    }
+}
+
+/// Evaluate an installable of an open flake. Any thread can.
+pub(crate) fn evaluate(
+    flake: &Flake,
+    inputs: &FetchedSources,
+    system: &str,
+    installable: Installable<'_>,
+    fetcher: &dyn LockedFetcher,
+    environment: Option<&BTreeMap<String, String>>,
+) -> std::result::Result<ResolvedInstallable, BuildError> {
+    flake
+        .snapshot
+        .resolve_installable_with_env(inputs, system, installable, fetcher, environment)
 }
 
 fn is_missing(err: &io::Error) -> bool {
@@ -800,7 +980,7 @@ impl Session {
         // Fixed-output derivations are fetched by pinned hash rather than built locally.
         if self.no_build && !fixed {
             return Err(Error::msg(format!(
-                "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
+                "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
                 closure.drv_path
             )));
         }
@@ -879,6 +1059,9 @@ impl Session {
             if let Some(cores) = self.settings.cores {
                 options = options.with_cores(cores);
             }
+            if let Some(max_jobs) = self.max_jobs {
+                options = options.with_max_jobs(max_jobs);
+            }
             let package = receipt.restore_package(
                 &flake.snapshot,
                 closure,
@@ -909,6 +1092,9 @@ impl Session {
             .with_fetches(fetches);
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
+        }
+        if let Some(max_jobs) = self.max_jobs {
+            options = options.with_max_jobs(max_jobs);
         }
         let substituter = self.substituter();
         let recorded = flake.snapshot.plan_recorded_concurrent(
@@ -962,7 +1148,7 @@ fn require_sandbox() -> Result<()> {
 fn check_no_build_for_plan(no_build: bool, builds: &[String]) -> Result<()> {
     if no_build && let Some(drv) = builds.first() {
         return Err(Error::msg(format!(
-            "refusing to build '{drv}' locally (--no-build) and no binary cache substituted it"
+            "refusing to build '{drv}' locally (--no-build or max-jobs = 0) and no binary cache substituted it"
         )));
     }
     Ok(())
@@ -1008,31 +1194,70 @@ fn substitute_from(
     key: &str,
     mut on_debug: impl FnMut(String),
 ) -> io::Result<Box<dyn Read>> {
-    let mut last = None;
-    let mut failed = None;
+    ask_each(
+        substituters,
+        |base, retry| {
+            let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
+            {
+                local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
+            } else if http.offline {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                let url = format!("{base}/{key}");
+                http.attempt(&url, retry)
+                    .map(|f| Box::new(f) as Box<dyn Read>)
+            };
+            if let Err(err) = &result
+                && !is_missing(err)
+            {
+                on_debug(format!("{base}/{key}: {err}"));
+            }
+            result
+        },
+        std::thread::sleep,
+    )
+    .map_err(|err| cache_error(key, err))
+}
+
+/// The first answer `ask` gets from a cache. Every cache is asked once first,
+/// so that one with a temporary error does not delay what another one has. If
+/// none answers, only those with such an error are asked again. The others
+/// keep the answer they gave. A cache that is listed twice is asked once.
+fn ask_each<T>(
+    substituters: &[String],
+    mut ask: impl FnMut(&str, &mut Retry) -> io::Result<T>,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<T> {
+    let mut answers: Vec<(&str, Retry, io::Error)> = Vec::with_capacity(substituters.len());
     for base in substituters {
         let base = base.trim_end_matches('/');
-        let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://") {
-            local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
-        } else if http.offline {
-            Err(io::ErrorKind::NotFound.into())
-        } else {
-            http.get(&format!("{base}/{key}"))
-                .map(|f| Box::new(f) as Box<dyn Read>)
-        };
-        match result {
+        if answers.iter().any(|(asked, ..)| *asked == base) {
+            continue;
+        }
+        let mut retry = Retry::default();
+        match ask(base, &mut retry) {
             Ok(body) => return Ok(body),
-            Err(err) if is_missing(&err) => last = Some(err),
-            Err(err) => {
-                on_debug(format!("{base}/{key}: {err}"));
-                failed.get_or_insert(err);
+            Err(err) => answers.push((base, retry, err)),
+        }
+    }
+    for (base, retry, err) in &mut answers {
+        while let Some(asked) = retry.wait() {
+            wait(asked);
+            match ask(base, retry) {
+                Ok(body) => return Ok(body),
+                Err(latest) => *err = latest,
             }
         }
     }
-    let err = failed
-        .or(last)
-        .unwrap_or_else(|| io::ErrorKind::NotFound.into());
-    Err(cache_error(key, err))
+    let (missing, failed): (Vec<_>, Vec<_>) = answers
+        .into_iter()
+        .map(|(_, _, err)| err)
+        .partition(is_missing);
+    Err(failed
+        .into_iter()
+        .next()
+        .or(missing.into_iter().next_back())
+        .unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
 
 /// Say what will be downloaded and built, as upstream does before building.
@@ -1243,6 +1468,88 @@ fn matching_access_token<'a>(
 mod tests {
     use super::*;
 
+    /// Ask caches `a` and `b`, which answer their nth request with
+    /// `answer(name, n)`: a value, or a status and its `Retry-After`. Returns
+    /// the result, and the requests and waits in order. The list names `a`
+    /// twice, which must not add requests.
+    fn ask_two(
+        answer: impl Fn(&str, usize) -> std::result::Result<u8, (u16, Option<u64>)>,
+    ) -> (std::result::Result<u8, String>, String) {
+        let bases = ["a", "b", "a/"].map(str::to_owned);
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        let result = ask_each(
+            &bases,
+            |base, retry| {
+                let n = log.borrow().iter().filter(|entry| *entry == base).count();
+                log.borrow_mut().push(base.to_owned());
+                answer(base, n).map_err(|(code, after)| {
+                    let err = io::Error::other(jdix_http::Status(code));
+                    retry.failed(&err, after.map(Duration::from_secs));
+                    err
+                })
+            },
+            |asked| log.borrow_mut().push(asked.as_secs().to_string()),
+        );
+        (
+            result.map_err(|err| err.to_string()),
+            log.into_inner().join(" "),
+        )
+    }
+
+    #[test]
+    fn caches_are_asked_once_before_any_retry() {
+        // Another cache has it, so nothing waits for the busy one.
+        let (result, log) = ask_two(|base, _| if base == "b" { Ok(1) } else { Err((503, None)) });
+        assert_eq!((result, log.as_str()), (Ok(1), "a b"));
+        // The busy one has it. The other one's answer was final.
+        let (result, log) = ask_two(|base, n| match (base, n) {
+            ("a", 0) => Err((503, None)),
+            ("a", _) => Ok(1),
+            _ => Err((404, None)),
+        });
+        assert_eq!((result, log.as_str()), (Ok(1), "a b 1 a"));
+        // Neither a missing file nor a refusal is asked for again.
+        for code in [401, 404] {
+            assert_eq!(ask_two(|_, _| Err((code, None))).1, "a b");
+        }
+    }
+
+    #[test]
+    fn a_busy_cache_gets_five_requests_in_all() {
+        let (result, log) = ask_two(|base, _| Err((if base == "a" { 429 } else { 404 }, None)));
+        // Its error is not reported as a missing file.
+        assert_eq!(result, Err("HTTP status 429".to_owned()));
+        assert_eq!(log, "a b 1 a 2 a 4 a 8 a");
+    }
+
+    #[test]
+    fn the_first_retry_after_of_a_cache_counts() {
+        let busy = |after| {
+            ask_two(move |base, n| match (base, n) {
+                ("a", 0) => Err((429, Some(after))),
+                ("a", _) => Ok(1),
+                _ => Err((404, None)),
+            })
+        };
+        assert_eq!(busy(60), (Ok(1), "a b 60 a".to_owned()));
+        assert_eq!(
+            busy(61),
+            (Err("HTTP status 429".to_owned()), "a b".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_retry_keeps_the_final_answers_of_other_caches() {
+        // `a` turns out not to have the file, but `b` refused to say.
+        let (result, log) = ask_two(|base, n| match (base, n) {
+            ("a", 0) => Err((503, None)),
+            ("a", _) => Err((404, None)),
+            _ => Err((401, None)),
+        });
+        assert_eq!(result, Err("HTTP status 401".to_owned()));
+        assert_eq!(log, "a b 1 a");
+    }
+
     #[test]
     fn short_names_drop_the_store_and_hash() {
         assert_eq!(
@@ -1250,6 +1557,33 @@ mod tests {
             "hello-2.12"
         );
         assert_eq!(short_name("plain"), "plain");
+    }
+
+    // A session without network or caches, below `base`.
+    fn offline_session(base: &Path) -> Session {
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        Session::new(
+            Settings {
+                root,
+                cache_dir: base.join("cache"),
+                substituters: Vec::new(),
+                trusted_public_keys: Vec::new(),
+                offline: true,
+                connect_timeout: 0,
+                system: None,
+                warn_dirty: false,
+                proxy: None,
+                home: None,
+                cores: None,
+                access_tokens: Vec::new(),
+                auto_gc: crate::store::AutoGcPolicy::default(),
+            },
+            Box::new(crate::Quiet),
+            Box::new(crate::TrustNothing),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1270,29 +1604,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let root = base.join("root");
-        fs::create_dir(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let session = Session::new(
-            Settings {
-                root,
-                cache_dir: base.join("cache"),
-                substituters: Vec::new(),
-                trusted_public_keys: Vec::new(),
-                offline: true,
-                connect_timeout: 0,
-                system: None,
-                warn_dirty: false,
-                proxy: None,
-                home: None,
-                cores: None,
-                access_tokens: Vec::new(),
-                auto_gc: crate::store::AutoGcPolicy::default(),
-            },
-            Box::new(crate::Quiet),
-            Box::new(crate::TrustNothing),
-        )
-        .unwrap();
+        let session = offline_session(&base);
         let (resolved, events) = Recorder::record(|| {
             let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
             let (flake, inputs) = session.open(&reference).unwrap();
@@ -1307,6 +1619,33 @@ mod tests {
                 ("evaluating hello".to_owned(), Outcome::Done),
             ]
         );
+    }
+
+    #[test]
+    fn only_open_available_goes_on_without_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let flake = base.join("flake");
+        fs::create_dir(&flake).unwrap();
+        fs::write(
+            flake.join("flake.nix"),
+            r#"{ inputs.dep.url = "github:example/dep"; outputs = { self, dep }: { }; }"#,
+        )
+        .unwrap();
+        let dep = serde_json::json!({"type": "github", "owner": "example", "repo": "dep"});
+        let mut locked = dep.clone();
+        locked["rev"] = "1".repeat(40).into();
+        locked["narHash"] = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+        let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"dep": "dep"}},
+            "dep": {"locked": locked, "original": dep},
+        }});
+        fs::write(flake.join("flake.lock"), lock.to_string()).unwrap();
+        let session = offline_session(&base);
+        let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+        assert!(session.open(&reference).is_err());
+        let (_, inputs) = session.open_available(&reference).unwrap();
+        assert!(inputs.unavailable().contains_key("dep"));
     }
 
     #[test]
@@ -1729,5 +2068,244 @@ mod tests {
             .snapshot
             .check_cached_declarations(&session.cache)
             .expect("cached declaration check should accept overridden inputs");
+    }
+
+    #[test]
+    fn a_downloaded_flake_cannot_name_local_inputs_beside_an_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, dep) = (dir.path().join("app"), dir.path().join("dep"));
+        for path in [&app, &dep] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(dep.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        let local = format!("path:{}", dep.canonicalize().unwrap().display());
+        fs::write(
+            app.join("flake.nix"),
+            format!(
+                r#"{{
+  inputs.a.url = "github:example/unused";
+  inputs.b.url = "{local}";
+  outputs = _: {{ }};
+}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app.join("flake.lock"),
+            r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+        )
+        .unwrap();
+        let mut flake = Flake {
+            snapshot: jdix_nix_build::LocalFlake::snapshot(&app, |_| true).unwrap(),
+            root: app,
+            flake_dir: String::new(),
+            git: None,
+            last_modified: 0,
+            remote: None,
+        };
+        let lock = |flake: &Flake, inputs: &[&str]| {
+            let overrides: Vec<_> = inputs
+                .iter()
+                .map(|input| ((*input).to_owned(), local.clone()))
+                .collect();
+            override_locker(flake, &overrides)
+                .unwrap()
+                .resolve(|request| -> io::Result<io::Empty> { panic!("{}", request.url) })
+        };
+        lock(&flake, &["a"]).unwrap();
+        flake.remote = Some(crate::source::RemoteInfo {
+            original: serde_json::json!({}),
+            resolved: serde_json::json!({}),
+            locked: serde_json::json!({}),
+        });
+        let err = lock(&flake, &["a"]).unwrap_err().to_string();
+        assert!(err.contains("input 'b'"), "{err}");
+        assert!(err.contains("the downloaded flake itself"), "{err}");
+        lock(&flake, &["a", "b"]).unwrap();
+    }
+
+    // Every command that takes a flake opens it here.
+    #[test]
+    fn a_downloaded_flake_is_not_opened_with_local_inputs_in_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (app, lib, root) = (base.join("app"), base.join("lib"), base.join("root"));
+        for path in [&app, &lib, &root] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(lib.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "flake.nix"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(&lib)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let url = format!("git+file://{}", lib.display());
+        let flake_nix =
+            format!(r#"{{ inputs.a.url = "{url}"; inputs.b.url = "{url}"; outputs = _: {{ }}; }}"#);
+        fs::write(app.join("flake.nix"), &flake_nix).unwrap();
+        let lock = jdix_nix_build::FlakeLocker::new(&flake_nix, None)
+            .resolve(|request| -> io::Result<io::Empty> { panic!("{}", request.url) })
+            .unwrap();
+        fs::write(app.join("flake.lock"), lock.lock()).unwrap();
+        let open = |available: bool, downloaded: bool, inputs: &[&str]| {
+            let mut session = Session::new(
+                Settings {
+                    root: root.clone(),
+                    cache_dir: base.join("cache"),
+                    substituters: Vec::new(),
+                    trusted_public_keys: Vec::new(),
+                    offline: true,
+                    connect_timeout: 0,
+                    system: None,
+                    warn_dirty: false,
+                    proxy: None,
+                    home: None,
+                    cores: None,
+                    access_tokens: Vec::new(),
+                    auto_gc: crate::store::AutoGcPolicy::default(),
+                },
+                Box::new(crate::Quiet),
+                Box::new(crate::TrustNothing),
+            )
+            .unwrap();
+            for input in inputs {
+                session.overrides.push(((*input).to_owned(), url.clone()));
+            }
+            let flake = Flake {
+                snapshot: jdix_nix_build::LocalFlake::snapshot(&app, |_| true).unwrap(),
+                root: app.clone(),
+                flake_dir: String::new(),
+                git: None,
+                last_modified: 0,
+                remote: downloaded.then(|| crate::source::RemoteInfo {
+                    original: serde_json::json!({}),
+                    resolved: serde_json::json!({}),
+                    locked: serde_json::json!({}),
+                }),
+            };
+            let mut flake = session.admit(flake)?;
+            if available {
+                session.available_inputs(&crate::Quiet, &mut flake)?;
+            } else {
+                session.inputs(&crate::Quiet, &mut flake)?;
+            }
+            Ok::<(), Error>(())
+        };
+        let refuses = |(inputs, refused): (&[&str], &str)| {
+            for available in [false, true] {
+                let err = open(available, true, inputs).unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("input '{refused}': the local path")),
+                    "{err}"
+                );
+                assert!(
+                    err.contains(&format!("pass --override-input {refused} REFERENCE")),
+                    "{err}"
+                );
+            }
+        };
+        let cases = [(&[][..], "a"), (&["a"], "b"), (&["b"], "a")];
+        for available in [false, true] {
+            // The user's own flake, with the same complete lock.
+            open(available, false, &[]).unwrap();
+            open(available, false, &["a"]).unwrap();
+            open(available, true, &["a", "b"]).unwrap();
+        }
+        // The entries are right and their contents are cached by now.
+        cases.into_iter().for_each(refuses);
+        // A repository that does not exist is no reason to go on without it.
+        fs::rename(&lib, base.join("moved")).unwrap();
+        fs::remove_dir_all(base.join("cache")).unwrap();
+        refuses(cases[0]);
+
+        // Nor is a kind of local path that cannot be evaluated yet, which the
+        // user's own flake can go on without.
+        let node = serde_json::json!({"type": "path", "path": lib});
+        let mut locked = node.clone();
+        locked["narHash"] = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+        let node = serde_json::json!({"original": node, "locked": locked});
+        let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"a": "a", "b": "b"}}, "a": node, "b": node,
+        }});
+        fs::write(app.join("flake.lock"), lock.to_string()).unwrap();
+        open(true, false, &[]).unwrap();
+        refuses(cases[0]);
+        open(false, false, &[]).unwrap_err();
+    }
+
+    #[test]
+    fn a_relative_flake_of_a_downloaded_flake_is_not_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, dep) = (dir.path().join("app"), dir.path().join("dep"));
+        fs::create_dir_all(app.join("sub")).unwrap();
+        fs::create_dir(&dep).unwrap();
+        fs::write(dep.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        let local = dep.canonicalize().unwrap();
+        fs::write(
+            app.join("flake.nix"),
+            r#"{ inputs.sub = { type = "path"; path = "./sub"; }; outputs = _: { }; }"#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("sub/flake.nix"),
+            format!(
+                r#"{{ inputs.a.url = "github:o/a"; inputs.a.inputs.b.url = "path:{}"; outputs = _: {{ }}; }}"#,
+                local.display()
+            ),
+        )
+        .unwrap();
+        let sub = serde_json::json!({ "type": "path", "path": "./sub" });
+        let a = serde_json::json!({ "type": "github", "owner": "o", "repo": "a" });
+        let b = serde_json::json!({ "type": "path", "path": local });
+        let lock = serde_json::json!({ "version": 7, "root": "root", "nodes": {
+            "root": { "inputs": { "sub": "sub" } },
+            "sub": { "inputs": { "a": "a" }, "original": sub, "locked": sub, "parent": [] },
+            "a": { "inputs": { "b": "b" }, "original": a, "locked": a },
+            "b": { "original": b, "locked": b },
+        }});
+        fs::write(app.join("flake.lock"), lock.to_string()).unwrap();
+        let mut flake = Flake {
+            snapshot: jdix_nix_build::LocalFlake::snapshot(&app, |_| true).unwrap(),
+            root: app,
+            flake_dir: String::new(),
+            git: None,
+            last_modified: 0,
+            remote: None,
+        };
+        let update = |flake: &Flake| {
+            override_locker(flake, &[])
+                .unwrap()
+                .update_inputs(["sub/a/b"])
+                .resolve_with_source(&flake.snapshot, |request| -> io::Result<io::Empty> {
+                    panic!("{}", request.url)
+                })
+        };
+        assert_eq!(update(&flake).unwrap().changes().len(), 1);
+        flake.remote = Some(crate::source::RemoteInfo {
+            original: serde_json::json!({}),
+            resolved: serde_json::json!({}),
+            locked: serde_json::json!({}),
+        });
+        let err = update(&flake).unwrap_err().to_string();
+        assert!(err.contains("input 'sub/a/b'"), "{err}");
+        assert!(err.contains("the downloaded flake itself"), "{err}");
     }
 }

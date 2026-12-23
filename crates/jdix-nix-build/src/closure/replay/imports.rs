@@ -2,7 +2,7 @@
 use super::{LocalBuildReceipt, RecordedPlan, Resolved, Target};
 use crate::{
     BuildCache, BuildDirs, BuildError, FetchedSources, LocalFlake, LockedFetcher, LockedFetches,
-    PlanOptions, Request,
+    MaxJobs, PlanOptions, Request,
 };
 use jdix_nix_eval::verified::{FetchedArchive, FlakeClosure, LockedFetch};
 use jdix_store::{Client, source::SourceSnapshot};
@@ -102,21 +102,24 @@ enum Mode<'a> {
 /// - [Self::disabled] is `allow-import-from-derivation = false`. The read
 ///   fails with Nix's error, and nothing is realized.
 ///
-/// Evaluation stays lazy: it stops at the first output a read forces,
-/// that output is realized, and evaluation restarts with it. Each attempt
-/// spends its own evaluation budget, and reads of a realized output are
-/// charged like other source reads. At most 64 outputs and 512 MiB of
+/// Evaluation stays lazy: it pauses at a read of an output, that output is
+/// realized, and the same evaluation continues with it. The graphs of the
+/// producers spend the evaluation's one budget, and reads of a realized
+/// output are charged like other source reads. The evaluator keeps its
+/// memory while a producer builds. At most 64 outputs and 512 MiB of
 /// realized archives are read per resolution. Any failure, including a
-/// signature, hash or reference check, stops evaluation. The evaluator
-/// never reads a store path it did not receive from this realizer. Only the
-/// producer's own graph, the bytes of the output and its verified references
-/// are involved. `builtins.readFile` puts the references that the file
-/// mentions into the context of its result, so a derivation that uses the
-/// text has them as input sources.
+/// signature, hash or reference check, stops evaluation, even inside
+/// `builtins.tryEval`. The evaluator never reads a store path it did not
+/// receive from this realizer. Only the producer's own graph, the bytes of
+/// the output and its verified references are involved. `builtins.readFile`
+/// puts the references that the file mentions into the context of its
+/// result, so a derivation that uses the text has them as input sources.
 pub struct DerivationImports<'a> {
     mode: Mode<'a>,
     fetches: Option<&'a dyn Fetched>,
     receipts: Vec<LocalBuildReceipt>,
+    /// The parallelism of producers' builds.
+    limits: PlanOptions<'a>,
 }
 
 impl<'a> DerivationImports<'a> {
@@ -203,7 +206,24 @@ impl<'a> DerivationImports<'a> {
             mode,
             fetches: None,
             receipts: Vec::new(),
+            limits: PlanOptions::new(),
         }
+    }
+
+    /// Set `NIX_BUILD_CORES` for the builders of producers, as
+    /// [PlanOptions::with_cores] does.
+    #[must_use]
+    pub fn with_cores(mut self, cores: u32) -> Self {
+        self.limits = self.limits.with_cores(cores);
+        self
+    }
+
+    /// Build at most this many of a producer's derivations at the same
+    /// time, as [PlanOptions::with_max_jobs] does.
+    #[must_use]
+    pub fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
+        self.limits = self.limits.with_max_jobs(max_jobs);
+        self
     }
 
     /// Let evaluation fetch the sources it locks itself, as
@@ -277,7 +297,7 @@ impl<'a> DerivationImports<'a> {
                     store.client,
                     BuildDirs::new(store.store, store.builds),
                     Resolved {
-                        options: PlanOptions::new(),
+                        options: self.limits,
                         fetched: &fetched,
                     },
                     |key| cache(key),
@@ -317,7 +337,7 @@ impl<'a> DerivationImports<'a> {
                             store.client,
                             BuildDirs::new(store.store, store.builds),
                             Resolved {
-                                options: PlanOptions::new(),
+                                options: self.limits,
                                 fetched: &fetched,
                             },
                         )

@@ -1,6 +1,7 @@
 //! Demand-driven planning. Both variants describe logical paths only.
 use super::{
-    ClosureDerivation, FlakeClosure, Installable, ResolvedInstallable, SourceOptions, evaluate_at,
+    AvailableInputs, ClosureDerivation, FlakeClosure, Installable, ResolvedInstallable,
+    SourceOptions, evaluate_at,
 };
 use crate::eval::closure::{Evaluated, Selection};
 use crate::{Error, Result};
@@ -29,7 +30,8 @@ pub enum EvaluationStep {
 /// graph for the first derivation output the evaluator needs to read. The
 /// caller must authenticate the root, lock and supplied sources as for that
 /// function. Only caller-supplied imported outputs are readable. Pass the
-/// same inputs with the additional authenticated output to retry. Nothing
+/// same inputs with the additional authenticated output to retry, or supply
+/// an [super::OutputRealizer] to continue one evaluation instead. Nothing
 /// is built or fetched here. Outputs read during evaluation are recorded in
 /// [FlakeClosure::imported_outputs] with their verified NAR digests, for
 /// intermediate producer graphs as well as the final selection.
@@ -38,6 +40,22 @@ pub fn plan_installable_at(
     root: &LargeSource<'_>,
     root_dir: &str,
     inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<EvaluationStep> {
+    let none = BTreeMap::new();
+    let inputs = AvailableInputs::new(inputs, &none);
+    plan_installable_with_available(lock, root, root_dir, inputs, system, installable, options)
+}
+
+/// Like [plan_installable_at], but go on without the inputs that
+/// [AvailableInputs::unavailable] names unless evaluation needs one.
+pub fn plan_installable_with_available(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: AvailableInputs<'_>,
     system: &str,
     installable: Installable<'_>,
     options: SourceOptions<'_>,
@@ -67,6 +85,14 @@ impl EvaluationStep {
             },
         }
     }
+}
+
+/// The graph of a derivation output that evaluation demands.
+pub(crate) fn producer(
+    found: Evaluated,
+    imported_outputs: BTreeMap<String, String>,
+) -> FlakeClosure {
+    unpack(found, imported_outputs).0
 }
 
 fn unpack(

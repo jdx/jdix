@@ -50,8 +50,8 @@ FLAKE = h.FLAKE
 # Each local build phase stops after this long; it is a timeout, not a verdict.
 PHASE_TIMEOUT = int(os.environ.get("SCOREBOARD_PHASE_TIMEOUT", 1800))
 SMOKE_TIMEOUT = 60
-# Matching build parallelism on both sides: the library sets
-# NIX_BUILD_CORES=1 and builds one derivation at a time.
+# Matching build parallelism on both sides: the tool asks the library for one
+# job with one core too.
 NIX_BUILD = {"max-jobs": "1", "cores": "1"}
 
 
@@ -1869,8 +1869,11 @@ def check_project(ctx, pid):
     git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(project)]
     commit = ctx.cohort[pid][2]
     outputs = []
-    for args in (["rev-parse", "HEAD"], ["status", "--porcelain", "--ignored", "--untracked-files=all"],
-                 ["ls-files", "-s", "-z"]):
+    status = ["status", "--porcelain", "--ignored", "--untracked-files=all", "--ignore-submodules=none"]
+    # `ignore` in a submodule's own .gitmodules hides edits from a parent's
+    # status, so each submodule reports its own.
+    for args in (["rev-parse", "HEAD"], status, ["ls-files", "-s", "-z", "--recurse-submodules"],
+                 ["submodule", "--quiet", "foreach", "--recursive", " ".join(["git", *status])]):
         done = subprocess.run([*git, *args], capture_output=True, env=git_env())
         if done.returncode != 0:
             # An inspection that failed shows nothing, which is not "unchanged".
@@ -1878,7 +1881,7 @@ def check_project(ctx, pid):
                 f"git {args[0]} exited {done.returncode}: {done.stderr.decode(errors='replace')[-500:]}"]}
         outputs.append(done.stdout)
     head = outputs[0].decode().strip()
-    status = outputs[1].decode(errors="replace")
+    status = (outputs[1] + outputs[3]).decode(errors="replace")
     tracked = outputs[2]
     recorded = (ctx.data / "git" / f"{pid}.tracked").read_bytes()
     hooks = sorted(p.name for p in (project / ".git" / "hooks").glob("*") if not p.name.endswith(".sample"))

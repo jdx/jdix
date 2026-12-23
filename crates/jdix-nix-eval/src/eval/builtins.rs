@@ -79,6 +79,7 @@ pub(super) enum Primitive {
     Path,
     #[cfg(feature = "verified-sources")]
     FilterSource(Option<Id>),
+    ScopedImport(Option<Id>),
     #[cfg(feature = "verified-sources")]
     PathExists,
     #[cfg(feature = "verified-sources")]
@@ -171,6 +172,10 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             Primitive::SourceFetcher("fetchurl") if self.identities.records.is_some() => {
                 self.fetch_url_builtin(arg, depth)
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::SourceFetcher("getFlake") if self.identities.records.is_some() => {
+                self.get_flake(arg, depth)
             }
             Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
@@ -329,46 +334,6 @@ impl<'a> Eval<'a> {
             | Primitive::DiscardOutputDependency
             | Primitive::AddDrvOutputDependencies => {
                 let value = self.force(arg, depth)?;
-                // The text of a granted copy, or of an imported output this
-                // evaluation already read, still names the same verified
-                // tree, as in crane's `unsafeDiscardStringContext
-                // (toString src + "/${name}")` over a `builtins.path` copy
-                // or a generated source. Nix 2.36 refuses an output it has
-                // not realized yet, so that stays plain text.
-                let copied = match &value {
-                    Head::ContextString(_, context)
-                        if matches!(op, Primitive::DiscardStringContext)
-                            && context.len() == 1
-                            && context.first_key_value().is_some_and(|(drv, deps)| {
-                                if deps.path {
-                                    deps.archive_copy.is_some()
-                                } else {
-                                    !deps.all_outputs
-                                        && deps.outputs.len() == 1
-                                        && deps.outputs.first().is_some_and(|output| {
-                                            self.imports.as_ref().is_some_and(|imports| {
-                                                imports.bundle.output_was_read(drv, output)
-                                            })
-                                        })
-                                }
-                            }) =>
-                    {
-                        // The origin is the copy's root: a read resolves the
-                        // whole text against it again. A full archive capacity
-                        // falls back to plain text, while work-budget
-                        // exhaustion still stops the evaluation.
-                        match self.archive_string_path(value.clone(), depth) {
-                            Ok(origin) => origin.and_then(|path| {
-                                crate::bundle::SourcePath::archive_entry(path.target().0, "")
-                                    .ok()
-                                    .map(std::rc::Rc::new)
-                            }),
-                            Err(Error::Limit) => return Err(Error::Limit),
-                            Err(_) => None,
-                        }
-                    }
-                    _ => None,
-                };
                 let mut text = StringBuffer::default();
                 self.stringify(
                     value,
@@ -377,9 +342,6 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
-                if copied.is_some() {
-                    text.origin = copied;
-                }
                 match op {
                     Primitive::AddDrvOutputDependencies => {
                         self.identities.add_output_dependencies(&mut text.context)?
@@ -390,10 +352,12 @@ impl<'a> Eval<'a> {
                     // `findCargoFiles` relies on for `readDir`.
                     _ => {
                         let origin = text.origin.clone();
-                        text.context = super::context::Context::new();
+                        let context = std::mem::take(&mut text.context);
                         let head = text.finish();
                         if let Head::String(mut plain) = head {
-                            plain.origin = origin;
+                            plain.origin = self
+                                .discarded_origin(&plain.text, context, depth)?
+                                .or(origin);
                             return Ok(Head::String(plain));
                         }
                         return Ok(head);
@@ -420,6 +384,10 @@ impl<'a> Eval<'a> {
             }
             Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
+            Primitive::ScopedImport(None) => {
+                Ok(Head::Primitive(Primitive::ScopedImport(Some(arg))))
+            }
+            Primitive::ScopedImport(Some(scope)) => self.scoped_import(scope, arg, depth),
             #[cfg(feature = "verified-sources")]
             Primitive::FetchUrl => self.fetch_url(arg, depth),
             #[cfg(feature = "verified-sources")]
@@ -708,6 +676,54 @@ impl<'a> Eval<'a> {
         }
         self.charge(text.len() + 1)?;
         Ok(Some(rest.rsplit('/').next().unwrap_or(rest).into()))
+    }
+}
+
+#[cfg(feature = "verified-sources")]
+impl<'a> Eval<'a> {
+    /// The text of a granted copy, or of an imported output this evaluation
+    /// already read, still names the same verified tree without its context,
+    /// as in crane's `unsafeDiscardStringContext (toString src + "/${name}")`
+    /// over a `builtins.path` copy or a generated source. The copy may be the
+    /// one that coercing the argument just made: opam-nix passes `./.`.
+    /// Nix 2.36 refuses an output it has not realized yet, so that stays
+    /// plain text.
+    fn discarded_origin(
+        &mut self,
+        text: &std::rc::Rc<str>,
+        context: super::context::Context,
+        depth: usize,
+    ) -> Result<Option<std::rc::Rc<crate::bundle::SourcePath>>> {
+        let granted = context.len() == 1
+            && context.first_key_value().is_some_and(|(drv, deps)| {
+                if deps.path {
+                    deps.archive_copy.is_some()
+                } else {
+                    !deps.all_outputs
+                        && deps.outputs.len() == 1
+                        && deps.outputs.first().is_some_and(|output| {
+                            self.imports
+                                .as_ref()
+                                .is_some_and(|imports| imports.bundle.output_was_read(drv, output))
+                        })
+                }
+            });
+        if !granted {
+            return Ok(None);
+        }
+        // The origin is the copy's root: a read resolves the whole text
+        // against it again. A full archive capacity falls back to plain
+        // text, while work-budget exhaustion still stops the evaluation.
+        let value = Head::ContextString(text.clone(), std::rc::Rc::new(context));
+        match self.archive_string_path(value, depth) {
+            Ok(origin) => Ok(origin.and_then(|path| {
+                crate::bundle::SourcePath::archive_entry(path.target().0, "")
+                    .ok()
+                    .map(std::rc::Rc::new)
+            })),
+            Err(Error::Limit) => Err(Error::Limit),
+            Err(_) => Ok(None),
+        }
     }
 }
 

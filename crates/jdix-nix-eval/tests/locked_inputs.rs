@@ -80,7 +80,7 @@ fn rejects_a_missing_node_or_follows_segment() {
 }
 
 #[test]
-fn rejects_follows_loops_and_resolved_graph_cycles() {
+fn rejects_follows_loops_and_direct_cycles() {
     for (description, nodes) in [
         (
             "follows loop",
@@ -94,18 +94,18 @@ fn rejects_follows_loops_and_resolved_graph_cycles() {
             }),
         ),
         (
-            "follows to a non-root self cycle",
+            "direct cycle below the root",
             json!({
-                "root": {"inputs": {"dep": "child"}},
-                "child": pinned(json!({"back": ["dep"]})),
+                "root": {"inputs": {"dep": "first"}},
+                "first": pinned(json!({"next": "second"})),
+                "second": pinned(json!({"back": "first"})),
             }),
         ),
         (
-            "mixed cycle",
+            "follows through itself",
             json!({
-                "root": {"inputs": {"left": "first", "right": "second"}},
-                "first": pinned(json!({"next": ["right"]})),
-                "second": pinned(json!({"back": "first"})),
+                "root": {"inputs": {"dep": "child"}},
+                "child": pinned(json!({"back": ["dep", "back"]})),
             }),
         ),
     ] {
@@ -243,8 +243,14 @@ fn rejects_unimplemented_fetchers_options_and_malformed_pins() {
         ("narHash", "sha256-AAAA"),
         ("narHash", &NAR_HASH.replace("A=", "B=")),
         ("narHash", &NAR_HASH.replace('A', "-")),
-        ("dir", "/tmp"),
+        ("dir", ""),
+        ("dir", ".."),
+        ("dir", "/.."),
         ("dir", "../source"),
+        ("dir", "/../source"),
+        ("dir", "a/../b"),
+        ("dir", "a/.."),
+        ("dir", "/a b"),
     ] {
         let mut node = pinned(json!({}));
         node["locked"][key] = json!(value);
@@ -333,12 +339,35 @@ fn nested_follows_can_reuse_an_enclosing_flake_but_must_resolve() {
     let graph = resolve(&lock("root", shared)).unwrap();
     assert_eq!(graph.nodes["child"].inputs["back"], "parent");
 
-    let mut ambiguous = nodes.clone();
-    ambiguous["root"]["inputs"]["other"] = json!("child");
-    assert_eq!(resolve(&lock("root", ambiguous)), Err(Error::Cycle));
+    let mut shared = nodes.clone();
+    shared["root"]["inputs"]["other"] = json!("child");
+    let graph = resolve(&lock("root", shared)).unwrap();
+    assert_eq!(graph.nodes["child"].inputs["back"], "parent");
 
     for edge in [json!(["devenv", "cachix", "back"]), json!("parent")] {
         nodes["child"]["inputs"]["back"] = edge;
         assert_eq!(resolve(&lock("root", nodes.clone())), Err(Error::Cycle));
     }
+}
+
+/// Flakes that follow each other or themselves, as devenv and cachix do, are
+/// lazy values that refer to each other.
+#[test]
+fn flakes_may_follow_each_other_and_themselves() {
+    let nodes = json!({
+        "root": {"inputs": {"devenv": "devenv", "cachix": "cachix"}},
+        "devenv": pinned(json!({"cachix": ["cachix"], "own": ["devenv"], "nix": "nix"})),
+        "cachix": pinned(json!({"devenv": ["devenv"]})),
+        "nix": pinned(json!({"unused": ["cachix", "devenv", "own"]})),
+    });
+    let graph = resolve(&lock("root", nodes.clone())).unwrap();
+    assert_eq!(graph.nodes["devenv"].inputs["cachix"], "cachix");
+    assert_eq!(graph.nodes["devenv"].inputs["own"], "devenv");
+    assert_eq!(graph.nodes["cachix"].inputs["devenv"], "devenv");
+    assert_eq!(graph.nodes["nix"].inputs["unused"], "devenv");
+
+    // A node that no chain of direct inputs reaches is still refused.
+    let mut lost = nodes;
+    lost["lost"] = pinned(json!({"cachix": ["cachix"]}));
+    assert_eq!(resolve(&lock("root", lost)), Err(Error::Unreachable));
 }

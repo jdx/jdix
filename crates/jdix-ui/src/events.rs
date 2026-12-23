@@ -14,8 +14,10 @@
 //! changed.
 //!
 //! A builder's output is shown as it arrives in plain output and with
-//! `--print-build-logs`, as it always was. Otherwise its latest line is the
-//! build's status, and if the build fails its last [TAIL] lines are printed.
+//! `--print-build-logs`, each line after the name of its build, as in
+//! `hello-2.12> checking for gcc... gcc`, since several builds can run at
+//! once. Otherwise its latest line is the build's status, and if the build
+//! fails its last [TAIL] lines are printed.
 use jdix_core::progress::{Event, Outcome, Sink, TaskId, Unit};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -69,6 +71,16 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// A task's output line as it is printed: after the build's name when the
+/// task is one build. A counted task, such as the graph the builds belong
+/// to, names what its lines are about itself.
+fn log_line(label: &str, total: Option<u64>, line: &str) -> String {
+    match label.strip_prefix("building ") {
+        Some(name) if total.is_none() => format!("{name}> {line}"),
+        _ => line.to_owned(),
     }
 }
 
@@ -156,9 +168,13 @@ impl Text {
                     task.message = Some(message.clone());
                 }
             }
-            // Builder output goes out as it comes, as it did before
-            // progress existed.
-            Event::Log { line, .. } => return vec![line.clone()],
+            // Builder output goes out as it comes.
+            Event::Log { id, line } => {
+                return vec![match self.tasks.get(id) {
+                    Some(task) => log_line(&task.label, task.total, line),
+                    None => line.clone(),
+                }];
+            }
             Event::Finish { id, .. } => {
                 self.tasks.remove(id);
                 self.order.retain(|task| task != id);
@@ -400,7 +416,7 @@ impl Sink for Ui {
             Event::Log { id, line } => {
                 if let Some(job) = lock(&self.jobs).get_mut(id) {
                     if build_logs() {
-                        job.job.println(line);
+                        job.job.println(&log_line(&job.label, job.total, line));
                     } else {
                         job.keep(line);
                         job.job.prop("message", line);
@@ -606,7 +622,36 @@ mod tests {
             task.log("checking for gcc... gcc");
             task.fail();
         });
-        assert_eq!(feed(&mut text, &events, start), ["checking for gcc... gcc"]);
+        assert_eq!(
+            feed(&mut text, &events, start),
+            ["hello-2.12> checking for gcc... gcc"]
+        );
+    }
+
+    #[test]
+    fn lines_of_builds_that_run_together_name_their_build() {
+        let start = Instant::now();
+        let mut text = Text::default();
+        let ((), events) = Recorder::record(|| {
+            let graph = Task::counted("building derivations", 2);
+            let (one, two) = (Task::start("building one-1"), Task::start("building two-2"));
+            one.log("a");
+            two.log("b");
+            one.log("c");
+            one.finish();
+            two.fail();
+            graph.log("/nix/store/x-two-2.drv failed to build");
+            graph.fail();
+        });
+        assert_eq!(
+            feed(&mut text, &events, start),
+            [
+                "one-1> a",
+                "two-2> b",
+                "one-1> c",
+                "/nix/store/x-two-2.drv failed to build"
+            ]
+        );
     }
 
     #[test]
@@ -652,7 +697,7 @@ mod tests {
         });
         assert_eq!(
             String::from_utf8(lock(&buffer.0).clone()).unwrap(),
-            "make: all\n"
+            "hello> make: all\n"
         );
     }
 

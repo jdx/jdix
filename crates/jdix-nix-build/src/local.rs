@@ -18,11 +18,13 @@ pub struct LocalFlake {
     snapshot: SourceSnapshot,
     lock: String,
     overridden_inputs: Vec<String>,
+    lock_override: bool,
     flake_dir: String,
     git: Option<LocalGitRevision>,
     last_modified: Option<u64>,
     profile: ClosureProfile,
     omitted_gitlinks: bool,
+    archive: bool,
 }
 
 impl LocalFlake {
@@ -111,26 +113,35 @@ impl LocalFlake {
             snapshot,
             lock,
             overridden_inputs: Vec::new(),
+            lock_override: false,
             flake_dir: flake_dir.to_owned(),
             git: None,
             last_modified: None,
             omitted_gitlinks,
+            archive: false,
             profile: ClosureProfile::default(),
         })
     }
 
-    /// Read the selected manifest's literal `inputs.self.submodules` flag.
-    /// Absent or false returns false. Unsupported self options and nonliteral
-    /// values fail. This reads only the captured NAR, never evaluates outputs
-    /// and does not authorize a checkout, network request or build.
+    /// Whether this Git tree needs the files of its submodules: the selected
+    /// manifest's literal `inputs.self.submodules` flag. Absent or false
+    /// returns false. Unsupported self options and nonliteral values fail.
+    /// Nix ignores the flag outside a Git tree, so this returns false after
+    /// [with_archive_source](Self::with_archive_source). It reads only the
+    /// captured NAR, never evaluates outputs and does not authorize a checkout,
+    /// network request or build.
     pub fn requests_submodules(&self) -> Result<bool, BuildError> {
+        if self.archive {
+            return Ok(false);
+        }
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
             .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
     }
 
     /// Choose resource limits for every evaluation of this snapshot, including
-    /// retries with additional Git trees or generated outputs. Each attempt has
-    /// its own budget. Bound concurrency and total time independently.
+    /// retries with additional Git trees. Each attempt has its own budget, which
+    /// covers the outputs it realizes on the way. Bound concurrency and total time
+    /// independently.
     ///
     /// The default is [ClosureProfile::Standard]. Select [ClosureProfile::Nixpkgs]
     /// only for authenticated inputs and when memory for a larger evaluation is
@@ -149,6 +160,19 @@ impl LocalFlake {
         self.git.as_ref()
     }
 
+    pub(crate) fn is_archive(&self) -> bool {
+        self.archive
+    }
+
+    // The time evaluated code sees for a tree without Git metadata.
+    pub(crate) fn last_modified(&self) -> Option<u64> {
+        self.last_modified.filter(|_| self.git.is_none())
+    }
+
+    pub(crate) fn has_overrides(&self) -> bool {
+        self.lock_override
+    }
+
     pub(crate) fn profile(&self) -> ClosureProfile {
         self.profile
     }
@@ -159,19 +183,34 @@ impl LocalFlake {
 
     /// Replace the lock used to fetch and evaluate inputs in memory without
     /// modifying the flake's source snapshot or writing `flake.lock` on disk.
+    /// Do not look up an [activation](crate::activation::ActivationCache)
+    /// for such a flake: entries describe the lock file on disk.
     pub fn set_lock_override(&mut self, lock: String, overridden_inputs: Vec<String>) {
         self.lock = lock;
         self.overridden_inputs = overridden_inputs;
+        self.lock_override = true;
     }
 
     fn source_options(&self) -> SourceOptions<'_> {
         SourceOptions {
             git: self.git.as_ref(),
+            archive: self.archive,
             last_modified: self.last_modified,
             profile: self.profile,
             overridden_inputs: &self.overridden_inputs,
             ..Default::default()
         }
+    }
+
+    /// State that this snapshot is an archive, such as a GitHub tarball, or a
+    /// plain directory, and not a Git tree. As in Nix, `inputs.self.submodules`
+    /// and `inputs.self.lfs` then have no effect, and `self` has no
+    /// `submodules` attribute. Never use this for a Git tree: evaluation would
+    /// accept it without the submodule files that the flake asks for.
+    #[must_use]
+    pub fn with_archive_source(mut self) -> Self {
+        self.archive = true;
+        self
     }
 
     /// Attach a modification timestamp for a non-Git snapshot (such as a
@@ -202,7 +241,10 @@ impl LocalFlake {
     /// The caller must verify HEAD and each recursive gitlink commit and tree,
     /// exclude Git metadata and untracked files, and independently authenticate
     /// the expected SHA-256 SRI of the complete expanded NAR. The snapshot
-    /// must not have replaced any gitlinks with empty directories. No Git
+    /// must not have replaced any gitlinks with empty directories. For
+    /// `inputs.self.submodules`, Nix reads every file as Git stores it, so the
+    /// snapshot must not contain line endings, `$Id$` keywords or encodings
+    /// that `.gitattributes` changed during the checkout. No Git
     /// operation or network access is performed here.
     pub fn with_git_submodules(
         mut self,
@@ -257,6 +299,19 @@ impl LocalFlake {
         self.snapshot.index()
     }
 
+    /// Refuse a downloaded flake whose lock has an input with a local path, in any
+    /// spelling and whether or not it is pinned. Call this before
+    /// [Self::substitute_paths] and the fetch methods, which cannot tell that the
+    /// snapshot was downloaded and read a pinned local repository. A relative path
+    /// is part of a source and is fine, and so is nixpkgs as the exact store path
+    /// that its `narHash` gives, since nothing opens that path. This opens nothing.
+    ///
+    /// To replace such inputs, use [FlakeLocker](crate::FlakeLocker) with
+    /// `downloaded_root()` instead, which makes the same check for the others.
+    pub fn refuse_local_inputs(&self) -> Result<(), BuildError> {
+        crate::sources::check_downloaded_lock(&self.lock)
+    }
+
     /// Resolve the snapshot's own lock. The caller must authorize the root
     /// and apply transport restrictions as described by [FetchedSources::fetch].
     pub fn fetch<R: Read>(
@@ -287,14 +342,57 @@ impl LocalFlake {
         FetchedSources::fetch_with(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
     }
 
+    /// Substitute the lock's missing nixpkgs store path inputs into `cache`,
+    /// as described by [FetchedSources::substitute_paths]. Call this before
+    /// [Self::fetch_with]. As for [Self::fetch], the caller must authorize
+    /// this root first.
+    pub fn substitute_paths<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        client: &jdix_store::Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<usize, BuildError> {
+        let digest = Sha256::digest(&self.lock).into();
+        FetchedSources::substitute_paths(&self.lock, digest, cache, client, fetch)
+    }
+
+    /// Like [Self::substitute_paths], but only report a path that cannot be
+    /// had, as described by [FetchedSources::substitute_available]. Call this
+    /// before [Self::fetch_available], and [Self::refuse_local_inputs] before
+    /// both if the flake was downloaded.
+    pub fn substitute_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        client: &jdix_store::Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<crate::MissingPaths, BuildError> {
+        let digest = Sha256::digest(&self.lock).into();
+        FetchedSources::substitute_available(&self.lock, digest, cache, client, fetch)
+    }
+
+    /// Like [Self::fetch_with], but only record an input that cannot be had,
+    /// as described by [FetchedSources::fetch_available]. Evaluation fails
+    /// once it needs that input.
+    ///
+    /// Call [Self::refuse_local_inputs] first if the flake was downloaded. This
+    /// cannot tell, and reads a pinned local repository or records another
+    /// local path as unavailable.
+    pub fn fetch_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<FetchedSources, BuildError> {
+        FetchedSources::fetch_available(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
+    }
+
     /// Check this snapshot's input declarations against its lock using only
     /// a caller-supplied offline cache. Authenticate the snapshot first.
     ///
     /// Verify every complete input under the [Self::fetch_with] archive limits,
     /// charging each label. Only regular flake.nix files enter the parser, up
     /// to 128 files and 1 MiB total, regardless of [Self::with_closure_profile].
-    /// Every input needs an independent pin. Linked input manifests, ancestor
-    /// aliases and expanded Git snapshots are unsupported. Declarations
+    /// Every input needs an independent pin. Linked input manifests, relative
+    /// path inputs and expanded Git snapshots are unsupported. Declarations
     /// requesting submodules also fail.
     /// A missing entry is an error. No downloads, writes or output evaluation.
     /// This grants no permissions. Fetch and verify again before evaluation.
@@ -468,9 +566,12 @@ impl LocalFlake {
                 flake_dir: self.flake_dir.clone(),
                 profile: self.profile,
                 git: self.git.clone(),
+                archive: self.archive,
+                last_modified: self.last_modified(),
                 system: system.to_owned(),
                 installable: format!("{installable:?}"),
             },
+            overridden: self.has_overrides(),
             fetched: counted.is_some_and(|fetcher| fetcher.used.into_inner()),
         })
     }
@@ -492,6 +593,7 @@ pub struct TracedResolution {
     resolved: ResolvedInstallable,
     reads: SourceReads,
     context: TracedContext,
+    overridden: bool,
     fetched: bool,
 }
 
@@ -503,6 +605,8 @@ pub(crate) struct TracedContext {
     pub(crate) flake_dir: String,
     pub(crate) profile: ClosureProfile,
     pub(crate) git: Option<LocalGitRevision>,
+    pub(crate) archive: bool,
+    pub(crate) last_modified: Option<u64>,
     pub(crate) system: String,
     pub(crate) installable: String,
 }
@@ -526,6 +630,11 @@ impl TracedResolution {
     // What the evaluation was of, besides the reads.
     pub(crate) fn context(&self) -> &TracedContext {
         &self.context
+    }
+
+    // Whether the lock was replaced in memory, which no read shows.
+    pub(crate) fn overridden(&self) -> bool {
+        self.overridden
     }
 
     // Whether evaluated code fetched a locked source, whose metadata
