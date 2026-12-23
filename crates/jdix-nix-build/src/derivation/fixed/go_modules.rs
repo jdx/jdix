@@ -1,0 +1,318 @@
+//! Native realization of the fixed-output derivation with the dependencies of
+//! nixpkgs' `buildGoModule` (`*-go-modules.drv`), without running Go or giving
+//! any sandbox network access.
+//!
+//! The builder runs `go mod vendor`, which copies every package that the main
+//! module needs to `vendor`, see <https://go.dev/ref/mod#go-mod-vendor>. Which
+//! packages those are follows from the imports in the source and in the modules
+//! that `go.mod` selects, so that is all worked out here.
+//!
+//! The modules come from the public Go module proxy, so the host has to approve
+//! each of them. Each has a hash in `go.sum`, and the caller checks the NAR hash
+//! of the output against the derivation's pinned `outputHash`.
+
+use super::composer_deps::Context;
+use super::go_proxy::PublicGoProxy;
+use super::npm_deps::Attributes;
+use super::{
+    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
+    stdenv_script,
+};
+use crate::derivation::store::Pool;
+use crate::{BuildError, Input};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod budget;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod embed;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod gomod;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod loader;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod source;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tree;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod vendor;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod walk;
+
+const HOOK: &str = "buildGoModule";
+
+// The phases of nixpkgs since 24.05, with one space for all blanks.
+const CONFIGURE: &str = "runHook preConfigure export GOCACHE=$TMPDIR/go-cache \
+    export GOPATH=\"$TMPDIR/go\" cd \"";
+const DELETE_VENDOR: &str = "if [ ! -d vendor ]; then \
+    echo \"vendor folder does not exist, 'deleteVendor' is not needed\" exit 10 \
+    else rm -rf vendor fi ";
+const NO_VENDOR: &str = "if [ -d vendor ]; then \
+    echo \"vendor folder exists, please set 'vendorHash = null;' in your expression\" \
+    exit 10 fi ";
+const CERTIFICATES: &str = "export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE ";
+const VENDOR: &str = "if (( \"${NIX_DEBUG:-0}\" >= 1 )); then goModVendorFlags+=(-v) fi \
+    go mod vendor \"${goModVendorFlags[@]}\" mkdir -p vendor runHook postBuild";
+const INSTALL: &str = "runHook preInstall cp -r --reflink=auto vendor $out \
+    if ! [ \"$(ls -A $out)\" ]; then \
+    echo \"vendor folder is empty, please set 'vendorHash = null;' in your expression\" \
+    exit 10 fi runHook postInstall";
+
+#[derive(Debug)]
+pub(super) struct GoModules {
+    src: SourceInput,
+    /// The main module's directory in `src`, `""` for its root.
+    dir: String,
+    /// `deleteVendor`: ignore the `vendor` directory in the source.
+    delete_vendor: bool,
+    /// Whether `GOWORK=off` is set.
+    ignore_workspace: bool,
+    /// The minor version of Go 1, if it is known.
+    go: Option<u32>,
+    /// Phases and hooks of the package that are not run here. They seldom change
+    /// what is vendored, and the output's hash tells.
+    hooks: Vec<&'static str>,
+}
+
+impl GoModules {
+    pub(super) fn sources(&self) -> Vec<&SourceInput> {
+        vec![&self.src]
+    }
+
+    /// What to add to a hash mismatch.
+    pub(super) fn ignored(&self) -> Option<String> {
+        (!self.hooks.is_empty())
+            .then(|| format!("{HOOK} {} did not run here", self.hooks.join(" and ")))
+    }
+}
+
+/// Recognize the `goModules` of nixpkgs' `buildGoModule`, with or without
+/// structured attributes: a stdenv derivation whose build phase vendors.
+pub(super) fn recipe(
+    json: &Json,
+    structured: Option<&Map<String, Value>>,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Option<Result<Recipe, String>> {
+    stdenv_script(json, "-default-builder.sh", inputs)?;
+    let attrs = Attributes {
+        env: &json.env,
+        structured,
+    };
+    let phase = attrs.get("buildPhase").ok()?;
+    ["go mod vendor", "go mod download"]
+        .iter()
+        .any(|command| phase.contains(command))
+        .then(|| {
+            Ok(Recipe {
+                urls: Vec::new(),
+                mirrors: None,
+                kind: Kind::GoModules(Box::new(parse(&attrs, method, inputs, input_outputs)?)),
+                // What is refused, such as a module without an approval, is only
+                // known once the source is read, and then no sibling is asked.
+                fallback: true,
+            })
+        })
+}
+
+fn parse(
+    attrs: &Attributes<'_>,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Result<GoModules, String> {
+    if method != Method::Nar {
+        return Err(format!("{HOOK} requires a recursive output"));
+    }
+    let phase = |key: &str| {
+        let text = attrs.get(key)?;
+        Ok::<_, String>(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let build = phase("buildPhase")?;
+    if build.contains("go mod download") {
+        return Err(format!("{HOOK} proxyVendor is unsupported"));
+    }
+    let unsupported = |key: &str| format!("unsupported {HOOK} {key}");
+    let bad_build = || unsupported("buildPhase");
+    let build = build
+        .strip_prefix("runHook preBuild ")
+        .ok_or_else(bad_build)?;
+    let (delete_vendor, build) = match build.strip_prefix(DELETE_VENDOR) {
+        Some(rest) => (true, rest),
+        None => (false, build),
+    };
+    let build = build.strip_prefix(NO_VENDOR).ok_or_else(bad_build)?;
+    if build.strip_prefix(CERTIFICATES).unwrap_or(build) != VENDOR {
+        return Err(bad_build());
+    }
+    if phase("installPhase")? != INSTALL {
+        return Err(unsupported("installPhase"));
+    }
+    if !attrs.flag("dontFixup")? {
+        return Err(format!("{HOOK} requires dontFixup"));
+    }
+    if !attrs.get("goModVendorFlags")?.is_empty() {
+        return Err(format!("{HOOK} goModVendorFlags is unsupported"));
+    }
+    let configure = phase("configurePhase")?;
+    let mod_root = configure
+        .strip_prefix(CONFIGURE)
+        .and_then(|rest| rest.strip_suffix("\" runHook postConfigure"))
+        .ok_or_else(|| unsupported("configurePhase"))?;
+    let mod_root = match mod_root {
+        "$modRoot" => attrs.get("modRoot")?,
+        // Before the attribute there was only its value.
+        path => path.to_owned(),
+    };
+    let src = attrs.get("src")?;
+    let src = source_input(&src, inputs, input_outputs)
+        .ok_or_else(|| format!("{HOOK} requires src among the inputs"))?;
+    let source_root = attrs.get("sourceRoot")?;
+    let source_root = if source_root.is_empty() {
+        ""
+    } else {
+        // stdenv unpacks to the store name without its hash.
+        let (_, name) = src.name.split_once('-').unwrap_or_default();
+        let rest = source_root.strip_prefix(name);
+        rest.filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .ok_or_else(|| unsupported("sourceRoot"))?
+    };
+    let mut dir = Vec::new();
+    for part in source_root.split('/').chain(mod_root.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => return Err(unsupported("modRoot")),
+            part if part.contains(['$', '`', '\\', '"']) => return Err(unsupported("modRoot")),
+            part => dir.push(part),
+        }
+    }
+    if mod_root.starts_with('/') {
+        return Err(unsupported("modRoot"));
+    }
+    let ignore_workspace = match attrs.get("GOWORK")?.as_str() {
+        "" => false,
+        "off" => true,
+        _ => return Err(format!("{HOOK} GOWORK is unsupported")),
+    };
+    let mut hooks = Vec::new();
+    for key in STDENV_HOOKS {
+        if !matches!(key, "configurePhase" | "installPhase" | "sourceRoot")
+            && !attrs.get(key)?.trim().is_empty()
+        {
+            hooks.push(key);
+        }
+    }
+    Ok(GoModules {
+        src,
+        dir: dir.join("/"),
+        delete_vendor,
+        ignore_workspace,
+        go: go_version(&attrs.get("nativeBuildInputs")?),
+        hooks,
+    })
+}
+
+/// The minor version of the first `go-1.N.P` among store paths.
+fn go_version(tools: &str) -> Option<u32> {
+    tools
+        .split_ascii_whitespace()
+        .filter_map(|path| path.strip_prefix(STORE))
+        .filter(|name| check_name(name).is_ok())
+        .find_map(|name| {
+            let version = name.split_once('-')?.1.strip_prefix("go-1.")?;
+            let end = version.find(|c: char| !c.is_ascii_digit());
+            version[..end.unwrap_or(version.len())].parse().ok()
+        })
+}
+
+/// Why there is no vendor directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+enum Stop {
+    /// Go would fail too, or it is not supported here.
+    Reason(String),
+    /// The source or a module goes over a limit.
+    Limit(String),
+    /// The host does not let the proxy know of this module.
+    Unapproved(String),
+    Error(BuildError),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Stop {
+    /// Put `place` in front of the reason.
+    fn in_file(self, place: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Reason(reason) => Self::Reason(format!("{place} {reason}")),
+            Self::Limit(reason) => Self::Limit(format!("{place} {reason}")),
+            other => other,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<BuildError> for Stop {
+    fn from(error: BuildError) -> Self {
+        Self::Error(error)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<std::io::Error> for Stop {
+    fn from(error: std::io::Error) -> Self {
+        Self::Error(error.into())
+    }
+}
+
+/// Realize the vendor directory at `out_path`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn realize(
+    drv: &str,
+    modules: &GoModules,
+    pool: &Pool,
+    out_path: &Path,
+    policy: &PublicGoProxy,
+    upstream: &mut super::Upstream<'_>,
+) -> Result<(), BuildError> {
+    let context = Context { drv, hook: HOOK };
+    let src = &modules.src.name;
+    let src = pool
+        .get(src)
+        .ok_or_else(|| BuildError::Invalid(format!("missing Go input {STORE}{src}")))?;
+    if !std::fs::symlink_metadata(&src.path)?.is_dir() {
+        return Err(context.unsupported("requires a directory src"));
+    }
+    vendor::vendor(modules, &src.path, out_path, policy, upstream).map_err(|stop| match stop {
+        Stop::Reason(reason) => context.failed(format!("{HOOK}: {reason}")),
+        Stop::Limit(reason) => context.unsupported(&reason),
+        Stop::Unapproved(module) => context.unsupported(&format!(
+            "requires host approval to get {module} from the public Go proxy"
+        )),
+        Stop::Error(error) => error,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn realize(
+    drv: &str,
+    _: &GoModules,
+    _: &Pool,
+    _: &Path,
+    _: &PublicGoProxy,
+    _: &mut super::Upstream<'_>,
+) -> Result<(), BuildError> {
+    let context = Context { drv, hook: HOOK };
+    Err(context.unsupported("requires Linux or macOS"))
+}
