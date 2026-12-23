@@ -23,16 +23,24 @@ fn zip() -> Vec<u8> {
 }
 
 fn expected() -> Node {
+    expected_with(LOCK)
+}
+
+fn expected_with(lock: &str) -> Node {
     let one = Node::Dir(vec![("composer.json", Node::File(b"{}".into(), false))]);
     let one = Node::Dir(vec![("one", Node::Dir(vec![("1.0", one)]))]);
-    let lock = Node::File(LOCK.into(), false);
+    let lock = Node::File(lock.into(), false);
     Node::Dir(vec![("acme", one), ("composer.lock", lock)])
 }
 
 fn output() -> (String, String) {
+    output_of(&expected())
+}
+
+fn output_of(expected: &Node) -> (String, String) {
     let mut nar = Vec::new();
     token(&mut nar, b"nix-archive-1");
-    encode(&mut nar, &expected());
+    encode(&mut nar, expected);
     let hash = FixedHash::Nar(Sha256::digest(&nar).into());
     let path = FixedOutput::from_hash(REPOSITORY, hash).unwrap().path;
     (path, hash.sri())
@@ -126,6 +134,236 @@ fn plans_the_first_sibling_whose_inputs_are_all_available() {
         assert_eq!(plan.fetches(), [chosen]);
         assert_eq!(plan.builds(), [ROOT_DRV]);
         assert!(cache.requested(PHP_SRC) && cache.requested(PHP_LOCK));
+    }
+}
+
+/// A lockfile whose development package has no archive, which is unsupported
+/// unless `composerNoDev` leaves that package out.
+const DEV_LOCK: &str = r#"{"packages":[{"name":"acme/one","version":"1.0","dist":
+{"type":"zip","url":"https://example.invalid/one.zip","shasum":""}}],
+"packages-dev":[{"name":"acme/dev","version":"1.0"}]}"#;
+
+/// Two recipes with the same output and inputs. Only the second supports
+/// [DEV_LOCK], which the first finds out when it reads it.
+fn refusing_and_usable() -> [Value; 2] {
+    let (out, sri) = output_of(&expected_with(DEV_LOCK));
+    let mut usable = repository(PHP_LOCK, None);
+    usable["env"]["out"] = json!(out);
+    usable["env"]["outputHash"] = json!(sri);
+    usable["outputs"]["out"]["hash"] = json!(sri);
+    let mut refusing = usable.clone();
+    let env = refusing["env"].as_object_mut().unwrap();
+    env.remove("composerNoDev").unwrap();
+    [refusing, usable]
+}
+
+/// [siblings] with the output of [refusing_and_usable].
+fn sharing(first: Value, second: Value) -> FlakeClosure {
+    let (out, _) = output_of(&expected_with(DEV_LOCK));
+    let mut closure = siblings(first, second);
+    closure.sources.insert(UNCACHED.into());
+    for drv in [SRC_DRV, SRC2_DRV] {
+        let outputs = &mut closure.derivations.get_mut(drv).unwrap().outputs;
+        outputs.insert("out".into(), out.clone());
+    }
+    closure.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["src"] = json!(out);
+    closure
+}
+
+fn dev_cache() -> FakeCache {
+    let mut cache = cache();
+    cache.add(PHP_LOCK, Node::File(DEV_LOCK.into(), false), &[]);
+    cache
+}
+
+/// Plan [siblings] of the output of [refusing_and_usable], then fetch it with
+/// `get`. Returns the error and the requested URLs. The package itself never
+/// builds here, as its shell is empty.
+fn fetch_shared(
+    first: Value,
+    second: Value,
+    get: impl Fn(&str) -> std::io::Result<Vec<u8>>,
+) -> (BuildError, Vec<String>) {
+    let closure = sharing(first, second);
+    let mut cache = dev_cache();
+    cache.add(UNCACHED, Node::File(DEV_LOCK.into(), false), &[]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    let requested = RefCell::new(Vec::new());
+    let result = plan.execute_trusted(
+        &mut BuildCache::default(),
+        |url: &str| {
+            requested.borrow_mut().push(url.to_owned());
+            get(url).map(Cursor::new)
+        },
+        &dirs.prefix,
+        &dirs.prefix,
+    );
+    (result.map(|_| ()).unwrap_err(), requested.into_inner())
+}
+
+/// The graph of both recipes without the package. It realizes the first.
+fn shared_graph(dirs: &Dirs, first: &Value, second: &Value) -> BuildGraph {
+    let mut closure = siblings(repository(PHP_LOCK, None), repository(PHP_LOCK, None));
+    closure.drv_path = SRC_DRV.into();
+    let plan = dirs.plan_closure(&closure, &dev_cache()).unwrap();
+    let bindings = [PHP_SRC, PHP_LOCK].map(|path| (Input::Source(base(path).into()), path.into()));
+    let inputs = StoreInputs {
+        objects: plan.objects().cloned().collect(),
+        bindings: bindings.into(),
+        ..Default::default()
+    };
+    let document = json!({
+        "version": 4,
+        "derivations": { base(SRC_DRV): first, base(SRC2_DRV): second },
+    });
+    let document = serde_json::to_vec(&document).unwrap();
+    let graph = BuildGraph::from_json(&document, base(SRC2_DRV), &dirs.builds, &inputs).unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC_DRV)]);
+    graph
+}
+
+#[test]
+fn a_recipe_that_refuses_its_input_leaves_the_output_to_a_sibling() {
+    let [refusing, usable] = refusing_and_usable();
+    let (error, requested) = fetch_shared(refusing.clone(), usable.clone(), |_| Ok(zip()));
+    // The output is there, so the package's own build is what fails.
+    assert!(
+        !matches!(
+            &error,
+            BuildError::Unsupported(_) | BuildError::Fixed { .. }
+        ),
+        "{error}"
+    );
+    assert_eq!(requested, [ONE_URL]);
+
+    // BuildGraph alone does the same.
+    let dirs = Dirs::new();
+    let graph = shared_graph(&dirs, &refusing, &usable);
+    let fetched = graph
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|_: &str| Ok(Cursor::new(zip()))),
+        )
+        .unwrap();
+    let expected = expected_with(DEV_LOCK);
+    assert_eq!(fetched["out"].object.store_path, output_of(&expected).0);
+    assert_eq!(fetched["out"].object.nar_hash, node_nar_hash(&expected));
+}
+
+/// The receipt names the planned recipe, which an offline replay plans again.
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn an_output_from_a_sibling_replays() {
+    let [refusing, usable] = refusing_and_usable();
+    let mut closure = sharing(refusing, usable);
+    // The package's own script expects a file as its source.
+    closure.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["role"] = json!("tool");
+    let mut cache = dev_cache();
+    populate(&mut cache, &build_shell(), &[BUSYBOX]);
+    let (root, _) = replay::package("shared\n");
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = root.plan_recorded(
+        &closure,
+        "out",
+        &client,
+        dirs.build_dirs(),
+        PlanOptions::new(),
+        |key| cache.fetch(key),
+    );
+    let get = |_: &str| Ok(Cursor::new(zip()));
+    let (report, receipt) = plan
+        .unwrap()
+        .execute_trusted_with_downloads(get, &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert_eq!(report.fetched[0].drv, SRC_DRV);
+    assert_eq!(
+        report.fetched[0].nar_hash,
+        node_nar_hash(&expected_with(DEV_LOCK))
+    );
+    let copy = Dirs::new();
+    let again = receipt.replay(
+        &root,
+        (&closure, "out"),
+        &client,
+        dirs.build_dirs(),
+        PlanOptions::new(),
+        (&copy.prefix, &copy.prefix),
+    );
+    assert_eq!(again.unwrap().fetched, report.fetched);
+}
+
+#[test]
+fn only_a_refusal_leaves_the_output_to_a_sibling() {
+    let [refusing, usable] = refusing_and_usable();
+    // A download with other contents, also by the sibling that took over.
+    let tampered = |_: &str| {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("one/other", SimpleFileOptions::default())?;
+        Ok(zip.finish()?.into_inner())
+    };
+    for first in [&usable, &refusing] {
+        let (error, requested) = fetch_shared(first.clone(), usable.clone(), tampered);
+        assert!(
+            matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("hash mismatch")),
+            "{error}"
+        );
+        assert_eq!(requested, [ONE_URL]);
+
+        // A download that fails, whatever the transport calls it.
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::Unsupported] {
+            let (error, requested) =
+                fetch_shared(first.clone(), usable.clone(), |_| Err(kind.into()));
+            assert!(matches!(&error, BuildError::Fetch { .. }), "{error}");
+            assert_eq!(requested, [ONE_URL]);
+        }
+    }
+}
+
+#[test]
+fn a_cached_copy_wins_and_its_bad_signature_is_final() {
+    let [refusing, usable] = refusing_and_usable();
+    let expected = expected_with(DEV_LOCK);
+    let (out, _) = output_of(&expected);
+    let mut cached = FakeCache::new();
+    cached.add(&out, expected, &[]);
+    let other = Client::new(&format!("test:{}", BASE64_STANDARD.encode([9; 32]))).unwrap();
+    for (client, trusted) in [(cached.client(), true), (other, false)] {
+        let dirs = Dirs::new();
+        let graph = shared_graph(&dirs, &refusing, &usable);
+        let upstream = |url: &str| -> std::io::Result<Cursor<Vec<u8>>> {
+            panic!("unexpected download of {url}")
+        };
+        let mut fetcher =
+            Fetcher::new(upstream).with_binary_cache(&client, |key| cached.fetch(key));
+        let fetched = graph.execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher);
+        assert_eq!(fetched.is_ok(), trusted);
+        if let Err(error) = fetched {
+            assert!(matches!(&error, BuildError::Cache(_)), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_stands_without_a_sibling_that_has_all_it_needs() {
+    let [refusing, usable] = refusing_and_usable();
+    // Another lockfile, which is in the binary cache but was not planned for.
+    let mut elsewhere = usable.clone();
+    elsewhere["env"]["composerLock"] = json!(UNCACHED);
+    elsewhere["inputs"]["srcs"] = json!([base(PHP_BUILDER), base(PHP_SRC), base(UNCACHED)]);
+    // A recipe that jdix doesn't know. Its builder never runs.
+    let mut unknown = usable;
+    unknown["env"]["postPatch"] = json!("rm composer.lock");
+    for second in [refusing.clone(), elsewhere, unknown] {
+        let (error, requested) = fetch_shared(refusing.clone(), second, |_| Ok(zip()));
+        assert!(
+            matches!(&error, BuildError::Unsupported(m)
+                if m.contains(base(SRC_DRV)) && m.contains("has no dist of acme/dev")),
+            "{error}"
+        );
+        assert!(requested.is_empty());
     }
 }
 

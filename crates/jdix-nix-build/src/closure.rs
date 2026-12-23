@@ -2023,7 +2023,7 @@ pub(super) trait CacheTransport {
         match self.get(&key) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(BuildError::Fetch { url: key, source }),
+            Err(source) => Err(BuildError::fetch(&key, source)),
         }
     }
 

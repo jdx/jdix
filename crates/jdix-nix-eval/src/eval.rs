@@ -748,7 +748,7 @@ impl<'a> Eval<'a> {
             Thunk::Unavailable(input) => {
                 return Err(Error::UnavailableInput {
                     input: input.0.clone(),
-                    reason: input.1.clone(),
+                    reason: jdix_core::redact::text(&input.1).into_owned(),
                 });
             }
             Thunk::Alias(target) => return self.force(target, depth),

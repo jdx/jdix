@@ -18,6 +18,7 @@ use super::{
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::redact;
 use serde_json::{Map, Value};
 use std::collections::btree_map::Entry as Slot;
 use std::collections::{BTreeMap, BTreeSet};
@@ -205,10 +206,9 @@ pub(super) fn realize(
     write_file(&out_path.join(YARN_LOCK), &lock)?;
     let mut total: u64 = 0;
     for (name, Tarball { url, integrity }) in tarballs {
-        let mut body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(&url)
+            .map_err(|source| BuildError::fetch(&url, source))?;
         let path = out_path.join(name);
         let mut file = fs::File::create_new(&path)?;
         let limit = MAX_TARBALL.min(MAX_TOTAL - total);
@@ -216,11 +216,15 @@ pub(super) fn realize(
         file.sync_all()?;
         drop(file);
         if size > limit {
-            return Err(failed(format!("{url} exceeds the download size limit")));
+            return Err(failed(format!(
+                "{} exceeds the download size limit",
+                redact::url(&url)
+            )));
         }
         if !integrity.matches(&mut fs::File::open(&path)?)? {
             return Err(failed(format!(
-                "{url} integrity mismatch, expected {}",
+                "{} integrity mismatch, expected {}",
+                redact::url(&url),
                 integrity.sri()
             )));
         }
@@ -281,14 +285,16 @@ fn add(found: &mut BTreeMap<String, Tarball>, entry: &Entry) -> Result<(), LockE
                     .integrity
                     .clone()
                     .stronger(tarball.integrity)
-                    .map_err(|reason| BadLock(format!("{reason} for {}", known.url)))?;
+                    .map_err(|reason| {
+                        BadLock(format!("{reason} for {}", redact::url(&known.url)))
+                    })?;
             } else if known.integrity != tarball.integrity {
                 // The tool downloads both at once into one file.
                 return Err(UnsupportedLock(format!(
                     "has two different files named {}: {} and {}",
                     slot.key(),
-                    slot.get().url,
-                    tarball.url
+                    redact::url(&slot.get().url),
+                    redact::url(&tarball.url)
                 )));
             }
         }
@@ -304,7 +310,12 @@ fn tarball(entry: &Entry) -> Result<Option<(String, Tarball)>, LockError> {
         match key.matches("@file:").count() + key.matches("@link:").count() {
             0 => {}
             1 => local += 1,
-            _ => return Err(UnsupportedLock(format!("has an unsupported key {key:?}"))),
+            _ => {
+                return Err(UnsupportedLock(format!(
+                    "has an unsupported key {:?}",
+                    redact::named(key)
+                )));
+            }
         }
     }
     let resolved = entry.fields.get("resolved");
@@ -314,21 +325,28 @@ fn tarball(entry: &Entry) -> Result<Option<(String, Tarball)>, LockError> {
     }
     if local > 0 {
         return Err(UnsupportedLock(format!(
-            "has a local package {key:?} with a URL"
+            "has a local package {:?} with a URL",
+            redact::named(key)
         )));
     }
-    let resolved = resolved.ok_or_else(|| BadLock(format!("{key}: no resolved URL")))?;
+    let resolved =
+        resolved.ok_or_else(|| BadLock(format!("{}: no resolved URL", redact::named(key))))?;
     let (url, fragment) = match resolved.split_once('#') {
         Some((url, fragment)) => (url, Some(fragment)),
         None => (resolved.as_str(), None),
     };
     // These become a tar archive of a Git checkout.
     if is_git(url) {
-        return Err(UnsupportedLock(format!("has a Git dependency {key}")));
+        return Err(UnsupportedLock(format!(
+            "has a Git dependency {}",
+            redact::named(key)
+        )));
     }
     if !normal_url(url) {
         return Err(UnsupportedLock(format!(
-            "has an unsupported URL for {key}: {url:?}"
+            "has an unsupported URL for {}: {:?}",
+            redact::named(key),
+            redact::url(url)
         )));
     }
     let integrity = match (entry.fields.get("integrity"), fragment) {
@@ -340,12 +358,13 @@ fn tarball(entry: &Entry) -> Result<Option<(String, Tarball)>, LockError> {
         // download nothing that the lockfile has no hash for.
         (None, None) => Err("neither integrity nor a SHA-1".into()),
     }
-    .map_err(|reason| BadLock(format!("{key}: {reason}")))?;
+    .map_err(|reason| BadLock(format!("{}: {reason}", redact::named(key))))?;
     let name = file_name(url);
     // The tool would write the lockfile over a tarball of that name.
     if matches!(name.as_str(), "" | "." | ".." | YARN_LOCK) || name.len() > 255 {
         return Err(UnsupportedLock(format!(
-            "has an unsupported file name for {url}"
+            "has an unsupported file name for {}",
+            redact::url(url)
         )));
     }
     let url = url.to_owned();
@@ -410,7 +429,7 @@ fn entries(lock: &str, mut each: impl FnMut(Entry)) -> Result<(), LockError> {
                 loop {
                     let (key, after) = token(rest).ok_or_else(bad)?;
                     if !keys.insert(key.clone()) {
-                        return Err(BadLock(format!("{key} appears twice")));
+                        return Err(BadLock(format!("{} appears twice", redact::named(&key))));
                     }
                     entry.keys.push(key);
                     if after == ":" {

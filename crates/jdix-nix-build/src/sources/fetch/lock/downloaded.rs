@@ -3,10 +3,11 @@
 //! path cannot.
 
 use super::graph::Node;
-use super::names_local_path;
 use super::reference::{self, Attrs};
+use super::{in_input, names_local_path};
 use crate::BuildError;
-use jdix_nix_eval::locked_inputs::{Location, fetch_pins};
+use crate::sources::fetch::lock_error;
+use jdix_nix_eval::locked_inputs::{Error, FetchPin, Location, fetch_pins};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -27,12 +28,29 @@ fn is_store_source(node: &Node) -> bool {
     if !node.extra.is_empty() {
         return false;
     }
+    pins(&node.original, &node.locked, node.flake)
+        .is_ok_and(|pins| matches!(pins["source"].location, Location::CachedPath))
+}
+
+/// Where evaluation fetches the source of a locked entry, or why it refuses that.
+pub(super) fn fetch_pin(label: &str, locked: &Attrs) -> Result<FetchPin, BuildError> {
+    // The type of the original only matters for a file.
+    let mut pins =
+        pins(locked, locked, true).map_err(|err| in_input(&[label.to_owned()], lock_error(err)))?;
+    pins.remove("source")
+        .ok_or_else(|| BuildError::Invalid(format!("input '{label}' has no source to fetch")))
+}
+
+fn pins(
+    original: &Attrs,
+    locked: &Attrs,
+    flake: bool,
+) -> Result<BTreeMap<String, FetchPin>, Error> {
     let lock = json!({ "version": 7, "root": "root", "nodes": {
         "root": { "inputs": { "source": "source" } },
-        "source": { "original": node.original, "locked": node.locked, "flake": node.flake },
+        "source": { "original": original, "locked": locked, "flake": flake },
     }});
     fetch_pins(&lock.to_string())
-        .is_ok_and(|pins| matches!(pins["source"].location, Location::CachedPath))
 }
 
 /// Refuse the lock of a downloaded flake if any entry has a local path, whether

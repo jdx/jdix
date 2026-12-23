@@ -447,8 +447,8 @@ fn unsigned_transfer_fields_may_be_stale() {
 #[test]
 fn transferred_bytes_count_against_the_closure_budget() {
     // FileSize no longer bounds a transfer, so the closure limit counts
-    // the bytes actually read, and an uncompressed NAR keeps the 1 GiB
-    // per-object transfer cap.
+    // the bytes actually read, and an object over the NAR limit is never
+    // transferred, whoever made it.
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path();
     let cache = Cache::new(&tree("bin", "bin"), &tree("bin", "bin"));
@@ -464,6 +464,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
+        deferred: None,
     };
     let size = cache.file.len() as u64;
     let mut fetch = |key: &str| Ok(cache.fetch(key));
@@ -479,7 +480,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
 
     let uncompressed = Object {
         compression: Compression::None,
-        nar_size: MAX_FILE_SIZE + 1,
+        nar_size: MAX_NAR_SIZE + 1,
         ..object.clone()
     };
     let mut never = |_: &str| -> io::Result<&[u8]> { unreachable!("no transfer") };
@@ -649,6 +650,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                     verbatim: false,
                     check_root_reference: true,
                     fingerprinted: false,
+                    deferred: None,
                 },
                 len,
                 &mut vec![],
@@ -1045,6 +1047,8 @@ thread_local! {
 }
 
 thread_local! {
+    /// Replaces the batch size of the concurrent installs this thread commits.
+    pub(super) static BATCH_SIZE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Each rename into the store and each sync that covers renames, in order.
     pub(super) static SYNC_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1250,6 +1254,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
+        deferred: None,
     };
     let reused_hash = nix_hash(&Sha256::digest(&reused_bytes).into());
     install_archive(
@@ -1341,6 +1346,7 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
+        deferred: None,
     };
     let hash = nix_hash(&Sha256::digest(&bytes).into());
     let expected = (bytes.len() as u64, hash.as_str());
@@ -1807,6 +1813,7 @@ fn concurrent_staging_enforces_transfer_budget() {
                     verbatim: true,
                     check_root_reference: true,
                     fingerprinted: false,
+                    deferred: None,
                 },
                 needs_fetch: true,
             }
@@ -1821,6 +1828,9 @@ fn concurrent_staging_enforces_transfer_budget() {
         system: false,
         missing: &missing,
     };
+
+    let installs = AtomicUsize::new(0);
+    let share = StagingShare::new(&installs);
 
     // Tight budget (1 byte short) must fail closed and leave no leaked stage dirs.
     let tight = TransferBudget::new(total_bytes - 1);
@@ -1837,9 +1847,10 @@ fn concurrent_staging_enforces_transfer_budget() {
         unsynced: &mut unsynced,
         verified: &mut verified,
         staged_batch: &mut staged_batch,
+        share: &share,
         check: &mut check,
     };
-    let err: Error = install_verbatim_plan_concurrent(
+    let err: Error = install_plan_concurrent(
         &plan,
         &fetch_indices,
         &shared_caches,
@@ -1879,9 +1890,10 @@ fn concurrent_staging_enforces_transfer_budget() {
         unsynced: &mut unsynced,
         verified: &mut verified,
         staged_batch: &mut staged_batch,
+        share: &share,
         check: &mut check,
     };
-    install_verbatim_plan_concurrent::<_, Error>(
+    install_plan_concurrent::<_, Error>(
         &plan,
         &fetch_indices,
         &shared_caches,
@@ -1908,11 +1920,28 @@ fn concurrent_staging_enforces_transfer_budget() {
 }
 
 #[test]
-fn staging_runs_a_batch_ahead_only_with_descriptors_to_spare() {
-    assert_eq!(stage_ahead(4, true, None), 4 + STAGE_BATCH);
-    assert_eq!(stage_ahead(4, true, Some(1024)), 4 + STAGE_BATCH);
-    assert_eq!(stage_ahead(4, true, Some(1023)), 4);
-    assert_eq!(stage_ahead(4, false, None), 4);
+fn concurrent_installs_share_the_open_file_limit() {
+    // One install keeps two full batches where the usual limit allows them.
+    assert_eq!(stage_batch(1, None), STAGE_BATCH);
+    assert_eq!(stage_batch(1, Some(1024)), STAGE_BATCH);
+    // Two batches of every install stay within a quarter of the limit.
+    for (installs, limit) in [(1, 256), (3, 1024), (4, 1024), (8, 1024), (8, 10240)] {
+        let batch = stage_batch(installs, Some(limit));
+        assert!(batch >= 1);
+        assert!(
+            (2 * batch * installs) as u64 <= limit / 4,
+            "{installs} of {limit}"
+        );
+    }
+    // An install can always make progress.
+    assert_eq!(stage_batch(1000, Some(256)), 1);
+
+    let installs = AtomicUsize::new(0);
+    let first = StagingShare::new(&installs);
+    let second = StagingShare::new(&installs);
+    assert_eq!(installs.load(Ordering::Relaxed), 2);
+    drop((first, second));
+    assert_eq!(installs.load(Ordering::Relaxed), 0);
 }
 
 // Publishing a batch waits for the disk. Workers stage the next batch
@@ -1924,7 +1953,11 @@ fn staging_continues_while_a_batch_is_published() {
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let store_dir = File::open(&store).unwrap();
-    let count = 3 * STAGE_BATCH;
+    // A low limit of open files makes for smaller batches.
+    let installs = AtomicUsize::new(0);
+    let share = StagingShare::new(&installs);
+    let batch = share.batch();
+    let count = 3 * batch;
     let mut archives = HashMap::new();
     let mut records = Vec::with_capacity(count);
     for i in 0..count {
@@ -1959,6 +1992,7 @@ fn staging_continues_while_a_batch_is_published() {
                     verbatim: true,
                     check_root_reference: true,
                     fingerprinted: false,
+                    deferred: None,
                 },
                 needs_fetch: true,
             }
@@ -1975,12 +2009,11 @@ fn staging_continues_while_a_batch_is_published() {
     };
     // Hold the first publication until the workers have gone as far as they
     // may, then a little longer to see that they stop there.
-    let descriptors = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-    let limit = STAGE_BATCH + stage_ahead(WORKERS, true, descriptors);
+    let limit = batch + WORKERS + batch;
     let mut during_first = None;
     let mut published = Vec::new();
     let mut check = |event: InstallEvent<'_>| {
-        if let InstallEvent::Publishing(object) = event {
+        if let InstallEvent::Publishing([object]) = event {
             if during_first.is_none() {
                 let start = std::time::Instant::now();
                 while fetched.load(Ordering::SeqCst) < limit && start.elapsed().as_secs() < 10 {
@@ -1996,7 +2029,7 @@ fn staging_continues_while_a_batch_is_published() {
     let mut trusted = VerifiedObjects::default();
     let (mut unsynced, mut verified) = (Vec::new(), HashSet::new());
     let mut staged_batch = Vec::new();
-    install_verbatim_plan_concurrent::<_, Error>(
+    install_plan_concurrent::<_, Error>(
         &plan,
         &fetch_indices,
         &shared_caches,
@@ -2010,6 +2043,7 @@ fn staging_continues_while_a_batch_is_published() {
             unsynced: &mut unsynced,
             verified: &mut verified,
             staged_batch: &mut staged_batch,
+            share: &share,
             check: &mut check,
         },
     )
@@ -2036,6 +2070,7 @@ fn staging_verifies_the_extracted_tree() {
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
+        deferred: None,
     };
     let bytes = tree("bin", "bin");
     let other = tree("bin", "other");
@@ -2065,6 +2100,7 @@ fn staged_snapshots_share_a_budget() {
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
+        deferred: None,
     };
     let bytes = tree("bin", "bin");
     let other = tree("bin", "other");

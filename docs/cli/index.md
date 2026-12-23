@@ -24,7 +24,7 @@
 - [`jdix build [FLAGS] [REFS]…`](/cli/build)
 - [`jdix eval [FLAGS] [TARGET]`](/cli/eval)
 - [`jdix info [--json] [FLAKE]`](/cli/info)
-- [`jdix ls [--json] [--all-systems] [FLAKE]`](/cli/ls)
+- [`jdix ls [FLAGS] [FLAKE]`](/cli/ls)
 - [`jdix lock [--override-input <INPUT> <REF>] [FLAKE]`](/cli/lock)
 - [`jdix update [--flake <FLAKE>] [--override-input <INPUT> <REF>] [INPUTS]…`](/cli/update)
 - [`jdix prefetch [--json] <FLAKE>`](/cli/prefetch)

@@ -379,10 +379,7 @@ fn failure(label: &str, err: io::Error) -> Failure {
 fn remote_failure(label: &str, url: &str, err: io::Error) -> Failure {
     if pkt::is_server_error(&err) {
         let error = BuildError::Invalid(format!("source node {label:?}: {err}"));
-        let refused = BuildError::Fetch {
-            url: super::lock::reference::redact_url(url),
-            source: err,
-        };
+        let refused = BuildError::fetch(url, err);
         Failure::refused(error, refused.to_string())
     } else {
         failure(label, err)
@@ -588,7 +585,7 @@ fn serialize_tree_with_submodules<R: Read>(
                 RevObject::Tag,
                 ctx.budget,
                 &|err| {
-                    let url = super::lock::reference::redact_url(&sub_url);
+                    let url = jdix_core::redact::url(&sub_url);
                     fail(pkt::in_submodule(err, &url))
                 },
             )?;
@@ -1066,10 +1063,7 @@ fn transfer_raw<R: Read>(
     let mut bytes = Vec::new();
     send(request)
         .and_then(|r| r.take(max as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|source| BuildError::Fetch {
-            url: super::lock::reference::redact_url(request.url),
-            source,
-        })?;
+        .map_err(|source| BuildError::fetch(request.url, source))?;
     if bytes.len() > max {
         return Ok(Err(too_large("git response exceeds the remaining budget")));
     }

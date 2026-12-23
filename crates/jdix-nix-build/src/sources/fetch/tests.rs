@@ -1156,3 +1156,28 @@ fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
         }
     );
 }
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_an_input() {
+    for url in [
+        "https://h.example/a.tar.gz?token=SECRET",
+        "https://user:SECRET@h.example/a.tar.gz",
+        "https://user:pa/SECRET@h.example/a.tar.gz",
+        "http://h.example/a.tar.gz?token=SECRET",
+    ] {
+        for kind in ["tarball", "file", "git"] {
+            let lock = json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"src": "src"}},
+                "src": {"locked": {"type": kind, "url": url, "rev": REV, "narHash": sri(b"x")}},
+            }})
+            .to_string();
+            let error = FetchedSources::fetch(&lock, digest(&lock), |url| -> io::Result<&[u8]> {
+                Err(io::Error::other(format!("cannot GET {url}")))
+            })
+            .err()
+            .unwrap();
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
+    }
+}

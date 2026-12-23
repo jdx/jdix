@@ -17,6 +17,7 @@
 //! server sends one. It ends when the body is dropped, as failed if a read
 //! failed.
 use jdix_core::progress::Task;
+use jdix_core::redact;
 use std::fmt;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -89,12 +90,21 @@ pub struct Http {
 /// proxy or RFC 1929 username and password to SOCKS5, and never appear in an
 /// error. SOCKS4 has no password, so a SOCKS4 URL with credentials is an
 /// error rather than a connection made without them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
     pub url: String,
     /// Hosts reached directly, as in `NO_PROXY`: a name, which also covers
     /// its subdomains, a `.domain`, an IP address, or `*` for every host.
     pub no_proxy: Vec<String>,
+}
+
+impl fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Proxy")
+            .field("url", &self.redacted())
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
 }
 
 const PROXY_SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
@@ -141,50 +151,60 @@ impl Proxy {
 }
 
 /// `url` with anything that may be credentials replaced by `***`, for
-/// messages. When the URL is malformed, as with an unescaped `/` in a
-/// password, more is replaced rather than less.
+/// messages: the user info, and the values in the query and fragment. When
+/// the URL is malformed, as with an unescaped `/` in a password, more is
+/// replaced rather than less. See [jdix_core::redact].
 pub fn redact_url(url: &str) -> String {
-    match userinfo(url) {
-        Some(range) => format!("{}***{}", &url[..range.start], &url[range.end..]),
-        None => url.to_owned(),
+    redact::url(url)
+}
+
+/// `url` for a question whether to use it: like [redact_url], but an error if
+/// it is not certain which host a request for `url` goes to. A `file://` URL is
+/// a local path and shown whole.
+pub fn url_to_approve(url: &str) -> io::Result<String> {
+    if url.starts_with("file://") {
+        return Ok(url.to_owned());
     }
+    let shown = redact_url(url);
+    match (request_target(url), request_target(&shown)) {
+        (Some(asked), Some(named)) if asked == named => Ok(shown),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the host of the URL '{shown}' is not certain"),
+        )),
+    }
+}
+
+/// The scheme, host and port that a request for `url` goes to.
+fn request_target(url: &str) -> Option<(String, String, Option<u16>)> {
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    let scheme = uri.scheme_str()?;
+    let authority = uri.authority()?;
+    let (host, port) = (authority.host(), authority.port_u16());
+    // The parser ignores a port that is none, which can be half a password.
+    let end = port.map_or(host.to_owned(), |_| format!("{host}:"));
+    let place = authority.as_str().rsplit('@').next()?;
+    let whole = match port {
+        Some(_) => place.starts_with(&end),
+        None => place == end,
+    };
+    (whole && !host.is_empty()).then(|| (scheme.to_owned(), host.to_owned(), port))
+}
+
+/// `text` with [redact_url] applied to every URL that it quotes, for messages.
+pub fn redact_text(text: &str) -> String {
+    redact::text(text).into_owned()
 }
 
 /// `text` with the credentials of `url` replaced by `***` wherever they
 /// appear, for messages that may quote `url` in another form.
 fn scrub(text: &str, url: &str) -> String {
-    match userinfo(url) {
-        Some(range) if !range.is_empty() => text.replace(&url[range], "***"),
-        _ => text.to_owned(),
-    }
-}
-
-/// The byte range of the userinfo before the last `@` of the authority.
-/// A password with an unescaped `/`, `?` or `#` ends the authority early,
-/// so when the text before such a character is not a plain `host[:port]`,
-/// everything up to the last `@` counts. Without a `://` (a proxy written
-/// as `user:pass@host:port`), so does everything up to the last `@`.
-fn userinfo(url: &str) -> Option<std::ops::Range<usize>> {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let rest = &url[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let at = match rest[..end].rfind('@') {
-        Some(at) => at,
-        None if start == 0 || !plain_authority(&rest[..end]) => rest.rfind('@')?,
-        None => return None,
-    };
-    Some(start..start + at)
-}
-
-fn plain_authority(text: &str) -> bool {
-    let host_end = if text.starts_with('[') {
-        text.find(']').map_or(text.len(), |i| i + 1)
-    } else {
-        text.find(':').unwrap_or(text.len())
-    };
-    match text[host_end..].strip_prefix(':') {
-        Some(port) => port.bytes().all(|b| b.is_ascii_digit()),
-        None => host_end == text.len(),
+    let text = redact::text(text);
+    let authority = url.find("://").map_or(url, |at| &url[at + 3..]);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    match authority.rsplit_once('@') {
+        Some((user, _)) if !user.is_empty() => text.replace(user, "***"),
+        _ => text.into_owned(),
     }
 }
 
@@ -633,8 +653,11 @@ fn download_error(url: &str, err: ureq::Error) -> io::Error {
         ureq::Error::BadUri(_) | ureq::Error::Http(_) => io::ErrorKind::InvalidInput,
         _ => io::ErrorKind::Other,
     };
-    // ureq's own message can quote the URL, credentials included.
-    let reason = scrub(&err.to_string(), url);
+    // ureq's own message can quote the URL or a redirect, credentials included.
+    let reason = match &err {
+        ureq::Error::BadUri(target) => format!("bad uri: {}", redact_url(target)),
+        err => scrub(&err.to_string(), url),
+    };
     io::Error::new(
         kind,
         format!("unable to download '{}': {reason}", redact_url(url)),
@@ -1190,19 +1213,93 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 20_000,
+            failure_persistence: None,
+            ..Default::default()
+        })]
+        /// `ureq` asks the host and port of the `Uri` that it parses.
+        #[test]
+        fn the_host_shown_is_the_host_asked(
+            scheme in proptest::sample::select(vec!["https://", "https://", "git+https://", ""]),
+            parts in proptest::collection::vec(proptest::sample::select(vec![
+                "@", "/", ":", "?", "#", "%40", "%2F", "%3A", "\\", ".", "&", "=", ",", ";", "'",
+                "\"", " ", "\n", "é", "*", "[::1]", "[", "]", "80", "80x", "a", "user", "SECRET",
+                "://", "https://", "h.example", "cache.nixos.org", "127.0.0.1", "ref=",
+            ]), 0..12),
+        ) {
+            use proptest::prelude::{prop_assert, prop_assert_eq};
+            let url = format!("{scheme}{}", parts.concat());
+            let parse = |url: &str| url.parse::<ureq::http::Uri>().ok();
+            let shown = redact_url(&url);
+            let approved = url_to_approve(&url);
+            let asked = parse(&url).filter(|uri| uri.scheme().is_some());
+            // It takes `://h` and `80://h` too, which are never requested.
+            if let Some(scheme) = asked.as_ref().and_then(|uri| uri.scheme_str())
+                && !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            {
+                return Ok(());
+            }
+            if let Some(asked) = asked {
+                let authority = asked.authority().unwrap();
+                let user = if authority.as_str().contains('@') { "***@" } else { "" };
+                let port = asked.port_u16().map_or(String::new(), |port| format!(":{port}"));
+                let (scheme, host) = (asked.scheme_str().unwrap(), authority.host());
+                let place = format!("{scheme}://{user}{host}{port}");
+                prop_assert!(shown.starts_with(&place), "{} {}", url, shown);
+                // Only a port that the parser ignores follows it, and the path
+                // is the same up to where it is cut.
+                let rest = &shown[place.len()..];
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                let ignored = asked.port_u16().is_none() && [":", ":***"].contains(&&rest[..end]);
+                prop_assert!(end == 0 || ignored, "{} {}", url, shown);
+                let path = rest[end..].split(['?', '#']).next().unwrap();
+                let same = path.split_once("***").map_or(path, |(path, _)| path);
+                prop_assert!(asked.path().starts_with(same), "{} {}", url, shown);
+                if approved.is_ok() {
+                    let named = parse(&shown).unwrap();
+                    prop_assert_eq!(asked.host(), named.host());
+                    prop_assert_eq!(asked.port_u16(), named.port_u16());
+                }
+                if let Ok(approved) = approved {
+                    prop_assert_eq!(approved, shown);
+                }
+            } else {
+                prop_assert!(approved.is_err(), "{}", url);
+                // What is shown in the place of a host is the parser's, hidden,
+                // or all that was there.
+                let place = |url: &str| {
+                    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+                    rest.split(['/', '?', '#']).next().unwrap().to_owned()
+                };
+                let named = place(&shown);
+                let named = named.strip_prefix("***@").unwrap_or(&named);
+                let head = parse(&format!("https://{}", place(&url)));
+                let real = head.as_ref().and_then(|uri| uri.host());
+                prop_assert!(
+                    named.is_empty() || named.starts_with("***")
+                        || named == place(&url)
+                        || real.is_some_and(|host| named.starts_with(host)),
+                    "{} {}", url, shown
+                );
+            }
+        }
+    }
+
     #[test]
     fn redacts_credentials_even_in_malformed_urls() {
         for (url, expected) in [
             ("https://example.com/a@b", "https://example.com/a@b"),
             ("https://[::1]:8443/x", "https://[::1]:8443/x"),
             ("https://user:secret@h/x", "https://***@h/x"),
-            ("https://tok@h:1/x?y=@", "https://***@h:1/x?y=@"),
+            ("https://tok@h:1/x?y=@", "https://***@h:1/x?y=***"),
             // An unescaped `/` or `#` in the password ends the authority.
             (
                 "ftp://user:pass/secret@proxy.invalid:21",
-                "ftp://***@proxy.invalid:21",
+                "ftp://user:***/***",
             ),
-            ("https://user:pa#secret@h/x", "https://***@h/x"),
+            ("https://user:pa#secret@h/x", "https://user:***#***"),
             ("user:secret@proxy:8080", "***@proxy:8080"),
             ("proxy:8080", "proxy:8080"),
         ] {
@@ -1403,5 +1500,77 @@ mod tests {
             fetch(&server, "/start-upper", &headers, None).unwrap(),
             b"stripped"
         );
+    }
+    #[test]
+    fn nothing_shown_has_the_secret_of_a_url() {
+        use jdix_core::progress::Recorder;
+        // `/?q` answers, `/N` redirects to the Nth target.
+        const TARGETS: [&str; 6] = [
+            "http://user:SECRET@127.0.0.1/x",
+            "http://127.0.0.1/x?token=SECRET",
+            "ftp://127.0.0.1/x?token=SECRET#SECRET",
+            "https://user:SECRET@127.0.0.1:1/x?token=SECRET",
+            "https://user:SECRET@/x",
+            "https://user:pa/SECRET@127.0.0.1/x",
+        ];
+        let server = Server::start(|req, _| {
+            let path = req.path.split('?').next().unwrap();
+            match path[1..].parse::<usize>() {
+                Ok(n) => redirect(TARGETS[n].into()),
+                Err(_) => ok("x"),
+            }
+        });
+        let agent = server.agent();
+        for headers in [&[][..], &[("PRIVATE-TOKEN", "SECRET")]] {
+            for n in 0..TARGETS.len() {
+                let url = server.url(&format!("/{n}?token=SECRET"));
+                let err = match request(&agent, &url, headers, None, &mut None) {
+                    Err(err) => err,
+                    // ureq can take a target that is no URL for a path here.
+                    Ok(body) => {
+                        assert!(n > 3 && body.url().starts_with(&server.url("/")));
+                        continue;
+                    }
+                };
+                let shown = format!("{err} {err:?}");
+                assert!(!shown.contains("SECRET"), "{shown}");
+                assert!(
+                    shown.contains("127.0.0.1")
+                        || n > 3 && shown.contains("https://***")
+                        || shown.contains("https://user:***/***"),
+                    "{shown}"
+                );
+            }
+        }
+        for url in [
+            "https://user:SECRET@127.0.0.1:1/x?token=SECRET",
+            "https://user:SECRET@/x",
+            "https://user:SECRET%40127.0.0.1/x",
+            "https://127.0.0.1:1/ x?SECRET",
+        ] {
+            let err = request(&agent, url, &[], None, &mut None).unwrap_err();
+            assert!(!format!("{err} {err:?}").contains("SECRET"), "{err}");
+        }
+        let url = server.url("/x?token=SECRET");
+        let (body, events) = Recorder::record(|| {
+            let body = request(&agent, &url, &[], None, &mut None).unwrap();
+            // The caller still gets the whole URL.
+            assert_eq!(body.url(), url);
+            format!("{body:?}")
+        });
+        let shown = format!("{body} {events:?}");
+        assert!(shown.contains("/x?token=***"), "{shown}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        let http = Http {
+            offline: true,
+            connect_timeout: 1,
+            proxy: Some(Proxy {
+                url: "http://user:SECRET@proxy.example:1".into(),
+                no_proxy: Vec::new(),
+            }),
+        };
+        let shown = format!("{http:?} {}", http.get(&url).unwrap_err());
+        assert!(shown.contains("http://***@proxy.example:1"), "{shown}");
+        assert!(!shown.contains("SECRET"), "{shown}");
     }
 }

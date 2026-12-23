@@ -496,9 +496,10 @@ fn an_update_keeps_the_overrides_of_a_reused_local_flake() {
     );
     let next_y = y.commit(&[("flake.nix", LEAF), ("n", b"")], TIME + 1);
     for (input, next) in [("mine/dep/x", &next_x), ("mine/dep/x/y", &next_y)] {
+        // `dep` could override an input of the updated one, so it is read again.
         let new = FlakeLocker::new(&top, Some(old.lock()))
             .update_inputs([input])
-            .resolve(offline)
+            .resolve(|request| fake.send(request))
             .unwrap();
         assert_eq!(&locked_rev(new.lock(), input), next);
         assert_eq!(

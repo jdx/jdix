@@ -79,6 +79,7 @@ jdix update nixpkgs
 
 # Override an input for a single invocation without editing flake.lock
 jdix build --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
+jdix eval .#packages.x86_64-linux.default.version --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
 
 # Prefetch a flake archive into the local store
 jdix prefetch github:NixOS/nixpkgs/nixos-25.05
@@ -126,7 +127,7 @@ The error names the input and the flake that declares it. To supply a local path
 jdix build --override-input dep/lib git+file:///work/lib
 ```
 
-`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, `jdix build`, `jdix run` and `jdix x` need the option too, and commands without it, such as `jdix eval`, fail. Setting the path in your `flake.nix` works for every command.
+`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, the commands that use the flake (`jdix build`, `run`, `x`, `dev`, `env`, `eval` and `ls`) need the option too, and fail without it. Setting the path in your `flake.nix` works for every command.
 
 If the `flake.lock` of your own flake already has such an input, it is kept until you update that input or one above it: `jdix update dep` also resolves `dep/lib` again, and can refuse it. A lock does not record who named the path. If you wrote it with `jdix lock --override-input`, `jdix lock` keeps it, but `jdix update dep/lib` needs the option again:
 

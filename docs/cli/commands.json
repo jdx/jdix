@@ -58,6 +58,32 @@
             "global": false
           },
           {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
+          {
             "name": "deny-net",
             "usage": "--deny-net",
             "help": "Block all network access",
@@ -505,6 +531,32 @@
             "global": false
           },
           {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
+          {
             "name": "help",
             "usage": "-h --help",
             "help": "Print help",
@@ -806,6 +858,32 @@
             "global": false
           },
           {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
+          {
             "name": "help",
             "usage": "-h --help",
             "help": "Print help",
@@ -897,7 +975,7 @@
         "full_cmd": [
           "ls"
         ],
-        "usage": "ls [--json] [--all-systems] [FLAKE]",
+        "usage": "ls [FLAGS] [FLAKE]",
         "subcommands": {},
         "args": [
           {
@@ -934,6 +1012,32 @@
             ],
             "hide": false,
             "global": false
+          },
+          {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
           },
           {
             "name": "help",

@@ -1,4 +1,4 @@
-//! The package indexes of a pnpm 11 store as nixpkgs keeps them: the SQL text
+//! The package indexes of a pnpm 11 or 12 store as nixpkgs keeps them: the SQL text
 //! that recreates `index.db`, whose binary format has bytes that depend on how
 //! it was written.
 //!
@@ -7,7 +7,7 @@
 //! is defined where it is first used and has a one-byte name after that.
 
 use super::super::{set_mode, tar::invalid};
-use super::TarEntry;
+use super::{Pnpm, TarEntry};
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -15,18 +15,26 @@ use std::fs;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// The schema, as pnpm spells it.
 const HEAD: &str = "PRAGMA foreign_keys=OFF;
 BEGIN TRANSACTION;
-CREATE TABLE package_index (
+";
+/// The schema, as pnpm 11 spells it.
+const TABLE_11: &str = "CREATE TABLE package_index (
           key TEXT PRIMARY KEY,
           data BLOB NOT NULL
         ) WITHOUT ROWID
       ;
 ";
+/// The same for pnpm 12.
+const TABLE_12: &str = "CREATE TABLE package_index (
+              key TEXT PRIMARY KEY,
+              data BLOB NOT NULL
+            ) WITHOUT ROWID;
+";
 
-/// What is kept of a `package.json`, in this order after the version.
-const FIELDS: [&str; 14] = [
+/// What is kept of a `package.json`, in this order after the version. Only pnpm
+/// 12 keeps `gypfile`.
+const FIELDS: [&str; 15] = [
     "bin",
     "bundledDependencies",
     "bundleDependencies",
@@ -35,6 +43,7 @@ const FIELDS: [&str; 14] = [
     "devDependencies",
     "directories",
     "engines",
+    "gypfile",
     "libc",
     "name",
     "optionalDependencies",
@@ -182,8 +191,18 @@ impl<'de> Deserialize<'de> for Js {
     }
 }
 
-/// What pnpm keeps of a package's manifest.
-pub(super) fn bundled_manifest(manifest: &Js) -> io::Result<Js> {
+/// Whether a package's manifest has a script that runs when it is installed.
+pub(super) fn has_install_script(manifest: &Js) -> bool {
+    manifest.get("scripts").is_some_and(|scripts| {
+        SCRIPTS
+            .iter()
+            .any(|name| scripts.get(name).is_some_and(Js::truthy))
+    })
+}
+
+/// What pnpm keeps of a package's manifest. pnpm 12 keeps the version as it is,
+/// and empty scripts.
+pub(super) fn bundled_manifest(manifest: &Js, pnpm: Pnpm) -> io::Result<Js> {
     if !matches!(manifest, Js::Object(_)) {
         return Err(invalid("package.json is not an object"));
     }
@@ -195,23 +214,37 @@ pub(super) fn bundled_manifest(manifest: &Js) -> io::Result<Js> {
             })
             .collect()
     };
-    let fields = kept(manifest, &FIELDS, |value| *value != Js::Null);
+    let present = |value: &Js| *value != Js::Null;
+    let mut fields = kept(manifest, &FIELDS, present);
+    if pnpm != Pnpm::V12 {
+        fields.retain(|(name, _)| name != "gypfile");
+    }
+    let script = match pnpm {
+        Pnpm::V12 => present,
+        _ => Js::truthy,
+    };
     let scripts = manifest
         .get("scripts")
-        .map(|scripts| kept(scripts, &SCRIPTS, Js::truthy))
+        .map(|scripts| kept(scripts, &SCRIPTS, script))
         .unwrap_or_default();
-    if fields.is_empty() && scripts.is_empty() {
-        return Ok(Js::Undefined);
+    let mut bundled = kept(manifest, &["version"], present);
+    if pnpm != Pnpm::V12 {
+        if fields.is_empty() && scripts.is_empty() {
+            return Ok(Js::Undefined);
+        }
+        let version = match bundled.pop() {
+            None => "0.0.0".to_owned(),
+            Some((_, Js::Text(version))) => clean_version(&version).unwrap_or(version),
+            Some(_) => return Err(invalid("package.json: version is not a string")),
+        };
+        bundled.push(("version".to_owned(), Js::Text(version)));
     }
-    let version = match manifest.get("version") {
-        None | Some(Js::Null) => "0.0.0".to_owned(),
-        Some(Js::Text(version)) => clean_version(version).unwrap_or_else(|| version.clone()),
-        Some(_) => return Err(invalid("package.json: version is not a string")),
-    };
-    let mut bundled = vec![("version".to_owned(), Js::Text(version))];
     bundled.extend(fields);
     if !scripts.is_empty() {
         bundled.push(("scripts".to_owned(), Js::Object(scripts)));
+    }
+    if bundled.is_empty() {
+        return Ok(Js::Undefined);
     }
     Ok(Js::Object(bundled))
 }
@@ -287,26 +320,53 @@ impl IndexedFile {
     }
 }
 
-/// The index of a package, whose files are in the order of its tarball.
+/// The index of a package, with its files in the order in which pnpm lists them.
 pub(super) fn package_index(
+    pnpm: Pnpm,
     requires_build: bool,
     manifest: &Js,
     files: &[(String, IndexedFile)],
 ) -> io::Result<Vec<u8>> {
     let mut encoder = Encoder::new();
-    encoder.record(&["requiresBuild", "manifest", "algo", "files"])?;
-    encoder.value(&Js::Bool(requires_build))?;
-    encoder.value(manifest)?;
-    encoder.text("sha512")?;
+    let requires_build = Js::Bool(requires_build);
+    let algorithm = Js::Text("sha512".into());
+    let mut fields = match pnpm {
+        Pnpm::V12 => vec![
+            ("algo", &algorithm),
+            ("requiresBuild", &requires_build),
+            ("manifest", manifest),
+        ],
+        _ => vec![
+            ("requiresBuild", &requires_build),
+            ("manifest", manifest),
+            ("algo", &algorithm),
+        ],
+    };
+    // pnpm 12 leaves out a manifest without fields.
+    fields.retain(|(_, value)| pnpm != Pnpm::V12 || **value != Js::Undefined);
+    let mut keys: Vec<_> = fields.iter().map(|&(key, _)| key).collect();
+    keys.push("files");
+    encoder.record(&keys)?;
+    for (_, value) in fields {
+        encoder.value(value)?;
+    }
     encoder.length(files.len(), 0x80, 0xde)?;
+    let order = match pnpm {
+        Pnpm::V12 => ["digest", "mode", "size", "checkedAt"],
+        _ => ["checkedAt", "digest", "mode", "size"],
+    };
     for (name, file) in files {
         encoder.text(name)?;
-        encoder.record(&["checkedAt", "digest", "mode", "size"])?;
-        // The time that `pnpm-fixup-state-db` gives every file.
-        encoder.number(0.0);
-        encoder.text(&hex::encode(file.digest))?;
-        encoder.number(file.mode.into());
-        encoder.number(file.size as f64);
+        encoder.record(&order)?;
+        for field in order {
+            match field {
+                "digest" => encoder.text(&hex::encode(file.digest))?,
+                "mode" => encoder.number(file.mode.into()),
+                "size" => encoder.number(file.size as f64),
+                // The time that `pnpm-fixup-state-db` gives every file.
+                _ => encoder.number(0.0),
+            }
+        }
     }
     Ok(encoder.bytes)
 }
@@ -456,6 +516,7 @@ impl Encoder {
 /// The rows of the table, kept on disk until all of them can be sorted.
 pub(super) struct IndexDb {
     path: PathBuf,
+    table: &'static str,
     spool: BufWriter<fs::File>,
     written: u64,
     /// Where each key's row is.
@@ -463,8 +524,12 @@ pub(super) struct IndexDb {
 }
 
 impl IndexDb {
-    pub(super) fn create(path: PathBuf) -> io::Result<Self> {
+    pub(super) fn create(path: PathBuf, pnpm: Pnpm) -> io::Result<Self> {
         Ok(Self {
+            table: match pnpm {
+                Pnpm::V12 => TABLE_12,
+                _ => TABLE_11,
+            },
             spool: BufWriter::new(fs::File::create_new(&path)?),
             path,
             written: 0,
@@ -487,7 +552,10 @@ impl IndexDb {
         self.spool.write_all(row.as_bytes())?;
         let key = format!("{integrity}\t{id}");
         if self.rows.insert(key, (self.written, len)).is_some() {
-            return Err(invalid(format!("{id} is in the lockfile twice")));
+            return Err(invalid(format!(
+                "{} is in the lockfile twice",
+                jdix_core::redact::named(id)
+            )));
         }
         self.written += len;
         Ok(())
@@ -502,7 +570,7 @@ impl IndexDb {
         );
         let mut spool = fs::File::open(&self.path)?;
         let mut dump = BufWriter::new(fs::File::create_new(out)?);
-        dump.write_all(HEAD.as_bytes())?;
+        write!(dump, "{HEAD}{}", self.table)?;
         let count = self.rows.len();
         for (offset, len) in self.rows.into_values() {
             spool.seek(SeekFrom::Start(offset))?;
@@ -527,8 +595,21 @@ impl IndexDb {
 mod tests {
     use super::*;
 
+    fn text(text: &str) -> Js {
+        Js::Text(text.into())
+    }
+
+    fn object(fields: &[(&str, Js)]) -> Js {
+        Js::Object(
+            fields
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect(),
+        )
+    }
+
     fn bundled(text: &str) -> Js {
-        bundled_manifest(&Js::parse(text).unwrap()).unwrap()
+        bundled_manifest(&Js::parse(text).unwrap(), Pnpm::V11).unwrap()
     }
 
     fn encoded(value: &Js) -> Vec<u8> {
@@ -565,15 +646,6 @@ mod tests {
                 "os":null,"name":"x","description":"d","bin":{"b":"1","10":"2","9":"3","b":"4"},
                 "version":"v1.0.0"}"#,
         );
-        let text = |text: &str| Js::Text(text.into());
-        let object = |fields: &[(&str, Js)]| {
-            Js::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
-                    .collect(),
-            )
-        };
         assert_eq!(
             manifest,
             object(&[
@@ -594,7 +666,30 @@ mod tests {
             bundled(r#"{"name":"x"}"#),
             object(&[("version", text("0.0.0")), ("name", text("x"))])
         );
-        assert!(bundled_manifest(&Js::parse("[]").unwrap()).is_err());
+        assert!(bundled_manifest(&Js::parse("[]").unwrap(), Pnpm::V11).is_err());
+    }
+
+    #[test]
+    fn keeps_what_pnpm_12_does_of_a_manifest() {
+        let bundled = |text: &str| bundled_manifest(&Js::parse(text).unwrap(), Pnpm::V12).unwrap();
+        // It does not clean a version or add a missing one.
+        let manifest =
+            r#"{"scripts":{"install":"","test":"x"},"gypfile":false,"name":"x","version":"v1.0"}"#;
+        assert_eq!(
+            bundled(manifest),
+            object(&[
+                ("version", text("v1.0")),
+                ("gypfile", Js::Bool(false)),
+                ("name", text("x")),
+                ("scripts", object(&[("install", text(""))])),
+            ])
+        );
+        assert_eq!(bundled(r#"{"name":"x"}"#), object(&[("name", text("x"))]));
+        assert_eq!(bundled(r#"{"license":"MIT"}"#), Js::Undefined);
+        // An empty script is there, but does not run.
+        let runs = |text: &str| has_install_script(&Js::parse(text).unwrap());
+        assert!(!runs(manifest));
+        assert!(runs(r#"{"scripts":{"postinstall":"x"}}"#));
     }
 
     #[test]
@@ -673,7 +768,7 @@ mod tests {
     #[test]
     fn refuses_a_package_that_is_there_twice() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = IndexDb::create(dir.path().join("index")).unwrap();
+        let mut db = IndexDb::create(dir.path().join("index"), Pnpm::V11).unwrap();
         let row = IndexDb::row("sha512-a", "a@1.0.0", &[0xab]);
         assert!(
             row.ends_with("(unistr('sha512-a\\u0009a@1.0.0'),X'ab');\n"),

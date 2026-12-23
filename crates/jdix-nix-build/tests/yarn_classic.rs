@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchYarnDeps` realized natively from synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use jdix_nix_build::{
     BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
@@ -409,5 +412,24 @@ fn does_not_follow_symlinks() {
             error.contains("is not a regular file") || error.contains("is not in a directory"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_package() {
+    let lock = lock();
+    let drv = deps(&expected(&lock), &in_src("/yarn.lock"));
+    for url in secrets::urls("npm.example.invalid/left.tgz") {
+        for lock in [
+            lock.replace(LEFT_URL, &url),
+            lock.replace("left@~1.0.0", &format!("left@{url}")),
+            lock.replace("left@~1.0.0", &format!("left@{url}"))
+                .replace(LEFT_URL, &url.replace("https", "git+https")),
+        ] {
+            let dirs = Dirs::new();
+            let inputs = dirs.source(&[("yarn.lock", lock.as_bytes())]);
+            let error = dirs.realize(&drv, &inputs, secrets::refuse).unwrap_err();
+            secrets::check(&error, &url);
+        }
     }
 }

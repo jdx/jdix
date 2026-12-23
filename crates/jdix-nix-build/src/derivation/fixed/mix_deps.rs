@@ -32,6 +32,7 @@ use super::{
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use hex::Budget;
+use jdix_core::redact;
 use jdix_store::source::{Entry, LargeSource, TarballLimits};
 use project::{HexLock, Locked, MIX_EXS, MIX_LOCK, Project};
 use resolve::Projects;
@@ -306,10 +307,10 @@ impl Fetch<'_, '_> {
     }
 
     fn unpack(&mut self, url: &str, package: &HexLock, path: &Path) -> Result<(), BuildError> {
-        let mut body = self.upstream.get(url).map_err(|source| BuildError::Fetch {
-            url: url.to_owned(),
-            source,
-        })?;
+        let mut body = self
+            .upstream
+            .get(url)
+            .map_err(|source| BuildError::fetch(url, source))?;
         // Beside the output. The caller removes both on failure.
         let tarball = self.out_path.with_file_name(".mix-deps");
         let scratch = self.out_path.with_file_name(".mix-deps-contents");
@@ -387,7 +388,10 @@ impl Projects for Fetch<'_, '_> {
         let context = self.context;
         let refused = |reason: String| context.unsupported(&format!("{MIX_LOCK} {reason}"));
         if !normal_url(&source.url) || !downloadable(&source.url) {
-            return Err(refused(format!("has the URL {:?} for {app}", source.url)));
+            return Err(refused(format!(
+                "has the URL {:?} for {app}",
+                redact::url(&source.url)
+            )));
         }
         for key in ["sparse", "subdir"] {
             if source
@@ -435,7 +439,7 @@ impl Projects for Fetch<'_, '_> {
 
         let spend = |budget: &mut Budget, bytes: usize, entries: usize| {
             let spent = budget.spend(bytes as u64, entries);
-            spent.map_err(|err| context.failed(format!("{}: {err}", source.url)))
+            spent.map_err(|err| context.failed(format!("{}: {err}", redact::url(&source.url))))
         };
         let path = self.out_path.join(app);
         let head = format!("{rev}\n");
@@ -475,8 +479,9 @@ impl Projects for Fetch<'_, '_> {
             if selected.is_some()
                 && let Some(parent) = to.parent()
             {
-                create_parents(parent, &mut self.budget)
-                    .map_err(|err| context.failed(format!("{}: {err}", source.url)))?;
+                create_parents(parent, &mut self.budget).map_err(|err| {
+                    context.failed(format!("{}: {err}", redact::url(&source.url)))
+                })?;
             }
             let size = match entry {
                 Entry::Regular { contents, .. } => contents.len(),

@@ -8,6 +8,7 @@ use gix::objs::{
     Kind, Tree, WriteTo, compute_hash,
     tree::{Entry as GitEntry, EntryKind},
 };
+use jdix_core::redact;
 use jdix_nix_build::LocalFlake;
 use jdix_store::source::{Entry, LargeSource};
 use std::collections::{BTreeMap, BTreeSet};
@@ -411,11 +412,15 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
         }
         FlakeRef::Remote(url) => {
             return Err(Error::Unsupported(format!(
-                "remote flakes as the installable yet: '{url}'; clone it and use a local path"
+                "remote flakes as the installable yet: '{}'; clone it and use a local path",
+                super::flakeref::shown(url)
             )));
         }
         FlakeRef::Other(text) => {
-            return Err(Error::Unsupported(format!("the flake reference '{text}'")));
+            return Err(Error::Unsupported(format!(
+                "the flake reference '{}'",
+                super::flakeref::shown(text)
+            )));
         }
     };
     if let Some(SelectedDir { root, dir, git }) = selected_dir(flake)? {
@@ -445,12 +450,22 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
     }
 }
 
+/// A path that does not exist, for a message. A URL that was mistaken for a
+/// local reference can have a password in it.
+pub fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.rfind('@') {
+        Some(at) if text[..at].contains(':') => redact::url(&text),
+        _ => text,
+    }
+}
+
 fn canonical(path: &Path) -> Result<PathBuf> {
     let start = std::path::absolute(path)?;
     start.canonicalize().map_err(|err| {
         Error::msg(format!(
             "getting status of \"{}\": {}",
-            start.display(),
+            shown_path(&start),
             io_reason(&err)
         ))
     })
@@ -499,7 +514,7 @@ pub fn project_root(path: &Path) -> Result<PathBuf> {
     let start = std::path::absolute(path)?.canonicalize().map_err(|err| {
         Error::msg(format!(
             "getting status of \"{}\": {}",
-            path.display(),
+            shown_path(path),
             io_reason(&err)
         ))
     })?;

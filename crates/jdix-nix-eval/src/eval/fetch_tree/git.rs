@@ -14,6 +14,7 @@ use crate::bundle::TreeId;
 use crate::locked_inputs::FetchPin;
 use crate::verified::LockedFetch;
 use crate::{Error, Result};
+use jdix_core::redact;
 use jdix_store::source::Entry;
 use std::rc::Rc;
 
@@ -83,7 +84,8 @@ impl<'a> Eval<'a> {
         let name = request.name.as_deref().unwrap_or("source");
         if !super::valid_store_name(name) {
             return Err(Error::Fetch(format!(
-                "{url}: invalid store path name '{name}' for 'fetchGit'"
+                "{}: invalid store path name '{name}' for 'fetchGit'",
+                redact::url(&url)
             )));
         }
         let url = repository_url(url);
@@ -291,6 +293,7 @@ fn unlocked(url: &str, request: &Request) -> Error {
     let separator = if query.is_empty() { "" } else { "?" };
     let scheme = if base.starts_with("git+") { "" } else { "git+" };
     Error::PureEval(format!(
-        "in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '{scheme}{base}{separator}{query}'"
+        "in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '{}'",
+        redact::url(&format!("{scheme}{base}{separator}{query}"))
     ))
 }

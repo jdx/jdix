@@ -683,12 +683,14 @@ def stage_enumerate(ctx, ids):
 # --- select ------------------------------------------------------------------
 
 # A dev shell's smoke command: the first tool the shell's inputs name.
+# `node --version` exits before V8 starts, so it passes even when no script
+# can run; `node -e 0` runs one.
 SHELL_TOOLS = [
     ("cargo", "cargo --version"), ("rustc", "rustc --version"), ("rust-default", "cargo --version"),
     ("go", "go version"), ("ghc", "ghc --version"), ("cabal-install", "cabal --version"),
     ("stack", "stack --version"), ("zig", "zig version"), ("uv", "uv --version"),
     ("poetry", "poetry --version"), ("python3", "python3 --version"), ("python", "python --version"),
-    ("nodejs", "node --version"), ("bun", "bun --version"), ("pnpm", "pnpm --version"),
+    ("nodejs", "node -e 0"), ("bun", "bun --version"), ("pnpm", "pnpm --version"),
     ("yarn", "yarn --version"), ("deno", "deno --version"), ("ocaml", "ocaml -version"),
     ("dune", "dune --version"), ("lean4", "lean --version"), ("elixir", "elixir --version"),
     ("clojure", "clojure -Sdescribe"), ("openjdk", "java -version"), ("jdk", "java -version"),
@@ -703,10 +705,22 @@ REALIZE_NAMED = {"shell": 1, "package": 1, "app": 0}
 
 # Without a compared shell to read, the ecosystem's usual tool.
 ECOSYSTEM_SMOKE = {
-    "rust": "cargo --version", "go": "go version", "python": "python3 --version", "node": "node --version",
+    "rust": "cargo --version", "go": "go version", "python": "python3 --version", "node": "node -e 0",
     "haskell": "ghc --version", "zig": "zig version", "cpp": "cc --version", "c": "cc --version",
     "ocaml": "ocaml -version", "lean": "cmake --version", "clojure": "java -version", "scala": "java -version",
     "android": "java -version", "lua": "lua -v",
+}
+
+# The defaults of projects whose program refuses `--version`, or whose shell
+# has no tool listed above, by repository and kind.
+PROJECT_SMOKE = {
+    ("numtide/devshell", "package"): "mdbook --version",  # runs a command in the environment
+    ("nix-community/poetry2nix", "app"): "--help",
+    ("snowfallorg/frost", "package"): "--help",
+    # The program is a server and never exits. `--help` runs only its launch
+    # script, so the shell is what tests R.
+    ("juliendiot42/IBC_2024_presentation", "app"): "--help",
+    ("juliendiot42/IBC_2024_presentation", "shell"): "Rscript -e 'library(rmarkdown); library(shiny)'",
 }
 
 
@@ -772,10 +786,9 @@ def draft_project(ctx, pid, names, system):
         if kind == "app" and not attribute.startswith(("apps.", "defaultApp.")):
             # `nix run` would run the default package: the package row covers it.
             continue
-        if kind == "shell":
-            smoke = smoke_for("")
-        else:
-            smoke = "--version"
+        smoke = PROJECT_SMOKE.get((ctx.slug(pid), kind))
+        if smoke is None:
+            smoke = smoke_for("") if kind == "shell" else "--version"
         rows.append((pid, kind, "-", smoke, "y", attribute.split(".", 2)[0]))
     categories = {"shell": "devShells", "package": "packages", "app": "apps"}
     for kind in ("shell", "package", "app"):

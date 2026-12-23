@@ -4,6 +4,7 @@ use super::flakeref;
 
 use super::source::{self, Flake};
 use super::{Context, Error, Result};
+use jdix_flake::http::redact_text;
 use jdix_nix_eval::verified::{Attribute, AttributeRequest};
 use jdix_nix_eval::{CompatibilityTarget, Expression};
 use serde_json::{Map, Value, json};
@@ -463,7 +464,10 @@ fn local_dir(text: Option<&str>) -> Result<(PathBuf, flakeref::FlakeRef)> {
     match flake {
         flakeref::FlakeRef::Local { path, .. } => {
             let dir = path.canonicalize().map_err(|err| {
-                Error::msg(format!("cannot open flake '{}': {err}", path.display()))
+                Error::msg(format!(
+                    "cannot open flake '{}': {err}",
+                    source::shown_path(&path)
+                ))
             })?;
             let flake = flakeref::FlakeRef::Local {
                 path: dir.clone(),
@@ -509,7 +513,7 @@ fn relock(
         ctx.warn(warning);
     }
     if let Some(message) = outcome.message(&lock_path) {
-        eprint!("{message}");
+        eprint!("{}", redact_text(&message));
     }
     if outcome.should_write() {
         publish(&guard, &lock_path, old.as_deref(), outcome.lock())?;
@@ -605,7 +609,10 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
                 None => (path, git),
             };
             let path = path.canonicalize().map_err(|err| {
-                Error::msg(format!("cannot open flake '{}': {err}", path.display()))
+                Error::msg(format!(
+                    "cannot open flake '{}': {err}",
+                    source::shown_path(path)
+                ))
             })?;
             let git = git.unwrap_or_else(|| path.join(".git").exists());
             // Selectors such as `ref` and `rev` pass through as written.
@@ -652,7 +659,7 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
     if cmd.json {
         println!("{}", prefetched.json());
     } else {
-        eprintln!("{}", prefetched.message());
+        eprintln!("{}", redact_text(&prefetched.message()));
     }
     Ok(())
 }

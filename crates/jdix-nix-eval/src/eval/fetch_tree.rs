@@ -11,6 +11,7 @@ use crate::bundle::TreeId;
 use crate::locked_inputs::{FetchPin, KeptHash, KeptSource, Source};
 use crate::verified::{LockedFetch, LockedFetcher, TreePin};
 use crate::{Error, Result};
+use jdix_core::redact;
 use jdix_store::source::LargeSource;
 use sha2::{Digest, Sha256};
 use std::rc::Rc;
@@ -202,7 +203,9 @@ impl<'a> Eval<'a> {
         };
         if !valid_store_name(&name) {
             return Err(Error::Fetch(format!(
-                "{url}: invalid store path name '{name}' for 'fetchTarball'"
+                "{}: invalid store path name '{}' for 'fetchTarball'",
+                redact::url(&url),
+                redact::query(&name)
             )));
         }
         let (tree, _) = self.locked_fetch(LockedFetch::Tarball { url, nar_hash }, &name)?;
@@ -250,7 +253,9 @@ impl<'a> Eval<'a> {
         };
         if !valid_store_name(&name) {
             return Err(Error::Fetch(format!(
-                "{url}: invalid store path name '{name}' for 'fetchurl'"
+                "{}: invalid store path name '{}' for 'fetchurl'",
+                redact::url(&url),
+                redact::query(&name)
             )));
         }
         let (tree, _) = self.locked_fetch(LockedFetch::Url { url, sha256 }, &name)?;
@@ -560,7 +565,7 @@ impl<'a> Eval<'a> {
         if self.fetched.trees.len() >= MAX_FETCHED {
             return Err(Error::Limit);
         }
-        let fail = |message: String| Error::Fetch(format!("{request}: {message}"));
+        let fail = |message: String| Error::Fetch(format!("{request}: {}", redact::text(&message)));
         let index = match found {
             Some(index) => index,
             None => {
@@ -709,7 +714,8 @@ impl<'a> Eval<'a> {
 
 fn unlocked(input: &str) -> Error {
     Error::PureEval(format!(
-        "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{input}'"
+        "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{}'",
+        redact::url(input)
     ))
 }
 

@@ -69,16 +69,16 @@ impl StorePlan {
     /// the claims and the build directory stay locked until this process
     /// exits. So do they, and the build fails, if a process that may be the
     /// builder's started during the build and its descriptors can't be
-    /// read, such as a non-dumpable one: it might hold a lock unseen. One
-    /// may be the builder's if it is in the builder's group, in this
-    /// process's session, which the builder inherits, or below the builder
-    /// or this process. While the build runs this process is a child
+    /// read for ten seconds, such as a non-dumpable one: it might hold a
+    /// lock unseen. One may be the builder's if it is in the builder's
+    /// group, or below the builder or this process with nothing older than
+    /// the builder in between. While the build runs this process is a child
     /// subreaper, so what the builder leaves behind is reparented here
     /// rather than to init, and stays below it; this process reaps those it
-    /// kills. Others, such as another login or another user's process, are
-    /// left out. One that is exiting is waited for instead: its descriptors
-    /// can't be read once its memory is released, but close a moment
-    /// later. A process that left the group and closed the descriptors is
+    /// kills. No other process can have inherited a lock, so others, such
+    /// as `sudo` in the same terminal, are left out. One that is exiting is
+    /// waited for: its descriptors can't be read once its memory is
+    /// released, but close a moment later. A process that left the group and closed the descriptors is
     /// not tracked: with no sandbox, nothing contains it. In a program that
     /// embeds mise-pkg, such a process becomes that program's child when it
     /// outlives the builder, and is not reaped.
@@ -804,7 +804,8 @@ struct Reap {
     markers: Vec<(u64, u64)>,
     /// When the builder started, in clock ticks since boot.
     since: u64,
-    /// Whether [Self::settle] found nothing left.
+    /// Whether [Self::settle] is done: nothing is left, or nothing but
+    /// processes whose descriptors it could not read in time.
     settled: bool,
     /// Whether every process [Self::settle] gave up on holds every lock in
     /// [Self::markers], so that the locks last exactly as long as they do.
@@ -875,13 +876,20 @@ impl Reap {
             }
             if left.is_empty() {
                 // Everything found is gone. One whose descriptors can't be
-                // read may still hold a lock, so the claims stay.
+                // read may still hold a lock, so the claims stay. It may be
+                // about to end or to become readable, so look again until
+                // the deadline.
                 reap(&mut self.killed);
-                if let Some(error) = unreadable {
+                let Some(error) = unreadable else {
+                    self.settled = true;
+                    return Ok(());
+                };
+                if Instant::now() > deadline {
+                    self.settled = true;
                     return Err(error);
                 }
-                self.settled = true;
-                return Ok(());
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
             }
             if let Some(group) = self.group {
                 let _ = rustix::process::kill_process_group(group, Signal::KILL);
@@ -991,9 +999,9 @@ fn builder_processes(
 /// shares. A descriptor for a lock's file counts only if it shares the
 /// lock: another process that opens the file on its own, such as a store
 /// operation checking a claim, holds no lock through it. Fails for a
-/// process that started at or after `since`, may be the builder's
-/// ([ProcessStat::may_be_builders]) and whose descriptors can't be read,
-/// such as a non-dumpable one: it may hold a lock unseen.
+/// process that may be the builder's ([may_be_builders]) and whose
+/// descriptors can't be read, such as a non-dumpable one: it may hold a
+/// lock unseen.
 fn classify(
     pid: u32,
     group: Option<&str>,
@@ -1012,43 +1020,27 @@ fn classify(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         // Exiting: found, so settling waits until it is gone.
         Err(_) if stat.exiting => return Ok(Some((member, 0))),
-        Err(error) if stat.start < since || !stat.may_be_builders(group) => {
-            // Older than the builder, or unrelated to it: not one of its
-            // processes.
-            let _ = error;
+        // Older than the builder, or unrelated to it: not one of its
+        // processes.
+        Err(_) if !may_be_builders(pid, group, since) => {
             return Ok(member.then_some((true, 0)));
         }
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!(
-                    "process {pid} started during the build and its descriptors can't be \
-                     read ({error}), so it may hold the build's locks"
-                ),
-            ));
-        }
+        Err(error) => return Err(stat.unreadable(pid, &error)),
     };
     // The process may turn non-dumpable while its descriptors are read:
     // then each read fails as the directory would have. A descriptor
     // closed meanwhile is NotFound, and holds nothing.
-    let may_hold = stat.start >= since && stat.may_be_builders(group);
     let exiting = std::cell::Cell::new(false);
     let unreadable = |error: io::Error| -> io::Result<()> {
         match error.kind() {
             io::ErrorKind::NotFound => Ok(()),
-            _ if !may_hold => Ok(()),
+            _ if !may_be_builders(pid, group, since) => Ok(()),
             // Exiting: found, so settling waits until it is gone.
             _ if process_stat(pid).is_some_and(|stat| stat.exiting) => {
                 exiting.set(true);
                 Ok(())
             }
-            _ => Err(io::Error::new(
-                error.kind(),
-                format!(
-                    "process {pid} started during the build and its descriptors can't be \
-                     read ({error}), so it may hold the build's locks"
-                ),
-            )),
+            _ => Err(stat.unreadable(pid, &error)),
         }
     };
     let mut held = vec![false; markers.len()];
@@ -1084,7 +1076,10 @@ fn classify(
 }
 
 /// What /proc/<pid>/stat says of a process.
+#[derive(Clone)]
 struct ProcessStat {
+    /// The command's name, which the process chooses itself.
+    command: String,
     /// A zombie or dead process.
     dead: bool,
     /// Exiting (PF_EXITING): it runs no more code, and its descriptors close
@@ -1092,55 +1087,112 @@ struct ProcessStat {
     exiting: bool,
     parent: u32,
     group: String,
-    session: String,
     /// Clock ticks since boot.
     start: u64,
 }
 
 impl ProcessStat {
-    /// Whether the process may be one the builder started: in its process
-    /// `group` (the builder's own ID), in this process's session, which the
-    /// builder inherits, or below the builder or this process, which
-    /// adopts what the builder leaves behind. Another login, a system
-    /// service or another user's process is none of these. True if this
-    /// process's session can't be read.
-    fn may_be_builders(&self, group: Option<&str>) -> bool {
-        if group.is_some_and(|group| self.group == group) {
-            return true;
-        }
-        match rustix::process::getsid(None) {
-            Ok(session) if self.session != session.as_raw_nonzero().to_string() => {}
-            _ => return true,
-        }
-        // While the build runs this process is a child subreaper
-        // ([Subreaper]), so what the builder leaves behind is reparented
-        // here rather than to init, and is still found below it.
-        let builder = group.and_then(|group| group.parse::<u32>().ok());
-        let me = std::process::id();
-        let mut parent = self.parent;
-        for _ in 0..128 {
-            if parent == me || Some(parent) == builder {
-                return true;
-            }
-            match process_stat(parent) {
-                Some(stat) if parent > 1 => parent = stat.parent,
-                _ => return false,
-            }
-        }
-        false
+    /// The error for a process that may be the builder's and whose
+    /// descriptors can't be read.
+    fn unreadable(&self, pid: u32, error: &io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "process {pid} ({}) started during the build, may come from the builder, and \
+                 its descriptors can't be read ({error}), so it may hold the build's locks; \
+                 the outputs stay claimed until this process exits",
+                self.command.escape_debug()
+            ),
+        )
     }
 }
 
+/// Whether `pid` may be a process the builder started, and so may have
+/// inherited its locks: if it is in the builder's process `group` (the
+/// builder's own ID), or [below](may_descend) the builder or this process.
+///
+/// While the build runs this process is a child subreaper ([Subreaper]), so
+/// what the builder leaves behind is reparented here rather than to init,
+/// and is still found below it. If something in this program ended that,
+/// any process may be the builder's.
+fn may_be_builders(pid: u32, group: Option<&str>, since: u64) -> bool {
+    if let Some(stat) = process_stat(pid) {
+        if stat.start < since {
+            return false;
+        }
+        if Some(stat.group.as_str()) == group {
+            return true;
+        }
+    }
+    if !matches!(rustix::process::child_subreaper(), Ok(Some(_))) {
+        return true;
+    }
+    let builder = group.and_then(|group| group.parse().ok());
+    may_descend(pid, std::process::id(), builder, since, &mut process_stat)
+}
+
+/// Whether `pid` may descend from the builder: whether its parents lead to
+/// `builder` or to `me`, which adopts what the builder leaves behind,
+/// through processes that started at or after `since`, when the builder
+/// did. Whatever descends from the builder is younger than it, and so is
+/// every process between it and `me`. False only if `read` shows that it
+/// doesn't descend from the builder; true if that can't be told.
+fn may_descend(
+    pid: u32,
+    me: u32,
+    builder: Option<u32>,
+    since: u64,
+    read: &mut dyn FnMut(u32) -> Option<ProcessStat>,
+) -> bool {
+    // Start again whenever a parent exits on the way: its children have
+    // another one then.
+    'again: for _ in 0..16 {
+        let mut child = pid;
+        let Some(mut stat) = read(child) else {
+            continue;
+        };
+        for _ in 0..1024 {
+            if stat.start < since {
+                return false;
+            }
+            let parent = stat.parent;
+            if parent == me || Some(parent) == builder {
+                return true;
+            }
+            // The first process, a kernel thread, or one whose parent is
+            // outside this PID namespace. This process is inside.
+            if parent == 0 {
+                return false;
+            }
+            let Some(next) = read(parent) else {
+                continue 'again;
+            };
+            // A process gets another parent before its parent's ID can be
+            // used again. If it still has this one, `next` describes it.
+            if !read(child).is_some_and(|now| now.parent == parent && now.start == stat.start) {
+                continue 'again;
+            }
+            child = parent;
+            stat = next;
+        }
+        return true;
+    }
+    true
+}
+
 fn process_stat(pid: u32) -> Option<ProcessStat> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command's name need not be UTF-8.
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
     // The fields after the command's closing parenthesis, from the state.
-    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let (command, fields) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = fields.split_whitespace().collect();
     Some(ProcessStat {
+        command: command.split_once('(')?.1.to_owned(),
         dead: matches!(*fields.first()?, "Z" | "X"),
         exiting: fields.get(6)?.parse::<u32>().ok()? & 0x4 != 0,
         parent: fields.get(1)?.parse().ok()?,
         group: fields.get(2)?.to_string(),
-        session: fields.get(3)?.to_string(),
         start: fields.get(19)?.parse().ok()?,
     })
 }

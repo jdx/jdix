@@ -153,9 +153,9 @@ impl Default for Client {
 impl Client {
     /// Verify every reachable narinfo once, returning the root first in breadth-first
     /// order. The graph may contain cycles. Limits are 4096 paths, 64 KiB per
-    /// narinfo and 16 MiB of metadata. A compressed transfer may be up to
-    /// 1 GiB and decode to a signed NAR of up to 4 GiB; an uncompressed NAR
-    /// may be up to 1 GiB. Signed NAR sizes are limited to 16 GiB per
+    /// narinfo and 16 MiB of metadata. A signed NAR may be up to 4 GiB,
+    /// compressed or not. Its transfer may be up to 1 GiB, or 1/64 larger
+    /// than the NAR if that is more. Signed NAR sizes are limited to 16 GiB per
     /// closure. The unsigned FileSize total is only an estimate checked
     /// against the same 16 GiB here: installation counts the bytes actually
     /// transferred. Installation streams to temporary files in the store.

@@ -1140,6 +1140,7 @@ fn an_output_whose_claim_was_replaced_stays_in_the_store() {
 fn only_a_process_that_may_be_the_builders_counts() {
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
+    let subreaper = Subreaper::hold().unwrap();
     // A builder in its own group, as builds run, whose child leaves the
     // session.
     let mut builder = std::process::Command::new("/bin/sh")
@@ -1153,38 +1154,249 @@ fn only_a_process_that_may_be_the_builders_counts() {
         .read_line(&mut line)
         .unwrap();
     let escaped: u32 = line.trim().parse().unwrap();
-    let stat = |pid| process_stat(pid).unwrap();
-    let ours = rustix::process::getsid(None).unwrap();
-    let ours = ours.as_raw_nonzero().to_string();
+    let group = builder.id().to_string();
+    let grouped = |pid| process_stat(pid).unwrap().group == group;
     for _ in 0..500 {
-        if stat(escaped).session != ours {
+        if !grouped(escaped) {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let left = stat(escaped).session != ours;
-    let group = builder.id().to_string();
+    let left = !grouped(escaped);
+    let since = process_stat(builder.id()).unwrap().start;
     let counted = [
         // In the builder's group.
-        stat(builder.id()).may_be_builders(Some(&group)),
+        may_be_builders(builder.id(), Some(&group), since),
         // Out of its group and session, but below it.
-        stat(escaped).may_be_builders(Some(&group)),
+        may_be_builders(escaped, Some(&group), since),
     ];
-    // In another session and below neither the builder nor this process,
-    // as another login is: init, unless this test is init itself.
-    let other_login = std::process::id() != 1 && stat(1).may_be_builders(None);
-    // In this session, as the builder is.
-    let session = stat(std::process::id()).may_be_builders(None);
+    // Below neither the builder nor this process, although in this session:
+    // this process's parent, unless this test is init itself.
+    let parent = process_stat(std::process::id()).unwrap().parent;
+    let other = parent != 0 && may_be_builders(parent, Some(&group), 0);
+    drop(subreaper);
     let _ = rustix::process::kill_process(
         rustix::process::Pid::from_raw(escaped as i32).unwrap(),
         rustix::process::Signal::KILL,
     );
     let _ = builder.kill();
     builder.wait().unwrap();
-    assert!(left, "the child never left the session");
+    assert!(left, "the child never left the group");
     assert_eq!(counted, [true, true]);
-    assert!(!other_login);
-    assert!(session);
+    assert!(!other);
+}
+
+/// A process of the parent and start time given, in a made-up /proc.
+fn made_up(parent: u32, start: u64) -> ProcessStat {
+    ProcessStat {
+        command: "made up".into(),
+        dead: false,
+        exiting: false,
+        parent,
+        group: "1".into(),
+        start,
+    }
+}
+
+#[test]
+fn only_younger_processes_below_the_builder_or_this_one_may_descend_from_it() {
+    const ME: u32 = 100;
+    const BUILDER: u32 = 200;
+    let table: std::collections::HashMap<u32, ProcessStat> = [
+        (1, made_up(0, 1)),
+        (2, made_up(0, 1)),
+        (50, made_up(1, 10)),
+        (ME, made_up(50, 20)),
+        (BUILDER, made_up(ME, 1000)),
+        // The builder's child and grandchild, and one it left behind.
+        (201, made_up(BUILDER, 1000)),
+        (202, made_up(201, 1001)),
+        (203, made_up(ME, 1002)),
+        // Started next to this process by the same shell, before and after.
+        (300, made_up(50, 900)),
+        (301, made_up(50, 1003)),
+        (302, made_up(301, 1004)),
+        // Below a helper this process started before the builder.
+        (400, made_up(ME, 999)),
+        (401, made_up(400, 1005)),
+        // From init, from the kernel, and from outside the PID namespace.
+        (500, made_up(1, 1006)),
+        (501, made_up(2, 1007)),
+        (502, made_up(0, 1008)),
+        // Its parent can't be read.
+        (600, made_up(601, 1009)),
+    ]
+    .into();
+    let descends = |pid| {
+        may_descend(pid, ME, Some(BUILDER), 1000, &mut |pid| {
+            table.get(&pid).cloned()
+        })
+    };
+    for pid in [201, 202, 203, 600, 999] {
+        assert!(descends(pid), "{pid}");
+    }
+    for pid in [300, 301, 302, 400, 401, 500, 501, 502] {
+        assert!(!descends(pid), "{pid}");
+    }
+}
+
+#[test]
+fn a_parent_that_exits_during_the_walk_hides_no_descendant() {
+    const ME: u32 = 100;
+    // 202's parent exits just after 202 was read. Its ID goes to a process
+    // of another login, while 202 is adopted by this process.
+    for reused in [true, false] {
+        let mut reads = 0;
+        let found = may_descend(202, ME, None, 1000, &mut |pid| {
+            reads += 1;
+            match pid {
+                202 if reads == 1 => Some(made_up(201, 1001)),
+                202 => Some(made_up(ME, 1001)),
+                201 if reused => Some(made_up(1, 1001)),
+                1 => Some(made_up(0, 1)),
+                _ => None,
+            }
+        });
+        assert!(found, "reused: {reused}");
+    }
+}
+
+/// A program that waits like `sleep`, and whose descriptors nobody but root
+/// can read: the kernel makes a process non-dumpable if its user can't read
+/// the program, as it does for a setuid one. None if this user may read the
+/// descriptors anyway.
+fn unreadable_sleep(dir: &Path) -> Option<PathBuf> {
+    // Some systems have one program for many commands, which goes by its name.
+    fs::create_dir_all(dir).unwrap();
+    let program = dir.join("sleep");
+    fs::write(&program, fs::read("/bin/sleep").unwrap()).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o111)).unwrap();
+    // Another thread that starts a program may still hold the file open
+    // for writing.
+    let mut child = loop {
+        match std::process::Command::new(&program).arg("30").spawn() {
+            Ok(child) => break child,
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let unreadable = fs::read_dir(format!("/proc/{}/fd", child.id())).is_err();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    if !unreadable {
+        eprintln!("skipping: this user can read every process's descriptors");
+    }
+    unreadable.then_some(program)
+}
+
+/// Set in the copy of this test binary that builds, to the fixture's root.
+const BUILDS_ROOT: &str = "JDIX_TEST_UNSANDBOXED_BUILDS_ROOT";
+
+/// Something like `sudo` starts in the same terminal during a build: in the
+/// session of the process that builds, but not below it.
+#[test]
+fn an_unreadable_process_in_the_same_session_does_not_fail_the_build() {
+    let script = r#"echo > "$out.started"
+        while [ ! -e "$out.go" ]; do sleep 0.02; done
+        rm "$out.started" "$out.go"; mkdir "$out""#;
+    if let Some(root) = std::env::var_os(BUILDS_ROOT) {
+        Fixture::reopen(Path::new(&root)).build(script).unwrap();
+        return;
+    }
+    let fixture = Fixture::new();
+    let Some(sleep) = unreadable_sleep(&fixture.root.join("bin")) else {
+        return;
+    };
+    let test = module_path!().split_once("::").unwrap().1;
+    let build = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            &format!("{test}::an_unreadable_process_in_the_same_session_does_not_fail_the_build"),
+            "--exact",
+            "--test-threads=1",
+        ])
+        .env(BUILDS_ROOT, &fixture.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut build = Kill(Some(build), None);
+    let started = Instant::now();
+    while !fixture.store.join(format!("{OUT}.started")).exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the builder never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _other = Kill(
+        Some(
+            std::process::Command::new(sleep)
+                .arg("120")
+                .spawn()
+                .unwrap(),
+        ),
+        None,
+    );
+    fs::write(fixture.store.join(format!("{OUT}.go")), "").unwrap();
+    let result = build.0.take().unwrap().wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fixture.claims(), 0);
+}
+
+#[test]
+fn an_unreadable_process_of_the_builder_is_waited_for() {
+    use std::os::unix::process::CommandExt;
+    let setsid = Path::new("/usr/bin/setsid");
+    if !setsid.exists() {
+        eprintln!("skipping: no {}", setsid.display());
+        return;
+    }
+    let fixture = Fixture::new();
+    let Some(sleep) = unreadable_sleep(&fixture.root.join("bin")) else {
+        return;
+    };
+    // It leaves the builder's group, so nothing kills it.
+    let mut plan = fixture.plan(
+        r#"/usr/bin/setsid "$QUIET" 1 & echo $! > "$PID"
+        while (: < "/proc/$!/environ") 2> /dev/null; do sleep 0.01; done
+        mkdir "$out""#,
+    );
+    let pid = fixture.root.join("pid");
+    plan.env.insert("QUIET".into(), sleep.display().to_string());
+    plan.env.insert("PID".into(), pid.display().to_string());
+    plan.execute_unsandboxed_in(&|| fixture.open()).unwrap();
+    let pid = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+    assert!(dead(pid), "the build did not wait for {pid}");
+    assert_eq!(fixture.claims(), 0);
+    // While it runs, it counts, and the error names it.
+    let subreaper = Subreaper::hold().unwrap();
+    let mut child = Kill(
+        Some(
+            std::process::Command::new(sleep)
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        ),
+        None,
+    );
+    let pid = child.0.as_ref().unwrap().id();
+    let error = classify(pid, None, &[], 0).err().map(|e| e.to_string());
+    let _ = child.0.as_mut().unwrap().kill();
+    drop(child);
+    drop(subreaper);
+    let error = error.expect("an unreadable process below this one was left out");
+    assert!(
+        error.starts_with(&format!("process {pid} (sleep) ")),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1206,17 +1418,18 @@ fn what_an_exited_builder_leaves_is_still_found() {
     let left: u32 = line.trim().parse().unwrap();
     builder.wait().unwrap();
     let me = std::process::id();
+    let group = builder.id().to_string();
     let mut adopted = false;
     for _ in 0..500 {
         let stat = process_stat(left).unwrap();
-        if stat.parent == me && stat.session != process_stat(me).unwrap().session {
+        if stat.parent == me && stat.group != group {
             adopted = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     // With the builder gone, nothing but this process links them.
-    let found = process_stat(left).unwrap().may_be_builders(None);
+    let found = may_be_builders(left, None, 0);
     let pid = rustix::process::Pid::from_raw(left as i32).unwrap();
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
     rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).unwrap();

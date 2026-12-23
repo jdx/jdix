@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchYarnBerryDeps` realized natively from synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
     BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
@@ -581,4 +584,30 @@ fn fails_closed_on_unsupported_lockfiles() {
         error.to_string().contains("invalid missing-hashes.json"),
         "{error}"
     );
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_package() {
+    let drv = deps(cache());
+    for url in secrets::urls("npm.example.invalid/x.tgz") {
+        for lock in [
+            lock().replace(
+                "resolution: \"x@npm:1.0.0\"",
+                &format!("resolution: \"x@{url}\""),
+            ),
+            lock().replace(
+                "resolution: \"x@npm:1.0.0\"",
+                &format!("resolution: \"{url}\""),
+            ),
+            lock().replace(
+                "x@npm:^1.0.0\":\n",
+                &format!("x@{url}\":\n  x: 1\n  x: 2\n"),
+            ),
+        ] {
+            let dirs = Dirs::new();
+            let inputs = dirs.inputs(SRC, &lock, &missing());
+            let error = dirs.realize(&drv, &inputs, secrets::refuse).unwrap_err();
+            secrets::check(&error, &url);
+        }
+    }
 }

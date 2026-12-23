@@ -77,15 +77,15 @@
 //! (a multibyte character such as `λ` matches byte by byte), escaped
 //! metacharacters, single-byte dots, bracket sets of ASCII members
 //! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?`, positive
-//! exact counts `{n}` and bounded counts `{min,max}` on single bytes, with a
-//! positive maximum. Nonempty alternatives use declaration order. Anchors
+//! exact counts `{n}`, bounded counts `{min,max}` with a positive maximum and
+//! open counts `{min,}`. Nonempty alternatives use declaration order. Anchors
 //! `^` and `$` are assertions anywhere in a branch, as in Nix: `a$$` matches
 //! `a`, and `a$b` matches nothing. They take no quantifier. Captures nest up to 16 levels
-//! and support `?`, `*` and `+`. A repeated body must consume at least one
-//! byte. Each capture returns its last participating match, including the
+//! and support the same quantifiers. A body repeated without a maximum must
+//! consume at least one byte. Each capture returns its last participating match, including the
 //! empty string, or null when skipped throughout.
-//! The 1024-byte pattern limit counts each additional copy of an atom in
-//! a bounded repetition. Matching charges the shared work budget for the
+//! The 1024-byte pattern limit counts each additional copy of an atom or
+//! capture that a count asks for. Matching charges the shared work budget for the
 //! record of its visits before allocating it, then for every attempt to visit
 //! a pattern step at a subject offset. Each pair is expanded at most once; a
 //! repeated attempt is charged and goes no further. Whatever the budget, the
