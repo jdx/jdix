@@ -19,7 +19,7 @@ use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -54,6 +54,8 @@ pub struct Session {
     /// In-memory `--override-input <name> <ref>` overrides applied during
     /// `Session::open` without modifying `flake.lock` on disk.
     pub overrides: Vec<(String, String)>,
+    // Flake URL and input of each skipped input already reported.
+    skipped: RefCell<BTreeSet<(String, String)>>,
 }
 
 impl Session {
@@ -85,6 +87,7 @@ impl Session {
             environment: None,
             no_build: false,
             overrides: Vec::new(),
+            skipped: RefCell::default(),
             settings,
             report,
             trust,
@@ -176,7 +179,12 @@ impl Session {
             .snapshot
             .fetch_available(&self.cache, |request| send(request))?;
         inputs.explain(missing);
+        let warned = inputs.warnings();
         for (input, reason) in inputs.unavailable() {
+            // Reported once evaluation has shown whether it is needed.
+            if warned.contains_key(input.as_str()) {
+                continue;
+            }
             self.report
                 .debug(&format!("flake input '{input}' is unavailable: {reason}"));
         }
@@ -270,7 +278,20 @@ impl Session {
                 self.environment.as_ref(),
             )
             .map_err(|err| self.flake_error(flake, err))?;
+        self.warn_skipped(flake, inputs);
         Ok(resolved)
+    }
+
+    /// Warn about each input that a server answered for with something
+    /// unusable, once. Call this only after an evaluation of `inputs`
+    /// succeeded, and so did without them. [Self::resolve] does it itself.
+    pub fn warn_skipped(&self, flake: &Flake, inputs: &FetchedSources) {
+        for (input, warning) in inputs.warnings() {
+            let key = (flake.url(), input.to_owned());
+            if self.skipped.borrow_mut().insert(key) {
+                self.report.warn(&warning);
+            }
+        }
     }
 }
 

@@ -6,8 +6,19 @@ use jdix_nix_eval::locked_inputs::Location;
 use jdix_store::source::ReadNarError;
 use jdix_store::{Client, derivation::FixedHash};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
+
+/// The locked store paths that [FetchedSources::substitute_available] could
+/// not get, by node label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MissingPaths {
+    /// Why each path is missing.
+    pub reasons: BTreeMap<String, String>,
+    /// The labels whose path the binary cache has, but over a limit.
+    pub over_limit: BTreeSet<String>,
+}
 
 impl FetchedSources {
     /// Substitute the lock's nixpkgs store path inputs that `cache` does not
@@ -61,17 +72,20 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         client: &Client,
         fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<BTreeMap<String, String>, BuildError> {
+    ) -> Result<MissingPaths, BuildError> {
         Ok(substitute(lock, lock_sha256, cache, client, true, fetch)?.1)
     }
 
     /// Replace the reason of each input that is [unavailable](Self::unavailable)
-    /// and has one in `reasons`, as [Self::substitute_available] returns.
+    /// and has one in `missing`, as [Self::substitute_available] returns.
     /// Other labels are ignored, so this never makes an input unavailable.
-    pub fn explain(&mut self, reasons: BTreeMap<String, String>) {
-        for (label, reason) in reasons {
+    pub fn explain(&mut self, missing: MissingPaths) {
+        for (label, reason) in missing.reasons {
             if let Some(known) = self.unavailable.get_mut(&label) {
                 *known = reason;
+                if missing.over_limit.contains(&label) {
+                    self.unusable.insert(label);
+                }
             }
         }
     }
@@ -86,7 +100,7 @@ fn substitute<R: Read>(
     client: &Client,
     set_aside: bool,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
-) -> Result<(usize, BTreeMap<String, String>), BuildError> {
+) -> Result<(usize, MissingPaths), BuildError> {
     let (pins, _) = authenticated_pins(lock, lock_sha256, set_aside)?;
     let mut paths: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (label, pin) in &pins {
@@ -115,7 +129,7 @@ fn substitute<R: Read>(
     }
     let (mut nar_bytes, mut entries) = (MAX_NAR_BYTES, MAX_ENTRIES);
     let mut stored = 0;
-    let mut unavailable = BTreeMap::new();
+    let mut unavailable = MissingPaths::default();
     // Bytes of the current path's responses.
     let received = Cell::new(0);
     let mut fetch = |key: &str| {
@@ -165,13 +179,20 @@ fn substitute<R: Read>(
                     _ => received.get(),
                 };
                 nar_bytes = nar_bytes.saturating_sub(spent);
+                let over_limit = matches!(
+                    err,
+                    BuildError::SourceLimit(_) | BuildError::Cache(jdix_store::Error::Limit)
+                );
                 let reason = match err {
                     BuildError::Unsupported(reason) => reason,
                     BuildError::Cache(err) => format!("source node {label:?}: {err}"),
                     err => err.to_string(),
                 };
                 for label in labels {
-                    unavailable.insert(label.to_owned(), reason.clone());
+                    if over_limit {
+                        unavailable.over_limit.insert(label.to_owned());
+                    }
+                    unavailable.reasons.insert(label.to_owned(), reason.clone());
                 }
                 continue;
             }

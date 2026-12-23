@@ -461,13 +461,15 @@ Labels with identical pins share one download, and `archives()` still returns on
 
 Nix fetches an input when evaluation first reads it, so a lock can hold inputs that no longer exist or that jdix does not support and still evaluate. `FetchedSources::fetch_available` and `LocalFlake::fetch_available` allow for that. They try every input as `fetch_with` does, but leave out those they cannot have and report each label with its reason in `unavailable()`:
 
-- a locked type, URL or attribute that is not supported
+- a locked type, URL or attribute that is not supported, by the fetch or by evaluation
 - a failed transfer, or a Git server that refuses the request
 - a source over the size or entry limits, whether downloaded, read from the cache or read from a local Git repository. A cached source within the size limit must match its `narHash` even when it has too many entries
 - a nixpkgs store path that the source cache lacks. Call `substitute_available` before `fetch_available`: it fills the cache as `substitute_paths` does, but returns the reason for each path that the binary cache lacks, that fails to download or that is over a limit. Pass those reasons to `explain` to see them in `unavailable()`. A bad signature, wrong contents and a conflict with a `git` node are still errors
 - a node that locks a `rev` but no `narHash`. Nothing could verify its source, so it is never requested, never read from the cache, and cannot be supplied.
 
-Evaluation goes on without these inputs. If it needs one, it fails with an error that names the input and gives the reason, and `builtins.tryEval` does not catch that error. Everything else still stops the whole set: bytes that do not match their `narHash`, a malformed archive, a malformed lock or a failing cache. A response that is no known archive, or that is over a limit, is set aside before its hash is computed. None of its bytes are used.
+Evaluation goes on without these inputs. If it needs one, it fails with an error that names the input and gives the reason, and `builtins.tryEval` does not catch that error. Everything else still stops the whole set: bytes that do not match their `narHash`, a malformed archive, a malformed lock or a failing cache. A response that is no known archive, or that is over a limit, is set aside before its hash is computed. None of its bytes are used or stored.
+
+`warnings()` returns a warning for each input that got such a response, by label. It has none for the other reasons, such as a failed download. A warning says that the input was not needed, so print it only once an evaluation has succeeded: one that needs the input fails, and its error gives the reason. The text has no credentials or control characters and is limited in length. The `jdix` command prints these warnings on stderr, once per input.
 
 The lock's `narHash` stays in force for an input without a source. If evaluated code requests the same GitHub archive or Git commit with `fetchTree`, `fetchGit` or `getFlake`, the result must have that hash, and a request that gives another one is refused.
 

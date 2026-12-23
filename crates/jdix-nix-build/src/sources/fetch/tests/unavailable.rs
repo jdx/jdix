@@ -202,6 +202,46 @@ fn unsupported_and_oversized_inputs_are_unavailable() {
 }
 
 #[test]
+fn only_an_unusable_response_has_a_warning() {
+    let page: fn() -> Response = || Ok(Box::new(b"<html>\x1b[2J</html>".as_slice()));
+    let empty: fn() -> Response = || Ok(Box::new(io::empty()));
+    // A header that claims more than an input may unpack to.
+    let large: fn() -> Response = || {
+        let mut header = tar::Header::new_ustar();
+        header.set_path("top/large").unwrap();
+        header.set_mode(0o644);
+        header.set_size(2 << 30);
+        header.set_cksum();
+        Ok(Box::new(io::Cursor::new(header.as_bytes().to_vec())))
+    };
+    let good: fn() -> Response = || Ok(Box::new(io::Cursor::new(flake_tarball(GONE_FLAKE))));
+    let lock = lock_with(gone_node());
+    let fetch = |gone: fn() -> Response| {
+        let cache = MemoryCache::default();
+        let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, serve(gone));
+        (inputs, cache.0.borrow().len())
+    };
+    for (gone, reason) in [
+        (page, "unsupported source archive format"),
+        (empty, "unsupported source archive format"),
+        (large, "source archive content exceeds size limit"),
+    ] {
+        let (inputs, stored) = fetch(gone);
+        let inputs = inputs.unwrap();
+        let expected = format!("skipped flake input 'gone', which was not needed: {reason}");
+        assert_eq!(inputs.warnings(), [("gone", expected)].into());
+        assert_eq!(stored, 1);
+    }
+    let (inputs, _) = fetch(refused);
+    let inputs = inputs.unwrap();
+    assert_eq!(inputs.unavailable().len(), 1);
+    assert!(inputs.warnings().is_empty());
+    let (inputs, stored) = fetch(good);
+    assert!(inputs.unwrap().warnings().is_empty());
+    assert_eq!(stored, 2);
+}
+
+#[test]
 fn a_lock_that_is_wrong_is_not_an_unavailable_input() {
     let cache = MemoryCache::default();
     let never = |_: &Request<'_>| -> Response { panic!("unexpected request") };

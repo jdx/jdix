@@ -292,13 +292,13 @@ fn available(
     cache: &MemoryCache,
     fetch: impl FnMut(&str) -> io::Result<Box<dyn io::Read>>,
 ) -> Result<(Reasons, FetchedSources), BuildError> {
-    let reasons =
+    let missing =
         FetchedSources::substitute_available(lock, digest(lock), cache, &client(), fetch)?;
     let mut sources = FetchedSources::fetch_available(lock, digest(lock), cache, |_| {
         Err::<io::Empty, _>(io::Error::other("offline"))
     })?;
-    sources.explain(reasons.clone());
-    Ok((reasons, sources))
+    sources.explain(missing.clone());
+    Ok((missing.reasons, sources))
 }
 
 fn serve(remote: &Remote, key: &str) -> io::Result<Box<dyn io::Read>> {
@@ -383,6 +383,10 @@ fn a_store_path_that_cannot_be_had_leaves_the_others() {
         let reason = &sources.unavailable()["gone"];
         assert!(reason.contains(expected), "{expected}: {reason}");
         assert!(sources.unavailable()["hg"].contains("hg"));
+        // Only the cache that has too large a path sent something unusable.
+        let warnings = sources.warnings();
+        assert_eq!(warnings.contains_key("gone"), expected == "limit");
+        assert!(!warnings.contains_key("hg"));
         assert_eq!(sources.labels().collect::<Vec<_>>(), ["src"]);
         assert_eq!(
             cache.0.borrow().keys().collect::<Vec<_>>(),
@@ -496,6 +500,10 @@ fn a_reason_never_makes_an_input_unavailable() {
     let cache = MemoryCache::default();
     cache.0.borrow_mut().insert(nar_hash(&nar), nar.clone());
     let mut sources = offline(&lock, &cache).unwrap();
-    sources.explain([("src".to_owned(), "gone".to_owned())].into());
+    sources.explain(crate::MissingPaths {
+        reasons: [("src".to_owned(), "gone".to_owned())].into(),
+        over_limit: ["src".to_owned()].into(),
+    });
     assert!(sources.unavailable().is_empty());
+    assert!(sources.warnings().is_empty());
 }

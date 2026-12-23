@@ -5,7 +5,7 @@ use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tar
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::sync::OnceLock;
 
@@ -42,6 +42,7 @@ mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lock;
 mod locked;
+mod notice;
 mod substitute;
 pub use cache::SourceCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -55,6 +56,7 @@ pub use lock::{
     locked_flake_url, prefetch_flake,
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
+pub use substitute::MissingPaths;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
 /// downloaded through a caller-supplied transport and checked against each
@@ -68,6 +70,8 @@ pub struct FetchedSources {
     git: BTreeMap<String, GitSourceInfo>,
     // Labels without an archive, each with the reason.
     unavailable: BTreeMap<String, String>,
+    // The unavailable labels whose server sent something unusable.
+    unusable: BTreeSet<String>,
 }
 
 /// The locked metadata Nix's git fetcher puts in a `git` input's
@@ -247,6 +251,25 @@ impl FetchedSources {
         &self.unavailable
     }
 
+    /// Warnings to print, without the `warning: ` prefix, by node label: one
+    /// for each unavailable input whose response is no known archive or is
+    /// over a size or entry limit. An input that is unavailable for another
+    /// reason, such as a failed transfer, has none.
+    ///
+    /// Each says that the input was not needed, so print them only after an
+    /// evaluation of these sources succeeded. One that needs such an input
+    /// fails, and its error gives the reason. The text holds no credentials
+    /// or control characters.
+    pub fn warnings(&self) -> BTreeMap<&str, String> {
+        self.unusable
+            .iter()
+            .map(|label| {
+                let warning = notice::skipped(label, &self.unavailable[label]);
+                (label.as_str(), warning)
+            })
+            .collect()
+    }
+
     /// The `sourceInfo` metadata of a fetched `git` node, or `None` for
     /// other node types.
     pub fn git_source_info(&self, label: &str) -> Option<&GitSourceInfo> {
@@ -321,8 +344,13 @@ impl FetchedSources {
         }
         // Bytes of the current group's responses.
         let received = Cell::new(0);
+        // Whether a server answered any of the group's requests.
+        let answered = Cell::new(false);
+        let mut unusable = BTreeSet::new();
         let mut send = |request: &Request<'_>| {
-            send(request).map(|inner| Received {
+            let inner = send(request)?;
+            answered.set(true);
+            Ok(Received {
                 inner,
                 bytes: &received,
             })
@@ -342,6 +370,7 @@ impl FetchedSources {
             };
             let hit = cached.is_some();
             received.set(0);
+            answered.set(false);
             let found = if let Some(cached) = cached {
                 cache::verify(cached, nar_hash, limits, shared[0], file)
             } else {
@@ -425,6 +454,15 @@ impl FetchedSources {
                         spent = spent.max(transfer_nar(limits, file));
                     }
                     nar_bytes = nar_bytes.saturating_sub(spent);
+                    // An unsupported Git feature is not a bad response.
+                    let bad = match &err {
+                        BuildError::SourceLimit(_) => true,
+                        BuildError::Unsupported(_) => !matches!(pin.location, Location::Git { .. }),
+                        _ => false,
+                    };
+                    if bad && answered.get() {
+                        unusable.extend(shared.iter().map(|label| (*label).to_owned()));
+                    }
                     for label in shared {
                         infos.remove(label);
                         unavailable.insert(label.to_owned(), reason.clone());
@@ -465,6 +503,7 @@ impl FetchedSources {
             labels,
             git: infos,
             unavailable,
+            unusable,
         })
     }
 

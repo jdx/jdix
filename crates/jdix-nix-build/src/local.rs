@@ -351,7 +351,7 @@ impl LocalFlake {
         cache: &dyn crate::SourceCache,
         client: &jdix_store::Client,
         fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<std::collections::BTreeMap<String, String>, BuildError> {
+    ) -> Result<crate::MissingPaths, BuildError> {
         let digest = Sha256::digest(&self.lock).into();
         FetchedSources::substitute_available(&self.lock, digest, cache, client, fetch)
     }
