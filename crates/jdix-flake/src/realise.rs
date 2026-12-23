@@ -271,6 +271,9 @@ impl Session {
         let tokens = parse_access_tokens(&self.settings.access_tokens);
         let send = move |request: &Request<'_>, headers: &[(&str, &str)]| match request.hosts {
             Some(hosts) => http.send_retrying_to(hosts, request.url, headers, request.body),
+            None if request.link.is_some() => {
+                http.send_retrying_with_links(request.url, headers, request.body)
+            }
             None => http.send_retrying(request.url, headers, request.body),
         };
         Box::new(move |request: &Request<'_>| {
