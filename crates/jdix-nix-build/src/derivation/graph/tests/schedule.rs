@@ -141,6 +141,18 @@ impl Log {
     }
 }
 
+/// Runs a function when the graph reports a failed build, which it does
+/// once nothing more can start.
+struct OnFailure<F>(F);
+
+impl<F: Fn() + Send + Sync> Sink for OnFailure<F> {
+    fn event(&self, event: &Event) {
+        if matches!(event, Event::Log { line, .. } if line.ends_with("failed to build")) {
+            (self.0)();
+        }
+    }
+}
+
 #[test]
 fn independent_builds_overlap_up_to_the_limit() {
     for jobs in [2, 4, 9] {
@@ -218,35 +230,36 @@ fn a_build_waits_for_its_own_inputs_and_sees_no_others() {
 #[test]
 fn a_failure_starts_nothing_more_and_keeps_what_finished() {
     let f = fixture(WIDE);
-    let log = Log::default();
+    let log = Arc::new(Log::default());
     let mut cache = BuildCache::default();
-    let error = f
-        .graph
-        .run_concurrently(&mut cache, None, limits(2), |plan| {
-            let name = name(&plan);
-            log.add(format!("start {name}"));
-            match name.as_str() {
-                "0" => {
-                    log.wait(|events| Log::has(events, "start 1"));
-                    log.add("fail 0".into());
-                    Err(Invalid("first".into()))
+    let reports = log.clone();
+    let sink = Arc::new(OnFailure(move || reports.add("report 0".into())));
+    let error = progress::scoped(sink, || {
+        f.graph
+            .run_concurrently(&mut cache, None, limits(2), |plan| {
+                let name = name(&plan);
+                log.add(format!("start {name}"));
+                match name.as_str() {
+                    "0" => {
+                        log.wait(|events| Log::has(events, "start 1"));
+                        Err(Invalid("first".into()))
+                    }
+                    // Still running when the graph learns that `0` failed.
+                    "1" => {
+                        log.wait(|events| Log::has(events, "report 0"));
+                        let built = write(plan);
+                        log.add("end 1".into());
+                        built
+                    }
+                    name => panic!("{name} started after a failure"),
                 }
-                // Still running when `0` fails.
-                "1" => {
-                    log.wait(|events| Log::has(events, "fail 0"));
-                    std::thread::sleep(Duration::from_millis(100));
-                    let built = write(plan);
-                    log.add("end 1".into());
-                    built
-                }
-                name => panic!("{name} started after a failure"),
-            }
-        })
-        .unwrap_err();
+            })
+    })
+    .unwrap_err();
     assert!(matches!(error, Invalid(reason) if reason == "first"));
     let mut events = log.all();
     events.sort();
-    assert_eq!(events, ["end 1", "fail 0", "start 0", "start 1"]);
+    assert_eq!(events, ["end 1", "report 0", "start 0", "start 1"]);
 
     // A retry reuses the build that was allowed to finish.
     let again = Log::default();
@@ -265,20 +278,16 @@ fn a_failure_starts_nothing_more_and_keeps_what_finished() {
 /// must find the graph stopped already.
 #[test]
 fn nothing_starts_while_a_failure_is_reported() {
-    struct SlowReport(Arc<Log>);
-    impl Sink for SlowReport {
-        fn event(&self, event: &Event) {
-            if matches!(event, Event::Log { line, .. } if line.ends_with("failed to build")) {
-                self.0.add("report 0".into());
-                self.0.wait(|events| Log::has(events, "end 1"));
-                // Time for the thread that ran `1` to look for more.
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
     let f = fixture(WIDE);
     let log = Arc::new(Log::default());
-    let error = progress::scoped(Arc::new(SlowReport(log.clone())), || {
+    let reports = log.clone();
+    let slow = OnFailure(move || {
+        reports.add("report 0".into());
+        reports.wait(|events| Log::has(events, "end 1"));
+        // Time for the thread that ran `1` to look for more.
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let error = progress::scoped(Arc::new(slow), || {
         f.graph
             .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
                 let name = name(&plan);
