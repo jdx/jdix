@@ -598,13 +598,20 @@ pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captur
 /// `dir` is a path, never parsed as a reference, so a `#` or `?` in it stays
 /// part of the path.
 pub fn capture_dir(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
-    let flake = flake_in(dir)?;
+    let flake = flake_in(dir, None)?;
     capture_opened(session, session.open(&flake)?, attr)
 }
 
 /// [capture_available] for a directory, as [capture_dir].
 pub fn capture_dir_available(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
-    let flake = flake_in(dir)?;
+    let flake = flake_in(dir, None)?;
+    capture_opened(session, session.open_available(&flake)?, attr)
+}
+
+/// [capture_dir_available] with every file in `dir`, as a `path:` reference
+/// reads it, even when it is inside a Git worktree.
+pub fn capture_path_available(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
+    let flake = flake_in(dir, Some(false))?;
     capture_opened(session, session.open_available(&flake)?, attr)
 }
 
@@ -622,13 +629,13 @@ fn shell(session: &Session, text: Option<&str>) -> Result<(FlakeRef, String)> {
     }
 }
 
-fn flake_in(dir: &Path) -> Result<FlakeRef> {
+fn flake_in(dir: &Path, git: Option<bool>) -> Result<FlakeRef> {
     if cfg!(not(target_os = "linux")) {
         return Err(unsupported());
     }
     Ok(FlakeRef::Local {
         path: dir.to_owned(),
-        git: None,
+        git,
         params: BTreeMap::new(),
     })
 }

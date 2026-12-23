@@ -3029,3 +3029,218 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
     assert_success(&out);
     assert!(!stdout(&out).contains("BASH_FUNC_greet"));
 }
+
+/// Run `git` in `dir` with nothing from the caller's Git setup.
+fn git_in(fx: &Fixture, dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &fx.base)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_success(&out);
+}
+
+#[cfg(target_os = "linux")]
+fn env_hook(fx: &Fixture) -> std::process::Output {
+    let url = fx.flake_url();
+    fx.jdix().args(["env", "--hook", &url]).output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn hook_grant(flake: &str, hook: &str) -> jdix_trust::Grant {
+    let attribute = format!("devShells.{}.default", system());
+    let sha256 = jdix_trust::sha256_hex(hook.as_bytes());
+    jdix_trust::Grant::hook(flake, &attribute, &sha256).unwrap()
+}
+
+fn trust_store(fx: &Fixture) -> jdix_trust::TrustStore {
+    jdix_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap()
+}
+
+/// `jdix trust` records grants at the Git root, also for a `path:` flake
+/// below it, whether or not Git tracks the flake.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_printed_hook_grant_works_for_a_path_flake_in_a_worktree() {
+    for tracked in [false, true] {
+        let fx = Fixture::new();
+        keep_dev_shell(&fx, Some("echo hook-ran"));
+        git_in(&fx, &fx.base, &["init", "-q"]);
+        if tracked {
+            git_in(&fx, &fx.base, &["add", "flake/flake.nix"]);
+        }
+        let out = env_hook(&fx);
+        assert_eq!(out.status.code(), Some(1));
+        let err = stderr(&out);
+        let base = fx.base.display();
+        let grant = hook_grant("flake", "echo hook-ran");
+        let printed = err.lines().last().unwrap().trim();
+        assert_eq!(
+            printed,
+            format!("jdix trust {base} && jdix trust --allow '{grant}' {base}"),
+        );
+        run_printed(&fx, &printed.replace('\'', ""));
+        let out = env_hook(&fx);
+        assert_success(&out);
+        assert!(stdout(&out).contains("echo hook-ran"), "{}", stdout(&out));
+
+        // Another hook has another pin, so it is refused.
+        let wrong = hook_grant("flake", "echo other").to_string();
+        let out = fx
+            .jdix()
+            .args(["trust", "--allow", &wrong, &fx.base.display().to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let current = jdix_trust::sha256_hex(b"echo hook-ran");
+        assert!(stderr(&out).contains(&current), "{}", stderr(&out));
+    }
+}
+
+/// `y` at the prompt records the grant that the printed command does.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answered_hook_prompt_records_the_grant_at_the_git_root() {
+    use std::io::Write;
+    // From util-linux; gives jdix a terminal.
+    if !Path::new("/usr/bin/script").is_file() {
+        return;
+    }
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, Some("echo hook-ran"));
+    git_in(&fx, &fx.base, &["init", "-q"]);
+    let run = format!(
+        "{} env --hook {}",
+        env!("CARGO_BIN_EXE_jdix"),
+        fx.flake_url()
+    );
+    let mut child = fx
+        .command("/usr/bin/script")
+        .args(["-qec", &run, "/dev/null"])
+        .env("TERM", "dumb")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let recorded = trust_store(&fx).load(&fx.base).unwrap();
+    assert_eq!(
+        recorded.grants().collect::<Vec<_>>(),
+        [&hook_grant("flake", "echo hook-ran")]
+    );
+    assert!(trust_store(&fx).show(&fx.flake).unwrap().is_none());
+
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    assert_success(&env_hook(&fx));
+}
+
+/// jdix 1.3 and earlier recorded a `path:` flake's hook under the flake's
+/// own directory. That grant still counts, for that exact hook, and can be
+/// listed and revoked.
+#[cfg(target_os = "linux")]
+#[test]
+fn hook_grants_recorded_under_a_nested_path_flake_still_work() {
+    use jdix_trust::Grant;
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, Some("echo hook-ran"));
+    git_in(&fx, &fx.base, &["init", "-q"]);
+    let store = trust_store(&fx);
+    let old = hook_grant(".", "echo hook-ran");
+    store.allow(&fx.flake, old.clone(), "test").unwrap();
+    // No project grant, neither there nor at the Git root.
+    assert_eq!(env_hook(&fx).status.code(), Some(1));
+
+    // Trusted at the Git root, as the old prompt said to do.
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    assert_success(&env_hook(&fx));
+    let out = fx.jdix().args(["trust", "--show"]).output().unwrap();
+    assert_success(&out);
+    let shown = stdout(&out);
+    assert!(shown.starts_with(&format!("{}\n", fx.base.display())));
+    assert!(
+        shown.contains(&format!("\n{}\n", fx.flake.display())) && shown.contains(&old.to_string()),
+        "{shown}"
+    );
+
+    // Trusted only there, before the Git repository existed.
+    let base = fx.base.display().to_string();
+    let untrust = |path: &str| {
+        let args = ["trust", "--untrust", path];
+        assert_success(&fx.jdix().args(args).output().unwrap());
+    };
+    untrust(&base);
+    assert_eq!(env_hook(&fx).status.code(), Some(1));
+    store.allow(&fx.flake, Grant::Project, "test").unwrap();
+    assert_success(&env_hook(&fx));
+
+    // The pin is that of the exact hook.
+    let other = hook_grant(".", "echo other");
+    store.allow(&fx.flake, other, "test").unwrap();
+    assert_eq!(env_hook(&fx).status.code(), Some(1));
+
+    // Revoking finds it, by either name.
+    let new = format!("hook:flake#devShells.{}.default", system());
+    for (revoke, path) in [("hook", "."), (&new, base.as_str())] {
+        store.allow(&fx.flake, old.clone(), "test").unwrap();
+        assert_success(&env_hook(&fx));
+        let args = ["trust", "--revoke", revoke, path];
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        assert_eq!(
+            stdout(&out),
+            format!("revoked 1 grant(s) matching {revoke}\n")
+        );
+        assert_eq!(env_hook(&fx).status.code(), Some(1));
+    }
+    untrust(".");
+    assert!(store.show(&fx.flake).unwrap().is_none());
+}
+
+/// A flake's caches are granted at the Git root too, and a grant recorded
+/// under the flake's own directory still counts.
+#[test]
+fn flake_cache_grants_work_for_a_path_flake_in_a_worktree() {
+    let fx = Fixture::new();
+    other_cache_in_nix_config(&fx);
+    git_in(&fx, &fx.base, &["init", "-q"]);
+    let url = format!("{}#hello", fx.flake_url());
+    // Each root is its own store, so nothing is there from another build.
+    let build = |root: &str| {
+        fx.shim()
+            .env("JDIX_ROOT", fx.base.join(root))
+            .args(["build", &url, "--no-link", "--offline"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(build("first").status.code(), Some(1));
+    let show = ["trust", "--show", "nix-config"];
+    let out = fx.jdix().args(show).output().unwrap();
+    assert_success(&out);
+    let shown = stdout(&out);
+    let current = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("current: "))
+        .unwrap_or_else(|| panic!("{shown}"));
+    run_printed(&fx, &format!("jdix trust && jdix trust --allow {current}"));
+    let store = trust_store(&fx);
+    let recorded = store.load(&fx.base).unwrap();
+    assert_success(&build("first"));
+
+    let caches = recorded
+        .grants()
+        .find(|grant| matches!(grant, jdix_trust::Grant::NixConfig(_)))
+        .unwrap();
+    let args = ["trust", "--revoke", "nix-config"];
+    assert_success(&fx.jdix().args(args).output().unwrap());
+    assert_eq!(build("second").status.code(), Some(1));
+    store.allow(&fx.flake, caches.clone(), "test").unwrap();
+    assert_success(&build("second"));
+}

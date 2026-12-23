@@ -153,13 +153,40 @@ pub fn caches_granted(root: &Path, requested: &NixConfig) -> Result<bool> {
     Ok(grants.nix_config(requested).is_some())
 }
 
+/// Whether a grant that jdix 1.3 or earlier recorded for a `path:` flake
+/// under the flake's own directory `dir`, below the project's `root`, still
+/// applies. `matches` checks its pin. The project may be trusted at either
+/// place: `jdix trust` has always recorded that at `root`.
+fn granted_below(
+    store: &TrustStore,
+    dir: &Path,
+    root: &ProjectGrants,
+    matches: impl Fn(&Grant) -> bool,
+) -> Result<bool> {
+    if dir == root.root() {
+        return Ok(false);
+    }
+    let below = store.load(dir).map_err(fail)?;
+    let trusted = root.project().or(below.project()).is_some();
+    Ok(trusted && below.grants().any(matches))
+}
+
 /// Whether the project's grants cover `requested`. On a terminal, ask,
-/// and `y` records a grant pinned to exactly this set. `what` names who
-/// asks, as in "flake 'path:/src'".
-pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<bool> {
+/// and `y` records a grant pinned to exactly this set. `dir` is the project
+/// root, or the directory of a `path:` flake in it. `what` names who asks,
+/// as in "flake 'path:/src'".
+pub fn caches_allowed(dir: &Path, what: &str, requested: &NixConfig) -> Result<bool> {
     let store = store()?;
+    let root = &source::project_root(dir)?;
     let grants = store.load(root).map_err(fail)?;
-    if grants.nix_config(requested).is_some() {
+    if grants.nix_config(requested).is_some()
+        || granted_below(
+            &store,
+            dir,
+            &grants,
+            |grant| matches!(grant, Grant::NixConfig(set) if set.covers(requested)),
+        )?
+    {
         return Ok(true);
     }
     let prompter = super::prompter();
@@ -185,7 +212,34 @@ pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<
     Ok(true)
 }
 
-/// The hook command a refusal names, for a capture that has a hook.
+/// The project root `jdix trust` uses for a flake, and the flake's name
+/// below it. They differ from `origin`'s for a `path:` flake inside a Git
+/// worktree, whose own root is its directory.
+fn grant_place(origin: &devenv::Origin) -> Result<(PathBuf, String)> {
+    let root = source::project_root(&origin.root)?;
+    let dir = flake_dir(origin);
+    let flake = match dir.strip_prefix(&root).ok().and_then(Path::to_str) {
+        Some("") => ".",
+        Some(flake) => flake,
+        None => {
+            return Err(Error::msg(format!(
+                "the flake directory {} cannot be named in a grant",
+                dir.display()
+            )));
+        }
+    };
+    Ok((root, flake.to_owned()))
+}
+
+fn flake_dir(origin: &devenv::Origin) -> PathBuf {
+    match origin.flake.as_str() {
+        "." => origin.root.clone(),
+        flake => origin.root.join(flake),
+    }
+}
+
+/// The grant that allows a capture's hook, and the project root to record
+/// it at. None for a capture without a hook.
 fn hook_grant(captured: &Captured) -> Result<Option<(PathBuf, Grant)>> {
     let Some(hook) = captured.shell_hook() else {
         return Ok(None);
@@ -194,13 +248,14 @@ fn hook_grant(captured: &Captured) -> Result<Option<(PathBuf, Grant)>> {
         .origin
         .as_ref()
         .ok_or_else(|| Error::msg("the dev shell has no project to check its shellHook against"))?;
+    let (root, flake) = grant_place(origin)?;
     let grant = Grant::hook(
-        &origin.flake,
+        &flake,
         &origin.attribute,
         &trust::sha256_hex(hook.as_bytes()),
     )
     .map_err(fail)?;
-    Ok(Some((origin.root.clone(), grant)))
+    Ok(Some((root, grant)))
 }
 
 /// Whether to run the dev shell's `shellHook`: a hook grant pinned to this
@@ -217,7 +272,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
     let Some(hook) = captured.shell_hook() else {
         return Ok(false);
     };
-    if captured.origin.is_none() {
+    let Some(origin) = &captured.origin else {
         let prompter = super::prompter();
         if prompter.can_ask() {
             eprintln!(
@@ -234,7 +289,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
         return Err(Error::msg(
             "not running the shellHook: this dev shell has no local project to grant trust to",
         ));
-    }
+    };
     let Some((root, grant)) = hook_grant(captured)? else {
         return Ok(false);
     };
@@ -247,15 +302,18 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
         unreachable!("hook_grant returns a hook grant")
     };
     let grants = store.load(&root).map_err(fail)?;
-    if grants.hook(flake, attribute, sha256).is_some() {
+    let below = Grant::hook(&origin.flake, attribute, sha256).map_err(fail)?;
+    if grants.hook(flake, attribute, sha256).is_some()
+        || granted_below(store, &origin.root, &grants, |grant| *grant == below)?
+    {
         return Ok(true);
     }
-    let hook = captured.shell_hook().unwrap_or_default();
+    let dir = flake_dir(origin);
     let prompter = super::prompter();
     if prompter.can_ask() {
         eprintln!(
             "{}#{attribute} has a shellHook that jdix has not been allowed to run:\n{}\n",
-            root.display(),
+            dir.display(),
             visible(hook.trim_end())
         );
         if prompter
@@ -268,7 +326,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
     }
     Err(Error::msg(format!(
         "not running the shellHook of {}#{attribute}: it is not trusted.\nReview it in 'jdix env --json' (variable shellHook), then allow it with:\n  {}",
-        root.display(),
+        dir.display(),
         allow_command(&root, &grant, grants.project().is_some())
     )))
 }
@@ -355,8 +413,15 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     if cmd.untrust && (changes || show) {
         return Err(Error::msg("--untrust cannot be combined with other flags"));
     }
+    // jdix 1.3 and earlier recorded some grants of a `path:` flake under its
+    // own directory instead of the root (see [granted_below]).
+    let below: Vec<&Path> = start.ancestors().take_while(|dir| *dir != root).collect();
     if cmd.untrust {
-        if store.untrust(&root).map_err(fail)? {
+        let mut removed = store.untrust(&root).map_err(fail)?;
+        for dir in &below {
+            removed |= store.untrust(dir).map_err(fail)?;
+        }
+        if removed {
             println!("removed every grant for {}", root.display());
         } else {
             println!("{} had no grants", root.display());
@@ -368,7 +433,24 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     for arg in &cmd.revoke {
         let revoke = Revoke::parse(arg).map_err(fail)?;
-        let removed = store.revoke(&root, &revoke).map_err(fail)?;
+        let mut removed = store.revoke(&root, &revoke).map_err(fail)?;
+        for dir in &below {
+            removed += store.revoke(dir, &revoke).map_err(fail)?;
+        }
+        if let Revoke::Hook {
+            flake,
+            attribute,
+            sha256,
+        } = revoke
+            && flake != "."
+        {
+            let revoke = Revoke::Hook {
+                flake: ".".into(),
+                attribute,
+                sha256,
+            };
+            removed += store.revoke(&root.join(flake), &revoke).map_err(fail)?;
+        }
         println!("revoked {removed} grant(s) matching {arg}");
     }
     for arg in &cmd.allow {
@@ -404,6 +486,11 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     if show {
         list(&store, &root)?;
+        for dir in &below {
+            if store.show(dir).map_err(fail)?.is_some() {
+                list(&store, dir)?;
+            }
+        }
     }
     if let Some(kind) = kind {
         for (text, grant) in current(ctx, &root, &start, kind)? {
@@ -464,8 +551,27 @@ fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
             } else {
                 root.join(flake)
             };
-            pinned_hook(current_hook(ctx, root, &dir, attribute)?, sha256)
-                .map_err(|err| Error::msg(format!("{flake}#{attribute}: {err}")))
+            let current = |capture| current_hook(ctx, root, &dir, attribute, capture);
+            let check = |current| {
+                pinned_hook(current, sha256)
+                    .map_err(|err| Error::msg(format!("{flake}#{attribute}: {err}")))
+            };
+            let in_git = root.join(".git").exists();
+            // A `path:` reference to a flake in a Git worktree also reads
+            // untracked files, and its source has another store path, so
+            // its hook can be another one.
+            let as_path = || current(devenv::capture_path_available).and_then(check);
+            match current(devenv::capture_dir_available) {
+                Ok(hook) => {
+                    let checked = check(hook);
+                    if checked.is_ok() || !in_git {
+                        return checked;
+                    }
+                    as_path().or(checked)
+                }
+                Err(_) if in_git => as_path(),
+                Err(err) => Err(err),
+            }
         }
         Grant::GoProxySum { go_sum_sha256 } => {
             let actual = go_sum(root)?;
@@ -513,7 +619,9 @@ fn current(
 ) -> Result<Vec<(String, Grant)>> {
     Ok(match kind {
         BareKind::Hook => {
-            let Some((grant, hook)) = current_hook(ctx, root, start, "")? else {
+            let Some((grant, hook)) =
+                current_hook(ctx, root, start, "", devenv::capture_dir_available)?
+            else {
                 return Err(Error::msg(format!(
                     "the default dev shell of {} has no shellHook",
                     start.display()
@@ -542,19 +650,24 @@ fn current(
     })
 }
 
+/// Captures an attribute of the flake in a directory.
+type Capture = fn(&jdix_flake::Session, &Path, &str) -> jdix_flake::Result<Captured>;
+
 /// The hook of the dev shell `target` names, captured once as `jdix dev`
 /// would, with the grant that pins that same text. A shell of another
 /// project is refused, since its grant would be recorded under `root`.
 /// The hook of `attribute` (empty for the default shell) in the flake in
-/// `dir`, which is passed as a path: a `#` in it is not an attribute.
+/// `dir`, which is passed to `capture` as a path: a `#` in it is not an
+/// attribute.
 fn current_hook(
     ctx: &Context,
     root: &Path,
     dir: &Path,
     attribute: &str,
+    capture: Capture,
 ) -> Result<Option<(Grant, String)>> {
     let session = ctx.session()?;
-    let captured = devenv::capture_dir_available(&session, dir, attribute)?;
+    let captured = capture(&session, dir, attribute)?;
     let target = if attribute.is_empty() {
         dir.display().to_string()
     } else {
@@ -596,15 +709,19 @@ fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixCon
     let mut sets = Vec::new();
     let within = || start.ancestors().take_while(|dir| dir.starts_with(root));
     if within().any(|dir| dir.join("flake.nix").is_file()) {
-        let flake = source::open(
-            &ctx.report(),
-            false,
-            &flakeref::FlakeRef::Local {
-                path: start.to_owned(),
-                git: None,
-                params: Default::default(),
-            },
-        )?;
+        let open = |git| {
+            source::open(
+                &ctx.report(),
+                false,
+                &flakeref::FlakeRef::Local {
+                    path: start.to_owned(),
+                    git,
+                    params: Default::default(),
+                },
+            )
+        };
+        // A `path:` reference also reads a flake that Git does not track.
+        let flake = open(None).or_else(|err| open(Some(false)).map_err(|_| err))?;
         sets.extend(flake_caches(&nix_config::read(&flake))?);
     }
     let home = std::env::var_os("HOME")

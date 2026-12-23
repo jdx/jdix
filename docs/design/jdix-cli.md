@@ -221,6 +221,13 @@ nobody answers, and a prompt there would wait until the step times out. `jdix st
 follows the same rule for its `sudo` commands. Grants made by `mise trust` count for
 jdix and the other way round.
 
+Grants belong to the project root: the Git worktree around the flake, else the flake's
+own directory. A `path:` flake in a subdirectory of a worktree uses the worktree's root
+too, so its hook grant names that subdirectory (`hook:sub#…`). jdix 1.3 and earlier
+recorded such a flake's hook and cache grants under the subdirectory itself. Those
+still count, with the same pins, once either place has the `project` grant. `jdix trust
+--show`, `--revoke` and `--untrust` include them when given the flake's directory.
+
 ### Sandboxing
 
 `--deny-net`, `--deny-write` and `--deny-all` restrict the command jdix starts for `dev`,
