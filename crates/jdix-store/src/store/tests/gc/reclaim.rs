@@ -712,6 +712,8 @@ fn recovery_leaves_the_same_inode_with_other_contents_as_it_is() -> io::Result<(
     // What the live snapshot makes of it is not under test.
     let _ = registry.reclaim(&cache.client, 1, 0, 0, || Ok(vec![]));
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o755);
+    // Recovery got as far as retiring the journal.
+    assert!(!store.join(".mise-pkg-roots-v1/reclaim-v1").exists());
     Ok(())
 }
 
@@ -737,6 +739,8 @@ fn recovery_leaves_a_later_directory_at_the_name_as_it_is() -> io::Result<()> {
     // What the live snapshot makes of it is not under test.
     let _ = registry.reclaim(&cache.client, 1, 0, 0, || Ok(vec![]));
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o755);
+    // Recovery got as far as retiring the journal.
+    assert!(!store.join(".mise-pkg-roots-v1/reclaim-v1").exists());
     Ok(())
 }
 

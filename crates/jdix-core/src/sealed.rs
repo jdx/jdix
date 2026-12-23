@@ -75,10 +75,12 @@ fn unsealed(
     }
     fchmod(&opened, mode | Mode::WUSR).ok()?;
     let renamed = rename();
-    // An error from here would read as a rename that never happened. A
-    // directory left opened up fails verification instead.
-    let _ = fchmod(&opened, mode).and_then(|()| fsync(&opened));
-    Some(renamed)
+    // A directory that cannot be sealed again is an error even if it moved:
+    // no caller may take it for published.
+    let sealed = fchmod(&opened, mode)
+        .and_then(|()| fsync(&opened))
+        .map_err(io::Error::from);
+    Some(renamed.and(sealed))
 }
 
 /// Before reading the mode of a published directory, wait out a
