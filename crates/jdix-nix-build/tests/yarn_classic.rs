@@ -261,11 +261,13 @@ fn reads_the_lockfile_in_the_root_of_src() {
     let mut drv = deps(&files, "");
     let env = drv["env"].as_object_mut().unwrap();
     env.remove("yarnLock");
-    env.insert("src".into(), json!(in_src("")));
     env.insert("dontUnpack".into(), json!(""));
-    let dirs = Dirs::new();
-    let inputs = dirs.source(&[("yarn.lock", lock.as_bytes())]);
-    check(dirs.realize(&drv, &inputs, get).unwrap(), &files);
+    for slash in ["", "/"] {
+        drv["env"]["src"] = json!(in_src(slash));
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("yarn.lock", lock.as_bytes())]);
+        check(dirs.realize(&drv, &inputs, get).unwrap(), &files);
+    }
 }
 
 #[test]

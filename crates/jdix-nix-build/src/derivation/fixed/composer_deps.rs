@@ -14,8 +14,8 @@
 use super::npm_deps::{Attributes, Integrity, normal_url, read_file, read_lock, write_file};
 use super::tar::invalid;
 use super::{
-    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
-    stdenv_script,
+    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_directory,
+    source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -174,7 +174,11 @@ pub(super) fn parse(
         if path.is_empty() {
             return Ok(None);
         }
-        source_input(&path, inputs, input_outputs)
+        let path = match key {
+            "src" => source_directory(&path),
+            _ => &path,
+        };
+        source_input(path, inputs, input_outputs)
             .map(Some)
             .ok_or_else(|| format!("{hook} requires {key} among the inputs"))
     };

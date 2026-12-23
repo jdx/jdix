@@ -13,7 +13,7 @@ use super::npm_deps::{
 };
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, set_mode,
-    source_input, stdenv_script,
+    source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -131,7 +131,10 @@ fn parse(
         if attrs.flag("dontUnpack")? {
             return Err("fetchYarnDeps requires yarnLock or src".into());
         }
-        (attrs.get("src")?, vec![YARN_LOCK.to_owned()])
+        (
+            source_directory(&attrs.get("src")?).to_owned(),
+            vec![YARN_LOCK.to_owned()],
+        )
     } else {
         split(&named).ok_or_else(|| format!("unsupported fetchYarnDeps yarnLock {named:?}"))?
     };

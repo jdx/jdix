@@ -12,7 +12,7 @@
 
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, decode, downloadable,
-    file_digest, set_mode, source_input, stdenv_script,
+    file_digest, set_mode, source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -321,7 +321,7 @@ fn parse(
     ) {
         return Err("fetchNpmDeps npmRegistryOverrides is unsupported".into());
     }
-    let src = source_input(&attrs.get("src")?, inputs, input_outputs)
+    let src = source_input(source_directory(&attrs.get("src")?), inputs, input_outputs)
         .ok_or("fetchNpmDeps requires src among the inputs")?;
     Ok(Recipe {
         urls: Vec::new(),

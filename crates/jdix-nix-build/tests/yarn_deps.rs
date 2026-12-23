@@ -440,6 +440,29 @@ fn realizes_an_offline_cache() {
 }
 
 #[test]
+fn accepts_a_slash_after_a_directory_only() {
+    let mut drv = deps(cache());
+    drv["env"]["src"] = json!(format!("{STORE}{SRC}/"));
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs(SRC, &lock(), &missing());
+    dirs.realize(&drv, &inputs, get).unwrap();
+
+    // Files, which cannot be opened by such a path.
+    for (mut drv, key, name) in [
+        (deps(cache()), "missingHashes", MISSING),
+        (from_lock_file(deps(cache())), "yarnLock", LOCK_FILE),
+    ] {
+        drv["env"][key] = json!(format!("{STORE}{name}/"));
+        let dirs = Dirs::new();
+        let lock_name = if name == LOCK_FILE { LOCK_FILE } else { SRC };
+        let inputs = dirs.inputs(lock_name, &lock(), &missing());
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = format!("requires {key} among the inputs");
+        assert!(error.to_string().contains(&reason), "{error}");
+    }
+}
+
+#[test]
 fn rejects_wrong_archives_and_outputs() {
     let dirs = Dirs::new();
     let inputs = dirs.inputs(SRC, &lock(), &missing());

@@ -19,7 +19,7 @@ use super::tar::{MAX_NAMES, TarKind, TarRules, decompress, invalid, walk_tar};
 use super::yaml::{TOO_MANY_FLOWS, Yaml};
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, set_mode,
-    source_input, stdenv_script,
+    source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -141,7 +141,11 @@ fn parse(
         if path.is_empty() {
             return Ok(None);
         }
-        source_input(&path, inputs, input_outputs)
+        let path = match key {
+            "src" => source_directory(&path),
+            _ => &path,
+        };
+        source_input(path, inputs, input_outputs)
             .map(Some)
             .ok_or_else(|| format!("fetchYarnBerryDeps requires {key} among the inputs"))
     };
