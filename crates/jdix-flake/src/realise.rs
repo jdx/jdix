@@ -9,6 +9,7 @@ use crate::http::{self, Http};
 use crate::nix_config;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
+use jdix_core::FileLock;
 use jdix_core::progress::Task;
 use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
@@ -801,7 +802,9 @@ struct Local {
 /// directory. Open one per process at a time: a second open waits for the
 /// first. Use [Self::read_for] and [Self::publish_for] for other records.
 pub struct Runtime {
-    _guard: File,
+    // Unlocked explicitly, so that a child another thread is just starting
+    // doesn't keep it from the automatic collection that follows.
+    _guard: FileLock,
     pub store: PathBuf,
     metadata: PathBuf,
 }
@@ -814,7 +817,7 @@ impl Runtime {
             .read(true)
             .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32)
             .open(&dir)?;
-        guard.lock()?;
+        let guard = FileLock::exclusive(guard)?;
         let store = dir.join("store");
         crate::fs::private_dir(&store)?;
         let key = hex::encode(Sha256::digest(identity));
@@ -1981,6 +1984,22 @@ mod tests {
         let big = "a".repeat(MAX_RECEIPT as usize);
         assert!(runtime.publish(&big).is_err());
         assert_eq!(runtime.read::<String>().unwrap().as_deref(), Some("small"));
+    }
+
+    /// Automatic collection runs right after a command closes its runtime. A
+    /// child another thread is just starting shares the lock's descriptor
+    /// until it execs.
+    #[test]
+    fn a_child_being_started_does_not_keep_the_runtime_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime::open(&root, "output:x").unwrap();
+        let _child = runtime._guard.file().try_clone().unwrap();
+        drop(runtime);
+        let policy = crate::store::AutoGcPolicy::default();
+        let report = crate::store::auto_gc_store(&root, &policy, true).unwrap();
+        assert!(!report.skipped_busy);
     }
 
     #[test]

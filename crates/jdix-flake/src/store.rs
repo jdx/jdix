@@ -6,6 +6,7 @@
 //! live link points into and removes the rest.
 use crate::realise::{self, MARKER, Marker, Realised};
 use crate::{Error, Result};
+use jdix_core::FileLock;
 use rustix::fs::FlockOperation;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
@@ -119,7 +120,13 @@ pub fn hold_prefixes(dirs: &[PathBuf]) -> io::Result<()> {
 /// The store-wide lock: shared while a prefix is created or a root is
 /// registered, exclusive while `store gc` picks what to delete and while it
 /// deletes each prefix.
-pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<File> {
+///
+/// Dropping it unlocks it explicitly, as with every lock here but those in
+/// [HELD]. A child that another thread is just starting shares this
+/// process's descriptors until it execs. If the lock were only closed, that
+/// child would keep it for a moment, and the next collection step, which
+/// never waits, would take the store or the prefix for busy.
+pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<FileLock> {
     let file = File::options()
         .read(true)
         .write(true)
@@ -128,7 +135,7 @@ pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<F
         .mode(0o600)
         .open(root.join("gc.lock"))?;
     rustix::fs::flock(&file, operation)?;
-    Ok(file)
+    Ok(FileLock::held(file))
 }
 
 fn roots_dir(root: &Path) -> Result<PathBuf> {
@@ -393,7 +400,7 @@ pub struct Garbage {
     /// The logical store path it held, if its marker is readable.
     pub logical: Option<String>,
     root: PathBuf,
-    _lock: File,
+    _lock: FileLock,
 }
 
 /// Every prefix no live root points into and no process uses, in order.
@@ -418,7 +425,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
             dir,
             logical: marker.map(|m| m.logical),
             root: root.to_owned(),
-            _lock: lock,
+            _lock: FileLock::held(lock),
         });
     }
     Ok(garbage)
@@ -472,6 +479,7 @@ fn sweep_detached(root: &Path) {
             continue;
         };
         if rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok() {
+            let _lock = FileLock::held(lock);
             let _ = realise::remove_tree(&path);
         }
     }
@@ -687,8 +695,8 @@ fn auto_gc_with(
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.into()),
             };
-            match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {}
+            let lock = match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => FileLock::held(lock),
                 Err(rustix::io::Errno::WOULDBLOCK) => {
                     // Refresh last-used time while actively held so a long-running
                     // shell or command still gets a full grace window after exit.
@@ -696,7 +704,7 @@ fn auto_gc_with(
                     continue;
                 }
                 Err(err) => return Err(io::Error::from(err).into()),
-            }
+            };
             if low_space_target.is_none()
                 && now.saturating_sub(prefix_last_used(&dir)) < policy.grace_secs
             {
@@ -888,8 +896,9 @@ pub fn auto_gc_store(
         }
         Err(err) => return Err(err.into()),
     };
-    match rustix::fs::flock(&runtime_lock, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
+    let _runtime = match rustix::fs::flock(&runtime_lock, FlockOperation::NonBlockingLockExclusive)
+    {
+        Ok(()) => FileLock::held(runtime_lock),
         Err(rustix::io::Errno::WOULDBLOCK) => {
             return Ok(jdix_store::gc::AutoGcReport {
                 skipped_busy: true,
@@ -897,7 +906,7 @@ pub fn auto_gc_store(
             });
         }
         Err(err) => return Err(io::Error::from(err).into()),
-    }
+    };
 
     let store_policy = jdix_store::gc::AutoGcPolicy {
         enabled: policy.enabled,
@@ -1123,6 +1132,24 @@ mod tests {
         drop(busy);
     }
 
+    /// Another thread may be starting a program when a lock is released: the
+    /// child shares the locked descriptor until it execs.
+    #[test]
+    fn a_child_being_started_does_not_keep_a_released_lock() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let old = make_prefix(&root, "aa", "/nix/store/old", b"1234", now - 999_999);
+        let store = store_lock(&root, FlockOperation::LockExclusive).unwrap();
+        let _child = store.file().try_clone().unwrap();
+        drop(store);
+        let found = garbage(&root).unwrap().pop().unwrap();
+        let _child_too = found._lock.file().try_clone().unwrap();
+        drop(found);
+        let report = auto_gc_at(&root, &AutoGcPolicy::default(), now, Some(u64::MAX)).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(!old.exists());
+    }
+
     #[test]
     fn auto_gc_min_free_evicts_oldest_first_until_max_free() {
         let (_dir, root) = private_root();
@@ -1199,8 +1226,9 @@ mod tests {
             max_deletions: 64,
         };
         let active = make_prefix(&root, "aa", "/nix/store/active", b"1234", now - 90_000);
-        let lock = File::open(&active).unwrap();
-        rustix::fs::flock(&lock, FlockOperation::LockShared).unwrap();
+        // Dropping it must unlock it: another test's child, just forked, may
+        // still share the descriptor.
+        let lock = FileLock::shared(File::open(&active).unwrap()).unwrap();
 
         let report = auto_gc_at(&root, &policy, now, None).unwrap();
         assert_eq!(report.deleted, 0);
