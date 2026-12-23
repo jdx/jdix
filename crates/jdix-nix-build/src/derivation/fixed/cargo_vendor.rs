@@ -438,11 +438,12 @@ fn fetch_git_trees(
         ..all
     };
     for (rev, url) in trees {
-        let archive = crate::sources::fetch_git_tree(
+        let archive = crate::sources::fetch_git_fixed(
             &mut |request| send(request),
             url,
             rev,
             submodules,
+            None,
             left,
             drv,
         )?;
