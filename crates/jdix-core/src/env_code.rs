@@ -160,6 +160,7 @@ pub const CODE_BEARING: &[&str] = &[
     "QT_PLUGIN_PATH",
     "QT_QPA_PLATFORM_PLUGIN_PATH",
     "LIBGL_DRIVERS_PATH",
+    "GBM_BACKENDS_PATH",
     "__EGL_VENDOR_LIBRARY_DIRS",
     "__EGL_VENDOR_LIBRARY_FILENAMES",
     // nix-ld picks the dynamic linker of foreign programs from this.
@@ -345,6 +346,7 @@ mod tests {
             "GIT_SSH_COMMAND",
             "PYTHONSTARTUP",
             "GST_PLUGIN_SCANNER",
+            "GBM_BACKENDS_PATH",
         ] {
             assert_eq!(code_class(name), Some(CodeClass::Injection), "{name}");
         }
@@ -385,6 +387,7 @@ mod tests {
             "DOTNET_ROOT_X64",
             "DOTNET_ROOT(x86)",
             "GIO_EXTRA_MODULES",
+            "GBM_BACKENDS_PATH",
             "HGRCPATH",
             "RIPGREP_CONFIG_PATH",
             "VK_LAYER_PATH",
