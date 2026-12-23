@@ -2806,7 +2806,12 @@ in {{
         let out = run(&impure);
         let said = stdout(&out) + &stderr(&out);
         assert!(!said.contains("refused as unfree"), "{impure:?}: {said}");
-        assert!(said.contains("allowed"), "{impure:?}: {said}");
+        // A host without a build sandbox stops `dev` and `env` before they name
+        // the package, but after its evaluation.
+        assert!(
+            said.contains("allowed") || said.contains("the build sandbox is unavailable"),
+            "{impure:?}: {said}"
+        );
         assert_eq!(
             out.status.success(),
             matches!(pure[0], "build" | "ls" | "eval"),
