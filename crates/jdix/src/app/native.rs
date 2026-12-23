@@ -480,7 +480,7 @@ pub struct Trust {
     /// Take trust back, with every grant for the project
     #[usage(long, effect = "destructive")]
     pub untrust: bool,
-    /// Never trust the project and never ask about it, and remove every grant
+    /// Remove every grant for the project, let none count from now on, and never ask about it
     #[usage(long, effect = "destructive")]
     pub ignore: bool,
     /// The project (default: the one here), or a local flake reference, such as `path:<dir>`

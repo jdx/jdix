@@ -52,6 +52,8 @@ fn each_command_records_its_answer() {
     assert!(text.starts_with(&first), "{text}");
     assert_eq!(answer(), Some(Answer::Declined));
     shown("ignored");
+    // It says what this doesn't stop.
+    assert!(text.contains("does not stop 'jdix run'"), "{text}");
     let again = done(&fx, &["--ignore"]);
     assert!(again.contains("was ignored already"), "{again}");
     // An old command doesn't undo that, and records nothing.
@@ -103,6 +105,16 @@ fn commands_of_earlier_releases_keep_their_meaning() {
         done(&fx, args);
     }
     assert_eq!(state(), (None, true, "A B".into()));
+    // The end of a no is worth a line, once.
+    done(&fx, &["--untrust"]);
+    for ends in [true, false] {
+        let text = done(
+            &fx,
+            &["--allow", "env:A", "--allow", "env:B", "--allow=project"],
+        );
+        let lines = text.matches("no longer recorded as not trusted").count();
+        assert_eq!(lines, usize::from(ends), "{text}");
+    }
     // Without a yes to all, `project` alone is taken back, as before.
     done(&fx, &["--revoke", "project"]);
     assert_eq!(state(), (None, false, String::new()));
@@ -132,6 +144,18 @@ fn the_flags_for_an_answer_exclude_each_other() {
         assert!(text.contains("cannot be combined"), "{args:?}: {text}");
     }
     assert!(!store(&fx).dir().exists());
+}
+
+/// The shell of an ignored project still opens when it has no hook, as
+/// `--ignore` says.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_no_does_not_stop_a_shell_without_a_hook() {
+    let fx = Fixture::new();
+    crate::keep_dev_shell(&fx, None);
+    done(&fx, &["--ignore"]);
+    let out = fx.jdix().args(["dev", "--", "/usr/bin/env"]).output();
+    assert_success(&out.unwrap());
 }
 
 /// A source in an ignored repository can't be trusted or granted anything. A

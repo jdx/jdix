@@ -1897,8 +1897,8 @@
           {
             "name": "ignore",
             "usage": "--ignore",
-            "help": "Never trust the project and never ask about it, and remove every grant",
-            "help_first_line": "Never trust the project and never ask about it, and remove every grant",
+            "help": "Remove every grant for the project, let none count from now on, and never ask about it",
+            "help_first_line": "Remove every grant for the project, let none count from now on, and never ask about it",
             "short": [],
             "long": [
               "ignore"

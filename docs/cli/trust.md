@@ -16,7 +16,7 @@ Trust a project, take trust back, ignore it, or show its answer and grants
 - **`--untrust`** — Take trust back, with every grant for the project
 
   **Effect:** destructive — may delete or irreversibly overwrite
-- **`--ignore`** — Never trust the project and never ask about it, and remove every grant
+- **`--ignore`** — Remove every grant for the project, let none count from now on, and never ask about it
 
   **Effect:** destructive — may delete or irreversibly overwrite
 - **`-h --help`** — Print help

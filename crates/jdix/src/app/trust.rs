@@ -393,56 +393,61 @@ fn reorders(c: char) -> bool {
     )
 }
 
-/// Refuse to write in another account's home, as root would with the user's
-/// `HOME`: the user could not read a store that belongs to root. `yes` also
-/// refuses a store that is there already.
-fn check_home(store: &TrustStore, yes: bool) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let me = rustix::process::geteuid().as_raw();
-    check_home_of(store.dir(), home.as_deref(), me, yes, |path| {
-        match path.metadata() {
-            Ok(meta) => Ok(Some(meta.uid())),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(Error::msg(format!("{}: {err}", shown(path)))),
-        }
-    })
+/// Who runs this, as far as [check_home] cares.
+#[derive(Clone)]
+struct Runner {
+    uid: u32,
+    /// Who ran `sudo`, from `SUDO_UID`.
+    sudo: Option<u32>,
+    /// `HOME` and whose it is.
+    home: Option<(PathBuf, u32)>,
 }
 
-/// [check_home] for the store in `dir` and the account `me`, where `owner`
-/// tells whose a path is, or None if it isn't there.
-fn check_home_of(
-    dir: &Path,
-    home: Option<&Path>,
-    me: u32,
-    yes: bool,
-    owner: impl Fn(&Path) -> Result<Option<u32>>,
-) -> Result<()> {
-    if !yes && owner(dir)?.is_some() {
-        // The store makes sure that it is this account's.
+impl Runner {
+    fn current() -> Self {
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(test)]
+        if let Some(runner) = RUNNER.with_borrow(Clone::clone) {
+            return runner;
+        }
+        let sudo = std::env::var("SUDO_UID").ok();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self {
+            uid: rustix::process::geteuid().as_raw(),
+            sudo: sudo.and_then(|uid| uid.parse().ok()),
+            home: home
+                .filter(|home| home.is_absolute())
+                .and_then(|home| Some((home.metadata().ok()?.uid(), home)))
+                .map(|(uid, home)| (home, uid)),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Another runner for a test, which has only one account.
+    static RUNNER: std::cell::RefCell<Option<Runner>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Refuse to write as root in the home of the account that ran `sudo`, which
+/// could not read a store that belongs to root. `yes` also refuses a store
+/// that is there already. Root in a container, whose home can belong to
+/// anyone, is not refused.
+fn check_home(store: &TrustStore, yes: bool) -> Result<()> {
+    let Runner { uid, sudo, home } = Runner::current();
+    let dir = store.dir();
+    let Some((_, owner)) = home.filter(|(home, _)| dir.starts_with(home)) else {
+        return Ok(());
+    };
+    // The store itself says whether one that is there takes a no.
+    if uid != 0 || owner == 0 || sudo != Some(owner) || (!yes && dir.exists()) {
         return Ok(());
     }
-    let home = home.filter(|home| home.is_absolute() && dir.starts_with(home));
-    let mut places: Vec<&Path> = home.into_iter().collect();
-    for path in dir.ancestors() {
-        if owner(path)?.is_some() {
-            // Whatever is missing would be made here.
-            places.push(path);
-            break;
-        }
-    }
-    for place in places {
-        // Directories such as /tmp belong to root.
-        if let Some(uid) = owner(place)?.filter(|uid| *uid != me && *uid != 0) {
-            return Err(Error::msg(format!(
-                "nothing was recorded: the trust store {} is or would be in {}, which belongs to another account (uid {uid}). \
-                 Run this as that account, or set JDIX_TRUST_DIR to a directory of your own",
-                shown(dir),
-                shown(place)
-            )));
-        }
-    }
-    Ok(())
+    Err(Error::msg(format!(
+        "nothing was recorded: this runs as root under sudo, but the trust store {} is in the home of the account that ran it (uid {owner}), \
+         which could not read what root writes there. Run this without sudo, or set JDIX_TRUST_DIR to a directory of root",
+        shown(dir)
+    )))
 }
 
 /// Record one grant, as in every release. After [Answer::Revoked] this starts
@@ -455,6 +460,13 @@ fn grant(store: &TrustStore, root: &Path, grant: Grant) -> Result<bool> {
     if now == Some(Answer::Revoked) {
         store.clear_revoked(root).map_err(fail)?;
         now = answer()?;
+        if now.is_none() {
+            // Not on stdout, which a shell can be reading as code.
+            eprintln!(
+                "{} is no longer recorded as not trusted; only what is allowed from now on counts",
+                shown(root)
+            );
+        }
     }
     match now {
         None | Some(Answer::Trusted | Answer::ContentsOnly) => {
@@ -931,6 +943,9 @@ fn gone(store: &TrustStore, path: &Path) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
+/// What a declined project can't do in this version, and what it still can.
+const IGNORE_STOPS: &str = "jdix doesn't run its shellHook, use its caches or send its Go module names, 'jdix env' and 'jdix x' leave out variables that carry code, and jdix doesn't ask about any of this. It does not stop 'jdix run', or 'jdix dev' without a hook";
+
 /// Record a no, which takes every grant along.
 fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
     check_home(store, false)?;
@@ -951,7 +966,7 @@ fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
     }
     match answer {
         Answer::Declined if changed => println!(
-            "ignoring {name}: jdix won't use a grant for it or ask about it. To change that, run:\n  {}",
+            "ignoring {name}: {IGNORE_STOPS}. To change that, run:\n  {}",
             Named::path(root).trust("")
         ),
         Answer::Declined => println!("{name} was ignored already"),
@@ -1194,7 +1209,7 @@ fn list(store: &TrustStore, root: &Path, gone: bool) -> Result<()> {
         None => "no answer for the whole project",
         Some(Answer::Trusted) => "trusted",
         Some(Answer::ContentsOnly) => "trusted only with exact contents",
-        Some(Answer::Declined) => "ignored: never trusted, and never asked about",
+        Some(Answer::Declined) => "ignored: no grant counts, and jdix doesn't ask",
         Some(_) => "not trusted: a yes was taken back, or the record is not understood",
     };
     let mut line = format!("  answer: {what}");
@@ -1635,42 +1650,71 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_recorded_in_the_home_of_another_account() {
-        let store = Path::new("/home/u/.local/state/jdix/trust");
-        let home = Some(Path::new("/home/u"));
-        // Whose the paths are that exist.
-        let check = |home, me: u32, yes, owners: &[(&str, u32)]| {
-            check_home_of(store, home, me, yes, |path| {
-                let found = owners.iter().find(|(name, _)| Path::new(name) == path);
-                Ok(found.map(|(_, uid)| *uid))
-            })
-        };
-        let there = "/home/u/.local/state/jdix/trust";
-        let bare = [("/", 0), ("/home", 0), ("/home/u", 1000)];
-        let [root, user, other] = [0, 1000, 1001];
-        for yes in [true, false] {
-            check(home, user, yes, &bare).unwrap();
-            // The store would be made in the user's directory, whether or not
-            // HOME names it.
-            for me in [root, other] {
-                for home in [home, None] {
-                    let err = check(home, me, yes, &bare).unwrap_err().to_string();
-                    assert!(err.contains("/home/u, which belongs to another"), "{err}");
-                }
+    fn root_under_sudo_records_nothing_in_the_users_home() {
+        let (dir, _, root) = project();
+        let home = dir.path().canonicalize().unwrap();
+        // Runs `write` for a new store in the home, and tells whether it
+        // was refused.
+        type Write = fn(&TrustStore, &Path) -> Result<()>;
+        let run = |name: &str, uid, sudo, home: (&Path, u32), write: Write| {
+            let store = TrustStore::new(dir.path().canonicalize().unwrap().join(name)).unwrap();
+            let home = Some((home.0.to_owned(), home.1));
+            RUNNER.set(Some(Runner { uid, sudo, home }));
+            let result = write(&store, &root);
+            RUNNER.set(None);
+            if let Err(err) = &result {
+                assert!(err.to_string().contains("Run this without sudo"), "{err}");
+                assert!(!store.dir().exists());
+            } else {
+                assert!(store.dir().exists());
             }
-            // Directories that belong to root are for everybody.
-            check(home, other, yes, &[("/", 0), ("/home", 0)]).unwrap();
-            // An earlier run as root can have made a part of the path.
-            let part = [&bare[..], &[("/home/u/.local", 0)]].concat();
-            assert!(check(home, root, yes, &part).is_err());
+            result.is_err()
+        };
+        let writes: [(&str, Write); 5] = [
+            ("trust", trust_project),
+            ("grant", |store, root| allow(store, root, Grant::Project)),
+            ("record", |store, root| {
+                record(store, root, Grant::Project, &[])
+            }),
+            ("untrust", |store, root| {
+                refuse(store, root, Answer::Revoked)
+            }),
+            ("ignore", |store, root| {
+                refuse(store, root, Answer::Declined)
+            }),
+        ];
+        let elsewhere = home.join("elsewhere");
+        for (name, write) in writes {
+            assert!(run(name, 0, Some(1000), (&home, 1000), write), "{name}");
+            for (case, uid, sudo, home) in [
+                ("container", 0, None, (&*home, 1000)),
+                ("sudo of another account", 0, Some(1001), (&*home, 1000)),
+                ("root's own home", 0, Some(1000), (&*home, 0)),
+                ("sudo of root", 0, Some(0), (&*home, 0)),
+                ("no root", 1000, Some(1000), (&*home, 1000)),
+                ("sudo to another account", 1001, Some(1000), (&*home, 1000)),
+                ("store elsewhere", 0, Some(1000), (&*elsewhere, 1000)),
+            ] {
+                let refused = run(&format!("{name} {case}"), uid, sudo, home, write);
+                assert!(!refused, "{name} {case}");
+            }
         }
-        // A store that is there takes no yes in another's home. The store
-        // itself says whether it takes a no.
-        for owner in [root, user] {
-            let whole = [&bare[..], &[(there, owner)]].concat();
-            assert!(check(home, root, true, &whole).is_err());
-            check(home, root, false, &whole).unwrap();
-        }
+    }
+
+    #[test]
+    fn root_under_sudo_can_only_refuse_in_a_store_that_is_there() {
+        let (dir, store, root) = project();
+        trust_project(&store, &root).unwrap();
+        RUNNER.set(Some(Runner {
+            uid: 0,
+            sudo: Some(1000),
+            home: Some((dir.path().canonicalize().unwrap(), 1000)),
+        }));
+        assert!(allow(&store, &root, Grant::env("A").unwrap()).is_err());
+        refuse(&store, &root, Answer::Revoked).unwrap();
+        assert!(trust_project(&store, &root).is_err());
+        RUNNER.set(None);
+        assert_eq!(store.answer(&root).unwrap(), Some(Answer::Revoked));
     }
 
     #[test]

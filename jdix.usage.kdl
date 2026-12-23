@@ -182,7 +182,7 @@ cmd trust help="Trust a project, take trust back, ignore it, or show its answer 
         arg <REVOKE>
     }
     flag --untrust help="Take trust back, with every grant for the project" effect=destructive
-    flag --ignore help="Never trust the project and never ask about it, and remove every grant" effect=destructive
+    flag --ignore help="Remove every grant for the project, let none count from now on, and never ask about it" effect=destructive
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[PATH]" help="The project (default: the one here), or a local flake reference, such as `path:<dir>`"
 }
