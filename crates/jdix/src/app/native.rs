@@ -364,7 +364,7 @@ pub struct Lock {
     /// Override a flake input when writing flake.lock
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
-    /// Flake reference
+    /// Flake reference (default: the flake here or in the nearest directory above)
     #[usage(arg)]
     pub flake: Option<String>,
 }
@@ -373,7 +373,7 @@ pub struct Lock {
 #[derive(Args)]
 #[usage(effect = "write")]
 pub struct Update {
-    /// The flake (default: the one here)
+    /// The flake (default: the one here or in the nearest directory above)
     #[usage(long)]
     pub flake: Option<String>,
     /// Override a flake input when updating flake.lock

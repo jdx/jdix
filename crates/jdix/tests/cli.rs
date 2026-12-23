@@ -2266,6 +2266,80 @@ fn a_new_lock_file_follows_the_umask() {
     assert_eq!(mode & 0o777, 0o640);
 }
 
+// `lock` and `update` use the flake that `build` finds, and write its lock.
+#[test]
+fn lock_and_update_find_the_flake_above() {
+    let fx = Fixture::new();
+    let base = &fx.base.join("project");
+    let dep = fx.base.join("dep");
+    fs::create_dir(&dep).unwrap();
+    fs::write(dep.join("flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    let text = format!(
+        "{{ inputs.dep.url = \"path:{}\"; outputs = _: {{ }}; }}\n",
+        dep.display()
+    );
+    let explicit = format!("path:{}", base.join("r/a/b").display());
+    // Where a flake.nix is, whether `r` is a Git repository, the reference
+    // from r/a/b, and the directory that gets the lock.
+    for (flakes, git, reference, expected) in [
+        (&["r"][..], true, None, Some("r")),
+        (&["r"], true, Some("."), Some("r")),
+        (&["r"], true, Some("../b"), Some("r")),
+        (&["r"], false, None, Some("r")),
+        (&["r", "r/a"], true, None, Some("r/a")),
+        (&["r", "r/a/b"], true, None, Some("r/a/b")),
+        (&["."], true, None, None),
+        (&["r"], true, Some(explicit.as_str()), None),
+        (&["r"], false, Some(explicit.as_str()), None),
+    ] {
+        for command in ["lock", "update"] {
+            let _ = fs::remove_dir_all(base);
+            let cwd = base.join("r/a/b");
+            fs::create_dir_all(&cwd).unwrap();
+            if git {
+                let init = fx
+                    .command("git")
+                    .current_dir(base.join("r"))
+                    .args(["init", "-q"])
+                    .output()
+                    .unwrap();
+                assert_success(&init);
+            }
+            for flake in flakes {
+                fs::write(base.join(flake).join("flake.nix"), &text).unwrap();
+            }
+            if git {
+                let add = fx
+                    .command("git")
+                    .current_dir(base.join("r"))
+                    .args(["add", "-A"])
+                    .output()
+                    .unwrap();
+                assert_success(&add);
+            }
+            let mut run = fx.jdix();
+            run.current_dir(&cwd).arg(command);
+            if let Some(reference) = reference {
+                run.args((command == "update").then_some("--flake"))
+                    .arg(reference);
+            }
+            let out = run.output().unwrap();
+            let case = format!("{flakes:?} {git} {command} {reference:?}: {}", stderr(&out));
+            assert_eq!(out.status.success(), expected.is_some(), "{case}");
+            for dir in [".", "r", "r/a", "r/a/b"] {
+                let lock = base.join(dir).join("flake.lock");
+                assert_eq!(lock.exists(), expected == Some(dir), "{case}");
+            }
+            // The output names the file.
+            if let Some(expected) = expected {
+                let lock = base.canonicalize().unwrap().join(expected);
+                let written = format!("lock file \"{}\"", lock.join("flake.lock").display());
+                assert!(stderr(&out).contains(&written), "{case}");
+            }
+        }
+    }
+}
+
 // `dir` selects the flake for every command, also where a lock is written.
 #[test]
 fn commands_use_the_flake_that_dir_selects() {
@@ -2441,8 +2515,8 @@ fn source_hash(fx: &Fixture, reference: &str) -> String {
     hash.split('\'').next().unwrap().replace('+', "%2B")
 }
 
-// The hash is the one of the flake above, so it says nothing about the directory
-// that the reference names.
+// The hash is the one of the flake above. A plain path names that flake, and with a
+// scheme the reference names a directory without one.
 #[test]
 fn a_lock_with_a_hash_is_written_beside_the_flake_that_was_checked() {
     let fx = Fixture::new();
@@ -2465,10 +2539,15 @@ fn a_lock_with_a_hash_is_written_beside_the_flake_that_was_checked() {
         for args in [&["lock"][..], &["update", "--flake"]] {
             let reference = format!("{form}{}?narHash={hash}", child.display());
             let (fine, error) = run(args, &reference);
-            assert!(!fine, "{args:?} {reference}");
-            assert!(error.contains("flake.nix"), "{args:?} {reference}: {error}");
+            assert_eq!(fine, form.is_empty(), "{args:?} {reference}: {error}");
             assert!(!child.join("flake.lock").exists(), "{args:?} {reference}");
-            assert!(!top.join("flake.lock").exists(), "{args:?} {reference}");
+            let lock = top.join("flake.lock");
+            assert_eq!(lock.exists(), fine, "{args:?} {reference}");
+            if fine {
+                fs::remove_file(lock).unwrap();
+            } else {
+                assert!(error.contains("flake.nix"), "{args:?} {reference}: {error}");
+            }
         }
     };
     check("path:");

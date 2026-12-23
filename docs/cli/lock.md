@@ -7,7 +7,7 @@
 Create or complete flake.lock
 
 ## Arguments
-- **`[FLAKE]`** — Flake reference
+- **`[FLAKE]`** — Flake reference (default: the flake here or in the nearest directory above)
 
 ## Flags
 - **`--override-input <INPUT> <REF>`** — Override a flake input when writing flake.lock
