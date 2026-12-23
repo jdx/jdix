@@ -34,7 +34,7 @@
 - [`jdix store status`](/cli/store/status)
 - [`jdix store teardown [--dry-run] [--yes]`](/cli/store/teardown)
 - [`jdix store gc [--dry-run] [--max <MAX>]`](/cli/store/gc)
-- [`jdix store info [-r --recursive] [--json] [REFS]…`](/cli/store/info)
+- [`jdix store info [FLAGS] [REFS]…`](/cli/store/info)
 - [`jdix store forget-receipt <SELECTION>`](/cli/store/forget-receipt)
 - [`jdix shim <SUBCOMMAND>`](/cli/shim)
 - [`jdix shim install`](/cli/shim/install)
