@@ -20,6 +20,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod beneath;
 mod cargo_vendor;
 mod composer_deps;
 mod composer_vendor;

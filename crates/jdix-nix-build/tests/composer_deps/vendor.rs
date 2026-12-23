@@ -575,6 +575,40 @@ fn rejects_other_archives_and_sources_of_composer() {
     }
 }
 
+/// The path in a proxy, without the link before the `..`, is of another file
+/// than the one that the kernel finds. That one must not be opened, whatever it is.
+#[test]
+fn reads_no_binary_through_another_path() {
+    let outside = tempfile::tempdir().unwrap();
+    let fifo = outside.path().join("fifo");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(status.unwrap().success());
+    let bin = r#"["/bin/run", "bin/missing"]"#;
+    assert!(VENDOR_LOCK.contains(bin));
+    let lock = VENDOR_LOCK.replace(bin, r#"["l/../x"]"#);
+    let drv = vendor(vendor_hash(false));
+    for target in ["/etc", "../../../composer.json", fifo.to_str().unwrap()] {
+        let dirs = Dirs::new();
+        let files = [("composer.json", PROJECT), ("composer.lock", &*lock)];
+        let inputs = dirs.source(&files, None);
+        let error = dirs.realize(&drv, &inputs, |url| match url {
+            ONE_URL => Ok(Cursor::new(zip(&[
+                ("one/d/e/file", 0o644, ""),
+                ("one/d/x", 0o644, "run"),
+                ("one/l", 0o120_777, "d/e"),
+                ("one/x", 0o120_777, target),
+            ]))),
+            _ => vendor_get(url),
+        });
+        let error = error.unwrap_err();
+        let reason = "has a binary that is not the file at \"acme/One/x\"";
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+            "{target}: {error}"
+        );
+    }
+}
+
 #[test]
 fn fails_closed_on_unsupported_vendor_derivations() {
     let dirs = Dirs::new();

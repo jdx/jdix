@@ -25,6 +25,7 @@ mod platform;
 mod proxy;
 mod templates;
 
+use super::beneath::{Beneath, Found};
 use super::composer_deps::{
     Archives, COMPOSER_JSON, COMPOSER_LOCK, ComposerDeps, Context, LockError, MAX_VERSION, Package,
     bind, has_hook, parse,
@@ -217,7 +218,10 @@ pub(super) fn realize(
         }
     }
     archives.finish(&context)?;
-    let binaries = binaries(&context, &packages, &vendor_dir)?;
+    // The archives can have any links. From here on, no path of an archive or the
+    // lockfile is opened but through this.
+    let out = Beneath::open(out_path)?;
+    let binaries = binaries(&context, &packages, &out)?;
     // Nixpkgs had the newer version of the hook, which generates no autoloader,
     // before Composer 2.10.
     if vendor.composer >= [2, 10, 0] || matches(out_path)? {
@@ -231,13 +235,18 @@ pub(super) fn realize(
         let text = composer_file(&context, vendor.composer, path, upstream)?;
         write_file(&composer_dir.join(name), &text)?;
     }
-    for (name, text) in
-        installed.autoloader(&packages, &context, &root, vendor, src, &vendor_dir)?
-    {
+    for (name, text) in installed.autoloader(
+        &packages,
+        &context,
+        &root,
+        vendor,
+        &Beneath::open(src)?,
+        &out,
+    )? {
         write_file(&vendor_dir.join(name), &text)?;
     }
     if root.bin_dir {
-        write_proxies(&context, &binaries, vendor.composer, &vendor_dir)?;
+        write_proxies(&context, &binaries, vendor.composer, &out, &vendor_dir)?;
     }
     Ok(())
 }
@@ -255,64 +264,97 @@ fn is_executable(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// The binaries of all packages, by their name in `vendor/bin` with their path
-/// in `vendor`. Composer makes them executable. It ignores missing ones and
-/// those with the name of an earlier one.
+/// The binary of a package.
+struct Binary {
+    /// Its path in `vendor`, as Composer writes it in the proxy.
+    path: String,
+    /// The file's own path in the output, without links.
+    real: Vec<u8>,
+}
+
+/// The binaries of all packages, by their name in `vendor/bin`. Composer makes
+/// them executable. It ignores missing ones and those with the name of an
+/// earlier one.
 fn binaries(
     context: &Context<'_>,
     packages: &[&Entry],
-    vendor_dir: &Path,
-) -> Result<BTreeMap<String, String>, BuildError> {
+    out: &Beneath,
+) -> Result<BTreeMap<String, Binary>, BuildError> {
     let mut binaries = BTreeMap::new();
     for entry in packages {
         let Some(package) = entry.path() else {
             continue;
         };
-        let directory = vendor_dir.join(package);
+        let directory = format!("vendor/{package}");
+        let inside = |real: &[u8]| {
+            real.strip_prefix(directory.as_bytes())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        };
         for bin in &entry.binaries {
+            let outside = || context.failed(format!("binary {bin:?} is outside of its package"));
             // A binary can be a link.
-            let real = match directory.join(bin).canonicalize() {
-                Ok(path) => path,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    continue;
+            let (real, file) = match out.find(&format!("{directory}/{bin}"))? {
+                Found::Missing => continue,
+                Found::File(real, file) => (real, Some(file)),
+                Found::Directory(real, _) => (real, None),
+                Found::Outside => return Err(outside()),
+                Found::Special => {
+                    return Err(context.failed(format!("binary {bin:?} is not a regular file")));
                 }
-                Err(err) => return Err(err.into()),
             };
-            let inside = real.starts_with(directory.canonicalize()?);
-            let Some(path) = autoload::normalize(bin).filter(|_| inside) else {
-                return Err(context.failed(format!("binary {bin:?} is outside of its package")));
-            };
+            let path = autoload::normalize(bin).filter(|_| inside(&real));
+            let path = path.ok_or_else(outside)?;
             let name = path.rsplit('/').next().unwrap_or_default();
-            if real.is_file() && !binaries.contains_key(name) {
-                set_mode(&real, 0o555)?;
-                binaries.insert(name.to_owned(), format!("{package}/{path}"));
+            if let Some(file) = file
+                && !binaries.contains_key(name)
+            {
+                make_executable(&file)?;
+                let path = format!("{package}/{path}");
+                let name = name.to_owned();
+                binaries.insert(name, Binary { path, real });
             }
         }
     }
     Ok(binaries)
 }
 
+fn make_executable(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o555))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
 /// Write `vendor/bin`.
 fn write_proxies(
     context: &Context<'_>,
-    binaries: &BTreeMap<String, String>,
+    binaries: &BTreeMap<String, Binary>,
     composer: [u32; 3],
+    out: &Beneath,
     vendor_dir: &Path,
 ) -> Result<(), BuildError> {
     let directory = vendor_dir.join("bin");
     if !binaries.is_empty() {
         fs::create_dir_all(&directory)?;
     }
-    for (name, path) in binaries {
+    for (name, Binary { path, real }) in binaries {
+        // With a link before a `..`, the path in the proxy can be of another file.
+        let file = match out.find(&format!("vendor/{path}"))? {
+            Found::File(found, file) if found == *real => file,
+            _ => {
+                return Err(context.unsupported(&format!(
+                    "{COMPOSER_LOCK} has a binary that is not the file at {path:?}"
+                )));
+            }
+        };
         let mut head = Vec::new();
-        fs::File::open(vendor_dir.join(path))?
-            .take(proxy::HEAD)
-            .read_to_end(&mut head)?;
+        file.take(proxy::HEAD).read_to_end(&mut head)?;
         let text = proxy::proxy(path, &head, composer).ok_or_else(|| {
             context.unsupported(&format!("{COMPOSER_LOCK} has the binary {path:?}"))
         })?;
@@ -549,8 +591,8 @@ impl Installed {
         context: &Context<'_>,
         root: &Root,
         vendor: &ComposerVendor,
-        src: &Path,
-        vendor_dir: &Path,
+        src: &Beneath,
+        out: &Beneath,
     ) -> Result<Vec<(&'static str, Vec<u8>)>, BuildError> {
         let dev = !vendor.deps.no_dev;
         let parse = || {
@@ -586,7 +628,7 @@ impl Installed {
         let (packages, settings) = parse().map_err(|error| context.lock_error(error))?;
         // The lockfile tells what is only for development if there is any of it.
         let filter = !dev && !self.has_dev;
-        autoload::dump(context, &packages, filter, &settings, src, vendor_dir)
+        autoload::dump(context, &packages, filter, &settings, src, out)
     }
 
     /// `vendor/composer/installed.json`.
@@ -1208,6 +1250,7 @@ mod tests {
     /// As Composer 2.7.9 to 2.11.4 do. Without development packages they leave
     /// the rules of a package that nothing requires out, but not its include
     /// paths. Files with other extensions have no classes, listed or not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn maps_the_files_and_include_paths_that_composer_does() {
         let package = |name: &str, autoload: serde_json::Value| {
@@ -1266,7 +1309,14 @@ mod tests {
             hook: HOOK,
         };
         let output = installed
-            .autoloader(&packages, &context, &root, &vendor, &src, &vendor_dir)
+            .autoloader(
+                &packages,
+                &context,
+                &root,
+                &vendor,
+                &Beneath::open(&src).expect("src"),
+                &Beneath::open(dir.path()).expect("the output"),
+            )
             .expect("an autoloader");
         let paths = |name: &str| {
             let (_, text) = output.iter().find(|(path, _)| *path == name).expect(name);
@@ -1292,6 +1342,108 @@ mod tests {
             paths("composer/include_paths.php"),
             ["map/lib", "unused/lib"]
         );
+    }
+
+    /// Links inside a package work as in Composer. No path or link leads the
+    /// proxies to another file than the one that is checked.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn follows_the_links_of_binaries_inside_their_package() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("a directory");
+        let out = dir.path().join("out");
+        let package = out.join("vendor/a/b");
+        for path in ["d/e", "bin"] {
+            fs::create_dir_all(package.join(path)).expect("a directory");
+        }
+        fs::create_dir_all(out.join("vendor/a/c")).expect("a directory");
+        for (path, text) in [
+            ("vendor/a/b/d/x", "<?php echo 1;"),
+            ("vendor/a/b/d/sh", "#!/bin/sh"),
+            ("vendor/a/c/other", "<?php"),
+            ("composer.json", "{}"),
+            ("../secret", "<?php secret();"),
+        ] {
+            write_file(&out.join(path), text.as_bytes()).expect("a file");
+        }
+        let mut mkfifo = std::process::Command::new("mkfifo");
+        let status = mkfifo.arg(package.join("fifo")).status();
+        assert!(status.expect("mkfifo").success());
+        for (link, target) in [
+            ("bin/run", "../d/x"),
+            ("bin/again", "run"),
+            ("dir", "d"),
+            ("l", "d/e"),
+            ("gone", "nothing"),
+            // What `l/../…` is without its link.
+            ("x", "/etc"),
+            ("sh", "../../../../secret"),
+            ("absolute", "/etc/passwd"),
+            ("other", "../c/other"),
+            ("project", "../../../composer.json"),
+            ("up", "../../.."),
+        ] {
+            symlink(target, package.join(link)).expect("a link");
+        }
+        let context = Context {
+            drv: "a.drv",
+            hook: HOOK,
+        };
+        let beneath = Beneath::open(&out).expect("the output");
+        let proxies = |bins: &[&str]| {
+            let package = serde_json::json!({
+                "name": "a/b", "version": "1.0", "bin": bins,
+                "dist": { "type": "zip", "url": "https://example.invalid/a.zip" },
+            });
+            let lock = serde_json::json!({ "packages": [package] }).to_string();
+            let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
+            let packages = packages.expect("packages of the lock");
+            let vendor = ComposerVendor::for_tests();
+            let installed = Installed::parse(lock.as_bytes(), &packages, &vendor).expect("a lock");
+            let packages: Vec<_> = installed.packages.iter().collect();
+            let _ = fs::remove_dir_all(out.join("vendor/bin"));
+            let binaries = binaries(&context, &packages, &beneath)?;
+            let vendor_dir = out.join("vendor");
+            write_proxies(&context, &binaries, vendor.composer, &beneath, &vendor_dir)
+        };
+
+        proxies(&["bin/run", "bin/again", "dir/sh", "gone", "d", "d/x/"]).expect("proxies");
+        let proxy = |name: &str| fs::read_to_string(out.join("vendor/bin").join(name));
+        // By its contents, a PHP proxy and not one for a shell.
+        for name in ["run", "again"] {
+            let text = proxy(name).expect("a proxy");
+            assert!(text.starts_with("#!/usr/bin/env php\n<?php"), "{text}");
+            assert!(text.contains(&format!("'/a/b/bin/{name}'")), "{text}");
+        }
+        assert!(proxy("sh").expect("a proxy").contains("'../a/b/dir'"));
+        let names = fs::read_dir(out.join("vendor/bin")).expect("proxies");
+        assert_eq!(names.count(), 3);
+        for (path, executable) in [("d/x", true), ("d/sh", true), ("../c/other", false)] {
+            let meta = fs::metadata(package.join(path)).expect("a file");
+            assert_eq!(is_executable(&meta), executable, "{path}");
+        }
+
+        for (bin, reason) in [
+            ("l/../x", "not the file at \"a/b/x\""),
+            ("l/../sh", "not the file at \"a/b/sh\""),
+            ("x", "outside of its package"),
+            ("x/passwd", "outside of its package"),
+            ("sh", "outside of its package"),
+            ("absolute", "outside of its package"),
+            ("other", "outside of its package"),
+            ("../c/other", "outside of its package"),
+            ("project", "outside of its package"),
+            ("up/composer.json", "outside of its package"),
+            ("../../../../secret", "outside of its package"),
+            ("fifo", "is not a regular file"),
+        ] {
+            let error = proxies(&[bin]).expect_err(bin).to_string();
+            assert!(error.contains(reason), "{bin}: {error}");
+        }
+        for path in ["secret", "out/composer.json", "out/vendor/a/c/other"] {
+            let meta = fs::metadata(dir.path().join(path)).expect("a file");
+            assert!(!is_executable(&meta), "{path}");
+        }
     }
 
     #[test]

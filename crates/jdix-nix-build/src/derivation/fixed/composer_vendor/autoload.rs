@@ -1,6 +1,7 @@
 //! The files that `composer install --optimize-autoloader` writes for its
 //! autoloader: `vendor/autoload.php` and `vendor/composer/autoload_*.php`.
 
+use super::super::beneath::{Beneath, Found};
 use super::super::composer_deps::Context;
 use super::classes::Syntax;
 use super::platform::{self, Check};
@@ -11,8 +12,8 @@ use LockError::Unsupported;
 use md5::{Digest, Md5};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, Read};
 use std::rc::Rc;
 
 /// Files and directories to visit in all scans together. The largest project
@@ -224,8 +225,8 @@ pub(super) fn dump(
     packages: &[Package<'_>],
     filter: bool,
     settings: &Settings,
-    src: &Path,
-    vendor: &Path,
+    src: &Beneath,
+    out: &Beneath,
 ) -> Result<Vec<(&'static str, Vec<u8>)>, BuildError> {
     let Settings {
         suffix, composer, ..
@@ -257,8 +258,8 @@ pub(super) fn dump(
     let mut excluded = Vec::new();
     let mut tree = Tree {
         context,
-        src: src.canonicalize()?,
-        vendor: vendor.canonicalize()?,
+        src,
+        out,
         visited: 0,
     };
     for package in forward() {
@@ -761,34 +762,30 @@ fn natural_case_order(left: &str, right: &str) -> Ordering {
 /// directories is there.
 struct Tree<'a> {
     context: &'a Context<'a>,
-    src: PathBuf,
-    vendor: PathBuf,
+    src: &'a Beneath,
+    out: &'a Beneath,
     visited: usize,
 }
 
 impl Tree<'_> {
-    fn real(&self, path: &str) -> PathBuf {
-        match in_vendor(path) {
-            Some(rest) => self.vendor.join(rest.trim_start_matches('/')),
-            None => self.src.join(path),
-        }
+    /// The file or directory at a path, and its path without links. Nothing if
+    /// there is none.
+    fn find(&self, path: &str) -> io::Result<Option<(String, Node)>> {
+        let vendor = in_vendor(path).is_some();
+        let root = if vendor { self.out } else { self.src };
+        let (real, node) = match root.find(path)? {
+            Found::File(real, file) => (real, Node::File(file)),
+            Found::Directory(real, directory) => (real, Node::Directory(directory)),
+            Found::Special | Found::Missing | Found::Outside => return Ok(None),
+        };
+        let real = String::from_utf8(real).ok();
+        let real = real.filter(|real| !vendor || in_vendor(real).is_some());
+        Ok(real.map(|real| (real, node)))
     }
 
     /// The path without links. Nothing if there is no such file.
     fn canonical(&self, path: &str) -> Option<String> {
-        let real = self.real(path).canonicalize().ok()?;
-        if let Ok(path) = real.strip_prefix(&self.vendor) {
-            let path = path.to_str()?;
-            return Some(if path.is_empty() {
-                "vendor".into()
-            } else {
-                format!("vendor/{path}")
-            });
-        }
-        real.strip_prefix(&self.src)
-            .ok()?
-            .to_str()
-            .map(str::to_owned)
+        Some(self.find(path).ok()??.0)
     }
 
     /// The PHP files in a directory, also through links, as `symfony/finder`
@@ -806,51 +803,79 @@ impl Tree<'_> {
             ".hg",
         ];
         let mut files = Vec::new();
-        let mut open = vec![directory.to_owned()];
-        while let Some(path) = open.pop() {
+        // Whether the directory that a path is in has it as a regular file.
+        let mut open = vec![(directory.to_owned(), false)];
+        while let Some((path, regular)) = open.pop() {
             self.visited += 1;
             if self.visited > MAX_VISITED {
                 return Err(self
                     .context
                     .unsupported("the autoloader covers more than 2,000,000 files"));
             }
-            let real = self.real(&path);
-            if real.symlink_metadata()?.is_symlink() && self.canonical(&path).is_none() {
+            let directory = match regular {
+                true => None,
+                false => match self.find(&path)? {
+                    Some((_, Node::Directory(directory))) => Some(directory),
+                    Some((_, Node::File(_))) => None,
+                    None => continue,
+                },
+            };
+            let Some(directory) = directory else {
+                if is_php(&path) {
+                    files.push(path);
+                }
                 continue;
-            }
-            let meta = fs::metadata(&real)?;
-            if meta.is_file() && is_php(&path) {
-                files.push(path);
-                continue;
-            }
-            if !meta.is_dir() {
-                continue;
-            }
+            };
             let mut names = Vec::new();
-            for entry in fs::read_dir(&real)? {
-                let name = entry?.file_name();
-                let name = name.to_str().ok_or_else(|| {
+            for (name, regular) in list(&directory)? {
+                let name = String::from_utf8(name).map_err(|_| {
                     self.context
                         .unsupported(&format!("file name in {path:?} is not UTF-8"))
                 })?;
-                if !name.starts_with('.') && !VERSION_CONTROL.contains(&name) {
-                    names.push(name.to_owned());
+                if !name.starts_with('.') && !VERSION_CONTROL.contains(&name.as_str()) {
+                    names.push((name, regular));
                 }
             }
             if path.is_empty() && with_vendor {
-                names.push("vendor".into());
+                names.push(("vendor".into(), false));
             }
             names.sort_unstable();
-            open.extend(names.into_iter().rev().map(|name| {
+            open.extend(names.into_iter().rev().map(|(name, regular)| {
                 if path.is_empty() {
-                    name
+                    (name, regular)
                 } else {
-                    format!("{path}/{name}")
+                    (format!("{path}/{name}"), regular)
                 }
             }));
         }
         Ok(files)
     }
+}
+
+/// An open file or directory of a [Tree].
+enum Node {
+    File(File),
+    Directory(File),
+}
+
+/// The names in a directory, and whether each is a regular file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn list(directory: &File) -> io::Result<Vec<(Vec<u8>, bool)>> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if !matches!(name, b"." | b"..") {
+            let regular = entry.file_type() == rustix::fs::FileType::RegularFile;
+            names.push((name.to_vec(), regular));
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn list(_: &File) -> io::Result<Vec<(Vec<u8>, bool)>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Whether Composer looks for classes in a file.
@@ -1024,13 +1049,9 @@ impl Scan<'_, '_> {
         namespace: &str,
         psr_4: bool,
     ) -> Result<(), BuildError> {
-        if !self
-            .tree
-            .canonical(directory)
-            .is_some_and(|path| self.tree.real(&path).is_dir())
-        {
+        let Ok(Some((_, Node::Directory(_)))) = self.tree.find(directory) else {
             return Ok(());
-        }
+        };
         for file in self.tree.files(directory, false)? {
             let Some((real, classes)) = self.candidates(&file)? else {
                 continue;
@@ -1057,7 +1078,7 @@ impl Scan<'_, '_> {
     /// had it or it is excluded.
     fn candidates(&mut self, file: &str) -> Result<Option<(String, Names)>, BuildError> {
         let context = self.tree.context;
-        let Some(real) = self.tree.canonical(file) else {
+        let Some((real, Node::File(text))) = self.tree.find(file)? else {
             return Ok(None);
         };
         if self.scanned.contains(&real) {
@@ -1079,11 +1100,16 @@ impl Scan<'_, '_> {
         if let Some(classes) = self.parsed.get(&real) {
             return Ok(Some((real, classes.clone())));
         }
-        let path = self.tree.real(&real);
-        if fs::metadata(&path)?.len() > MAX_FILE {
-            return Err(context.unsupported(&format!("{file:?} exceeds 64 MiB")));
+        let too_large = || context.unsupported(&format!("{file:?} exceeds 64 MiB"));
+        if text.metadata()?.len() > MAX_FILE {
+            return Err(too_large());
         }
-        let classes = self.syntax.classes(&fs::read(&path)?);
+        let mut bytes = Vec::new();
+        text.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(too_large());
+        }
+        let classes = self.syntax.classes(&bytes);
         self.spend(classes.iter().map(Vec::len).sum())?;
         let classes: Names = classes.into();
         self.parsed.insert(real.clone(), classes.clone());
@@ -1155,6 +1181,70 @@ mod tests {
                 let found = complies(class.as_bytes(), namespace, name, false);
                 assert_eq!(found, expected, "{class} for {namespace:?}");
             }
+        }
+    }
+
+    /// Links between packages are followed, as `symfony/finder` does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn finds_no_files_outside() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |path: &str| dir.path().join(path);
+        for directory in ["src", "out/vendor/a/b/d", "out/vendor/a/c", "outside"] {
+            fs::create_dir_all(path(directory)).unwrap();
+        }
+        for file in [
+            "out/secret.php",
+            "out/vendor/a/b/d/in.php",
+            "out/vendor/a/c/other.php",
+            "outside/x.php",
+        ] {
+            fs::write(path(file), "<?php").unwrap();
+        }
+        let fifo = path("out/vendor/a/b/fifo.php");
+        let status = std::process::Command::new("mkfifo").arg(fifo).status();
+        assert!(status.unwrap().success());
+        for (link, target) in [
+            ("file.php", "d/in.php"),
+            ("dir", "d"),
+            ("package", "../c"),
+            ("gone.php", "nothing"),
+            ("absolute", "/etc"),
+            ("absolute.php", path("outside/x.php").to_str().unwrap()),
+            ("outside", "../../../../outside"),
+            ("secret.php", "../../../secret.php"),
+        ] {
+            symlink(target, path("out/vendor/a/b").join(link)).unwrap();
+        }
+        let context = Context {
+            drv: "a.drv",
+            hook: "hook",
+        };
+        let mut tree = Tree {
+            context: &context,
+            src: &Beneath::open(&path("src")).unwrap(),
+            out: &Beneath::open(&path("out")).unwrap(),
+            visited: 0,
+        };
+        let files = tree.files("vendor/a/b", false).unwrap();
+        // The FIFO is not opened, which would block.
+        assert_eq!(
+            files,
+            ["d/in.php", "dir/in.php", "file.php", "package/other.php"]
+                .map(|file| format!("vendor/a/b/{file}"))
+        );
+        for (file, real) in [
+            ("dir/in.php", Some("vendor/a/b/d/in.php")),
+            ("package/other.php", Some("vendor/a/c/other.php")),
+            ("absolute.php", None),
+            ("outside/x.php", None),
+            ("secret.php", None),
+            ("fifo.php", None),
+        ] {
+            let found = tree.canonical(&format!("vendor/a/b/{file}"));
+            assert_eq!(found.as_deref(), real, "{file}");
         }
     }
 
