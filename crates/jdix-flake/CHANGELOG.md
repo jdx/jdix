@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.1.0...jdix-flake-v1.2.0) - 2026-12-23
+
+### Added
+
+- *(nix-build)* realize fetchPnpmDeps natively ([#755](https://github.com/jdx/jdix/pull/755))
+- *(nix)* apply inputs.self options only to Git trees ([#806](https://github.com/jdx/jdix/pull/806))
+- *(nix)* substitute locked nixpkgs store paths from a binary cache ([#766](https://github.com/jdx/jdix/pull/766))
+- *(store)* opportunistic automatic GC for unreferenced jdix-store objects ([#710](https://github.com/jdx/jdix/pull/710))
+
+### Fixed
+
+- *(http)* retry temporary download errors ([#868](https://github.com/jdx/jdix/pull/868))
+- *(nix-build)* follow a redirected git repository for the POSTs ([#795](https://github.com/jdx/jdix/pull/795))
+- *(store)* accept lowercase hex NarHash in narinfo files ([#735](https://github.com/jdx/jdix/pull/735))
+- *(deps)* update gix to 0.91 to pick up the .git protection fix ([#718](https://github.com/jdx/jdix/pull/718))
+
 ## [1.1.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.0.0...jdix-flake-v1.1.0) - 2026-12-20
 
 ### Added

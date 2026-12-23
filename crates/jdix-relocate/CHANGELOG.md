@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.1.0...jdix-relocate-v1.2.0) - 2026-12-23
+
+### Added
+
+- *(relocate)* relocate source names in OCaml frame tables ([#896](https://github.com/jdx/jdix/pull/896))
+- *(relocate)* read compiled files of OCaml with flambda ([#891](https://github.com/jdx/jdix/pull/891))
+- *(relocate)* relocate ELF object files outside archives ([#879](https://github.com/jdx/jdix/pull/879))
+- *(relocate)* relocate named character arrays in static archives ([#870](https://github.com/jdx/jdix/pull/870))
+- *(relocate)* accept i386 objects and DMD's strings in static archives ([#869](https://github.com/jdx/jdix/pull/869))
+- *(relocate)* relocate lists of NUL-ended strings ([#867](https://github.com/jdx/jdix/pull/867))
+- *(relocate)* support escripts and Python zipapps ([#863](https://github.com/jdx/jdix/pull/863))
+- *(relocate)* relocate strings in native OCaml archives ([#832](https://github.com/jdx/jdix/pull/832))
+- *(relocate)* support PHP phar archives ([#786](https://github.com/jdx/jdix/pull/786))
+- *(relocate)* relocate OCaml programs that name their runtime in a section ([#862](https://github.com/jdx/jdix/pull/862))
+- *(relocate)* relocate store paths in compiled Erlang modules ([#854](https://github.com/jdx/jdix/pull/854))
+- *(relocate)* support 32-bit x86 ELF files ([#839](https://github.com/jdx/jdix/pull/839))
+- *(relocate)* support compiled OCaml files ([#822](https://github.com/jdx/jdix/pull/822))
+- *(relocate)* stream files over 512 MiB into a prefix ([#743](https://github.com/jdx/jdix/pull/743))
+- *(relocate)* support Python 3.10 bytecode ([#785](https://github.com/jdx/jdix/pull/785))
+- *(relocate)* raise per-file input limit to 512 MiB ([#730](https://github.com/jdx/jdix/pull/730))
+- *(relocate)* support GHC extended interface (.hie) files ([#729](https://github.com/jdx/jdix/pull/729))
+- *(relocate)* support GHC binary package databases (package.cache) ([#723](https://github.com/jdx/jdix/pull/723))
+
+### Fixed
+
+- *(relocate)* read an ELF string table that spans two segments ([#864](https://github.com/jdx/jdix/pull/864))
+- *(relocate)* rewrite store paths split into 16-byte constants ([#858](https://github.com/jdx/jdix/pull/858))
+- *(relocate)* follow CPython caches linked one by one ([#758](https://github.com/jdx/jdix/pull/758))
+- *(relocate)* rename the store directory where scripts name it alone ([#779](https://github.com/jdx/jdix/pull/779))
+- *(relocate)* accept archives of Mach-O objects merged with ld -r ([#759](https://github.com/jdx/jdix/pull/759))
+
+### Other
+
+- *(nix-build)* expect a reference from an input's hash under another name ([#856](https://github.com/jdx/jdix/pull/856))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-relocate-v0.0.4...jdix-relocate-v1.0.0) - 2026-12-20
 
 ### Added
