@@ -36,12 +36,13 @@ fn shell_word(text: &str) -> String {
     {
         text.to_owned()
     } else if text.contains(|c: char| c.is_control() || reorders(c)) {
-        // Print no terminal controls, in a form the shell reads back.
-        let mut word = String::from("$'");
+        // Print no terminal controls, in a form that Bash, zsh and fish all
+        // read back.
+        let mut word = String::from("\"$(printf '");
         for c in text.chars() {
             match c {
-                '\'' | '\\' => word.extend(['\\', c]),
-                c if c.is_control() || reorders(c) => {
+                '%' => word += "%%",
+                c if matches!(c, '\'' | '\\' | '!') || c.is_control() || reorders(c) => {
                     for byte in c.encode_utf8(&mut [0; 4]).bytes() {
                         word += &format!("\\{byte:03o}");
                     }
@@ -49,7 +50,11 @@ fn shell_word(text: &str) -> String {
                 c => word.push(c),
             }
         }
-        word + "'"
+        // `$(..)` drops a newline at the end. Only paths have one.
+        if text.ends_with('\n') {
+            word.push('/');
+        }
+        word + "')\""
     } else {
         devenv::quote(text)
     }
@@ -281,7 +286,13 @@ pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
 }
 
 fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<Vec<String>> {
-    let root = captured.origin.as_ref().map(|origin| origin.root.clone());
+    // Where `jdix trust` records grants. A `path:` flake inside a Git
+    // worktree has its own directory as root.
+    let root = captured
+        .origin
+        .as_ref()
+        .map(|origin| source::project_root(&origin.root))
+        .transpose()?;
     let grants = store
         .zip(root.as_deref())
         .map(|(store, root)| store.load(root).map_err(fail))
@@ -704,15 +715,22 @@ mod tests {
 
     #[test]
     fn suggested_commands_print_no_terminal_controls() {
-        let path = "/src/it's\u{1b}[2J\\1\r\u{202e}é";
+        let path = "/src/it's\u{1b}[2J\\1!%d\n2\r\u{202e}é";
         let word = shell_word(path);
-        assert_eq!(word, r"$'/src/it\'s\033[2J\\1\015\342\200\256é'");
+        assert_eq!(
+            word,
+            r#""$(printf '/src/it\047s\033[2J\1341\041%%d\0122\015\342\200\256é')""#
+        );
+        assert_eq!(shell_word("/src/a\n"), r#""$(printf '/src/a\012/')""#);
         #[cfg(target_os = "linux")]
-        if let Ok(output) = std::process::Command::new("bash")
-            .args(["-c", &format!("printf %s {word}")])
-            .output()
-        {
-            assert_eq!(output.stdout, path.as_bytes());
+        for shell in ["bash", "zsh", "fish"] {
+            // Not every machine has all of them.
+            if let Ok(output) = std::process::Command::new(shell)
+                .args(["-c", &format!("printf %s {word}")])
+                .output()
+            {
+                assert_eq!(output.stdout, path.as_bytes(), "{shell}");
+            }
         }
     }
 

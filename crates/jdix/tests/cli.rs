@@ -2868,6 +2868,42 @@ fn an_env_grant_lets_one_variable_through() {
     assert_eq!(warnings, left_out(&fx, &CODE_BEARING, true));
 }
 
+/// `jdix trust` records grants at the Git root, also for a `path:` flake
+/// below it, so that is where they are looked up.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, None);
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&fx.base)
+        .output()
+        .unwrap();
+    assert_success(&init);
+    let env = || {
+        let out = fx.jdix().args(["env", &fx.flake_url()]).output().unwrap();
+        assert_success(&out);
+        (stdout(&out), stderr(&out))
+    };
+    let (text, warnings) = env();
+    assert!(!text.contains("PYTHONPATH"), "{text}");
+    let printed = warnings
+        .lines()
+        .find_map(|line| {
+            line.contains(" PYTHONPATH ")
+                .then(|| line.split_once("allow it with: ").unwrap().1)
+        })
+        .unwrap();
+    for command in printed.split(" && ") {
+        let args = command.strip_prefix("jdix ").unwrap().split(' ');
+        assert_success(&fx.jdix().args(args).output().unwrap());
+    }
+    let (text, warnings) = env();
+    assert!(text.contains("PYTHONPATH='/s/python'"), "{text}");
+    assert!(!warnings.contains("PYTHONPATH"), "{warnings}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_approved_hook_brings_in_variables_that_carry_code() {
