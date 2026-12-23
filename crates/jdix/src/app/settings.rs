@@ -652,6 +652,7 @@ fn resolve_native_with_excluded(
         max_free: settings.max_free,
         strict_trust,
         strict_trust_unknown,
+        own_settings: true,
         ..Config::default()
     };
 

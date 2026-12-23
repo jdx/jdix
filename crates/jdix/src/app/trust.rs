@@ -31,8 +31,75 @@ pub(super) fn store() -> Result<TrustStore> {
     })
 }
 
+/// The store, or None if there is no place for one, as in a container without a
+/// home directory. If the user named one that can't be used, this fails, as an
+/// ignore could be there.
+pub(super) fn store_if_any() -> Result<Option<TrustStore>> {
+    let err = match store() {
+        Ok(store) => return Ok(Some(store)),
+        Err(err) => err,
+    };
+    let set = |name: &&str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let places = ["JDIX_TRUST_DIR", "HOME", "XDG_STATE_HOME"];
+    match places.iter().find(|name| set(name)) {
+        None => Ok(None),
+        Some(name) => Err(Error::msg(format!(
+            "{name} is set, but names no place for trust records, so nobody can tell what you ignore: {err}"
+        ))),
+    }
+}
+
 pub(super) fn fail(err: trust::Error) -> Error {
-    Error::msg(redact_text(&err.to_string()))
+    let text = redact_text(&err.to_string());
+    let (trust::Error::Io { path, .. } | trust::Error::Insecure { path, .. }) = &err else {
+        return Error::msg(text);
+    };
+    // Say where a place that can't be used comes from.
+    match std::env::var_os("JDIX_TRUST_DIR") {
+        Some(dir) if !dir.is_empty() && Path::new(&dir) == path => {
+            Error::msg(format!("JDIX_TRUST_DIR: {text}"))
+        }
+        _ => Error::msg(text),
+    }
+}
+
+/// [fail] for the record of `root`, with how to replace one that can't be read.
+fn fail_for(root: &Path, err: trust::Error) -> Error {
+    if !err.is_unreadable_record() {
+        return fail(err);
+    }
+    // A plain yes doesn't replace what a newer version wrote.
+    let newer = matches!(err, trust::Error::UnknownFormat { .. });
+    Error::msg(format!(
+        "{}. {}",
+        redact_text(&err.to_string()),
+        replace_record(root, newer)
+    ))
+}
+
+/// How to replace a record that can't be read. With strict trust, or with `no`,
+/// this trusts nothing.
+fn replace_record(root: &Path, no: bool) -> String {
+    let (what, args) = match no || strict::is_on() {
+        true => (
+            "To replace that record without trusting any code",
+            "--untrust ",
+        ),
+        false => (
+            "If you trust its code, run this, which replaces that record",
+            "",
+        ),
+    };
+    let what = if args.is_empty() {
+        what.to_owned()
+    } else {
+        format!("{what}, run")
+    };
+    format!(
+        "Nobody can tell whether you ignore {}. {what}:\n  {}",
+        shown(root),
+        Named::root(root).trust(args)
+    )
 }
 
 /// A no that counts for a source.
@@ -40,6 +107,24 @@ pub(super) struct No {
     /// The project that has it: the source, or the Git repository around it.
     pub(super) root: PathBuf,
     declined: bool,
+    /// The file that says so, if it is damaged or from a newer version. It may
+    /// have been an ignore, so only an explicit yes ends it.
+    unclear: Option<PathBuf>,
+}
+
+impl No {
+    /// Why nothing may be asked or trusted, if the user chose that or may have.
+    fn lasting(&self) -> Option<String> {
+        if self.declined {
+            return Some(ignored(&self.root));
+        }
+        let file = self.unclear.as_ref()?;
+        Some(format!(
+            "the trust record {} can't be understood. {}",
+            shown(file),
+            replace_record(&self.root, false)
+        ))
+    }
 }
 
 /// What the store says about a source.
@@ -63,7 +148,7 @@ pub(super) fn standing(store: &TrustStore, source: &Path) -> Result<Standing> {
 /// every grant of both.
 pub(super) fn standing_of(store: &TrustStore, source: &Path, project: PathBuf) -> Result<Standing> {
     let mut nos = refusals(store, source)?;
-    let grants = store.load(&project).map_err(fail);
+    let grants = store.load(&project).map_err(|err| fail_for(&project, err));
     if nos.is_empty() {
         // Another process may have recorded one, and grants beside it.
         nos = refusals(store, source)?;
@@ -105,17 +190,23 @@ fn read_nos(store: &TrustStore, source: &Path) -> Result<Nos> {
     let mut nos = Vec::new();
     let mut failed = Vec::new();
     for root in roots(source)? {
-        let declined = match store.answer(&root) {
+        let found = match store.answered(&root) {
             Err(err) => {
-                failed.push((root, fail(err)));
+                let err = fail_for(&root, err);
+                failed.push((root, err));
                 continue;
             }
-            Ok(None | Some(Answer::Trusted | Answer::ContentsOnly)) => continue,
-            Ok(Some(Answer::Declined)) => true,
-            // Any answer that is new here is no yes.
-            Ok(Some(_)) => false,
+            Ok(None) => continue,
+            Ok(Some(found)) => found,
         };
-        nos.push(No { root, declined });
+        // Any answer that is new here is no yes.
+        if !matches!(found.answer(), Answer::Trusted | Answer::ContentsOnly) {
+            nos.push(No {
+                declined: found.answer() == Answer::Declined,
+                unclear: found.not_understood().map(Path::to_owned),
+                root,
+            });
+        }
     }
     Ok(Nos { nos, failed })
 }
@@ -130,12 +221,20 @@ fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
     }
 }
 
+/// [No::lasting] of the first that has it. What the user chose for certain comes
+/// before what they may have.
+fn lasting(nos: &[No]) -> Option<String> {
+    let declined = nos.iter().find(|no| no.declined);
+    declined
+        .or_else(|| nos.iter().find(|no| no.unclear.is_some()))?
+        .lasting()
+}
+
 /// None without a no for the source at `source`. Else why nothing may be asked,
-/// if the user chose that.
+/// if the user chose that or may have.
 pub(super) fn ignored_or_not(store: &TrustStore, source: &Path) -> Result<Option<Option<String>>> {
     let nos = refusals(store, source)?;
-    let declined = nos.iter().find(|no| no.declined);
-    Ok((!nos.is_empty()).then(|| declined.map(|no| ignored(&no.root))))
+    Ok((!nos.is_empty()).then(|| lasting(&nos)))
 }
 
 /// Fail if the user ignores the source at `source` or the Git repository around
@@ -144,35 +243,31 @@ pub(super) fn ignored_or_not(store: &TrustStore, source: &Path) -> Result<Option
 ///
 /// If a record can't be read, because it is damaged or the store is another
 /// account's, as under `sudo`, this goes on, unless there is or could be an
-/// ignore. If the user named a place for records that can't be used, one could be
+/// ignore. With `warns`, it says so once. If the user named a place for records that can't be used, one could be
 /// there. Without any place, as in a container without a home directory, there is
 /// none.
-pub(super) fn not_ignored(source: &Path) -> Result<()> {
-    let store = match store() {
-        Ok(store) => store,
-        Err(err) => {
-            let set = |name: &&str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-            let places = ["JDIX_TRUST_DIR", "HOME", "XDG_STATE_HOME"];
-            return match places.iter().find(|name| set(name)) {
-                None => Ok(()),
-                Some(name) => Err(Error::msg(format!(
-                    "{name} is set, but names no place for trust records, so nobody can tell whether you ignore {}: {err}",
-                    shown(source)
-                ))),
-            };
-        }
-    };
-    not_ignored_in(&store, source)
+pub(super) fn not_ignored(source: &Path, warns: bool) -> Result<()> {
+    match store_if_any()? {
+        Some(store) => not_ignored_by(&store, source, warns),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn not_ignored_in(store: &TrustStore, source: &Path) -> Result<()> {
+    not_ignored_by(store, source, true)
+}
+
+fn not_ignored_by(store: &TrustStore, source: &Path, warns: bool) -> Result<()> {
     let Nos { nos, failed } = read_nos(store, source)?;
-    let mut declined: Vec<PathBuf> = nos
-        .into_iter()
-        .filter(|no| no.declined)
-        .map(|no| no.root)
-        .collect();
     let (mut unknown, mut denied) = (None, None);
+    let mut declined = Vec::new();
+    for no in nos {
+        if no.declined {
+            declined.push(no.root);
+        } else if let Some(why) = no.lasting() {
+            denied = Some(why);
+        }
+    }
     for (root, err) in failed {
         match store.refusal(&root) {
             Ok(Some(Answer::Declined)) => declined.push(root),
@@ -181,9 +276,9 @@ pub(super) fn not_ignored_in(store: &TrustStore, source: &Path) -> Result<()> {
             Err(trust::Error::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::PermissionDenied =>
             {
-                denied = Some((root, err));
+                denied = Some(err.to_string());
             }
-            Err(err) => unknown = Some(fail(err)),
+            Err(err) => unknown = Some(fail_for(&root, err)),
         }
     }
     if let Some(root) = declined.first() {
@@ -193,13 +288,10 @@ pub(super) fn not_ignored_in(store: &TrustStore, source: &Path) -> Result<()> {
         return Err(err);
     }
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Some((root, err)) = denied
+    if let Some(why) = denied.filter(|_| warns)
         && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        super::warn(&format!(
-            "nobody can tell whether {} is ignored: {err}",
-            shown(&root)
-        ));
+        super::warn(&why);
     }
     Ok(())
 }
@@ -257,6 +349,11 @@ impl Standing {
     pub(super) fn ignored(&self) -> Option<String> {
         let no = self.nos.iter().find(|no| no.declined)?;
         Some(ignored(&no.root))
+    }
+
+    /// The same, if the user may have chosen that.
+    pub(super) fn lasting(&self) -> Option<String> {
+        lasting(&self.nos)
     }
 }
 
@@ -512,6 +609,14 @@ pub fn allow_command(root: &Path, dir: &Path, grant: &Grant) -> Result<String> {
     Ok(allow_command_for(&Named::path(dir), grant, &first))
 }
 
+/// The same for the caches and keys of the flake in `flake` of the source `root`.
+pub fn allow_flake_command(root: &Path, flake: &str, caches: NixConfig) -> Result<String> {
+    let named = Named::flake(root, flake, false);
+    let first = standing(&store()?, root)?.first(&named);
+    let grant = Grant::NixConfig(caches);
+    Ok(allow_command_for(&named, &grant, &first))
+}
+
 fn allow_command_for(named: &Named, grant: &Grant, first: &[Named]) -> String {
     let allow = format!("--allow {} ", shell_word(&grant.to_string()));
     let base = base_args();
@@ -759,6 +864,62 @@ pub fn flake_caches(settings: &BTreeMap<String, String>) -> Result<Option<NixCon
     )
 }
 
+/// The caches and keys of `requested` that are not among those of the user, or
+/// None when all are.
+pub fn not_in(
+    requested: &NixConfig,
+    substituters: &[String],
+    keys: &[String],
+) -> Result<Option<NixConfig>> {
+    let trimmed = |url: &str| url.trim_end_matches('/').to_owned();
+    let have: Vec<String> = substituters.iter().map(|url| trimmed(url)).collect();
+    let mut urls = requested.substituters().to_vec();
+    urls.retain(|url| !have.contains(&trimmed(url)));
+    let mut others = requested.trusted_public_keys().to_vec();
+    others.retain(|key| !keys.contains(key));
+    requested_caches(urls, others)
+}
+
+/// For a warning about caches and keys that are left out: the variables, which
+/// no project can set, that allow the `missing` ones without a grant.
+pub fn variables(missing: &NixConfig) -> Result<String> {
+    let (Some(missing), _) = certain(missing)? else {
+        return Ok(String::new());
+    };
+    let mut lines = String::new();
+    let mut hidden = false;
+    for (name, values) in [
+        ("JDIX_EXTRA_SUBSTITUTERS", missing.substituters()),
+        (
+            "JDIX_EXTRA_TRUSTED_PUBLIC_KEYS",
+            missing.trusted_public_keys(),
+        ),
+    ] {
+        // The variables are lists with commas.
+        if values.iter().any(|value| value.contains(',')) {
+            return Ok(String::new());
+        }
+        let mut shown = Vec::new();
+        for value in values {
+            let public = match name {
+                "JDIX_EXTRA_SUBSTITUTERS" => url_to_approve(value)?,
+                _ => value.clone(),
+            };
+            hidden |= public != *value;
+            shown.push(public);
+        }
+        if !shown.is_empty() {
+            lines += &format!("\n  {name}={}", shell_word(&shown.join(",")));
+        }
+    }
+    if hidden {
+        lines += "\n  (*** is a part that is not shown, since it can be a password)";
+    }
+    Ok(format!(
+        "\nTo allow them for every project instead, such as in CI, add them to these variables:{lines}"
+    ))
+}
+
 /// The part of `requested` that a question can name: without the caches whose
 /// host is not certain, or None when nothing is left. The errors name those, without
 /// secrets but with any control characters.
@@ -851,7 +1012,7 @@ fn caches_allowed_in(
     if granted.is_some() {
         return Ok(granted.cloned());
     }
-    let ask = ask.filter(|_| standing.ignored().is_none());
+    let ask = ask.filter(|_| standing.lasting().is_none());
     let (Some(certain), Some(ask)) = (certain, ask) else {
         if let Some(foreign) = foreign_in(root, dir) {
             super::warn(&format!(
@@ -1383,13 +1544,9 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     if !cmd.allow.is_empty() {
         repository_refuses(&store, &root)?;
-        let grants = |arg: &String| ["hook", "env:"].iter().any(|kind| arg.starts_with(kind));
-        let needless = |arg: &String| go_proxy::needless(arg, &go_proxy::user_settings);
-        if cmd.allow.iter().any(needless) {
-            println!("{}", go_proxy::NEEDLESS);
-        }
-        if ctx.config.strict_trust && cmd.allow.iter().any(grants) {
-            println!("strict trust is on, so hook and env: grants do not count");
+        let needless = |arg: &str| go_proxy::needless(arg, &go_proxy::user_settings);
+        if let Some(text) = deprecated(&cmd.allow, ctx.config.strict_trust, &needless) {
+            ctx.warn(&text);
         }
     }
     if show {
@@ -1402,6 +1559,27 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One warning about the grants of `--allow` that a yes to the project, or
+/// nothing at all, replaces. Those for caches, for private Go modules and for
+/// `project` alone have no replacement.
+fn deprecated(allow: &[String], strict: bool, needless: &dyn Fn(&str) -> bool) -> Option<String> {
+    let mut text = Vec::new();
+    // The `project` grant has none of these prefixes.
+    if allow
+        .iter()
+        .any(|arg| ["hook", "env:"].iter().any(|kind| arg.starts_with(kind)))
+    {
+        text.push("'--allow' is deprecated for hooks and variables: 'jdix trust' covers them now");
+        if strict {
+            text.push("strict trust is on, so hook and env: grants do not count");
+        }
+    }
+    if allow.iter().any(|arg| needless(arg)) {
+        text.push(go_proxy::NEEDLESS);
+    }
+    (!text.is_empty()).then(|| text.join(". "))
 }
 
 /// Say what else plain `jdix trust` can do when strict trust is on and there is
@@ -1763,6 +1941,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_what_was_replaced_is_deprecated() {
+        let warning = |allow: &[&str], strict| {
+            let allow: Vec<_> = allow.iter().map(|arg| arg.to_string()).collect();
+            deprecated(&allow, strict, &|arg| arg == "go-proxy")
+        };
+        for kept in [
+            &["project"][..],
+            &["nix-config"],
+            &["nix-config=sha256:0"],
+            &["go-proxy:module=private.example/x"],
+            &["project", "nix-config"],
+            &[],
+        ] {
+            assert_eq!(warning(kept, false), None, "{kept:?}");
+            assert_eq!(warning(kept, true), None, "{kept:?}");
+        }
+        for old in ["hook", "hook:.#x=sha256:0", "env:PYTHONPATH"] {
+            let text = warning(&["project", old], false).unwrap();
+            assert!(text.contains("'jdix trust' covers them now"), "{text}");
+            assert!(!text.contains("do not count"), "{text}");
+            let text = warning(&[old], true).unwrap();
+            assert!(text.contains("do not count"), "{text}");
+        }
+        assert_eq!(warning(&["go-proxy"], false).unwrap(), go_proxy::NEEDLESS);
+        // Together it is still one warning, on one line.
+        let all = warning(&["hook", "env:A", "env:B", "go-proxy"], true).unwrap();
+        assert_eq!(all.matches("deprecated").count(), 1, "{all}");
+        assert!(all.ends_with(go_proxy::NEEDLESS) && !all.contains('\n'));
+    }
+
+    #[test]
+    fn caches_that_the_user_has_are_not_missing() {
+        let set = |urls: &[&str], keys: &[&str]| {
+            NixConfig::new(urls.iter().copied(), keys.iter().copied()).unwrap()
+        };
+        let have = |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
+        let asks = set(
+            &["https://a.example/", "https://b.example"],
+            &["a:1", "b:1"],
+        );
+        let missing =
+            |urls: &[&str], keys: &[&str]| not_in(&asks, &have(urls), &have(keys)).unwrap();
+        let urls = ["https://a.example", "https://b.example/"];
+        assert_eq!(missing(&urls, &["b:1", "a:1", "c:1"]), None);
+        // A key or a cache alone is enough to ask.
+        assert_eq!(missing(&urls, &["a:1"]), Some(set(&[], &["b:1"])));
+        assert_eq!(
+            missing(&["https://a.example"], &["a:1", "b:1"]),
+            Some(set(&["https://b.example"], &[]))
+        );
+        assert_eq!(missing(&[], &[]), Some(asks.clone()));
+        // Neither a part of a name nor another path is the same.
+        assert!(
+            missing(
+                &["https://a.example/x", "https://b.example"],
+                &["a:1", "b:1"]
+            )
+            .is_some()
+        );
+
+        let text = variables(&asks).unwrap();
+        assert!(
+            text.ends_with(
+                "variables:\n  JDIX_EXTRA_SUBSTITUTERS=https://a.example/,https://b.example\n  JDIX_EXTRA_TRUSTED_PUBLIC_KEYS=a:1,b:1"
+            ),
+            "{text}"
+        );
+        // No secret, and nothing that a shell would run.
+        let text = variables(&set(&["https://me:hunter2@a.example/$(id)"], &[])).unwrap();
+        assert!(!text.contains("hunter2") && text.contains("(***"), "{text}");
+        assert!(text.contains("'https://***@a.example/$(id)'"), "{text}");
+        assert!(!text.contains("PUBLIC_KEYS"), "{text}");
+        // The variable can't hold a comma.
+        assert_eq!(
+            variables(&set(&["https://a.example/x,y"], &[])).unwrap(),
+            ""
+        );
+    }
+
     /// A store and a project directory, both canonical.
     fn project() -> (tempfile::TempDir, TrustStore, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -1840,6 +2098,13 @@ mod tests {
                 assert_eq!(store.answer(&root).unwrap(), Some(Answer::Declined));
                 continue;
             }
+            // Nor one whose record is damaged, as it could have been one.
+            let id = trust::project_id(&root).unwrap();
+            let file = store.dir().join(format!("v1/refusals/{id}.json"));
+            let good = std::fs::read(&file).unwrap();
+            std::fs::write(&file, "{").unwrap();
+            assert_eq!(ask(true), (false, false));
+            std::fs::write(&file, good).unwrap();
             // A yes to a question starts anew with only that grant.
             assert_eq!(ask(true), (true, true));
             assert_eq!(store.answer(&root).unwrap(), None);

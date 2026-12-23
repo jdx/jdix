@@ -16,7 +16,7 @@ use super::store::{
 };
 use super::{Entry, Error, Grant, ProjectGrants, Result, TrustStore, json, project_id};
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The largest refusal file read or written.
@@ -62,6 +62,7 @@ pub struct Answered {
     answer: Answer,
     granted: Option<String>,
     via: Option<String>,
+    not_understood: Option<PathBuf>,
 }
 
 impl Answered {
@@ -85,12 +86,32 @@ impl Answered {
         self.granted.as_deref()
     }
 
-    /// The no that a record which can't be understood stands for.
+    /// The file with the record, if this version can't understand it: it is
+    /// damaged, or a newer version wrote it. The answer is [Answer::Revoked]
+    /// then, but it may have been [Answer::Declined]. So nothing but an explicit
+    /// yes may trust the project: no typed command, no CI and no question.
+    ///
+    /// A record that can't even be opened is an error instead; see
+    /// [Error::is_unreadable_record].
+    pub fn not_understood(&self) -> Option<&Path> {
+        self.not_understood.as_deref()
+    }
+
+    /// The no for a yes that isn't one any more.
     fn unclear() -> Self {
         Self {
             answer: Answer::Revoked,
             granted: None,
             via: None,
+            not_understood: None,
+        }
+    }
+
+    /// The no that a record which can't be understood stands for.
+    fn from_damaged(file: PathBuf) -> Self {
+        Self {
+            not_understood: Some(file),
+            ..Self::unclear()
         }
     }
 
@@ -99,6 +120,7 @@ impl Answered {
             answer,
             granted: entry.granted().map(str::to_owned),
             via: entry.via().map(str::to_owned),
+            not_understood: None,
         }
     }
 }
@@ -138,7 +160,8 @@ impl TrustStore {
             Yes::Nothing => None,
             Yes::Trusted(entry) => Some(Answered::from_entry(Answer::Trusted, entry)),
             Yes::ContentsOnly(entry) => Some(Answered::from_entry(Answer::ContentsOnly, entry)),
-            Yes::Broken => Some(Answered::unclear()),
+            Yes::Broken if project.is_understood() => Some(Answered::unclear()),
+            Yes::Broken => Some(Answered::from_damaged(self.project_file(root)?)),
         })
     }
 
@@ -303,7 +326,7 @@ impl TrustStore {
         let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
         let bytes = sys::read_unowned(self, &name, MAX_REFUSAL)?;
-        Ok(bytes.map(|bytes| refusal_or_unclear(&root, &bytes).answer))
+        Ok(bytes.map(|bytes| parse_refusal(&root, &bytes).map_or(Answer::Revoked, |no| no.answer)))
     }
 
     /// Record a yes to exact contents: `flake` is its directory relative to
@@ -377,7 +400,12 @@ impl TrustStore {
     fn read_refusal(&self, root: &Path) -> Result<Option<Answered>> {
         let name = file_name(&project_id(root)?);
         let bytes = sys::read(self, REFUSALS, &name)?;
-        Ok(bytes.map(|bytes| refusal_or_unclear(root, &bytes)))
+        // Any file in the refusal's place is a no.
+        Ok(bytes.map(|bytes| {
+            parse_refusal(root, &bytes).unwrap_or_else(|| {
+                Answered::from_damaged(self.dir().join("v1").join(REFUSALS).join(name))
+            })
+        }))
     }
 
     /// `record` changes the project's grants, and returns false when the yes
@@ -448,6 +476,26 @@ impl TrustStore {
         }
         // As in [Self::allow_anew_in].
         Ok(read_project(locked, name, root)?.is_some_and(|mut project| project.clear_broken()))
+    }
+
+    /// Let an explicit yes start anew where the record can't be read. The yes
+    /// itself ends a refusal, whatever is in it. A project file is replaced by a
+    /// no first, so that nothing in it can count.
+    pub(super) fn replace_damaged_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        via: &str,
+    ) -> Result<()> {
+        check_via(via)?;
+        if let Some(refusals) = locked.refusals(self, false)?
+            && sys::exists(&refusals, name)?
+        {
+            return Ok(());
+        }
+        self.record_no_in(locked, name, root, Answer::Revoked, via)?;
+        Ok(())
     }
 
     fn record_yes_in(
@@ -637,11 +685,6 @@ fn refusal_bytes(root: &Path, answer: &str, via: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Any file in the refusal's place is a no.
-fn refusal_or_unclear(root: &Path, bytes: &[u8]) -> Answered {
-    parse_refusal(root, bytes).unwrap_or_else(Answered::unclear)
-}
-
 /// The refusal in `bytes`, or `None` for anything but one that this version
 /// understands completely.
 fn parse_refusal(root: &Path, bytes: &[u8]) -> Option<Answered> {
@@ -664,6 +707,7 @@ fn parse_refusal(root: &Path, bytes: &[u8]) -> Option<Answered> {
         answer,
         granted: Some(text("granted")?.to_owned()),
         via: Some(text("via")?.to_owned()),
+        not_understood: None,
     })
 }
 

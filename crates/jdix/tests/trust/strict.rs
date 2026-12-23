@@ -1283,6 +1283,17 @@ fn every_message_with_a_trust_command_is_tested() {
         ("trust.rs", "refused", OFF),
         (
             "trust.rs",
+            "replace_record",
+            "a_damaged_record_is_never_a_yes",
+        ),
+        (
+            "trust.rs",
+            "allow_flake_command",
+            "a_message_about_caches_allows_no_code",
+        ),
+        ("trust.rs", "deprecated", OFF),
+        (
+            "trust.rs",
             "repository_refuses",
             "a_message_about_a_repository_allows_no_code",
         ),

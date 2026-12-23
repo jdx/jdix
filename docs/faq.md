@@ -27,7 +27,7 @@ Yes. When FileVault is enabled, `jdix store setup` automatically creates an encr
 
 ## Can I use Cachix, Attic, or a private binary cache?
 
-Yes. Configure `extra_substituters` and `extra_trusted_public_keys` in `~/.config/jdix/config.toml` (or standard `nix.conf`), or approve a flake's `nixConfig` via `jdix trust --allow nix-config`. Every `.narinfo` signature and NAR digest is verified before extraction.
+Yes. Configure `extra_substituters` and `extra_trusted_public_keys` in `~/.config/jdix/config.toml` (or standard `nix.conf`), or allow what a flake's `nixConfig` asks for with the command that the warning prints. In CI, set `JDIX_EXTRA_SUBSTITUTERS` and `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS`. Every `.narinfo` signature and NAR digest is verified before extraction.
 
 ## Why does Linux local building need Bubblewrap?
 

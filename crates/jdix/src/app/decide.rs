@@ -66,7 +66,10 @@ impl<'a> Source<'a> {
 
     /// Why nothing may trust this unasked: it isn't the user's own, or nobody can
     /// tell. `around` is the project that would be trusted.
-    fn foreign(&self, around: &Path) -> Option<String> {
+    ///
+    /// Only with `whole` this looks at every file, which takes a while in a large
+    /// project. Without it, None allows nothing: it is for messages alone.
+    fn foreign(&self, around: &Path, whole: bool) -> Option<String> {
         let unknown = |what: &dyn std::fmt::Display| {
             Some(format!(
                 "nobody can tell whose {} is ({what})",
@@ -84,6 +87,8 @@ impl<'a> Source<'a> {
         // A yes is for all of the repository, not only this part of it.
         if around != self.root {
             files.extend(trust::own_files(around, around));
+        }
+        if around != self.root && whole {
             match super::flake::git_files(around) {
                 Ok(tracked) => files.extend(tracked),
                 Err(err) => return unknown(&err),
@@ -93,7 +98,7 @@ impl<'a> Source<'a> {
             Ok(git) => files.extend(git),
             Err(err) => return unknown(&err),
         }
-        if let Some(flake) = self.files {
+        if let Some(flake) = self.files.filter(|_| whole) {
             match flake.source() {
                 Ok(source) => files.extend(source.entries().map(|(path, _)| {
                     use std::os::unix::ffi::OsStrExt;
@@ -179,6 +184,8 @@ enum Verdict {
     Record(&'static str),
     /// The user chose that, with the text that says so.
     Ignored(String),
+    /// The user may have chosen that, with the text that says so.
+    Unclear(String),
     /// Not the user's own, and why.
     Foreign(String),
     Untrusted,
@@ -186,7 +193,14 @@ enum Verdict {
 
 /// Decide without strict trust, and say what stands. The answer of a Git
 /// repository around a `path:` source counts as well as the source's own.
-fn decide(store: &TrustStore, source: &Source<'_>, who: Who) -> Result<(Verdict, Standing)> {
+/// `asks` tells whether a person is asked next, who should know all about whose
+/// project it is.
+fn decide(
+    store: &TrustStore,
+    source: &Source<'_>,
+    who: Who,
+    asks: bool,
+) -> Result<(Verdict, Standing)> {
     let around = trust::env_project(source.root)?;
     let standing = trust::standing_of(store, source.root, around.clone())?;
     let mut trusted = false;
@@ -197,13 +211,18 @@ fn decide(store: &TrustStore, source: &Source<'_>, who: Who) -> Result<(Verdict,
             trusted |= store.answer(root).map_err(fail)? == Some(Answer::Trusted);
         }
     }
+    // Without anything below that could say yes, it only changes a message, which
+    // isn't worth a look at every file each time that somebody enters it.
+    let whole = who.ci || who.typed.is_some() || asks;
     // The only place that says which no is a lasting one. After any other, a
     // typed command or CI trusts the project again.
     let verdict = if let Some(ignored) = standing.ignored() {
         Verdict::Ignored(ignored)
+    } else if let Some(why) = standing.lasting() {
+        Verdict::Unclear(why)
     } else if trusted {
         Verdict::Trusted
-    } else if let Some(why) = source.foreign(&around) {
+    } else if let Some(why) = source.foreign(&around, whole) {
         Verdict::Foreign(why)
     } else if who.ci {
         Verdict::ThisRun
@@ -274,14 +293,26 @@ pub fn before(installable: &Installable) -> Result<()> {
     let Installable::Flake { flake, .. } = installable else {
         return Ok(());
     };
-    root_of(flake).map_or(Ok(()), |root| trust::not_ignored(&root))
+    root_of(flake).map_or(Ok(()), |root| {
+        // As [so_far].
+        trust::not_ignored(&root, false)
+    })
 }
 
 /// Fail if the project is ignored, just before a program of it starts.
 pub fn still(flake: &Flake) -> Result<()> {
+    check(flake, true)
+}
+
+/// [still] while something else comes before the program, which looks again.
+pub fn so_far(flake: &Flake) -> Result<()> {
+    check(flake, false)
+}
+
+fn check(flake: &Flake, warns: bool) -> Result<()> {
     match flake.is_remote() {
         true => Ok(()),
-        false => trust::not_ignored(&flake.root),
+        false => trust::not_ignored(&flake.root, warns),
     }
 }
 
@@ -292,7 +323,7 @@ pub fn program(ctx: &Context, flake: &Flake) -> Result<()> {
     let Some(source) = Source::new(flake) else {
         return Ok(());
     };
-    still(flake)?;
+    so_far(flake)?;
     typed(ctx, &source);
     still(flake)
 }
@@ -311,7 +342,7 @@ fn typed(ctx: &Context, source: &Source<'_>) {
         return;
     }
     let trusted = trust::store().and_then(|store| {
-        let (verdict, standing) = decide(&store, source, who)?;
+        let (verdict, standing) = decide(&store, source, who, false)?;
         match verdict {
             Verdict::Record(command) => record_typed(&store, source, &standing, command),
             _ => Ok(()),
@@ -350,16 +381,16 @@ fn hook_in(store: &TrustStore, captured: &Captured, source: &Source<'_>, who: Wh
     }
     let attribute = captured.origin.as_ref().map_or("", |o| &*o.attribute);
     let name = visible(&format!("{}#{attribute}", source.root.display()));
-    let (verdict, standing) = decide(store, source, who)?;
+    let (verdict, standing) = decide(store, source, who, who.can_ask)?;
     let foreign = match verdict {
         Verdict::Trusted => return Ok(true),
         Verdict::ThisRun => return tell_ci(source).map(|()| true),
         Verdict::Record(command) => {
             return record_typed(store, source, &standing, command).map(|()| true);
         }
-        Verdict::Ignored(ignored) => {
+        Verdict::Ignored(why) | Verdict::Unclear(why) => {
             return Err(Error::msg(format!(
-                "not running the shellHook of {name}: {ignored}"
+                "not running the shellHook of {name}: {why}"
             )));
         }
         Verdict::Foreign(why) => Some(why),
@@ -416,7 +447,41 @@ pub fn variables(
             "this flake is not a local project, so it can't be trusted",
         ));
     };
-    variables_in(&trust::store()?, captured, &source, Who::now(ctx), vars)
+    let who = Who::now(ctx);
+    let Some(store) = trust::store_if_any()? else {
+        return variables_unrecorded(captured, &source, who, vars);
+    };
+    variables_in(&store, captured, &source, who, vars)
+}
+
+/// Without a place for records, there is no yes, and none can be recorded. CI
+/// needs none.
+fn variables_unrecorded(
+    captured: &mut Captured,
+    source: &Source<'_>,
+    who: Who,
+    vars: Vars,
+) -> Result<Option<String>> {
+    let around = trust::env_project(source.root)?;
+    let mut data = strict::copy(captured);
+    let left_out = data.data_only(&[]);
+    let mut why = None;
+    if who.ci {
+        why = source.foreign(&around, true);
+        if why.is_none() {
+            if !left_out.is_empty() {
+                tell_ci(source)?;
+            }
+            return Ok(None);
+        }
+    }
+    let why = why.unwrap_or_else(|| format!("{} is not trusted", shown(&around)));
+    if vars == Vars::Command {
+        strict::without_bash(&mut data);
+    }
+    *captured = data;
+    let how = "To trust it, set HOME or JDIX_TRUST_DIR, so that jdix has a place to record that";
+    Ok(warning(&left_out, &format!("{why}. {how}")))
 }
 
 fn warning(left_out: &[String], why: &str) -> Option<String> {
@@ -433,7 +498,7 @@ fn variables_in(
     who: Who,
     vars: Vars,
 ) -> Result<Option<String>> {
-    let (mut verdict, standing) = decide(store, source, who)?;
+    let (mut verdict, standing) = decide(store, source, who, false)?;
     let accepted = standing
         .grants()
         .map(jdix_trust::ProjectGrants::env_names)
@@ -446,7 +511,7 @@ fn variables_in(
             Err(err) => {
                 warn(&format!("could not trust {}: {err}", shown(source.root)));
                 // It can be ignored by now.
-                decide(store, source, Who::default())?.0
+                decide(store, source, Who::default(), false)?.0
             }
         };
     }
@@ -467,7 +532,7 @@ fn variables_in(
             return Ok(None);
         }
         Verdict::Ignored(_) if vars == Vars::Loaded => None,
-        Verdict::Ignored(ref ignored) => Some(ignored.clone()),
+        Verdict::Ignored(ref why) | Verdict::Unclear(ref why) => Some(why.clone()),
         Verdict::Foreign(ref why) => Some(format!("{why}. {trusted} {command}")),
         Verdict::Untrusted | Verdict::Record(_) => {
             let root = shown(&trust::env_project(source.root)?);

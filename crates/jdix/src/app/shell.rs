@@ -180,7 +180,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     }
     let (mut captured, flake) = devenv::capture_source(&session, enter.installable.as_deref())?;
     if !data_only {
-        decide::still(&flake)?;
+        decide::so_far(&flake)?;
     }
     if let Some(profile) = &enter.profile {
         devenv::write_profile(&session.root, profile, &captured)?;

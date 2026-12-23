@@ -61,6 +61,10 @@ pub struct Config {
     pub strict_trust: bool,
     /// Why nobody can tell whether `strict_trust` is on.
     pub strict_trust_unknown: Option<String>,
+    /// Whether this is a command of jdix itself, which reads
+    /// `JDIX_EXTRA_SUBSTITUTERS` and jdix's config.toml. The Nix-compatible
+    /// ones read only nix.conf.
+    pub own_settings: bool,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -74,6 +78,7 @@ impl Default for Config {
             refuse_flake_config: false,
             warn_dirty: true,
             system: None,
+            own_settings: false,
             bash_prompt: None,
             bash_prompt_prefix: None,
             bash_prompt_suffix: None,

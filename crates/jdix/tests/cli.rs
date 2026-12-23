@@ -3655,7 +3655,7 @@ fn env_and_x_leave_out_variables_that_carry_code() {
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
 #[cfg(target_os = "linux")]
-const STEERING: [&str; 112] = [
+const STEERING: [&str; 113] = [
     "AC_APPCIRCLE",
     "AGOLA_REPOSITORY_URL",
     "ALL_PROXY",
@@ -3710,6 +3710,7 @@ const STEERING: [&str; 112] = [
     "HTTP_PROXY",
     "HUDSON_URL",
     "JDIX_EXTRA_SUBSTITUTERS",
+    "JDIX_EXTRA_TRUSTED_PUBLIC_KEYS",
     "JDIX_TRUST_DIR",
     "JENKINS_URL",
     "JOB_URL",

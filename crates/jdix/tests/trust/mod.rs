@@ -1,4 +1,5 @@
 //! The answer that `jdix trust` records, and who obeys it.
+mod caches;
 #[cfg(target_os = "linux")]
 mod decides;
 pub(crate) mod strict;

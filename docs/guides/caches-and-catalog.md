@@ -44,9 +44,11 @@ Every substituted object passes four checks before entering the store:
 
 Flakes can suggest custom `extra-substituters` and `extra-trusted-public-keys` in `nixConfig`. `jdix` **never** trusts them silently:
 
-- By default, suggested substituters are ignored with a clear warning on stderr.
-- On an interactive TTY, `jdix` prompts once showing the exact substituter URLs and public keys and saves a scoped `nix-config` grant in the shared trust store (`jdix trust` / `mise trust`).
-- In CI or non-interactive runs, grant them explicitly with `jdix trust --allow nix-config` (or `--accept-flake-config` in Nix-compat mode).
+- On a terminal, `jdix` shows the exact URLs and public keys, asks once, and records a `nix-config` grant for them. `jdix trust` alone doesn't cover them.
+- Everywhere else, it goes on without them and prints a warning with the command that allows them for the project.
+- In CI, set `JDIX_EXTRA_SUBSTITUTERS` and `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` in the job instead ([example](./ci-and-offline.md#caches-in-ci)).
+- Caches and keys that your own configuration has already need none of this.
+- The commands under `jdix nix` work like Nix: they also know `--accept-flake-config`, which takes whatever the flake asks for.
 
 ## The signed catalog (`nix.jdx.dev`)
 

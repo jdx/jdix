@@ -85,6 +85,9 @@
 //!   more than one of them, or one in a file with an unknown top-level field.
 //!   A damaged project file is an error. A file in which an object has a key
 //!   twice is damaged.
+//! - **A record that isn't understood may have been a lasting no.** Only an
+//!   explicit yes ends it, never a typed command, CI or a question.
+//!   [Answered::not_understood] and [Error::is_unreadable_record] tell.
 //! - **For later versions:** an entry of a new kind can't limit a yes, since
 //!   this version ignores it. A limit needs a new field in the entry or at the
 //!   top level, or a new format.

@@ -214,6 +214,13 @@ impl Context {
                 self.config.bash_prompt.is_some(),
                 self.config.bash_prompt_suffix.is_some(),
             ],
+            user: self.config.own_settings.then(|| {
+                let config = &self.config;
+                (
+                    config.substituters.clone(),
+                    config.trusted_public_keys.clone(),
+                )
+            }),
             cache_dir,
             go_said: std::cell::Cell::new(false),
             offline: self.globals.offline,

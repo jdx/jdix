@@ -611,6 +611,90 @@ fn a_contents_entry_that_is_not_understood_counts_for_nothing() {
     assert_eq!(f.answer(), Some(Revoked));
 }
 
+/// Whoever reads a record that is damaged or from a newer version learns which
+/// file it is, and only an explicit yes or a no replaces it.
+#[cfg(unix)]
+#[test]
+fn a_damaged_record_is_told_from_a_revoked_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let yes = || Change::Trust;
+    let exact = || Change::Contents(Contents::new(".", "a", A).unwrap());
+    type Damage = fn(&Path);
+    let damages: [(&str, Damage); 6] = [
+        ("empty", |file| fs::write(file, "").unwrap()),
+        ("newer", |file| fs::write(file, r#"{"format":9}"#).unwrap()),
+        ("others", |file| {
+            fs::write(file, "{").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o666)).unwrap();
+        }),
+        ("closed", |file| {
+            fs::write(file, "{").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o0)).unwrap();
+        }),
+        ("link", |file| {
+            let _ = fs::remove_file(file);
+            std::os::unix::fs::symlink("/dev/null", file).unwrap();
+        }),
+        ("large", |file| {
+            fs::write(file, vec![b' '; 5 << 20]).unwrap()
+        }),
+    ];
+    for refusal in [true, false] {
+        for (kind, damage) in damages {
+            for change in [yes(), exact(), Change::Untrust, Change::Ignore] {
+                let f = fixture();
+                f.set(Declined);
+                f.set(if refusal { Declined } else { Trusted });
+                let file = if refusal { f.refusal_file() } else { f.file() };
+                damage(&file);
+                let case = format!("{kind} {refusal} {change:?}");
+                match f.store.answered(&f.root) {
+                    Ok(found) => {
+                        let found = found.unwrap();
+                        assert_eq!(found.answer(), Revoked, "{case}");
+                        assert_eq!(found.not_understood(), Some(&*file), "{case}");
+                    }
+                    Err(err) => assert!(err.is_unreadable_record(), "{case}: {err}"),
+                }
+                // None of these is a user who names the project.
+                for change in [
+                    Change::AllowAll,
+                    Change::AllowContents(Contents::new(".", "a", A).unwrap()),
+                    Change::Allow(Grant::Project),
+                ] {
+                    let done = f.store.change(&f.root, None, change, VIA);
+                    assert!(!matches!(done, Ok(Outcome::Done(_))), "{case}: {done:?}");
+                }
+                let expected = match &change {
+                    Change::Trust => Trusted,
+                    Change::Contents(_) => ContentsOnly,
+                    Change::Untrust => Revoked,
+                    _ => Declined,
+                };
+                let newer =
+                    !refusal && kind == "newer" && matches!(expected, Trusted | ContentsOnly);
+                let done = f.store.change(&f.root, None, change, VIA);
+                assert_eq!(done.is_err(), newer, "{case}: {done:?}");
+                if !newer {
+                    let now = f.store.answered(&f.root).unwrap().unwrap();
+                    assert_eq!(now.answer(), expected, "{case}");
+                    assert_eq!(now.not_understood(), None, "{case}");
+                }
+            }
+        }
+    }
+
+    // What an older release leaves of a yes is understood.
+    let f = fixture();
+    f.put_entries(&[trust(T1, VIA)]);
+    let found = f.store.answered(&f.root).unwrap().unwrap();
+    assert_eq!((found.answer(), found.not_understood()), (Revoked, None));
+    let maybe = json!({ "kind": "trust", "answer": "maybe", "granted": T1, "via": VIA });
+    f.put_entries(&[project(T1, VIA), maybe]);
+    let found = f.store.answered(&f.root).unwrap().unwrap();
+    assert_eq!(found.not_understood(), Some(&*f.file()));
+}
+
 #[test]
 fn no_yes_is_recorded_as_an_older_release_would() {
     let f = fixture();

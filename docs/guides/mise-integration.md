@@ -112,5 +112,5 @@ Precedence follows `mise`'s universal rule (**explicit CLI flag > project `mise.
 
 ## Shared trust & sandboxing
 
-- **Unified trust:** `mise trust` and `jdix trust` share one persistent per-project grant store (`project`, `hook`, `nix-config`, `go-proxy`, `env:<VAR>`). When a data-only path (`mise activate`, `mise env`, `mise x` without `--hook`) drops a code-bearing variable like `PYTHONPATH`, `mise` prints the exact `mise trust --allow env:PYTHONPATH` command on stderr.
+- **Unified trust:** `mise trust` and `jdix trust` share one store with the grants of each project. `jdix` also keeps [one answer for each project](/architecture/security#one-answer-for-each-project) there: trusted, not trusted or ignored. Releases of `mise` that don't know this answer yet use only the grants, and none are left after `jdix trust --untrust` or `--ignore`. When a data-only path (`mise activate`, `mise env`, `mise x` without `--hook`) drops a code-bearing variable like `PYTHONPATH`, `mise` prints the exact `mise trust --allow env:PYTHONPATH` command on stderr.
 - **Sandboxing:** Use `mise`'s existing `--deny-net`, `--deny-write`, and `--deny-all` flags whenever you want hermetic execution.

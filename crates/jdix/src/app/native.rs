@@ -471,7 +471,7 @@ pub struct Trust {
     /// Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
     #[usage(long, value_name = "KIND")]
     pub show: Option<Option<String>>,
-    /// Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...
+    /// Allow only this: nix-config[=sha256:<hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)
     #[usage(long, var)]
     pub allow: Vec<String>,
     /// Remove matching grants
@@ -899,7 +899,12 @@ fn project_caches(
             continue;
         };
         let root = jdix_flake::source::project_root(&project.dir)?;
-        let allowed = if allow_prompt {
+        let missing = super::trust::not_in(
+            &requested,
+            &ctx.config.substituters,
+            &ctx.config.trusted_public_keys,
+        )?;
+        let allowed = if allow_prompt && missing.is_some() {
             super::trust::caches_allowed(
                 &root,
                 ".",
@@ -932,18 +937,20 @@ fn project_caches(
                 }
             }
         } else if allow_prompt
+            && let Some(missing) = missing
             // Without any that can be granted, the warnings said it all.
             && let (Some(requested), _) = super::trust::certain(&requested)?
         {
             ctx.warn(&format!(
-                "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
+                "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}{}",
                 project.file.display(),
                 // The command looks for project config files at or above its path.
                 super::trust::allow_command(
                     &root,
                     &project.dir,
                     &jdix_trust::Grant::NixConfig(requested),
-                )?
+                )?,
+                super::trust::variables(&missing)?
             ));
         }
     }
