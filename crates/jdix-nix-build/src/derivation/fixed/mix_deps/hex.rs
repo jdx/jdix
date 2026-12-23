@@ -425,7 +425,7 @@ mod erlang {
         Binary(Vec<u8>),
         List(Vec<Term>),
         Tuple(Vec<Term>),
-        /// An atom or a number.
+        /// An atom, a number or a map.
         Other,
     }
 
@@ -482,6 +482,9 @@ mod erlang {
             if self.eat(b"<<").is_some() {
                 return self.binary().map(Term::Binary);
             }
+            if self.eat(b"#").is_some() {
+                return self.map(depth);
+            }
             match self.text.first()? {
                 b'[' => self.items(b"]", depth).map(Term::List),
                 b'{' => self.items(b"}", depth).map(Term::Tuple),
@@ -492,6 +495,24 @@ mod erlang {
                     Some(Term::Other)
                 }
                 _ => None,
+            }
+        }
+
+        /// The rest of a map, `{key => value, ...}`. Only the requirements of
+        /// packages are one, which `mix.lock` has too, so nothing needs it.
+        fn map(&mut self, depth: usize) -> Option<Term> {
+            self.eat(b"{")?;
+            if self.eat(b"}").is_some() {
+                return Some(Term::Other);
+            }
+            loop {
+                self.term(depth + 1)?;
+                self.eat(b"=>")?;
+                self.term(depth + 1)?;
+                if self.eat(b"}").is_some() {
+                    return Some(Term::Other);
+                }
+                self.eat(b",")?;
             }
         }
 
@@ -868,6 +889,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn maps_have_the_same_depth_limit_as_lists() {
+        for (open, close) in [("#{a => ", "}"), ("#{", " => 1}"), ("[", "]")] {
+            let tools = |depth: usize| {
+                let (open, close) = (open.repeat(depth), close.repeat(depth));
+                build_tools(format!("{{<<\"r\">>,{open}1{close}}}.").as_bytes())
+            };
+            // The pair around them is the first level.
+            assert!(tools(63).is_ok());
+            assert!(tools(64).is_err());
+        }
+    }
+
+    #[test]
     fn build_tools_of_metadata() {
         for (text, expected) in [
             (TOOLS, Some(vec!["mix"])),
@@ -888,6 +922,23 @@ pub(super) mod tests {
                 "{<<\"d\">>,<<73, 206,\n 180>>}.{<<98,\"uild_\"\n \"tools\">>,[<<\"mi\" \"x\">>,<<>>]}.",
                 Some(vec!["", "mix"]),
             ),
+            // Requirements as older versions of Rebar's plugin wrote them.
+            (
+                "{<<\"requirements\">>,#{}}.{<<\"build_tools\">>,[<<\"rebar3\">>]}.",
+                Some(vec!["rebar3"]),
+            ),
+            (
+                "{<<\"requirements\">>,\n #{<<\"a\">> => #{<<\"app\">> => <<\"a\">>,<<\"optional\">>=>false},\n\
+                 % x\n <<\"b\">> => # { }}}.{<<\"files\">>,[<<\"rebar.config\">>]}.",
+                Some(vec!["rebar"]),
+            ),
+            ("{<<\"build_tools\">>,#{}}.", None),
+            ("{<<\"files\">>,#{<<\"mix.exs\">> => 1}}.", None),
+            ("{<<\"r\">>,#{a}}.", None),
+            ("{<<\"r\">>,#{a => 1,}}.", None),
+            ("{<<\"r\">>,#{a := 1}}.", None),
+            ("{<<\"r\">>,#{a => 1}.", None),
+            ("{<<\"r\">>,#[]}.", None),
             ("{<<\"build_tools\">>,[<<256>>]}.", None),
             ("{<<\"build_tools\">>,[<<1,>>]}.", None),
             ("{<<\"build_tools\">>,x}.", None),
