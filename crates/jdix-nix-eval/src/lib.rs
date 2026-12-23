@@ -445,7 +445,7 @@ pub fn evaluate(source: &str) -> Result<Value> {
 ///
 /// The whole file must parse, but the outputs function is never called. Path
 /// literals and lookup paths parse anywhere. The result is plain data, so a
-/// path as an input's value is an error, and so is forcing a lookup path.
+/// path as an input's value is an error, and so is an unresolved lookup path.
 /// Nothing is fetched or read from disk.
 ///
 /// ```
