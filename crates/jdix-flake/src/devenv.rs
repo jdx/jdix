@@ -208,12 +208,15 @@ impl Captured {
             // The group puts the caller's setting back before it defines
             // any of them, so no function can stand in for `shopt`.
             out += "if builtin shopt -q extglob; then nix_saved_extglob=1; else nix_saved_extglob=; builtin shopt -s extglob; fi\n";
-            out += "{\n[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
-            // Without the hook, no captured function may reach the Bash
-            // processes started from here. Bash exports a function that
-            // replaces an exported one, and any defined under `set -a`.
-            if !hook {
-                out += "case $- in *a*) builtin set +a; nix_saved_allexport=1 ;; *) nix_saved_allexport= ;; esac\n";
+            out += "{\n[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\n";
+            if hook {
+                out += "unset nix_saved_extglob\n";
+            } else {
+                // Without the hook, no captured function may reach the Bash
+                // processes started from here. Bash exports a function that
+                // replaces an exported one, and any defined under `set -a`.
+                // From here on the variable says whether `-a` was on.
+                out += "case $- in *a*) builtin set +a; nix_saved_extglob=1 ;; *) unset nix_saved_extglob ;; esac\n";
                 out += "builtin unset -f --";
                 for name in functions.keys() {
                     out += &format!(" {}", quote(name));
@@ -230,17 +233,13 @@ impl Captured {
                 let body = self.local_code(cwd, body.as_str().unwrap_or_default());
                 out += &format!("{keyword}{name} ()\n{{\n{body}}}\n");
             }
-            // This runs after the definitions, so it must not be one of
-            // them. If they replace every form, `-a` stays off.
-            let allexport = [
-                ("builtin", "builtin set -a"),
-                ("set", "set -a"),
-                ("command", "command set -a"),
-            ]
-            .into_iter()
-            .find(|(first, _)| !functions.contains_key(*first));
-            if !hook && let Some((_, command)) = allexport {
-                out += &format!("[[ -z $nix_saved_allexport ]] || {command}\n");
+            if !hook {
+                // A captured function, or a caller's that calls one, could
+                // stand in for `set` by now. As in the `exec` line of
+                // `jdix x`, POSIX mode finds these builtins first. Leaving
+                // it keeps `inherit_errexit` on, and in a script turns
+                // `expand_aliases` off, so only a caller's `-a` needs it.
+                out += "if [[ -n ${nix_saved_extglob-} && -o posix ]]; then\n\\set -a\n\\unset nix_saved_extglob\nelif [[ -n ${nix_saved_extglob-} ]]; then\nPOSIXLY_CORRECT=1\n\\set -a\n\\unset nix_saved_extglob POSIXLY_CORRECT\nfi\n";
             }
             out += "}\n";
         }
@@ -1282,11 +1281,10 @@ eval \"${shellHook:-}\"
     #[cfg(target_os = "linux")]
     #[test]
     fn hook_free_functions_are_not_exported_and_none_runs() {
-        for (names, restored) in [
-            (&["greet"][..], true),
-            (&["greet", "builtin"], true),
-            (&["greet", "builtin", "set"], true),
-            (&["greet", "builtin", "set", "command"], false),
+        for names in [
+            &["greet"][..],
+            &["greet", "builtin"],
+            &["greet", "builtin", "set", "unset", "command", ":"],
         ] {
             let mut shell = captured();
             shell.env["bashFunctions"] = names
@@ -1298,11 +1296,12 @@ eval \"${shellHook:-}\"
             // Run at the deepest level `FUNCNEST` allows, with a trap that
             // would run a captured function if anything returned.
             let check = format!(
-                "apply() {{\neval {}\ncase $- in *a*) on=true ;; *) on=false ;; esac\n\
-                 [[ $on == {restored} ]] || exit 3\n\
-                 /usr/bin/env | /bin/grep -q BASH_FUNC_ && exit 4\nexit 0\n}}\n\
-                 greet() {{ :; }}; export -f greet\n\
-                 trap greet RETURN; FUNCNEST=1; set -aeT\napply\n",
+                "apply() {{\neval {}\ncase $- in *a*) ;; *) exit 3 ;; esac\n\
+                 [[ -z ${{nix_saved_extglob+x}}${{POSIXLY_CORRECT+x}} && ! -o posix ]] || exit 4\n\
+                 /usr/bin/env | /bin/grep -q BASH_FUNC_ && exit 5\nexit 0\n}}\n\
+                 greet() {{ echo CALLER-TRAP; }}; export -f greet\n\
+                 set() {{ builtin set \"$@\"; }}\n\
+                 set -aeuT; FUNCNEST=1; trap greet RETURN\napply\n",
                 quote(&script)
             );
             let Some(output) = bash(&check) else { return };
