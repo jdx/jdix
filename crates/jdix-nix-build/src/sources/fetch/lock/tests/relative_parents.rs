@@ -353,3 +353,51 @@ fn an_update_reads_a_source_once_for_all_relative_flakes_in_it() {
     let log = fake.take_log();
     assert_eq!(log.iter().filter(|url| **url == archive).count(), 1);
 }
+
+// The update has to read what `sub` names, which finds its directory before the
+// overrides are looked up. The entry is corrected all the same.
+#[test]
+fn an_update_corrects_the_parent_of_a_flake_that_it_has_read() {
+    let lib = GitRepo::new();
+    lib.commit(&[("flake.nix", LEAF)], TIME);
+    let lib_url = format!("git+file://{}", lib.path().display());
+    let mut fake = Fake::default();
+    let dep = flake(&format!(r#"inputs.lib.url = "github:o/lib/{REV_C}";"#));
+    fake.github("o", "dep", REV_A, &[("flake.nix", dep.as_bytes())]);
+    let sub = flake(&format!(
+        r#"inputs.dep.url = "github:o/dep/{REV_A}"; inputs.dep.inputs.lib.url = "{lib_url}";"#
+    ));
+    let from_sub = FlakeLocker::new(&sub, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let mut nodes = json(from_sub.lock())["nodes"].take();
+    // `mine` is the user's plain directory with the flake `sub`.
+    let dir = tempfile::tempdir().unwrap();
+    let mine = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(mine.join("sub")).unwrap();
+    std::fs::write(mine.join("flake.nix"), flake(SUB)).unwrap();
+    std::fs::write(mine.join("sub/flake.nix"), &sub).unwrap();
+    let path = json!({ "type": "path", "path": mine });
+    let mut locked = path.clone();
+    locked["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
+    nodes["mine"] = json!({ "original": path, "locked": locked, "inputs": { "sub": "sub" } });
+    nodes["root"] = json!({ "inputs": { "mine": "mine" } });
+    // Make `lib` a flake with inputs, so that the overrides above it are looked up.
+    let with_input = flake(&format!(r#"inputs.y.url = "github:o/y/{REV_C}";"#));
+    lib.commit(&[("flake.nix", with_input.as_bytes())], TIME + 1);
+    fake.github("o", "y", REV_C, &[("flake.nix", LEAF)]);
+    let root = flake(&format!(r#"inputs.mine.url = "path:{}";"#, mine.display()));
+    for parent in [json!(["mine"]), json!([])] {
+        let mut nodes = nodes.clone();
+        nodes["sub"] = relative_node("./sub", &[]);
+        nodes["sub"]["parent"] = parent;
+        nodes["sub"]["inputs"] = json!({ "dep": "dep" });
+        let new = FlakeLocker::new(&root, Some(&lock(nodes)))
+            .update_inputs(["mine/sub/dep/lib"])
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        let nodes = &json(new.lock())["nodes"];
+        assert!(nodes["y"].is_object(), "{nodes}");
+        assert_eq!(nodes["sub"]["parent"], json!(["mine"]));
+    }
+}

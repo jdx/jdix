@@ -1857,7 +1857,10 @@ fn fetches_a_locked_git_url_without_the_repeated_directory() {
         json(lock.lock())["nodes"]["d"]["locked"]["narHash"]
     );
     let err = fetch("top").unwrap_err().to_string();
-    assert!(err.contains("names a directory other than 'dir'"), "{err}");
+    assert!(
+        err.contains("input 'd': ") && err.contains("differs from the locked dir"),
+        "{err}"
+    );
 }
 
 // The locker does not read a server's immutable link, so an update replaces

@@ -9,7 +9,7 @@ mod graph;
 mod own;
 pub(super) mod reference;
 
-use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, forge_archive, git};
+use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, download_key, forge_archive, git};
 use crate::BuildError;
 use declare::Declaration;
 use graph::{Edge, Flat, Graph, Node, ROOT};
@@ -784,19 +784,10 @@ where
         {
             let old = &self.olds[lock].graph.nodes[node];
             if same_declaration(&old.original, &original) && old.flake == flake {
-                let local = if self.olds[lock].downloaded {
-                    downloaded::local_path(old)
-                } else {
-                    None
-                };
-                match (local, &declared_by) {
-                    (None, _) => return self.reuse(path, lock, node, declared_by, parent_real),
-                    (Some(attrs), Some(flake)) => {
-                        return Err(self.refuse_entry(path, attrs, lock, flake));
-                    }
-                    // The user's own reference is resolved here, whatever a
-                    // downloaded lock says about it.
-                    (Some(_), None) => {}
+                // The user's own reference is resolved here, whatever a
+                // downloaded lock says about it.
+                if declared_by.is_some() || self.refused_path(lock, old).is_none() {
+                    return self.reuse(path, lock, node, declared_by, parent_real);
                 }
             }
         }
@@ -880,7 +871,14 @@ where
         (same_declaration(&node.original, original) && node.flake == flake).then_some(id)
     }
 
-    // Keep an old node as it is. Its inputs come from the old lock unless
+    // The local path in a node of an old lock, if that lock may not have one.
+    fn refused_path<'n>(&self, lock: usize, node: &'n Node) -> Option<&'n Attrs> {
+        let downloaded = self.olds[lock].downloaded;
+        downloaded.then(|| downloaded::local_path(node)).flatten()
+    }
+
+    // Keep an old node as it is. Every entry that comes from an old lock goes through
+    // here, so this checks it first. Its inputs come from the old lock unless
     // an override or update below it changes them.
     fn reuse(
         &mut self,
@@ -890,6 +888,10 @@ where
         declared_by: Option<Vec<String>>,
         parent_real: bool,
     ) -> Result<usize, BuildError> {
+        if let Some(attrs) = self.refused_path(lock, &self.olds[lock].graph.nodes[node]) {
+            let flake = declared_by.as_ref().unwrap_or(&self.olds[lock].prefix);
+            return Err(self.refuse_entry(path, attrs, lock, flake));
+        }
         // A node shared by several paths stays shared unless an update or
         // override below this path may resolve it differently here.
         let shared = !self.changes_below(path);
@@ -1135,11 +1137,8 @@ where
     // Where the files of the flake at `path` are, which is the updated input's
     // parent or above that. `None` if this locker has no access to them.
     fn place(&mut self, path: &[String]) -> Result<Option<own::Place<'a>>, BuildError> {
-        if let Some(place) = self.own.place(path) {
-            return Ok(Some(place));
-        }
         if path.is_empty() {
-            return Ok(None);
+            return Ok(self.own.place(path));
         }
         if let Some(place) = &self.open[path.len()].place {
             return Ok(place.clone());
@@ -1160,6 +1159,9 @@ where
             };
             let place = self.place(&path[..above])?;
             return Ok(place.and_then(|place| place.join(&relative)));
+        }
+        if let Some(place) = self.own.place(path) {
+            return Ok(Some(place));
         }
         let (original, locked) = (node.original.clone(), node.locked.clone());
         // An entry that a downloaded flake names can be in the user's lock, but
@@ -2050,25 +2052,20 @@ fn fetch_locked_source<R: Read>(
     label: &str,
 ) -> Result<Source, BuildError> {
     let nar_hash = text(locked, "narHash", label)?;
-    let archive = match optional(locked, "type").unwrap_or_default() {
-        kind @ ("github" | "gitlab" | "sourcehut") => {
-            let (forge, public) = match kind {
-                "github" => (Forge::Github, "github.com"),
-                "gitlab" => (Forge::Gitlab, "gitlab.com"),
-                _ => (Forge::Sourcehut, "git.sr.ht"),
-            };
-            let url = forge_archive(
-                forge,
-                optional(locked, "host").filter(|host| *host != public),
-                text(locked, "owner", label)?,
-                text(locked, "repo", label)?,
-                text(locked, "rev", label)?,
-            );
+    let kind = optional(locked, "type").unwrap_or_default();
+    // Evaluation does not read a directory from a lock. Request nothing for any other
+    // entry that it refuses.
+    let pin = match kind {
+        "path" => None,
+        _ => Some(downloaded::fetch_pin(label, locked)?),
+    };
+    let archive = match kind {
+        "github" | "gitlab" | "sourcehut" | "tarball" => {
+            let url = pin.map(|pin| download_key(label, &pin)).transpose()?;
+            let url = url.flatten().ok_or_else(|| {
+                BuildError::Invalid(format!("input '{label}': no archive to download"))
+            })?;
             let bytes = download(send, &url, limits, false, label)?;
-            unpack(&bytes, Some(nar_hash), limits, label)?.0
-        }
-        "tarball" => {
-            let bytes = download(send, text(locked, "url", label)?, limits, false, label)?;
             unpack(&bytes, Some(nar_hash), limits, label)?.0
         }
         "git" => {
