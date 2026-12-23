@@ -6,9 +6,10 @@
 //! `Cargo.lock` into `$out/Cargo.lock`, downloads each crates.io tarball to
 //! `$out/tarballs/<name>-<version>.tar.gz`, checking each crate's SHA-256
 //! checksum from `Cargo.lock`, and checks out each Git revision with its
-//! submodules to `$out/git/<rev>`. Every version of the tool since November 2024
-//! writes the same for these. The caller then checks the entire staging
-//! directory's NAR hash against the derivation's pinned `outputHash`.
+//! submodules to `$out/git/<rev>`. Every version of the tool writes the same for
+//! these, but the first one, of November 2024, left out the submodules. The
+//! caller then checks the entire staging directory's NAR hash against the
+//! derivation's pinned `outputHash`.
 
 use super::npm_deps::Attributes;
 use super::tar::{TarKind, TarRules, decompress, invalid, walk_tar};
@@ -118,6 +119,10 @@ pub(super) struct CargoVendorStaging {
     cargo_root: Option<String>,
     /// Whether stdenv's `configurePhase` runs, which starts a `configure` script.
     configures: bool,
+    /// Whether the tool may be its first version, which left out the submodules
+    /// of Git dependencies. nixpkgs changed that before it changed `buildPhase`,
+    /// so the derivation does not tell.
+    maybe_without_submodules: bool,
 }
 
 /// Recognize nixpkgs' `fetchCargoVendor` staging derivation, with or without
@@ -280,6 +285,7 @@ fn parse(
         source_root: directory("sourceRoot")?,
         cargo_root,
         configures,
+        maybe_without_submodules: first,
     })
 }
 
@@ -294,6 +300,7 @@ pub(super) fn realize(
     staging: &CargoVendorStaging,
     pool: &Pool,
     out_path: &Path,
+    matches: &dyn Fn(&Path) -> Result<bool, BuildError>,
     upstream: &mut super::Upstream<'_>,
 ) -> Result<(), BuildError> {
     let failed = |reason: String| BuildError::Fixed {
@@ -319,16 +326,46 @@ pub(super) fn realize(
     drop(lock_file);
     set_mode(&out_lock, 0o444)?;
 
-    let mut total_bytes = fetch_git_trees(drv, &lock.git, out_path, upstream)?;
-    if lock.crates.is_empty() {
+    let git_bytes = fetch_git_trees(drv, &lock.git, true, out_path, upstream)?;
+    fetch_crates(drv, lock.crates, git_bytes, out_path, upstream)?;
+    if !staging.maybe_without_submodules {
         return Ok(());
     }
 
+    let git_dir = out_path.join("git");
+    let mut nested = lock.git;
+    nested.retain(|rev, _| fs::symlink_metadata(git_dir.join(rev).join(".gitmodules")).is_ok());
+    if nested.is_empty() || matches(out_path)? {
+        return Ok(());
+    }
+    for rev in nested.keys() {
+        fs::remove_dir_all(git_dir.join(rev))?;
+    }
+    fetch_git_trees(drv, &nested, false, out_path, upstream)?;
+    Ok(())
+}
+
+/// Download each crate to `tarballs/<name>-<version>.tar.gz`. `total_bytes` is
+/// the size of what the output has already.
+fn fetch_crates(
+    drv: &str,
+    crates: Vec<CratePackage>,
+    mut total_bytes: u64,
+    out_path: &Path,
+    upstream: &mut super::Upstream<'_>,
+) -> Result<(), BuildError> {
+    if crates.is_empty() {
+        return Ok(());
+    }
+    let failed = |reason: String| BuildError::Fixed {
+        drv: drv.to_owned(),
+        reason,
+    };
     let tarballs_dir = out_path.join("tarballs");
     fs::create_dir(&tarballs_dir)?;
 
     let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
-    for pkg in lock.crates {
+    for pkg in crates {
         let key = (pkg.name.clone(), pkg.version.clone());
         if let Some(prev) = seen.get(&key) {
             if prev == &pkg.checksum {
@@ -374,11 +411,12 @@ pub(super) fn realize(
     Ok(())
 }
 
-/// Check out each Git revision to `git/<rev>` as `nix-prefetch-git
-/// --fetch-submodules` does, and return the size of all of them.
+/// Check out each Git revision to `git/<rev>` as `nix-prefetch-git` does, with
+/// `--fetch-submodules` if `submodules`, and return the size of all of them.
 fn fetch_git_trees(
     drv: &str,
     trees: &BTreeMap<String, String>,
+    submodules: bool,
     out_path: &Path,
     upstream: &mut super::Upstream<'_>,
 ) -> Result<u64, BuildError> {
@@ -391,7 +429,7 @@ fn fetch_git_trees(
         )));
     };
     let git_dir = out_path.join("git");
-    fs::create_dir(&git_dir)?;
+    fs::create_dir_all(&git_dir)?;
     // One budget for all of them.
     let all = TarballLimits::default();
     let max = all.nar_bytes.min(MAX_VENDOR_TOTAL as usize);
@@ -400,8 +438,14 @@ fn fetch_git_trees(
         ..all
     };
     for (rev, url) in trees {
-        let archive =
-            crate::sources::fetch_git_tree(&mut |request| send(request), url, rev, left, drv)?;
+        let archive = crate::sources::fetch_git_tree(
+            &mut |request| send(request),
+            url,
+            rev,
+            submodules,
+            left,
+            drv,
+        )?;
         let tree = archive.index()?;
         left.nar_bytes = left.nar_bytes.saturating_sub(tree.nar_size());
         left.entries = left.entries.saturating_sub(archive.entries());

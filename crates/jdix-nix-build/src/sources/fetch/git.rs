@@ -634,16 +634,17 @@ pub(crate) fn fetch_fixed<R: Read>(
         .map_err(|err| fixed_failure(drv, err))
 }
 
-/// Like [`fetch_fixed`] with submodules, for the commit `rev` that a lockfile
-/// pins without a hash of its files. Its ID authenticates the tree.
+/// Like [`fetch_fixed`], for the commit `rev` that a lockfile pins without a hash
+/// of its files. Its ID authenticates the tree.
 pub(crate) fn fetch_tree<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
+    submodules: bool,
     limits: TarballLimits,
     drv: &str,
 ) -> Result<PinnedArchive, BuildError> {
-    let nar = checkout_nar(send, url, rev, true.into(), limits, drv)?;
+    let nar = checkout_nar(send, url, rev, submodules.into(), limits, drv)?;
     let hash = jdix_store::source::nar_hash(&nar);
     limits
         .verify_nar(nar, &hash)

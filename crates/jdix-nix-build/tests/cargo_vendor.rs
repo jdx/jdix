@@ -10,7 +10,7 @@ use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
-use jdix_store::source::nar_from_files;
+use jdix_store::source::{nar_from_directory, nar_from_files};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,8 +52,14 @@ fn sri_sha256(digest: &[u8; 32]) -> String {
 }
 
 fn fixed_nar_out(name: &str, files: &[(&str, &[u8])]) -> (String, String, [u8; 32]) {
-    let nar = nar_from_files(files.iter().map(|(p, b)| (*p, *b, false))).unwrap();
-    let digest = sha256_bytes(&nar);
+    nar_out(
+        name,
+        &nar_from_files(files.iter().map(|(p, b)| (*p, *b, false))).unwrap(),
+    )
+}
+
+fn nar_out(name: &str, nar: &[u8]) -> (String, String, [u8; 32]) {
+    let digest = sha256_bytes(nar);
     let sri = sri_sha256(&digest);
     let path = FixedOutput::from_hash(name, FixedHash::Nar(digest))
         .unwrap()
@@ -1311,6 +1317,9 @@ fn stage_below(
     );
     let src_obj = stage_dir_object(&store, SRC_NAME, files);
     std::os::unix::fs::symlink("native", src_obj.path.join("link")).unwrap();
+    let linked = src_obj.path.join("linked-lock");
+    fs::create_dir(&linked).unwrap();
+    std::os::unix::fs::symlink("../Cargo.lock", linked.join("Cargo.lock")).unwrap();
 
     let src_drv = "99999999999999999999999999999999-my-crate-src.drv";
     let (srcs, drvs, binding) = match from_output {
@@ -1393,6 +1402,7 @@ fn refuses_unclear_directories_inside_src() {
         ("-other/native", "requires src among the inputs"),
         ("/link", "src directory link is not a directory"),
         ("/Cargo.lock", "src directory Cargo.lock is not a directory"),
+        ("/linked-lock", "Cargo.lock is not a regular file"),
         ("/missing", "missing src directory missing"),
     ] {
         let err = stage_below(suffix, files, LOCAL_LOCK, &[], false)
@@ -1858,6 +1868,17 @@ struct OneCommit {
 
 impl OneCommit {
     fn new(url: &'static str, name: &str, contents: &[u8]) -> Self {
+        Self::with_submodule(url, name, contents, None)
+    }
+
+    /// Also with a submodule at the path and commit of `submodule`. `name` must
+    /// sort before that path.
+    fn with_submodule(
+        url: &'static str,
+        name: &str,
+        contents: &[u8],
+        submodule: Option<(&str, &str)>,
+    ) -> Self {
         use sha1::Sha1;
         let id = |kind: &str, data: &[u8]| -> [u8; 20] {
             let mut hasher = Sha1::new();
@@ -1867,6 +1888,10 @@ impl OneCommit {
         };
         let mut tree = format!("100644 {name}\0").into_bytes();
         tree.extend_from_slice(&id("blob", contents));
+        if let Some((path, rev)) = submodule {
+            tree.extend_from_slice(format!("160000 {path}\0").as_bytes());
+            tree.extend_from_slice(&hex::decode(rev).unwrap());
+        }
         let who = "A <a@example.invalid> 1700000000 +0000";
         let commit = format!(
             "tree {}\nauthor {who}\ncommitter {who}\n\nx\n",
@@ -1918,6 +1943,88 @@ impl OneCommit {
         }
         out.extend_from_slice(b"0000");
         Some(Cursor::new(out))
+    }
+}
+
+/// The first version of the tool left out submodules. Its `buildPhase` does not
+/// tell it from the next one, so there the output hash selects.
+#[test]
+fn checks_out_submodules_of_git_dependencies() {
+    let inner = OneCommit::new("https://git.example.invalid/inner", "lib.rs", b"inner\n");
+    let gitmodules = format!("[submodule \"sub\"]\n\tpath = sub\n\turl = {}\n", inner.url);
+    let outer = OneCommit::with_submodule(
+        "https://git.example.invalid/outer",
+        ".gitmodules",
+        gitmodules.as_bytes(),
+        Some(("sub", &inner.rev)),
+    );
+    let plain = OneCommit::new("https://git.example.invalid/plain", "Cargo.toml", b"plain");
+    let lock: String = [("a", &outer), ("b", &plain)]
+        .map(|(name, repo)| {
+            format!(
+                "[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"git+{}#{}\"\n",
+                repo.url, repo.rev
+            )
+        })
+        .concat();
+    // `sub` is the content of the submodule's file, or `None` for an empty directory.
+    let run = |phase: &str, sub: Option<&str>| {
+        let tmp = temp_dir();
+        let builds = private_dir(&tmp, "builds");
+        let store = private_dir(&tmp, "store");
+        let expected = tmp.path().join("expected");
+        let git = expected.join("git");
+        let sub_dir = git.join(&outer.rev).join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir(git.join(&plain.rev)).unwrap();
+        fs::write(expected.join("Cargo.lock"), &lock).unwrap();
+        fs::write(git.join(&outer.rev).join(".gitmodules"), &gitmodules).unwrap();
+        fs::write(git.join(&plain.rev).join("Cargo.toml"), "plain").unwrap();
+        if let Some(text) = sub {
+            fs::write(sub_dir.join("lib.rs"), text).unwrap();
+        }
+        let nar = nar_from_directory(&expected, |_| true).unwrap();
+        let (out, sri, _) = nar_out("cargo-deps-vendor-staging", &nar);
+        let src = stage_dir_object(&store, SRC_NAME, &[("Cargo.lock", lock.as_bytes())]);
+        let mut fetched = Vec::new();
+        let drv = plain_drv(&out, &sri, VENDOR_UTIL, phase, &[]);
+        let result = realize_with(drv, src, &builds, |request| {
+            let repos = [("outer", &outer), ("inner", &inner), ("plain", &plain)];
+            let (name, response) = repos
+                .into_iter()
+                .find_map(|(name, repo)| Some((name, repo.respond(request)?)))
+                .unwrap();
+            if request.body.is_some() {
+                fetched.push(name);
+            }
+            Ok(response)
+        });
+        fetched.sort_unstable();
+        (result.map(drop).map_err(|err| err.to_string()), fetched)
+    };
+
+    let once = ["inner", "outer", "plain"];
+    let again = ["inner", "outer", "outer", "plain"];
+    for phase in [ROOT_PHASE, BUILD_PHASE] {
+        let (result, fetched) = run(phase, Some("inner\n"));
+        result.unwrap();
+        assert_eq!(fetched, once);
+    }
+    // Only a repository with submodules is fetched again.
+    let (result, fetched) = run(ROOT_PHASE, None);
+    result.unwrap();
+    assert_eq!(fetched, again);
+
+    // Later versions always have them, and no other tree is accepted.
+    for (phase, sub, expected) in [
+        (BUILD_PHASE, None, &once[..]),
+        (BUILD_PHASE, Some("changed"), &once[..]),
+        (ROOT_PHASE, Some("changed"), &again[..]),
+    ] {
+        let (result, fetched) = run(phase, sub);
+        let err = result.unwrap_err();
+        assert!(err.contains("hash mismatch"), "{err}");
+        assert_eq!(fetched, expected);
     }
 }
 

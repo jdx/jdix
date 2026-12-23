@@ -929,7 +929,8 @@ impl Fixed {
             let mut ignored = None;
             match &recipe.kind {
                 Kind::CargoVendorStaging(staging) => {
-                    cargo_vendor::realize(&self.drv, staging, pool, &path, upstream)?;
+                    let matches = |path: &Path| self.matches(path);
+                    cargo_vendor::realize(&self.drv, staging, pool, &path, &matches, upstream)?;
                 }
                 Kind::NpmDeps(deps) => {
                     npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
