@@ -1,4 +1,5 @@
-//! nixpkgs' `mkComposerRepository` realized natively from synthetic lockfiles.
+//! nixpkgs' `mkComposerRepository` and `mkComposerVendor` realized natively from
+//! synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use jdix_nix_build::{
@@ -16,6 +17,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::TempDir;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+#[path = "composer_deps/vendor.rs"]
+mod vendor;
 
 const STORE: &str = "/nix/store/";
 const BASH: &str = "/nix/store/11111111111111111111111111111111-bash-5.2/bin/bash";
@@ -148,6 +152,27 @@ fn encode(nar: &mut Vec<u8>, node: &Node) {
     }
 }
 
+/// The directory with these files, which are in order.
+fn tree(files: &[(&'static str, &str)]) -> Node {
+    let mut entries = Vec::new();
+    let mut rest = files;
+    while let Some((name, text)) = rest.first() {
+        let Some((directory, _)) = name.split_once('/') else {
+            entries.push((*name, Node::Text((*text).to_owned())));
+            rest = &rest[1..];
+            continue;
+        };
+        let inside = |name: &'static str| name.strip_prefix(directory)?.strip_prefix('/');
+        let files: Vec<_> = rest
+            .iter()
+            .map_while(|(name, text)| Some((inside(name)?, *text)))
+            .collect();
+        entries.push((directory, tree(&files)));
+        rest = &rest[files.len()..];
+    }
+    Node::Dir(entries)
+}
+
 fn hash(node: &Node) -> FixedHash {
     let mut nar = Vec::new();
     tokens(&mut nar, &["nix-archive-1"]);
@@ -272,21 +297,22 @@ impl Dirs {
 
     /// The source with a `composer.lock`, and `lock_file` beside it.
     fn inputs(&self, lock: &str, lock_file: Option<&str>) -> StoreInputs {
-        self.project(&[("composer.lock", lock)], lock_file)
+        self.source(&[("composer.lock", lock)], lock_file)
     }
 
-    /// The source with `files`, which are in the order of their names.
-    fn project(&self, files: &[(&'static str, &str)], lock_file: Option<&str>) -> StoreInputs {
+    /// The source with `files` in the order of their names, and `lock_file`
+    /// beside it.
+    fn source(&self, files: &[(&'static str, &str)], lock_file: Option<&str>) -> StoreInputs {
         let src = self.store.join(SRC);
         fs::create_dir(&src).unwrap();
+        for (name, text) in files {
+            let path = src.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
         let mut nar = Vec::new();
         tokens(&mut nar, &["nix-archive-1"]);
-        let mut nodes = Vec::new();
-        for (name, text) in files {
-            fs::write(src.join(name), text).unwrap();
-            nodes.push((*name, Node::Text((*text).to_owned())));
-        }
-        encode(&mut nar, &Node::Dir(nodes));
+        encode(&mut nar, &tree(files));
         let mut objects = vec![(SRC, src, nar)];
         if let Some(text) = lock_file {
             let path = self.store.join(LOCK_FILE);
@@ -522,6 +548,11 @@ fn fails_closed_on_unsupported_lockfiles() {
         (r#""dist""#, r#""other""#, "has no dist of acme/one"),
         (TWO_URL, "http://example.invalid/two.zip", "unsupported URL"),
         (TWO_URL, "https://u:p@example.invalid/a", "unsupported URL"),
+        (
+            TWO_URL,
+            "https://example.invalid/%reference%.zip",
+            "unsupported URL",
+        ),
         (r#""shasum": """#, r#""shasum": "12""#, "shasum \"12\""),
         (r#""packages""#, r#""none""#, "missing field `packages`"),
     ] {
@@ -536,11 +567,26 @@ fn fails_closed_on_unsupported_lockfiles() {
 }
 
 #[test]
+fn fills_in_the_package_in_urls() {
+    let dirs = Dirs::new();
+    let url = "https://example.invalid/%package%/%prettyVersion%.zip";
+    let inputs = dirs.inputs(&lock().replace(TWO_URL, url), None);
+    let mut requested = Vec::new();
+    let result = dirs.realize(&deps(repository(false)), &inputs, |url| {
+        requested.push(url.to_owned());
+        get(url)
+    });
+    assert!(matches!(result, Err(BuildError::Fetch { .. })));
+    let url = "https://example.invalid/acme/two/dev-feature/x.zip";
+    assert_eq!(requested.last().unwrap(), url);
+}
+
+#[test]
 fn refuses_packages_that_composer_takes_from_their_repositories() {
     let realize = |preferred: Value, get: fn(&str) -> io::Result<Cursor<Vec<u8>>>| {
         let project = json!({ "config": { "preferred-install": preferred } }).to_string();
         let dirs = Dirs::new();
-        let inputs = dirs.project(
+        let inputs = dirs.source(
             &[("composer.json", &project), ("composer.lock", &lock())],
             None,
         );
@@ -586,7 +632,7 @@ fn knows_the_versions_that_composer_calls_development_versions() {
         package["version_normalized"] = normalized;
         let lock = lock.to_string();
         let dirs = Dirs::new();
-        let inputs = dirs.project(
+        let inputs = dirs.source(
             &[("composer.json", &project), ("composer.lock", &lock)],
             None,
         );
@@ -661,15 +707,57 @@ fn bounds_the_directories_of_packages() {
         json!({ "packages": packages, "packages-dev": [], "plugin-api-version": "2.6.0" })
             .to_string()
     };
-    for (count, depth, reason) in [
-        (4_000, 100, "too many files and directories"),
-        (1, 255, "more than 256 deep in the output"),
+    let archives = |count: usize, url: &str| {
+        let packages: Vec<_> = (0..count)
+            .map(|n| {
+                json!({
+                    "name": format!("acme/p{n}"),
+                    "version": "1",
+                    "dist": { "type": "zip", "url": url },
+                })
+            })
+            .collect();
+        json!({ "packages": packages }).to_string()
+    };
+    let url = "https://example.invalid/";
+    // Few bytes in the lockfile, and many with the package filled in.
+    let name = format!("acme/{}", "p".repeat(250));
+    let long_url = archives(1, &format!("{url}{}", "%package%".repeat(17)));
+    let long_url = long_url.replace("acme/p0", &name);
+    let long_version = archives(1, &format!("{url}{}", "%prettyVersion%".repeat(17)));
+    let long_version = long_version.replace("\"1\"", &format!("\"{}\"", "1".repeat(255)));
+    let long_name = packages(1, 1).replace("acme/p0", &format!("acme/{}", "p".repeat(251)));
+    for (lock, reason) in [
+        (packages(4_000, 100), "too many files and directories"),
+        (
+            packages(1, 127),
+            "a version of acme/p0 with more than 255 bytes",
+        ),
+        (long_name, "a package name with more than 255 bytes"),
+        (long_url, "with more than 4096 bytes"),
+        (long_version, "with more than 4096 bytes"),
+        (
+            archives(1, &format!("{url}{}", "a".repeat(4096))),
+            "a URL of acme/p0 with more than 4096 bytes",
+        ),
+        (archives(10_001, url), "more than 10000 packages"),
     ] {
         let dirs = Dirs::new();
-        let inputs = dirs.inputs(&packages(count, depth), None);
+        let inputs = dirs.inputs(&lock, None);
         let error = dirs
             .realize(&deps(repository(false)), &inputs, no_download)
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
     }
+}
+
+/// A URL of the longest size is requested.
+#[test]
+fn accepts_long_urls_of_archives() {
+    let url = format!("https://example.invalid/{}", "a".repeat(4096 - 24));
+    assert_eq!(url.len(), 4096);
+    let dirs = Dirs::new();
+    let inputs = dirs.inputs(&lock().replace(TWO_URL, &url), None);
+    let result = dirs.realize(&deps(repository(false)), &inputs, get);
+    assert!(matches!(result, Err(BuildError::Fetch { url: requested, .. }) if requested == url));
 }

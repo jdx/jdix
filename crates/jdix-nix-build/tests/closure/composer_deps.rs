@@ -1,5 +1,5 @@
-//! ClosurePlan's choice among `mkComposerRepository` siblings with the same
-//! output, and the repository it realizes from a cached source.
+//! ClosurePlan's choice among `mkComposerRepository` or `mkComposerVendor`
+//! siblings with the same output, and what it realizes from a cached source.
 use super::*;
 use std::io::Write;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -149,4 +149,150 @@ fn realizes_a_repository_from_cached_sources() {
         .unwrap();
     assert_eq!(report.fetched[0].store_path, output().0);
     assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected()));
+}
+
+const VENDOR_HOOKS: &str = "/nix/store/33333333333333333333333333333333-composer-2.8.11 /nix/store/33333333333333333333333333333333-composer-vendor-hook.sh";
+const VENDOR: &str = "app-composer-vendor-1.0";
+const VERSIONS_URL: &str =
+    "https://raw.githubusercontent.com/composer/composer/2.8.11/src/Composer/InstalledVersions.php";
+const INSTALLED_JSON: &str = r#"{
+    "packages": [
+        {
+            "name": "acme/one",
+            "version": "1.0",
+            "version_normalized": "1.0.0.0",
+            "dist": {
+                "type": "zip",
+                "url": "https://example.invalid/one.zip",
+                "shasum": ""
+            },
+            "type": "library",
+            "installation-source": "dist",
+            "install-path": "../acme/one"
+        }
+    ],
+    "dev": false,
+    "dev-package-names": []
+}
+"#;
+const INSTALLED_PHP: &str = r"<?php return array(
+    'root' => array(
+        'name' => '__root__',
+        'pretty_version' => '2.0',
+        'version' => '2.0.0.0',
+        'reference' => null,
+        'type' => 'library',
+        'install_path' => __DIR__ . '/../../',
+        'aliases' => array(),
+        'dev' => false,
+    ),
+    'versions' => array(
+        '__root__' => array(
+            'pretty_version' => '2.0',
+            'version' => '2.0.0.0',
+            'reference' => null,
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../../',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+        'acme/one' => array(
+            'pretty_version' => '1.0',
+            'version' => '1.0.0.0',
+            'reference' => null,
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../acme/one',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+    ),
+);
+";
+
+fn expected_vendor() -> Node {
+    let file = |text: &str| Node::File(text.into(), false);
+    let one = Node::Dir(vec![("composer.json", file("{}"))]);
+    let composer = Node::Dir(vec![
+        ("InstalledVersions.php", file("<?php")),
+        ("installed.json", file(INSTALLED_JSON)),
+        ("installed.php", file(INSTALLED_PHP)),
+    ]);
+    let vendor = vec![
+        ("acme", Node::Dir(vec![("one", one)])),
+        ("composer", composer),
+    ];
+    Node::Dir(vec![
+        ("composer.json", file("{}")),
+        ("composer.lock", file(LOCK)),
+        ("vendor", Node::Dir(vendor)),
+    ])
+}
+
+/// `mkComposerVendor` of the same project.
+fn vendor(lock: &str) -> (String, Value) {
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, &expected_vendor());
+    let hash = FixedHash::Nar(Sha256::digest(&nar).into());
+    let out = FixedOutput::from_hash(VENDOR, hash).unwrap().path;
+    let mut drv = repository(lock, None);
+    drv["name"] = json!(VENDOR);
+    drv["outputs"]["out"]["hash"] = json!(hash.sri());
+    for (key, value) in [
+        ("name", VENDOR),
+        ("version", "2.0"),
+        ("composerNoPlugins", "1"),
+        ("composerNoScripts", "1"),
+        ("dontCheckForBrokenSymlinks", "1"),
+        ("nativeBuildInputs", VENDOR_HOOKS),
+        ("out", &out),
+        ("outputHash", &hash.sri()),
+    ] {
+        drv["env"][key] = json!(value);
+    }
+    (out, drv)
+}
+
+#[test]
+fn plans_and_realizes_a_vendor_directory_from_cached_sources() {
+    let (out, good) = vendor(PHP_LOCK);
+    let mut patched = good.clone();
+    patched["env"]["postPatch"] = json!("rm composer.lock");
+    for (first, second, chosen) in [
+        (good.clone(), patched.clone(), SRC_DRV),
+        (patched, good.clone(), SRC2_DRV),
+        (vendor(UNCACHED).1, good, SRC2_DRV),
+    ] {
+        let mut closure = siblings(first, second);
+        closure.sources.insert(UNCACHED.into());
+        for drv in [SRC_DRV, SRC2_DRV] {
+            let entry = closure.derivations.get_mut(drv).unwrap();
+            entry.outputs.insert("out".into(), out.clone());
+        }
+        closure.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["src"] = json!(out);
+        let mut cache = cache();
+        let project = Node::File(b"{}".into(), false);
+        cache.add(PHP_SRC, Node::Dir(vec![("composer.json", project)]), &[]);
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        assert_eq!(plan.fetches(), [chosen]);
+
+        closure.drv_path = chosen.into();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        let get = |url: &str| {
+            Ok(Cursor::new(match url {
+                ONE_URL => zip(),
+                VERSIONS_URL => b"<?php".to_vec(),
+                other => panic!("unexpected download of {other}"),
+            }))
+        };
+        let report = plan
+            .execute_trusted(&mut BuildCache::default(), get, &dirs.prefix, &dirs.prefix)
+            .unwrap();
+        assert_eq!(report.fetched[0].store_path, out);
+        assert_eq!(
+            report.fetched[0].nar_hash,
+            node_nar_hash(&expected_vendor())
+        );
+    }
 }

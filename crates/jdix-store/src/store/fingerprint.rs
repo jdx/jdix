@@ -33,6 +33,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The private state of the store `<parent>/<name>` lives in
 /// `<parent>/.mise-pkg-state-<name>`.
@@ -52,6 +53,9 @@ thread_local! {
     pub(crate) static MATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The bytes of manifests a batch may hold on this thread.
     pub(crate) static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(LIMIT) };
+    /// The budget for the snapshots that this thread stages.
+    pub(super) static STAGED: std::cell::Cell<&'static Budget> =
+        const { std::cell::Cell::new(&HELD) };
 }
 
 /// Verify the existing object at `path` in `store`, which `full` hashes in
@@ -150,34 +154,102 @@ pub(super) fn evidence(
     Some([identity(&root), identity(&manifest)])
 }
 
+/// The bytes of snapshots that staged objects may hold together until they
+/// are published. An install stages many objects ahead, and each snapshot
+/// may be as large as a manifest.
+pub(super) struct Budget(AtomicU64);
+
+/// Shared by every install in the process. One object may use all of it.
+static HELD: Budget = Budget::new(LIMIT);
+
+impl Budget {
+    pub(super) const fn new(limit: u64) -> Self {
+        Self(AtomicU64::new(limit))
+    }
+
+    #[cfg(test)]
+    pub(super) fn left(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn lease(&'static self) -> Lease {
+        Lease {
+            budget: self,
+            bytes: 0,
+        }
+    }
+}
+
+/// One snapshot's share of a [Budget], returned when dropped.
+struct Lease {
+    budget: &'static Budget,
+    bytes: u64,
+}
+
+impl Lease {
+    /// Grow this share to `bytes`, or fail if the budget lacks the rest.
+    fn cover(&mut self, bytes: u64) -> io::Result<()> {
+        let more = bytes.saturating_sub(self.bytes);
+        let left = &self.budget.0;
+        let mut current = left.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .checked_sub(more)
+                .ok_or_else(|| invalid("too many snapshots held"))?;
+            match left.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.bytes += more;
+        Ok(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.budget.0.fetch_add(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// A freshly extracted tree's snapshot, taken before its full hash, for
 /// [record_published] to record once the tree is published.
 pub(super) struct Staged {
     directory: PathBuf,
     snapshot: Vec<u8>,
     header: usize,
+    held: Lease,
 }
 
 /// Before the full hash of `tree`, freshly extracted for the store name
 /// `name` with the signed NAR size and hash, snapshot it and wait for the
 /// clock to pass its change times, as [verify] does before its hash. None
-/// if nothing can be recorded, which only leaves the first reuse to hash.
+/// if nothing can be recorded, or if the snapshots already held leave no
+/// room for this one. Either only leaves the first reuse to hash.
 pub(super) fn stage(
     store: &Path,
     tree: &Path,
     name: &OsStr,
     (nar_size, nar_hash): (u64, &str),
 ) -> Option<Staged> {
+    #[cfg(not(test))]
+    let budget = &HELD;
+    #[cfg(test)]
+    let budget = STAGED.get();
     let directory = directory(store).ok()?;
     create(&directory).and_then(|()| open(&directory)).ok()?;
     let mut before = binding(name, nar_size, nar_hash);
     let header = before.len();
-    snapshot(tree, &mut before).ok()?;
+    let mut held = budget.lease();
+    snapshot_within(tree, &mut before, &mut |bytes| held.cover(bytes)).ok()?;
+    // The lease counts the bytes used, not the room left to grow.
+    before.shrink_to_fit();
     settle(&directory, &before[header..]).ok()?;
     Some(Staged {
         directory,
         snapshot: before,
         header,
+        held,
     })
 }
 
@@ -197,6 +269,7 @@ pub(super) fn record_published(staged: Staged, path: &Path) {
         directory,
         snapshot: before,
         header,
+        held: _held,
     } = staged;
     let Some(name) = path.file_name() else {
         return;
@@ -248,7 +321,7 @@ pub(super) fn renamed_only(before: &[u8], after: &[u8]) -> bool {
 /// Every entry of every object is checked on one set of threads, so many
 /// small objects take no longer than one large one with as many entries.
 pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     let Ok(directory) = directory(store) else {
         return vec![false; objects.len()];
@@ -462,7 +535,7 @@ fn scratch<T>(
     kind: &str,
     create: impl Fn(&Path) -> io::Result<T>,
 ) -> io::Result<(PathBuf, T)> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     static NAMES: AtomicUsize = AtomicUsize::new(0);
     for _ in 0..100 {
         let n = NAMES.fetch_add(1, Ordering::Relaxed);
@@ -595,8 +668,17 @@ fn bytes_field(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Append the metadata of every entry under `root`, root first, in sorted
 /// order, without following links. Bounded like an object.
 pub(super) fn snapshot(root: &Path, out: &mut Vec<u8>) -> io::Result<()> {
+    snapshot_within(root, out, &mut |_| Ok(()))
+}
+
+/// [snapshot], which stops when `admit` refuses the size `out` has reached.
+fn snapshot_within(
+    root: &Path,
+    out: &mut Vec<u8>,
+    admit: &mut dyn FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
     let mut remaining = crate::nar::MAX_NODES;
-    entry(root, &mut Vec::new(), out, 0, &mut remaining)
+    entry(root, &mut Vec::new(), out, 0, &mut remaining, admit)
 }
 
 fn entry(
@@ -605,6 +687,7 @@ fn entry(
     out: &mut Vec<u8>,
     depth: usize,
     remaining: &mut usize,
+    admit: &mut dyn FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
     if depth > crate::nar::MAX_DEPTH {
         return Err(invalid("stored tree exceeds depth limit"));
@@ -618,6 +701,7 @@ fn entry(
     if out.len() as u64 + 8 > LIMIT {
         return Err(invalid("too many entries to record"));
     }
+    admit(out.len() as u64)?;
     if directory {
         // No more names than the entries left, before any are sorted.
         let mut names = Vec::new();
@@ -634,7 +718,14 @@ fn entry(
                 relative.push(b'/');
             }
             relative.extend(name.as_bytes());
-            entry(&path.join(&name), relative, out, depth + 1, remaining)?;
+            entry(
+                &path.join(&name),
+                relative,
+                out,
+                depth + 1,
+                remaining,
+                admit,
+            )?;
             relative.truncate(len);
         }
     }
