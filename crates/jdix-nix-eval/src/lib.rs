@@ -304,6 +304,18 @@ pub enum Error {
     MissingShallowGit(Box<ShallowGitRequest>),
     InvalidSourcePath,
     MissingSource(String),
+    /// The flake's own Git worktree has this file, but its source does not,
+    /// because Git does not track it. The evaluator never looks outside of a
+    /// source: a caller that can puts this in place of [Self::MissingSource],
+    /// or of [Self::Inputs] for a `flake.lock`. The message is Nix's.
+    UntrackedSource {
+        /// Relative to `repository`, slash-separated.
+        path: String,
+        /// The root of the worktree.
+        repository: std::path::PathBuf,
+        /// Whether an ignore rule covers it, so `git add` needs `-f`.
+        ignored: bool,
+    },
     /// A verified source file could not be read again, for example because
     /// its cache file changed after verification.
     SourceRead(String),
@@ -384,6 +396,17 @@ impl fmt::Display for Error {
             ),
             Self::InvalidSourcePath => f.write_str("invalid virtual source path"),
             Self::MissingSource(path) => write!(f, "missing source file {path:?}"),
+            Self::UntrackedSource {
+                path,
+                repository,
+                ignored,
+            } => write!(
+                f,
+                "Path '{path}' in the repository \"{root}\" is not tracked by Git.\n\
+                 To make it visible to Nix, run:\n\ngit -C \"{root}\" add {force}-N \"{path}\"",
+                force = if *ignored { "-f " } else { "" },
+                root = repository.display()
+            ),
             Self::SourceRead(reason) => write!(f, "reading a verified source: {reason}"),
             Self::Inputs(error) => write!(f, "checking flake inputs: {error}"),
             Self::InvalidLock => {

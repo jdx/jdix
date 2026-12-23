@@ -354,7 +354,7 @@ struct Granted {
     /// The rest.
     needs: Needs,
     /// What has to be trusted before a new grant counts.
-    first: Vec<Named>,
+    first: Vec<(Named, &'static str)>,
 }
 
 fn flake_dir(flake: &Flake) -> &str {
@@ -383,7 +383,7 @@ impl Granted {
         let Ok(standing) = store().and_then(|store| standing(&store, &flake.root)) else {
             return Ok(Self {
                 needs,
-                first: vec![named],
+                first: vec![(named, base_args())],
                 ..Self::default()
             });
         };
@@ -480,7 +480,7 @@ fn allow_commands(
     root: &Path,
     named: &Named,
     wanted: &[(Grant, Option<&Path>)],
-    first: &[Named],
+    first: &[(Named, &str)],
 ) -> String {
     let mut by_dir = BTreeMap::<PathBuf, Vec<&Grant>>::new();
     for (grant, file) in wanted {
@@ -496,7 +496,10 @@ fn allow_commands(
             .or_default()
             .push(grant);
     }
-    let mut commands: Vec<String> = first.iter().map(|named| named.trust(base_args())).collect();
+    let mut commands: Vec<String> = first
+        .iter()
+        .map(|(named, args)| named.trust(args))
+        .collect();
     for (dir, grants) in by_dir {
         let grants: String = grants
             .iter()

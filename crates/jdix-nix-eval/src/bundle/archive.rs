@@ -675,10 +675,12 @@ impl<'a> Archives<'a> {
                 if self.cached.get() >= self.path_limit {
                     return Err(Error::Limit);
                 }
-                let (name, entry) = archive.storage.source().resolve(path).map_err(|e| match e
-                    .kind()
-                {
-                    ErrorKind::NotFound => Error::MissingSource(path.into()),
+                let source = archive.storage.source();
+                let (name, entry) = source.resolve(path).map_err(|e| match e.kind() {
+                    ErrorKind::NotFound => {
+                        source.record_missing(path);
+                        Error::MissingSource(path.into())
+                    }
                     _ => Error::InvalidSourcePath,
                 })?;
                 let index = match entry {

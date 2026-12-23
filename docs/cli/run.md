@@ -10,6 +10,7 @@ Run a flake app or a package's main program
 - **`[-- ARGS]…`** — Arguments for the program
 
 ## Flags
+- **`--gpu`** — Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
 - **`-L --print-build-logs`** — Stream builder logs to stderr
 - **`--no-build`** — Substitute from binary caches only; fail rather than building locally
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command

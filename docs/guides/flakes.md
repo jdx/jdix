@@ -38,7 +38,56 @@ When invoked with `--json`, `jdix` emits:
 [{"drvPath":"/nix/store/...-app.drv","outputs":{"out":"/nix/store/...-app"}}]
 ```
 
+Build every package of the flake for your system with `--all`:
+
+```sh
+jdix build --all
+jdix build --all -k          # continue after a failure
+jdix build --all --dry-run
+```
+
+This builds `packages.<system>`, not `legacyPackages`. A package that nixpkgs marks as broken or unsupported on your system is skipped with a warning. Any other package that does not evaluate or build is a failure. `--all` cannot be combined with `-o`.
+
+With `--json`, each entry also has the package's `name` and a `status`: `built`, `planned` (with `--dry-run`) or `skipped`. A skipped package has a `reason`, `broken` or `unsupported`, and no `outputs`:
+
+```json
+[{"drvPath":"/nix/store/...-app.drv","name":"app","outputs":{"out":"/home/you/.jdix/..."},"status":"built"},{"name":"old","reason":"broken","status":"skipped"}]
+```
+
 *(Need upstream `nix build` behavior including automatic `./result` symlinks? Use `jdix nix build` or the `nix` symlink.)*
+
+## Running checks
+
+Build everything in `checks.<system>`, or only the checks you name:
+
+```sh
+jdix check
+jdix check clippy fmt
+jdix check --flake github:OWNER/REPO
+```
+
+`jdix check` continues after a failure, so one CI run reports every broken check, and exits 1 if any failed:
+
+```text
+failed clippy
+passed fmt
+passed tests
+```
+
+Errors, the output of a failed build and a summary such as `1 of 3 checks failed: clippy` go to stderr. Other options:
+
+- `--fail-fast` stops at the first failure and reports the rest as `skipped`.
+- `--dry-run` evaluates the checks and shows what would be built, without building. This is what `nix flake check --no-build` does.
+- `--no-build` only downloads from binary caches, as in `jdix build`. A check that would have to be built fails.
+- `--json` prints one object:
+
+```json
+{"checks":[{"drvPath":"/nix/store/...-clippy.drv","error":"builder failed with exit status: 101","name":"clippy","status":"failed"}],"system":"x86_64-linux"}
+```
+
+`status` is `passed`, `failed`, `skipped` or `planned` (with `--dry-run`). `drvPath` is missing if a check did not evaluate or was skipped.
+
+Unlike `nix flake check`, `jdix check` looks only at `checks`. It does not evaluate packages, dev shells or NixOS configurations. To also build the packages, run `jdix build --all`. A flake without checks for your system is a warning, not a failure.
 
 ## Executing tools & running flake apps
 
@@ -58,6 +107,31 @@ jdix run nixpkgs#jq -- '.version' package.json
 ```
 
 Everything after `--` is forwarded verbatim to the command or application.
+
+## OpenGL and Vulkan programs on Linux
+
+Outside NixOS, graphical programs from nixpkgs find no GPU driver, even if your system has one. They fail with messages such as `eglInitialize failed`, `couldn't find RGB GLX visual or fbconfig` or `ERROR_INCOMPATIBLE_DRIVER`. Add `--gpu` to give them Mesa:
+
+```sh
+jdix run --gpu nixpkgs#alacritty
+jdix x --gpu nixpkgs#vulkan-tools -- vulkaninfo --summary
+jdix dev --gpu
+```
+
+`jdix` takes Mesa from the same nixpkgs as the program: the flake's locked `nixpkgs` input, or the flake itself for `nixpkgs#...`. The first use downloads about 250 MB from your binary caches. Mesa is never built locally. If it cannot be had, the program does not start.
+
+To turn it on for every `run`, `x` and `dev`, use your own configuration. A project's `jdix.toml` cannot set it.
+
+```sh
+jdix config set gpu true --global
+```
+
+- **NVIDIA:** Mesa supports AMD and Intel GPUs, and NVIDIA GPUs with the open `nouveau` driver. It does not support NVIDIA's own driver. `jdix` warns when that driver is loaded, and programs use another GPU or render in software.
+- **Programs started by the command** inherit the settings, including your system's own programs in a `jdix dev --gpu` shell. They fall back to your system's drivers if they cannot load this Mesa. The exception is OpenGL through GLX on a system with an older glibc than nixpkgs and no `libGLX_indirect.so.0`, where it can fail.
+- **Variables you or the dev shell already set**, such as `GBM_BACKENDS_PATH`, stay as they are, with a warning.
+- **Not covered:** video decoding (VA-API and VDPAU), OpenCL and CUDA.
+
+`jdix env`, `mise` activation and the `nix` shim never change these variables. On NixOS, or with drivers in `/run/opengl-driver`, `--gpu` does nothing.
 
 ## Inspecting and managing `flake.lock`
 
@@ -93,11 +167,11 @@ jdix eval --expr '1 + 2' --json
 
 `jdix` follows upstream Nix's Git snapshot rules so evaluation matches `nix` byte-for-byte:
 
-- **Git repositories:** Includes tracked files (with their current working-tree contents) and ignores untracked files.
+- **Git repositories:** Includes tracked files (with their current working-tree contents) and ignores untracked files. When a flake needs a file that Git does not track, the error names it and gives the `git add` command.
 - **Dirty metadata:** Clean checkouts receive exact `self.rev`, `self.shortRev`, `self.lastModified`, and `self.revCount`; modified checkouts receive dirty metadata matching Nix.
 - **Subdirectory flakes:** `jdix build ./dev` reads `dev/flake.nix` and `dev/flake.lock` while allowing access to tracked files in the repository.
 - **Locking from a subdirectory:** like `jdix build`, `jdix lock` and `jdix update` search for `flake.nix` in the directories above, up to the top of the Git repository. They write `flake.lock` beside the `flake.nix` they find and print its path.
-- **Untracked locks:** in a Git repository, evaluation and Nix ignore a `flake.lock` that Git does not track. `jdix lock` and `jdix update` warn about one and print a `git add` command that you can copy. It works in any directory, and also if `.gitignore` names the file.
+- **Untracked locks:** in a Git repository, evaluation and Nix ignore a `flake.lock` that Git does not track. `jdix lock` and `jdix update` warn about one and print a `git add` command that you can copy. It works in any directory, and also if `.gitignore` names the file. `jdix nix flake lock` and `jdix nix flake update` add the file to the Git index without its contents, like `git add --intent-to-add`, as Nix does. They warn only about an ignored file.
 - **Selecting a subdirectory with `dir`:** `path:/src?dir=dev`, `git+file:///src?dir=dev` and `.?dir=dev` read the flake in `dev`, and `jdix lock` writes `dev/flake.lock`. A missing `dev/flake.nix` is an error.
 - **Parameters:** `jdix` never silently ignores a parameter of a flake reference. It uses it, sends it to the server of a download, or refuses it by name. A `narHash` is always checked, also for local flakes, before anything is evaluated or written. A parameter may be given only once, except in the URL of a tarball or file input, where the first one counts. Two different values of `narHash` or `rev` are refused there too. In such a URL, `narHash`, `rev`, `revCount`, `lastModified` and `dir` go to the lock as attributes, as in Nix, and the others are sorted and encoded as in Nix. The path is encoded as in Nix too, so `x.tar%2Egz` is locked as `x.tar.gz`. `jdix lock` warns about the parameters that Nix ignores, such as a repeated one. If the server names an immutable link with another commit than the declared `rev`, `jdix lock` stops, as Nix does. If the `rev` is not a full commit, `jdix lock` also warns, and evaluation fails only if it needs that input.
 - **Explicit `path:` references:** `jdix build path:.` includes untracked files and omits Git metadata.
@@ -109,12 +183,26 @@ jdix eval --expr '1 + 2' --json
 
 - `github:` (branches, tags, commits, and archive tarballs)
 - `git+https://`, `git+ssh://`, and `git+file://` (including shallow pins and pinned commits via `builtins.fetchGit`)
-- `tarball` URLs and FlakeHub releases
+- `tarball` URLs, NixOS channels and FlakeHub releases (see [Channels and other moving tarballs](#channels-and-other-moving-tarballs))
 - `path:` and local relative inputs (see [Local inputs](#local-inputs))
 - Evaluation-time fetches (`builtins.fetchTarball`, `builtins.fetchTree`, `builtins.fetchGit`) and import-from-derivation (IFD)
 - `builtins.getFlake "github:OWNER/REPO/REV"` with a full commit, optionally with `dir=` and `narHash=`. A flake that has inputs needs a `flake.lock` that pins them to GitHub commits, or to HTTPS tarballs and files that are also supported as inputs of your own flake. Other references are refused
 - `builtins.getFlake "https://HOST/PATH.tar.gz?narHash=sha256-..."`, optionally with `dir=`, under the same rules. The server may report a commit and a time for the tarball that `jdix` does not see, so a flake that reads its own `rev`, `shortRev`, `revCount`, `lastModified` or `lastModifiedDate` is refused, as is one whose result depends on whether the first three exist
 - `builtins.getFlake "path:/nix/store/...-source?narHash=sha256-..."`, optionally with `dir=`, under the same rules for inputs. The path must be the root of your flake's source, of one of its locked inputs or of a tree fetched during the same evaluation, and the hash must be the hash of that tree. This lets a flake in a subdirectory load the flake at the root of the same source with `"path:${self.sourceInfo}?narHash=${self.narHash}"`, after `builtins.unsafeDiscardStringContext`. As in Nix, the loaded flake has no `rev`, `lastModified` or `narHash`. Any other local path is refused, and so is a wrong hash, which Nix ignores
+
+### Channels and other moving tarballs
+
+An input can follow a NixOS channel through its tarball instead of `github:NixOS/nixpkgs`:
+
+```nix
+inputs.nixpkgs.url = "https://channels.nixos.org/nixos-26.11/nixexprs.tar.xz";
+```
+
+`jdix lock` pins it to the release that the channel names at that moment, with its `rev` and `lastModified`, and `jdix update` moves it to the current one. This works for the stable and unstable channels, as `.tar.xz` or `.tar.zst`.
+
+The channel names the release in an immutable link, from Nix's [Lockable HTTP Tarball Protocol](https://nix.dev/manual/nix/2.34/protocols/tarball-fetcher.html). Forgejo and Gitea do the same for a branch archive such as `https://codeberg.org/OWNER/REPO/archive/main.tar.gz`, and FlakeHub does for its releases. `jdix` records such a link as Nix does. If a server sends a link that `jdix` cannot evaluate, `jdix lock` warns and records the URL from your `flake.nix`, as it does for a server without links. In both cases the lock also pins the hash of the contents.
+
+If an earlier `jdix` locked a channel, the entry has the channel's own URL and evaluation refuses it. Run `jdix update nixpkgs` once to replace it.
 
 ### Local inputs
 
@@ -137,7 +225,7 @@ The error names the input and the flake that declares it. To supply a local path
 jdix build --override-input dep/lib git+file:///work/lib
 ```
 
-`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, the commands that use the flake (`jdix build`, `run`, `x`, `dev`, `env`, `eval` and `ls`) need the option too, and fail without it. Setting the path in your `flake.nix` works for every command.
+`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, the commands that use the flake (`jdix build`, `check`, `run`, `x`, `dev`, `env`, `eval` and `ls`) need the option too, and fail without it. Setting the path in your `flake.nix` works for every command.
 
 If the `flake.lock` of your own flake already has such an input, it is kept until you update that input or one above it: `jdix update dep` also resolves `dep/lib` again, and can refuse it. A lock does not record who named the path. If you wrote it with `jdix lock --override-input`, `jdix lock` keeps it, but `jdix update dep/lib` needs the option again:
 
@@ -153,7 +241,7 @@ jdix update dep/lib --override-input dep/lib git+file:///work/lib
 
 ## When a flake is evaluated again
 
-`jdix dev`, `env`, `x`, `build`, `run` and `nix path-info` save the evaluation of a local flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
+`jdix dev`, `env`, `x`, `build`, `check`, `run` and `nix path-info` save the evaluation of a local flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
 
 - every project file and directory listing that the evaluation read, including `flake.nix` and `flake.lock`
 - whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`)
@@ -172,5 +260,6 @@ These are evaluated every time:
 - flakes whose code fetches a source during evaluation
 - flakes with a locked input that `jdix` could not get, even if nothing needs it
 - `jdix eval` and `jdix ls`
+- the list of names that `jdix check` and `jdix build --all` start with. Each check or package is reused as above
 
 `-v` says whether an evaluation was reused, or why not. `jdix` keeps at most 256 evaluations or 512 MiB and removes the least recently used ones first. You can delete the directory at any time.

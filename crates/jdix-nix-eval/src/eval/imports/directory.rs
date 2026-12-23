@@ -353,7 +353,10 @@ impl<'a> Eval<'a> {
                     ErrorKind::NotFound | ErrorKind::NotADirectory if exists => {
                         Ok(Head::Bool(false))
                     }
-                    ErrorKind::NotFound => Err(Error::MissingSource(path)),
+                    ErrorKind::NotFound => {
+                        source.record_missing(&path);
+                        Err(Error::MissingSource(path))
+                    }
                     ErrorKind::QuotaExceeded => Err(Error::Limit),
                     _ => match self.closure_link(tree, &path) {
                         Some(at) => self.closure_query(op, &at, require_dir),

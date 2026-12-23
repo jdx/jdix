@@ -18,6 +18,7 @@ mod tree;
 use jdix_core::progress::Task;
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub use fingerprint::Check;
@@ -34,7 +35,6 @@ pub fn check_prefix_len<'a>(
     prefix: &Path,
     store_paths: impl IntoIterator<Item = &'a str>,
 ) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     let len = prefix.as_os_str().as_bytes().len();
     for path in store_paths {
         if path.len() <= len + 1 {
@@ -343,6 +343,15 @@ impl Report {
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.
+/// Fontconfig's caches of versions 7, 8, 9, 11 and 12 for 64-bit little-endian
+/// machines are rewritten and named after the relocated directories. In a
+/// closure with one, directories get the modification time 1, as in a Nix
+/// store, which the caches record. Not those of an object whose local name has
+/// fewer than 26 bytes, nor of any object that a link to a directory leads to
+/// from there, also through others: a later prefix can use such a name for
+/// something else. Fontconfig then reads the fonts there without the cache.
+/// With an `output` other than `prefix` one such name is enough for all,
+/// because the links lead nowhere yet.
 /// Unrecognized binaries without store references are copied unchanged.
 /// In a ConTeXt cache that nixpkgs' TeX Live wrote into `share/texmf-var`, the
 /// configuration's directory and the file databases in it are named after the
@@ -788,13 +797,25 @@ fn copy_all(
         });
         task.advance(1);
     }
+    state.font_caches.check()?;
     state.report.dangling = paths.dangling();
     // Seal before the device cache flush, which then covers the sealed
     // modes and cleared ACLs too.
+    let font_caches = state.font_caches.has_caches();
     let report = state.finish(output, |report| {
         if sealing {
-            for object in &report.objects {
-                tree::seal(&output.join(object.path.file_name().unwrap()))?;
+            let names = || (report.objects.iter()).map(|object| object.path.file_name().unwrap());
+            // All times first. A reused prefix is checked for its modes, not
+            // for its times, and a clone has its final mode from the start.
+            // The caches, which are no clones, don't until they are sealed.
+            if font_caches {
+                let times = tree::DirectoryTimes::new(output, paths)?;
+                for name in names() {
+                    tree::set_times(&output.join(name), times.of(name))?;
+                }
+            }
+            for name in names() {
+                tree::seal(&output.join(name))?;
             }
         }
         Ok(())

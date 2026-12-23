@@ -11,7 +11,7 @@ Trust a project, take trust back, ignore it, or show its answer and grants
 
 ## Flags
 - **`--show [KIND]`** — Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
-- **`--allow <ALLOW>`** — Grant: project, hook[:&lt;flake>#&lt;attr>=sha256:&lt;hex>], nix-config[=sha256:&lt;hex>], env:&lt;VAR>, ...
+- **`--allow <ALLOW>`** — Allow only this: nix-config[=sha256:&lt;hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)
 - **`--revoke <REVOKE>`** — Remove matching grants
 - **`--untrust`** — Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again
 

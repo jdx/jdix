@@ -492,7 +492,7 @@ fn a_revoked_cache_grant_does_not_live_on_in_a_saved_evaluation() {
     let run = || {
         let args = ["-v", "build", "--dry-run", "--json", "--offline"];
         let out = fx.jdix().args(args).arg(&reference).output().unwrap();
-        let refused = stderr(&out).contains("extra-substituters'");
+        let refused = stderr(&out).contains("ignoring the caches and keys");
         (refused, built(&out).1)
     };
     assert_eq!([run(), run()], [(true, false), (true, true)]);

@@ -9,11 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod imports;
+mod untracked;
 
 const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
 
 /// A local path flake. The snapshot owns the contents of selected files,
 /// including the lock. It does not grant network or build permissions.
+/// Clones share the contents.
+#[derive(Clone)]
 pub struct LocalFlake {
     snapshot: SourceSnapshot,
     lock: String,
@@ -25,6 +28,8 @@ pub struct LocalFlake {
     profile: ClosureProfile,
     omitted_gitlinks: bool,
     archive: bool,
+    // The Git worktree of the snapshot, to explain a file it lacks.
+    checkout: Option<PathBuf>,
 }
 
 impl LocalFlake {
@@ -117,6 +122,7 @@ impl LocalFlake {
             last_modified: None,
             omitted_gitlinks,
             archive: false,
+            checkout: None,
             profile: ClosureProfile::default(),
         })
     }
@@ -455,13 +461,15 @@ impl LocalFlake {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        let root = self.bound_source(inputs)?;
+        let trace = SourceTrace::new();
+        let root = self.explained_source(inputs, &trace)?;
         inputs.resolve_installable_at(
             &root,
             &self.flake_dir,
             system,
             installable,
             self.source_options(),
+            |err| self.explain(&trace, err),
         )
     }
 
@@ -489,7 +497,8 @@ impl LocalFlake {
         fetcher: &dyn crate::LockedFetcher,
         environment: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        let root = self.bound_source(inputs)?;
+        let trace = SourceTrace::new();
+        let root = self.explained_source(inputs, &trace)?;
         inputs.resolve_installable_at(
             &root,
             &self.flake_dir,
@@ -500,6 +509,7 @@ impl LocalFlake {
                 environment,
                 ..self.source_options()
             },
+            |err| self.explain(&trace, err),
         )
     }
 
@@ -513,17 +523,23 @@ impl LocalFlake {
         request: jdix_nix_eval::verified::AttributeRequest<'_>,
         fetcher: Option<&dyn crate::LockedFetcher>,
     ) -> Result<jdix_nix_eval::verified::EvaluatedAttribute, BuildError> {
-        let root = self.bound_source(inputs)?;
-        inputs.evaluate_attribute_at(
-            &root,
-            &self.flake_dir,
-            system,
-            request,
-            SourceOptions {
-                fetcher,
-                ..self.source_options()
-            },
-        )
+        let trace = SourceTrace::new();
+        let root = self.explained_source(inputs, &trace)?;
+        inputs
+            .evaluate_attribute_at(
+                &root,
+                &self.flake_dir,
+                system,
+                request,
+                SourceOptions {
+                    fetcher,
+                    ..self.source_options()
+                },
+            )
+            .map_err(|err| match err {
+                BuildError::Eval(err) => BuildError::Eval(self.explain(&trace, err)),
+                other => other,
+            })
     }
 
     /// Like [Self::resolve_installable_with_fetches], recording which parts
@@ -537,18 +553,25 @@ impl LocalFlake {
         installable: Installable<'_>,
         fetcher: Option<&dyn crate::LockedFetcher>,
     ) -> Result<TracedResolution, BuildError> {
-        self.trace(inputs, system, installable, fetcher, |root, fetcher| {
-            inputs.resolve_installable_at(
-                root,
-                &self.flake_dir,
-                system,
-                installable,
-                SourceOptions {
-                    fetcher,
-                    ..self.source_options()
-                },
-            )
-        })
+        self.trace(
+            inputs,
+            system,
+            installable,
+            fetcher,
+            |root, trace, fetcher| {
+                inputs.resolve_installable_at(
+                    root,
+                    &self.flake_dir,
+                    system,
+                    installable,
+                    SourceOptions {
+                        fetcher,
+                        ..self.source_options()
+                    },
+                    |err| self.explain(trace, err),
+                )
+            },
+        )
     }
 
     // Evaluate with `evaluate`, which gets the traced snapshot and a fetcher
@@ -561,6 +584,7 @@ impl LocalFlake {
         fetcher: Option<&dyn crate::LockedFetcher>,
         evaluate: impl FnOnce(
             &LargeSource<'_>,
+            &SourceTrace,
             Option<&dyn crate::LockedFetcher>,
         ) -> Result<ResolvedInstallable, BuildError>,
     ) -> Result<TracedResolution, BuildError> {
@@ -573,6 +597,7 @@ impl LocalFlake {
         });
         let resolved = evaluate(
             &root,
+            &trace,
             counted
                 .as_ref()
                 .map(|fetcher| fetcher as &dyn crate::LockedFetcher),

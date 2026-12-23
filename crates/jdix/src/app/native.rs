@@ -4,7 +4,7 @@
 use super::args::{self, Globals};
 use super::settings::{self, ProjectCaches};
 use super::shell::{self, DevShell, Enter, Hook};
-use super::{Context, Error, Result, eval, flake, gc, path_info, settings_cli};
+use super::{Context, Error, Result, eval, flake, gc, gpu, path_info, settings_cli};
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -52,6 +52,7 @@ pub enum Verb {
     Run(Run),
     Env(Env),
     Build(Build),
+    Check(Check),
     Eval(Eval),
     Info(Info),
     Ls(Ls),
@@ -108,7 +109,7 @@ impl Deny {
     }
 }
 
-/// Build and evaluation flags shared by `build`, `x`, and `run`
+/// Build and evaluation flags shared by `build`, `check`, `x`, and `run`
 #[derive(Args, Default)]
 pub struct BuildFlags {
     /// Stream builder logs to stderr
@@ -167,6 +168,9 @@ pub struct Dev {
     /// Override a flake input for this command
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
+    /// Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
+    #[usage(long)]
+    pub gpu: bool,
     #[usage(flatten)]
     pub deny: Deny,
     /// Flake reference with an optional attribute path
@@ -184,6 +188,9 @@ pub struct X {
     /// Run the dev shell's shellHook first
     #[usage(long)]
     pub hook: bool,
+    /// Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
+    #[usage(long)]
+    pub gpu: bool,
     #[usage(flatten)]
     pub build: BuildFlags,
     #[usage(flatten)]
@@ -199,6 +206,9 @@ pub struct X {
 /// Run a flake app or a package's main program
 #[derive(Args)]
 pub struct Run {
+    /// Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
+    #[usage(long)]
+    pub gpu: bool,
     #[usage(flatten)]
     pub build: BuildFlags,
     #[usage(flatten)]
@@ -254,11 +264,46 @@ pub struct Build {
     /// Continue after a failed build
     #[usage(short = 'k', long)]
     pub keep_going: bool,
+    /// Build every package of each flake for this system, except those that
+    /// nixpkgs marks as broken or unsupported
+    #[usage(long)]
+    pub all: bool,
     #[usage(flatten)]
     pub build: BuildFlags,
     /// Flake references with optional attribute paths and ^outputs
     #[usage(arg)]
     pub refs: Vec<String>,
+}
+
+/// Build a flake's checks and report which ones failed
+///
+/// Runs every check in checks.<system>, or only the named ones, and continues
+/// after a failure. Exits 1 if any check failed. Other outputs, such as packages
+/// and NixOS configurations, are not evaluated.
+///
+/// To evaluate the checks without building them, as `nix flake check --no-build`
+/// does, use --dry-run. As in the other commands, --no-build allows downloads
+/// from binary caches and fails a check that has to be built here.
+#[derive(Args)]
+#[usage(effect = "write")]
+pub struct Check {
+    /// The flake (default: the one here)
+    #[usage(long)]
+    pub flake: Option<String>,
+    /// Stop at the first failed check
+    #[usage(long)]
+    pub fail_fast: bool,
+    /// Print JSON
+    #[usage(long)]
+    pub json: bool,
+    /// Evaluate the checks and show what would be built
+    #[usage(long)]
+    pub dry_run: bool,
+    #[usage(flatten)]
+    pub build: BuildFlags,
+    /// Names of checks to run; all when none
+    #[usage(arg)]
+    pub names: Vec<String>,
 }
 
 /// Evaluate a flake attribute or an expression
@@ -471,7 +516,7 @@ pub struct Trust {
     /// Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
     #[usage(long, value_name = "KIND")]
     pub show: Option<Option<String>>,
-    /// Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...
+    /// Allow only this: nix-config[=sha256:<hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)
     #[usage(long, var)]
     pub allow: Vec<String>,
     /// Remove matching grants
@@ -495,6 +540,18 @@ pub struct Trust {
 }
 
 impl Trust {
+    /// Whether this records a yes to the whole project.
+    fn is_yes(&self) -> bool {
+        !self.takes_back() && self.show.is_none() && self.allow.is_empty() && self.revoke.is_empty()
+    }
+
+    /// Whether this only takes back what was recorded.
+    fn takes_back(&self) -> bool {
+        self.untrust
+            || self.ignore
+            || (!self.revoke.is_empty() && self.allow.is_empty() && self.show.is_none())
+    }
+
     /// Whether this only shows or takes back what was recorded.
     fn allows_nothing(&self) -> bool {
         // `--show hook` and the like evaluate the project.
@@ -676,17 +733,37 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         typed: None,
     };
     super::strict::tell(&ctx);
-    // Untrusting reads no grants, so an unreadable project file can go.
+    // A no uses no caches, and must not depend on what the project asks for.
     // Passive commands inspect state without prompting to modify grants.
     if !matches!(
         &cli.command,
-        Verb::Trust(trust) if trust.untrust
+        Verb::Trust(trust) if trust.takes_back()
     ) && !matches!(
         &cli.command,
         Verb::Doctor(_) | Verb::Mcp(_) | Verb::SelfUpdate(_)
     ) {
         let prompt = !matches!(&cli.command, Verb::Config(_));
-        let granted = project_caches(&mut ctx, &requested_project_caches, prompt)?;
+        let granted = match project_caches(&mut ctx, &requested_project_caches, prompt) {
+            // What is recorded can be shown, and taken back, without them.
+            Err(err) if matches!(&cli.command, Verb::Trust(trust) if trust.show.is_some() && trust.allow.is_empty()) =>
+            {
+                ctx.warn(&format!(
+                    "not using the caches that the project asks for: {err}"
+                ));
+                Vec::new()
+            }
+            // This is about the very record that the command replaces.
+            Err(_)
+                if matches!(&cli.command, Verb::Trust(trust) if trust.is_yes())
+                    && requested_project_caches.iter().any(|project| {
+                        jdix_flake::source::project_root(&project.dir)
+                            .is_ok_and(|root| super::trust::is_unreadable(&root))
+                    }) =>
+            {
+                Vec::new()
+            }
+            granted => granted?,
+        };
         settings::record_granted_caches(
             &mut resolved,
             &ctx.config.substituters,
@@ -698,6 +775,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         Verb::Dev(cmd) => {
             ctx.typed = Some("jdix dev");
             cmd.deny.check()?;
+            let gpu = gpu::wanted(&ctx, cmd.gpu)?;
             override_inputs(&mut ctx, &cmd.override_input)?;
             let enter = Enter {
                 installable: cmd.flake,
@@ -711,12 +789,14 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 keep: Vec::new(),
                 profile: None,
                 data_only: false,
+                gpu,
             };
             shell::enter(&ctx, enter, command(cmd.command))
         }
         Verb::X(cmd) => {
             ctx.typed = Some("jdix x");
             cmd.deny.check()?;
+            let gpu = gpu::wanted(&ctx, cmd.gpu)?;
             cmd.build.apply(&mut ctx)?;
             if cmd.command.is_empty() {
                 return Err(Error::Usage("jdix x needs a command after '--'".into()));
@@ -736,23 +816,25 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     keep: Vec::new(),
                     profile: None,
                     data_only: true,
+                    gpu,
                 };
                 return shell::enter(&ctx, enter, command(cmd.command));
             }
             let packages = args::Shell {
                 installables: cmd.refs,
             };
-            shell::shell(&ctx, packages, command(cmd.command))
+            shell::shell(&ctx, packages, command(cmd.command), gpu)
         }
         Verb::Run(cmd) => {
             ctx.typed = Some("jdix run");
             cmd.deny.check()?;
+            let gpu = gpu::wanted(&ctx, cmd.gpu)?;
             cmd.build.apply(&mut ctx)?;
             let run = args::Run {
                 installable: cmd.flake,
                 args: cmd.args,
             };
-            shell::run(&ctx, run, None)
+            shell::run(&ctx, run, None, gpu)
         }
         Verb::Env(cmd) => {
             ctx.typed = Some("jdix env");
@@ -763,6 +845,13 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             ctx.typed = Some("jdix build");
             ctx.globals.keep_going = cmd.keep_going;
             cmd.build.apply(&mut ctx)?;
+            if cmd.all && cmd.out_link.is_some() {
+                return Err(Error::Usage(
+                    "--all does not take --out-link: numbered links would name other packages \
+                     when one is added"
+                        .into(),
+                ));
+            }
             let build = args::Build {
                 no_link: cmd.out_link.is_none(),
                 out_link: cmd.out_link,
@@ -771,7 +860,15 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 dry_run: cmd.dry_run,
                 installables: cmd.refs,
             };
-            super::build::build(&ctx, build)
+            if cmd.all {
+                super::build::build_all(&ctx, build)
+            } else {
+                super::build::build(&ctx, build)
+            }
+        }
+        Verb::Check(cmd) => {
+            cmd.build.apply(&mut ctx)?;
+            super::check::check(&ctx, &cmd)
         }
         Verb::Eval(cmd) => {
             ctx.globals.impure = cmd.impure;
@@ -814,7 +911,11 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         }
         Verb::Lock(cmd) => {
             override_inputs(&mut ctx, &cmd.override_input)?;
-            flake::lock(&ctx, args::FlakeLock { flake: cmd.flake })
+            flake::lock(
+                &ctx,
+                args::FlakeLock { flake: cmd.flake },
+                flake::Untracked::Warn,
+            )
         }
         Verb::Update(cmd) => {
             override_inputs(&mut ctx, &cmd.override_input)?;
@@ -824,6 +925,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     flake: cmd.flake,
                     inputs: cmd.inputs,
                 },
+                flake::Untracked::Warn,
             )
         }
         Verb::Prefetch(cmd) => flake::prefetch(
@@ -890,6 +992,11 @@ fn project_caches(
     allow_prompt: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut granted_files = Vec::new();
+    // Without what another file is granted in this loop.
+    let (substituters, keys) = (
+        ctx.config.substituters.clone(),
+        ctx.config.trusted_public_keys.clone(),
+    );
     for project in projects {
         let Some(requested) = super::trust::requested_caches(
             project.substituters.clone(),
@@ -899,7 +1006,8 @@ fn project_caches(
             continue;
         };
         let root = jdix_flake::source::project_root(&project.dir)?;
-        let allowed = if allow_prompt {
+        let missing = super::trust::not_in(&requested, &substituters, &keys)?;
+        let allowed = if allow_prompt && missing.is_some() {
             super::trust::caches_allowed(
                 &root,
                 ".",
@@ -932,18 +1040,20 @@ fn project_caches(
                 }
             }
         } else if allow_prompt
+            && let Some(missing) = missing
             // Without any that can be granted, the warnings said it all.
             && let (Some(requested), _) = super::trust::certain(&requested)?
         {
             ctx.warn(&format!(
-                "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
+                "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}{}",
                 project.file.display(),
                 // The command looks for project config files at or above its path.
                 super::trust::allow_command(
                     &root,
                     &project.dir,
                     &jdix_trust::Grant::NixConfig(requested),
-                )?
+                )?,
+                super::trust::variables(&missing)?
             ));
         }
     }
@@ -1081,6 +1191,7 @@ mod tests {
         }
         for path in [
             &["build"][..],
+            &["check"],
             &["lock"],
             &["update"],
             &["prefetch"],

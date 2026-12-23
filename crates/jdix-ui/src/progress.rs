@@ -41,6 +41,14 @@ pub fn eprintln(line: &str) {
     let _ = progress::with_terminal_lock(|| writeln!(std::io::stderr(), "{line}"));
 }
 
+/// Print `line` on stdout as is, above any progress like [eprintln].
+pub fn println(line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let _paused =
+        (progress::output() == ProgressOutput::UI && progress::job_count() > 0).then(Paused::new);
+    progress::with_terminal_lock(|| writeln!(std::io::stdout(), "{line}"))
+}
+
 fn output_for(situation: Situation) -> ProgressOutput {
     if situation.progress_ui() {
         ProgressOutput::UI

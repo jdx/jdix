@@ -220,10 +220,7 @@ impl<'a> Eval<'a> {
             locked_inputs::check_archives(lock, bundle, &trees, RootTree::Archive, &[], &none)
                 .map_err(|err| {
                     // Declared, or only named by the arguments of `outputs`.
-                    let undeclared = matches!(&err, locked_inputs::Error::AtNode { error, .. }
-                if matches!(**error, locked_inputs::Error::DeclarationMismatch(_)
-                    | locked_inputs::Error::Flake(Error::Unsupported("implicit flake inputs"))));
-                    if text.is_none() && undeclared {
+                    if text.is_none() && err.is_undeclared() {
                         UNLOCKED_INPUTS
                     } else {
                         invalid(err)

@@ -26,7 +26,7 @@ comes from black-box runs of upstream Nix 2.36.1 (see [How the contract was reco
 Phase 1 covers:
 
 - the native verbs in [Native CLI](#native-cli): `dev`, `x`, `run`, `env`, `build`,
-  `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store`, `trust`, `doctor` and
+  `check`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store`, `trust`, `doctor` and
   `nix`;
 - the shim's `build`, `run`, `shell`, `develop` (with `-c`/`--command`) and
   `print-dev-env`; `flake metadata`, `show`, `lock`, `update` and `prefetch`; `eval`
@@ -157,11 +157,12 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`, and without an approved hook leaves out code-bearing and steering variables that have no `env:<VAR>` grant. | `shell -c`, `develop -c` |
 | `jdix run [ref] [-- args...]` | Runs a flake app, or a package's `mainProgram`. | `run` |
 | `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`, and leaves out code-bearing and steering variables as `jdix x` does, in every format. | `print-dev-env` |
-| `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). | `build --print-out-paths --no-link` |
+| `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). With `--all`, every package of the flakes (see [Checks and all packages](#checks-and-all-packages)). | `build --print-out-paths --no-link` |
+| `jdix check [name...]` | Builds the flake's checks, or the named ones, and reports every failure. `--flake <ref>`, `--fail-fast`, `--json`, `--dry-run`, `--no-build` (see [Checks and all packages](#checks-and-all-packages)). | none yet (`flake check`) |
 | `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
 | `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |
 | `jdix ls [ref]` | The flake's outputs as a tree. `--json`, `--all-systems`. | `flake show` |
-| `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`, beside the `flake.nix` found by searching upward from a plain path. | `flake lock`, `flake update` |
+| `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`, beside the `flake.nix` found by searching upward from a plain path. When Git does not track the file, they print the `git add` command and leave the index alone. | `flake lock`, `flake update` |
 | `jdix prefetch <ref>` | Fetch a source and print its locked reference and `narHash`. | `flake prefetch` |
 | `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`jdix_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
 | `jdix store gc` | Collects objects no root reaches. | `store gc` |
@@ -171,7 +172,7 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix doctor` | Sandbox (Bubblewrap or Seatbelt), store health, prefix length, caches and the `nix` symlink. | none |
 | `jdix nix <args...>` | The shim, without a symlink. | all |
 
-`dev`, `x`, `run`, `env`, `build`, `eval` and `ls` accept `--override-input <input> <ref>`,
+`dev`, `x`, `run`, `env`, `build`, `check`, `eval` and `ls` accept `--override-input <input> <ref>`,
 which replaces a locked input for that command and does not write `flake.lock`. A kept
 dev shell is found by its derivation, so it is only used for the inputs that it was made
 from.
@@ -179,6 +180,86 @@ from.
 Selection, substitution, building and environment capture are the shim commands' (see
 [Nix shim commands](#nix-shim-commands)). Where the native verb differs, it differs only
 in what it prints and in the `result` link. `mise nix <verb>` takes the same verbs.
+
+### Checks and all packages
+
+jdx approved this interface on 2026-12-23.
+
+```text
+jdix check [name...] [--flake <ref>] [--fail-fast] [--dry-run] [--json] [--no-build] [-L] [--override-input <input> <ref>]
+jdix build --all [flake-ref...]   # with build's other flags, except -o
+```
+
+**`jdix check`** builds `checks.<system>`: every check, or only the named ones.
+
+- A name is the literal attribute name, so `foo.bar` needs no quotes. The flake is `.`
+  unless `--flake` names another, as in `jdix update [input...] --flake <ref>`. An
+  unknown name is an error that lists the checks there are, before any check runs. An
+  unknown name that looks like a flake reference also gets a hint about `--flake`.
+- It runs every selected check even after one fails, unlike `build`, because a CI run
+  should report all failures. `--fail-fast` stops at the first one. Exit 1 if any
+  check failed to evaluate or build, otherwise 0.
+- stdout has one line per check, in name order: `passed <name>`, `failed <name>`,
+  `planned <name>` with `--dry-run`, and `skipped <name>` for the checks that
+  `--fail-fast` did not reach. Errors and logs go to stderr, which ends with a summary
+  such as `2 of 14 checks failed: clippy, fmt`. Control characters in a name are shown
+  as escapes such as `\n`, so a name cannot add a line. The JSON has the name itself.
+- `--json` prints one object instead of those lines:
+  `{"checks":[{"drvPath":"/nix/store/...","error":"...","name":"fmt","status":"failed"}],"system":"x86_64-linux"}`.
+  `status` is `passed`, `failed`, `skipped` or `planned`. `drvPath` is absent if the
+  check did not evaluate or was skipped, and `error` is there only for `failed`.
+- `--dry-run` evaluates every selected check and lists what would be built, and exits 1
+  if one does not evaluate. `--no-build` keeps its meaning from `jdix build`:
+  substitute, and fail on a miss. In Nix, `flake check --no-build` only evaluates, which
+  is `--dry-run` here. The help text says so.
+- It validates only the checks, plus what every command verifies: `flake.lock` matches
+  `flake.nix`, and hashes and signatures. It does not evaluate packages, dev shells or
+  NixOS configurations. Adding that to the default later would fail projects that pass
+  today, so it would have to be a new flag.
+- A check that nixpkgs marks as broken or unsupported fails. Skipping it would report
+  success for something that never ran. So does one that is not a derivation.
+- A check whose name is empty or contains `"` or `^` fails too: like `jdix build`, jdix has
+  no attribute path that selects it. The same goes for a package of `build --all`,
+  unless it is skipped.
+- A flake with no checks for this system warns and exits 0.
+
+**`jdix build --all`** builds every package in `packages.<system>`, in name order. It
+leaves out `legacyPackages`, which can be all of nixpkgs.
+
+- Each argument is a flake without `#attribute`. The default is `.`.
+- After a failure it does what `build` does: stop, or continue with `-k`. Paths,
+  `--dry-run` and `--no-build` are `build`'s too. Two names for the same package, such as
+  `default` and `hello`, print its path twice.
+- `--json` entries gain `name` and `status`, which is `built`, or `planned` with
+  `--dry-run`. A package that is skipped has an entry too, in its place in the order and
+  without `drvPath` and `outputs`, so a script can tell that something was left out:
+  `{"name":"foo","reason":"broken","status":"skipped"}`. `reason` is `broken` or
+  `unsupported`. A package that failed with `-k` has no entry, as in `build`; the exit
+  status is 1. More statuses may be added, so scripts should select by `status`.
+  Without `--all` the JSON is unchanged.
+- A package is skipped with a warning when `meta.available` is false and `meta.broken`
+  or `meta.unsupported` is true. Nixpkgs sets these, and they respect its `allowBroken`
+  and `allowUnsupportedSystem`. An unfree or insecure package still fails, since only
+  the flake's author can decide to allow it. So does a package named explicitly.
+- `-o` is refused for now: `result-3` would name another package whenever one is added.
+- A flake with no packages for this system warns and exits 0.
+
+Both evaluate the names first (`Session::outputs`), then each output on its own as
+`build` does for several installables, so an output that does not evaluate cannot hide
+the others. Outputs are built one after another; the derivations of one output build in
+parallel. A warning is printed once, and a flake's `nixConfig` is decided on once. Each
+flake's source is read once (`Session::keep_sources`), and the target of an
+`--override-input` is pinned once, so an edit during a run cannot add an output that is
+neither built nor reported. `flake.lock` pins the other inputs.
+
+`build --all` that a person types trusts the project, as every `jdix build` does. `check`
+does not: checking somebody's branch should not record a yes to run its code. Neither
+runs anything of the project outside of the sandbox.
+
+**`nix flake check` in the shim** is a separate decision. The shim refuses it for now.
+Nix 2.36.1, run as a black box, also evaluates packages, apps, dev shells, overlays and
+the formatter, warns about unknown outputs, stops at the first failure without
+`--keep-going`, and has no `--json`, `--dry-run` or way to name one check.
 
 ### Configuration
 
@@ -843,6 +924,13 @@ jdix flake update [input...] [--flake <flake-ref>]
   space follows `":` on the first line when creating, and not when updating, as
   upstream prints them. Other change kinds (removed inputs, `follows`) were not
   recorded. The differential suite pins them.
+- A lock file that Git does not track, new or not: the shim adds it to the index without
+  its contents, as `git add --intent-to-add` does and as Nix 2.36.1 does, so that the next
+  command reads it. A tracked or ignored file, and a `path:` reference, leave the index
+  alone. When the index cannot be changed, the lock file is still written and the command
+  fails. `jdix lock` and `jdix update` do not change the index. They warn and print the
+  `git add` command instead, and the shim does so for an ignored file. The shim uses gix, so it runs no Git hook and reads ignore rules from
+  the repository only, not from the user's Git configuration.
 - No change: nothing printed, file untouched.
 - `update <name>` for an unknown input: `warning: '<name>' does not match any input of this flake`, exit 0.
 - `--override-input` with `lock` writes the override into the file. The recording

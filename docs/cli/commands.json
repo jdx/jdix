@@ -84,6 +84,18 @@
             }
           },
           {
+            "name": "gpu",
+            "usage": "--gpu",
+            "help": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "help_first_line": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "short": [],
+            "long": [
+              "gpu"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "deny-net",
             "usage": "--deny-net",
             "help": "Block all network access",
@@ -186,6 +198,18 @@
             "short": [],
             "long": [
               "hook"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "gpu",
+            "usage": "--gpu",
+            "help": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "help_first_line": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "short": [],
+            "long": [
+              "gpu"
             ],
             "hide": false,
             "global": false
@@ -336,6 +360,18 @@
           }
         ],
         "flags": [
+          {
+            "name": "gpu",
+            "usage": "--gpu",
+            "help": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "help_first_line": "Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs",
+            "short": [],
+            "long": [
+              "gpu"
+            ],
+            "hide": false,
+            "global": false
+          },
           {
             "name": "print-build-logs",
             "usage": "-L --print-build-logs",
@@ -664,6 +700,18 @@
             "global": false
           },
           {
+            "name": "all",
+            "usage": "--all",
+            "help": "Build every package of each flake for this system, except those that nixpkgs marks as broken or unsupported",
+            "help_first_line": "Build every package of each flake for this system, except those that nixpkgs marks as broken or unsupported",
+            "short": [],
+            "long": [
+              "all"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "print-build-logs",
             "usage": "-L --print-build-logs",
             "help": "Stream builder logs to stderr",
@@ -739,6 +787,162 @@
         "args_override_self": true,
         "help": "Build outputs and print their paths",
         "name": "build",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "check": {
+        "full_cmd": [
+          "check"
+        ],
+        "usage": "check [FLAGS] [NAMES]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "NAMES",
+            "usage": "[NAMES]…",
+            "help": "Names of checks to run; all when none",
+            "help_first_line": "Names of checks to run; all when none",
+            "required": false,
+            "double_dash": "Optional",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "flake",
+            "usage": "--flake <FLAKE>",
+            "help": "The flake (default: the one here)",
+            "help_first_line": "The flake (default: the one here)",
+            "short": [],
+            "long": [
+              "flake"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "FLAKE",
+              "usage": "<FLAKE>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "fail-fast",
+            "usage": "--fail-fast",
+            "help": "Stop at the first failed check",
+            "help_first_line": "Stop at the first failed check",
+            "short": [],
+            "long": [
+              "fail-fast"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "dry-run",
+            "usage": "--dry-run",
+            "help": "Evaluate the checks and show what would be built",
+            "help_first_line": "Evaluate the checks and show what would be built",
+            "short": [],
+            "long": [
+              "dry-run"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "print-build-logs",
+            "usage": "-L --print-build-logs",
+            "help": "Stream builder logs to stderr",
+            "help_first_line": "Stream builder logs to stderr",
+            "short": [
+              "L"
+            ],
+            "long": [
+              "print-build-logs"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "no-build",
+            "usage": "--no-build",
+            "help": "Substitute from binary caches only; fail rather than building locally",
+            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "short": [],
+            "long": [
+              "no-build"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "write",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Build a flake's checks and report which ones failed",
+        "help_long": "Build a flake's checks and report which ones failed\n\nRuns every check in checks.<system>, or only the named ones, and continues after a failure. Exits 1 if any check failed. Other outputs, such as packages and NixOS configurations, are not evaluated.\n\nTo evaluate the checks without building them, as `nix flake check --no-build` does, use --dry-run. As in the other commands, --no-build allows downloads from binary caches and fails a check that has to be built here.",
+        "name": "check",
         "aliases": [],
         "hidden_aliases": [],
         "examples": [],
@@ -1844,8 +2048,8 @@
           {
             "name": "allow",
             "usage": "--allow <ALLOW>",
-            "help": "Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...",
-            "help_first_line": "Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...",
+            "help": "Allow only this: nix-config[=sha256:<hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)",
+            "help_first_line": "Allow only this: nix-config[=sha256:<hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)",
             "short": [],
             "long": [
               "allow"
@@ -3156,6 +3360,38 @@
         "bindings": {},
         "help": "Minimum hours between routine automatic GC checks.",
         "long_help": "Minimum hours between routine automatic GC checks.\n\nGlobal/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "gpu": {
+        "default": false,
+        "default_note": null,
+        "data_type": "boolean",
+        "value_type": {
+          "kind": "base",
+          "of": "bool"
+        },
+        "env": "JDIX_GPU",
+        "envs": [
+          "JDIX_GPU"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.",
+        "long_help": "Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.\n\nLinux only; ignored elsewhere. Global/operator only.",
         "help_heading": null,
         "choices": [],
         "merge": "replace",

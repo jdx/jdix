@@ -33,7 +33,8 @@ pub struct RemoteInfo {
     pub locked: serde_json::Value,
 }
 
-/// A local or remote flake, snapshotted.
+/// A local or remote flake, snapshotted. Clones share the snapshot.
+#[derive(Clone)]
 pub struct Flake {
     pub snapshot: LocalFlake,
     /// The snapshot root: the Git worktree or the flake directory. Empty for
@@ -672,8 +673,7 @@ fn open_git(
     dir: &Path,
     options: &Options,
 ) -> Result<Flake> {
-    let repo = gix::open_opts(root, gix::open::Options::isolated())
-        .map_err(|err| Error::msg(format!("opening Git repository {}: {err}", root.display())))?;
+    let repo = open_repository(root)?;
     let index = repo
         .index_or_empty()
         .map_err(|err| Error::msg(format!("reading Git index at {}: {err}", root.display())))?;
@@ -712,7 +712,7 @@ fn open_git(
         .to_owned();
     if !tracked.contains(&flake_dir.join("flake.nix")) {
         return Err(Error::msg(format!(
-            "Path '{}' in the repository \"{}\" is not tracked by Git.\nTo make it visible to Nix, run:\n\ngit -C \"{}\" add \"{}\"",
+            "Path '{}' in the repository \"{}\" is not tracked by Git.\nTo make it visible to Nix, run:\n\ngit -C \"{}\" add -N \"{}\"",
             flake_dir.join("flake.nix").display(),
             root.display(),
             root.display(),
@@ -728,7 +728,8 @@ fn open_git(
         &flake_dir_text,
         |relative| tracked.contains(relative),
         &gitlinks,
-    )?;
+    )?
+    .with_checkout(root.to_owned());
 
     let mut head = repo
         .head()
@@ -806,6 +807,105 @@ fn open_git(
         last_modified,
         remote: None,
     })
+}
+
+/// Let Git track a new file without staging its contents, as
+/// `git add --intent-to-add` does, so that a snapshot of the worktree at `root`
+/// has it. A file that Git tracks already stays as it is, and one that the
+/// repository ignores stays untracked.
+pub fn track(root: &Path, path: &str) -> Result<()> {
+    use gix::index::entry::{Flags, Mode, Stat};
+    let git = |err: &dyn std::fmt::Display| {
+        Error::msg(format!(
+            "adding '{path}' to the Git index at {}: {err}",
+            root.display()
+        ))
+    };
+    let repo = open_repository(root)?;
+    // As Git does, keep the index usable for a group that shares the repository.
+    let shared = repo
+        .config_snapshot()
+        .string("core.sharedRepository")
+        .unwrap_or_else(|| gix::bstr::BStr::new("umask").into());
+    let permissions = gix::config::tree::Core::SHARED_REPOSITORY
+        .try_into_shared_repository(Some::<&gix::bstr::BStr>(shared.as_ref()))
+        .map_err(|err| git(&err))?;
+    // Held from before the index is read, so no other change to it is lost.
+    let mut lock = gix::lock::File::acquire(
+        repo.index_path(),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        permissions,
+        None,
+    )
+    .map_err(|err| git(&err))?;
+    let (repo, mut index) = open_index(root)?;
+    if has_entry(&index, path) || is_ignored(&repo, &index, path)? {
+        return Ok(());
+    }
+    // Git has the empty blob built in, but `git fsck` looks for the object.
+    let empty = repo.write_blob([]).map_err(|err| git(&err))?.detach();
+    // Git compares a file with its entry when the file is not older than the
+    // index. The new index is newer than the old one, so mark those entries for
+    // that comparison, as Git does.
+    let timestamp = index.timestamp();
+    for entry in index.entries_mut() {
+        if entry.stat.is_racy(timestamp, Default::default()) {
+            entry.stat.size = 0;
+        }
+    }
+    let mode = if root.join(path).is_symlink() {
+        Mode::SYMLINK
+    } else {
+        Mode::FILE
+    };
+    index.dangerously_push_entry(
+        Stat::default(),
+        empty,
+        Flags::INTENT_TO_ADD | Flags::EXTENDED,
+        mode,
+        path.into(),
+    );
+    index.sort_entries();
+    let mut out = std::io::BufWriter::new(&mut lock);
+    index
+        .write_to(&mut out, Default::default())
+        .map_err(|err| git(&err))?;
+    std::io::Write::flush(&mut out).map_err(|err| git(&err))?;
+    drop(out);
+    lock.commit().map_err(|err| git(&err.error))?;
+    Ok(())
+}
+
+fn open_repository(root: &Path) -> Result<gix::Repository> {
+    gix::open_opts(root, gix::open::Options::isolated())
+        .map_err(|err| Error::msg(format!("opening Git repository {}: {err}", root.display())))
+}
+
+fn open_index(root: &Path) -> Result<(gix::Repository, gix::index::File)> {
+    let repo = open_repository(root)?;
+    let index = repo
+        .open_index()
+        .map_err(|err| Error::msg(format!("reading Git index at {}: {err}", root.display())))?;
+    if index.is_sparse() {
+        return Err(Error::Unsupported("sparse Git indexes".into()));
+    }
+    Ok((repo, index))
+}
+
+fn is_ignored(repo: &gix::Repository, index: &gix::index::State, path: &str) -> Result<bool> {
+    let source = gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped;
+    Ok(repo
+        .excludes(index, None, source)
+        .map_err(git)?
+        .at_path(path, Some(gix::index::entry::Mode::FILE))
+        .map_err(git)?
+        .is_excluded())
+}
+
+// In any stage: Git knows a file with a merge conflict too.
+fn has_entry(index: &gix::index::State, path: &str) -> bool {
+    index.entry_range(path.into()).is_some()
 }
 
 fn git(err: impl std::fmt::Display) -> Error {

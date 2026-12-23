@@ -3,11 +3,15 @@
 //! any builder: every package is substituted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod checks;
 mod evaluations;
 mod go_proxy;
+#[cfg(target_os = "linux")]
+mod gpu;
 mod inputs;
 mod support;
 mod trust;
+mod untracked;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -3186,7 +3190,8 @@ fn native_completion_schema_sponsors_and_doctor_json() {
     let doctor = fx.jdix().args(["doctor", "--json"]).output().unwrap();
     let doc_json: serde_json::Value = serde_json::from_str(&stdout(&doctor)).unwrap();
     assert!(doc_json["healthy"].is_boolean());
-    assert_eq!(doc_json["checks"].as_array().unwrap().len(), 5);
+    let count = 5 + usize::from(cfg!(target_os = "linux"));
+    assert_eq!(doc_json["checks"].as_array().unwrap().len(), count);
 }
 
 #[test]
@@ -3562,6 +3567,11 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
 /// kind Bash records, and `hook` as its `shellHook`.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
+    keep_dev_shell_of(fx, dev_shell_variables(hook));
+}
+
+#[cfg(target_os = "linux")]
+fn dev_shell_variables(hook: Option<&str>) -> serde_json::Value {
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     let mut variables = serde_json::json!({
         "PATH": exported("/s/bin"),
@@ -3579,12 +3589,19 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
     if let Some(hook) = hook {
         variables["shellHook"] = exported(hook);
     }
-    keep_dev_shell_of(fx, variables);
+    variables
 }
 
 /// [keep_dev_shell] with exactly these variables.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
+    let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
+    keep_dev_shell_with(fx, variables, functions);
+}
+
+/// [keep_dev_shell_of] with exactly these functions.
+#[cfg(target_os = "linux")]
+fn keep_dev_shell_with(fx: &Fixture, variables: serde_json::Value, functions: serde_json::Value) {
     let system = support::system();
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap().replacen(
@@ -3594,7 +3611,7 @@ fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
     );
     fs::write(&path, text).unwrap();
     let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
-    keep_capture(fx, &drv, variables);
+    keep_capture_with(fx, &drv, variables, functions);
 }
 
 /// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
@@ -3769,7 +3786,7 @@ fn env_and_x_leave_out_variables_that_carry_code() {
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
 #[cfg(target_os = "linux")]
-const STEERING: [&str; 112] = [
+const STEERING: [&str; 113] = [
     "AC_APPCIRCLE",
     "AGOLA_REPOSITORY_URL",
     "ALL_PROXY",
@@ -3824,6 +3841,7 @@ const STEERING: [&str; 112] = [
     "HTTP_PROXY",
     "HUDSON_URL",
     "JDIX_EXTRA_SUBSTITUTERS",
+    "JDIX_EXTRA_TRUSTED_PUBLIC_KEYS",
     "JDIX_TRUST_DIR",
     "JENKINS_URL",
     "JOB_URL",
@@ -3892,7 +3910,7 @@ const STEERING_VALUE: &str = "/s/heroku/builds.sr.ht";
 /// Names that only look like one of [STEERING], or are ordinary settings.
 #[cfg(target_os = "linux")]
 const NOT_STEERING: [&str; 9] = [
-    "BUILD_ID",
+    "BUILD_IDS",
     "CI_PROJECT_DIR",
     "GOPATH",
     "GOPROXY_URL",

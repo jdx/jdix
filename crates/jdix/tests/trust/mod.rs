@@ -1,4 +1,5 @@
 //! The answer that `jdix trust` records, and who obeys it.
+mod caches;
 #[cfg(target_os = "linux")]
 mod decides;
 pub(crate) mod strict;
@@ -658,7 +659,10 @@ fn untrust_works_where_nothing_can_be_recorded() {
         assert_eq!(out.status.code(), Some(1));
         let err = stderr(&out);
         assert!(!err.contains("may still stand"), "{err}");
-        assert!(err.contains(&format!("still recorded as {still}")), "{err}");
+        assert!(
+            err.contains(&format!("now says that it is {still}")),
+            "{err}"
+        );
         assert_eq!(store.answer(&fx.flake).unwrap(), Some(answer));
     }
 }
