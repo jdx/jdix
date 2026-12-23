@@ -88,7 +88,25 @@ pub(super) fn server_error(message: &[u8]) -> io::Error {
             }
         })
         .collect();
-    io::Error::other(format!("git server error: {}", message.trim()))
+    io::Error::other(ServerError(format!("git server error: {}", message.trim())))
+}
+
+/// Tells a refusal by the server from data that is malformed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ServerError(String);
+
+pub(super) fn is_server_error(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|err| err.is::<ServerError>())
+}
+
+/// Name the submodule in an error its server reported.
+pub(super) fn in_submodule(err: io::Error, url: &str) -> io::Error {
+    if is_server_error(&err) {
+        io::Error::other(ServerError(format!("{err} (submodule {url})")))
+    } else {
+        err
+    }
 }
 
 pub(super) fn write_line(out: &mut Vec<u8>, line: &str) {
@@ -132,5 +150,15 @@ mod tests {
         }
         let err = Reader::new(b"000eERR nope\x07\n").line().unwrap_err();
         assert_eq!(err.to_string(), "git server error: nope?");
+        assert!(is_server_error(&err));
+        let err = in_submodule(err, "https://example.com/sub");
+        assert!(is_server_error(&err));
+        assert_eq!(
+            err.to_string(),
+            "git server error: nope? (submodule https://example.com/sub)"
+        );
+        let err = in_submodule(invalid("truncated git pkt-line"), "https://example.com/sub");
+        assert!(!is_server_error(&err));
+        assert_eq!(err.to_string(), "truncated git pkt-line");
     }
 }

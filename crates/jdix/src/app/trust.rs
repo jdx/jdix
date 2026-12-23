@@ -485,7 +485,7 @@ fn current_hook(
     attribute: &str,
 ) -> Result<Option<(Grant, String)>> {
     let session = ctx.session()?;
-    let captured = devenv::capture_dir(&session, dir, attribute)?;
+    let captured = devenv::capture_dir_available(&session, dir, attribute)?;
     let target = if attribute.is_empty() {
         dir.display().to_string()
     } else {

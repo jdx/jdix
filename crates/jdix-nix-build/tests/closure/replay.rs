@@ -682,3 +682,121 @@ fn recorded_package_with_whole_flake_input_tree_builds_and_restores_offline() {
 #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 #[path = "replay/app.rs"]
 mod app;
+
+#[derive(Default)]
+struct Archives(std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>);
+
+impl jdix_nix_build::SourceCache for Archives {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        let nar = self.0.borrow().get(hash).cloned();
+        Ok(nar.map(|nar| Box::new(io::Cursor::new(nar)) as _))
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.borrow_mut().insert(hash.into(), nar.into());
+        Ok(())
+    }
+}
+
+#[test]
+fn replays_offline_when_some_inputs_were_never_fetched() {
+    use super::{SRC_TEXT, SRC_URL};
+    use jdix_nix_build::Request;
+    use jdix_store::source::{nar_from_files, nar_hash};
+    use sha2::{Digest, Sha256};
+
+    let system = format!("{}-{}", std::env::consts::ARCH, super::OS);
+    let library = r#"{ outputs = { self }: { mk = args: derivation (args // {
+      builder = "/unused"; __structuredAttrs = true;
+      outputHashMode = "flat"; outputHashAlgo = "sha256";
+    }); }; }"#;
+    let nar = nar_from_files([("flake.nix", library.as_bytes(), false)]).unwrap();
+    let node = |repo: &str, hash: &str| {
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        serde_json::json!({
+            "locked": {
+                "type": "github", "owner": "demo", "repo": repo, "rev": rev, "narHash": hash,
+            },
+            "original": {"type": "github", "owner": "demo", "repo": repo},
+        })
+    };
+    let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"lib": "lib", "gone": "gone"}},
+        "lib": node("lib", &nar_hash(&nar)),
+        "gone": node("gone", &nar_hash(b"never seen")),
+    }});
+    let flake = format!(
+        r#"{{
+      inputs.lib.url = "github:demo/lib";
+      inputs.gone.url = "github:demo/gone";
+      outputs = {{ self, lib, gone }}: {{
+        packages.{system}.default = lib.mk {{
+          name = "src.txt"; system = "{system}"; urls = [ "{SRC_URL}" ];
+          outputHash = "{}";
+        }};
+        packages.{system}.broken = derivation {{
+          name = gone.name; system = "{system}"; builder = "/unused";
+        }};
+      }};
+    }}"#,
+        hex::encode(Sha256::digest(SRC_TEXT))
+    );
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("flake.nix"), flake).unwrap();
+    fs::write(source.path().join("flake.lock"), lock.to_string()).unwrap();
+    let archives = Archives::default();
+    archives.0.borrow_mut().insert(nar_hash(&nar), nar);
+    // Each evaluation starts from the files again, with no network.
+    let resolve = || {
+        let root = LocalFlake::snapshot(source.path(), |_| true).unwrap();
+        let inputs = root
+            .fetch_available(&archives, |request: &Request<'_>| {
+                assert!(request.url.contains("demo/gone"), "{}", request.url);
+                Err::<io::Empty, _>(io::Error::other("offline"))
+            })
+            .unwrap();
+        assert_eq!(inputs.unavailable().keys().collect::<Vec<_>>(), ["gone"]);
+        let err = root.closure(&inputs, &system, "broken").unwrap_err();
+        assert!(err.to_string().contains("offline"), "{err}");
+        let closure = root.closure(&inputs, &system, "default").unwrap();
+        (root, closure)
+    };
+    let cache = FakeCache::new();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let (root, closure) = resolve();
+    let (first, receipt) = root
+        .plan_recorded(
+            &closure,
+            "out",
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap()
+        .execute_trusted_with_downloads(|_| Ok(SRC_TEXT), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    let path = dirs.builds.parent().unwrap().join("receipt");
+    let pin = receipt.publish(&path).unwrap();
+    drop((root, closure, receipt));
+
+    let (root, closure) = resolve();
+    let dst = Dirs::new();
+    let again = LocalBuildReceipt::open(&path, pin)
+        .unwrap()
+        .replay(
+            &root,
+            (&closure, "out"),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            (&dst.prefix, &dst.prefix),
+        )
+        .unwrap();
+    assert_eq!(again.fetched, first.fetched);
+    assert_eq!(
+        fs::read(&again.relocation.objects[0].path).unwrap(),
+        SRC_TEXT
+    );
+}
