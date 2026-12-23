@@ -25,7 +25,9 @@ mod cargo_vendor;
 mod composer_deps;
 mod composer_vendor;
 mod fetchpatch;
+mod go_modules;
 mod go_proxy;
+mod mix_deps;
 mod npm_deps;
 mod nupkg;
 mod php;
@@ -41,10 +43,12 @@ use cargo_vendor::CargoVendorStaging;
 use composer_deps::ComposerDeps;
 use composer_vendor::ComposerVendor;
 use fetchpatch::{FetchPatch, MAX_PATCH};
+use go_modules::GoModules;
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits};
+use mix_deps::MixDeps;
 use npm_deps::NpmDeps;
 use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
@@ -239,6 +243,10 @@ enum Kind {
     ComposerDeps(ComposerDeps),
     /// nixpkgs `mkComposerVendor` vendor directory.
     ComposerVendor(Box<ComposerVendor>),
+    /// The vendor directory of nixpkgs `buildGoModule`.
+    GoModules(Box<GoModules>),
+    /// The packages and repositories of nixpkgs' `fetchMixDeps`.
+    MixDeps(MixDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -255,6 +263,8 @@ impl Kind {
             Kind::YarnDeps(deps) => deps.sources(),
             Kind::ComposerDeps(deps) => deps.sources(),
             Kind::ComposerVendor(vendor) => vendor.sources(),
+            Kind::GoModules(modules) => modules.sources(),
+            Kind::MixDeps(deps) => deps.sources(),
             _ => Vec::new(),
         }
     }
@@ -469,6 +479,9 @@ impl Recipe {
     fn authorized(&self, public_go_proxy: Option<&PublicGoProxy>) -> bool {
         match &self.kind {
             Kind::GoModule(module) => public_go_proxy.is_some_and(|policy| policy.allows(module)),
+            // Which modules it needs is only known from the source, so each is
+            // checked before its download.
+            Kind::GoModules(_) => public_go_proxy.is_some(),
             _ => true,
         }
     }
@@ -670,8 +683,6 @@ impl Fixed {
                         } else {
                             Err("custom fetchgit env is unsupported".into())
                         }
-                    } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
-                        cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                     } else {
                         dependencies(&json, Some(attrs), method, &inputs, input_outputs)
                             .unwrap_or_else(|| {
@@ -740,7 +751,8 @@ impl Fixed {
     }
 
     /// Whether another ready recipe for the same output should be used
-    /// instead: this one tries a single URL that a script only predicts.
+    /// instead: this one tries a single URL that a script only predicts, or can
+    /// still refuse its source.
     pub(super) fn fallback(&self) -> bool {
         self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
     }
@@ -931,7 +943,8 @@ impl Fixed {
             let mut ignored = None;
             match &recipe.kind {
                 Kind::CargoVendorStaging(staging) => {
-                    cargo_vendor::realize(&self.drv, staging, pool, &path, upstream)?;
+                    let matches = |path: &Path| self.matches(path);
+                    cargo_vendor::realize(&self.drv, staging, pool, &path, &matches, upstream)?;
                 }
                 Kind::NpmDeps(deps) => {
                     npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
@@ -951,6 +964,15 @@ impl Fixed {
                 Kind::ComposerVendor(vendor) => {
                     let matches = |path: &Path| self.matches(path);
                     composer_vendor::realize(&self.drv, vendor, pool, &path, &matches, upstream)?;
+                }
+                Kind::GoModules(modules) => {
+                    let policy = fetcher.public_go_proxy.expect("authorized above");
+                    go_modules::realize(&self.drv, modules, pool, &path, policy, upstream)?;
+                    ignored = modules.ignored();
+                }
+                Kind::MixDeps(deps) => {
+                    let matches = |path: &Path| self.matches(path);
+                    mix_deps::realize(&self.drv, deps, pool, &path, &matches, upstream)?;
                 }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
@@ -1240,7 +1262,9 @@ impl Fixed {
             | Kind::YarnClassic(_)
             | Kind::YarnDeps(_)
             | Kind::ComposerDeps(_)
-            | Kind::ComposerVendor(_) => {
+            | Kind::ComposerVendor(_)
+            | Kind::GoModules(_)
+            | Kind::MixDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -1306,7 +1330,7 @@ impl Fixed {
             url,
             &git.rev,
             git.checkout,
-            &sri,
+            Some(&sri),
             limits,
             &self.drv,
         )?;
@@ -2276,12 +2300,15 @@ fn dependencies(
     input_outputs: &BTreeMap<Input, String>,
 ) -> Option<Result<Recipe, String>> {
     [
+        cargo_vendor::recipe,
         npm_deps::recipe,
         pnpm_deps::recipe,
         yarn_classic::recipe,
         yarn_deps::recipe,
         composer_deps::recipe,
         composer_vendor::recipe,
+        go_modules::recipe,
+        mix_deps::recipe,
     ]
     .into_iter()
     .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))

@@ -4,6 +4,7 @@
 use super::{Json, Kind, Recipe, STORE, check_name};
 use crate::{BuildError, Input};
 use std::collections::BTreeSet;
+use std::fmt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     super::unzip,
@@ -18,8 +19,10 @@ mod offline;
 mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use offline::{GoProxyInput, GoProxyLimits};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use offline::{MAX_MOD_BYTES, Pins};
 
-const PROXY: &str = "https://proxy.golang.org/";
+pub(super) const PROXY: &str = "https://proxy.golang.org/";
 
 // Verified copied store identities of the gomod2nix Go module fetch script
 // that strips .DS_Store (973b050adf35d7ed6cf47a6aef0e337729fc2739 through
@@ -83,12 +86,18 @@ pub(super) struct GoModule {
     version: String,
 }
 
+impl fmt::Display for GoModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.path, self.version)
+    }
+}
+
 impl GoModule {
     // Go module paths are slash-separated elements whose first element
     // is a dotted host-like name; it may be the whole path, as in
     // go.opencensus.io. Elements stay within the characters the proxy
     // escaping and the store snapshot layout handle.
-    fn new(path: &str, version: &str) -> Option<Self> {
+    pub(super) fn new(path: &str, version: &str) -> Option<Self> {
         let domain = path.split('/').next()?;
         let valid_domain = domain.contains('.')
             && domain.split('.').all(|label| {
@@ -127,7 +136,7 @@ impl GoModule {
         format!("{PROXY}{}.zip", self.proxy_path())
     }
 
-    fn proxy_path(&self) -> String {
+    pub(super) fn proxy_path(&self) -> String {
         format!("{}/@v/{}", escaped(&self.path), escaped(&self.version))
     }
 
@@ -140,7 +149,7 @@ impl GoModule {
             return Err(invalid("Go module ZIP exceeds size limit"));
         }
         let mut archive = unzip::open(BufReader::new(zip), limits.entries, false)?;
-        let prefix = format!("{}@{}/", self.path, self.version);
+        let prefix = format!("{self}/");
         let mut files = Vec::new();
         let mut remaining = limits.nar_bytes;
         for index in 0..archive.len() {
