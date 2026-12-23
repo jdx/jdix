@@ -211,8 +211,23 @@ fn a_path_the_binary_cache_lacks_fails() {
     });
     let err = result.err().unwrap();
     assert!(err.is_missing_source(), "{err}");
-    let quoted = format!("source node \"a\": unpacking {err}");
-    assert!(!BuildError::Unsupported(quoted).is_missing_source());
+    // The label is quoted for Rust, which is not always JSON.
+    let label = r#""a\u200b\\\"""#;
+    let odd = lock.replace(r#""src""#, label);
+    let result = FetchedSources::fetch_cached::<&[u8]>(&odd, digest(&odd), &cache, |_| {
+        panic!("a store path has no URL")
+    });
+    let err = result.err().unwrap();
+    assert!(err.to_string().contains(r#""a\u{200b}\\\"""#), "{err}");
+    assert!(err.is_missing_source(), "{err}");
+    let BuildError::Unsupported(message) = err else {
+        panic!("{err}")
+    };
+    // Another error that ends in the same text.
+    let other = format!(r#"source node "a": unpacking {message}"#);
+    assert!(!BuildError::Unsupported(other).is_missing_source());
+    let other = message.replacen("source node ", r#"source node "a": "#, 1);
+    assert!(!BuildError::Unsupported(other).is_missing_source());
 }
 
 #[test]

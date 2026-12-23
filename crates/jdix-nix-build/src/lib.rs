@@ -231,9 +231,23 @@ impl BuildError {
             (message.strip_suffix(reason))
                 .and_then(|start| start.strip_suffix(": "))
                 .and_then(|start| start.strip_prefix("source node "))
-                .is_some_and(|label| serde_json::from_str::<String>(label).is_ok())
+                .is_some_and(is_quoted)
         })
     }
+}
+
+/// Whether `text` is one string as `{:?}` writes it.
+fn is_quoted(text: &str) -> bool {
+    let inner = text.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
+    let Some(mut chars) = inner.map(str::chars) else {
+        return false;
+    };
+    while let Some(c) = chars.next() {
+        if c == '"' || (c == '\\' && chars.next().is_none()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// How [BuildError::Unsupported] ends for [BuildError::is_missing_source].
