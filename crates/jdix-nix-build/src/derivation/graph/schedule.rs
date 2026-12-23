@@ -238,6 +238,10 @@ impl BuildGraph {
     /// once every node it depends on is done, the first in graph order
     /// first.
     ///
+    /// The host may refuse some of the threads. The graph still finishes
+    /// with fewer, or on this thread alone, one node at a time: a caller
+    /// must not take a busy host for a failed build or a bad receipt.
+    ///
     /// Once a node fails, no other starts. Those already running finish, so
     /// each either leaves a receipt for a retry or cleans up after itself,
     /// as it does alone.
@@ -284,7 +288,7 @@ impl BuildGraph {
             };
             finish(node, done)
         };
-        let run_fetch = |node: &Node| {
+        let mut run_fetch = |node: &Node| {
             let Recipe::Fixed(recipe) = &node.recipe else {
                 unreachable!("only fixed outputs are in this lane")
             };
@@ -303,19 +307,21 @@ impl BuildGraph {
                     .name("jdix-build".into())
                     .stack_size(STACK_BYTES)
                     .spawn_scoped(scope, move || {
-                        progress::enter(context, || queue.work(Lane::Build, run_build));
+                        progress::enter(context, || queue.work(&[Lane::Build], run_build));
                     });
                 match spawned {
                     Ok(thread) => threads.push(thread),
-                    // Fewer builds at once still finish the graph.
-                    Err(_) if !threads.is_empty() => break,
-                    Err(error) => {
-                        queue.stop(Some((0, error.into())));
-                        break;
-                    }
+                    Err(_) => break,
                 }
             }
-            queue.work(Lane::Fetch, run_fetch);
+            if threads.is_empty() {
+                queue.work(&[Lane::Build, Lane::Fetch], |node| match node.recipe {
+                    Recipe::Build(_) => run_build(node),
+                    Recipe::Fixed(_) => run_fetch(node),
+                });
+            } else {
+                queue.work(&[Lane::Fetch], run_fetch);
+            }
             // Joined here so that a panic in a build keeps its own message.
             for thread in threads {
                 if let Err(panic) = thread.join() {
@@ -549,8 +555,8 @@ impl<'g> Queue<'g> {
         }
     }
 
-    /// Run this lane's nodes until none is left or one failed.
-    fn work(&self, lane: Lane, mut run: impl FnMut(&Node) -> Result<Done, BuildError>) {
+    /// Run these lanes' nodes until none is left or one failed.
+    fn work(&self, lanes: &[Lane], mut run: impl FnMut(&Node) -> Result<Done, BuildError>) {
         /// Lets the other threads end when a node panics.
         struct StopOnPanic<'q, 'g>(&'q Queue<'g>);
         impl Drop for StopOnPanic<'_, '_> {
@@ -561,20 +567,25 @@ impl<'g> Queue<'g> {
             }
         }
         let _guard = StopOnPanic(self);
-        while let Some(at) = self.start(lane) {
+        while let Some(at) = self.start(lanes) {
             let result = run(&self.nodes[at]);
             self.end(at, result);
         }
     }
 
-    /// Wait for a node of this lane that can start.
-    fn start(&self, lane: Lane) -> Option<usize> {
+    /// Wait for a node of these lanes that can start.
+    fn start(&self, lanes: &[Lane]) -> Option<usize> {
         let mut state = lock(&self.state);
         loop {
-            if state.stopped || state.left[lane as usize] == 0 {
+            if state.stopped || lanes.iter().all(|&lane| state.left[lane as usize] == 0) {
                 return None;
             }
-            if let Some(at) = state.ready[lane as usize].pop_first() {
+            let first = lanes
+                .iter()
+                .filter_map(|&lane| Some((*state.ready[lane as usize].first()?, lane)))
+                .min_by_key(|&(at, _)| at);
+            if let Some((at, lane)) = first {
+                state.ready[lane as usize].remove(&at);
                 state.left[lane as usize] -= 1;
                 state.running.push(at);
                 self.show(at);

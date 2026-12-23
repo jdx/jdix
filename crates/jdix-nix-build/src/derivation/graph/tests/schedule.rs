@@ -639,18 +639,20 @@ fn progress_nests_every_build_and_names_the_one_that_failed() {
     );
 }
 
-#[test]
-fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
-    const SRC: &str = "qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv";
+const SRC: &str = "qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv";
+const TARBALL: &[u8] = b"synthetic tarball\n";
+
+/// A build beside a fixed output, [SRC], and a root that needs both. Also
+/// returns the fixed output's path.
+fn sourced() -> (tempfile::TempDir, BuildGraph, String) {
     const MIRRORS: &str = "/nix/store/808pz59rm1qby6rnhg8jkgiwqjc1bl7a-mirrors-list";
-    let bytes = b"synthetic tarball\n";
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let (builds, mut inputs) = super::fixture(&dir, b"not executed");
 
     let hello = include_str!("../../../../tests/fixtures/fixed/hello-src.json");
     let mut src = serde_json::from_str::<Value>(hello).unwrap()["derivations"][SRC].take();
-    let hash = FixedHash::Flat(Sha256::digest(bytes).into());
+    let hash = FixedHash::Flat(Sha256::digest(TARBALL).into());
     let path = FixedOutput::from_hash(src["name"].as_str().unwrap(), hash)
         .unwrap()
         .path;
@@ -677,7 +679,12 @@ fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
         json!({ "outputs": ["out"], "dynamicOutputs": {} });
     let json = serde_json::to_vec(&doc).unwrap();
     let graph = BuildGraph::from_json(&json, &drv("r"), &builds, &inputs).unwrap();
+    (tmp, graph, path)
+}
 
+#[test]
+fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
+    let (_tmp, graph, path) = sourced();
     let log = Log::default();
     let caller = std::thread::current().id();
     let mut fetcher = Fetcher::new(|url: &str| {
@@ -685,7 +692,7 @@ fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
         assert_eq!(std::thread::current().id(), caller);
         log.add("fetching".into());
         log.wait(|events| Log::has(events, "building"));
-        Ok(&bytes[..])
+        Ok(TARBALL)
     });
     let nodes = graph
         .run_concurrently(
@@ -713,4 +720,44 @@ fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
         .collect();
     assert_eq!(sources.iter().filter(|(_, fixed)| *fixed).count(), 1);
     assert!(sources.contains(&(SRC.to_owned(), true)));
+}
+
+#[test]
+fn a_graph_finishes_on_the_calling_thread_when_no_other_starts() {
+    let caller = std::thread::current().id();
+    let (_tmp, graph, path) = sourced();
+    let mut fetcher = Fetcher::new(|_: &str| Ok(TARBALL));
+    let nodes = graph
+        .run_concurrently(
+            BUILDING,
+            &mut BuildCache::default(),
+            Some(&mut fetcher),
+            limits(0),
+            |plan| {
+                assert_eq!(std::thread::current().id(), caller);
+                if name(&plan) == "r" {
+                    assert!(plan.closure.contains_key(&path[STORE.len()..]));
+                }
+                write(plan)
+            },
+        )
+        .unwrap();
+    assert_eq!(nodes.len(), 3);
+
+    // A failure is still that of the node, and nothing starts after it.
+    let f = fixture(WIDE);
+    let mut started = 0;
+    let runs = Mutex::new(&mut started);
+    let result = f.graph.run_concurrently(
+        BUILDING,
+        &mut BuildCache::default(),
+        None,
+        limits(0),
+        |_| {
+            **runs.lock().unwrap() += 1;
+            Err(Invalid("broken".into()))
+        },
+    );
+    assert!(matches!(result, Err(Invalid(e)) if e == "broken"));
+    assert_eq!(started, 1);
 }
