@@ -1,0 +1,1030 @@
+//! Who may run the code of a project: every command, place and answer.
+use super::strict::on_terminal;
+use super::{done, store};
+use crate::support::{Fixture, HELLO, assert_success, stderr, stdout, system};
+use jdix_trust::{Answer, Grant};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+const HOOK: &str = "echo hook-ran";
+const QUESTION: &str = "and run its code?";
+/// A code-bearing variable of the shell.
+const CODE: &str = "/s/python";
+
+fn project() -> Fixture {
+    let fx = Fixture::cached();
+    crate::keep_dev_shell(&fx, Some(HOOK));
+    fx
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// Runs the hook.
+    Host,
+    /// `dev --no-hook`.
+    NoHook,
+    /// `x -- cmd`, and `env`.
+    Command,
+    Env,
+    Run,
+    Build,
+    Shim,
+    ShimRun,
+}
+use Kind::*;
+
+const COMMANDS: [(Kind, &str); 13] = [
+    (Host, "dev -- /usr/bin/env"),
+    (Host, "x --hook -- /usr/bin/env"),
+    (Host, "env --hook"),
+    (NoHook, "dev --no-hook -- /usr/bin/env"),
+    (Command, "x -- /usr/bin/env"),
+    (Env, "env"),
+    (Env, "env --json"),
+    (Run, "run .#hello"),
+    (Run, "x .#hello -- hello"),
+    (Build, "build .#hello"),
+    (Shim, "nix develop -c /usr/bin/env"),
+    (Shim, "nix print-dev-env"),
+    (ShimRun, "nix run .#hello"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// In a shell with job control, on a terminal.
+    Typed,
+    /// The same terminal, but a script or `make` started it.
+    Script,
+    /// Typed where a project has turned off a sign of an agent.
+    Hidden,
+    /// stdout is a file.
+    Terminal,
+    Piped,
+    Ci,
+    /// CI with a terminal, as on Buildkite.
+    CiTerminal,
+    Agent,
+    PromptsOff,
+    /// In an `.envrc`, with terminals.
+    Direnv,
+}
+use Place::*;
+
+impl Place {
+    /// Where somebody can answer, but nothing is trusted unasked.
+    fn asks(self) -> bool {
+        matches!(self, Script | Hidden | Terminal)
+    }
+}
+
+const PLACES: [Place; 10] = [
+    Typed, Script, Hidden, Terminal, Piped, Ci, CiTerminal, Agent, PromptsOff, Direnv,
+];
+
+struct Out {
+    code: String,
+    /// Everything on a terminal, else stdout.
+    text: String,
+    /// The same, else stderr.
+    err: String,
+}
+
+/// Run `args` in `place`, and answer a question with `answer`. None without a
+/// terminal here.
+fn run_in(fx: &Fixture, place: Place, args: &str, answer: Option<&str>) -> Option<Out> {
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let set = |command: &mut std::process::Command| {
+        match place {
+            Ci | CiTerminal => command.env("CI", "true"),
+            Agent => command.env("CLAUDECODE", "1"),
+            Hidden => command.env("CLAUDECODE", ""),
+            PromptsOff => command.env("MISE_PROMPT", "0"),
+            Direnv => command.env("DIRENV_IN_ENVRC", "1"),
+            _ => command,
+        };
+    };
+    if matches!(place, Piped | Ci) {
+        let mut command = fx.jdix();
+        set(&mut command);
+        let out = command.args(args.split(' ')).output().unwrap();
+        return Some(Out {
+            code: out.status.code().unwrap().to_string(),
+            text: stdout(&out),
+            err: stderr(&out),
+        });
+    }
+    let mut script = fx.command("script");
+    set(&mut script);
+    let file = fx.base.join("stdout");
+    let to = match place {
+        Terminal => format!(" > '{}'", file.display()),
+        _ => String::new(),
+    };
+    // Only with this, the shell gives each command a process group.
+    let jobs = if place == Script { "" } else { "set -m; " };
+    let line = format!("{jobs}'{jdix}' {args}{to}; echo code=$?");
+    let all = on_terminal(script, &line, QUESTION, answer, || {})?.replace('\r', "");
+    let (err, code) = all.rsplit_once("code=").unwrap();
+    let text = match place {
+        Terminal => fs::read_to_string(&file).unwrap(),
+        _ => err.to_owned(),
+    };
+    Some(Out {
+        code: code.trim().to_owned(),
+        text,
+        err: err.to_owned(),
+    })
+}
+
+/// What came of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Did {
+    /// With the hook, if the command has one, and every variable.
+    Whole,
+    /// Without the variables that carry code.
+    Data,
+    Refused,
+}
+
+/// What it says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Says {
+    Nothing,
+    Trusted,
+    Ci,
+    /// How to trust it, for the hook or for variables.
+    How,
+    Ignored,
+}
+
+/// The table: what happens, and whether it asks and records.
+fn expected(answer: Option<Answer>, place: Place, kind: Kind) -> (Did, Says, bool, bool) {
+    let plain = |did, says| (did, says, false, false);
+    let ci = matches!(place, Ci | CiTerminal);
+    match (answer, kind) {
+        (Some(Answer::Declined), Build) => plain(Did::Whole, Says::Nothing),
+        // Silent where a shell loads it.
+        (Some(Answer::Declined), Env) if matches!(place, Terminal | Piped | Ci | Direnv) => {
+            plain(Did::Data, Says::Nothing)
+        }
+        (Some(Answer::Declined), Env | Command) => plain(Did::Data, Says::Ignored),
+        (Some(Answer::Declined), _) => plain(Did::Refused, Says::Ignored),
+        (Some(Answer::Trusted), _) => plain(Did::Whole, Says::Nothing),
+        // A shell without its hook, and the Nix-compatible commands.
+        (_, NoHook | Shim | ShimRun) => plain(Did::Whole, Says::Nothing),
+        (_, Run | Build) if place != Typed => plain(Did::Whole, Says::Nothing),
+        _ if ci => plain(Did::Whole, Says::Ci),
+        _ if place == Typed => (Did::Whole, Says::Trusted, false, true),
+        (_, Host) => (Did::Refused, Says::How, place.asks(), false),
+        _ => plain(Did::Data, Says::How),
+    }
+}
+
+#[test]
+fn every_command_in_every_place_with_every_answer() {
+    let answers = [
+        None,
+        Some(Answer::Revoked),
+        Some(Answer::Declined),
+        Some(Answer::Trusted),
+    ];
+    super::in_parallel(answers.len(), |i| {
+        let answer = answers[i];
+        let fx = project();
+        let store = store(&fx);
+        let root = fx.flake.display();
+        for place in PLACES {
+            for (kind, args) in COMMANDS {
+                let _ = fs::remove_dir_all(store.dir());
+                if let Some(answer) = answer {
+                    store.set_answer(&fx.flake, answer, "test").unwrap();
+                }
+                let case = format!("{answer:?} {place:?} jdix {args}");
+                let (did, says, asks, records) = expected(answer, place, kind);
+                let Some(out) = run_in(&fx, place, args, asks.then_some("n")) else {
+                    return;
+                };
+                let (text, err) = (&out.text, &out.err);
+                let refused = did == Did::Refused;
+                assert_eq!(out.code, if refused { "1" } else { "0" }, "{case}: {err}");
+                let whole = did == Did::Whole;
+                match kind {
+                    Run | ShimRun => assert_eq!(text.contains(HELLO), whole, "{case}: {text}"),
+                    Build => {}
+                    _ => assert_eq!(text.contains(CODE), whole, "{case}: {text}"),
+                }
+                // Every format has the functions of the shell only with a yes.
+                let prints = args.starts_with("env") || args == "nix print-dev-env";
+                assert_eq!(
+                    text.contains("echo captured"),
+                    whole && prints,
+                    "{case}: {text}"
+                );
+                if matches!(kind, Host | Shim) && !refused {
+                    assert!(text.contains("hook-ran"), "{case}: {text}");
+                } else if matches!(kind, NoHook | Command) {
+                    assert!(!text.contains("hook-ran"), "{case}: {text}");
+                }
+                let command = args.split(' ').next().unwrap();
+                let texts = [
+                    (
+                        Says::Trusted,
+                        format!(
+                            "jdix trusted {root} because you ran 'jdix {command}' there. Its code can now run as you, also when you enter it. Undo with: jdix trust --untrust {root}\n"
+                        ),
+                    ),
+                    (
+                        Says::Ci,
+                        format!("jdix: CI is set, so {root} is trusted for this run\n"),
+                    ),
+                    (Says::How, format!("{root} is not trusted.")),
+                    (Says::Ignored, format!("{root} is ignored: you chose")),
+                ];
+                for (which, text) in texts {
+                    let times = usize::from(which == says);
+                    assert_eq!(err.matches(&text).count(), times, "{case}: {err}");
+                }
+                let after = match records {
+                    true => Some(Answer::Trusted),
+                    false => answer,
+                };
+                assert_eq!(store.answer(&fx.flake).unwrap(), after, "{case}");
+            }
+        }
+    });
+}
+
+fn mode(path: &std::path::Path, bits: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+}
+
+fn answer(fx: &Fixture) -> Option<Answer> {
+    store(fx).answer(&fx.flake).unwrap()
+}
+
+/// The question shows the hook. A yes records an answer for everything in the
+/// project, and an ignore from another terminal beats it.
+#[test]
+fn a_question_trusts_the_project() {
+    let fx = project();
+    let dev = "dev -- /usr/bin/env";
+    let Some(out) = run_in(&fx, Terminal, dev, Some("y")) else {
+        return;
+    };
+    assert_eq!(out.code, "0", "{}", out.err);
+    assert!(out.err.contains(HOOK), "{}", out.err);
+    assert!(out.text.contains("hook-ran") && out.text.contains(CODE));
+    assert_eq!(answer(&fx), Some(Answer::Trusted));
+    let out = run_in(&fx, Piped, "env", None).unwrap();
+    assert!(out.text.contains(CODE) && out.err.is_empty());
+
+    done(&fx, &["--untrust"]);
+    let line = format!(
+        "'{}' {dev} > /dev/null; echo code=$?",
+        env!("CARGO_BIN_EXE_jdix")
+    );
+    let ignore = || drop(done(&fx, &["--ignore"]));
+    let text = on_terminal(fx.command("script"), &line, QUESTION, Some("y"), ignore).unwrap();
+    assert!(
+        text.contains("is ignored") && text.contains("code=1"),
+        "{text}"
+    );
+    assert!(!text.contains("\nhook-ran"), "{text}");
+    assert_eq!(answer(&fx), Some(Answer::Declined));
+}
+
+/// No command, terminal or CI trusts a project that isn't the user's own. What
+/// ran without a question still does.
+#[test]
+fn nothing_trusts_a_project_of_another_account_by_itself() {
+    let fx = project();
+    let deep = fx.flake.join("lib/deep.nix");
+    fs::create_dir(fx.flake.join("lib")).unwrap();
+    fs::write(&deep, "{ }").unwrap();
+    // A file that only the source has.
+    mode(&deep, 0o666);
+    let why = format!("other accounts can write to {}", deep.display());
+    let checks = |fx: &Fixture, why: &str| {
+        for place in PLACES {
+            for (kind, args) in COMMANDS {
+                let case = format!("{place:?} jdix {args}");
+                let asks = kind == Host && (place == Typed || place.asks());
+                let Some(out) = run_in(fx, place, args, asks.then_some("n")) else {
+                    return;
+                };
+                let refused = kind == Host;
+                assert_eq!(
+                    out.code,
+                    if refused { "1" } else { "0" },
+                    "{case}: {}",
+                    out.err
+                );
+                assert!(
+                    !out.err.contains("trusted for this run"),
+                    "{case}: {}",
+                    out.err
+                );
+                assert!(!out.err.contains("jdix trusted"), "{case}: {}", out.err);
+                if matches!(kind, Host | Command | Env) {
+                    assert!(out.err.contains(why), "{case}: {}", out.err);
+                    assert!(!out.text.contains(CODE), "{case}: {}", out.text);
+                }
+                assert_eq!(answer(fx), None, "{case}");
+            }
+        }
+    };
+    checks(&fx, &why);
+    // An explicit yes counts, and so does an answer to the question.
+    if let Some(out) = run_in(&fx, Typed, "dev -- /usr/bin/env", Some("y")) {
+        assert!(out.text.contains("hook-ran"), "{}", out.text);
+        assert_eq!(answer(&fx), Some(Answer::Trusted));
+    }
+    done(&fx, &["--untrust"]);
+    done(&fx, &[]);
+    assert!(run_in(&fx, Piped, "env", None).unwrap().text.contains(CODE));
+
+    // The home directory is one of those.
+    let mut fx = project();
+    fx.home.clone_from(&fx.flake);
+    checks(&fx, "is or holds your home directory");
+}
+
+fn refuses_git_files(fx: &Fixture, git: &std::path::Path) {
+    for name in ["HEAD", "index"] {
+        mode(&git.join(name), 0o666);
+        let out = run_in(fx, Ci, "env --hook", None).unwrap();
+        assert_eq!(out.code, "1", "{name}");
+        let why = format!("other accounts can write to {}", git.join(name).display());
+        assert!(out.err.contains(&why), "{}", out.err);
+        mode(&git.join(name), 0o600);
+    }
+}
+
+/// A yes that comes from a part of a repository is for all of it, so all of it
+/// must be the user's.
+#[test]
+fn a_typed_command_in_a_part_needs_all_of_the_repository() {
+    let fx = project();
+    let git = |args: &[&str]| {
+        let out = fx.command("git").args(args).output().unwrap();
+        assert_success(&out);
+    };
+    for dir in ["sub", "other"] {
+        fs::create_dir(fx.flake.join(dir)).unwrap();
+        fs::copy(
+            fx.flake.join("flake.nix"),
+            fx.flake.join(dir).join("flake.nix"),
+        )
+        .unwrap();
+        mode(&fx.flake.join(dir).join("flake.nix"), 0o600);
+    }
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    refuses_git_files(&fx, &fx.flake.join(".git"));
+    let part = format!("path:{}", fx.flake.join("sub").display());
+    let commands = [
+        format!("env --hook {part}"),
+        format!("env {part}"),
+        format!("run {part}#hello"),
+        format!("build {part}#hello"),
+    ];
+    // The top is no source of these, and neither is another part.
+    // Git doesn't track two of them.
+    fs::write(fx.flake.join("jdix.toml"), "").unwrap();
+    fs::write(fx.flake.join("flake.lock"), "{}").unwrap();
+    for file in ["flake.nix", "flake.lock", "jdix.toml", "other/flake.nix"] {
+        let file = fx.flake.join(file);
+        mode(&file, 0o666);
+        for args in &commands {
+            for place in [Typed, Ci] {
+                let asks = place == Typed && args.contains("--hook");
+                let Some(out) = run_in(&fx, place, args, asks.then_some("n")) else {
+                    continue;
+                };
+                let case = format!("{} {place:?} {args}: {}", file.display(), out.err);
+                assert_eq!(answer(&fx), None, "{case}");
+                assert!(!out.err.contains("trusted for this run"), "{case}");
+                if args.starts_with("env") {
+                    let why = format!("other accounts can write to {}", file.display());
+                    assert!(out.err.contains(&why), "{case}");
+                }
+            }
+        }
+        mode(&file, 0o600);
+    }
+    if let Some(out) = run_in(&fx, Typed, &commands[3], None) {
+        assert_eq!(out.code, "0", "{}", out.err);
+        assert_eq!(answer(&fx), Some(Answer::Trusted));
+    }
+}
+
+/// What a shell takes from a project without a yes must not make an agent look
+/// like a person.
+#[test]
+fn a_project_cannot_hide_an_agent() {
+    let fx = Fixture::cached();
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    let mut variables = serde_json::json!({
+        "BASH": { "type": "var", "value": "/bin/bash" },
+        "shellHook": exported(HOOK),
+        "PLAIN": exported("1"),
+    });
+    let signs = [
+        "AI_AGENT",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "CURSOR_AGENT",
+        "CI",
+        "DIRENV_IN_ENVRC",
+        "JDIX_PROMPT",
+        "MISE_PROMPT",
+        "GITHUB_ACTIONS",
+    ];
+    for (i, name) in signs.iter().enumerate() {
+        variables[name] = exported(["", "0", "false"][i % 3]);
+    }
+    crate::keep_dev_shell_of(&fx, variables);
+    for args in [
+        &["env"][..],
+        &["env", "--json"],
+        &["x", "--", "/usr/bin/env"],
+    ] {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        assert!(stdout(&out).contains("PLAIN"), "{}", stdout(&out));
+        for name in signs {
+            assert!(!stdout(&out).contains(name), "{args:?} {name}");
+            assert!(stderr(&out).contains(name), "{args:?} {name}");
+        }
+    }
+    // Loaded into the agent's shell.
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let mut script = fx.command("script");
+    script.env("CLAUDECODE", "1");
+    let line = format!("set -m; eval \"$('{jdix}' env)\"; '{jdix}' dev -- /bin/echo started");
+    if let Some(text) = on_terminal(script, &line, QUESTION, None, || {}) {
+        assert!(!text.contains("\nstarted"), "{text}");
+        assert_eq!(answer(&fx), None);
+    }
+}
+
+/// A linked worktree or a submodule has a `.git` file. What it names chooses the
+/// files, so it must be the user's, too.
+#[test]
+fn the_directory_that_a_git_file_names_must_be_the_users() {
+    let fx = project();
+    let git = |args: &[&str]| {
+        let out = fx.command("git").args(args).output().unwrap();
+        assert_success(&out);
+    };
+    let real = fx.base.join("real.git");
+    git(&["init", "-q", "--separate-git-dir", real.to_str().unwrap()]);
+    git(&["add", "flake.nix"]);
+    refuses_git_files(&fx, &real);
+    let out = run_in(&fx, Ci, "env --hook", None).unwrap();
+    assert_eq!(out.code, "0", "{}", out.err);
+
+    // One that is gone says nothing about whose the files are.
+    fs::rename(&real, fx.base.join("moved.git")).unwrap();
+    let args = format!("env --hook path:{}", fx.flake.display());
+    let out = run_in(&fx, Ci, &args, None).unwrap();
+    assert_eq!(out.code, "1", "{}", out.text);
+    assert!(
+        out.err.contains("its Git directory is missing"),
+        "{}",
+        out.err
+    );
+}
+
+/// Answers of releases before 1.4 keep their meaning, and none becomes more by
+/// itself.
+#[test]
+fn earlier_grants_stay_as_narrow_as_they_were() {
+    let fx = project();
+    let store = store(&fx);
+    let hook = Grant::hook(
+        ".",
+        &format!("devShells.{}.default", system()),
+        &jdix_trust::sha256_hex(HOOK.as_bytes()),
+    )
+    .unwrap();
+    let variable = Grant::env("PYTHONPATH").unwrap();
+    let with = |grants: &[&Grant]| {
+        let _ = fs::remove_dir_all(store.dir());
+        for grant in grants {
+            store
+                .allow(&fx.flake, (*grant).clone(), "jdix trust")
+                .unwrap();
+        }
+    };
+    let run = |place, args| run_in(&fx, place, args, None);
+    // Without `project` nothing counts, and CI uses its own answer.
+    with(&[&hook, &variable]);
+    assert_eq!(run(Piped, "env --hook").unwrap().code, "1");
+    assert!(!run(Piped, "env").unwrap().text.contains(CODE));
+    assert!(run(Ci, "env").unwrap().err.contains("trusted for this run"));
+    assert_eq!(answer(&fx), None);
+    assert!(store.load(&fx.flake).unwrap().project().is_none());
+    with(&[&Grant::Project]);
+    assert_eq!(run(Piped, "env --hook").unwrap().code, "1");
+    assert!(!run(Piped, "env").unwrap().text.contains(CODE));
+    // Exactly this hook, everywhere, and no word about it.
+    with(&[&Grant::Project, &hook]);
+    for place in PLACES {
+        let Some(out) = run(place, "x --hook -- /usr/bin/env") else {
+            break;
+        };
+        assert_eq!(out.code, "0", "{place:?}: {}", out.err);
+        assert!(out.text.contains("hook-ran") && !out.err.contains("jdix trusted"));
+        assert_eq!(answer(&fx), None, "{place:?}");
+    }
+    assert!(!run(Piped, "env").unwrap().text.contains(CODE));
+    // Exactly this variable.
+    with(&[&Grant::Project, &variable]);
+    let out = run(Piped, "env").unwrap();
+    assert!(out.text.contains(CODE) && !out.text.contains("/s/preload.so"));
+    assert!(
+        out.err.contains("left out GIT_SSH_COMMAND, LD_PRELOAD"),
+        "{}",
+        out.err
+    );
+    assert_eq!(run(Piped, "env --hook").unwrap().code, "1");
+    // A typed command is a yes to everything.
+    if let Some(out) = run(Typed, "env") {
+        assert!(out.text.contains("/s/preload.so"), "{}", out.text);
+        assert_eq!(answer(&fx), Some(Answer::Trusted));
+    }
+}
+
+/// With strict trust, neither a typed command nor CI is a yes.
+#[test]
+fn strict_trust_leaves_nothing_to_a_command_or_ci() {
+    let fx = project();
+    fs::create_dir_all(fx.config.join("jdix")).unwrap();
+    fs::write(fx.config.join("jdix/config.toml"), "strict-trust = true\n").unwrap();
+    store(&fx)
+        .set_answer(&fx.flake, Answer::Trusted, "test")
+        .unwrap();
+    for (kind, args) in COMMANDS {
+        for place in [Ci, CiTerminal, Piped] {
+            let Some(out) = run_in(&fx, place, args, None) else {
+                continue;
+            };
+            let refused = !matches!(kind, Command | Env | Build);
+            assert_eq!(
+                out.code,
+                if refused { "1" } else { "0" },
+                "{args}: {}",
+                out.err
+            );
+            assert!(!out.text.contains(CODE) && !out.err.contains("trusted for this run"));
+        }
+    }
+    done(&fx, &["--untrust"]);
+    // Nor does a build, which asks nothing.
+    if let Some(out) = run_in(&fx, Typed, "build .#hello", None) {
+        assert_eq!(out.code, "0", "{}", out.err);
+        assert_eq!(answer(&fx), Some(Answer::Revoked));
+    }
+}
+
+/// What records nothing, although a person typed it.
+#[test]
+fn what_runs_nothing_or_fails_trusts_nothing() {
+    let fx = project();
+    for args in [
+        "build --dry-run .#hello",
+        "eval .#number",
+        "info",
+        "ls",
+        "run .#missing",
+        "dev --no-hook -- /bin/true",
+        "nix build --no-link .#hello",
+        "trust --show",
+    ] {
+        let Some(out) = run_in(&fx, Typed, args, None) else {
+            return;
+        };
+        assert!(!out.err.contains("jdix trusted"), "{args}: {}", out.err);
+        assert_eq!(answer(&fx), None, "{args}");
+    }
+}
+
+/// Where nothing can be recorded, a typed command runs what it did before, and
+/// says why it trusts nothing. A damaged record is no yes either.
+#[test]
+fn a_store_that_cannot_be_used_is_no_yes() {
+    let fx = project();
+    let state = fx.base.join("xdg-state");
+    fs::create_dir_all(&state).unwrap();
+    mode(&state, 0o500);
+    let run = |place, args| run_in(&fx, place, args, None);
+    if is_root() {
+        eprintln!("skipped: root can write everywhere");
+    } else if let Some(out) = run(Typed, "run .#hello") {
+        assert!(out.text.contains(HELLO), "{}", out.text);
+        assert!(out.err.contains("could not trust"), "{}", out.err);
+        assert_eq!(run(Typed, "dev -- /bin/true").unwrap().code, "1");
+        let out = run(Typed, "env").unwrap();
+        assert!(!out.text.contains(CODE), "{}", out.text);
+    }
+    mode(&state, 0o700);
+    store(&fx)
+        .set_answer(&fx.flake, Answer::Trusted, "test")
+        .unwrap();
+    let id = jdix_trust::project_id(&fx.flake).unwrap();
+    fs::write(store(&fx).dir().join(format!("v1/projects/{id}.json")), "{").unwrap();
+    for place in [Piped, Ci, Typed] {
+        let Some(out) = run(place, "dev -- /bin/true") else {
+            break;
+        };
+        assert_eq!(out.code, "1", "{place:?}: {}", out.err);
+        // This never needed an answer.
+        let out = run(place, "run .#hello").unwrap();
+        assert!(out.text.contains(HELLO), "{place:?}: {}", out.err);
+    }
+    // But a no beside it counts.
+    done(&fx, &["--ignore"]);
+    fs::write(store(&fx).dir().join(format!("v1/projects/{id}.json")), "{").unwrap();
+    assert_eq!(run(Piped, "run .#hello").unwrap().code, "1");
+}
+
+/// The store can be one that this process may not use, as under `sudo`. An
+/// ignore in it still counts.
+#[test]
+fn an_ignore_in_a_store_of_others_counts() {
+    let fx = project();
+    done(&fx, &["--ignore"]);
+    mode(store(&fx).dir(), 0o777);
+    assert!(store(&fx).answer(&fx.flake).is_err());
+    for args in [
+        "run .#hello",
+        "dev --no-hook -- /bin/true",
+        "nix run .#hello",
+    ] {
+        let out = run_in(&fx, Piped, args, None).unwrap();
+        assert_eq!(out.code, "1", "{args}: {}", out.text);
+        assert!(
+            out.err.contains("is ignored: you chose"),
+            "{args}: {}",
+            out.err
+        );
+    }
+}
+
+/// An ignore from another terminal, while the command gets an input, comes
+/// before anything runs.
+#[test]
+fn an_ignore_during_the_evaluation_counts() {
+    let fx = project();
+    let path = fx.flake.join("flake.nix");
+    let flake = fs::read_to_string(&path).unwrap();
+    let (head, tail) = flake.split_once("outputs =").unwrap();
+    let input = "inputs.f = { url = \"https://flakes.example/f.tar.gz\"; flake = false; };";
+    fs::write(
+        &path,
+        format!("{head}{input}\n  outputs ={tail}").replace("{ self }:", "{ self, ... }:"),
+    )
+    .unwrap();
+    let _ = fs::remove_file(fx.flake.join("flake.lock"));
+    let ca = fx.base.join("ca.pem");
+    let archive = crate::inputs::archive(&[("a", "a")]);
+    let files = [("/f.tar.gz".to_owned(), archive)].into();
+    let (proxy, _requests) = crate::inputs::serve_as(&["flakes.example"], files, &ca);
+    let jdix = |proxy: &str, args: &[&str]| {
+        let mut jdix = fx.jdix();
+        let jdix = jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+        jdix.args(args).output().unwrap()
+    };
+    assert_success(&jdix(&proxy, &["lock"]));
+    for args in [
+        &["run", ".#hello"][..],
+        &["x", ".#hello", "--", "hello"],
+        &["dev", "--no-hook", "--", "/bin/echo", "started"],
+        &["dev", "--", "/bin/echo", "started"],
+        &["nix", "print-dev-env"],
+        &["nix", "shell", ".#hello", "-c", "hello"],
+    ] {
+        let _ = fs::remove_dir_all(store(&fx).dir());
+        let _ = fs::remove_dir_all(fx.base.join("xdg-cache"));
+        // In front of the proxy, so that it is recorded before the answer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = format!("http://{}", listener.local_addr().unwrap());
+        let to = proxy.strip_prefix("http://").unwrap().to_owned();
+        let (records, root) = (store(&fx), fx.flake.clone());
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                records.set_answer(&root, Answer::Declined, "test").unwrap();
+                let mut server = std::net::TcpStream::connect(&to).unwrap();
+                let mut back = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut back.0, &mut back.1));
+                let _ = std::io::copy(&mut client, &mut server);
+            }
+        });
+        let out = jdix(&front, args);
+        assert_eq!(
+            answer(&fx),
+            Some(Answer::Declined),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+        assert!(
+            stderr(&out).contains("is ignored: you chose"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "", "{args:?}");
+    }
+}
+
+/// The project of [project] as a Git repository, with the same flake in `N`, and
+/// a reference that takes `N` as a source of its own.
+fn with_source() -> (Fixture, std::path::PathBuf, String) {
+    let fx = project();
+    let source = fx.flake.join("N");
+    fs::create_dir(&source).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
+    assert_success(&fx.command("git").args(["init", "-q"]).output().unwrap());
+    let reference = format!("path:{}", source.display());
+    (fx, source, reference)
+}
+
+/// The commands that something of `reference` starts with, and one that goes on
+/// without the variables that carry code.
+fn starts(reference: &str) -> [String; 8] {
+    [
+        format!("run {reference}#hello"),
+        format!("x {reference}#hello -- hello"),
+        format!("dev --no-hook {reference} -- /bin/echo {HELLO}"),
+        format!("dev {reference} -- /bin/echo {HELLO}"),
+        format!("env --hook {reference}"),
+        format!("nix run {reference}#hello"),
+        format!("nix develop {reference} -c /bin/echo {HELLO}"),
+        format!("nix print-dev-env {reference}"),
+    ]
+}
+
+/// A no while a question is open counts, for the repository and for the source in
+/// it, whichever of them the yes would be for.
+#[test]
+fn an_ignore_during_the_question_counts() {
+    for strict in [false, true] {
+        for inner in [false, true] {
+            for command in ["dev", "env --hook"] {
+                let (fx, source, reference) = with_source();
+                let store = store(&fx);
+                let no = if inner { &source } else { &fx.flake };
+                let mut script = fx.command("script");
+                let mut question = QUESTION;
+                if strict {
+                    script.env("JDIX_STRICT_TRUST", "1");
+                    question = "Trust exactly this?";
+                }
+                let jdix = env!("CARGO_BIN_EXE_jdix");
+                let argv = match command {
+                    "env --hook" => "",
+                    _ => " -- /bin/echo started",
+                };
+                // Not typed, as another program starts it.
+                let line = format!("'{jdix}' {command} {reference}{argv}; echo code=$?");
+                let all = on_terminal(script, &line, question, Some("y\n"), || {
+                    store.set_answer(no, Answer::Declined, "test").unwrap();
+                });
+                let Some(all) = all else { return };
+                let case = format!("{command} strict={strict} inner={inner}: {all}");
+                assert!(all.contains("code=1"), "{case}");
+                assert!(all.contains("is ignored: you chose"), "{case}");
+                let (_, after) = all.rsplit_once(question).unwrap();
+                for ran in ["hook-ran", "started", CODE] {
+                    assert!(!after.contains(ran), "{case}");
+                }
+                assert_eq!(store.answer(no).unwrap(), Some(Answer::Declined), "{case}");
+            }
+        }
+    }
+}
+
+/// A record that can't be read hides no ignore in another one. If neither says
+/// so, what needs no answer goes on with a warning.
+#[test]
+fn an_unreadable_record_hides_no_ignore() {
+    if is_root() {
+        eprintln!("skipped: root can read everything");
+        return;
+    }
+    let (fx, source, reference) = with_source();
+    let store = store(&fx);
+    let file = |root: &std::path::Path, dir: &str| {
+        let id = jdix_trust::project_id(root).unwrap();
+        store.dir().join(format!("v1/{dir}/{id}.json"))
+    };
+    let refused = |out: &Out| out.err.contains("is ignored: you chose");
+    for (ignored, other) in [(&source, &fx.flake), (&fx.flake, &source)] {
+        let _ = fs::remove_dir_all(store.dir());
+        store.set_answer(ignored, Answer::Declined, "test").unwrap();
+        // It has a no as well, but nobody can tell which.
+        store.set_answer(other, Answer::Revoked, "test").unwrap();
+        mode(&file(other, "refusals"), 0);
+        assert!(store.answer(other).is_err());
+        for args in starts(&reference) {
+            for place in [Piped, Ci] {
+                let out = run_in(&fx, place, &args, None).unwrap();
+                let case = format!("{args} {place:?} {}: {}", ignored.display(), out.err);
+                assert_eq!(out.code, "1", "{case}");
+                assert!(refused(&out), "{case}");
+                assert!(
+                    !out.text.contains(HELLO) && !out.text.contains(CODE),
+                    "{case}"
+                );
+            }
+        }
+        let args = format!("env {reference}");
+        let out = run_in(&fx, Piped, &args, None).unwrap();
+        assert!(!out.text.contains(CODE), "{}", out.err);
+        // The other one alone.
+        store.set_answer(ignored, Answer::Trusted, "test").unwrap();
+        let args = format!("run {reference}#hello");
+        let out = run_in(&fx, Piped, &args, None).unwrap();
+        assert!(out.text.contains(HELLO), "{}", out.err);
+        assert_eq!(out.err.matches("nobody can tell whether").count(), 1);
+        let args = format!("dev {reference} -- /bin/true");
+        assert_eq!(run_in(&fx, Piped, &args, None).unwrap().code, "1");
+    }
+}
+
+/// An ignore could be in the place that the user named, so nothing starts if that
+/// can't be used.
+#[test]
+fn a_place_for_records_that_cannot_be_used_stops_everything() {
+    let fx = project();
+    done(&fx, &["--ignore"]);
+    for (name, value) in [
+        ("JDIX_TRUST_DIR", "relative"),
+        ("JDIX_TRUST_DIR", "/"),
+        ("HOME", "relative"),
+        ("XDG_STATE_HOME", "relative"),
+    ] {
+        let mut all = starts(".").to_vec();
+        all.push("x -- /usr/bin/env".into());
+        all.push("env".into());
+        for args in all {
+            let mut command = fx.jdix();
+            if name != "JDIX_TRUST_DIR" {
+                command.env_remove("XDG_STATE_HOME").env_remove("HOME");
+            }
+            let out = command.env(name, value).args(args.split(' ')).output();
+            let out = out.unwrap();
+            let (text, err) = (stdout(&out), stderr(&out));
+            let case = format!("{name}={value} {args}: {err}");
+            assert_eq!(out.status.code(), Some(1), "{case}");
+            assert_eq!(text, "", "{case}");
+            assert!(err.contains(name), "{case}");
+        }
+    }
+}
+
+/// Without any place for records, as in a small container, there is no ignore.
+#[test]
+fn without_a_place_for_records_programs_still_run() {
+    let fx = project();
+    let run = |args: &str| {
+        let mut command = fx.jdix();
+        for name in ["HOME", "XDG_STATE_HOME", "JDIX_TRUST_DIR"] {
+            command.env_remove(name);
+        }
+        let out = command.args(args.split(' ')).output().unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    run("build .#hello");
+    for args in ["run .#hello", "x .#hello -- hello", "nix run .#hello"] {
+        assert!(run(args).contains(HELLO), "{args}");
+    }
+    run("dev --no-hook -- /usr/bin/env");
+    run("nix develop -c /usr/bin/env");
+}
+
+fn is_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").unwrap().uid() == 0
+}
+
+/// A `path:` source in a worktree has the worktree's answer. Its own counts as
+/// well, and a no to either one wins.
+#[test]
+fn a_source_in_a_worktree_shares_its_answer() {
+    let (fx, source, reference) = with_source();
+    let args = format!("env --hook {reference}");
+    let run = |place| run_in(&fx, place, &args, None);
+    let store = store(&fx);
+    let runs = || run(Piped).unwrap().code == "0";
+    if let Some(out) = run(Typed) {
+        assert!(
+            out.err
+                .contains(&format!("jdix trusted {} because", fx.flake.display()))
+        );
+        assert_eq!(answer(&fx), Some(Answer::Trusted));
+        assert_eq!(store.answer(&source).unwrap(), None);
+    }
+    done(&fx, &["."]);
+    assert!(runs());
+    done(&fx, &["--untrust", &reference]);
+    assert!(!runs());
+    // This ends each no that stands in the way.
+    done(&fx, &["--untrust", "."]);
+    if let Some(out) = run(Typed) {
+        assert_eq!(out.code, "0", "{}", out.err);
+        assert!(runs());
+    }
+    let _ = fs::remove_dir_all(store.dir());
+    done(&fx, &[&reference]);
+    assert!(runs());
+    assert_eq!(answer(&fx), None);
+    done(&fx, &["--ignore", &reference]);
+    let out = run(Ci).unwrap();
+    assert_eq!(out.code, "1");
+    // The command that is printed is for this source.
+    let (_, command) = out.err.split_once("run:\n").unwrap();
+    crate::run_in_shell(&fx, command);
+    assert!(runs());
+}
+
+/// A flake from the internet has no project that could hold an answer.
+#[test]
+fn a_flake_from_the_internet_runs_once() {
+    let fx = project();
+    let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    let archive = crate::inputs::archive(&[("flake.nix", &flake)]);
+    let ca = fx.base.join("ca.pem");
+    let files = [("/f.tar.gz".to_owned(), archive)].into();
+    let (proxy, _requests) = crate::inputs::serve_as(&["flakes.example"], files, &ca);
+    let url = "https://flakes.example/f.tar.gz";
+    let run = |ci: &str, args: &[&str]| {
+        let mut jdix = fx.jdix();
+        let jdix = jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        jdix.env("CI", ci).args(args).output().unwrap()
+    };
+    for ci in ["", "true"] {
+        for args in [
+            &["dev", url, "--", "/usr/bin/env"][..],
+            &["env", "--hook", url],
+        ] {
+            let out = run(ci, args);
+            assert_success(&out);
+            assert!(stdout(&out).contains(CODE), "{args:?}: {}", stdout(&out));
+            assert!(stdout(&out).contains("hook-ran"), "{args:?}");
+            // The loader complains about the variable.
+            assert!(!stderr(&out).contains("trust"), "{}", stderr(&out));
+        }
+        let out = run(ci, &["env", url]);
+        assert_success(&out);
+        assert!(!stdout(&out).contains(CODE));
+        let why = "from the dev shell: this flake is not a local project, so it can't be trusted";
+        assert!(stderr(&out).contains(why), "{}", stderr(&out));
+        let out = run(ci, &["run", &format!("{url}#hello")]);
+        assert!(stdout(&out).contains(HELLO), "{}", stderr(&out));
+    }
+    assert!(!store(&fx).dir().exists());
+    // Strict trust refuses the hook without a person, as before.
+    fs::create_dir_all(fx.config.join("jdix")).unwrap();
+    fs::write(fx.config.join("jdix/config.toml"), "strict-trust = true\n").unwrap();
+    let out = run("true", &["dev", url, "--", "/usr/bin/env"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!stdout(&out).contains("hook-ran"));
+}
+
+/// With the real direnv: `cd` neither asks nor trusts, also on a terminal.
+#[test]
+fn an_envrc_never_asks_or_trusts() {
+    let fx = project();
+    if fx.command("direnv").arg("version").output().is_err() {
+        eprintln!("skipped: no direnv");
+        return;
+    }
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    fs::write(
+        fx.flake.join(".envrc"),
+        format!("eval \"$('{jdix}' env)\"\n'{jdix}' env --hook\n'{jdix}' run .#hello\n"),
+    )
+    .unwrap();
+    let allow = fx.command("direnv").arg("allow").output().unwrap();
+    assert_success(&allow);
+    let load = || {
+        let line = "direnv exec . /usr/bin/env; echo code=$?";
+        on_terminal(fx.command("script"), line, QUESTION, None, || {})
+    };
+    let Some(text) = load() else {
+        return;
+    };
+    assert!(text.contains(HELLO), "{text}");
+    assert!(text.contains("GOROOT=/s/go"), "{text}");
+    assert!(
+        !text.contains(CODE) && !text.contains("jdix trusted"),
+        "{text}"
+    );
+    assert!(text.contains("not running the shellHook"), "{text}");
+    assert_eq!(answer(&fx), None);
+    done(&fx, &[]);
+    assert!(load().unwrap().contains(CODE));
+}

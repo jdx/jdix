@@ -131,6 +131,10 @@ pub struct Request<'a> {
     /// one repository path to another refuses them. A transport that leaves
     /// it empty has not been redirected.
     pub final_url: Option<&'a OnceLock<String>>,
+    /// Where a transport stores the `Link` headers of the response, one per
+    /// line. A server can name an immutable link of an archive there.
+    /// A transport that leaves it empty got none.
+    pub link: Option<&'a OnceLock<String>>,
     /// The only hosts that may get this request, if there is such a limit, as
     /// for a Go module, whose name can be private. A transport that follows
     /// redirects has to refuse any other host before it sends anything there.
@@ -654,9 +658,7 @@ fn authenticated_pins(
     lock_sha256: [u8; 32],
     set_aside: bool,
 ) -> Result<(Pins, BTreeMap<String, String>), BuildError> {
-    if lock.len() > 256 * 1024 {
-        return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-    }
+    super::check_lock_size(lock.len())?;
     if Sha256::digest(lock)[..] != lock_sha256 {
         return Err(BuildError::Invalid("flake lock digest mismatch".into()));
     }
@@ -875,6 +877,7 @@ fn download<R: Read>(
         headers: &[],
         body: None,
         final_url: None,
+        link: None,
         hosts: None,
     })
     .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))

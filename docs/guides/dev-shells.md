@@ -36,24 +36,24 @@ jdix env --fish
 jdix env --json
 ```
 
-`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work) in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`. The values in the JSON are plain text: before you turn them into Bash or zsh code, [leave out the variables that are integers there](/architecture/security#code-bearing-environment-variables).
+`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and without a yes to the project it leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work) in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`. The values in the JSON are plain text: before you turn them into Bash or zsh code, [leave out the variables that are integers there](/architecture/security#code-bearing-environment-variables).
 
 ## How `shellHook` and code-bearing env vars work
 
 A flake's `shellHook` and certain environment variables can trigger arbitrary code execution. `jdix` separates **environment assembly** from **code execution** using its unified per-project trust store (`jdix trust`, shared with `mise trust`):
 
 1. **Sandboxed capture:** `stdenv` setup runs once inside a sandbox with no network, no credentials, and no access to your home directory. The resulting environment is recorded as plain, verifiable data.
-2. **Scoped `hook` grant:** `jdix dev` prompts once to approve `shellHook` (with `[v]iew` to inspect it) and pins the grant to the hook's SHA-256. It never re-prompts online or offline unless the hook text changes. Pass `--no-hook` to skip it.
-3. **Code-bearing variable filtering:** On data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`), code-bearing variables are dropped by default so entering a directory never runs untrusted code:
-   - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): can be approved per-project with `jdix trust --allow env:PYTHONPATH`. Grants apply only once the project itself is trusted (`jdix trust`).
-   - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`): stay strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
-   - **Steering variables** (`CI`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far, and `jdix trust --allow env:GOPROXY` lets one through. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
-   - **Bash functions**, such as stdenv's `buildPhase`: `jdix env` leaves them out too. To run a build phase, use `jdix dev`. `jdix trust --allow env:BASH_FUNC_buildPhase` lets a single function through, by its exact name, if that has only letters, digits and `_`. An approved `shellHook` with `--hook` lets all of them through.
-   - **Numbers of the shells**, such as `SECONDS`, `HISTSIZE` or `TMOUT`: Bash and zsh evaluate them, so they only come in with a plain number like `5000`.
-   - Whenever a variable is dropped on a data-only path, `jdix` prints one actionable line on stderr with the exact `trust --allow env:<VAR>` command. A flake that is not a local project has nowhere to record a grant, so the line says that instead.
+2. **One answer for the project:** when you type `jdix dev` in a project of your own, `jdix` trusts it, says so, and runs its `shellHook`. After that nothing asks again, also when the hook changes. In CI it runs without recording anything. If `make` or a script runs it on your terminal, it asks. Without a terminal, `jdix dev` fails with the command to run until the project is trusted. Pass `--no-hook` to skip the hook. The [security page](/architecture/security#one-answer-for-each-project) has the whole table.
+3. **Code-bearing variable filtering:** without a yes to the project, data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`) leave these variables out, so entering a directory never runs untrusted code:
+   - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`).
+   - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
+   - **Steering variables** (`CI`, `CLAUDECODE`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
+   - **Bash functions**, such as stdenv's `buildPhase`, and the shell's own `BASH`. To run a build phase, trust the project or use `jdix dev`.
+   - **Numbers of the shells**, such as `SECONDS`, `HISTSIZE` or `TMOUT`: Bash and zsh evaluate them, so without a yes they only come in with a plain number like `5000`.
+   - `jdix` names them in one line on stderr, with the `jdix trust` command that lets them through. To allow only one, run `jdix trust --allow project --allow env:PYTHONPATH`.
 
 ::: tip Never runs on `cd`
-Merely discovering or entering a directory with a `flake.nix` never executes `shellHook` or code-bearing variables unless you have explicitly granted trust.
+Merely discovering or entering a directory with a `flake.nix` never executes `shellHook`, never asks to and never trusts it. Its code-bearing variables apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there. To never run anything of a project, run `jdix trust --ignore`.
 :::
 
 ## `direnv` (`use flake`) & `devenv`

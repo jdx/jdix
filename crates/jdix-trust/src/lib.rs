@@ -20,6 +20,10 @@
 //! - [TrustStore] loads, allows, revokes, untrusts and shows a project.
 //! - [TrustStore::answer] and [TrustStore::set_answer] read and record the one
 //!   answer to whether the project is trusted (see below).
+//! - [TrustStore::change] is for a command that depends on what is recorded: it
+//!   looks and writes in one step.
+//! - [check_owner] tells whether a project's files are the user's own, which
+//!   they must be before a yes that nobody gave in so many words.
 //! - [ProjectGrants] matches requests against a project's grants.
 //! - [AllowRequest] and [Revoke] parse the `trust --allow` and `--revoke`
 //!   arguments.
@@ -53,7 +57,8 @@
 //!   to one directory, as through a bind mount, has its own.
 //! - **A no wins** over every yes, whichever tool holds it and whatever the
 //!   times say. Beside a refusal, nothing in the project file counts. Only an
-//!   explicit yes ends it, or [TrustStore::clear_revoked] for a revoked one.
+//!   explicit yes ends it, or for a revoked one [TrustStore::clear_revoked] and
+//!   [Change::Allow].
 //! - **A `project` entry alone is not a yes.** Releases up to 1.3.0 write it
 //!   for a narrower permission.
 //! - **A `trust` entry needs its partner.** Those releases keep the entry but
@@ -65,9 +70,13 @@
 //!   it none counts, and the project is [Answer::Revoked]. Entries are added at
 //!   the end, so a later `project` entry can't become their partner.
 //! - **What was taken back stays so.** Grants without a `project` entry count
-//!   for nothing. A yes that finds none removes them, except entries of kinds
-//!   it doesn't know, instead of bringing them back. So does
-//!   [TrustStore::clear_revoked]. Only these two end a [Answer::Revoked]. The one
+//!   for nothing, and neither do those beside a `trust` or `contents` entry
+//!   without its partner. A yes that finds such grants removes them, except
+//!   entries of kinds it doesn't know, instead of bringing them back. So does
+//!   [TrustStore::clear_revoked]. Beside an entry without its partner that goes
+//!   for all grants, also with a `project` entry from later. Only these two end a [Answer::Revoked], and
+//!   [Change::Allow], which starts anew with its one grant. [Change::Trust]
+//!   keeps such grants if there is neither a no nor the trace of one. The one
 //!   exception is `--untrust` of releases up to 1.3.0, which deletes the project
 //!   file with the trace of a yes that was taken back in it.
 //! - **What isn't understood is never a yes.** A refusal file that is damaged,
@@ -80,9 +89,11 @@
 //!   this version ignores it. A limit needs a new field in the entry or at the
 //!   top level, or a new format.
 //! - **Two files, one order.** Both change under `v1/lock`. A no writes the
-//!   refusal and then deletes the project file. A yes writes the project file
-//!   and then deletes the refusal. Readers look at the refusal last. A crash or
-//!   a race between the two therefore never ends in a yes.
+//!   refusal and then deletes the project file, or the other way round where a
+//!   refusal stands already. A yes, or a grant that ends a revoked answer,
+//!   writes the project file and deletes the refusal last. Readers look at the
+//!   refusal last. A crash, a race or a failed write between the two therefore
+//!   never ends in a yes.
 //! - **Grants stay separate.** Beside a standing `project` entry,
 //!   [Answer::Trusted] leaves a `nix-config` grant alone. It never stands for
 //!   one: caches and keys are a question of their
@@ -105,17 +116,21 @@
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
 mod answer;
+mod change;
 mod file;
 mod grant;
 mod json;
+mod owner;
 mod spec;
 mod store;
 #[cfg(test)]
 mod tests;
 
 pub use answer::{Answer, Answered};
-pub use file::{Entry, ProjectGrants};
+pub use change::{Change, Changed, Outcome};
+pub use file::{Contents, Entry, ProjectGrants};
 pub use grant::{Grant, NixConfig, grants_digest};
+pub use owner::{NotOwned, check_owner};
 pub use spec::{AllowRequest, BareKind, Revoke};
 pub use store::{TrustStore, canonical_root, project_id};
 

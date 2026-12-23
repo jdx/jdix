@@ -14,6 +14,7 @@ mod archives;
 #[cfg(feature = "verified-sources")]
 mod cached_path;
 mod declarations;
+mod download;
 mod fetch;
 mod file;
 mod git;
@@ -22,7 +23,14 @@ mod source;
 mod trees;
 mod wire;
 
-pub(crate) const MAX_NODES: usize = 512;
+/// The most nodes of a `flake.lock` that jdix evaluates, with the root.
+pub const MAX_NODES: usize = 512;
+
+/// The most inputs of all nodes together, also those that follow another one.
+pub const MAX_INPUTS: usize = 4096;
+
+/// The largest `flake.lock` that jdix evaluates, in bytes.
+pub const MAX_LOCK_BYTES: usize = 256 * 1024;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,6 +38,7 @@ use std::fmt;
 pub use declarations::reconcile;
 #[cfg(feature = "verified-sources")]
 pub(crate) use declarations::requests_submodules;
+pub use download::{canonical_download_url, same_download_url};
 #[cfg(feature = "verified-sources")]
 pub use fetch::{AvailablePins, fetch_available_pins};
 pub use fetch::{FetchPin, Location, fetch_pins};
@@ -168,7 +177,12 @@ impl fmt::Display for Error {
             Self::InvalidSource(id) => write!(f, "invalid locked source on node {id:?}"),
             Self::Cycle => f.write_str("cyclic flake inputs or follows"),
             Self::Unreachable => f.write_str("unreachable flake lock nodes"),
-            Self::Limit => f.write_str("flake lock exceeds graph limits"),
+            Self::Limit => write!(
+                f,
+                "flake lock exceeds a limit: {MAX_NODES} nodes, {MAX_INPUTS} inputs, \
+                 {} KiB, 256 bytes for a name and 64 names for a path",
+                MAX_LOCK_BYTES / 1024
+            ),
         }
     }
 }

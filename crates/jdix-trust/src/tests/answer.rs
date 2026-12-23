@@ -797,10 +797,24 @@ impl Model {
         if self.no.is_some() {
             *self = Self::default();
         }
-        if self.broken {
-            (self.broken, self.trusted, self.contents) = (false, false, [None; 2]);
-        }
+        self.end_broken();
         self.env &= self.project.is_some();
+    }
+
+    /// Nothing from before stays, also when `project` came back meanwhile.
+    fn end_broken(&mut self) {
+        if self.broken {
+            *self = Self::default();
+        }
+    }
+
+    /// [Change::Allow], before its grant. Returns false if it changes nothing.
+    fn start_grant(&mut self) -> bool {
+        if self.no == Some(Revoked) {
+            *self = Self::default();
+        }
+        self.end_broken();
+        self.no.is_none()
     }
 
     fn answer(&self) -> Option<Answer> {
@@ -842,9 +856,9 @@ fn random_sequences_follow_the_rules() {
     let f = fixture();
     let mut model = Model::default();
     let mut log = Vec::new();
-    for _ in 0..800 {
+    for _ in 0..1600 {
         let before = f.answer();
-        let (op, flake, digest) = (random(12), random(2), random(2) == 1);
+        let (op, flake, digest) = (random(15), random(2), random(2) == 1);
         log.push((op, flake, digest));
         match op {
             0 => {
@@ -907,6 +921,26 @@ fn random_sequences_follow_the_rules() {
                     ..Model::default()
                 };
             }
+            12 => {
+                change(&f, Change::Trust);
+                if model.no.is_some() {
+                    model = Model::default();
+                }
+                model.end_broken();
+                if !model.trusted {
+                    (model.trusted, model.project) = (true, Some(false));
+                }
+            }
+            13 => {
+                change(&f, Change::Allow(Grant::env("X").unwrap()));
+                model.env |= model.start_grant();
+            }
+            14 => {
+                change(&f, Change::Allow(Grant::Project));
+                if model.start_grant() {
+                    model.project = model.project.or(Some(true));
+                }
+            }
             _ if random(3) == 0 => {
                 // `--untrust` of an older release.
                 let _ = fs::remove_file(f.file());
@@ -940,7 +974,8 @@ fn random_sequences_follow_the_rules() {
         // Whatever the model says: a no ends only by an explicit yes, by
         // `clear_revoked`, or by an older release that deletes its trace.
         if matches!(before, Some(Declined | Revoked)) && answer != before {
-            assert!(matches!(op, 0..=5 | 11), "{last:?}");
+            let grant = before == Some(Revoked) && matches!(op, 13 | 14);
+            assert!(grant || matches!(op, 0..=5 | 11 | 12), "{last:?}");
         }
     }
 }
@@ -1573,4 +1608,500 @@ fn a_refusal_is_never_read_through_a_junction() {
             assert!(error.to_string().contains("is a reparse point"), "{error}");
         }
     }
+}
+
+/// What a test compares after two commands: the answer and the grants.
+fn recorded(fx: &Fixture) -> (Option<Answer>, Vec<String>) {
+    let grants = fx.store.load(&fx.root).unwrap();
+    let grants = grants.grants().map(ToString::to_string).collect();
+    (fx.answer(), grants)
+}
+
+fn change(fx: &Fixture, change: Change) -> Outcome {
+    let via = match change {
+        Change::Allow(_) => "jdix trust",
+        _ => VIA,
+    };
+    fx.store.change(&fx.root, None, change, via).unwrap()
+}
+
+/// A command that waits for the lock while another one finishes ends as if it
+/// had started after that one.
+#[test]
+fn a_change_never_acts_on_what_stood_before_it_had_the_lock() {
+    use super::super::store::BEFORE_LOCK;
+    let env = |name| Grant::env(name).unwrap();
+    let commands = [
+        Change::Trust,
+        Change::AllowAll,
+        Change::Allow(Grant::Project),
+        Change::Allow(env("A")),
+        Change::Revoke(Revoke::Grant(Grant::Project)),
+        Change::Revoke(Revoke::Grant(env("A"))),
+        Change::Untrust,
+        Change::Ignore,
+    ];
+    let starts: [&[Change]; 5] = [
+        &[],
+        &[Change::Allow(env("A"))],
+        &[Change::Trust, Change::Allow(env("A"))],
+        &[Change::Untrust],
+        &[Change::Ignore],
+    ];
+    for start in starts {
+        for waiting in &commands {
+            for other in &commands {
+                let what = format!("{start:?}, then {other:?} while {waiting:?} waits");
+                let [raced, ordered] = [fixture(), fixture()];
+                for first in start {
+                    change(&raced, first.clone());
+                    change(&ordered, first.clone());
+                }
+                let (store, root, late) = (raced.store.clone(), raced.root.clone(), other.clone());
+                BEFORE_LOCK.set(Some(Box::new(move || {
+                    let via = match late {
+                        Change::Allow(_) => "jdix trust",
+                        _ => VIA,
+                    };
+                    store.change(&root, None, late, via).unwrap();
+                })));
+                let outcome = change(&raced, waiting.clone());
+                assert!(BEFORE_LOCK.take().is_none(), "{what}");
+                change(&ordered, other.clone());
+                let expected = change(&ordered, waiting.clone());
+                match (&outcome, &expected) {
+                    // Each fixture has a root of its own.
+                    (Outcome::Declined(_), Outcome::Declined(_)) => {}
+                    _ => assert_eq!(outcome, expected, "{what}"),
+                }
+                assert_eq!(recorded(&raced), recorded(&ordered), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_change_says_what_it_found() {
+    let fx = fixture();
+    let done = |change_: Change| match change(&fx, change_) {
+        Outcome::Done(done) => done,
+        other => panic!("{other:?}"),
+    };
+    let project = || Change::Revoke(Revoke::Grant(Grant::Project));
+    // To revoke creates nothing.
+    assert!(!done(project()).changed());
+    assert!(!fx.store.dir().exists());
+
+    let first = done(Change::Allow(Grant::env("A").unwrap()));
+    assert_eq!((first.before(), first.changed()), (None, true));
+    assert!(!first.had_grants());
+    // A grant from before the yes counts with it.
+    let trusted = done(Change::Trust);
+    assert_eq!((trusted.before(), trusted.changed()), (None, true));
+    assert!(trusted.had_grants());
+    assert_eq!(recorded(&fx).0, Some(Trusted));
+    assert_eq!(fx.store.load(&fx.root).unwrap().env_names(), ["A"]);
+    assert!(!done(Change::Trust).changed());
+
+    let revoked = done(project());
+    assert_eq!((revoked.before(), revoked.removed()), (Some(Trusted), 1));
+    assert_eq!(recorded(&fx), (Some(Revoked), vec![]));
+    assert_eq!(done(project()).removed(), 0);
+
+    // A no around the project stops a yes and a grant, but not another no.
+    let around = fx.root.parent().unwrap();
+    fx.store.set_answer(around, Declined, VIA).unwrap();
+    for (change, stopped) in [
+        (Change::Trust, true),
+        (Change::Allow(Grant::Project), true),
+        (project(), false),
+        (Change::Untrust, false),
+    ] {
+        let outcome = fx.store.change(&fx.root, Some(around), change, VIA);
+        let expected = Outcome::Declined(around.to_owned());
+        assert_eq!(outcome.unwrap() == expected, stopped);
+        assert_eq!(fx.answer(), Some(Revoked));
+    }
+
+    // One that isn't understood ends only with a yes to the project.
+    fs::write(fx.refusal_file(), "{}").unwrap();
+    let grant = Change::Allow(Grant::Project);
+    assert_eq!(change(&fx, grant), Outcome::Unclear);
+    assert_eq!(recorded(&fx), (Some(Revoked), vec![]));
+    // The `via` of older releases stays reserved.
+    let via = "jdix trust";
+    assert!(fx.store.change(&fx.root, None, Change::Trust, via).is_err());
+    assert!(done(Change::Trust).changed());
+    assert_eq!(fx.answer(), Some(Trusted));
+
+    // A no replaces a project file that can't be read.
+    fs::write(fx.file(), "{}").unwrap();
+    let ignored = done(Change::Ignore);
+    assert_eq!((ignored.before(), ignored.had_grants()), (None, true));
+    assert_eq!(fx.answer(), Some(Declined));
+}
+
+/// How much a project may do: no two noes are the same, and a yes is more than
+/// any grants.
+fn looseness(f: &Fixture) -> (u8, Vec<String>) {
+    let (answer, grants) = recorded(f);
+    match answer {
+        Some(Declined) => (0, vec![]),
+        Some(Revoked) => (1, vec![]),
+        None => (2, grants),
+        Some(ContentsOnly) => (3, grants),
+        Some(_) => (4, grants),
+    }
+}
+
+/// Whichever write, deletion or sync fails, alone or with those that follow, a
+/// change that reports an error leaves no more trusted than before.
+#[test]
+fn a_change_that_fails_leaves_nothing_looser() {
+    use std::{cell::Cell, rc::Rc};
+    let env = |name| Grant::env(name).unwrap();
+    let start = |f: &Fixture, n: usize| match n {
+        0 => {}
+        1 => drop(change(f, Change::Allow(env("A")))),
+        2 => {
+            change(f, Change::Allow(Grant::Project));
+            change(f, Change::Allow(env("A")));
+        }
+        3 => {
+            change(f, Change::Trust);
+            change(f, Change::Allow(env("A")));
+        }
+        4 => drop(f.trust_contents(A)),
+        5 | 6 => {
+            change(f, [Change::Untrust, Change::Ignore][n - 5].clone());
+            // What an older release adds beside it.
+            for grant in [Grant::Project, env("OLD")] {
+                f.store.allow(&f.root, grant, "jdix trust").unwrap();
+            }
+        }
+        _ => {
+            // An older release took the yes back, which leaves only a trace.
+            change(f, Change::Trust);
+            change(f, Change::Allow(env("A")));
+            let project = Revoke::Grant(Grant::Project);
+            f.store.revoke(&f.root, &project).unwrap();
+            assert_eq!(f.answer(), Some(Revoked));
+        }
+    };
+    type Run = Box<dyn Fn(&Fixture) -> Result<()>>;
+    let mut runs: Vec<(String, Run)> = Vec::new();
+    for new in [
+        Change::Trust,
+        Change::AllowAll,
+        Change::Allow(Grant::Project),
+        Change::Allow(env("B")),
+        Change::Revoke(Revoke::Grant(Grant::Project)),
+        Change::Revoke(Revoke::Grant(env("A"))),
+        Change::Untrust,
+        Change::Ignore,
+        Change::Contents(contents(B)),
+        Change::AllowContents(contents(B)),
+    ] {
+        let via = match new {
+            Change::Allow(_) => "jdix trust",
+            _ => VIA,
+        };
+        let run = move |f: &Fixture| f.store.change(&f.root, None, new.clone(), via).map(drop);
+        runs.push((format!("run {}", runs.len()), Box::new(run)));
+    }
+    for answer in [Trusted, Revoked, Declined] {
+        let run = move |f: &Fixture| f.store.set_answer(&f.root, answer, VIA).map(drop);
+        runs.push((format!("{answer:?}"), Box::new(run)));
+    }
+    runs.push((
+        "contents".into(),
+        Box::new(|f| {
+            let done = f.store.trust_contents(&f.root, ".", ATTR, A, VIA);
+            done.map(drop)
+        }),
+    ));
+    runs.push((
+        "clear".into(),
+        Box::new(|f| f.store.clear_revoked(&f.root).map(drop)),
+    ));
+
+    let mut failed = 0;
+    for (name, run) in &runs {
+        for n in 0..8 {
+            for after in ["none", "same", "all"] {
+                for step in 0.. {
+                    let f = fixture();
+                    // So that the store is there.
+                    f.store.allow(&f.root, env("X"), "test").unwrap();
+                    f.store.untrust(&f.root).unwrap();
+                    start(&f, n);
+                    let before = looseness(&f);
+                    let count = Rc::new(Cell::new(0));
+                    let seen = count.clone();
+                    let first = Rc::new(Cell::new(' '));
+                    let kept = first.clone();
+                    // The one at `step`, then none, those of its kind or all.
+                    let fails = move |kind: &str, _: &Path| {
+                        let at = seen.replace(seen.get() + 1);
+                        let kind = kind.chars().next().unwrap();
+                        if at == step {
+                            kept.set(kind);
+                        }
+                        at == step
+                            || at > step
+                                && (after == "all" || after == "same" && kind == kept.get())
+                    };
+                    let result = with_faults(fails, || run(&f));
+                    if count.get() <= step {
+                        result.unwrap();
+                        break;
+                    }
+                    let what = format!("{name} from {n}, step {step}, then {after}");
+                    // A sync fails with the new file in place already. When
+                    // nothing can be written after that, nothing can be put back.
+                    if result.is_err() && (first.get(), after) != ('s', "all") {
+                        failed += 1;
+                        let now = looseness(&f);
+                        let fewer = now.1.iter().all(|grant| before.1.contains(grant));
+                        assert!(now.0 <= before.0 && fewer, "{what}");
+                    }
+                }
+            }
+        }
+    }
+    // Fewer on Windows, which has no sync of a directory.
+    assert!(failed > 300, "{failed}");
+}
+
+#[test]
+fn an_invalid_grant_changes_nothing() {
+    let f = fixture();
+    let odd = || {
+        Change::Allow(Grant::Env {
+            name: "not valid".into(),
+        })
+    };
+    let run = || f.store.change(&f.root, None, odd(), "jdix trust");
+    assert!(run().is_err());
+    assert!(!f.store.dir().exists());
+    f.set(Revoked);
+    assert!(run().is_err());
+    assert_eq!(recorded(&f), (Some(Revoked), vec![]));
+}
+
+/// A crash between the grant and the end of the no leaves the no.
+#[test]
+fn a_crash_before_a_no_ends_leaves_it() {
+    let f = fixture();
+    f.set(Revoked);
+    let grant = Change::Allow(Grant::Project);
+    with_faults(
+        |kind, path| kind == "delete" && is_refusal(path),
+        || f.store.change(&f.root, None, grant.clone(), "jdix trust"),
+    )
+    .unwrap_err();
+    assert!(f.file().exists());
+    assert_eq!(f.answer(), Some(Revoked));
+    change(&f, grant);
+    assert_eq!(recorded(&f), (None, vec!["project".into()]));
+}
+
+#[test]
+fn a_grant_after_a_no_brings_nothing_back() {
+    let f = fixture();
+    f.set(Revoked);
+    // What an older release adds beside it.
+    f.store
+        .allow(&f.root, Grant::Project, "jdix trust")
+        .unwrap();
+    change(&f, Change::Allow(Grant::env("A").unwrap()));
+    assert_eq!(recorded(&f), (None, vec!["env:A".into()]));
+}
+
+/// An older release takes a yes back, and allows `project` again. That must not
+/// bring back what the yes stood beside, whatever ends the no.
+#[test]
+fn a_project_grant_after_a_broken_yes_brings_nothing_back() {
+    let env = |name| Grant::env(name).unwrap();
+    type End = fn(&Fixture);
+    let ends: [(End, &[&str]); 8] = [
+        (|f| assert!(f.set(Trusted)), &["project"]),
+        (|f| assert!(f.trust_contents(B)), &["project"]),
+        (|f| assert!(f.store.clear_revoked(&f.root).unwrap()), &[]),
+        (|f| drop(change(f, Change::Trust)), &["project"]),
+        (|f| drop(change(f, Change::AllowAll)), &["project"]),
+        (
+            |f| {
+                let new = Contents::new(".", ATTR, B).unwrap();
+                drop(change(f, Change::AllowContents(new)));
+            },
+            &["project"],
+        ),
+        (
+            |f| drop(change(f, Change::Allow(Grant::Project))),
+            &["project"],
+        ),
+        (
+            |f| drop(change(f, Change::Allow(Grant::env("B").unwrap()))),
+            &["env:B"],
+        ),
+    ];
+    for contents in [false, true] {
+        for (n, (end, left)) in ends.into_iter().enumerate() {
+            let f = fixture();
+            match contents {
+                true => assert!(f.trust_contents(A)),
+                false => assert!(f.set(Trusted)),
+            }
+            change(&f, Change::Allow(env("A")));
+            let mut raw = f.raw();
+            let entries = raw["grants"].as_array_mut().unwrap();
+            entries.push(json!({ "kind": "mise:x" }));
+            f.write_raw(&raw);
+            revoke_project(&f);
+            for grant in [Grant::Project, env("C")] {
+                f.store.allow(&f.root, grant, "jdix trust").unwrap();
+            }
+            assert_eq!(f.answer(), Some(Revoked));
+            end(&f);
+            assert_ne!(f.answer(), Some(Revoked), "{contents} {n}");
+            assert_eq!(recorded(&f).1, left, "{contents} {n}");
+            assert!(!f.contents(A));
+            // Of a kind that this version doesn't know, so it counts for nothing.
+            assert!(f.load().entries().iter().any(|e| e.kind() == "mise:x"));
+        }
+    }
+}
+
+/// Grants without any answer are no trace of a no.
+#[test]
+fn grants_without_an_answer_stay() {
+    let f = fixture();
+    for grant in [Grant::Project, Grant::env("A").unwrap()] {
+        f.store.allow(&f.root, grant, "jdix trust").unwrap();
+    }
+    change(&f, Change::Allow(Grant::env("B").unwrap()));
+    assert_eq!(recorded(&f).1, ["project", "env:A", "env:B"]);
+    change(&f, Change::Trust);
+    let (answer, mut grants) = recorded(&f);
+    grants.sort();
+    assert_eq!(answer, Some(Trusted));
+    assert_eq!(grants, ["env:A", "env:B", "project"]);
+}
+
+/// A no that is in place but not surely on disk is reported, and stays.
+#[cfg(unix)]
+#[test]
+fn a_new_no_stays_when_its_sync_fails() {
+    let f = fixture();
+    f.set(Trusted);
+    // So that the directory of the refusals is there.
+    f.set(Revoked);
+    f.set(Trusted);
+    let failed = std::cell::Cell::new(false);
+    let fails = move |kind: &str, path: &Path| {
+        kind == "sync" && path.ends_with("refusals") && !failed.replace(true)
+    };
+    with_faults(fails, || f.store.set_answer(&f.root, Revoked, VIA)).unwrap_err();
+    assert_eq!(f.answer(), Some(Revoked));
+}
+
+fn contents(sha256: &str) -> crate::Contents {
+    crate::Contents::new(".", ATTR, sha256).unwrap()
+}
+
+/// A yes that no `jdix trust` gave can't end an ignore, also not one of the
+/// repository around it, and brings no grant from before a no back.
+#[test]
+fn a_yes_without_the_command_ends_no_decline() {
+    let f = fixture();
+    let run = |new: Change| change(&f, new);
+    assert!(matches!(run(Change::AllowAll), Outcome::Done(done) if done.changed()));
+    assert_eq!(f.answer(), Some(Trusted));
+    run(Change::Allow(Grant::env("A").unwrap()));
+    run(Change::Untrust);
+    run(Change::AllowAll);
+    assert_eq!(recorded(&f), (Some(Trusted), vec!["project".into()]));
+    run(Change::Ignore);
+    let declined = Outcome::Declined(f.root.clone());
+    assert_eq!(run(Change::AllowAll), declined);
+    assert_eq!(recorded(&f), (Some(Declined), vec![]));
+
+    let around = f.root.parent().unwrap().to_owned();
+    run(Change::Untrust);
+    f.store.set_answer(&around, Declined, VIA).unwrap();
+    let all = f
+        .store
+        .change(&f.root, Some(&around), Change::AllowAll, VIA);
+    assert_eq!(all.unwrap(), Outcome::Declined(around));
+    assert_eq!(f.answer(), Some(Revoked));
+}
+
+/// A question can't end a no that the user recorded while it was open.
+#[test]
+fn contents_that_were_asked_about_end_no_decline() {
+    let f = fixture();
+    let run = |new: Change| f.store.change(&f.root, None, new, VIA).unwrap();
+    let trusted = |sha256| {
+        f.store
+            .contents_trusted(&f.root, ".", ATTR, sha256)
+            .unwrap()
+    };
+    f.set(Declined);
+    let declined = Outcome::Declined(f.root.clone());
+    assert_eq!(run(Change::AllowContents(contents(A))), declined);
+    assert_eq!(f.answer(), Some(Declined));
+    assert!(!trusted(A));
+    // The command does.
+    run(Change::Contents(contents(A)));
+    assert!(trusted(A) && !trusted(B));
+    f.set(Revoked);
+    assert!(!trusted(A));
+    run(Change::AllowContents(contents(B)));
+    assert!(trusted(B) && !trusted(A));
+    assert_eq!(f.answer(), Some(ContentsOnly));
+
+    // One of the repository around it stops both.
+    let around = f.root.parent().unwrap().to_owned();
+    f.store.set_answer(&around, Declined, VIA).unwrap();
+    for new in [
+        Change::Contents(contents(A)),
+        Change::AllowContents(contents(A)),
+    ] {
+        let out = f.store.change(&f.root, Some(&around), new, VIA).unwrap();
+        assert_eq!(out, Outcome::Declined(around.clone()));
+    }
+
+    // Nor one that isn't understood.
+    f.set(Revoked);
+    let refusal = f
+        .store
+        .dir()
+        .join("v1/refusals")
+        .join(f.file().file_name().unwrap());
+    fs::write(&refusal, "{}").unwrap();
+    assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(run(Change::AllowAll), Outcome::Unclear);
+    assert!(!trusted(A));
+
+    // Nor an answer in the project's own file that isn't.
+    fs::remove_file(&refusal).unwrap();
+    let maybe = json!({ "kind": "trust", "answer": "maybe", "granted": T1, "via": VIA });
+    f.put_entries(&[project(T1, VIA), maybe]);
+    let before = fs::read(f.file()).unwrap();
+    assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert_eq!(run(Change::AllowAll), Outcome::Unclear);
+    assert_eq!(fs::read(f.file()).unwrap(), before);
+    assert!(!trusted(A));
+    // An explicit yes replaces it, and an answer that is understood ends.
+    assert!(matches!(
+        run(Change::Contents(contents(A))),
+        Outcome::Done(_)
+    ));
+    assert!(trusted(A));
+    f.put_entries(&[trust(T1, VIA)]);
+    assert_eq!(f.answer(), Some(Revoked));
+    let done = run(Change::AllowContents(contents(B)));
+    assert!(matches!(done, Outcome::Done(_)), "{done:?}");
+    assert!(trusted(B));
 }
