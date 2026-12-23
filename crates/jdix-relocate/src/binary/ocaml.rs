@@ -148,9 +148,17 @@ fn kind(bytes: &[u8], at: usize) -> Option<u8> {
 }
 
 fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
+    // OCaml's layout first, so that it does not depend on the version.
+    match object_from(bytes, false) {
+        Err(_) if bytes[..MAGIC_LEN].ends_with(OXCAML_VERSION) => object_from(bytes, true),
+        strings => strings,
+    }
+}
+
+fn object_from(bytes: &[u8], oxcaml: bool) -> io::Result<Vec<Range<usize>>> {
     let mut walk = Walk::new(bytes);
     let mut magic = kind(bytes, 0);
-    walk.oxcaml = bytes[..MAGIC_LEN].ends_with(OXCAML_VERSION);
+    walk.oxcaml = oxcaml;
     walk.at = MAGIC_LEN;
     // The interface, with a typed tree after it in a `.cmti`.
     if magic == Some(b'I') {
@@ -278,7 +286,7 @@ struct Walk<'a> {
     at: usize,
     /// Where the data being read ends.
     limit: usize,
-    /// Whether OxCaml wrote the file.
+    /// Whether to read the layout of OxCaml's files.
     oxcaml: bool,
     /// The strings long enough to hold a reference, in file order.
     strings: Vec<Range<usize>>,
