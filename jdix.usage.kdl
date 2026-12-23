@@ -27,6 +27,9 @@ cmd dev help="Enter a flake's development shell" {
     alias develop
     flag --bash help="Start Bash with stdenv's functions instead of $SHELL"
     flag --no-hook help="Do not run the dev shell's shellHook"
+    flag --override-input help="Override a flake input for this command" {
+        arg "<INPUT> <REF>" var_min=2 var_max=2
+    }
     use deny
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference with an optional attribute path"
@@ -54,6 +57,9 @@ cmd env help="Print a dev shell's environment as shell code or JSON" effect=read
     flag --fish help="fish exports"
     flag --json help=JSON
     flag --hook help="Include the shellHook (Bash only)"
+    flag --override-input help="Override a flake input for this command" {
+        arg "<INPUT> <REF>" var_min=2 var_max=2
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference with an optional attribute path"
 }
@@ -81,6 +87,9 @@ cmd eval help="Evaluate a flake attribute or an expression" effect=read {
         arg <APPLY>
     }
     flag --impure help="Let builtins.getEnv read the environment"
+    flag --override-input help="Override a flake input for this command" {
+        arg "<INPUT> <REF>" var_min=2 var_max=2
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[TARGET]" help="Flake reference with an attribute path, or an attribute with --expr/--file"
 }
@@ -92,6 +101,9 @@ cmd info help="Show a flake's description, locked source and inputs" effect=read
 cmd ls help="List a flake's outputs" effect=read {
     flag --json help="Print JSON"
     flag --all-systems help="Every system, not only this one"
+    flag --override-input help="Override a flake input for this command" {
+        arg "<INPUT> <REF>" var_min=2 var_max=2
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference"
 }

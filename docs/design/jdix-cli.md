@@ -171,6 +171,11 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix doctor` | Sandbox (Bubblewrap or Seatbelt), store health, prefix length, caches and the `nix` symlink. | none |
 | `jdix nix <args...>` | The shim, without a symlink. | all |
 
+`dev`, `x`, `run`, `env`, `build`, `eval` and `ls` accept `--override-input <input> <ref>`,
+which replaces a locked input for that command and does not write `flake.lock`. A kept
+dev shell is found by its derivation, so it is only used for the inputs that it was made
+from.
+
 Selection, substitution, building and environment capture are the shim commands' (see
 [Nix shim commands](#nix-shim-commands)). Where the native verb differs, it differs only
 in what it prints and in the `result` link. `mise nix <verb>` takes the same verbs.
