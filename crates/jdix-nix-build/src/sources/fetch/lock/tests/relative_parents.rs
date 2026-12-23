@@ -138,3 +138,218 @@ fn an_update_repairs_a_parent_that_starts_at_the_dependency() {
     assert!(new.should_write());
     assert_eq!(new.lock(), good.lock());
 }
+
+fn nested_tarball(files: &[(&str, &str)]) -> (Vec<u8>, String) {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut append = |path: &str, kind, data: &[u8]| {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_mode(0o755);
+        header.set_mtime(TIME);
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, format!("top/{path}"), data)
+            .unwrap();
+    };
+    let dirs: BTreeSet<&str> = files
+        .iter()
+        .flat_map(|(path, _)| path.match_indices('/').map(|(at, _)| &path[..at]))
+        .collect();
+    append("", tar::EntryType::Directory, b"");
+    for dir in dirs {
+        append(dir, tar::EntryType::Directory, b"");
+    }
+    for (path, text) in files {
+        append(path, tar::EntryType::Regular, text.as_bytes());
+    }
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar.into_inner().unwrap()).unwrap();
+    let tarball = gz.finish().unwrap();
+    let limits = TarballLimits {
+        nar_bytes: MAX_NAR_BYTES,
+        entries: MAX_ENTRIES,
+    };
+    let hash = nar_from_unpinned_tarball(&tarball, limits).unwrap().1;
+    (tarball, hash)
+}
+
+fn github_node(repo: &str, rev: Option<&str>, hash: &str) -> Value {
+    let mut original = json!({ "type": "github", "owner": "o", "repo": repo });
+    if let Some(rev) = rev {
+        original["rev"] = rev.into();
+    }
+    let mut locked = original.clone();
+    locked["rev"] = REV_A.into();
+    locked["narHash"] = hash.into();
+    json!({ "original": original, "locked": locked })
+}
+
+// A user's flake with the input `far`, whose flake has `sub`, whose flake has `dep`.
+// The user has a directory `sub` too. Each `sub` overrides `x` of `dep`.
+struct Far {
+    fake: Fake,
+    dir: tempfile::TempDir,
+    root: String,
+    old: Value,
+}
+
+impl Far {
+    fn new(far: &str, more: &str) -> Self {
+        let mut fake = Fake::default();
+        for leaf in ["x", "theirs", "ours"] {
+            fake.github("o", leaf, REV_C, &[("flake.nix", LEAF)]);
+        }
+        let dep = flake(&format!(r#"inputs.x.url = "github:o/x/{REV_C}";"#));
+        fake.github("o", "dep", REV_B, &[("flake.nix", dep.as_bytes())]);
+        fake.head("o", "dep", REV_B);
+        let sub = |x: &str| {
+            flake(&format!(
+                r#"inputs.dep.url = "github:o/dep"; inputs.dep.inputs.x.url = "github:o/{x}/{REV_C}";"#
+            ))
+        };
+        let (tarball, hash) = nested_tarball(&[
+            ("flake.nix", &flake(far)),
+            ("sub/flake.nix", &sub("theirs")),
+        ]);
+        fake.bodies.insert(
+            format!("https://github.com/o/far/archive/{REV_A}.tar.gz"),
+            tarball,
+        );
+        let root = flake(&format!(
+            r#"inputs.far.url = "github:o/far/{REV_A}"; {more}"#
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("flake.nix"), &root).unwrap();
+        std::fs::write(dir.path().join("sub/flake.nix"), sub("ours")).unwrap();
+        let mut far = github_node("far", Some(REV_A), &hash);
+        far["inputs"] = json!({ "sub": "sub" });
+        let mut sub = relative_node("./sub", &["far"]);
+        sub["inputs"] = json!({ "dep": "dep" });
+        let old = json!({ "version": 7, "root": "root", "nodes": {
+            "root": { "inputs": { "far": "far" } },
+            "far": far,
+            "sub": sub,
+            "dep": github_node("dep", None, &hash),
+        }});
+        Self {
+            fake,
+            dir,
+            root,
+            old,
+        }
+    }
+
+    // Update `dep` with this `parent` for `sub`. Return which `x` it has and the new
+    // `parent`.
+    fn update(&mut self, parent: &[&str]) -> Result<(String, Value), BuildError> {
+        self.old["nodes"]["sub"]["parent"] = json!(parent);
+        let source = crate::LocalFlake::snapshot(self.dir.path(), |_| true).unwrap();
+        let new = FlakeLocker::new(&self.root, Some(&self.old.to_string()))
+            .update_inputs(["far/sub/dep"])
+            .resolve_with_source(&source, |request| self.fake.send(request))?;
+        assert!(new.warnings().is_empty(), "{:?}", new.warnings());
+        let nodes = &json(new.lock())["nodes"];
+        assert_eq!(nodes["dep"]["locked"]["rev"], REV_B);
+        let x = nodes["x"]["original"]["repo"].as_str().unwrap().to_owned();
+        Ok((x, nodes["sub"]["parent"].clone()))
+    }
+}
+
+// An older jdix wrote `[]` here.
+#[test]
+fn an_update_below_a_relative_flake_corrects_its_wrong_parent() {
+    let mut far = Far::new(SUB, "");
+    let right = ("theirs".to_owned(), json!(["far"]));
+    assert_eq!(far.update(&["far"]).unwrap(), right);
+    assert_eq!(far.update(&[]).unwrap(), right);
+}
+
+#[test]
+fn an_update_reads_a_relative_flake_that_the_root_put_there() {
+    let mut far = Far::new(
+        SUB,
+        r#"inputs.far.inputs.sub = { type = "path"; path = "./sub"; };"#,
+    );
+    let ours = ("ours".to_owned(), json!([]));
+    assert_eq!(far.update(&[]).unwrap(), ours);
+}
+
+#[test]
+fn an_update_stops_if_no_flake_above_names_the_relative_path() {
+    let mut far = Far::new(r#"inputs.sub.url = "github:o/other";"#, "");
+    for parent in [&[][..], &["other"]] {
+        let err = far.update(parent).unwrap_err().to_string();
+        assert!(
+            err.contains("input 'far/sub': flake.lock has the wrong 'parent'")
+                && err.contains("update 'far'"),
+            "{err}"
+        );
+    }
+}
+
+// The wrong path is in the lock of the user's own flake `mine`.
+#[test]
+fn an_update_corrects_a_wrong_parent_below_a_kept_flake() {
+    let mut far = Far::new(SUB, "");
+    let mine = far.root.clone();
+    let (tarball, hash) = nested_tarball(&[("flake.nix", &mine)]);
+    far.fake.bodies.insert(
+        format!("https://github.com/o/mine/archive/{REV_A}.tar.gz"),
+        tarball,
+    );
+    let root = flake(&format!(r#"inputs.mine.url = "github:o/mine/{REV_A}";"#));
+    let mut old = far.old.clone();
+    old["nodes"]["mine"] = github_node("mine", Some(REV_A), &hash);
+    old["nodes"]["mine"]["inputs"] = json!({ "far": "far" });
+    old["nodes"]["root"] = json!({ "inputs": { "mine": "mine" } });
+    for parent in [json!(["mine", "far"]), json!(["mine"]), json!([])] {
+        old["nodes"]["sub"]["parent"] = parent;
+        let new = FlakeLocker::new(&root, Some(&old.to_string()))
+            .update_inputs(["mine/far/sub/dep"])
+            .resolve(|request| far.fake.send(request))
+            .unwrap();
+        let nodes = &json(new.lock())["nodes"];
+        assert_eq!(nodes["x"]["original"]["repo"], "theirs");
+        assert_eq!(nodes["sub"]["parent"], json!(["mine", "far"]));
+    }
+}
+
+#[test]
+fn an_update_reads_a_source_once_for_all_relative_flakes_in_it() {
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_C, &[("flake.nix", LEAF)]);
+    let dep = flake(&format!(r#"inputs.x.url = "github:o/x/{REV_C}";"#));
+    fake.github("o", "dep", REV_B, &[("flake.nix", dep.as_bytes())]);
+    fake.head("o", "dep", REV_B);
+    let leaf = flake("");
+    let (tarball, hash) = nested_tarball(&[("flake.nix", &leaf), ("sub/flake.nix", &leaf)]);
+    let archive = format!("https://github.com/o/far/archive/{REV_A}.tar.gz");
+    fake.bodies.insert(archive.clone(), tarball);
+    let mut nodes = json!({
+        "root": { "inputs": { "far": "far" } },
+        "far": github_node("far", Some(REV_A), &hash),
+        "dep": github_node("dep", None, &hash),
+    });
+    let mut path = vec!["far".to_owned()];
+    nodes["far"]["inputs"] = json!({ "r0": "r0" });
+    for level in 0..8 {
+        let parent: Vec<&str> = path.iter().map(String::as_str).collect();
+        let mut node = relative_node(if level == 0 { "./sub" } else { "./." }, &parent);
+        let below = if level == 7 {
+            "dep".to_owned()
+        } else {
+            format!("r{}", level + 1)
+        };
+        node["inputs"][&below] = below.clone().into();
+        path.push(format!("r{level}"));
+        nodes[format!("r{level}")] = node;
+    }
+    let root = flake(&format!(r#"inputs.far.url = "github:o/far/{REV_A}";"#));
+    let new = FlakeLocker::new(&root, Some(&lock(nodes)))
+        .update_inputs([path.join("/") + "/dep"])
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert!(new.warnings().is_empty(), "{:?}", new.warnings());
+    let log = fake.take_log();
+    assert_eq!(log.iter().filter(|url| **url == archive).count(), 1);
+}

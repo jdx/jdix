@@ -85,7 +85,8 @@ fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverrid
     let Value::Attrs(mut fields) = value else {
         return;
     };
-    if path.len() > MAX_DEPTH {
+    // The first name is an input of the flake itself.
+    if path.len() - 1 > MAX_DEPTH {
         out.push((
             path,
             Err("input overrides are nested too deeply".to_owned()),
@@ -97,7 +98,6 @@ fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverrid
             collect_overrides([path.as_slice(), &[name]].concat(), value, out);
         }
     }
-    // The first name is an input of the flake itself.
     if path.len() > 1 {
         let declaration = if fields.get("url") == Some(&Value::Bool(true)) {
             Err("relative path inputs".to_owned())
@@ -173,7 +173,7 @@ fn collect_references(path: Vec<String>, value: Value, out: &mut Vec<(Vec<String
     let Value::Attrs(mut fields) = value else {
         return;
     };
-    if path.len() > MAX_DEPTH {
+    if path.len() - 1 > MAX_DEPTH {
         return;
     }
     if let Some(Value::Attrs(children)) = fields.remove("inputs") {

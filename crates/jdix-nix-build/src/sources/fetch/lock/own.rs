@@ -34,17 +34,36 @@ struct Reference {
 
 impl Reference {
     fn matches(&self, path: &[String], recorded: &Attrs) -> bool {
-        match &self.named {
-            Named::Reference(attrs) => same_declaration(recorded, attrs),
-            Named::Literal => {
-                optional(recorded, "type") == Some("path")
-                    && optional(recorded, "path").is_some_and(|relative| {
-                        let path = &path[self.named_by.len()..];
-                        declare::names_literal(&self.flake_nix, &self.dir, path, relative)
-                    })
-            }
+        let path = &path[self.named_by.len()..];
+        matches(&self.named, &self.flake_nix, &self.dir, path, recorded)
+    }
+}
+
+// Whether what a flake in `dir` of its source names for its input at `path` is the
+// reference that a lock has.
+fn matches(named: &Named, flake_nix: &str, dir: &str, path: &[String], recorded: &Attrs) -> bool {
+    match named {
+        Named::Reference(attrs) => same_declaration(recorded, attrs),
+        Named::Literal => {
+            optional(recorded, "type") == Some("path")
+                && optional(recorded, "path")
+                    .is_some_and(|relative| declare::names_literal(flake_nix, dir, path, relative))
         }
     }
+}
+
+/// Whether the flake in `dir` of its source names the reference `recorded` for its
+/// input at `path`, or as an override below an input.
+pub(super) fn names_input(
+    flake_nix: &str,
+    dir: &str,
+    path: &[String],
+    recorded: &Attrs,
+) -> Result<bool, BuildError> {
+    let references = declare::references(flake_nix, dir)?;
+    Ok(references
+        .iter()
+        .any(|(input, named)| input == path && matches(named, flake_nix, dir, path, recorded)))
 }
 
 /// Where the files of a flake are.
@@ -79,6 +98,11 @@ impl<'a> Place<'a> {
 
 fn directory(source: &Source) -> Option<String> {
     optional(&source.locked, "dir").map_or(Some(String::new()), flake_directory)
+}
+
+/// Whether an entry has a relative path, so that its source is that of a flake above.
+pub(super) fn is_relative(node: &Node) -> bool {
+    optional(&node.locked, "type") == Some("path") && !names_local_path(&node.locked)
 }
 
 /// For an entry with a relative path, the input path of the flake that names it

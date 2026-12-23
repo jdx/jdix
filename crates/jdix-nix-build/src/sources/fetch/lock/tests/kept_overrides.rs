@@ -398,3 +398,222 @@ fn an_updated_flake_can_have_a_local_path_that_the_users_flake_replaces() {
         .to_string();
     assert!(err.contains("only your own flakes"), "{err}");
 }
+
+fn no_hash() -> String {
+    format!("sha256-{}=", "A".repeat(43))
+}
+
+// `dep` in a newer revision than the lock has, with the input `x`.
+fn serve_new_dep(fake: &mut Fake) {
+    fake.github("o", "x", REV_C, &[("flake.nix", LEAF)]);
+    let dep = flake(&format!(r#"inputs.x.url = "github:o/x/{REV_C}";"#));
+    fake.github("o", "dep", REV_B, &[("flake.nix", dep.as_bytes())]);
+    fake.head("o", "dep", REV_B);
+}
+
+fn old_dep() -> Value {
+    json!({
+        "original": { "type": "github", "owner": "o", "repo": "dep" },
+        "locked": { "type": "github", "owner": "o", "repo": "dep", "rev": REV_A,
+                    "lastModified": 1, "narHash": no_hash() },
+    })
+}
+
+fn leaf_y() -> Value {
+    let pin = json!({ "type": "github", "owner": "o", "repo": "y", "rev": REV_C });
+    let mut locked = pin.clone();
+    locked["narHash"] = no_hash().into();
+    json!({ "original": pin, "locked": locked })
+}
+
+// Every kind of source that evaluation reads from a lock can be the kept flake.
+#[test]
+fn an_update_reads_a_kept_flake_from_every_kind_of_source() {
+    let mine = flake(&format!(
+        r#"inputs.dep.url = "github:o/dep"; inputs.y.url = "github:o/y/{REV_C}"; {FOLLOWS}"#
+    ));
+    let files = [("flake.nix", mine.as_bytes())];
+    let forge = |kind: &str, owner: &str| json!({ "type": kind, "owner": owner, "repo": "mine" });
+    let with = |mut attrs: Value, key: &str, value: &str| {
+        attrs[key] = value.into();
+        attrs
+    };
+    let archive = "https://example.org/mine.tar.gz";
+    for (original, url) in [
+        (
+            forge("gitlab", "o"),
+            format!(
+                "https://gitlab.com/api/v4/projects/o%2Fmine/repository/archive.tar.gz?sha={REV_A}"
+            ),
+        ),
+        (
+            with(forge("gitlab", "a%2Fb"), "host", "git.example.org"),
+            format!(
+                "https://git.example.org/api/v4/projects/a%2Fb%2Fmine/repository/\
+                 archive.tar.gz?sha={REV_A}"
+            ),
+        ),
+        (
+            forge("sourcehut", "~o"),
+            format!("https://git.sr.ht/~o/mine/archive/{REV_A}.tar.gz"),
+        ),
+        (
+            with(forge("sourcehut", "~o"), "host", "git.example.org"),
+            format!("https://git.example.org/~o/mine/archive/{REV_A}.tar.gz"),
+        ),
+        (
+            with(forge("github", "o"), "host", "github.com"),
+            format!("https://github.com/o/mine/archive/{REV_A}.tar.gz"),
+        ),
+        (
+            with(forge("github", "o"), "host", "ghe.example.org"),
+            format!("https://ghe.example.org/api/v3/repos/o/mine/tarball/{REV_A}"),
+        ),
+        (
+            json!({ "type": "tarball", "url": archive }),
+            archive.to_owned(),
+        ),
+    ] {
+        let mut fake = Fake::default();
+        serve_new_dep(&mut fake);
+        fake.bodies
+            .insert(url.clone(), github_tarball(REV_A, &files, TIME));
+        let mut locked = with(original.clone(), "narHash", &sri(&flat_nar(&files)));
+        if original["type"] != "tarball" {
+            locked["rev"] = REV_A.into();
+        }
+        let old = json!({ "version": 7, "root": "root", "nodes": {
+            "root": { "inputs": { "mine": "mine" } },
+            "mine": { "original": original, "locked": locked,
+                      "inputs": { "dep": "dep", "y": "y" } },
+            "dep": old_dep(),
+            "y": leaf_y(),
+        }});
+        jdix_nix_eval::locked_inputs::fetch_pins(&old.to_string()).unwrap();
+        let attrs: String = original
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| format!("inputs.mine.{key} = {value}; "))
+            .collect();
+        let root = flake(&attrs);
+        let update = |fake: &Fake| {
+            FlakeLocker::new(&root, Some(&old.to_string()))
+                .update_inputs(["mine/dep"])
+                .resolve(|request| fake.send(request))
+        };
+        let new = update(&fake).unwrap_or_else(|err| panic!("{original}: {err}"));
+        assert!(new.warnings().is_empty(), "{:?}", new.warnings());
+        let new = json(new.lock());
+        assert_eq!(new["nodes"]["dep"]["inputs"]["x"], json!(["mine", "y"]));
+        // The locked hash decides whether it is the same flake.
+        fake.bodies
+            .insert(url, github_tarball(REV_A, &[("flake.nix", LEAF)], TIME));
+        assert!(update(&fake).is_err(), "{original}");
+    }
+}
+
+// Evaluation takes this source from the store. The locker has no store.
+#[test]
+fn an_update_below_a_flake_in_the_store_goes_on_with_a_warning() {
+    let mut fake = Fake::default();
+    serve_new_dep(&mut fake);
+    let hash = no_hash();
+    let path = "/nix/store/00000000000000000000000000000000-source";
+    let old = json!({ "version": 7, "root": "root", "nodes": {
+        "root": { "inputs": { "nixpkgs": "nixpkgs" } },
+        "nixpkgs": {
+            "original": { "type": "indirect", "id": "nixpkgs" },
+            "locked": { "type": "path", "path": path, "narHash": hash, "lastModified": 1 },
+            "inputs": { "dep": "dep" },
+        },
+        "dep": old_dep(),
+    }});
+    let new = FlakeLocker::new(&flake(""), Some(&old.to_string()))
+        .update_inputs(["nixpkgs/dep"])
+        .resolve(|request| fake.send(request));
+    // The root no longer names it, so nothing is read.
+    assert!(new.unwrap().lock().len() < 200);
+    let root = flake(r#"inputs.nixpkgs.url = "nixpkgs";"#);
+    let new = FlakeLocker::new(&root, Some(&old.to_string()))
+        .update_inputs(["nixpkgs/dep"])
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(json(new.lock())["nodes"]["dep"]["locked"]["rev"], REV_B);
+    assert!(new.warnings()[0].contains("input 'nixpkgs' cannot be read here"));
+}
+
+#[test]
+fn an_update_keeps_an_override_as_deep_as_a_lock_can_have() {
+    let mut repos = Repos::new();
+    let depth = 16;
+    // `n16` is the input of `n15`, and so on up to `dep`.
+    repos.commit("n16", "");
+    for level in (1..depth).rev() {
+        let below = format!("n{}", level + 1);
+        let inputs = repos.input(&below, &below);
+        repos.commit(&format!("n{level}"), &inputs);
+    }
+    let inputs = repos.input("n1", "n1");
+    repos.commit("dep", &inputs);
+    let names: String = (1..=depth)
+        .map(|level| format!(".inputs.n{level}"))
+        .collect();
+    let root = repos.mine(&format!(r#"inputs.dep{names}.follows = "y";"#));
+    let old = lock(&root);
+    repos.commit("dep", &inputs);
+    let new = update(&root, &old, "mine/dep");
+    let deepest = repos.view(new.lock());
+    assert!(
+        deepest.iter().any(|line| line.ends_with("/n16 -> mine/y")),
+        "{deepest:?}"
+    );
+}
+
+// Nix 2.36.0 looks the name up again. This locker has no registry.
+#[test]
+fn an_update_keeps_the_entry_of_an_override_with_a_registry_name() {
+    let mut repos = Repos::new();
+    let root = repos.mine(r#"inputs.dep.inputs.x.url = "zed";"#);
+    let locked = |repo: &GitRepo| {
+        let url = format!("file://{}", repo.path().display());
+        json!({ "type": "git", "url": url })
+    };
+    let mut nodes = json!({});
+    for name in ["mine", "dep", "y", "z"] {
+        let attrs = locked(&repos.repos[name]).as_object().unwrap().clone();
+        let mut request = |_: &Request<'_>| -> io::Result<io::Empty> { unreachable!() };
+        let limits = TarballLimits {
+            nar_bytes: MAX_NAR_BYTES,
+            entries: MAX_ENTRIES,
+        };
+        let source = resolve_source(&mut request, &attrs, limits, name).unwrap();
+        nodes[name] = json!({ "original": attrs, "locked": source.locked });
+    }
+    nodes["root"] = json!({ "inputs": { "mine": "mine" } });
+    nodes["mine"]["inputs"] = json!({ "dep": "dep", "y": "y" });
+    nodes["dep"]["inputs"] = json!({ "x": "z" });
+    nodes["z"]["original"] = json!({ "type": "indirect", "id": "zed" });
+    let old = json!({ "nodes": nodes, "root": "root", "version": 7 });
+    let inputs = repos.input("x", "x");
+    let rev = repos.commit("dep", &inputs);
+    let update = |old: &Value| {
+        FlakeLocker::new(&root, Some(&old.to_string()))
+            .update_inputs(["mine/dep"])
+            .resolve(offline)
+    };
+    let new = update(&old).unwrap();
+    assert_eq!(new.warnings().len(), 1, "{:?}", new.warnings());
+    assert!(new.warnings()[0].contains("input 'mine/dep/x' keeps its locked revision"));
+    let nodes = &json(new.lock())["nodes"];
+    assert_eq!(nodes["dep"]["locked"]["rev"], rev);
+    assert_eq!(nodes["x"], old["nodes"]["z"]);
+    // Without such an entry there is nothing to keep.
+    let mut other = old;
+    other["nodes"]["z"]["original"] = other["nodes"]["z"]["locked"].clone();
+    let err = update(&other).unwrap_err().to_string();
+    assert!(
+        err.contains("input 'mine/dep/x': flake registry lookups"),
+        "{err}"
+    );
+}
