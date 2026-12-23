@@ -829,6 +829,20 @@ jdix flake update [input...] [--flake <flake-ref>]
 - Removing a nested override (`inputs.dep.inputs.child.url`) keeps its pin until
   `flake update dep`, as Nix 2.36.1 does: the v7 lock cannot tell an overridden pin from
   the input's own.
+- An absolute `path:` or `git+file:` input is resolved only if the user names it: in the
+  top-level local flake, in a flake that this one names by a local path, or with
+  `--override-input`. A flake at a relative path belongs to the flake that names it.
+  One that a downloaded flake or its `flake.lock` names is refused
+  before the path is opened. Nix 2.36.0 accepts it. An entry that the current lock of the
+  user's own flake already has is kept until that input or one above it is updated:
+  updating `mid` also resolves `mid/x` again, and can refuse it.
+- Every command that evaluates a flake named by URL refuses it if its own `flake.lock` has
+  an absolute local path, also in a complete and pinned entry, unless `--override-input`
+  replaces that input. The check comes before anything opens that path. With
+  `--override-input`, other inputs may be fetched first. The
+  exception is nixpkgs as the exact `/nix/store/<hash>-source` path that its `narHash`
+  gives: its contents come from the source cache or a signed binary cache, and the path is
+  never opened.
 - jdix never fetches the global registry (see [Flake references](#flake-references)).
   Upstream's `flake prefetch` did, and failed offline even for a `git+file` reference.
 
@@ -1153,8 +1167,10 @@ Measured with the differential suite and the recorded cases. Each one is listed 
   `noBrokenSymlinksHookInstalled` is extra. None of these changes the shell.
 - Dev shells are Linux-only in phase 1. On macOS, `print-dev-env` and `develop` report
   an unsupported environment capture.
-- Local `git+file` and `path:` inputs of a flake are not fetched yet; only the flake
-  itself may be local. Remote inputs are fetched over HTTPS.
+- A downloaded flake cannot name an absolute local path as an input, as
+  [`flake lock` and `flake update`](#flake-lock-and-flake-update) describes. An absolute
+  `path:` input of the user's own flake can be locked but not evaluated yet. Remote inputs
+  are fetched over HTTPS.
 - Substitution is quiet: jdix does not print upstream's `these N paths will be fetched
   (...)` and `copying path '...' from '...'...` progress lines, in `build` or in
   `path-info` of an output that is not realised.
