@@ -36,22 +36,22 @@ jdix env --fish
 jdix env --json
 ```
 
-`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and without a yes to the project it leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work) in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`.
+`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and without a yes to the project it leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work), except those with an earlier `env:<VAR>` grant, in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`.
 
 ## How `shellHook` and code-bearing env vars work
 
 A flake's `shellHook` and certain environment variables can trigger arbitrary code execution. `jdix` separates **environment assembly** from **code execution** using its unified per-project trust store (`jdix trust`, shared with `mise trust`):
 
 1. **Sandboxed capture:** `stdenv` setup runs once inside a sandbox with no network, no credentials, and no access to your home directory. The resulting environment is recorded as plain, verifiable data.
-2. **One answer for the project:** when you type `jdix dev` in a project of your own, `jdix` trusts it, says so, and runs its `shellHook`. After that nothing asks again, also when the hook changes. In CI it runs without recording anything. If `make` or a script runs it on your terminal, it asks. Without a terminal, `jdix dev` fails with the command to run until the project is trusted. Pass `--no-hook` to skip the hook. The [security page](/architecture/security#one-answer-for-each-project) has the whole table.
-3. **Code-bearing variable filtering:** without a yes to the project, data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`) leave these variables out, so entering a directory never runs untrusted code:
+2. **One answer for the project:** when you type `jdix dev` in a project of your own, `jdix` trusts it, says so, and runs its `shellHook`. After that nothing asks again, also when the hook changes. In CI it runs without recording anything. If `make` or most scripts run it on your terminal, it asks ([what counts as typed](/architecture/security#what-counts-as-typed)). Without a terminal, `jdix dev` fails with the command to run until the project is trusted. Pass `--no-hook` to skip the hook. The [security page](/architecture/security#one-answer-for-each-project) has the whole table.
+3. **Code-bearing variable filtering:** without a yes to the project, data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`) leave these variables out, so entering a directory never runs untrusted code. Two exceptions: a variable that you allowed earlier with a single `env:<VAR>` grant still comes through, and in CI `jdix env` and `jdix x` apply them all, for that run:
    - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`).
    - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
    - **Steering variables** (`CI`, `CLAUDECODE`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
    - `jdix` names them in one line on stderr, with the `jdix trust` command that lets them through.
 
 ::: tip Never runs on `cd`
-Merely discovering or entering a directory with a `flake.nix` never runs its `shellHook`, never asks whether to run it, and never trusts the project. The project's code-bearing variables apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there. To never run anything of a project, run `jdix trust --ignore`.
+Merely discovering or entering a directory with a `flake.nix` never runs its `shellHook`, never asks whether to run it, and never trusts the project. The project's code-bearing variables apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there, or one by one with an earlier `env:<VAR>` grant. In CI they apply for that run. After `jdix trust --ignore`, `jdix` starts nothing of the project outside of the sandbox by itself, so `jdix dev` and `jdix run` fail. `jdix build` in the sandbox and `jdix x -- CMD`, which runs the command that you name, still work.
 :::
 
 ## `direnv` (`use flake`) & `devenv`

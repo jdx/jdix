@@ -34,7 +34,7 @@ With `CI` set, `jdix` trusts the project of a command for that run: its `shellHo
 - a checkout that belongs to another account, as in some container jobs, or in the home directory itself: run `jdix trust <DIR>` in the job first, or make the checkout the job's own,
 - [`strict-trust`](../architecture/security.md#strict-trust).
 
-In other non-interactive shells, `jdix dev` fails until the project is trusted, and prints the `jdix trust <DIR>` command. `jdix env` and `jdix x` leave out variables that carry code, name them, and go on. In both, `jdix` never prompts.
+In other non-interactive shells, `jdix dev` fails until the project is trusted, and prints the `jdix trust <DIR>` command. `jdix env` and `jdix x` leave out variables that carry code, except those with an earlier `env:<VAR>` grant, name them, and go on. In both, `jdix` never prompts.
 
 ### Caches in CI
 
@@ -54,7 +54,7 @@ Public Go modules need no grant: `jdix` gets them from `proxy.golang.org` and pr
 
 With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers only the current code, so a job needs a new one after each change to its dev shell. For CI, leave it off, unless that is what you want.
 
-`jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. No variable answers a question about caches. In CI and for agents, progress is printed as plain lines instead of spinners.
+`jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. For caches, [name them beforehand](#caches-in-ci). In CI and for agents, progress is printed as plain lines instead of spinners.
 
 ### Linux containers & Bubblewrap
 

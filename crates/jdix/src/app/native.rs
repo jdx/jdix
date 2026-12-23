@@ -495,6 +495,15 @@ pub struct Trust {
 }
 
 impl Trust {
+    /// Whether this records an answer to the whole project.
+    fn answers(&self) -> bool {
+        self.untrust
+            || self.ignore
+            || (self.show.is_none() && self.allow.is_empty() && self.revoke.is_empty())
+    }
+}
+
+impl Trust {
     /// Whether this only shows or takes back what was recorded.
     fn allows_nothing(&self) -> bool {
         // `--show hook` and the like evaluate the project.
@@ -686,7 +695,11 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         Verb::Doctor(_) | Verb::Mcp(_) | Verb::SelfUpdate(_)
     ) {
         let prompt = !matches!(&cli.command, Verb::Config(_));
-        let granted = project_caches(&mut ctx, &requested_project_caches, prompt)?;
+        let granted = match project_caches(&mut ctx, &requested_project_caches, prompt) {
+            // This can be about the very record that the command replaces.
+            Err(_) if matches!(&cli.command, Verb::Trust(trust) if trust.answers()) => Vec::new(),
+            granted => granted?,
+        };
         settings::record_granted_caches(
             &mut resolved,
             &ctx.config.substituters,

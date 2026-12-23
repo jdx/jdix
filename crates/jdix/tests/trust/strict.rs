@@ -42,7 +42,7 @@ fn allow(fx: &Fixture, args: &[&str]) -> String {
 }
 
 /// Run the command in the last line of `message` as printed.
-fn printed(command: &dyn Fn(&str) -> std::process::Command, message: &str) -> Output {
+pub fn printed(command: &dyn Fn(&str) -> std::process::Command, message: &str) -> Output {
     let printed = message.lines().last().unwrap().trim();
     assert!(printed.contains("jdix trust "), "{message}");
     let line = format!(
@@ -1254,7 +1254,6 @@ fn every_message_with_a_trust_command_is_tested() {
         ("trust.rs", "allow_command", HELPER),
         ("trust.rs", "allow_command_for", HELPER),
         ("trust.rs", "chain", HELPER),
-        ("trust.rs", "change", "a_message_about_a_no_allows_no_code"),
         (
             "trust.rs",
             "check_env_project",

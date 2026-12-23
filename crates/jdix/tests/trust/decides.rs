@@ -981,6 +981,86 @@ fn without_a_place_for_records_programs_still_run() {
     }
 }
 
+/// What needs a record fails without a place for it, also in CI.
+#[test]
+fn without_a_place_for_records_a_hook_never_runs() {
+    let fx = project();
+    let run = |vars: &[(&str, &str)], args: &str| {
+        let mut command = fx.jdix();
+        command.env_remove("HOME").env_remove("XDG_STATE_HOME");
+        command.envs(vars.iter().copied()).args(args.split(' '));
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{vars:?} {args}");
+        assert!(!stdout(&out).contains(CODE), "{vars:?} {args}");
+        stderr(&out)
+    };
+    let ci = ("CI", "true");
+    for vars in [&[][..], &[ci]] {
+        for args in ["dev -- /usr/bin/env", "x --hook -- /usr/bin/env"] {
+            let err = run(vars, args);
+            assert!(err.contains("cannot locate the trust store"), "{err}");
+        }
+    }
+    let err = run(&[ci, ("JDIX_STRICT_TRUST", "1")], "env");
+    assert!(err.contains("cannot locate the trust store"), "{err}");
+    // Nor without a cache.
+    let mut command = fx.jdix();
+    for name in ["HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+        command.env_remove(name);
+    }
+    let out = command.args(["env"]).env("CI", "true").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("HOME is not set"), "{}", stderr(&out));
+}
+
+/// CI says that it trusts a project also if its shell has none of the variables
+/// that are named when they are left out, and also in an `.envrc`.
+#[test]
+fn ci_always_says_that_it_trusts() {
+    let fx = Fixture::cached();
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    crate::keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": exported("/s/bin"),
+            "SHELL": exported("/s/shell"),
+            "XDG_DATA_DIRS": exported("/s/share"),
+        }),
+    );
+    for args in ["env --json", "x -- /usr/bin/env"] {
+        for recorded in [true, false] {
+            let run = |ci: bool, envrc: bool| {
+                let mut command = fx.jdix();
+                if !recorded {
+                    command.env_remove("HOME").env_remove("XDG_STATE_HOME");
+                }
+                if ci {
+                    command.env("CI", "true");
+                }
+                if envrc {
+                    command.env("DIRENV_IN_ENVRC", "1");
+                }
+                let out = command.args(args.split(' ')).output().unwrap();
+                assert_success(&out);
+                (stdout(&out), stderr(&out))
+            };
+            for envrc in [false, true] {
+                let (text, err) = run(true, envrc);
+                assert!(text.contains("/s/share"), "{args} {recorded}: {text}");
+                let line = format!(
+                    "CI is set, so {} is trusted for this run",
+                    fx.flake.display()
+                );
+                assert_eq!(err.matches(&line).count(), 1, "{args} {recorded}: {err}");
+            }
+            let (text, err) = run(false, false);
+            assert!(!text.contains("/s/share"), "{args} {recorded}: {text}");
+            assert!(!err.contains("trusted"), "{args} {recorded}: {err}");
+        }
+    }
+    assert_eq!(store(&fx).answered(&fx.flake).unwrap().map(|_| ()), None);
+}
+
 /// A command that a message prints for `root`.
 fn printed(text: &str) -> &str {
     let line = text
@@ -1062,6 +1142,154 @@ fn a_damaged_record_is_never_a_yes() {
             assert_eq!(store.answer(root).unwrap(), Some(Answer::Declined));
         }
     }
+}
+
+/// Every command that a message prints about a record that can't be read works,
+/// whatever is wrong with it, and lets what it is for go on.
+#[test]
+fn every_printed_command_replaces_a_damaged_record() {
+    if is_root() {
+        eprintln!("skipped: root can read everything");
+        return;
+    }
+    let text = |file: &std::path::Path, from: &str, to: &str| {
+        let old = fs::read_to_string(file).unwrap();
+        assert!(old.contains(from), "{old}");
+        fs::write(file, old.replacen(from, to, 1)).unwrap();
+    };
+    type Damage<'a> = &'a (dyn Fn(&std::path::Path) + Sync);
+    let damages: [(&str, Damage); 11] = [
+        ("empty", &|file| fs::write(file, "").unwrap()),
+        ("cut", &|file| fs::write(file, "{\"format\": 1,").unwrap()),
+        ("newer", &|file| {
+            text(file, "\"format\": 1", "\"format\": 9")
+        }),
+        ("field", &|file| {
+            text(file, "\"format\": 1", "\"limit\": 1, \"format\": 1");
+        }),
+        ("entry", &|file| {
+            text(file, "\"via\"", "\"limit\": 1, \"via\"")
+        }),
+        ("root", &|file| {
+            text(file, "\"root\": \"", "\"root\": \"/other")
+        }),
+        ("large", &|file| {
+            fs::write(file, vec![b' '; 5 << 20]).unwrap()
+        }),
+        ("closed", &|file| mode(file, 0)),
+        ("others", &|file| mode(file, 0o666)),
+        ("link", &|file| {
+            fs::remove_file(file).unwrap();
+            std::os::unix::fs::symlink("/dev/null", file).unwrap();
+        }),
+        ("directory", &|file| {
+            fs::remove_file(file).unwrap();
+            fs::create_dir(file).unwrap();
+        }),
+    ];
+    super::in_parallel(damages.len(), |i| {
+        let (kind, damage) = damages[i];
+        let (fx, source, reference) = with_source();
+        assert_success(&fx.command("git").args(["add", "-A"]).output().unwrap());
+        crate::other_cache_in_jdix_toml(&fx, &fx.flake);
+        let toml = fx.flake.join("jdix.toml");
+        let caches = fs::read(&toml).unwrap();
+        let store = store(&fx);
+        let command = |program: &str, strict: bool| {
+            let mut command = fx.command(program);
+            command.env("CI", "true");
+            if strict {
+                command.env("JDIX_STRICT_TRUST", "1");
+            }
+            command
+        };
+        let jdix = env!("CARGO_BIN_EXE_jdix");
+        let hook = format!("dev {reference} -- /bin/echo started");
+        let allow = format!("trust --allow go-proxy:module=a.example/* {reference}");
+        let trust = format!("trust {reference}");
+        let around = "trust --allow go-proxy:module=a.example/* .".to_owned();
+        for (root, args) in [
+            (&source, &hook),
+            (&source, &allow),
+            (&fx.flake, &hook),
+            (&fx.flake, &around),
+            // What is allowed for the source, where the repository's record counts.
+            (&fx.flake, &allow),
+            (&fx.flake, &trust),
+            // The caches of its jdix.toml.
+            (&fx.flake, &"eval --expr 1".to_owned()),
+        ] {
+            match args.starts_with("eval") {
+                true => fs::write(&toml, &caches).unwrap(),
+                false => drop(fs::remove_file(&toml)),
+            }
+            for dir in ["refusals", "projects"] {
+                // An unknown field in the entry of a yes makes it none. It never
+                // was an ignore, so there is nothing to replace.
+                if (kind, dir) == ("entry", "projects") {
+                    continue;
+                }
+                for strict in [false, true] {
+                    // That is about a digest.
+                    if strict && *args == trust {
+                        continue;
+                    }
+                    let case = format!("{kind} {dir} {} {args} {strict}", root.display());
+                    let _ = fs::remove_dir_all(store.dir());
+                    let answer = match dir {
+                        "refusals" => Answer::Declined,
+                        _ => Answer::Trusted,
+                    };
+                    store.set_answer(root, answer, "test").unwrap();
+                    let file = match dir {
+                        "refusals" => refusal_file(&store, root),
+                        _ => store.project_file(root).unwrap(),
+                    };
+                    damage(&file);
+                    let run = || {
+                        let mut command = command(jdix, strict);
+                        command.args(args.split(' ')).output().unwrap()
+                    };
+                    let out = run();
+                    let err = stderr(&out) + &stdout(&out);
+                    if kind == "directory" {
+                        let path = file.display().to_string();
+                        assert!(
+                            err.contains(&path) && err.contains("remove it"),
+                            "{case}: {err}"
+                        );
+                        assert!(!err.contains("  jdix trust"), "{case}: {err}");
+                        continue;
+                    }
+                    let line = printed(&err);
+                    let out = super::strict::printed(&|program| command(program, strict), line);
+                    assert!(out.status.success(), "{case}: {line}: {}", stderr(&out));
+                    assert!(
+                        store
+                            .answered(root)
+                            .unwrap()
+                            .is_none_or(|a| a.not_understood().is_none()),
+                        "{case}: {line}"
+                    );
+                    let out = run();
+                    let err = stderr(&out) + &stdout(&out);
+                    assert!(
+                        !err.contains(&*file.to_string_lossy()),
+                        "{case}: {line}: {err}"
+                    );
+                    if !strict {
+                        assert_success(&out);
+                    }
+                    if args.starts_with("eval") && line.contains("nix-config") {
+                        assert!(
+                            !err.contains("ignoring the caches"),
+                            "{case}: {line}: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn is_root() -> bool {

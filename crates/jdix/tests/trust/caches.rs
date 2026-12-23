@@ -149,6 +149,71 @@ fn no_yes_to_the_code_covers_caches() {
     }
 }
 
+/// Without a home directory there is no grant, but what the user allows for every
+/// project needs none.
+#[test]
+fn covered_caches_need_no_place_for_grants() {
+    for setup in [FROM_FLAKE, FROM_FILE] {
+        let fx = Fixture::new();
+        setup(&fx);
+        let first = warning(&build(&fx, &[]));
+        let url = printed(&first, URLS).unwrap();
+        let key = printed(&first, KEYS).unwrap();
+        let build = |vars: &[(&str, &str)]| {
+            let mut command = fx.jdix();
+            command.env_remove("HOME").env_remove("XDG_STATE_HOME");
+            command.args(["--offline", "build", ".#hello"]);
+            command.envs(vars.iter().copied()).output().unwrap()
+        };
+        for ci in ["true", ""] {
+            assert_success(&build(&[("CI", ci), (URLS, url), (KEYS, key)]));
+            // Nothing else is a yes.
+            for vars in [&[][..], &[(URLS, url)], &[(KEYS, key)]] {
+                let out = build(&[&[("CI", ci)], vars].concat());
+                assert_eq!(out.status.code(), Some(1), "{vars:?}");
+                let err = stderr(&out);
+                assert!(err.contains("cannot locate the trust store"), "{err}");
+            }
+        }
+        // A place that can't be used may have an ignore in it.
+        let file = fx.base.join("file");
+        fs::write(&file, "").unwrap();
+        let file = file.to_str().unwrap();
+        let out = build(&[("JDIX_TRUST_DIR", file), (URLS, url), (KEYS, key)]);
+        assert_eq!(out.status.code(), Some(1));
+    }
+}
+
+/// The warning names only values that `jdix` takes, and says what a key means.
+#[test]
+fn the_warning_names_no_values_that_would_be_refused() {
+    let fx = Fixture::new();
+    let good = other_key("good-1");
+    let warned = |urls: &str, keys: &str| {
+        let text = format!("extra-substituters = [{urls}]\nextra-trusted-public-keys = [{keys}]\n");
+        fs::write(fx.flake.join("jdix.toml"), text).unwrap();
+        warning(&build(&fx, &[]))
+    };
+    let meaning = "Whoever holds the private part of a key can then supply packages for everything";
+    let https = "https://cache.example.invalid";
+    let text = warned(
+        &format!("\"http://cache.example.invalid\", \"{https}\""),
+        &format!("\"nokey\", \"short-1:AAAA\", \"{good}\""),
+    );
+    assert_eq!(printed(&text, URLS), Some(https), "{text}");
+    assert_eq!(printed(&text, KEYS), Some(&*good), "{text}");
+    assert_eq!(text.matches(meaning).count(), 1, "{text}");
+    // The printed values stop nothing.
+    let err = stderr(&build(&fx, &[(URLS, https), (KEYS, &good)]));
+    assert!(!err.contains("invalid trusted-public-keys"), "{err}");
+    let text = warned("\"http://cache.example.invalid\"", "\"nokey\"");
+    assert!(
+        text.contains("nix-config") && !text.contains(meaning),
+        "{text}"
+    );
+    assert_eq!((printed(&text, URLS), printed(&text, KEYS)), (None, None));
+}
+
 /// The variables are about caches that the user has anyway, so they also work
 /// where a project is ignored. The Nix-compatible commands don't read them.
 #[test]

@@ -469,9 +469,7 @@ fn variables_unrecorded(
     if who.ci {
         why = source.foreign(&around, true);
         if why.is_none() {
-            if !left_out.is_empty() {
-                tell_ci(source)?;
-            }
+            tell_ci(source)?;
             return Ok(None);
         }
     }
@@ -526,9 +524,8 @@ fn variables_in(
     let why = match verdict {
         Verdict::Trusted => return Ok(None),
         Verdict::ThisRun => {
-            if !left_out.is_empty() {
-                tell_ci(source)?;
-            }
+            // Also without anything that is left out by name, such as `SHELL`.
+            tell_ci(source)?;
             return Ok(None);
         }
         Verdict::Ignored(_) if vars == Vars::Loaded => None,

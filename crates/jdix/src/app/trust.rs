@@ -68,38 +68,47 @@ fn fail_for(root: &Path, err: trust::Error) -> Error {
     if !err.is_unreadable_record() {
         return fail(err);
     }
-    // A plain yes doesn't replace what a newer version wrote.
-    let newer = matches!(err, trust::Error::UnknownFormat { .. });
+    let (text, path) = match &err {
+        // Its own text names a command, too.
+        trust::Error::Malformed { path, reason } => (
+            format!("invalid trust file {}: {reason}", path.display()),
+            path,
+        ),
+        trust::Error::Io { path, .. }
+        | trust::Error::Insecure { path, .. }
+        | trust::Error::UnknownFormat { path, .. } => (err.to_string(), path),
+        _ => return fail(err),
+    };
     Error::msg(format!(
         "{}. {}",
-        redact_text(&err.to_string()),
-        replace_record(root, newer)
+        redact_text(&text),
+        replace_record(root, path)
     ))
 }
 
-/// How to replace a record that can't be read. With strict trust, or with `no`,
-/// this trusts nothing.
-fn replace_record(root: &Path, no: bool) -> String {
-    let (what, args) = match no || strict::is_on() {
-        true => (
-            "To replace that record without trusting any code",
-            "--untrust ",
-        ),
-        false => (
-            "If you trust its code, run this, which replaces that record",
-            "",
-        ),
+/// How to replace the record of `root` in `file`, which can't be read. With strict
+/// trust, this trusts nothing.
+fn replace_record(root: &Path, file: &Path) -> String {
+    let unknown = format!("Nobody can tell whether you ignore {}", shown(root));
+    if file.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return format!(
+            "{unknown}. A directory is in the place of that record, which jdix doesn't replace: remove it"
+        );
+    }
+    let named = Named::root(root);
+    if strict::is_on() {
+        return format!(
+            "{unknown}. To replace that record without trusting any code, run:\n  {}",
+            named.trust("--untrust ")
+        );
+    }
+    // A yes keeps what a newer version wrote about grants, but not a refusal.
+    let refusal = file.parent().and_then(Path::file_name) == Some("refusals".as_ref());
+    let command = match refusal {
+        true => named.trust(""),
+        false => chain(&[(&named, "--untrust "), (&named, "")]),
     };
-    let what = if args.is_empty() {
-        what.to_owned()
-    } else {
-        format!("{what}, run")
-    };
-    format!(
-        "Nobody can tell whether you ignore {}. {what}:\n  {}",
-        shown(root),
-        Named::root(root).trust(args)
-    )
+    format!("{unknown}. If you trust its code, run this, which replaces that record:\n  {command}")
 }
 
 /// A no that counts for a source.
@@ -107,9 +116,9 @@ pub(super) struct No {
     /// The project that has it: the source, or the Git repository around it.
     pub(super) root: PathBuf,
     declined: bool,
-    /// The file that says so, if it is damaged or from a newer version. It may
+    /// Why nobody can tell, if its file is damaged or from a newer version. It may
     /// have been an ignore, so only an explicit yes ends it.
-    unclear: Option<PathBuf>,
+    unclear: Option<String>,
 }
 
 impl No {
@@ -118,13 +127,16 @@ impl No {
         if self.declined {
             return Some(ignored(&self.root));
         }
-        let file = self.unclear.as_ref()?;
-        Some(format!(
-            "the trust record {} can't be understood. {}",
-            shown(file),
-            replace_record(&self.root, false)
-        ))
+        self.unclear.clone()
     }
+}
+
+fn not_understood(root: &Path, file: &Path) -> String {
+    format!(
+        "the trust record {} can't be understood. {}",
+        shown(file),
+        replace_record(root, file)
+    )
 }
 
 /// What the store says about a source.
@@ -203,7 +215,9 @@ fn read_nos(store: &TrustStore, source: &Path) -> Result<Nos> {
         if !matches!(found.answer(), Answer::Trusted | Answer::ContentsOnly) {
             nos.push(No {
                 declined: found.answer() == Answer::Declined,
-                unclear: found.not_understood().map(Path::to_owned),
+                unclear: found
+                    .not_understood()
+                    .map(|file| not_understood(&root, file)),
                 root,
             });
         }
@@ -334,15 +348,23 @@ impl Standing {
         roots
     }
 
-    /// [Standing::untrusted] by name, where the project itself is `named`.
-    pub(super) fn first(&self, named: &Named) -> Vec<Named> {
-        self.untrusted()
-            .into_iter()
-            .map(|root| match root == self.project {
+    /// How to let grants count: `jdix trust` with these arguments for each. The
+    /// project itself is `named`.
+    pub(super) fn first(&self, named: &Named) -> Vec<(Named, &'static str)> {
+        let mut commands = Vec::new();
+        for root in self.untrusted() {
+            let named = match root == self.project {
                 true => named.clone(),
                 false => Named::path(root),
-            })
-            .collect()
+            };
+            // Nothing else replaces every record that can't be understood.
+            let unclear = |no: &No| no.root == root && no.unclear.is_some();
+            if self.nos.iter().any(unclear) {
+                commands.push((named.clone(), "--untrust "));
+            }
+            commands.push((named, base_args()));
+        }
+        commands
     }
 
     /// Why nothing may be asked or allowed, if the user chose that.
@@ -617,10 +639,9 @@ pub fn allow_flake_command(root: &Path, flake: &str, caches: NixConfig) -> Resul
     Ok(allow_command_for(&named, &grant, &first))
 }
 
-fn allow_command_for(named: &Named, grant: &Grant, first: &[Named]) -> String {
+fn allow_command_for(named: &Named, grant: &Grant, first: &[(Named, &str)]) -> String {
     let allow = format!("--allow {} ", shell_word(&grant.to_string()));
-    let base = base_args();
-    let mut commands: Vec<(&Named, &str)> = first.iter().map(|named| (named, base)).collect();
+    let mut commands: Vec<(&Named, &str)> = first.iter().map(|(n, args)| (n, *args)).collect();
     commands.push((named, &allow));
     chain(&commands)
 }
@@ -786,22 +807,36 @@ pub(super) fn change(store: &TrustStore, root: &Path, change: Change) -> Result<
     if !matches!(change, Change::Revoke(_)) {
         check_home(store)?;
     }
-    match store
-        .change(root, around.as_deref(), change, via)
-        .map_err(fail)?
-    {
+    let done = store.change(root, around.as_deref(), change, via);
+    let done = done.map_err(|err| {
+        if !yes {
+            return fail(err);
+        }
+        // It can be the record of the repository.
+        let names = |root: &&Path| {
+            let file = store.project_file(root).unwrap_or_default();
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            err.to_string().contains(&*name)
+        };
+        fail_for(around.as_deref().filter(names).unwrap_or(root), err)
+    })?;
+    match done {
         Outcome::Done(done) => Ok(done),
         Outcome::Declined(root) => Err(Error::msg(ignored(&root))),
         _ => {
-            let (what, args) = match strict::is_on() {
-                true => ("To replace it with a no that can be undone", "--untrust "),
-                false => ("To trust the project", ""),
-            };
-            Err(Error::msg(format!(
-                "the trust record of {} says no in a way this version of jdix can't undo for one grant. {what}, run:\n  {}",
-                shown(root),
-                Named::path(root).trust(args)
-            )))
+            let found = store.answered(root).map_err(|err| fail_for(root, err))?;
+            let file = found.as_ref().and_then(|found| found.not_understood());
+            Err(Error::msg(match file {
+                Some(file) => format!(
+                    "jdix can't undo for one grant what it can't read: {}",
+                    not_understood(root, file)
+                ),
+                // Another process replaced it just now.
+                None => format!(
+                    "the trust record of {} has changed meanwhile: run the command again",
+                    shown(root)
+                ),
+            }))
         }
     }
 }
@@ -823,10 +858,15 @@ fn grant(store: &TrustStore, root: &Path, grant: Grant) -> Result<bool> {
 
 /// Record a grant the user just agreed to, saying when it cannot apply yet.
 /// `first` is what has to be trusted for that.
-pub(super) fn record(store: &TrustStore, root: &Path, new: Grant, first: &[Named]) -> Result<()> {
+pub(super) fn record(
+    store: &TrustStore,
+    root: &Path,
+    new: Grant,
+    first: &[(Named, &str)],
+) -> Result<()> {
     grant(store, root, new)?;
     if !first.is_empty() {
-        let first: Vec<_> = first.iter().map(|named| (named, base_args())).collect();
+        let first: Vec<_> = first.iter().map(|(named, args)| (named, *args)).collect();
         eprintln!(
             "recorded; it applies on later runs once the project is trusted: {}",
             chain(&first)
@@ -886,10 +926,11 @@ pub fn variables(missing: &NixConfig) -> Result<String> {
     let (Some(missing), _) = certain(missing)? else {
         return Ok(String::new());
     };
+    const URLS: &str = "JDIX_EXTRA_SUBSTITUTERS";
     let mut lines = String::new();
     let mut hidden = false;
     for (name, values) in [
-        ("JDIX_EXTRA_SUBSTITUTERS", missing.substituters()),
+        (URLS, missing.substituters()),
         (
             "JDIX_EXTRA_TRUSTED_PUBLIC_KEYS",
             missing.trusted_public_keys(),
@@ -899,10 +940,15 @@ pub fn variables(missing: &NixConfig) -> Result<String> {
         if values.iter().any(|value| value.contains(',')) {
             return Ok(String::new());
         }
+        // Any other would stop every command.
+        let usable = |value: &&String| match name {
+            URLS => value.starts_with("https://") || value.starts_with("file://"),
+            _ => jdix_store::Client::with_keys(&[value]).is_ok(),
+        };
         let mut shown = Vec::new();
-        for value in values {
+        for value in values.iter().filter(usable) {
             let public = match name {
-                "JDIX_EXTRA_SUBSTITUTERS" => url_to_approve(value)?,
+                URLS => url_to_approve(value)?,
                 _ => value.clone(),
             };
             hidden |= public != *value;
@@ -915,8 +961,13 @@ pub fn variables(missing: &NixConfig) -> Result<String> {
     if hidden {
         lines += "\n  (*** is a part that is not shown, since it can be a password)";
     }
+    if lines.is_empty() {
+        return Ok(lines);
+    }
     Ok(format!(
-        "\nTo allow them for every project instead, such as in CI, add them to these variables:{lines}"
+        "\nTo allow them for every project instead, such as in CI, add them to these variables. \
+         Whoever holds the private part of a key can then supply packages for everything that you \
+         or the job build:{lines}"
     ))
 }
 
@@ -946,7 +997,11 @@ fn ignoring(what: &str) {
 /// The caches and keys of `requested` that the project's grants already cover,
 /// without prompting: all of them, or the [certain] ones.
 pub fn caches_granted(root: &Path, requested: &NixConfig) -> Result<Option<NixConfig>> {
-    let standing = standing(&store()?, root)?;
+    // Without a place for grants, there are none.
+    let Some(store) = store_if_any()? else {
+        return Ok(None);
+    };
+    let standing = standing(&store, root)?;
     let (caches, _) = certain(requested)?;
     Ok(granted(&standing, requested, caches.as_ref()).cloned())
 }
@@ -1357,13 +1412,15 @@ fn check_ignored(store: &TrustStore, root: &Path) -> Result<()> {
 fn repository_refuses(store: &TrustStore, root: &Path) -> Result<()> {
     if let Some(no) = refusals(store, root)?.iter().find(|no| no.root != root) {
         let named = Named::path(&no.root);
+        let untrust = (&named, "--untrust ");
         let (what, command) = match strict::is_on() {
             // This trusts none of the repository's code.
-            true if no.declined => (
+            true if no.declined || no.unclear.is_some() => (
                 "Let what you allow count with",
-                chain(&[(&named, "--untrust "), (&named, base_args())]),
+                chain(&[untrust, (&named, base_args())]),
             ),
             true => ("Let what you allow count with", named.trust(base_args())),
+            false if no.unclear.is_some() => ("Trust that with", chain(&[untrust, (&named, "")])),
             false => ("Trust that with", named.trust("")),
         };
         println!(
@@ -1922,7 +1979,7 @@ mod tests {
         let grant = Grant::hook(".", "devShells.x86_64-linux.default", &"a".repeat(64)).unwrap();
         let named = Named::path(Path::new("/src/my proj"));
         assert_eq!(
-            allow_command_for(&named, &grant, std::slice::from_ref(&named)),
+            allow_command_for(&named, &grant, &[(named.clone(), "")]),
             format!(
                 "jdix trust '/src/my proj' && jdix trust --allow 'hook:.#devShells.x86_64-linux.default=sha256:{}' '/src/my proj'",
                 "a".repeat(64)
@@ -1934,7 +1991,7 @@ mod tests {
         );
         // Such a path needs `cd`, once for each directory.
         let odd = Named::path(Path::new("/src/a?b=c"));
-        let first = [Named::path(Path::new("/src")), odd.clone()];
+        let first = [(Named::path(Path::new("/src")), ""), (odd.clone(), "")];
         assert_eq!(
             allow_command_for(&odd, &Grant::Project, &first),
             "jdix trust /src && cd '/src/a?b=c' && jdix trust . && jdix trust --allow project ."
@@ -2002,13 +2059,21 @@ mod tests {
             .is_some()
         );
 
-        let text = variables(&asks).unwrap();
-        assert!(
-            text.ends_with(
-                "variables:\n  JDIX_EXTRA_SUBSTITUTERS=https://a.example/,https://b.example\n  JDIX_EXTRA_TRUSTED_PUBLIC_KEYS=a:1,b:1"
-            ),
-            "{text}"
+        // Only keys that are keys, else no command would work.
+        assert!(!variables(&asks).unwrap().contains("PUBLIC_KEYS"));
+        let key = "6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+        let (a, b) = (format!("a:{key}"), format!("b:{key}"));
+        let urls = [
+            "http://c.example",
+            "https://a.example/",
+            "https://b.example",
+        ];
+        let text = variables(&set(&urls, &[&a, &b, "c:1", "nokey"])).unwrap();
+        let end = format!(
+            "build:\n  JDIX_EXTRA_SUBSTITUTERS=https://a.example/,https://b.example\n  JDIX_EXTRA_TRUSTED_PUBLIC_KEYS={a},{b}"
         );
+        assert!(text.ends_with(&end), "{text}");
+        assert_eq!(variables(&set(&urls[..1], &["nokey"])).unwrap(), "");
         // No secret, and nothing that a shell would run.
         let text = variables(&set(&["https://me:hunter2@a.example/$(id)"], &[])).unwrap();
         assert!(!text.contains("hunter2") && text.contains("(***"), "{text}");
