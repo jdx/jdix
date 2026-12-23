@@ -135,5 +135,28 @@ jdix update dep/lib --override-input dep/lib git+file:///work/lib
 
 ## Offline & checkout guarantees
 
+- **Saved evaluations:** An unchanged local flake is [not evaluated again](#when-a-flake-is-evaluated-again).
 - **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository.
 - **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally with zero network requests.
+
+## When a flake is evaluated again
+
+`jdix dev`, `env`, `x`, `build`, `run` and `nix path-info` save the evaluation of a local flake in `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
+
+- every project file and directory listing that the evaluation read, including `flake.nix` and `flake.lock`
+- whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`)
+- the selected output and the system
+- the binary caches, trusted keys and accepted `nixConfig` settings
+- the `jdix` binary
+
+Anything else, such as an unreadable entry, also means a new evaluation. Each run still reads the project's files and Git state and still checks trust, so a reused evaluation never hides a question or a warning.
+
+These are evaluated every time:
+
+- remote flakes, such as `github:owner/repo`
+- `--impure` and `--override-input`
+- flakes whose code fetches a source during evaluation
+- flakes with a locked input that `jdix` could not get, even if nothing needs it
+- `jdix eval` and `jdix ls`
+
+`-v` says whether an evaluation was reused, or why not. `jdix` keeps at most 256 evaluations or 512 MiB and removes the least recently used ones first. You can delete the directory at any time.

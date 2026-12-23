@@ -53,7 +53,7 @@ Evaluates Nix expressions lazily on a dedicated large-stack worker thread with s
 
 - Supports Nix's full expression syntax, attribute sets, overlays, string context tracking, builtins, regex matching/splitting, flake lock graphs, `follows`, Git/tarball/FlakeHub fetchers, and import-from-derivation (IFD).
 - Emits deterministic `.drv` graphs whose hashes and logical `/nix/store` output paths match upstream Nix 2.36.
-- Records a fine-grained **read trace** (exact files, directory entries, and forced Git metadata fields) so subsequent runs skip evaluation whenever inputs the flake actually inspected are unchanged.
+- Records a fine-grained **read trace** (exact files, directory entries, and forced Git metadata fields) so later runs can [reuse the evaluation](/guides/flakes#when-a-flake-is-evaluated-again) while everything the flake read is unchanged. `jdix-nix-build` saves and checks these evaluations.
 
 ### Sandboxed local builder (`jdix-nix-build`)
 
@@ -76,11 +76,11 @@ When a derivation output is absent from your configured binary caches, `jdix` bu
 |---|---|
 | `jdix` | Standalone CLI binary with two faces: clean native `jdix` UX + strict Nix 2.36 compat shim (`argv[0] == "nix"` / `jdix nix`) |
 | `jdix-lib` | Root public Rust library API (`nix` installation, `group` resolution, `narinfo_path`) |
-| `jdix-flake` | Shared flake orchestration (`develop`, `build`, `run`, `shell`, activation cache) for `jdix` and `mise` |
+| `jdix-flake` | Flake orchestration (`develop`, `build`, `run`, `shell`) for `jdix` |
 | `jdix-http` | Verified HTTP/TLS transport layer (`rustls`) |
 | `jdix-core` | Shared request, lock, group selection, and code-bearing env-var rules |
 | `jdix-nix-eval` | Native lazy Nix language evaluator, flakes, lock graphs, fetchers, IFD |
-| `jdix-nix-build` | Derivation planning, Bubblewrap/Seatbelt sandboxes, local builds, dev shells |
+| `jdix-nix-build` | Derivation planning, Bubblewrap/Seatbelt sandboxes, local builds, dev shells, saved evaluations |
 | `jdix-nix-runtime` | Binary-cache substitution, NAR verification, differential & parity tests |
 | `jdix-store` | Rootless & opt-in `/nix/store`, claims, leases, deduplication, safe GC |
 | `jdix-relocate` | Fixed-width binary/script/bytecode relocator and in-place Mach-O signer |

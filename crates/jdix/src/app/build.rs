@@ -99,17 +99,17 @@ fn build_one(session: &Session, text: &str) -> Result<Built> {
         } => (flake, attr, outputs),
         Installable::StorePath(path) => return built_store_path(session, &path),
     };
-    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
-    let resolved = session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
-    let names = select_outputs(&resolved.closure, &outputs)?;
+    let evaluation = session.evaluate_available(&flake, Select::Package(&attr), &fetches)?;
+    let closure = &evaluation.resolved.closure;
+    let names = select_outputs(closure, &outputs)?;
     let mut realised = Vec::new();
     for name in names {
-        let r = session.realise(&flake, &inputs, &resolved, Purpose::Build(&name), &fetches)?;
+        let r = session.realise_evaluation(&evaluation, Purpose::Build(&name), &fetches)?;
         realised.push((name, r));
     }
     Ok(Built {
-        drv_path: resolved.closure.drv_path.clone(),
+        drv_path: closure.drv_path.clone(),
         outputs: realised,
     })
 }
@@ -143,10 +143,9 @@ fn dry_run(session: &Session, texts: &[String], as_json: bool) -> Result<()> {
                 continue;
             }
         };
-        let (flake, inputs) = session.open_available(&flake)?;
         let fetches = session.fetches();
-        let resolved = session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
-        let closure = &resolved.closure;
+        let evaluation = session.evaluate_available(&flake, Select::Package(&attr), &fetches)?;
+        let closure = &evaluation.resolved.closure;
         let names = select_outputs(closure, &outputs)?;
         let mut map = BTreeMap::new();
         let mut cached = true;

@@ -46,7 +46,7 @@ Because `jdix` shares its core libraries, store, and automatic garbage collector
 
 ### 5. Fast warm paths & fail-closed security
 
-- **Warm shells in milliseconds:** Trace-based evaluation caching skips re-evaluating unchanged flake inputs, and file-fingerprint reuse avoids re-hashing gigabytes of store objects on every command.
+- **Warm shells in milliseconds:** An unchanged local flake is not evaluated again, and file-fingerprint reuse avoids re-hashing gigabytes of store objects on every command.
 - **Fail closed everywhere:** Bad signatures, corrupted NARs, network errors, lock mismatches, or missing sandboxes stop immediately rather than silently degrading trust.
 - **No surprise execution:** Entering a directory never runs `shellHook` or code-bearing environment variables (`BASH_ENV`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) without explicit trust.
 

@@ -72,7 +72,7 @@ In Nix-compatibility mode (`argv[0] == "nix"` or `jdix nix`), `jdix` implements 
 
 On warm runs, `jdix` avoids both re-evaluation and full-tree re-hashing:
 
-- **Trace-based activation cache:** Records every file, directory listing, and Git metadata field the evaluator actually read. If nothing read by `flake.nix` changed (even if you edited unrelated source files or `README.md`), evaluation is skipped in under a millisecond.
+- **Saved evaluations:** Records every file, directory listing, and Git metadata field of your project that the evaluator actually read. If none of them changed (even if you edited unrelated source files or `README.md`), the next run reuses the result: it doesn't start the evaluator or read inputs such as nixpkgs. See [when a flake is evaluated again](/guides/flakes#when-a-flake-is-evaluated-again).
 - **Fingerprint-verified store & prefix reuse:** Verifies store objects and relocated inputs via `lstat`/`ctime` fingerprints with automatic fallback to full cryptographic NAR hashing if anything differs.
 
 Together, warm dev-shell startup drops to **~0.2–0.5 s** in rootless mode and **~0.08–0.15 s** with the [opt-in `/nix/store`](/guides/system-store).

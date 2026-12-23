@@ -10,6 +10,7 @@ use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::progress::Task;
 use jdix_http::Retry;
+use jdix_nix_build::activation::{ActivationCache, Reuse};
 use jdix_nix_build::{
     AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
     LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
@@ -18,7 +19,7 @@ use jdix_relocate::Report;
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -59,6 +60,41 @@ pub struct Session {
     pub overrides: Vec<(String, String)>,
     // Flake URL and input of each skipped input already reported.
     skipped: RefCell<BTreeSet<(String, String)>>,
+    // Saved evaluations of local flakes, opened on first use. None when the
+    // directory cannot be used, which only costs evaluations.
+    evaluations: OnceCell<Option<ActivationCache>>,
+}
+
+/// An installable of an open flake, evaluated or reused from an earlier
+/// evaluation. See [Session::evaluate].
+pub struct Evaluation {
+    pub flake: Flake,
+    pub resolved: ResolvedInstallable,
+    // Fetched and verified before evaluating, or when a local build after a
+    // reused evaluation needs them.
+    inputs: OnceCell<FetchedSources>,
+    missing: Missing,
+}
+
+/// What to do about a locked input that cannot be had.
+#[derive(Clone, Copy)]
+pub(crate) enum Missing {
+    /// Stop.
+    Refuse,
+    /// Stop only once evaluation needs it.
+    Record,
+}
+
+impl Evaluation {
+    /// The flake's locked inputs, fetched and verified now if the evaluation
+    /// was reused and nothing needed them yet.
+    pub fn inputs(&self, session: &Session) -> Result<&FetchedSources> {
+        if let Some(inputs) = self.inputs.get() {
+            return Ok(inputs);
+        }
+        let inputs = session.fetch_inputs(&self.flake, self.missing)?;
+        Ok(self.inputs.get_or_init(|| inputs))
+    }
 }
 
 /// The lock of `flake` with the inputs given on the command line. A downloaded
@@ -116,6 +152,7 @@ impl Session {
             max_jobs: None,
             overrides: Vec::new(),
             skipped: RefCell::default(),
+            evaluations: OnceCell::new(),
             settings,
             report,
             trust,
@@ -164,60 +201,29 @@ impl Session {
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     /// Fails if one of them cannot be had.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.fetch_inputs(self.snapshot(flake)?)
+        self.open_with(flake, Missing::Refuse)
     }
 
     /// Like [Self::open], but only record an input that cannot be had.
     /// Evaluation fails once it needs that input. A downloaded flake whose lock
     /// has a local path is still an error, whether or not that path exists.
     pub fn open_available(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.fetch_available_inputs(self.snapshot(flake)?)
+        self.open_with(flake, Missing::Record)
     }
 
-    fn snapshot(&self, flake: &FlakeRef) -> Result<Flake> {
+    fn open_with(&self, flake: &FlakeRef, missing: Missing) -> Result<(Flake, FetchedSources)> {
+        let flake = self.open_source(flake)?;
+        let inputs = self.fetch_inputs(&flake, missing)?;
+        Ok((flake, inputs))
+    }
+
+    /// The part of [Self::open] before the locked inputs.
+    fn open_source(&self, flake: &FlakeRef) -> Result<Flake> {
         let mut send = self.sender();
-        source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
+        let flake = source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
             send(request)
-        })
-    }
-
-    fn fetch_inputs(&self, flake: Flake) -> Result<(Flake, FetchedSources)> {
-        let flake = self.prepare(flake)?;
-        flake
-            .snapshot
-            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
-                self.substitute(key)
-            })?;
-        let mut send = self.sender();
-        let inputs = flake
-            .snapshot
-            .fetch_with(&self.cache, |request| send(request))?;
-        Ok((flake, inputs))
-    }
-
-    fn fetch_available_inputs(&self, flake: Flake) -> Result<(Flake, FetchedSources)> {
-        let flake = self.prepare(flake)?;
-        let missing =
-            flake
-                .snapshot
-                .substitute_available(&self.cache, &self.client.borrow(), |key| {
-                    self.substitute(key)
-                })?;
-        let mut send = self.sender();
-        let mut inputs = flake
-            .snapshot
-            .fetch_available(&self.cache, |request| send(request))?;
-        inputs.explain(missing);
-        let warned = inputs.warnings();
-        for (input, reason) in inputs.unavailable() {
-            // Reported once evaluation has shown whether it is needed.
-            if warned.contains_key(input.as_str()) {
-                continue;
-            }
-            self.report
-                .debug(&format!("flake input '{input}' is unavailable: {reason}"));
-        }
-        Ok((flake, inputs))
+        })?;
+        self.prepare(flake)
     }
 
     // Apply the flake's settings and the input overrides. Call this before any
@@ -246,6 +252,32 @@ impl Session {
                 .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
         }
         Ok(flake)
+    }
+
+    /// Fetch and verify the inputs in the lock of a prepared flake.
+    fn fetch_inputs(&self, flake: &Flake, missing: Missing) -> Result<FetchedSources> {
+        let snapshot = &flake.snapshot;
+        if let Missing::Refuse = missing {
+            snapshot.substitute_paths(&self.cache, &self.client.borrow(), |key| {
+                self.substitute(key)
+            })?;
+            return Ok(snapshot.fetch_with(&self.cache, self.sender())?);
+        }
+        let absent = snapshot.substitute_available(&self.cache, &self.client.borrow(), |key| {
+            self.substitute(key)
+        })?;
+        let mut inputs = snapshot.fetch_available(&self.cache, self.sender())?;
+        inputs.explain(absent);
+        let warned = inputs.warnings();
+        for (input, reason) in inputs.unavailable() {
+            // Reported once evaluation has shown whether it is needed.
+            if warned.contains_key(input.as_str()) {
+                continue;
+            }
+            self.report
+                .debug(&format!("flake input '{input}' is unavailable: {reason}"));
+        }
+        Ok(inputs)
     }
 
     /// Use the trusted cache settings of a flake for this command.
@@ -349,6 +381,123 @@ impl Session {
                 self.report.warn(&warning);
             }
         }
+    }
+
+    /// Open a flake and evaluate one installable, as [Self::open] and
+    /// [Self::resolve] do. For a local flake, return the saved evaluation
+    /// instead if nothing that it read has changed: then no input is read
+    /// or fetched and the evaluator does not start.
+    ///
+    /// The flake is still snapshotted, its Git state read and its
+    /// `nixConfig` decided on first, so a saved evaluation never skips a
+    /// warning or a trust question. Evaluations with [Self::environment] or
+    /// [Self::overrides], and those of remote flakes, are never saved.
+    /// So are those of a flake with an input that cannot be had.
+    pub fn evaluate(
+        &self,
+        flake: &FlakeRef,
+        installable: Installable<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<Evaluation> {
+        self.evaluate_with(flake, installable, fetches, Missing::Refuse)
+    }
+
+    /// Like [Self::evaluate], but open the flake as [Self::open_available]
+    /// does.
+    pub fn evaluate_available(
+        &self,
+        flake: &FlakeRef,
+        installable: Installable<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<Evaluation> {
+        self.evaluate_with(flake, installable, fetches, Missing::Record)
+    }
+
+    pub(crate) fn evaluate_with(
+        &self,
+        flake: &FlakeRef,
+        installable: Installable<'_>,
+        fetches: &LockedFetches<'_, Send>,
+        missing: Missing,
+    ) -> Result<Evaluation> {
+        let flake = self.open_source(flake)?;
+        let inputs = OnceCell::new();
+        let uncached =
+            flake.is_remote() || self.environment.is_some() || !self.overrides.is_empty();
+        let cache = if uncached { None } else { self.evaluations() };
+        let Some(cache) = cache else {
+            let fetched = self.fetch_inputs(&flake, missing)?;
+            let resolved = self.resolve(&flake, &fetched, installable, fetches)?;
+            return Ok(Evaluation {
+                flake,
+                resolved,
+                inputs: fetched.into(),
+                missing,
+            });
+        };
+        let system = self.system();
+        let salt = self.evaluation_salt();
+        let key = flake
+            .snapshot
+            .activation_key(&flake.root, &system, installable, &salt);
+        let found = cache.resolve(&key, &flake.snapshot, || {
+            let fetched = self.fetch_inputs(&flake, missing)?;
+            flake
+                .snapshot
+                .resolve_installable_traced(
+                    inputs.get_or_init(|| fetched),
+                    &system,
+                    installable,
+                    Some(fetches),
+                )
+                .map_err(|err| self.flake_error(&flake, err))
+        })?;
+        if let Some(inputs) = inputs.get() {
+            self.warn_skipped(&flake, inputs);
+        }
+        self.report.debug(&match &found.reuse {
+            Reuse::Hit => format!("reusing the saved evaluation of {}", flake.url()),
+            other => format!("evaluated {}: {other:?}", flake.url()),
+        });
+        Ok(Evaluation {
+            flake,
+            resolved: found.resolved,
+            inputs,
+            missing,
+        })
+    }
+
+    fn evaluations(&self) -> Option<&ActivationCache> {
+        self.evaluations
+            .get_or_init(|| {
+                let dir = self.settings.cache_dir.join("evaluations");
+                ActivationCache::open(&dir)
+                    .map_err(|err| {
+                        self.report.debug(&format!(
+                            "not saving evaluations in {}: {err}",
+                            dir.display()
+                        ));
+                    })
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// The caches, keys and `nixConfig` grants an evaluation could use. They
+    /// decide where its inputs may come from, so an evaluation saved under
+    /// one set never answers for another. Hashed, because a cache's URL can
+    /// hold a password.
+    fn evaluation_salt(&self) -> [u8; 32] {
+        let settings = &self.settings;
+        Sha256::digest(format!(
+            "jdix-flake evaluation 1 {:?}",
+            (
+                &settings.substituters,
+                &settings.trusted_public_keys,
+                &*self.applied.borrow(),
+            )
+        ))
+        .into()
     }
 }
 
@@ -777,6 +926,34 @@ impl Session {
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<Realised> {
+        self.realise_with(flake, &|| Ok(inputs), resolved, purpose, fetches)
+    }
+
+    /// [Self::realise] for an [Evaluation]. It fetches the flake's inputs
+    /// only if something has to be built here.
+    pub fn realise_evaluation(
+        &self,
+        evaluation: &Evaluation,
+        purpose: Purpose<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<Realised> {
+        self.realise_with(
+            &evaluation.flake,
+            &|| evaluation.inputs(self),
+            &evaluation.resolved,
+            purpose,
+            fetches,
+        )
+    }
+
+    fn realise_with<'a>(
+        &self,
+        flake: &Flake,
+        inputs: &dyn Fn() -> Result<&'a FetchedSources>,
+        resolved: &ResolvedInstallable,
+        purpose: Purpose<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<Realised> {
         let closure = &resolved.closure;
         let name = match purpose {
             Purpose::Build(name) => name,
@@ -897,7 +1074,7 @@ impl Session {
                 closure.drv_path
             )));
         }
-        let report = self.build_locally(flake, inputs, resolved, name, fetches, &prefix)?;
+        let report = self.build_locally(flake, inputs()?, resolved, name, fetches, &prefix)?;
         let path = match purpose {
             Purpose::Run(app) => app.path(&report, &prefix)?,
             Purpose::Build(_) => selected(&report, &logical)?,
@@ -2114,11 +2291,13 @@ mod tests {
                     locked: serde_json::json!({}),
                 }),
             };
-            if available {
-                session.fetch_available_inputs(flake).map(|_| ())
+            let missing = if available {
+                Missing::Record
             } else {
-                session.fetch_inputs(flake).map(|_| ())
-            }
+                Missing::Refuse
+            };
+            let flake = session.prepare(flake)?;
+            session.fetch_inputs(&flake, missing).map(|_| ())
         };
         let refuses = |(inputs, refused): (&[&str], &str)| {
             for available in [false, true] {
