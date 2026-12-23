@@ -2,12 +2,13 @@
 //! index, as upstream does, and the snapshot is bound to HEAD only when its
 //! tree matches HEAD's tree exactly. The index is read with gix in isolated
 //! mode: no Git configuration, filters, hooks or `git` executable.
-use crate::flakeref::FlakeRef;
+use crate::flakeref::{FlakeRef, percent_decode};
 use crate::{Error, Reporter, Result};
 use gix::objs::{
     Kind, Tree, WriteTo, compute_hash,
     tree::{Entry as GitEntry, EntryKind},
 };
+use jdix_core::redact;
 use jdix_nix_build::LocalFlake;
 use jdix_store::source::{Entry, LargeSource};
 use std::collections::{BTreeMap, BTreeSet};
@@ -271,18 +272,133 @@ pub fn open_with<R: std::io::Read>(
     })
 }
 
+/// The flake that the `dir` parameter of a local reference selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SelectedDir {
+    /// The Git worktree, or the directory of a `path:` flake.
+    pub root: PathBuf,
+    /// The directory of `flake.nix`, at or below `root`. No part of it below
+    /// `root` is a symbolic link.
+    pub dir: PathBuf,
+    pub git: bool,
+}
+
+// The directories that a decoded `dir` leads through.
+fn dir_names(dir: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for name in dir.split('/') {
+        match name {
+            "" | "." => {}
+            // As in Nix, this stays at the root.
+            ".." => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+    }
+    names
+}
+
+/// A decoded `dir` as [selected_dir] reads it: relative to the root, without
+/// `.`, `..` and empty parts. Empty for the root.
+pub fn normal_dir(dir: &str) -> String {
+    dir_names(dir).join("/")
+}
+
+/// A directory as the value of a `dir` parameter.
+pub fn encode_dir(dir: &str) -> String {
+    let mut out = String::with_capacity(dir.len());
+    for byte in dir.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/._-~".contains(&byte) {
+            out.push(byte.into());
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Find the flake that a local reference with a `dir` parameter selects.
+/// None if it has no such parameter. Nothing is searched for in `dir`: a
+/// missing flake there is an error, as in Nix.
+pub fn selected_dir(flake: &FlakeRef) -> Result<Option<SelectedDir>> {
+    let FlakeRef::Local { path, git, params } = flake else {
+        return Ok(None);
+    };
+    refuse_params(flake)?;
+    let Some(param) = params.get("dir") else {
+        return Ok(None);
+    };
+    let start = canonical(path)?;
+    let repo_root = git_root(&start);
+    let (root, git) = match git {
+        Some(true) => {
+            if repo_root.as_ref() != Some(&start) {
+                return Err(Error::msg(format!(
+                    "'{}' is not the top directory of a Git repository, which 'dir={param}' starts from",
+                    start.display()
+                )));
+            }
+            (start, true)
+        }
+        Some(false) => (start, false),
+        // As in Nix, `dir` starts from the flake that is found without it.
+        None => {
+            let found = search_up(&start, repo_root.as_deref())?;
+            let git = repo_root.is_some();
+            if repo_root.is_some_and(|root| root != found) {
+                return Err(Error::msg(format!(
+                    "'dir={param}' cannot be used with the flake in '{}', which is not at the top of its Git repository",
+                    found.display()
+                )));
+            }
+            (found, git)
+        }
+    };
+    let mut dir = root.clone();
+    for name in dir_names(&percent_decode(param)) {
+        dir.push(name);
+        if dir.is_symlink() {
+            return Err(Error::msg(format!(
+                "'dir={param}' leads through the symbolic link '{}'",
+                dir.display()
+            )));
+        }
+    }
+    if !dir.join("flake.nix").is_file() {
+        return Err(Error::msg(format!(
+            "path '{}' does not contain a 'flake.nix'",
+            dir.display()
+        )));
+    }
+    Ok(Some(SelectedDir { root, dir, git }))
+}
+
+// The worktree is read, so a selected ref or rev cannot be honored.
+fn refuse_params(flake: &FlakeRef) -> Result<()> {
+    let FlakeRef::Local { git, params, .. } = flake else {
+        return Ok(());
+    };
+    if params.contains_key("ref") || params.contains_key("rev") {
+        return Err(Error::Unsupported(
+            "selecting a ref or rev of a local flake yet; check out that revision instead".into(),
+        ));
+    }
+    if git.is_none()
+        && let Some(name) = params.keys().find(|name| *name != "dir")
+    {
+        return Err(Error::Unsupported(format!(
+            "the parameter '{name}' of a local path"
+        )));
+    }
+    Ok(())
+}
+
 /// Snapshot a local flake. `warn_dirty` reports a dirty Git tree.
 pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result<Flake> {
+    refuse_params(flake)?;
     let (path, git) = match flake {
-        // The worktree is read, so a selected ref or rev cannot be honored.
-        FlakeRef::Local { params, .. }
-            if params.contains_key("ref") || params.contains_key("rev") =>
-        {
-            return Err(Error::Unsupported(
-                "selecting a ref or rev of a local flake yet; check out that revision instead"
-                    .into(),
-            ));
-        }
         FlakeRef::Local { path, git, .. } => (path, *git),
         FlakeRef::Indirect { id, .. } => {
             return Err(Error::Unsupported(format!(
@@ -307,29 +423,16 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
             )));
         }
     };
-    let start = std::path::absolute(path)?;
-    let start = start.canonicalize().map_err(|err| {
-        Error::msg(format!(
-            "getting status of \"{}\": {}",
-            start.display(),
-            io_reason(&err)
-        ))
-    })?;
-    let repo_root = git_root(&start);
-    // Upstream searches parent directories for flake.nix, up to the Git root.
-    let mut dir = start.clone();
-    while !dir.join("flake.nix").is_file() {
-        let at_limit = repo_root.as_deref() == Some(dir.as_path());
-        match dir.parent() {
-            Some(parent) if !at_limit => dir = parent.to_owned(),
-            _ => {
-                return Err(Error::msg(format!(
-                    "path '{}' does not contain a 'flake.nix', searching up",
-                    start.display()
-                )));
-            }
-        }
+    if let Some(SelectedDir { root, dir, git }) = selected_dir(flake)? {
+        return if git {
+            open_git(report, warn_dirty, &root, &dir)
+        } else {
+            open_directory(root, &dir)
+        };
     }
+    let start = canonical(path)?;
+    let repo_root = git_root(&start);
+    let dir = search_up(&start, repo_root.as_deref())?;
     let use_git = match git {
         Some(git) => git,
         None => repo_root.is_some(),
@@ -343,17 +446,64 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
         })?;
         open_git(report, warn_dirty, &root, &dir)
     } else {
-        let snapshot = LocalFlake::snapshot(&dir, |_| true)?.with_archive_source();
-        let last_modified = newest_mtime(&dir);
-        Ok(Flake {
-            snapshot,
-            root: dir,
-            flake_dir: String::new(),
-            git: None,
-            last_modified,
-            remote: None,
-        })
+        open_directory(dir.clone(), &dir)
     }
+}
+
+/// A path that does not exist, for a message. A URL that was mistaken for a
+/// local reference can have a password in it.
+pub fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.rfind('@') {
+        Some(at) if text[..at].contains(':') => redact::url(&text),
+        _ => text,
+    }
+}
+
+fn canonical(path: &Path) -> Result<PathBuf> {
+    let start = std::path::absolute(path)?;
+    start.canonicalize().map_err(|err| {
+        Error::msg(format!(
+            "getting status of \"{}\": {}",
+            shown_path(&start),
+            io_reason(&err)
+        ))
+    })
+}
+
+// Upstream searches parent directories for flake.nix, up to the Git root.
+fn search_up(start: &Path, repo_root: Option<&Path>) -> Result<PathBuf> {
+    start
+        .ancestors()
+        .take_while(|dir| repo_root.is_none_or(|root| dir.starts_with(root)))
+        .find(|dir| dir.join("flake.nix").is_file())
+        .map(Path::to_owned)
+        .ok_or_else(|| {
+            Error::msg(format!(
+                "path '{}' does not contain a 'flake.nix', searching up",
+                start.display()
+            ))
+        })
+}
+
+// Every file below `root`, with the flake in `dir`.
+fn open_directory(root: PathBuf, dir: &Path) -> Result<Flake> {
+    let flake_dir = dir
+        .strip_prefix(&root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| Error::msg("flake directory is not UTF-8"))?
+        .to_owned();
+    let snapshot = LocalFlake::snapshot_at(&root, &flake_dir, |_| true)?.with_archive_source();
+    let last_modified = newest_mtime(&root);
+    Ok(Flake {
+        snapshot,
+        root,
+        flake_dir,
+        git: None,
+        last_modified,
+        remote: None,
+    })
 }
 
 /// The project a local path belongs to, as trust grants name it: the Git
@@ -364,7 +514,7 @@ pub fn project_root(path: &Path) -> Result<PathBuf> {
     let start = std::path::absolute(path)?.canonicalize().map_err(|err| {
         Error::msg(format!(
             "getting status of \"{}\": {}",
-            path.display(),
+            shown_path(path),
             io_reason(&err)
         ))
     })?;
@@ -756,6 +906,137 @@ mod tests {
             open(&Quiet, false, &flake),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    fn commit(root: &Path) {
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "-A"],
+            &["commit", "-qm", "c"],
+        ] {
+            let out = std::process::Command::new("git")
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    // Each case was compared with Nix 2.36.0.
+    #[test]
+    fn dir_selects_the_flake() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        for name in ["git", "plain"] {
+            let root = base.join(name);
+            for dir in ["", "sub", "a b", "sub/deep", "none"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+                std::fs::write(root.join(dir).join("file"), "").unwrap();
+            }
+            for dir in ["", "sub", "a b"] {
+                std::fs::write(root.join(dir).join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+            }
+            std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
+        }
+        let (git, plain) = (base.join("git"), base.join("plain"));
+        commit(&git);
+        std::fs::create_dir(git.join("untracked")).unwrap();
+        std::fs::write(git.join("untracked/flake.nix"), "{ outputs = _: { }; }").unwrap();
+        let try_open = |text: &str| {
+            let flake = crate::flakeref::parse_flake(text, None).unwrap();
+            open(&Quiet, false, &flake).map_err(|err| err.to_string())
+        };
+        let forms = [
+            format!("git+file://{}", git.display()),
+            format!("path:{}", git.display()),
+            format!("path:{}", plain.display()),
+            git.display().to_string(),
+            plain.display().to_string(),
+            // The flake is found first, as without `dir`.
+            git.join("none").display().to_string(),
+            plain.join("none").display().to_string(),
+        ];
+        for (i, form) in forms.iter().enumerate() {
+            let root = if form.contains("/plain") {
+                &plain
+            } else {
+                &git
+            };
+            for (dir, expected) in [
+                ("sub", "sub"),
+                ("/sub/", "sub"),
+                ("./sub/deep/..", "sub"),
+                ("a%20b", "a b"),
+                ("sub&dir=none", "sub"),
+                ("sub/..", ""),
+                ("..", ""),
+                ("../sub", "sub"),
+                ("", ""),
+            ] {
+                let text = format!("{form}?dir={dir}");
+                let flake = try_open(&text).unwrap_or_else(|err| panic!("{text}: {err}"));
+                assert_eq!((&flake.root, &*flake.flake_dir), (root, expected), "{text}");
+                let url = flake.url();
+                assert_eq!(url.contains("?dir="), !expected.is_empty(), "{url}");
+                assert_eq!(url.starts_with("git+file:"), i == 0 || i == 3 || i == 5);
+                // The whole source is there, not only the directory.
+                flake.snapshot.source().unwrap().file("file").unwrap();
+            }
+            for (dir, reason) in [
+                ("sub/deep", "does not contain a 'flake.nix'"),
+                ("none", "does not contain a 'flake.nix'"),
+                ("missing", "does not contain a 'flake.nix'"),
+                ("link", "symbolic link"),
+                ("link/deep/..", "symbolic link"),
+            ] {
+                let text = format!("{form}?dir={dir}");
+                let err = try_open(&text).err().unwrap_or_else(|| panic!("{text}"));
+                assert!(err.contains(reason), "{text}: {err}");
+            }
+        }
+        let refused = |text: String, reason: &str| {
+            let err = try_open(&text).err().unwrap_or_else(|| panic!("{text}"));
+            assert!(err.contains(reason), "{text}: {err}");
+        };
+        let sub = git.join("sub");
+        let git = git.display();
+        for text in [
+            format!("{git}?dir=untracked"),
+            format!("git+file://{git}?dir=untracked"),
+        ] {
+            refused(text, "not tracked by Git");
+        }
+        try_open(&format!("path:{git}?dir=untracked")).unwrap();
+        // `dir` starts at the top of a Git repository.
+        refused(
+            format!("git+file://{}?dir=sub", sub.display()),
+            "not the top directory",
+        );
+        refused(format!("{}?dir=deep", sub.display()), "not at the top");
+        for name in ["ref", "rev", "submodules"] {
+            refused(format!("{git}?{name}=1"), "does not support");
+        }
+    }
+
+    // Only a plain path is searched for first.
+    #[test]
+    fn dir_needs_no_flake_at_the_top_of_a_url() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("git");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/flake.nix"), "{ outputs = _: { }; }").unwrap();
+        commit(&root);
+        for (scheme, found) in [("git+file://", true), ("path:", true), ("", false)] {
+            let text = format!("{scheme}{}?dir=sub", root.display());
+            let flake = crate::flakeref::parse_flake(&text, None).unwrap();
+            assert_eq!(open(&Quiet, false, &flake).is_ok(), found, "{text}");
+        }
     }
 
     fn single_file_tar(prefix: &str, name: &str, body: &[u8], mtime: u64) -> Vec<u8> {

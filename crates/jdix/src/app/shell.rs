@@ -158,7 +158,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     let hook = match enter.hook {
         Hook::Run => true,
         Hook::Skip => false,
-        Hook::Check => super::trust::hook_allowed(&captured)?,
+        Hook::Check => super::trust::hook_allowed(&captured, enter.installable.as_deref())?,
     };
     if enter.data_only && !hook {
         data_only(ctx, &mut captured)?;
@@ -311,7 +311,7 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     }
     let session = ctx.session()?;
     let mut captured = devenv::capture_available(&session, cmd.flake.as_deref())?;
-    let hook = cmd.hook && super::trust::hook_allowed(&captured)?;
+    let hook = cmd.hook && super::trust::hook_allowed(&captured, cmd.flake.as_deref())?;
     if !hook {
         data_only(ctx, &mut captured)?;
     }

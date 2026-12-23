@@ -360,9 +360,9 @@ that the link still exists and still points into the store.
 
 | Form | Support |
 |---|---|
-| `.`, `./sub`, `/abs/path` | Local. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
-| `path:<dir>` | Local, every file. |
-| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. `ref` and `rev` are honored by `flake prefetch` and by lock inputs; an installable or `flake metadata`, which read the worktree, refuses them rather than ignoring them. |
+| `.`, `./sub`, `/abs/path`, each with `[?dir=]` | Local. `dir` starts from the flake that is found without it, which has to be at the top of its Git worktree. Other parameters are refused. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
+| `path:<dir>[?dir=]` | Local, every file. |
+| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. `ref` and `rev` are honored by `flake prefetch` and by lock inputs; an installable or `flake metadata`, which read the worktree, refuses them rather than ignoring them, and so do `lock` and `update`. With `dir`, `<dir>` is the top of the worktree. |
 | `github:<owner>/<repo>[/<ref-or-rev>][?dir=]` | Remote, through the GitHub archive endpoint. The ref may contain slashes, as in the manual's `github:NixOS/nixpkgs/pull/357207/head`. |
 | `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
 | `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. A `narHash` query parameter is the pin. |
@@ -854,6 +854,10 @@ jdix flake update [input...] [--flake <flake-ref>]
 - An absolute `path:` or `git+file:` input is resolved only if the user names it: in the
   top-level local flake, in a flake that this one names by a local path, or with
   `--override-input`. A flake at a relative path belongs to the flake that names it.
+  The path never leaves the source of that flake, also not through a link, and its lock
+  entry is made from the declaration, not from an older entry. If the flakes above name
+  the path for another place than the entry does, the input is resolved again. Nix 2.36.0
+  can keep the entry of a dependency's lock there.
   One that a downloaded flake or its `flake.lock` names is refused
   before the path is opened. Nix 2.36.0 accepts it. An entry that the current lock of the
   user's own flake already has is kept until that input or one above it is updated:

@@ -214,12 +214,22 @@ fn an_unsupported_reference_names_its_input_and_flake() {
             assert!(named, "{input}: {err}");
         });
     }
-    // A relative path without a lock entry is not looked up either.
-    for path in ["./sub", "../../sub", "~/sub"] {
+    // A relative path has to be one in the source of the flake.
+    for (path, reason) in [
+        ("./sub", "'sub' does not exist in its source"),
+        (
+            "../../sub",
+            "the relative path '../../sub' leaves the source",
+        ),
+        ("~/sub", "a relative path with"),
+    ] {
         let input = format!(r#"{{ type = "path"; path = "{path}"; }}"#);
         everywhere(&input, |err, x, _| {
+            let named = err.contains(&format!("input '{x}': ")) || err.contains("input 'x': ");
+            // Here the root has no source to look in.
+            let unread = "in the source of the flake that names it, which cannot be read";
             assert!(
-                err.contains(&format!("input '{x}': relative path")),
+                named && (err.contains(reason) || err.contains(unread)),
                 "{err}"
             );
         });

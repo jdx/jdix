@@ -454,12 +454,37 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
     Ok(())
 }
 
-/// The directory of a local flake, for its `flake.nix` and `flake.lock`.
-fn local_dir(text: Option<&str>) -> Result<PathBuf> {
-    match flakeref::parse_flake(text.unwrap_or("."), home().as_deref())? {
-        flakeref::FlakeRef::Local { path, .. } => Ok(path
-            .canonicalize()
-            .map_err(|err| Error::msg(format!("cannot open flake '{}': {err}", path.display())))?),
+/// The directory of a local flake, for its `flake.nix` and `flake.lock`, and
+/// the reference to open it with.
+fn local_dir(text: Option<&str>) -> Result<(PathBuf, flakeref::FlakeRef)> {
+    let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
+    if let Some(selected) = source::selected_dir(&flake)? {
+        // Open what was selected, also if a link in the reference changes.
+        let mut flake = flake;
+        if let flakeref::FlakeRef::Local { path, git, params } = &mut flake {
+            let dir = selected.dir.strip_prefix(&selected.root);
+            let dir = dir.unwrap_or(&selected.dir).display().to_string();
+            params.insert("dir".into(), source::encode_dir(&dir));
+            *path = selected.root;
+            *git = Some(selected.git);
+        }
+        return Ok((selected.dir, flake));
+    }
+    match flake {
+        flakeref::FlakeRef::Local { path, .. } => {
+            let dir = path.canonicalize().map_err(|err| {
+                Error::msg(format!(
+                    "cannot open flake '{}': {err}",
+                    source::shown_path(&path)
+                ))
+            })?;
+            let flake = flakeref::FlakeRef::Local {
+                path: dir.clone(),
+                git: None,
+                params: Default::default(),
+            };
+            Ok((dir, flake))
+        }
         _ => Err(Error::Unsupported(
             "locking a remote flake yet; lock a local checkout".into(),
         )),
@@ -473,20 +498,12 @@ fn relock(
     update: impl FnOnce(jdix_nix_build::FlakeLocker) -> jdix_nix_build::FlakeLocker,
 ) -> Result<()> {
     let session = ctx.session_for_lock()?;
-    let dir = local_dir(text)?;
+    let (dir, reference) = local_dir(text)?;
     // Held until the new lock is in place, so a concurrent lock or update
     // of this flake waits and then starts from this one's result.
     let guard = lock_dir(&dir)?;
     // Opening the source warns about a dirty Git tree, as upstream does.
-    let flake = source::open(
-        &ctx.report(),
-        ctx.config.warn_dirty,
-        &flakeref::FlakeRef::Local {
-            path: dir.clone(),
-            git: None,
-            params: Default::default(),
-        },
-    )?;
+    let flake = source::open(&ctx.report(), ctx.config.warn_dirty, &reference)?;
     let flake_nix = std::fs::read_to_string(dir.join("flake.nix"))
         .map_err(|err| Error::msg(format!("{}: {err}", dir.join("flake.nix").display())))?;
     let lock_path = dir.join("flake.lock");
@@ -588,14 +605,39 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
     // A local directory is a Git checkout or a plain path, as upstream reads it.
     let parsed = flakeref::parse_flake(&cmd.flake, home().as_deref())?;
     let indirect_original = parsed.indirect_original_json();
+    let mut given_dir = None;
     let reference = match &parsed {
         flakeref::FlakeRef::Local { path, git, params } => {
+            // The `dir` of a plain path starts from the flake that is found there.
+            let selected = match git {
+                None => source::selected_dir(&parsed)?,
+                Some(_) => None,
+            };
+            let (path, git) = match &selected {
+                Some(selected) => (&selected.root, &Some(selected.git)),
+                None => (path, git),
+            };
             let path = path.canonicalize().map_err(|err| {
-                Error::msg(format!("cannot open flake '{}': {err}", path.display()))
+                Error::msg(format!(
+                    "cannot open flake '{}': {err}",
+                    source::shown_path(path)
+                ))
             })?;
             let git = git.unwrap_or_else(|| path.join(".git").exists());
             // Selectors such as `ref` and `rev` pass through as written.
-            let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let mut query = Vec::new();
+            for (name, value) in params {
+                if name != "dir" {
+                    query.push(format!("{name}={value}"));
+                    continue;
+                }
+                let decoded = flakeref::percent_decode(value);
+                let normal = source::normal_dir(&decoded);
+                if !normal.is_empty() {
+                    query.push(format!("dir={}", source::encode_dir(&normal)));
+                }
+                given_dir = Some(decoded);
+            }
             let query = if query.is_empty() {
                 String::new()
             } else {
@@ -614,6 +656,12 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
     };
     let mut send = session.sender();
     let mut prefetched = jdix_nix_build::prefetch_flake(&reference, |request| send(request))?;
+    // As in Nix, the output has `dir` as it was given.
+    if let Some(dir) = given_dir.filter(|dir| !dir.is_empty()) {
+        for attrs in [&mut prefetched.original, &mut prefetched.locked] {
+            attrs["dir"] = dir.clone().into();
+        }
+    }
     if let Some(original) = indirect_original {
         prefetched.original = original;
     }
@@ -628,6 +676,39 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `jdix lock` opens the flake after it chose where to write the lock. Both
+    /// have to be the same checkout.
+    #[test]
+    fn a_link_that_changes_does_not_split_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        for path in ["old", "old/s ub", "new", "new/s ub"] {
+            let path = dir.join(path);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        }
+        let link = dir.join("link");
+        let point_to = |name: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(dir.join(name), &link).unwrap();
+        };
+        for (form, query, sub) in [
+            ("path:", "?dir=s%20ub", "s ub"),
+            ("path:", "?dir=x/..", ""),
+            ("", "?dir=x/../s%20ub", "s ub"),
+            ("", "", ""),
+        ] {
+            point_to("old");
+            let text = format!("{form}{}{query}", link.display());
+            let (chosen, reference) = local_dir(Some(&text)).unwrap();
+            point_to("new");
+            let flake = source::open(&jdix_flake::Quiet, false, &reference).unwrap();
+            assert_eq!(flake.root, dir.join("old"), "{text}");
+            assert_eq!(flake.flake_dir, sub, "{text}");
+            assert_eq!(chosen, flake.root.join(sub), "{text}");
+        }
+    }
 
     #[test]
     fn locked_urls() {

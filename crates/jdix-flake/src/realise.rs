@@ -324,7 +324,7 @@ impl Session {
         let mut send = self.sender();
         if !self.overrides.is_empty() {
             let locker = override_locker(flake, &self.overrides)?;
-            let outcome = locker.resolve(|request| send(request))?;
+            let outcome = locker.resolve_with_source(&flake.snapshot, |request| send(request))?;
             for warning in outcome.warnings() {
                 report.warn(warning);
             }

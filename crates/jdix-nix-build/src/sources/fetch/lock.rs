@@ -23,6 +23,7 @@ use origin::{Entry, Origin};
 use own::OwnFlakes;
 use reference::{Attrs, redact_url};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io::{self, Read};
 use std::path::Path;
@@ -60,7 +61,9 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// with Git's protocol version 2 `ls-refs`, then the archive of that commit
 /// is downloaded), `git+https:`/`git+http:` (smart HTTP protocol version 2),
 /// `git+file:` (read with gix; selecting `HEAD` requires a clean worktree),
-/// absolute `path:` and `tarball`/`file` URLs. `file:///dev/null` and
+/// absolute `path:` and `tarball`/`file` URLs. An input at a relative path is read
+/// from the source of the flake that names it and cannot leave that. For one that the
+/// root names, use [Self::resolve_with_source]. `file:///dev/null` and
 /// `file:/dev/null` lock as an empty file that is never opened. Registry references such as
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
 /// A reused lock entry is never fetched, whatever its type, with two exceptions.
@@ -250,20 +253,15 @@ impl FlakeLocker {
     }
 
     /// As [Self::resolve], with the source that the root's `flake.nix` comes
-    /// from. An update can then read the user's flakes at relative paths in it,
-    /// to see which local paths they name and which inputs they override. The
-    /// result is otherwise the same.
-    /// The source of a [Self::downloaded_root] is not used, nor is one whose
-    /// `flake.nix` is not the text given to [Self::new].
+    /// from. Inputs at relative paths are then locked from it, and an update can
+    /// read the user's flakes there, to see which local paths they name and which
+    /// inputs they override. A source whose `flake.nix` is not the text given to
+    /// [Self::new] is not used.
     pub fn resolve_with_source<R: Read>(
         &self,
         source: &crate::LocalFlake,
         send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<LockOutcome, BuildError> {
-        // Only an update of single inputs reads it.
-        if self.downloaded_root || !matches!(self.update, Update::Inputs(_)) {
-            return self.resolve(send);
-        }
         self.resolve_in(Some((source.source()?, source.flake_dir())), send)
     }
 
@@ -273,10 +271,16 @@ impl FlakeLocker {
         source: Option<&'a (LargeSource<'a>, &str)>,
         send: S,
     ) -> Result<(Resolver<'a, S>, Option<Graph>), BuildError> {
-        let own = match source {
-            Some((source, dir)) => OwnFlakes::of_root(source, dir, &self.flake_nix),
-            None => OwnFlakes::default(),
+        let root =
+            source.and_then(|(source, dir)| own::Place::of_root(source, dir, &self.flake_nix));
+        // Only an update of single inputs asks what the user's flakes name.
+        let own = match &root {
+            Some(root) if !self.downloaded_root && matches!(self.update, Update::Inputs(_)) => {
+                OwnFlakes::of_root(root, &self.flake_nix)
+            }
+            _ => OwnFlakes::default(),
         };
+        let root_dir = root.as_ref().map(|root| root.dir.clone());
         let old = self.lock.as_deref().map(Graph::parse).transpose()?;
         let mut resolver = Resolver {
             send,
@@ -290,6 +294,7 @@ impl FlakeLocker {
                 ..Entry::default()
             }],
             own,
+            root,
             open: Vec::new(),
             warnings: Vec::new(),
             flake_nix: &self.flake_nix,
@@ -327,9 +332,9 @@ impl FlakeLocker {
             }
             _ => None,
         };
-        let declarations = declare::inputs(&self.flake_nix)?;
+        let declarations = declare::inputs(&self.flake_nix, &root_dir.unwrap_or_default())?;
         let wants = resolver.declared(ROOT, &[], declarations);
-        resolver.compute(ROOT, wants, &[], root_old.as_slice(), true)?;
+        resolver.compute(ROOT, wants, &[], root_old.as_slice(), true, None)?;
         Ok((resolver, old))
     }
 
@@ -611,10 +616,35 @@ enum Want {
 }
 
 /// A resolved source and the files of it the resolver reads.
-struct Fetched {
+struct Fetched<'a> {
+    // Kept only for a flake that names relative paths.
+    place: RefCell<Option<own::Place<'a>>>,
     locked: Attrs,
     flake_nix: Option<String>,
     flake_lock: Option<String>,
+}
+
+impl<'a> Fetched<'a> {
+    fn set_place(&self, source: Source, flake: bool) {
+        if flake {
+            self.place.replace(own::Place::of_input(source));
+        }
+    }
+
+    // Where the relative paths of the flake start, if it names any. Otherwise drop its
+    // source.
+    fn place_for(&self, declarations: &BTreeMap<String, Declaration>) -> Option<own::Place<'a>> {
+        if !declarations.values().any(Declaration::names_relative) {
+            self.place.take();
+        }
+        self.place.borrow().clone()
+    }
+}
+
+fn fetched_dir(fetched: &Fetched<'_>) -> String {
+    let dir = optional(&fetched.locked, "dir").unwrap_or_default();
+    // The evaluator refuses every other spelling.
+    flake_directory(dir).unwrap_or_else(|| dir.to_owned())
 }
 
 // Overrides by the input path that each is for.
@@ -642,6 +672,8 @@ struct Resolver<'a, S> {
     entries: Vec<Entry>,
     // What flakes of the user name. See [Resolver::read_own_flake].
     own: OwnFlakes<'a>,
+    // Where the files of the root are.
+    root: Option<own::Place<'a>>,
     // The flakes from the root to the one whose inputs are being filled, by the
     // length of their input paths.
     open: Vec<OpenFlake<'a>>,
@@ -650,7 +682,7 @@ struct Resolver<'a, S> {
     flake_nix: &'a str,
     // The length of what [Resolver::reuse] put before the `parent` of nodes.
     parent_bytes: usize,
-    fetched: HashMap<String, Rc<Fetched>>,
+    fetched: HashMap<String, Rc<Fetched<'a>>>,
     remaining: TarballLimits,
 }
 
@@ -707,7 +739,7 @@ where
     /// Fill the inputs of node `id` at `prefix`. `old` lists the matching
     /// nodes of old locks, the first match wins. `real` tells whether
     /// `wants` came from the flake's own declarations rather than from an
-    /// old lock.
+    /// old lock. `place` is where the files of a flake that was just read are.
     fn compute(
         &mut self,
         id: usize,
@@ -715,6 +747,7 @@ where
         prefix: &[String],
         old: &[(usize, usize)],
         real: bool,
+        place: Option<own::Place<'a>>,
     ) -> Result<(), BuildError> {
         if prefix.len() >= MAX_INPUT_DEPTH {
             return Err(BuildError::Invalid(format!(
@@ -727,7 +760,7 @@ where
             node: id,
             real,
             overrides: None,
-            place: None,
+            place: place.map(Some),
         });
         for (name, want) in wants {
             let path = [prefix, std::slice::from_ref(&name)].concat();
@@ -799,6 +832,9 @@ where
                 // downloaded lock says about it.
                 && (origin.downloaded || self.refused_path(lock, old).is_none())
             {
+                if self.changes_live(path, old, &origin) {
+                    return self.relative(path, original, origin, flake, previous, true);
+                }
                 return self.reuse(path, lock, node, origin, parent_real);
             }
         }
@@ -817,6 +853,9 @@ where
                 None => self.refuse_local(path, &original, flake),
             });
         }
+        if own::is_relative(&original) {
+            return self.relative(path, original, origin, flake, previous, false);
+        }
         if let Some(node) = self.kept_name(path, &original, flake) {
             self.warnings.push(format!(
                 "input '{}' keeps its locked revision, because jdix does not look up '{}' in a \
@@ -830,8 +869,8 @@ where
         // Nix locks a Git input with the contents that its own flake asks for.
         if fetched.locked.get("type").and_then(Value::as_str) == Some("git")
             && let Some(flake_nix) = &fetched.flake_nix
-            && let Some(option) =
-                declare::self_request(flake_nix).map_err(|err| in_input(path, err))?
+            && let Some(option) = declare::self_request(flake_nix, &fetched_dir(&fetched))
+                .map_err(|err| in_input(path, err))?
         {
             return Err(BuildError::Unsupported(format!(
                 "input '{}': its flake sets inputs.self.{option} = true",
@@ -847,13 +886,15 @@ where
         let id = self.create(node, origin)?;
         if flake {
             let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
-            let declarations = declare::inputs(flake_nix).map_err(|err| in_input(path, err))?;
-            let old = self.own_lock(id, path, &fetched)?;
+            let declarations = declare::inputs(flake_nix, &fetched_dir(&fetched))
+                .map_err(|err| in_input(path, err))?;
+            let old = self.own_lock(id, path, fetched.flake_lock.as_deref())?;
             if !declarations.is_empty() {
                 self.keep_overrides(path)?;
             }
+            let place = fetched.place_for(&declarations);
             let wants = self.declared(id, path, declarations);
-            self.compute(id, wants, path, old.as_slice(), true)?;
+            self.compute(id, wants, path, old.as_slice(), true, place)?;
         }
         Ok(id)
     }
@@ -879,20 +920,21 @@ where
     }
 
     // Whether an old entry with the same reference is for the same place. A relative
-    // path starts at the flake that names it. An entry of a lock from an older jdix
-    // can have a `parent` that starts further down, and Nix 2.36.0 keeps an entry of a
+    // path starts at the flake that names it. If there is no source to resolve the
+    // input again, keep what may be the same: an entry of a lock from an older jdix can
+    // have a `parent` that starts further down, and Nix 2.36.0 keeps an entry of a
     // dependency's lock if its `parent` is the same as it is there.
     fn same_place(&self, lock: usize, old: &Node, origin: &Origin) -> bool {
-        if !origin.declared || !own::is_relative(old) {
+        if !origin.declared || !own::is_relative(&old.original) {
             return true;
         }
         let (Some(flake), prefix) = (&origin.flake, &self.olds[lock].prefix) else {
             return false;
         };
         own::parent(old).is_none_or(|parent| {
-            *flake == parent
-                || *flake == [prefix.as_slice(), &parent].concat()
-                || prefix.is_empty() && flake.ends_with(&parent)
+            *flake == [prefix.as_slice(), &parent].concat()
+                || self.root.is_none()
+                    && (*flake == parent || prefix.is_empty() && flake.ends_with(&parent))
         })
     }
 
@@ -941,7 +983,10 @@ where
         }
         let recorded = self.recorded_parent(lock, old);
         let parent = match &recorded {
-            Some(_) if origin.declared && own::is_relative(old) => Some(flake.clone()),
+            // The declarations say it for sure.
+            _ if origin.declared && own::is_relative(&old.locked) => Some(flake.clone()),
+            // Older versions of Nix wrote none. Nix 2.36.0 adds the flake above.
+            None if own::is_relative(&old.locked) => Some(path[..path.len() - 1].to_vec()),
             _ => recorded.clone(),
         };
         // A node shared by several paths stays shared unless an update or
@@ -968,11 +1013,23 @@ where
         self.read_own_flake(id, path, lock, node)?;
         let mut wants = BTreeMap::new();
         let mut stale = false;
+        let updates_below = self.updates_below(path);
         for (name, edge) in &old.inputs {
             let child_path = [path, std::slice::from_ref(name)].concat();
             let want = match edge {
                 Edge::Node(child) => {
                     let child = &self.olds[lock].graph.nodes[*child];
+                    // As for a follows edge below. An update further down finds out itself
+                    // which flake names the path.
+                    let outside = own::is_relative(&child.locked)
+                        && self
+                            .recorded_parent(lock, child)
+                            .is_some_and(|parent| !parent.starts_with(path));
+                    let declared = self
+                        .overrides
+                        .get(&child_path)
+                        .is_some_and(|rule| rule.reference.is_some());
+                    stale |= parent_real && outside && !declared && !updates_below;
                     Want::Input {
                         original: child.original.clone(),
                         unread_options: false,
@@ -1006,17 +1063,143 @@ where
                     let flake = self.olds[lock].prefix.clone();
                     return Err(self.refuse_entry(path, &old.locked, lock, &flake));
                 }
+                // Only a registry name can stand for another place.
+                let named = optional(&old.original, "type") == Some("indirect");
+                if !named && !locked_as_named(&old) {
+                    let input = path.join("/");
+                    return Err(BuildError::Invalid(format!(
+                        "input '{input}': flake.lock has the local path '{}', which its reference \
+                         '{}' does not name; update '{input}' to correct that, or pass \
+                         --override-input {input} REFERENCE to use a local path",
+                        reference::to_url(&old.locked),
+                        reference::to_url(&old.original)
+                    )));
+                }
             }
             // Inputs the old lock lacks come from the input's own lock.
+            if own::is_relative(&old.original) {
+                let previous = Some((lock, node));
+                let id = self.relative(path, old.original, origin, old.flake, previous, true)?;
+                if shared {
+                    self.copied.insert((lock, node), id);
+                }
+                return Ok(id);
+            }
             let fetched = self.fetch_locked(path, &old.locked, old.flake)?;
             let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
-            let declarations = declare::inputs(flake_nix).map_err(|err| in_input(path, err))?;
+            let declarations = declare::inputs(flake_nix, &fetched_dir(&fetched))
+                .map_err(|err| in_input(path, err))?;
             let mut olds = vec![(lock, node)];
-            olds.extend(self.own_lock(id, path, &fetched)?);
+            olds.extend(self.own_lock(id, path, fetched.flake_lock.as_deref())?);
+            let place = fetched.place_for(&declarations);
             let wants = self.declared(id, path, declarations);
-            self.compute(id, wants, path, &olds, true)?;
+            self.compute(id, wants, path, &olds, true, place)?;
         } else {
-            self.compute(id, wants, path, &[(lock, node)], false)?;
+            self.compute(id, wants, path, &[(lock, node)], false, None)?;
+        }
+        Ok(id)
+    }
+
+    // Whether the kept entry at `path` is a flake in the root's own source that has an
+    // updated input. It can have changed since it was locked, so read its inputs again.
+    fn changes_live(&self, path: &[String], old: &Node, origin: &Origin) -> bool {
+        let Some(mut above) = origin.flake.as_ref().map(Vec::len) else {
+            return false;
+        };
+        if !origin.declared
+            || !old.flake
+            || self.root.is_none()
+            || !self.updates_below(path)
+            || !own::is_relative(&old.original)
+        {
+            return false;
+        }
+        // The flake that names a relative path is always closer to the root.
+        while above > 0 {
+            let id = self.open[above].node;
+            if !own::is_relative(&self.graph.nodes[id].locked) {
+                return false;
+            }
+            match &self.entries[id].origin.flake {
+                Some(flake) if flake.len() < above => above = flake.len(),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    // The length of the input path of the nearest flake above `path` that has a source
+    // of its own.
+    fn own_source(&self, path: &[String]) -> usize {
+        (0..path.len())
+            .rev()
+            .find(|&len| !own::is_relative(&self.graph.nodes[self.open[len].node].locked))
+            .unwrap_or(0)
+    }
+
+    // Lock an input at a relative path, which is part of the source of the flake that
+    // names it. Nothing outside that source is read, also not through a link. The entry
+    // is made from the reference alone, never from the `locked` of an old one. With
+    // `keep`, its inputs stay as the entry `previous` has them.
+    fn relative(
+        &mut self,
+        path: &[String],
+        original: Attrs,
+        mut origin: Origin,
+        flake: bool,
+        previous: Option<(usize, usize)>,
+        keep: bool,
+    ) -> Result<usize, BuildError> {
+        let label = path.join("/");
+        // An old lock can have a reference that no declaration could.
+        declare::check_relative(&label, &original)?;
+        let relative = text(&original, "path", &label)?;
+        let above = match &origin.flake {
+            Some(flake) if origin.declared => Some(flake.len()),
+            flake => {
+                let recorded = flake.clone().unwrap_or_default();
+                self.naming_flake(path, &recorded, &original)?
+            }
+        };
+        let base = above.map(|len| self.place(&path[..len])).transpose()?;
+        let (Some(above), Some(base)) = (above, base.flatten()) else {
+            return Err(BuildError::Unsupported(format!(
+                "input '{label}': the relative path '{relative}' is in the source of the flake \
+                 that names it, which cannot be read here"
+            )));
+        };
+        let place = base.join(relative).ok_or_else(|| {
+            BuildError::Invalid(format!(
+                "input '{label}': the relative path '{relative}' leaves the source of the flake \
+                 that names it"
+            ))
+        })?;
+        if !flake {
+            place.check_link(&label)?;
+        }
+        let files = flake.then(|| place.read(&label)).transpose()?;
+        let parent = self.parent(&path[..above])?;
+        origin.flake = Some(path[..above].to_vec());
+        origin.downloaded |= self.entries[self.open[above].node].downloaded;
+        let node = Node {
+            locked: original.clone(),
+            original,
+            flake,
+            extra: [("parent".to_owned(), parent)].into_iter().collect(),
+            ..Node::default()
+        };
+        let id = self.create(node, origin)?;
+        if let Some(files) = files {
+            let flake_nix = files.flake_nix.unwrap_or_default();
+            let declarations =
+                declare::inputs(&flake_nix, &place.dir).map_err(|err| in_input(path, err))?;
+            let mut olds: Vec<_> = previous.filter(|_| keep).into_iter().collect();
+            olds.extend(self.own_lock(id, path, files.flake_lock.as_deref())?);
+            if !declarations.is_empty() {
+                self.keep_overrides(path)?;
+            }
+            let wants = self.declared(id, path, declarations);
+            self.compute(id, wants, path, &olds, true, Some(place))?;
         }
         Ok(id)
     }
@@ -1025,7 +1208,7 @@ where
     // `path` of the flake `id`. The lock does not say, so it is the user only if the
     // text of one of their flakes has it or if nothing above it was downloaded.
     fn recorded_origin(&self, id: usize, path: &[String], lock: usize, node: &Node) -> Origin {
-        let recorded = own::is_relative(node)
+        let recorded = own::is_relative(&node.locked)
             .then(|| self.recorded_parent(lock, node))
             .flatten();
         if let Some(flake) = self.own.names(path, &node.original, recorded.as_deref()) {
@@ -1217,7 +1400,7 @@ where
     // parent or above that. `None` if this locker has no access to them.
     fn place(&mut self, path: &[String]) -> Result<Option<own::Place<'a>>, BuildError> {
         if path.is_empty() {
-            return Ok(self.own.place(path));
+            return Ok(self.root.clone());
         }
         if let Some(place) = &self.open[path.len()].place {
             return Ok(place.clone());
@@ -1230,18 +1413,27 @@ where
     fn find_place(&mut self, path: &[String]) -> Result<Option<own::Place<'a>>, BuildError> {
         let id = self.open[path.len()].node;
         let node = &self.graph.nodes[id];
-        if own::is_relative(node) {
+        if own::is_relative(&node.locked) {
             let Some((parent, relative)) = own::relative_place(node) else {
                 return Ok(None);
             };
+            let original = node.original.clone();
             let above = if self.entries[id].origin.declared {
                 parent.len()
             } else {
-                let Some(above) = self.naming_flake(path, &parent)? else {
+                let Some(above) = self.naming_flake(path, &parent, &original)? else {
                     return Ok(None);
                 };
                 above
             };
+            if above != parent.len() {
+                let parent = self.parent(&path[..above])?;
+                self.graph.nodes[id].extra.insert("parent".into(), parent);
+                self.entries[id].origin.flake = Some(path[..above].to_vec());
+            }
+            let downloaded = self.entries[self.open[above].node].downloaded;
+            self.entries[id].downloaded |= downloaded;
+            self.entries[id].origin.downloaded |= downloaded;
             let place = self.place(&path[..above])?;
             return Ok(place.and_then(|place| place.join(&relative)));
         }
@@ -1252,30 +1444,42 @@ where
         {
             return Ok(None);
         }
-        if let Some(place) = self.own.place(path) {
-            return Ok(Some(place));
+        let place = match self.own.place(path) {
+            Some(place) => Some(place),
+            None => {
+                let source = self.locked_source(&original, &locked, &path.join("/"))?;
+                self.charge(&source.archive);
+                own::Place::of_input(source)
+            }
+        };
+        // A directory is read as it is now. What it says is only for this entry if
+        // it is still what the entry has.
+        if let (Some(place), Some(pinned)) = (&place, optional(&locked, "narHash"))
+            && place.nar_hash().is_some_and(|hash| hash != pinned)
+        {
+            let input = path.join("/");
+            return Err(BuildError::Invalid(format!(
+                "input '{input}': '{}' is not what flake.lock has for it (NAR hash mismatch), so \
+                 the inputs below it cannot be locked; update '{input}' itself",
+                reference::to_url(&original)
+            )));
         }
-        let source = self.locked_source(&original, &locked, &path.join("/"))?;
-        self.charge(&source.archive);
-        Ok(own::Place::of_input(source))
+        Ok(place)
     }
 
     // The length of the input path of the flake that names the relative path at
     // `path`. The lock records it as `parent`, but a lock from an older jdix can
-    // have a wrong one, which starts at a flake below the root of the lock. Correct
-    // it if the flakes above show what it should be. `None` if one of them cannot be
-    // read here.
+    // have a wrong one, which starts at a flake below the root of the lock. Then the
+    // flakes above show what it should be. `None` if one of them cannot be read here.
     fn naming_flake(
         &mut self,
         path: &[String],
         parent: &[String],
+        original: &Attrs,
     ) -> Result<Option<usize>, BuildError> {
         // The nearest flake above that has a source of its own. Usually it, or one
         // between it and the input, names the path.
-        let nearest = (0..path.len())
-            .rev()
-            .find(|&len| !own::is_relative(&self.graph.nodes[self.open[len].node]))
-            .unwrap_or(0);
+        let nearest = self.own_source(path);
         let recorded = path.starts_with(parent).then_some(parent.len());
         let mut possible = BTreeSet::new();
         for start in (0..=parent.len()).filter(|&len| path.starts_with(&parent[..len])) {
@@ -1291,36 +1495,29 @@ where
         if near.is_some() && possible.range(nearest..).count() == 1 {
             return Ok(near);
         }
+        if let Some(len) = recorded
+            && self.names_relative(path, len, original)? == Some(true)
+        {
+            return Ok(Some(len));
+        }
         let mut named = Vec::new();
-        for len in possible {
-            match self.names_relative(path, len)? {
+        for len in possible.into_iter().filter(|len| Some(*len) != recorded) {
+            match self.names_relative(path, len, original)? {
                 Some(true) => named.push(len),
                 Some(false) => {}
                 None => return Ok(None),
             }
         }
-        let found = match named.as_slice() {
-            _ if recorded.is_some_and(|len| named.contains(&len)) => return Ok(recorded),
-            [found] => *found,
-            [] if near.is_some() => return Ok(near),
-            _ => {
-                return Err(BuildError::Invalid(format!(
-                    "input '{}': flake.lock has the wrong 'parent' for its relative path; \
-                     update '{}' to correct that",
-                    path.join("/"),
-                    path[..nearest.max(1)].join("/")
-                )));
-            }
-        };
-        let id = self.open[path.len()].node;
-        let parent = self.parent(&path[..found])?;
-        self.graph.nodes[id].extra.insert("parent".into(), parent);
-        let downloaded = self.entries[self.open[found].node].downloaded;
-        let entry = &mut self.entries[id];
-        entry.downloaded |= downloaded;
-        entry.origin.downloaded |= downloaded;
-        entry.origin.flake = Some(path[..found].to_vec());
-        Ok(Some(found))
+        match named.as_slice() {
+            [found] => Ok(Some(*found)),
+            [] if near.is_some() => Ok(near),
+            _ => Err(BuildError::Invalid(format!(
+                "input '{}': flake.lock has the wrong 'parent' for its relative path; \
+                 update '{}' to correct that",
+                path.join("/"),
+                path[..nearest.max(1)].join("/")
+            ))),
+        }
     }
 
     // Whether the flake at the first `above` names of `path` declares the relative
@@ -1329,6 +1526,7 @@ where
         &mut self,
         path: &[String],
         above: usize,
+        original: &Attrs,
     ) -> Result<Option<bool>, BuildError> {
         let place = self.place(&path[..above])?;
         let (flake_nix, dir) = if above == 0 {
@@ -1342,8 +1540,7 @@ where
                 None => return Ok(None),
             }
         };
-        let recorded = &self.graph.nodes[self.open[path.len()].node].original;
-        own::names_input(&flake_nix, &dir, &path[above..], recorded)
+        own::names_input(&flake_nix, &dir, &path[above..], original)
             .map(Some)
             .map_err(|err| in_input(&path[..above], err))
     }
@@ -1397,7 +1594,7 @@ where
                         return false;
                     }
                 }
-                unclear && !names.is_empty() && names_local_path(&current.original)
+                unclear && !names.is_empty() && is_local(&current.original)
             })
     }
 
@@ -1416,9 +1613,9 @@ where
         &mut self,
         id: usize,
         path: &[String],
-        fetched: &Fetched,
+        flake_lock: Option<&str>,
     ) -> Result<Option<(usize, usize)>, BuildError> {
-        let Some(text) = &fetched.flake_lock else {
+        let Some(text) = flake_lock else {
             return Ok(None);
         };
         let graph = Graph::parse(text).map_err(|err| in_input(path, err))?;
@@ -1447,7 +1644,7 @@ where
         path: &[String],
         original: &Attrs,
         flake: bool,
-    ) -> Result<Rc<Fetched>, BuildError> {
+    ) -> Result<Rc<Fetched<'a>>, BuildError> {
         let key = fetch_key(original, flake);
         if let Some(fetched) = self.fetched.get(&key) {
             return Ok(fetched.clone());
@@ -1456,6 +1653,7 @@ where
         let limits = self.limits();
         let source = resolve_source(&mut self.send, original, limits, &label)?;
         let fetched = self.finish(&source, flake, &label)?;
+        fetched.set_place(source, flake);
         self.fetched.insert(key, fetched.clone());
         Ok(fetched)
     }
@@ -1465,11 +1663,13 @@ where
         path: &[String],
         locked: &Attrs,
         flake: bool,
-    ) -> Result<Rc<Fetched>, BuildError> {
+    ) -> Result<Rc<Fetched<'a>>, BuildError> {
         let label = path.join("/");
         let limits = self.limits();
         let source = fetch_locked_source(&mut self.send, locked, limits, &label)?;
-        self.finish(&source, flake, &label)
+        let fetched = self.finish(&source, flake, &label)?;
+        fetched.set_place(source, flake);
+        Ok(fetched)
     }
 
     fn finish(
@@ -1477,10 +1677,11 @@ where
         source: &Source,
         flake: bool,
         label: &str,
-    ) -> Result<Rc<Fetched>, BuildError> {
+    ) -> Result<Rc<Fetched<'a>>, BuildError> {
         self.charge(&source.archive);
         let files = read_flake(source, flake, label)?;
         Ok(Rc::new(Fetched {
+            place: RefCell::default(),
             locked: source.locked.clone(),
             flake_nix: files.flake_nix,
             flake_lock: files.flake_lock,
@@ -1759,13 +1960,13 @@ fn read_flake(source: &Source, flake: bool, label: &str) -> Result<FlakeFiles, B
         .archive
         .index()
         .map_err(|err| BuildError::Invalid(format!("input '{label}': {err}")))?;
-    let dir = source
-        .locked
-        .get("dir")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let dir = optional(&source.locked, "dir").unwrap_or_default();
     // The evaluator refuses every other spelling.
     let dir = flake_directory(dir).unwrap_or_else(|| dir.to_owned());
+    read_flake_in(&tree, &dir, label)
+}
+
+fn read_flake_in(tree: &LargeSource<'_>, dir: &str, label: &str) -> Result<FlakeFiles, BuildError> {
     let path = |name: &str| {
         if dir.is_empty() {
             name.to_owned()
@@ -2097,7 +2298,7 @@ fn path_source(original: &Attrs, limits: TarballLimits, label: &str) -> Result<S
     let path = text(original, "path", label)?;
     if !path.starts_with('/') {
         return Err(BuildError::Unsupported(format!(
-            "input '{label}': relative path inputs"
+            "input '{label}': the relative path '{path}' has no flake to start from"
         )));
     }
     let root = Path::new(path);
