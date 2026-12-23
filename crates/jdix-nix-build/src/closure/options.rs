@@ -1,7 +1,7 @@
 //! Directory and option types for planning and replaying closures.
 use crate::{
-    BuildError, FetchedSources, FixedOutputNars, LocalFlake, LockedFetches, PublicGoProxy, Request,
-    ShallowGitSources,
+    BuildError, FetchedSources, FixedOutputNars, LocalFlake, LockedFetches, MaxJobs, PublicGoProxy,
+    Request, ShallowGitSources,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use std::borrow::Cow;
@@ -37,6 +37,8 @@ pub struct ClosureOptions<'a> {
     pub(crate) fixed_nars: Option<&'a FixedOutputNars<'a>>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
     pub(crate) without_sandbox: bool,
+    pub(crate) cores: Option<u32>,
+    pub(crate) max_jobs: Option<MaxJobs>,
 }
 
 impl<'a> ClosureOptions<'a> {
@@ -47,7 +49,27 @@ impl<'a> ClosureOptions<'a> {
             fixed_nars: None,
             public_go_proxy: None,
             without_sandbox: false,
+            cores: None,
+            max_jobs: None,
         }
+    }
+
+    /// Set `NIX_BUILD_CORES` for builders (`0` = every available CPU, as in
+    /// Nix). Excluded from build identity. By default, the builds that run
+    /// at once share the available CPUs.
+    #[must_use]
+    pub const fn with_cores(mut self, cores: u32) -> Self {
+        self.cores = Some(cores);
+        self
+    }
+
+    /// Build at most this many derivations at the same time. Excluded from
+    /// build identity. See [crate::BuildGraph::with_max_jobs] for the
+    /// default. Builds without a sandbox always run one at a time.
+    #[must_use]
+    pub const fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
+        self.max_jobs = Some(max_jobs);
+        self
     }
 
     /// Plan builds to run on the host without a sandbox, skipping sandbox
@@ -121,6 +143,7 @@ pub struct PlanOptions<'a> {
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
     pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
     pub(crate) cores: Option<u32>,
+    pub(crate) max_jobs: Option<MaxJobs>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -135,16 +158,27 @@ impl<'a> PlanOptions<'a> {
             public_go_proxy: None,
             shallow_git: None,
             cores: None,
+            max_jobs: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
     }
 
     /// Set `NIX_BUILD_CORES` for builders (`0` = every available CPU, as in
-    /// Nix). Excluded from build identity.
+    /// Nix). Excluded from build identity. By default, the builds that run
+    /// at once share the available CPUs.
     #[must_use]
     pub const fn with_cores(mut self, cores: u32) -> Self {
         self.cores = Some(cores);
+        self
+    }
+
+    /// Build at most this many derivations at the same time. Excluded from
+    /// build identity. See [crate::BuildGraph::with_max_jobs] for the
+    /// default. Builds without a sandbox always run one at a time.
+    #[must_use]
+    pub const fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
+        self.max_jobs = Some(max_jobs);
         self
     }
 

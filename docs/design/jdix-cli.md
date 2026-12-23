@@ -154,9 +154,9 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | Verb | Does | Shim equivalent |
 |---|---|---|
 | `jdix dev [ref] [-- cmd...]`, alias `develop` | Interactive dev shell on the live checkout with `$SHELL`, or `--bash` for stdenv's phase functions. Runs the `shellHook` once a `hook` grant covers it. With `-- cmd`, runs the command in that environment. | `develop` |
-| `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`. | `shell -c`, `develop -c` |
+| `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`, and without an approved hook leaves out code-bearing variables that have no `env:<VAR>` grant. | `shell -c`, `develop -c` |
 | `jdix run [ref] [-- args...]` | Runs a flake app, or a package's `mainProgram`. | `run` |
-| `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`. | `print-dev-env` |
+| `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`, and leaves out code-bearing variables as `jdix x` does, in every format. | `print-dev-env` |
 | `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). | `build --print-out-paths --no-link` |
 | `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
 | `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |
@@ -259,7 +259,7 @@ not in this table are refused with upstream's usage error,
 | `--no-warn-dirty` | Suppresses the dirty Git tree warning. |
 | `--override-input <input> <ref>` | Replaces a locked input for this command. The lock file is not written, except by `flake lock`. |
 | `--keep-going`, `-k` | Continue with other installables after a failed build. In `develop`, `-k <name>` is `--keep <name>`. |
-| `-j`, `--max-jobs <n>`, `--cores <n>` | Parallelism limits. `--max-jobs 0` is refused, also through `--option`, since there are no remote builders; otherwise the value is a number or `auto`. `--cores` must be a number, and a value other than 1 warns that builders still see `NIX_BUILD_CORES=1` (jdx/jdix#534). Value options also accept `--name=value`. |
+| `-j`, `--max-jobs <n>`, `--cores <n>` | How many derivations build at once, and `NIX_BUILD_CORES` for each. `--max-jobs` is a number or `auto`, one build per CPU. `--max-jobs 0` is refused, also through `--option`, since there are no remote builders. `--cores` is a number, and `0` means every CPU. Without them, see [parallelism](#parallelism). Value options also accept `--name=value`. |
 | `-h`, `--help` | Prints jdix's own help to stdout, exit 0. The text is jdix's, not upstream's. |
 | `--version` | See [`--version`](#--version). |
 
@@ -520,8 +520,14 @@ contract in phase 1.
      command restores the caller's `extglob` setting before any definition runs. A
      function is written `name ()` followed by its body, or `function name ()` for a name
      Bash reserves (such as `then`); a name Bash could not define is refused;
-  7. `eval "${shellHook:-}"`, only when a hook is to run. Without one, `shellHook` stays
-     unset and the script ends with the functions, so nothing runs after they exist.
+  7. `eval "${shellHook:-}"`. The scripts of `jdix env`, `jdix x` and `jdix dev` have this
+     line only when a hook is to run. Without one, `shellHook` stays unset, and the group in
+     step 6 keeps the functions from being exported: it turns `set -a` off and removes the
+     caller's functions of the same names first, and turns `set -a` back on last if it was
+     on, without calling any function. A function named `builtin` is left out.
+     If the caller has a `builtin` function of their own and `set -a` on, only POSIX mode can
+     do that safely. Leaving it turns `inherit_errexit` on, and in a script turns
+     `expand_aliases` off.
 - Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
   `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
 - Every occurrence of the shell's own output path in a value or function body is replaced
@@ -973,13 +979,38 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
 | `accept-flake-config` | The nixConfig trust decision. |
 | `experimental-features`, `extra-experimental-features` | Ignored. |
-| `max-jobs`, `cores` | Parallelism. |
+| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does. A flake's package that only a local build can provide is refused, even if an earlier run built it. Anything that needs no build still works, such as a download from a cache or by pinned hash, a store path named directly, or a development environment that jdix kept. |
 | `warn-dirty` | `false` suppresses the dirty warning. |
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
 | `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `jdix-flake` uses the first host entry whose host equals the request URL's host exactly, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. The token goes to its configured host and port even when the lockfile chose the URL, so a locked plain `https` file or tarball on that host gets it too. The same holds for a URL that evaluated code chose, as with `builtins.fetchTarball`, so an untrusted flake can make requests to that host with the token. Hosts on a private network are not blocked. Path scopes are not implemented yet, and an entry whose scope has a path is ignored. Once they are, the entry whose path is the longest whole-segment prefix of the request's repository path is to win. Never sent to another host or port, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
 | `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
+
+#### Parallelism
+
+`max-jobs` limits how many derivations build at once, and `cores` is what each builder
+gets as `NIX_BUILD_CORES`. A derivation starts once everything it depends on is built.
+Fixed-output downloads are not builds: they run one at a time, and beside the builds when
+several of those can run at once. With one job, or a single build, everything runs in
+graph order. After a failure no other build starts, and those already running finish.
+
+Upstream defaults to `max-jobs = 1` and `cores = 0`, one build with every CPU. jdix
+shares the same CPUs between several builds. Without either setting, jobs times cores is
+never more than the CPUs. A setting is always used as it is, so either one can ask for
+more than that:
+
+| Set | Jobs | Cores |
+|---|---|---|
+| Neither | Half the CPUs, at least 1 and at most 8 | CPUs / jobs |
+| `max-jobs` | As set | CPUs / jobs, at least 1 |
+| `cores` | CPUs / cores, at least 1 and at most 8 | As set |
+| Both | As set | As set |
+
+There are never more jobs than derivations to build, so a lone build gets every CPU
+unless `cores` is set. The limit of 8 bounds memory and disk use on large hosts. Neither
+setting is part of a derivation, a recipe ID or a receipt, so changing one never causes a
+rebuild. Builds without a sandbox always run one at a time.
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
 `-v` and above, so a shared `nix.conf` does not spam every command.

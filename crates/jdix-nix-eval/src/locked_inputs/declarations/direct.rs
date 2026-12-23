@@ -369,7 +369,12 @@ fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
 // 2.36 knows, in lower case only. It also decodes escapes such as `.tar%2Egz`,
 // but no supported original has an escaped extension.
 pub(super) fn names_archive(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    // A host such as `example.zip` is not part of the path either.
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => url,
+    };
     [
         ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
     ]
@@ -414,6 +419,26 @@ mod tests {
                 let url = format!("https://example.org/{name}{suffix}");
                 assert!(!names_archive(&url), "{url}");
             }
+        }
+        // Official Nix 2.36.1 locks these as `file` if they are not flakes.
+        for url in [
+            "http://example.zip",
+            "https://example.zip",
+            "http://example.zip?y=1",
+            "http://example.zip/",
+            "http://example.zip/x",
+            "http://example.org/x?y=.zip",
+            "http://example.org/x.TAR.GZ",
+        ] {
+            assert!(!names_archive(url), "{url}");
+        }
+        // And these as `tarball`. A `file` URL has an empty host.
+        for url in [
+            "http://example.org/x.tar.gz?y=1",
+            "http://example.zip/x.tar.gz",
+            "file:///x.zip",
+        ] {
+            assert!(names_archive(url), "{url}");
         }
     }
 }

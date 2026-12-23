@@ -741,6 +741,110 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
+/// A mirrors list whose bases end before their hosts do, so that a recipe with
+/// many files is over the limit on the URLs that it may make.
+#[test]
+fn a_recipe_with_too_many_mirror_urls_leaves_the_choice_to_a_sibling() {
+    let list = format!(
+        "declare -a _mirror_demo=({})\n",
+        ["https:"; 1_000].join(" ")
+    );
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    cache.add(MIRRORS, Node::File(list.into_bytes(), false), &[]);
+    let over_limit = |closure: &mut FlakeClosure, drv: &str| {
+        let json = &mut closure.derivations.get_mut(drv).unwrap().json;
+        json["inputs"]["srcs"] = json!([base(MIRRORS)]);
+        json["structuredAttrs"]["urls"] = json!(vec!["mirror://demo/src.txt"; 1_000]);
+        json["structuredAttrs"]["mirrorsListFile"] = json!(MIRRORS);
+    };
+    let execute = |plan: ClosurePlan, dirs: &Dirs, upstream: &Upstream| {
+        plan.execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+    };
+
+    // The sibling is chosen in either order. Nothing else is requested, and its
+    // download is checked against the pinned hash that both share.
+    for (over, usable, url) in [(SRC_DRV, SRC2_DRV, SRC2_URL), (SRC2_DRV, SRC_DRV, SRC_URL)] {
+        let mut closure = with_second_source();
+        over_limit(&mut closure, over);
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        assert_eq!(plan.fetches(), [usable]);
+        // The list is only read if the recipe that needs it comes first.
+        let objects: Vec<_> = plan
+            .objects()
+            .filter(|object| object.store_path == MIRRORS)
+            .cloned()
+            .collect();
+        assert_eq!(objects.len(), usize::from(over == SRC_DRV));
+        let bindings = objects.iter().map(|_| {
+            let input = jdix_nix_build::Input::Source(base(MIRRORS).into());
+            (input, MIRRORS.to_owned())
+        });
+        // BuildGraph makes the same choice, with the list bound or not.
+        let inputs = StoreInputs {
+            bindings: bindings.collect(),
+            objects,
+            sandbox_paths: Default::default(),
+            cores: None,
+        };
+        let document = json!({
+            "version": 4,
+            "derivations": {
+                base(SRC_DRV): closure.derivations[SRC_DRV].json,
+                base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+            },
+        });
+        let graph = BuildGraph::from_json(
+            &serde_json::to_vec(&document).unwrap(),
+            base(over),
+            &dirs.builds,
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(graph.order().collect::<Vec<_>>(), [base(usable)]);
+        let upstream = Upstream::new(url, b"tampered source\n");
+        let error = execute(plan, &dirs, &upstream).unwrap();
+        assert!(
+            matches!(&error, BuildError::Fixed { drv, .. } if drv == base(usable)),
+            "{error}"
+        );
+        assert_eq!(upstream.requested(), [url]);
+    }
+
+    // A sibling that pins another hash cannot claim the same output.
+    let mut closure = with_second_source();
+    over_limit(&mut closure, SRC_DRV);
+    let second = &mut closure.derivations.get_mut(SRC2_DRV).unwrap().json;
+    let other = json!(format!(
+        "sha256-{}",
+        BASE64_STANDARD.encode(Sha256::digest(b"other\n"))
+    ));
+    second["outputs"]["out"]["hash"] = other.clone();
+    second["structuredAttrs"]["outputHash"] = other;
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(matches!(&error, BuildError::Invalid(_)), "{error}");
+
+    // With no usable sibling, planning fails with the reason of the first.
+    let mut closure = with_second_source();
+    over_limit(&mut closure, SRC_DRV);
+    over_limit(&mut closure, SRC2_DRV);
+    let dirs = Dirs::new();
+    let error = dirs.plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m)
+            if m.contains(base(SRC_DRV)) && m.contains("too many mirror:// URLs")),
+        "{error}"
+    );
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
 #[test]
 fn a_nuget_package_is_fetched_without_its_signature() {
     // Only the script with nixpkgs' own `zip` call is known.

@@ -198,6 +198,7 @@ pub(super) fn nar_with_submodules<E>(
         entries: 0,
         limits,
         apply_gitattributes,
+        attribute_steps: attributes::Steps::default(),
         map_io,
         resolve,
     };
@@ -227,6 +228,8 @@ struct Writer<M, R> {
     entries: usize,
     limits: Limits,
     apply_gitattributes: bool,
+    /// Submodules have attributes of their own, but share this.
+    attribute_steps: attributes::Steps,
     map_io: M,
     resolve: R,
 }
@@ -239,7 +242,9 @@ where
     fn string(&mut self, bytes: &[u8]) -> Result<(), E> {
         let padded = bytes.len().next_multiple_of(8);
         if self.out.len() + 8 + padded > self.limits.bytes {
-            return Err((self.map_io)(invalid("source archive exceeds size limit")));
+            return Err((self.map_io)(super::too_large(
+                "source archive exceeds size limit",
+            )));
         }
         self.out
             .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -265,7 +270,9 @@ where
     fn charge(&mut self, nodes: usize) -> Result<(), E> {
         self.entries += nodes;
         if self.entries > self.limits.entries {
-            return Err((self.map_io)(invalid("source archive exceeds entry limit")));
+            return Err((self.map_io)(super::too_large(
+                "source archive exceeds entry limit",
+            )));
         }
         Ok(())
     }
@@ -283,7 +290,9 @@ where
             Node::Regular(id, executable) => {
                 let contents = self.object(repo.objects, id, Kind::Blob)?;
                 let converted = if self.apply_gitattributes {
-                    let mode = attrs.checkout_eol(path);
+                    let mode = attrs
+                        .checkout_eol(path, &mut self.attribute_steps)
+                        .map_err(&mut self.map_io)?;
                     let remaining = self.limits.bytes.saturating_sub(self.out.len());
                     attributes::apply_eol(contents, mode, remaining).map_err(&mut self.map_io)?
                 } else {
@@ -353,7 +362,9 @@ where
                         children.iter().find(|(name, _)| *name == b".gitattributes")
                     {
                         let blob = self.object(repo.objects, attr_id, Kind::Blob)?;
-                        attrs.push(path.len(), blob).map_err(&mut self.map_io)?;
+                        attrs
+                            .push(path.len(), blob, &mut self.attribute_steps)
+                            .map_err(&mut self.map_io)?;
                         true
                     } else {
                         false
@@ -388,7 +399,7 @@ pub(super) fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Nod
     let mut out = Vec::new();
     while !data.is_empty() {
         if out.len() == max {
-            return Err(invalid("source archive exceeds entry limit"));
+            return Err(super::too_large("source archive exceeds entry limit"));
         }
         let space = data.iter().position(|&b| b == b' ').ok_or_else(bad)?;
         let digits = &data[..space];

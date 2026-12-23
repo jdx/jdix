@@ -356,6 +356,35 @@ impl LocalFlake {
         FetchedSources::substitute_paths(&self.lock, digest, cache, client, fetch)
     }
 
+    /// Like [Self::substitute_paths], but only report a path that cannot be
+    /// had, as described by [FetchedSources::substitute_available]. Call this
+    /// before [Self::fetch_available], and [Self::refuse_local_inputs] before
+    /// both if the flake was downloaded.
+    pub fn substitute_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        client: &jdix_store::Client,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<crate::MissingPaths, BuildError> {
+        let digest = Sha256::digest(&self.lock).into();
+        FetchedSources::substitute_available(&self.lock, digest, cache, client, fetch)
+    }
+
+    /// Like [Self::fetch_with], but only record an input that cannot be had,
+    /// as described by [FetchedSources::fetch_available]. Evaluation fails
+    /// once it needs that input.
+    ///
+    /// Call [Self::refuse_local_inputs] first if the flake was downloaded. This
+    /// cannot tell, and reads a pinned local repository or records another
+    /// local path as unavailable.
+    pub fn fetch_available<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<FetchedSources, BuildError> {
+        FetchedSources::fetch_available(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
+    }
+
     /// Check this snapshot's input declarations against its lock using only
     /// a caller-supplied offline cache. Authenticate the snapshot first.
     ///
