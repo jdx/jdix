@@ -141,19 +141,7 @@ impl<'a> Parser<'a> {
             if rest.is_empty() || rest.starts_with('#') || rest == "-" || rest.starts_with("- ") {
                 return Err(line.error("unsupported sequence item"));
             }
-            if split_key(rest).map_err(|e| line.error(&e))?.is_some() {
-                // A mapping that starts on the line of its item.
-                let indent = line.indent + line.content.len() - rest.len();
-                self.lines[self.next] = Line {
-                    indent,
-                    content: rest,
-                    ..line
-                };
-                items.push(self.block(indent, depth + 1)?);
-            } else {
-                self.next += 1;
-                items.push(self.value(line, rest, depth)?);
-            }
+            items.push(self.inline(line, rest, depth)?);
         }
         Ok(Yaml::List(items))
     }
@@ -163,6 +151,12 @@ impl<'a> Parser<'a> {
         while let Some(line) = self.peek() {
             if line.indent != indent || line.is_item() {
                 break;
+            }
+            if let Some(key) = line.content.strip_prefix("? ") {
+                self.next += 1;
+                let (key, value) = self.long_field(line, key, depth)?;
+                insert(&mut fields, key, value).map_err(|e| line.error(e))?;
+                continue;
             }
             let (key, rest) = split_key(line.content)
                 .map_err(|e| line.error(&e))?
@@ -183,6 +177,49 @@ impl<'a> Parser<'a> {
             insert(&mut fields, key, value).map_err(|e| line.error(e))?;
         }
         Ok(Yaml::Map(fields))
+    }
+
+    /// The field whose `key` is on `line`, which has been consumed, and whose
+    /// value starts on the next one. pnpm writes keys over 1,024 characters so.
+    fn long_field(
+        &mut self,
+        line: Line<'a>,
+        key: &str,
+        depth: usize,
+    ) -> Result<(String, Yaml), String> {
+        let (key, rest) = match key.starts_with(['"', '\'']) {
+            true => quoted(key),
+            false => plain(key).map(|key| (key, "")),
+        }
+        .map_err(|e| line.error(&e))?;
+        if !is_end(rest) {
+            return Err(line.error("unexpected text after a key"));
+        }
+        let next = self
+            .peek()
+            .filter(|next| next.indent == line.indent && next.content.starts_with(": "))
+            .ok_or_else(|| line.error("expected a value for a key"))?;
+        let value = next.content[1..].trim_start_matches(' ');
+        if value.is_empty() || value.starts_with('#') || value == "-" || value.starts_with("- ") {
+            return Err(next.error("unsupported value of a key"));
+        }
+        Ok((key, self.inline(next, value, depth)?))
+    }
+
+    /// The value that starts at `rest` on `line`, which comes next. It can be a
+    /// mapping that goes on in the lines below.
+    fn inline(&mut self, line: Line<'a>, rest: &'a str, depth: usize) -> Result<Yaml, String> {
+        if split_key(rest).map_err(|e| line.error(&e))?.is_some() {
+            let indent = line.indent + line.content.len() - rest.len();
+            self.lines[self.next] = Line {
+                indent,
+                content: rest,
+                ..line
+            };
+            return self.block(indent, depth + 1);
+        }
+        self.next += 1;
+        self.value(line, rest, depth)
     }
 
     /// The value written at the end of `line`, which has been consumed.
@@ -432,6 +469,39 @@ mod tests {
     }
 
     #[test]
+    fn reads_keys_on_a_line_of_their_own() {
+        let lock = "a:\n  ? '@s/a@1: 2' # why\n  : dependencies:\n      b: 1.0.0\n    optional: true\n  ? c@1\n  : {}\n  d: 1\n";
+        let expected = map([(
+            "a",
+            map([
+                (
+                    "@s/a@1: 2",
+                    map([
+                        ("dependencies", map([("b", text("1.0.0"))])),
+                        ("optional", text("true")),
+                    ]),
+                ),
+                ("c@1", map([])),
+                ("d", text("1")),
+            ]),
+        )]);
+        assert_eq!(Yaml::parse(lock).unwrap(), expected);
+        for lock in [
+            "? a\n",
+            "? a\nb: 1\n",
+            "? a\n  : 1\n",
+            "? a\n:\n  b: 1\n",
+            "? a\n: - 1\n",
+            "? 'a' b\n: 1\n",
+            "? a: 1\n: 1\n",
+            "? a\n: 1\na: 1\n",
+            ": 1\n",
+        ] {
+            assert!(Yaml::parse(lock).is_err(), "{lock}");
+        }
+    }
+
+    #[test]
     fn reads_the_shapes_of_lockfiles() {
         let lock = r#"# comment
 lockfileVersion: '9.0'
@@ -545,7 +615,6 @@ packages:
             "just text",
             "- a\nb: 1",
             "- - a",
-            "? a\n: b",
             "a: @b",
             "a:\n  <<: {b: 1}",
             "a: {<<: {b: 1}}",

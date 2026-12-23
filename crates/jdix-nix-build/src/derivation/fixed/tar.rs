@@ -177,11 +177,10 @@ pub(super) fn walk_tar(
             if size > MAX_TEXT {
                 return Err(invalid("tar extension exceeds 16 MiB"));
             }
-            let mut text = String::new();
-            tar.take(size).read_to_string(&mut text)?;
-            Ok(text)
+            let mut bytes = Vec::new();
+            tar.take(size).read_to_end(&mut bytes)?;
+            Ok(bytes)
         };
-        let first = |text: &str| text.split('\0').next().unwrap_or_default().to_owned();
         let kind = match kind {
             0 | b'0' => TarKind::File,
             b'1' => TarKind::HardLink,
@@ -211,11 +210,11 @@ pub(super) fn walk_tar(
                 continue;
             }
             b'L' => {
-                long_name = Some(first(&extension()?)).filter(|name| used(name));
+                long_name = Some(field(&extension()?)?.to_owned()).filter(|name| used(name));
                 continue;
             }
             b'K' if rules.keep_extensions => {
-                long_link = Some(first(&extension()?));
+                long_link = Some(field(&extension()?)?.to_owned());
                 continue;
             }
             kind => return Err(invalid(format!("unsupported tar entry type {kind}"))),
@@ -256,20 +255,27 @@ fn octal(field: &[u8]) -> io::Result<u64> {
     })
 }
 
-/// The `<length> <key>=<value>` records of a pax header.
-fn pax_records(mut text: &str) -> io::Result<Vec<(String, String)>> {
+/// The `<length> <key>=<value>` records of a pax header. Those that are not text
+/// are left out if they are for something else than a name, such as attributes.
+fn pax_records(mut bytes: &[u8]) -> io::Result<Vec<(String, String)>> {
     let mut records = Vec::new();
-    while !text.is_empty() {
-        let record = text
-            .split_once(' ')
-            .and_then(|(digits, _)| {
-                let len = digits.parse().ok()?;
-                let record = text.get(digits.len() + 1..len)?;
-                text = text.get(len..)?;
-                record.strip_suffix('\n')?.split_once('=')
-            })
-            .ok_or_else(|| invalid("invalid pax record"))?;
-        records.push((record.0.to_owned(), record.1.to_owned()));
+    while !bytes.is_empty() {
+        let (key, value) = (|| {
+            let digits = bytes.iter().position(|&byte| byte == b' ')?;
+            let len = std::str::from_utf8(&bytes[..digits]).ok()?.parse().ok()?;
+            let record = bytes.get(digits + 1..len)?.strip_suffix(b"\n")?;
+            bytes = bytes.get(len..)?;
+            let equals = record.iter().position(|&byte| byte == b'=')?;
+            Some((&record[..equals], &record[equals + 1..]))
+        })()
+        .ok_or_else(|| invalid("invalid pax record"))?;
+        match (std::str::from_utf8(key), std::str::from_utf8(value)) {
+            (Ok(key), Ok(value)) => records.push((key.to_owned(), value.to_owned())),
+            (Ok("path" | "linkpath" | "size"), _) | (Err(_), _) => {
+                return Err(invalid("pax record is not UTF-8"));
+            }
+            _ => {}
+        }
     }
     Ok(records)
 }
