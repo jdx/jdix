@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/jdx/jdix/compare/jdix-env-v1.1.0...jdix-env-v1.2.0) - 2026-12-23
+
+### Fixed
+
+- *(nix)* publish sealed store directories on macOS 15 ([#893](https://github.com/jdx/jdix/pull/893))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-env-v0.0.4...jdix-env-v1.0.0) - 2026-12-20
 
 ### Other
