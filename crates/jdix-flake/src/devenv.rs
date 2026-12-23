@@ -1378,6 +1378,26 @@ eval \"${shellHook:-}\"
         }
     }
 
+    // Only POSIX mode is safe here, although it changes `inherit_errexit` and
+    // `expand_aliases`: `shopt` could reach a captured function.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_callers_builtin_function_reaches_no_captured_one() {
+        let mut shell = captured();
+        for name in ["command", "set", "shopt", "unset"] {
+            shell.env["bashFunctions"][name] = json!(" \n    echo PACKAGE-RAN\n");
+        }
+        let script = shell.script_with(Path::new("/work"), false);
+        let check = format!(
+            "builtin() {{ command builtin \"$@\"; }}\nset -a\n{script}\n\
+             case $- in *a*) ;; *) exit 3 ;; esac\n\
+             [[ -z ${{nix_saved_extglob+x}}${{POSIXLY_CORRECT+x}} && ! -o posix ]] || exit 4\n\
+             /usr/bin/env | /bin/grep -q BASH_FUNC_ && exit 5\nexit 0\n"
+        );
+        let Some(output) = bash(&check) else { return };
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn functions_round_trip_through_a_default_bash() {
