@@ -240,7 +240,12 @@ impl Output<'_> {
                 && !(self.strip_module_files && matches!(name.as_str(), "go.mod" | "go.sum"));
             if name.ends_with(".go") && is_regular(tree, &from, kind)? {
                 let text = tree.read(&from)?;
-                if self.go.is_some_and(|minor| minor < 17) && source::only_go_build(&text) {
+                // Go does not look for packages in files with these names.
+                let hidden = name.starts_with(['.', '_']);
+                if !hidden
+                    && self.go.is_some_and(|minor| minor < 17)
+                    && source::only_go_build(&text)
+                {
                     let file = join(path, &name);
                     return Err(format!("Go 1.16 needs a // +build line in {file}").into());
                 }
@@ -251,7 +256,7 @@ impl Output<'_> {
                 })?;
                 keep &= package.is_err() || source::can_build(&text, self.go);
                 if let Ok(package) = package
-                    && !name.starts_with(['.', '_'])
+                    && !hidden
                     && (self.embed_tests || !test)
                     && package != b"documentation"
                     && embeds

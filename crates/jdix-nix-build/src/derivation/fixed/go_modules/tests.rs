@@ -788,6 +788,18 @@ fn stops_where_go_or_the_builder_would() {
     assert_ne!(Case::with_go(17, &newer).vendor(), vendored);
     for (minor, stops) in [(16, true), (17, false)] {
         let mut case = Case::with_go(minor, &old);
+        for hidden in ["_only.go", ".only.go"] {
+            case.write(
+                &format!("local/pkg/{hidden}"),
+                "//go:build ignore\n\npackage pkg\n",
+            );
+        }
+        let vendored = case.vendor().unwrap();
+        for hidden in ["_only.go", ".only.go"] {
+            let file = format!("example.org/local/pkg/{hidden}");
+            // Go 1.17 leaves them out, because it reads the line.
+            assert_eq!(format!("{vendored:?}").contains(&file), minor == 16);
+        }
         case.write("local/pkg/only.go", "//go:build ignore\n\npackage pkg\n");
         let stop = "Go 1.16 needs a // +build line in example.org/local/pkg/only.go";
         assert_eq!(case.vendor().err().as_deref(), stops.then_some(stop));
