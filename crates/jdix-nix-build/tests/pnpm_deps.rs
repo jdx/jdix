@@ -998,6 +998,8 @@ fn installs_only_the_filtered_workspaces() {
             // The other versions have the empty directories of pnpm 10 too.
             let (version, major) = if pnpm.contains("-pnpm-10.") {
                 (3, 10)
+            } else if pnpm == PNPM_11 {
+                (4, 11)
             } else {
                 (2, 9)
             };
@@ -1133,6 +1135,16 @@ fn installs_only_the_filtered_workspaces() {
         (pnpm_10_5, ["", "nodeLinker: hoisted"], &ALL[..2]),
     ] {
         filters(pnpm, settings, unlinked(), &[("--filter=app", packages)]);
+    }
+    // An excluded project is installed then too.
+    for (pnpm, linker, packages) in [
+        (PNPM_10, "hoisted", ALL),
+        (PNPM_10, "isolated", &ALL[..2]),
+        (PNPM_11, "hoisted", ALL),
+    ] {
+        let setting = format!("nodeLinker: {linker}");
+        let cases: Cases = &[("'--filter=!@app/web'", packages)];
+        filters(pnpm, ["", &setting], unlinked(), cases);
     }
 }
 

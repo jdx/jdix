@@ -1227,12 +1227,11 @@ pub(super) fn realize(
         }
         if deps.filters.is_empty() {
             let excluded = !deps.excluded.is_empty()
-                && !whole
                 && workspace.name(importer).is_some_and(|name| {
                     unmatched.remove(name);
                     deps.excluded.contains(name)
                 });
-            return Ok(match excluded {
+            return Ok(match excluded && !whole {
                 true => Selection::Nothing,
                 false => Selection::Project,
             });
