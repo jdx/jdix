@@ -3481,6 +3481,18 @@ fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
 /// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
 #[cfg(target_os = "linux")]
 fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
+    let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
+    keep_capture_with(fx, drv, variables, functions);
+}
+
+/// [keep_capture] with exactly these functions.
+#[cfg(target_os = "linux")]
+fn keep_capture_with(
+    fx: &Fixture,
+    drv: &str,
+    variables: serde_json::Value,
+    functions: serde_json::Value,
+) {
     use jdix_flake::realise::{Prefix, Runtime};
     let mut prefix = Prefix::new(&fx.root).unwrap();
     prefix.retain(drv, &prefix.path()).unwrap();
@@ -3488,7 +3500,7 @@ fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
         .unwrap()
         .publish(&serde_json::json!({
             "env": {
-                "bashFunctions": { "greet": " \n    echo captured\n" },
+                "bashFunctions": functions,
                 "variables": variables,
             },
             "outputs": {},

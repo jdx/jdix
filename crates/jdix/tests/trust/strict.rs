@@ -175,6 +175,40 @@ mod shells {
         assert!(!stdout(&run(fx, WHOLE[1])).contains("hook-ran\n"));
     }
 
+    /// `BASH` and `SHELL` go without a warning when nothing else is left out, and
+    /// stay with a yes, as all else does.
+    #[test]
+    fn a_shell_of_only_data_is_whole_after_a_yes() {
+        let fx = Fixture::new();
+        let plain = json!({
+            "BASH": { "type": "var", "value": "/bin/bash" },
+            "SHELL": exported("/s/bin/bash"),
+            "PATH": exported("/s/bin"),
+            "version": exported("1"),
+        });
+        crate::keep_dev_shell_of(&fx, plain.clone());
+        let drv = fx.eval_raw(&format!(".#{}.drvPath", attribute()));
+        crate::keep_capture_with(&fx, &drv, plain, json!({}));
+        strict(&fx);
+        let check = |whole: bool| {
+            for args in DATA {
+                let out = run(&fx, args);
+                assert_success(&out);
+                assert_eq!(stderr(&out), "", "{args:?}");
+                let text = stdout(&out);
+                assert!(text.contains("version"), "{args:?}: {text}");
+                assert_eq!(text.contains("/s/bin/bash"), whole, "{args:?}: {text}");
+            }
+            let text = stdout(&run(&fx, DATA[2]));
+            assert_eq!(text.contains("\"BASH\""), whole, "{text}");
+        };
+        check(false);
+        done(&fx, &[]);
+        check(true);
+        done(&fx, &["--ignore"]);
+        check(false);
+    }
+
     /// Nothing that was allowed for the project as a whole, by name or in an
     /// earlier release stands for its contents.
     #[test]

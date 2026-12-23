@@ -308,6 +308,10 @@ pub fn data_only(
         left_out.push("its functions".into());
     }
     let why = match left_out.is_empty() {
+        // Only `BASH` and `SHELL`, which nobody is asked or told about.
+        true if trust::store().is_ok_and(|store| code.trusted(&store).unwrap_or(false)) => {
+            return Ok(Some(Vec::new()));
+        }
         true => None,
         false => match code.refusal(&trust::store()?, ask, is_path(reference))? {
             None => return Ok(Some(Vec::new())),
