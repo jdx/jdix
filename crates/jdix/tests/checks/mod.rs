@@ -443,7 +443,10 @@ fn a_flake_is_warned_about_once() {
     for args in [&["check"][..], &["build", "--all"]] {
         let out = run(&fx, args);
         let text = stderr(&out);
-        assert_eq!(text.matches("extra-substituters").count(), 1, "{text}");
+        let warning = "ignoring the caches and keys of flake";
+        assert_eq!(text.matches(warning).count(), 1, "{text}");
+        let value = "JDIX_EXTRA_SUBSTITUTERS=https://example.invalid";
+        assert_eq!(text.matches(value).count(), 1, "{text}");
     }
 }
 
