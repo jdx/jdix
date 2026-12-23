@@ -542,8 +542,10 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
 }
 
 /// Leave out of `captured` the variables that carry code or steer jdix, mise,
-/// Nix or Go and that the project has no `env:<VAR>` grant for. Returns one warning for each, with the command
-/// that allows it.
+/// Nix or Go and that the project has no `env:<VAR>` grant for, and its Bash
+/// functions. Returns one warning for each variable, with the command that
+/// allows it, and then one for the functions. Every stdenv shell has functions,
+/// so on their own they are left out without a warning.
 pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
     // A remote flake has no project to hold grants, so it needs no store.
     let store = captured.origin.is_some().then(store).transpose()?;
@@ -632,7 +634,13 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
         Some(origin) if origin.root == root => Named::source(root, &origin.flake, false),
         _ => Named::path(root),
     };
-    Ok(captured
+    let functions = |captured: &Captured| {
+        captured.env["bashFunctions"]
+            .as_object()
+            .map_or(0, serde_json::Map::len)
+    };
+    let before = functions(captured);
+    let mut warnings: Vec<String> = captured
         .data_only(&accepted)
         .iter()
         .map(|name| {
@@ -651,7 +659,15 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
                 (_, Err(_)) => what,
             }
         })
-        .collect())
+        .collect();
+    if !warnings.is_empty() && functions(captured) < before {
+        let what = "left out the shell functions of the dev shell too";
+        warnings.push(match root {
+            Some(_) => format!("{what}; allow one with: jdix trust --allow env:BASH_FUNC_<name>"),
+            None => what.into(),
+        });
+    }
+    Ok(warnings)
 }
 
 /// The kind `--show` names, and the project path. A word after `--show`

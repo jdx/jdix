@@ -52,13 +52,54 @@ pub const CODE_BEARING: &[&str] = &[
     "RPROMPT2",
     "RPS1",
     "RPS2",
-    "STARSHIP_CONFIG",
+    // zsh's spelling correction and its mark for an incomplete line, prompts
+    // too.
+    "SPROMPT",
+    "PROMPT_EOL_MARK",
+    // Commands that zsh, or bash-preexec and mise in Bash, run around every
+    // prompt and at other events.
+    "CHPWD_FUNCTIONS",
+    "PERIODIC_FUNCTIONS",
+    "PRECMD_FUNCTIONS",
+    "PREEXEC_FUNCTIONS",
+    "ZSHADDHISTORY_FUNCTIONS",
+    "ZSHEXIT_FUNCTIONS",
+    // The command behind fish's own `ls`.
+    "__FISH_LS_COMMAND",
+    // Options for the fzf that zoxide starts. They can name commands.
+    "_ZO_FZF_OPTS",
+    // Key bindings that Bash and other readline programs load at startup. A
+    // binding can type a command and run it.
+    "INPUTRC",
+    // Files that bash-completion sources.
+    "BASH_COMPLETION_COMPAT_DIR",
+    "BASH_COMPLETION_USER_DIR",
+    "BASH_COMPLETION_USER_FILE",
+    // Directories fish loads a function or completion from when it is used.
+    "FISH_COMPLETE_PATH",
+    "FISH_FUNCTION_PATH",
+    // Bash's own tables of aliases and of where commands are.
+    "BASH_ALIASES",
+    "BASH_CMDS",
+    // The message for each mailbox, which Bash and zsh expand like a prompt.
+    "MAILPATH",
+    // Integers in Bash: it evaluates what they are set to, and that can run
+    // a command.
+    "HISTCMD",
+    "MAILCHECK",
+    "OPTIND",
+    "RANDOM",
+    "SRANDOM",
     // Commands other programs run on the user's behalf.
     "EDITOR",
     "VISUAL",
+    "FCEDIT",
     "SUDO_EDITOR",
     "PAGER",
     "MANPAGER",
+    // What zsh runs for a redirection without a command.
+    "NULLCMD",
+    "READNULLCMD",
     "BROWSER",
     "LESSOPEN",
     "LESSCLOSE",
@@ -103,6 +144,8 @@ pub const CODE_BEARING: &[&str] = &[
     "PYTHONHOME",
     "PYTHONUSERBASE",
     "PYTHONSTARTUP",
+    // pyenv's `python` and other shims run the Bash files there.
+    "PYENV_HOOK_PATH",
     "PERL5LIB",
     "PERLLIB",
     "RUBYLIB",
@@ -179,6 +222,28 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     // direnv's shell hook runs before every prompt. It sets the variables
     // that `DIRENV_DIFF` holds, and sources `direnvrc` from `DIRENV_CONFIG`.
     "DIRENV_",
+    // atuin's shell hook runs around every command. These move its config,
+    // which names the server that gets the shell history, or override it.
+    "ATUIN_",
+    "__ATUIN_",
+    // bash-preexec's state, which it reads as numbers and commands around
+    // every prompt.
+    "__BP_",
+    // starship's prompt runs `starship_precmd_user_func`, evaluates its
+    // state as numbers, and reads commands from `STARSHIP_CONFIG`.
+    "STARSHIP_",
+    "__STARSHIP_",
+    // oh-my-posh's prompt runs the program its state names, and reads
+    // commands from the theme that `POSH_CONFIG` names.
+    "POSH_",
+    "_OMP_",
+    // Powerlevel10k expands its settings and its state in the prompt.
+    "POWERLEVEL9K_",
+    "_P9K_",
+    "__P9K_",
+    // fzf runs the commands and options its key bindings are given.
+    "FZF_",
+    "__FZF_",
     // `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`,
     // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set any Git config,
     // including commands Git runs. `GIT_CONFIG_NOSYSTEM` drops the system
@@ -412,6 +477,49 @@ mod tests {
             "DIRENV_CONFIG",
             "DIRENV_DIFF",
             "direnv_dir",
+            "ATUIN_CONFIG_DIR",
+            "ATUIN_HOME",
+            "BASH_ALIASES",
+            "BASH_CMDS",
+            "BASH_COMPLETION_COMPAT_DIR",
+            "BASH_COMPLETION_USER_DIR",
+            "BASH_COMPLETION_USER_FILE",
+            "FCEDIT",
+            "HISTCMD",
+            "INPUTRC",
+            "MAILCHECK",
+            "MAILPATH",
+            "NULLCMD",
+            "OPTIND",
+            "PYENV_HOOK_PATH",
+            "RANDOM",
+            "READNULLCMD",
+            "SPROMPT",
+            "SRANDOM",
+            "fish_complete_path",
+            "fish_function_path",
+            "FZF_DEFAULT_OPTS",
+            "FZF_CTRL_T_COMMAND",
+            "POSH_CONFIG",
+            "POWERLEVEL9K_CUSTOM_X",
+            "PROMPT_EOL_MARK",
+            "STARSHIP_START_TIME",
+            "_ZO_FZF_OPTS",
+            "__atuin_prompt_command",
+            "__bp_inside_precmd",
+            "__fish_ls_command",
+            "__fzf_awk",
+            "__p9k_x",
+            "__starship_preserved_zle_keymap_select",
+            "_omp_executable",
+            "_p9k__x",
+            "chpwd_functions",
+            "periodic_functions",
+            "starship_precmd_user_func",
+            "zshaddhistory_functions",
+            "zshexit_functions",
+            "precmd_functions",
+            "preexec_functions",
             "PYTHONPATH",
             "PYTHONSTARTUP",
             "PERL5OPT",
@@ -469,6 +577,14 @@ mod tests {
             "LD_DYLD_PATH",
             "DIRENV",
             "MODULEPATH",
+            "ATUIN",
+            "FZF",
+            "HISTSIZE",
+            "MY_FZF_OPTS",
+            "STARSHIP",
+            "_ZO_ECHO",
+            "MAIL",
+            "fish_user_paths",
         ] {
             assert!(!is_code_bearing(name), "{name}");
             assert!(EnvPolicy::Denylist.allows(name), "{name}");

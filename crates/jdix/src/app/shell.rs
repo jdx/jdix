@@ -143,8 +143,8 @@ pub struct Enter {
     pub keep: Vec<String>,
     pub profile: Option<PathBuf>,
     /// Without an approved hook to run, leave out the variables that carry
-    /// code or steer jdix, mise, Nix or Go and that the user has not allowed
-    /// for the project.
+    /// code or steer jdix, mise, Nix or Go, and the functions, that the user
+    /// has not allowed for the project.
     pub data_only: bool,
 }
 
@@ -165,8 +165,27 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         data_only(ctx, &mut captured)?;
     }
     let cwd = std::env::current_dir()?;
-    let script = captured.script_with(&cwd, hook);
     let gcroot = captured.dir(&session.root).display().to_string();
+    let argv = argv.filter(|argv| !argv.is_empty());
+    let kept = || -> Vec<(OsString, OsString)> {
+        enter
+            .keep
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|v| (name.into(), v)))
+            .collect()
+    };
+    if enter.data_only
+        && !hook
+        && let Some(argv) = &argv
+    {
+        let caller = if enter.ignore_environment {
+            kept()
+        } else {
+            std::env::vars_os().collect()
+        };
+        return exec_data(&captured, &cwd, &gcroot, caller, argv);
+    }
+    let script = captured.script_with(&cwd, hook);
     let prompt = prompt(ctx, &session.applied.borrow());
     let user_shell = std::env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
@@ -174,7 +193,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     // A command, or a non-Bash login shell, runs from the file's last line,
     // which nothing the environment or the shell hook sets can change.
     let tail: Option<Vec<OsString>> = match (argv, enter.shell, user_shell) {
-        (Some(argv), _, _) if !argv.is_empty() => Some(argv),
+        (Some(argv), _, _) => Some(argv),
         // stdenv sets SHELL to its own Bash, so the user's comes from here.
         (_, DevShell::User, Some(shell)) => Some(vec![shell]),
         _ => None,
@@ -195,12 +214,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
     let mut command = Command::new(&bash);
     if enter.ignore_environment {
-        let kept: Vec<(String, OsString)> = enter
-            .keep
-            .iter()
-            .filter_map(|name| std::env::var_os(name).map(|v| (name.clone(), v)))
-            .collect();
-        command.env_clear().envs(kept);
+        command.env_clear().envs(kept());
     }
     if tail.is_some() {
         command.args(["--noprofile", "--norc"]).arg(&rcfile);
@@ -211,6 +225,42 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     // Bash never started, so nothing else removes the file.
     let _ = std::fs::remove_file(&rcfile);
     failed
+}
+
+/// Run `argv` with the variables of a data-only shell. No Bash loads them, so
+/// the only program that starts is the one the user names. Like a shell, exits
+/// with 127 when there is no such program and 126 when it cannot start.
+fn exec_data(
+    captured: &devenv::Captured,
+    cwd: &std::path::Path,
+    gcroot: &str,
+    caller: Vec<(OsString, OsString)>,
+    argv: &[OsString],
+) -> Result<()> {
+    // Kept for the program, and private, as the script's `mktemp -d` is.
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    let temporary = tempfile::Builder::new()
+        .prefix("nix-shell.")
+        .permissions(private)
+        .tempdir()?;
+    let mut env = captured.environment(cwd, caller, temporary.path());
+    env.insert("NIX_GCROOT".into(), gcroot.into());
+    let temporary = temporary.keep();
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).env_clear().envs(env);
+    super::hold::before_exec();
+    let err = command.exec();
+    let _ = std::fs::remove_dir(&temporary);
+    super::print_error(&Error::msg(format!(
+        "unable to execute '{}': {}",
+        argv[0].to_string_lossy(),
+        strerror(&err)
+    )));
+    Err(Error::Exit(if err.kind() == std::io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    }))
 }
 
 /// [super::trust::data_only], with a warning for each variable left out.
@@ -297,8 +347,8 @@ fn prompt(ctx: &Context, applied: &jdix_flake::nix_config::Applied) -> String {
 
 /// `jdix env`: the dev shell's environment for Bash, zsh, fish or as JSON.
 /// Every form is data only, JSON included, since its readers apply it too.
-/// Only an approved hook that runs brings in the variables that carry code or
-/// steer jdix, mise, Nix or Go.
+/// Only an approved hook that runs brings in the functions and the variables
+/// that carry code or steer jdix, mise, Nix or Go.
 pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     let chosen = [cmd.bash, cmd.zsh, cmd.fish, cmd.json];
     if chosen.iter().filter(|c| **c).count() > 1 {
@@ -328,7 +378,12 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
                     "export {name}={}\"${{{name}:+:${name}}}\"",
                     devenv::quote(&value)
                 ),
-                (false, _) => format!("export {name}={}", devenv::quote(&value)),
+                // zsh evaluates what an integer variable is set to, and that
+                // can run a command. It has many, and the caller may too.
+                (false, _) => format!(
+                    "[[ ${{(t){name}-}} == integer* || ${{(t){name}-}} == float* ]] || export {name}={}",
+                    devenv::quote(&value)
+                ),
                 (true, "PATH" | "XDG_DATA_DIRS") => {
                     let parts: Vec<String> = value.split(':').map(fish_quote).collect();
                     format!("set -gx {name} {} ${name}", parts.join(" "))

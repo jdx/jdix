@@ -58,11 +58,19 @@ A build that vendors Go modules gets them from the public Go proxy, `proxy.golan
 On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables are dropped by default and reported on stderr with an actionable `trust --allow env:<VAR>` hint:
 
 - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): development shells set these routinely; allow the ones you need with per-project `env:<VAR>` grants.
-- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`): strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
+- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`): strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant. So are the variables that prompt and shell tools run or evaluate, such as `STARSHIP_*`, `POSH_*`, `POWERLEVEL9K_*`, `ATUIN_*` and `FZF_*`.
+
+`PATH` is not one of them: the shell's programs come first there, so a command you type by its name, or one your prompt starts, can be the project's. That is what a development shell is for.
 
 `jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook` you approved: in a shell without one it approves nothing, and they are still dropped. A flake that is not a local project has nowhere to record grants, so its code-bearing variables are always dropped on these paths.
 
-`jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment.
+`jdix env` also leaves out the shell's Bash functions, such as stdenv's `buildPhase`. `--json` keeps the `bashFunctions` key, with an empty object. An approved `shellHook` with `--hook` brings them all in, and `jdix trust --allow env:BASH_FUNC_buildPhase` a single one, by its exact name. Every nixpkgs shell has functions, so `jdix` mentions them only when it warns about a variable anyway. `jdix x` never passes functions on to the command.
+
+Without an approved `shellHook`, `jdix x` sets the variables itself and starts only the command you give it, not the shell's Bash.
+
+`jdix env` doesn't change variables that are integers in the shell that evaluates it, since Bash and zsh evaluate what those are set to. This needs Bash 5 or newer; for older ones, the names that Bash itself has as integers are left out. `--json` has every value as plain text: a program that turns them into Bash or zsh code has to skip the variables that are integers in that shell itself.
+
+`jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment, functions included. `nix print-dev-env` is documented to print them, and scripts for Nix rely on it.
 
 ### Steering variables
 
@@ -85,7 +93,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 
 If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jdix x -- go build` may then ask the public proxy for the names of private modules. Set these variables yourself, for example with `go env -w`, or allow the project's with `jdix trust --allow env:GOPRIVATE`.
 
-`SHELL` is left out without a warning, because nixpkgs sets it to its own Bash in every shell. Yours stays, and `jdix trust --allow env:SHELL` lets the project's through.
+`SHELL` and `BASH` are left out without a warning, because they name the shell's own Bash in every nixpkgs shell. Yours stay, and `jdix trust --allow env:SHELL` lets the project's `SHELL` through.
 
 Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. So do search paths and toolchain settings such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
 
