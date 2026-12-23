@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,17 @@ import unittest
 from unittest import mock
 
 from tools import source_policy as policy
+
+
+@contextlib.contextmanager
+def working_directory(path):
+    """contextlib.chdir, which needs Python 3.11."""
+    before = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(before)
 
 
 class Refusal(unittest.TestCase):
@@ -352,7 +364,7 @@ class Diff(unittest.TestCase):
         (self.root / "sample/a.c").write_text("\n".join(self.KNOWN[:4]))
         (self.root / "sample/b.c").write_text("\n".join(self.KNOWN[4:]))
         for patch in (mock.patch.object(policy, "FINGERPRINTS", self.root / "prints.json"),
-                      contextlib.chdir(self.repo),
+                      working_directory(self.repo),
                       mock.patch.dict("os.environ", {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", **{
                           f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER")
                           for what, value in (("NAME", "a"), ("EMAIL", "a@example.org"))}})):
@@ -507,7 +519,7 @@ class Diff(unittest.TestCase):
     def test_submodules_and_shallow_clones_stop(self):
         self.commit({"b.rs": self.OURS})
         policy.git("clone", "-q", "--depth", "1", "--no-single-branch", self.repo.as_uri(), str(self.root / "shallow"))
-        with contextlib.chdir(self.root / "shallow"):
+        with working_directory(self.root / "shallow"):
             self.assertEqual(self.diff(base="origin/main", head="origin/work")[0], 2)
         policy.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
         policy.git("commit", "-q", "-m", "module")
