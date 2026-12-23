@@ -1464,6 +1464,15 @@ eval \"${shellHook:-}\"
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         fs::create_dir_all(path.join("ab/r")).unwrap();
+        let marker = Marker {
+            logical: "/nix/store/x.drv".into(),
+            path: path.join("ab/r"),
+        };
+        fs::write(
+            path.join("ab").join(MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
         (root, path)
     }
 
