@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+mod download;
+
 /// The files of every module, each after a line with its version and path.
 const MODULES: &str = r#"
 -- example.org/a@v1.2.0/go.mod --
@@ -296,8 +298,13 @@ fn proxy() -> (BTreeMap<String, Vec<u8>>, String) {
 }
 
 fn proxy_for(minor: u32) -> (BTreeMap<String, Vec<u8>>, String) {
+    proxy_of(&for_go(minor, MODULES))
+}
+
+fn proxy_of(modules: &str) -> (BTreeMap<String, Vec<u8>>, String) {
+    let texts = files(modules);
     let mut modules = BTreeMap::<(String, String), Vec<(String, String)>>::new();
-    for (name, text) in files(&for_go(minor, MODULES)) {
+    for (name, text) in texts {
         let (path, rest) = name.split_once('@').unwrap();
         let (version, _) = rest.split_once('/').unwrap();
         let module = (path.to_owned(), version.to_owned());
@@ -345,7 +352,11 @@ fn sum(name: &str, text: &str) -> String {
 }
 
 fn approved() -> PublicGoProxy {
-    let names: BTreeSet<_> = files(MODULES)
+    approved_in(MODULES)
+}
+
+fn approved_in(modules: &str) -> PublicGoProxy {
+    let names: BTreeSet<_> = files(modules)
         .into_iter()
         .map(|(name, _)| {
             let (path, rest) = name.split_once('@').unwrap();
@@ -373,6 +384,7 @@ impl Case {
         let case = Self {
             dir,
             modules: GoModules {
+                command: Command::Vendor,
                 src: SourceInput {
                     input: Input::Source(String::new()),
                     name: String::new(),
@@ -1443,6 +1455,95 @@ go mod vendor \"${goModVendorFlags[@]}\"\n",
     assert!(parse(&flags, &plain).is_ok());
 }
 
+/// Those of `proxyVendor`, of each time, and none that mix two of them.
+#[test]
+fn recognizes_the_phases_of_proxy_vendor() {
+    let certificates = "export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE\n";
+    let build = |set: &str, certificates: &str, path: &str| {
+        format!(
+            "runHook preBuild
+if [ -d vendor ]; then
+  echo \"vendor folder exists, please set {set} in your expression\"
+  exit 10
+fi
+
+{certificates}mkdir -p \"{path}/pkg/mod/cache/download\"
+go mod download
+
+mkdir -p vendor
+
+runHook postBuild
+"
+        )
+    };
+    let install = |check: Option<&str>, path: &str| {
+        let check = check.map(|set| {
+            format!(
+                "if ! [ \"$(ls -A $out)\" ]; then
+  echo \"vendor folder is empty, please set {set} in your expression\"
+  exit 10
+fi
+"
+            )
+        });
+        format!(
+            "runHook preInstall
+
+rm -rf \"{path}/pkg/mod/cache/download/sumdb\"
+cp -r --reflink=auto \"{path}/pkg/mod/cache/download\" $out
+
+{}
+runHook postInstall
+",
+            check.unwrap_or_default()
+        )
+    };
+    let hash = "'vendorHash = null;'";
+    let both = "'vendorHash = null;' or 'vendorSha256 = null;'";
+    let sha256 = "'vendorSha256 = null;'";
+    let (new, old) = ("$GOPATH", "${GOPATH}");
+    let builds = [
+        build(hash, certificates, new),
+        build(hash, certificates, old),
+        build(hash, "", old),
+        build(both, "", old),
+        build(sha256, "", old),
+        // nixpkgs never had these.
+        build(hash, "", new),
+        build(both, certificates, old),
+        build(sha256, certificates, old),
+    ];
+    let installs = [
+        install(Some(hash), new),
+        install(Some(hash), old),
+        install(Some(both), old),
+        install(None, old),
+        INSTALL.to_owned(),
+        install(None, new),
+    ];
+    for (i, build) in builds.iter().enumerate() {
+        for (j, install) in installs.iter().enumerate() {
+            let result = parse_with(&[("buildPhase", build), ("installPhase", install)]);
+            if matches!((i, j), (0, 0) | (1 | 2, 1) | (3, 2) | (3 | 4, 3)) {
+                let modules = result.unwrap();
+                assert!(modules.is_download(), "{i} {j}");
+            } else {
+                let error = result.unwrap_err();
+                let phase = if i < 5 { "installPhase" } else { "buildPhase" };
+                assert!(error.contains(phase), "{i} {j}: {error}");
+            }
+        }
+    }
+    let vendor = parse_with(&[("installPhase", &installs[0])]).unwrap_err();
+    assert!(vendor.contains("installPhase"), "{vendor}");
+    let unknown = parse_with(&[
+        ("buildPhase", &builds[0]),
+        ("installPhase", &installs[0]),
+        ("nativeBuildInputs", ""),
+    ]);
+    assert!(unknown.unwrap_err().contains("unknown version of Go"));
+}
+
 #[test]
 fn recognizes_the_phases_of_build_go_module() {
     let modules = parse_with(&[]).unwrap();
@@ -1476,10 +1577,11 @@ if [ -d vendor ]",
     let ignored = modules.ignored().unwrap();
     assert!(ignored.contains("postPatch") && ignored.contains("preBuild"));
 
+    // Without what `proxyVendor` has around it.
     let download = PACKAGE.replace("go mod vendor", "go mod download");
     let tidy = PACKAGE.replace("go mod vendor", "go mod tidy; go mod vendor");
     for (key, value, reason) in [
-        ("buildPhase", download.as_str(), "proxyVendor"),
+        ("buildPhase", download.as_str(), "buildPhase"),
         ("buildPhase", tidy.as_str(), "buildPhase"),
         ("installPhase", "cp -r vendor $out", "installPhase"),
         ("configurePhase", "cd \"$modRoot\"", "configurePhase"),

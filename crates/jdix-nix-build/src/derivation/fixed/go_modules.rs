@@ -5,7 +5,8 @@
 //! The builder runs `go mod vendor`, which copies every package that the main
 //! module needs to `vendor`, see <https://go.dev/ref/mod#go-mod-vendor>. Which
 //! packages those are follows from the imports in the source and in the modules
-//! that `go.mod` selects, so that is all worked out here.
+//! that `go.mod` selects, so that is all worked out here. With `proxyVendor` it
+//! runs `go mod download` instead, and the output is Go's module cache.
 //!
 //! The modules come from the public Go module proxy, so the host has to approve
 //! each of them. Each has a hash in `go.sum`, and the caller checks the NAR hash
@@ -26,6 +27,8 @@ use std::path::Path;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod budget;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod download;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod embed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -56,15 +59,27 @@ const VENDOR: &str = "if (( \"${NIX_DEBUG:-0}\" >= 1 )); then goModVendorFlags+=
     go mod vendor \"${goModVendorFlags[@]}\" mkdir -p vendor runHook postBuild";
 const PLAIN_VENDOR: &str = "go mod vendor mkdir -p vendor runHook postBuild";
 
+/// What the builder runs, and so what is in the output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    /// `go mod vendor`: a `vendor` directory.
+    Vendor,
+    /// `go mod download`: the files that a module proxy has.
+    Download,
+}
+
 /// The parts of the phases that changed. All stop if the source has a `vendor`
 /// directory. Only the later ones stop if there is nothing to vendor, but that
 /// is always refused here.
 struct Phases {
+    command: Command,
     no_vendor: &'static str,
-    vendor: &'static str,
+    run: &'static str,
     install: &'static str,
-    /// Whether this is what nixpkgs has now.
-    current: bool,
+    /// Whether they can lack `CERTIFICATES`.
+    plain: bool,
+    /// Whether they can have it, as they do since August 2024.
+    certificates: bool,
 }
 
 macro_rules! no_vendor {
@@ -77,13 +92,46 @@ macro_rules! no_vendor {
     };
 }
 
+macro_rules! not_empty {
+    ($set:literal) => {
+        concat!(
+            "if ! [ \"$(ls -A $out)\" ]; then echo \"vendor folder is empty, please set ",
+            $set,
+            " in your expression\" exit 10 fi "
+        )
+    };
+}
+
 macro_rules! install {
     ($set:literal) => {
         concat!(
             "runHook preInstall cp -r --reflink=auto vendor $out ",
-            "if ! [ \"$(ls -A $out)\" ]; then echo \"vendor folder is empty, please set ",
-            $set,
-            " in your expression\" exit 10 fi runHook postInstall"
+            not_empty!($set),
+            "runHook postInstall"
+        )
+    };
+}
+
+macro_rules! download {
+    ($gopath:literal) => {
+        concat!(
+            "mkdir -p \"",
+            $gopath,
+            "/pkg/mod/cache/download\" go mod download mkdir -p vendor runHook postBuild"
+        )
+    };
+}
+
+macro_rules! install_download {
+    ($gopath:literal, $check:expr) => {
+        concat!(
+            "runHook preInstall rm -rf \"",
+            $gopath,
+            "/pkg/mod/cache/download/sumdb\" cp -r --reflink=auto \"",
+            $gopath,
+            "/pkg/mod/cache/download\" $out ",
+            $check,
+            "runHook postInstall"
         )
     };
 }
@@ -95,48 +143,108 @@ const COMMENTED_INSTALL: &str = "runHook preInstall \
     # remove cached lookup results and tiles\n cp -r --reflink=auto vendor $out \
     runHook postInstall";
 
-const PHASES: [Phases; 6] = [
+const PHASES: [Phases; 11] = [
     // 0ba51a51f8 (2023-05-26), 23.11 and later.
     Phases {
+        command: Command::Vendor,
         no_vendor: no_vendor!("'vendorHash = null;'"),
-        vendor: VENDOR,
+        run: VENDOR,
         install: install!("'vendorHash = null;'"),
-        current: true,
+        plain: true,
+        certificates: true,
     },
     // 3feeedb5e2 (2023-02-06), 23.05.
     Phases {
+        command: Command::Vendor,
         no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
-        vendor: VENDOR,
+        run: VENDOR,
         install: install!("'vendorHash = null;' or 'vendorSha256 = null;'"),
-        current: false,
+        plain: true,
+        certificates: false,
     },
     // 0d5c464ad6 (2022-08-01), 22.11.
     Phases {
+        command: Command::Vendor,
         no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
-        vendor: VENDOR,
+        run: VENDOR,
         install: PLAIN_INSTALL,
-        current: false,
+        plain: true,
+        certificates: false,
     },
     // 06e270fd51 (2022-07-31).
     Phases {
+        command: Command::Vendor,
         no_vendor: no_vendor!("'vendorSha256 = null;'"),
-        vendor: VENDOR,
+        run: VENDOR,
         install: PLAIN_INSTALL,
-        current: false,
+        plain: true,
+        certificates: false,
     },
     // a4461b97c6 (2021-08-05), 21.11 and 22.05.
     Phases {
+        command: Command::Vendor,
         no_vendor: no_vendor!("'vendorSha256 = null;'"),
-        vendor: PLAIN_VENDOR,
+        run: PLAIN_VENDOR,
         install: PLAIN_INSTALL,
-        current: false,
+        plain: true,
+        certificates: false,
     },
     // 092aa94ca7 (2020-10-27), 21.05.
     Phases {
+        command: Command::Vendor,
         no_vendor: no_vendor!("'vendorSha256 = null;'"),
-        vendor: PLAIN_VENDOR,
+        run: PLAIN_VENDOR,
         install: COMMENTED_INSTALL,
-        current: false,
+        plain: true,
+        certificates: false,
+    },
+    // `proxyVendor`: 3b0d5f365e (2025-01-01), 25.05 and later.
+    Phases {
+        command: Command::Download,
+        no_vendor: no_vendor!("'vendorHash = null;'"),
+        run: download!("$GOPATH"),
+        install: install_download!("$GOPATH", not_empty!("'vendorHash = null;'")),
+        plain: false,
+        certificates: true,
+    },
+    // 0ba51a51f8 (2023-05-26), 23.11 to 24.11.
+    Phases {
+        command: Command::Download,
+        no_vendor: no_vendor!("'vendorHash = null;'"),
+        run: download!("${GOPATH}"),
+        install: install_download!("${GOPATH}", not_empty!("'vendorHash = null;'")),
+        plain: true,
+        certificates: true,
+    },
+    // 3feeedb5e2 (2023-02-06), 23.05.
+    Phases {
+        command: Command::Download,
+        no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
+        run: download!("${GOPATH}"),
+        install: install_download!(
+            "${GOPATH}",
+            not_empty!("'vendorHash = null;' or 'vendorSha256 = null;'")
+        ),
+        plain: true,
+        certificates: false,
+    },
+    // 0d5c464ad6 (2022-08-01), 22.11.
+    Phases {
+        command: Command::Download,
+        no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
+        run: download!("${GOPATH}"),
+        install: install_download!("${GOPATH}", ""),
+        plain: true,
+        certificates: false,
+    },
+    // a4461b97c6 (2021-08-05), 21.11 and 22.05.
+    Phases {
+        command: Command::Download,
+        no_vendor: no_vendor!("'vendorSha256 = null;'"),
+        run: download!("${GOPATH}"),
+        install: install_download!("${GOPATH}", ""),
+        plain: true,
+        certificates: false,
     },
 ];
 
@@ -146,6 +254,7 @@ const OLDEST_GO: u32 = 16;
 
 #[derive(Debug)]
 pub(super) struct GoModules {
+    command: Command,
     src: SourceInput,
     /// The main module's directory in `src`, `""` for its root.
     dir: String,
@@ -165,8 +274,13 @@ impl GoModules {
         vec![&self.src]
     }
 
+    /// Whether some of the output has no hash of its own.
+    pub(super) fn is_download(&self) -> bool {
+        self.command == Command::Download
+    }
+
     /// What to add to a hash mismatch.
-    pub(super) fn ignored(&self) -> Option<String> {
+    fn ignored(&self) -> Option<String> {
         (!self.hooks.is_empty())
             .then(|| format!("{HOOK} {} did not run here", self.hooks.join(" and ")))
     }
@@ -213,9 +327,6 @@ fn parse(
     }
     let phase = |key: &str| Ok::<_, String>(one_line(&attrs.get(key)?));
     let build = phase("buildPhase")?;
-    if build.contains("go mod download") {
-        return Err(format!("{HOOK} proxyVendor is unsupported"));
-    }
     let unsupported = |key: &str| format!("unsupported {HOOK} {key}");
     let bad_build = || unsupported("buildPhase");
     let build = build
@@ -227,8 +338,8 @@ fn parse(
     };
     let is_build = |phases: &&Phases| {
         build.strip_prefix(phases.no_vendor).is_some_and(|build| {
-            let certificates = build.strip_prefix(CERTIFICATES);
-            build == phases.vendor || (phases.current && certificates == Some(phases.vendor))
+            let certificates = build.strip_prefix(CERTIFICATES) == Some(phases.run);
+            (phases.plain && build == phases.run) || (phases.certificates && certificates)
         })
     };
     if !PHASES.iter().any(|phases| is_build(&phases)) {
@@ -290,7 +401,8 @@ fn parse(
         return Err(format!("{HOOK} with Go 1.{minor} is unsupported"));
     }
     // An unknown Go is taken for a recent one, which an older nixpkgs lacks.
-    if go.is_none() && !phases.current {
+    // Go's metadata files differ among recent ones too.
+    if go.is_none() && (!phases.certificates || phases.command == Command::Download) {
         return Err(format!("{HOOK} with an unknown version of Go"));
     }
     let mut hooks = Vec::new();
@@ -302,6 +414,7 @@ fn parse(
         }
     }
     Ok(GoModules {
+        command: phases.command,
         src,
         dir: dir.join("/"),
         delete_vendor,
@@ -388,7 +501,7 @@ impl From<std::io::Error> for Stop {
     }
 }
 
-/// Realize the vendor directory at `out_path`.
+/// Realize the output at `out_path`, and return what to add to a hash mismatch.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn realize(
     drv: &str,
@@ -397,7 +510,7 @@ pub(super) fn realize(
     out_path: &Path,
     policy: &PublicGoProxy,
     upstream: &mut super::Upstream<'_>,
-) -> Result<(), BuildError> {
+) -> Result<Option<String>, BuildError> {
     let context = Context { drv, hook: HOOK };
     let src = &modules.src.name;
     let src = pool
@@ -406,14 +519,23 @@ pub(super) fn realize(
     if !std::fs::symlink_metadata(&src.path)?.is_dir() {
         return Err(context.unsupported("requires a directory src"));
     }
-    vendor::vendor(modules, &src.path, out_path, policy, upstream).map_err(|stop| match stop {
+    let unpinned = match modules.command {
+        Command::Vendor => {
+            vendor::vendor(modules, &src.path, out_path, policy, upstream).map(|()| None)
+        }
+        Command::Download => download::download(modules, &src.path, out_path, policy, upstream)
+            .map(|modules| Some(download::unpinned(&modules))),
+    };
+    let unpinned = unpinned.map_err(|stop| match stop {
         Stop::Reason(reason) => context.failed(format!("{HOOK}: {reason}")),
         Stop::Limit(reason) => context.unsupported(&reason),
         Stop::Unapproved(module) => context.unsupported(&format!(
             "requires host approval to get {module} from the public Go proxy"
         )),
         Stop::Error(error) => error,
-    })
+    })?;
+    let notes: Vec<_> = modules.ignored().into_iter().chain(unpinned).collect();
+    Ok((!notes.is_empty()).then(|| notes.join("; ")))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -424,7 +546,7 @@ pub(super) fn realize(
     _: &Path,
     _: &PublicGoProxy,
     _: &mut super::Upstream<'_>,
-) -> Result<(), BuildError> {
+) -> Result<Option<String>, BuildError> {
     let context = Context { drv, hook: HOOK };
     Err(context.unsupported("requires Linux or macOS"))
 }
