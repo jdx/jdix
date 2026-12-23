@@ -1907,6 +1907,14 @@ fn concurrent_staging_enforces_transfer_budget() {
     }
 }
 
+#[test]
+fn staging_runs_a_batch_ahead_only_with_descriptors_to_spare() {
+    assert_eq!(stage_ahead(4, true, None), 4 + STAGE_BATCH);
+    assert_eq!(stage_ahead(4, true, Some(1024)), 4 + STAGE_BATCH);
+    assert_eq!(stage_ahead(4, true, Some(1023)), 4);
+    assert_eq!(stage_ahead(4, false, None), 4);
+}
+
 // Publishing a batch waits for the disk. Workers stage the next batch
 // meanwhile, and no more than that.
 #[test]
@@ -1916,9 +1924,6 @@ fn staging_continues_while_a_batch_is_published() {
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let store_dir = File::open(&store).unwrap();
-    if !batched_sync(&store_dir).unwrap() {
-        return;
-    }
     let count = 3 * STAGE_BATCH;
     let mut archives = HashMap::new();
     let mut records = Vec::with_capacity(count);
@@ -1970,7 +1975,8 @@ fn staging_continues_while_a_batch_is_published() {
     };
     // Hold the first publication until the workers have gone as far as they
     // may, then a little longer to see that they stop there.
-    let limit = STAGE_BATCH + WORKERS + STAGE_BATCH;
+    let descriptors = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let limit = STAGE_BATCH + stage_ahead(WORKERS, true, descriptors);
     let mut during_first = None;
     let mut published = Vec::new();
     let mut check = |event: InstallEvent<'_>| {
@@ -2049,7 +2055,7 @@ fn staging_verifies_the_extracted_tree() {
 #[test]
 fn staged_snapshots_share_a_budget() {
     use super::fingerprint::{Budget, STAGED};
-    static BUDGET: Budget = Budget::new(1000);
+    static BUDGET: Budget = Budget::new(800);
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
@@ -2077,14 +2083,16 @@ fn staged_snapshots_share_a_budget() {
         }
     }
     assert!(held.len() > 1, "the first snapshot must fit");
+    // The refused snapshot's first entry fit, and its share came back.
     let left = BUDGET.left();
+    assert_eq!(left, 340);
     assert!(stage(&other).is_err());
-    assert_eq!(BUDGET.left(), left, "a refused snapshot returns its share");
+    assert_eq!(BUDGET.left(), left);
 
     held.remove(0);
     assert!(stage(&bytes).unwrap().fingerprint.is_some());
     held.clear();
-    assert_eq!(BUDGET.left(), 1000);
+    assert_eq!(BUDGET.left(), 800);
     STAGED.set(shared);
 }
 

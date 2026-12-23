@@ -1373,6 +1373,20 @@ fn commit_item_sequential<'a, R: Read, E: From<Error>>(
     Ok(())
 }
 
+/// How many objects staging may run ahead of the commits.
+///
+/// A batched commit stops for the flush of [STAGE_BATCH] objects, which is
+/// bound by the disk, so let the workers stage the next batch meanwhile. At
+/// most two batches, and an object per worker, then hold a stage and its
+/// lock descriptor. A process that may open few files, by its soft limit
+/// `descriptors`, goes without the second batch rather than run out.
+fn stage_ahead(workers: usize, batched: bool, descriptors: Option<u64>) -> usize {
+    // The usual soft limit on Linux.
+    const ROOM: u64 = 1024;
+    let next_batch = batched && descriptors.is_none_or(|limit| limit >= ROOM);
+    workers + if next_batch { STAGE_BATCH } else { 0 }
+}
+
 fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
     plan: &[PlannedObject<'a>],
     fetch_indices: &[usize],
@@ -1393,11 +1407,8 @@ fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
 
     let fetch_len = fetch_indices.len();
     let batched = commit.ctx.batched;
-    // How far staging may run ahead of the commits. A batched commit stops
-    // for the flush of [STAGE_BATCH] objects, which is bound by the disk, so
-    // let the workers stage the next batch meanwhile. At most two batches,
-    // and an object per worker, then hold a stage and its lock descriptor.
-    let ahead = workers + if batched { STAGE_BATCH } else { 0 };
+    let descriptors = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let ahead = stage_ahead(workers, batched, descriptors);
     let window = Mutex::new(StageWindow {
         next: 0,
         commit: 0,
