@@ -30,6 +30,7 @@ mod sealed;
 mod shell;
 #[cfg(target_os = "macos")]
 mod sign;
+mod snapshot;
 mod split;
 mod stale;
 mod store;
