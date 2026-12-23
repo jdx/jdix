@@ -1,16 +1,17 @@
 //! How much memory this process can still use without swapping, to bound
 //! concurrent evaluations.
+#[cfg(any(target_os = "linux", test))]
+use std::io;
 
 /// Bytes available now, or `None` when the system does not say.
 #[cfg(target_os = "linux")]
 pub fn available() -> Option<u64> {
-    let read = |path: &str| std::fs::read_to_string(path).ok();
-    let system = meminfo(&read("/proc/meminfo")?)?;
-    match std::fs::read_to_string("/proc/self/cgroup") {
-        Ok(groups) => within(system, &groups, read),
+    let read = |path: &str| std::fs::read_to_string(path);
+    let system = meminfo(&read("/proc/meminfo").ok()?)?;
+    match present(read("/proc/self/cgroup")).ok()? {
+        Some(groups) => within(system, &groups, read),
         // A kernel without cgroups.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(system),
-        Err(_) => None,
+        None => Some(system),
     }
 }
 
@@ -30,6 +31,16 @@ fn meminfo(text: &str) -> Option<u64> {
     let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
     kib.checked_mul(1024)
+}
+
+/// `None` for a file that does not exist. Any other failure stays an error.
+#[cfg(any(target_os = "linux", test))]
+fn present(read: io::Result<String>) -> io::Result<Option<String>> {
+    match read {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// The files of one cgroup version.
@@ -61,7 +72,7 @@ const V2: Files = Files {
 /// How much of `system` the cgroups in `groups`, from `/proc/self/cgroup`,
 /// leave this process, or `None` if there may be a limit that cannot be read.
 #[cfg(any(target_os = "linux", test))]
-fn within(system: u64, groups: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+fn within(system: u64, groups: &str, read: impl Fn(&str) -> io::Result<String>) -> Option<u64> {
     // Version 1 has one line for each hierarchy. If it controls memory,
     // version 2 does not.
     let v1 = groups.lines().find_map(|line| {
@@ -73,40 +84,48 @@ fn within(system: u64, groups: &str, read: impl Fn(&str) -> Option<String>) -> O
     });
     if let Some(path) = v1 {
         // Even its root has a limit, so without one the limit is unknown.
-        return left(&V1, path, read).map(|left| left.min(system));
+        return Some(left(&V1, path, read).ok()??.min(system));
     }
     let Some(path) = groups.lines().find_map(|line| line.strip_prefix("0::")) else {
         return Some(system);
     };
     // Groups without a limit may have no memory files, but every mounted
     // hierarchy has this one.
-    read(&format!("{}/cgroup.controllers", V2.root))?;
-    Some(left(&V2, path, read).map_or(system, |left| left.min(system)))
+    read(&format!("{}/cgroup.controllers", V2.root)).ok()?;
+    let left = left(&V2, path, read).ok()?;
+    Some(left.map_or(system, |left| left.min(system)))
 }
 
-/// What the tightest limit on `path` and its parents leaves. The page cache
-/// that the kernel can drop counts as available, as in `MemAvailable`. A
-/// container may see its own group as the root, and `path` from outside.
+/// What the tightest limit on `path` and its parents leaves, `None` without
+/// a limit, or an error if one cannot be read. The page cache that the kernel
+/// can drop counts as available, as in `MemAvailable`. A container may see its
+/// own group as the root, and `path` from outside.
 #[cfg(any(target_os = "linux", test))]
-fn left(files: &Files, path: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+fn left(
+    files: &Files,
+    path: &str,
+    read: impl Fn(&str) -> io::Result<String>,
+) -> io::Result<Option<u64>> {
+    let number = |text: &str| text.trim().parse::<u64>().map_err(io::Error::other);
     let mut path = path.trim_end_matches('/');
     let mut least = None;
     loop {
         let file = |name: &str| read(&format!("{}{path}/{name}", files.root));
-        let number = |name: &str| file(name)?.trim().parse::<u64>().ok();
         // Version 2 writes no limit as `max`, version 1 as a huge number.
-        if let (Some(limit), Some(used)) = (number(files.limit), number(files.used)) {
-            let cache = file("memory.stat")
-                .and_then(|stat| {
-                    let line = stat.lines().find_map(|l| l.strip_prefix(files.cache))?;
-                    line.trim().parse::<u64>().ok()
-                })
-                .unwrap_or(0);
-            let left = limit.saturating_sub(used.saturating_sub(cache));
+        if let Some(limit) = present(file(files.limit))?
+            && limit.trim() != "max"
+        {
+            let used = number(&file(files.used)?)?;
+            // Without this, less counts as available.
+            let cache = file("memory.stat").ok().and_then(|stat| {
+                let line = stat.lines().find_map(|l| l.strip_prefix(files.cache))?;
+                number(line).ok()
+            });
+            let left = number(&limit)?.saturating_sub(used.saturating_sub(cache.unwrap_or(0)));
             least = Some(least.map_or(left, |least: u64| least.min(left)));
         }
         let Some((parent, _)) = path.rsplit_once('/') else {
-            return least;
+            return Ok(least);
         };
         path = parent;
     }
@@ -153,12 +172,17 @@ mod tests {
         assert_eq!(meminfo("MemTotal: 100 kB\n"), None);
     }
 
+    const DENIED: &str = "denied";
+
     /// Reads from pairs of a path below `/sys/fs/cgroup/` and its content.
-    fn files<'a>(files: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    fn files<'a>(files: &'a [(&str, &str)]) -> impl Fn(&str) -> io::Result<String> + 'a {
         |path| {
-            let path = path.strip_prefix("/sys/fs/cgroup/")?;
-            let (_, text) = files.iter().find(|(name, _)| *name == path)?;
-            Some(format!("{text}\n"))
+            let path = path.strip_prefix("/sys/fs/cgroup/").unwrap();
+            match files.iter().find(|(name, _)| *name == path) {
+                Some((_, DENIED)) => Err(io::ErrorKind::PermissionDenied.into()),
+                Some((_, text)) => Ok(format!("{text}\n")),
+                None => Err(io::ErrorKind::NotFound.into()),
+            }
         }
     }
 
@@ -176,10 +200,8 @@ mod tests {
         assert_eq!(within(9000, "1:cpu:/x\n0::/a/b\n", &files), Some(500));
         assert_eq!(within(9000, "0::/\n", &files), Some(4900));
         assert_eq!(within(300, "0::/a/b\n", &files), Some(300));
-        // No limit, and one that cannot be read.
-        let mounted = |path: &str| path.ends_with("/cgroup.controllers").then(String::new);
+        let mounted = self::files(&[("cgroup.controllers", "cpu")]);
         assert_eq!(within(9000, "0::/a/b\n", mounted), Some(9000));
-        assert_eq!(within(9000, "0::/a/b\n", |_| None), None);
         assert_eq!(within(9000, "1:cpu:/x\n", &files), Some(9000));
     }
 
@@ -204,7 +226,35 @@ mod tests {
         ]);
         assert_eq!(within(9000, groups, &unlimited), Some(9000));
         // There is a limit, but nothing says what it is.
-        assert_eq!(within(9000, groups, |_| None), None);
+        assert_eq!(within(9000, groups, files(&[])), None);
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_read_is_unknown() {
+        let v2 = "0::/a/b\n";
+        assert_eq!(within(9000, v2, files(&[])), None);
+        // A readable parent says nothing about a tighter limit below it.
+        let parent = [
+            ("cgroup.controllers", "memory"),
+            ("a/memory.max", "1000"),
+            ("a/memory.current", "0"),
+        ];
+        assert_eq!(within(9000, v2, files(&parent)), Some(1000));
+        for child in [
+            vec![("a/b/memory.max", DENIED)],
+            vec![("a/b/memory.max", "nonsense"), ("a/b/memory.current", "1")],
+            vec![("a/b/memory.max", "500"), ("a/b/memory.current", DENIED)],
+            vec![("a/b/memory.max", "500")],
+        ] {
+            let all = [&parent[..], &child].concat();
+            assert_eq!(within(9000, v2, files(&all)), None, "{child:?}");
+        }
+        let v1 = [
+            ("memory/a/memory.limit_in_bytes", DENIED),
+            ("memory/memory.limit_in_bytes", "1000"),
+            ("memory/memory.usage_in_bytes", "0"),
+        ];
+        assert_eq!(within(9000, "4:memory:/a\n", files(&v1)), None);
     }
 
     #[test]
