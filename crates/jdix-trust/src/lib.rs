@@ -70,9 +70,11 @@
 //!   it none counts, and the project is [Answer::Revoked]. Entries are added at
 //!   the end, so a later `project` entry can't become their partner.
 //! - **What was taken back stays so.** Grants without a `project` entry count
-//!   for nothing. A yes that finds none removes them, except entries of kinds
-//!   it doesn't know, instead of bringing them back. So does
-//!   [TrustStore::clear_revoked]. Only these two end a [Answer::Revoked], and
+//!   for nothing, and neither do those beside a `trust` or `contents` entry
+//!   without its partner. A yes that finds such grants removes them, except
+//!   entries of kinds it doesn't know, instead of bringing them back. So does
+//!   [TrustStore::clear_revoked]. Beside an entry without its partner that goes
+//!   for all grants, also with a `project` entry from later. Only these two end a [Answer::Revoked], and
 //!   [Change::Allow], which starts anew with its one grant. [Change::Trust]
 //!   keeps such grants if there is neither a no nor the trace of one. The one
 //!   exception is `--untrust` of releases up to 1.3.0, which deletes the project

@@ -147,8 +147,9 @@ impl TrustStore {
     /// nothing, when it was recorded already.
     ///
     /// - [Answer::Trusted] also records the `project` grant. Beside a standing
-    ///   `project` grant it leaves other grants as they are. Without one they
-    ///   counted for nothing, and are removed rather than brought back. It ends
+    ///   `project` grant it leaves other grants as they are. Without one, or
+    ///   when the file shows a yes that was taken back, they counted for
+    ///   nothing, and are removed rather than brought back. It ends
     ///   a refusal, and then starts from an empty project file, so that nothing
     ///   from before comes back; entries of unknown kinds go as well. `via`
     ///   must not be `jdix trust`, which older releases write.

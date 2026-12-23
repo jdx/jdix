@@ -196,7 +196,21 @@ fn a_repository_that_refuses_does_so_for_a_source_in_it() {
     }
     let shown = done(&fx, &["--show", &reference]);
     assert!(shown.contains("so nothing here counts"), "{shown}");
+    // The source's no decides, whatever became of the repository's grants.
+    done(&fx, &["--ignore", &reference]);
     done(&fx, &[]);
+    let id = jdix_trust::project_id(&fx.flake).unwrap();
+    let file = store.dir().join(format!("v1/projects/{id}.json"));
+    let grants = fs::read(&file).unwrap();
+    fs::write(&file, "{").unwrap();
+    let (code, text) = trust(&fx, &["--allow", "project", &reference]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("is ignored"), "{text}");
+    // To end a no, the answer of the repository has to be known.
+    done(&fx, &["--untrust", &reference]);
+    let (code, text) = trust(&fx, &["--allow", "project", &reference]);
+    assert_eq!(code, Some(1), "{text}");
+    fs::write(&file, grants).unwrap();
     assert!(!done(&fx, &[&reference]).contains("does not count"));
 }
 
@@ -273,6 +287,7 @@ fn a_no_works_for_a_directory_that_is_gone() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_no_stops_hooks_and_variables_in_every_command() {
+    use std::os::unix::fs::PermissionsExt;
     let fx = Fixture::new();
     crate::keep_dev_shell(&fx, Some("echo hook-ran"));
     let root = fx.flake.display().to_string();
@@ -312,12 +327,22 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
     for args in without {
         assert!(stdout(&run(args)).contains("PYTHONPATH"), "{args:?}");
     }
+    let id = jdix_trust::project_id(&fx.flake).unwrap();
+    let file = store.dir().join(format!("v1/projects/{id}.json"));
     for flag in ["--ignore", "--untrust"] {
         done(&fx, &[flag]);
-        for beside in [false, true] {
-            if beside {
-                earlier();
+        for beside in ["nothing", "damaged", "grants"] {
+            match beside {
+                // The no decides, so it doesn't matter that nobody can read this.
+                "damaged" => fs::write(&file, "{").unwrap(),
+                "grants" => {
+                    fs::remove_file(&file).unwrap();
+                    earlier();
+                }
+                _ => {}
             }
+            let shown = done(&fx, &["--show"]);
+            assert_eq!(shown.contains("can't be read"), beside == "damaged");
             for args in with_hook {
                 let out = run(args);
                 assert_eq!(out.status.code(), Some(1), "{args:?}");
@@ -339,8 +364,20 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
         }
         let shown = done(&fx, &["--show"]);
         assert!(shown.contains("(nothing below counts)"), "{shown}");
+        // A no that can't be read safely is an error, not the lack of one.
+        let no = store.dir().join(format!("v1/refusals/{id}.json"));
+        let mode = |mode| fs::set_permissions(&no, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o666);
+        for args in with_hook.iter().chain(&without) {
+            let out = run(args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert_eq!(stdout(&out), "", "{args:?}");
+        }
+        mode(0o600);
     }
     // A yes to the project ends the no, and brings no earlier grant back.
+    done(&fx, &["--untrust"]);
+    fs::write(&file, "{").unwrap();
     done(&fx, &[]);
     for args in with_hook {
         assert_eq!(run(args).status.code(), Some(1), "{args:?}");

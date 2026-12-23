@@ -55,14 +55,19 @@ pub(super) fn standing(store: &TrustStore, source: &Path) -> Result<Standing> {
 /// every grant of both.
 fn standing_of(store: &TrustStore, source: &Path, project: PathBuf) -> Result<Standing> {
     let mut nos = refusals(store, source)?;
-    let grants = store.load(&project).map_err(fail)?;
+    let grants = store.load(&project).map_err(fail);
     if nos.is_empty() {
         // Another process may have recorded one, and grants beside it.
         nos = refusals(store, source)?;
     }
+    let grants = match grants {
+        // A no decides without them, so it doesn't matter if they are damaged.
+        Err(_) if !nos.is_empty() => None,
+        grants => Some(grants?),
+    };
     Ok(Standing {
-        granted: grants.project().is_some(),
-        grants: nos.is_empty().then_some(grants),
+        granted: grants.as_ref().is_some_and(|g| g.project().is_some()),
+        grants: grants.filter(|_| nos.is_empty()),
         nos,
         project,
     })
@@ -75,8 +80,16 @@ fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
         roots.push(source);
     }
     let mut nos = Vec::new();
+    let mut failed = None;
     for root in roots {
-        let declined = match store.answer(root).map_err(fail)? {
+        let answer = match store.answer(root) {
+            Ok(answer) => answer,
+            Err(err) => {
+                failed = Some(err);
+                continue;
+            }
+        };
+        let declined = match answer {
             None | Some(Answer::Trusted | Answer::ContentsOnly) => continue,
             Some(Answer::Declined) => true,
             // Any answer that is new here is no yes.
@@ -87,7 +100,11 @@ fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
             declined,
         });
     }
-    Ok(nos)
+    match failed {
+        // The no of the other one decides.
+        Some(err) if nos.is_empty() => Err(fail(err)),
+        _ => Ok(nos),
+    }
 }
 
 /// None without a no for the source at `source`. Else why nothing may be asked,
@@ -1339,12 +1356,17 @@ fn list(store: &TrustStore, root: &Path, gone: bool) -> Result<()> {
     let answered = store.answered(root).map_err(fail)?;
     let answer = answered.as_ref().map(|answered| answered.answer());
     let refused = !matches!(answer, None | Some(Answer::Trusted | Answer::ContentsOnly));
-    let grants = match store.show(root) {
+    let mut damaged = None;
+    let grants = match store.show(root).map_err(fail) {
         // Beside a no it doesn't matter what else is there.
-        Err(_) if refused => None,
-        grants => grants.map_err(fail)?,
+        Err(err) if refused => {
+            damaged = Some(err);
+            None
+        }
+        grants => grants?,
     };
     match &grants {
+        None if damaged.is_some() => println!("{}", shown(root)),
         Some(_) => println!("{}", shown(root)),
         None => println!("{} has no grants", shown(root)),
     }
@@ -1375,6 +1397,10 @@ fn list(store: &TrustStore, root: &Path, gone: bool) -> Result<()> {
                 }
             );
         }
+    }
+    if let Some(err) = damaged {
+        let line = format!("  (its grants can't be read, and don't count anyway: {err})");
+        println!("{}", one_line(&line));
     }
     if let Some(grants) = &grants {
         // `trust` is the answer above.
