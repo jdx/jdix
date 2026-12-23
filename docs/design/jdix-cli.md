@@ -420,8 +420,9 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
   as if they ran one by one. Builds do run one by one, and no evaluation runs during a
   build. After a failure without `--keep-going`, jdix waits for the evaluations already
   running before it exits. It may by then have fetched the sources of later
-  installables. A source that fails verification early is reported on its turn, not
-  fetched again.
+  installables. A flake that changes while the command runs may be used as it was at the
+  start. A source that fails verification early is reported on its turn, not fetched
+  again.
 - Exit: 0, or 1 on any failure.
 
 Mapping, all inside `jdix-flake` (jdix only formats the result):

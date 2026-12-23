@@ -53,6 +53,11 @@ impl Session {
     /// `finish` can build: it is called once the running evaluations have
     /// ended, and no other starts until it returns.
     ///
+    /// Flakes and their inputs may all be read before the first call to
+    /// `finish`, and a flake named more than once may be read once. If `finish`
+    /// changes a flake that a later package names, that package may still
+    /// come from the old one. Evaluate it in another call instead.
+    ///
     /// An error from `finish` stops: no further evaluation starts and nothing
     /// more is reported. Later packages may already have been evaluated. To
     /// go on after a failed evaluation, return `Ok`.
