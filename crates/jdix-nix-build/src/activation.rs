@@ -401,19 +401,39 @@ impl ActivationCache {
         flake: &LocalFlake,
         evaluate: impl FnOnce() -> Result<TracedResolution, E>,
     ) -> Result<CachedResolution, E> {
-        let miss = match self.lookup_snapshot(key, flake) {
-            Lookup::Hit(hit) => match hit.resolved() {
-                Ok(resolved) => {
-                    return Ok(CachedResolution {
-                        resolved,
-                        reuse: Reuse::Hit,
-                    });
-                }
-                // Storing the fresh result replaces the damaged entry.
-                Err(_) => Miss::Unreadable,
-            },
-            Lookup::Miss(miss) => miss,
-        };
+        match self.saved(key, flake) {
+            Ok(resolved) => Ok(CachedResolution {
+                resolved,
+                reuse: Reuse::Hit,
+            }),
+            Err(miss) => self.resolve_missed(key, flake, miss, evaluate),
+        }
+    }
+
+    /// The first half of [Self::resolve]: the saved evaluation, or why there
+    /// is none. For a caller that has work to do before it evaluates, such as
+    /// fetching the inputs of several evaluations at once.
+    pub fn saved(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+    ) -> Result<ResolvedInstallable, Miss> {
+        match self.lookup_snapshot(key, flake) {
+            // Storing a fresh result replaces a damaged entry.
+            Lookup::Hit(hit) => hit.resolved().map_err(|_| Miss::Unreadable),
+            Lookup::Miss(miss) => Err(miss),
+        }
+    }
+
+    /// The second half of [Self::resolve]: evaluate after `miss`, which
+    /// [Self::saved] returned for this key and snapshot, and save the result.
+    pub fn resolve_missed<E>(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+        miss: Miss,
+        evaluate: impl FnOnce() -> Result<TracedResolution, E>,
+    ) -> Result<CachedResolution, E> {
         let traced = evaluate()?;
         let reuse = match self.store(key, flake, &traced, b"") {
             Ok(Ok(())) => Reuse::Stored(miss),

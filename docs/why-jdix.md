@@ -61,4 +61,4 @@ Because `jdix` shares its core libraries, store, and automatic garbage collector
 
 ## What jdix is *not*
 
-`jdix` is built for **developer workflows and CI**, not operating-system administration. NixOS system configuration (`nixos-rebuild`), multi-user shared build daemons, and legacy `nix-env` profiles are currently out of scope.
+`jdix` is built for **developer workflows and CI**, not operating-system administration. It evaluates NixOS system closures, but does not build complete ones yet and does not activate them. NixOS system management (`nixos-rebuild`), multi-user shared build daemons, and legacy `nix-env` profiles are currently out of scope.

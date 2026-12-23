@@ -376,6 +376,30 @@ fn a_dev_shell_reuses_its_evaluation() {
 }
 
 #[test]
+fn several_installables_reuse_their_evaluations() {
+    let project = Project::new();
+    let args = [
+        "-v",
+        "build",
+        "--dry-run",
+        "--json",
+        ".#default",
+        ".#revision",
+    ];
+    let first = project.jdix(&args);
+    assert_success(&first);
+    assert!(!reused(&first));
+    project.remove_input();
+    let second = project.jdix(&args);
+    assert_success(&second);
+    assert_eq!(stdout(&first), stdout(&second));
+    let hits = stderr(&second)
+        .matches("reusing the saved evaluation of ")
+        .count();
+    assert_eq!(hits, 2);
+}
+
+#[test]
 fn an_unusable_cache_directory_only_costs_the_evaluation() {
     let project = Project::new();
     project.dry_run(&[]);
