@@ -20,6 +20,11 @@
 //! are those with a lock override, which the files on the host do not show.
 //! Any mismatch, unreadable entry or error is a miss, so the caller
 //! evaluates again; a lookup never returns a stale result.
+//!
+//! [ActivationCache::resolve] does all of this for a [LocalFlake] that is
+//! already open. It compares the trace with that snapshot and its own Git
+//! metadata instead of the host tree, so a hit describes exactly the source
+//! the caller authorized and goes on to use.
 use crate::{
     BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable, TracedResolution,
 };
@@ -40,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 16] = b"mise-pkg-activ\x00\x01";
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 // A file changed less than this long before it was fingerprinted could
 // change again without a visible stat change, so it is always rehashed.
 const RACY: Duration = Duration::from_secs(2);
@@ -128,6 +133,15 @@ pub struct Activation {
 }
 
 impl Activation {
+    fn new(file: File, stored: Header, result: (u64, u64)) -> Self {
+        Self {
+            payload: stored.payload,
+            drv_path: stored.drv_path,
+            file,
+            result,
+        }
+    }
+
     /// The bytes the caller stored with the result.
     pub fn payload(&self) -> &[u8] {
         &self.payload
@@ -201,6 +215,33 @@ pub enum Miss {
     Changed(String),
     /// A host error while checking. Holds its description.
     Error(String),
+    /// The key does not describe the flake, or the flake cannot have an
+    /// entry: it has a lock override or expanded Git submodules.
+    Key,
+}
+
+/// What [ActivationCache::resolve] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Reuse {
+    /// Returned the saved evaluation. Nothing was evaluated.
+    Hit,
+    /// Evaluated and saved the result.
+    Stored(Miss),
+    /// Evaluated. The result cannot be cached.
+    Skipped(Miss, Skipped),
+    /// Evaluated. Saving the result failed. Holds the error's description.
+    Failed(Miss, String),
+}
+
+/// The outcome of [ActivationCache::resolve].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct CachedResolution {
+    /// The saved or fresh evaluation result.
+    pub resolved: ResolvedInstallable,
+    /// Where it came from.
+    pub reuse: Reuse,
 }
 
 /// Why [ActivationCache::store] did not save a result.
@@ -217,6 +258,10 @@ pub enum Skipped {
     Overrides,
     /// The snapshot includes expanded Git submodules.
     Submodules,
+    /// A locked input could not be had. The evaluation did not need it, but
+    /// the next one has to try again and report on it. See
+    /// [FetchedSources::unavailable](crate::FetchedSources::unavailable).
+    Inputs,
     /// The key or the evaluation does not describe this snapshot.
     Key,
     /// A file the evaluation read changed after the snapshot was taken.
@@ -278,31 +323,12 @@ impl ActivationCache {
     /// the same tree would not. Entries describe the lock file, so evaluate
     /// without a lookup when inputs are overridden.
     pub fn lookup(&self, key: &ActivationKey<'_>, source: ActivationSource<'_>) -> Lookup {
-        let name = entry_name(key);
-        let (file, mut stored, result) = match read_header(self.fd.as_fd(), &name) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return Lookup::Miss(Miss::Absent),
-            Err(_) => return Lookup::Miss(Miss::Unreadable),
-        };
-        if stored.key != key_text(key) {
-            return Lookup::Miss(Miss::Unreadable);
-        }
-        match evaluator_identity() {
-            Some(identity) if identity == stored.evaluator => {}
-            _ => return Lookup::Miss(Miss::Evaluator),
-        }
-        if stored.archive != source.archive
-            || !git_matches(&stored.git, source.git, stored.metadata)
-        {
-            return Lookup::Miss(Miss::Git);
-        }
-        // As for Git metadata, whether the field exists is always visible.
         let last_modified = source.last_modified.filter(|_| source.git.is_none());
-        if stored.last_modified.is_some() != last_modified.is_some()
-            || (stored.metadata && stored.last_modified != last_modified)
-        {
-            return Lookup::Miss(Miss::LastModified);
-        }
+        let (file, mut stored, result) =
+            match self.entry(key, source.git, source.archive, last_modified) {
+                Ok(entry) => entry,
+                Err(miss) => return Lookup::Miss(miss),
+            };
         let mut host = match Host::new(key.root, source.include, source.gitlinks) {
             Ok(host) => host,
             Err(miss) => return Lookup::Miss(miss),
@@ -323,14 +349,136 @@ impl ActivationCache {
                 let _ = self.write(key, &stored, &section, Some(file_id(&stat)));
             }
         } else {
-            self.touch(&name);
+            self.touch(&entry_name(key));
         }
-        Lookup::Hit(Box::new(Activation {
-            payload: std::mem::take(&mut stored.payload),
-            drv_path: std::mem::take(&mut stored.drv_path),
-            file,
-            result,
-        }))
+        Lookup::Hit(Box::new(Activation::new(file, stored, result)))
+    }
+
+    /// Like [Self::lookup], but compare the entry with the snapshot in
+    /// `flake` and the metadata attached to it, never with the host tree. A
+    /// hit is what evaluating this snapshot returns, whatever happened to
+    /// the host since it was taken. A flake with a lock override or expanded
+    /// submodules always misses. See [LocalFlake::activation_key].
+    pub fn lookup_snapshot(&self, key: &ActivationKey<'_>, flake: &LocalFlake) -> Lookup {
+        if flake.has_overrides()
+            || flake.git().is_some_and(LocalGitRevision::has_submodules)
+            || key.flake_dir != flake.flake_dir()
+            || key.profile != flake.profile()
+        {
+            return Lookup::Miss(Miss::Key);
+        }
+        let entry = self.entry(key, flake.git(), flake.is_archive(), flake.last_modified());
+        let (file, stored, result) = match entry {
+            Ok(entry) => entry,
+            Err(miss) => return Lookup::Miss(miss),
+        };
+        // The same NAR holds the same files. Otherwise only the files the
+        // evaluation read have to be the same.
+        if stored.snapshot != flake.nar_hash()
+            && let Err(miss) = check_snapshot(&stored.facts, flake)
+        {
+            return Lookup::Miss(miss);
+        }
+        self.touch(&entry_name(key));
+        Lookup::Hit(Box::new(Activation::new(file, stored, result)))
+    }
+
+    /// Return the saved evaluation of this snapshot, or call `evaluate` and
+    /// save what it returns. `evaluate` must evaluate `key`'s selection of
+    /// `flake`, with [LocalFlake::resolve_installable_traced] or
+    /// [LocalFlake::resolve_with_imports_traced]. On a hit it is not called,
+    /// so fetch and verify the locked inputs inside it.
+    ///
+    /// Only an error from `evaluate` is an error here. A cache that cannot
+    /// be read or written costs an evaluation and nothing else.
+    ///
+    /// Authorize the source and decide every trust question before calling
+    /// this, as for a fresh evaluation, and mix the answers into
+    /// [ActivationKey::salt].
+    pub fn resolve<E>(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+        evaluate: impl FnOnce() -> Result<TracedResolution, E>,
+    ) -> Result<CachedResolution, E> {
+        match self.saved(key, flake) {
+            Ok(resolved) => Ok(CachedResolution {
+                resolved,
+                reuse: Reuse::Hit,
+            }),
+            Err(miss) => self.resolve_missed(key, flake, miss, evaluate),
+        }
+    }
+
+    /// The first half of [Self::resolve]: the saved evaluation, or why there
+    /// is none. For a caller that has work to do before it evaluates, such as
+    /// fetching the inputs of several evaluations at once.
+    pub fn saved(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+    ) -> Result<ResolvedInstallable, Miss> {
+        match self.lookup_snapshot(key, flake) {
+            // Storing a fresh result replaces a damaged entry.
+            Lookup::Hit(hit) => hit.resolved().map_err(|_| Miss::Unreadable),
+            Lookup::Miss(miss) => Err(miss),
+        }
+    }
+
+    /// The second half of [Self::resolve]: evaluate after `miss`, which
+    /// [Self::saved] returned for this key and snapshot, and save the result.
+    pub fn resolve_missed<E>(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+        miss: Miss,
+        evaluate: impl FnOnce() -> Result<TracedResolution, E>,
+    ) -> Result<CachedResolution, E> {
+        let traced = evaluate()?;
+        let reuse = match self.store(key, flake, &traced, b"") {
+            Ok(Ok(())) => Reuse::Stored(miss),
+            Ok(Err(skipped)) => Reuse::Skipped(miss, skipped),
+            Err(err) => Reuse::Failed(miss, err.to_string()),
+        };
+        Ok(CachedResolution {
+            resolved: traced.into_resolved(),
+            reuse,
+        })
+    }
+
+    // The entry for `key`, if this evaluator saved it for a source with the
+    // same metadata, as far as the evaluation could see it. Its facts are
+    // still to be checked. `last_modified` is None for a Git tree.
+    fn entry(
+        &self,
+        key: &ActivationKey<'_>,
+        git: Option<&LocalGitRevision>,
+        archive: bool,
+        last_modified: Option<u64>,
+    ) -> Result<OpenEntry, Miss> {
+        let entry = match read_header(self.fd.as_fd(), &entry_name(key)) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err(Miss::Absent),
+            Err(_) => return Err(Miss::Unreadable),
+        };
+        let stored = &entry.1;
+        if stored.key != key_text(key) {
+            return Err(Miss::Unreadable);
+        }
+        match evaluator_identity() {
+            Some(identity) if identity == stored.evaluator => {}
+            _ => return Err(Miss::Evaluator),
+        }
+        if stored.archive != archive || !git_matches(&stored.git, git, stored.metadata) {
+            return Err(Miss::Git);
+        }
+        // As for Git metadata, whether the field exists is always visible.
+        if stored.last_modified.is_some() != last_modified.is_some()
+            || (stored.metadata && stored.last_modified != last_modified)
+        {
+            return Err(Miss::LastModified);
+        }
+        Ok(entry)
     }
 
     /// Save a traced evaluation of `flake` for `key` and the caller's
@@ -347,8 +495,11 @@ impl ActivationCache {
     ) -> Result<Result<(), Skipped>, BuildError> {
         let resolved = traced.resolved();
         let reads = traced.reads();
-        if !resolved.closure.imported_outputs.is_empty() {
+        if traced.imported() || !resolved.closure.imported_outputs.is_empty() {
             return Ok(Err(Skipped::Imports));
+        }
+        if traced.incomplete() {
+            return Ok(Err(Skipped::Inputs));
         }
         if traced.fetched() {
             return Ok(Err(Skipped::Fetches));
@@ -393,6 +544,7 @@ impl ActivationCache {
         let stored = Header {
             key: key_text(key),
             evaluator,
+            snapshot: source.nar_hash().to_owned(),
             lock: hex(&Sha256::digest(flake.lock())),
             git: flake.git().map(StoredGit::from),
             archive: flake.is_archive(),
@@ -877,17 +1029,7 @@ fn record(
         facts.nodes.insert(text.to_owned(), node);
     }
     if !listings.is_empty() {
-        let mut children: HashMap<&[u8], Vec<(&[u8], Kind)>> = HashMap::new();
-        for (path, entry) in &index {
-            if path.is_empty() {
-                continue;
-            }
-            let (parent, name) = split(path);
-            children
-                .entry(parent)
-                .or_default()
-                .push((name, Kind::of(entry)));
-        }
+        let children = children(&index);
         for path in listings {
             let Ok(text) = std::str::from_utf8(path) else {
                 return Ok(Err(Skipped::Path));
@@ -906,6 +1048,73 @@ fn record(
         }
     }
     Ok(Ok(facts))
+}
+
+// Every directory's children in a snapshot, in path order.
+fn children<'i>(index: &BTreeMap<&'i [u8], Entry<'_>>) -> HashMap<&'i [u8], Vec<(&'i [u8], Kind)>> {
+    let mut children: HashMap<&[u8], Vec<(&[u8], Kind)>> = HashMap::new();
+    for (path, entry) in index {
+        if path.is_empty() {
+            continue;
+        }
+        let (parent, name) = split(path);
+        children
+            .entry(parent)
+            .or_default()
+            .push((name, Kind::of(entry)));
+    }
+    children
+}
+
+// Compare what an evaluation read with another snapshot of the source.
+fn check_snapshot(facts: &Facts, flake: &LocalFlake) -> Result<(), Miss> {
+    let source = flake.source().map_err(host_error)?;
+    let index: BTreeMap<&[u8], Entry<'_>> = source.entries().collect();
+    for (path, node) in &facts.nodes {
+        let same = match (node, index.get(path.as_bytes())) {
+            (Node::Absent, None) | (Node::Directory, Some(Entry::Directory)) => true,
+            (Node::Symlink(saved), Some(Entry::Symlink { target })) => saved == target,
+            (
+                Node::File {
+                    executable: saved,
+                    size,
+                    sha256,
+                    stat: _,
+                },
+                Some(Entry::Regular {
+                    contents,
+                    executable,
+                }),
+            ) => {
+                let bytes = contents.bytes().map_err(host_error)?;
+                saved == executable
+                    && *size == bytes.len() as u64
+                    && *sha256 == hex(&Sha256::digest(bytes))
+            }
+            _ => false,
+        };
+        if !same {
+            return Err(Miss::Changed(path.clone()));
+        }
+    }
+    if facts.listings.is_empty() {
+        return Ok(());
+    }
+    let children = children(&index);
+    for (path, saved) in &facts.listings {
+        let current = children.get(path.as_bytes()).map_or(&[][..], Vec::as_slice);
+        let same = (path.is_empty()
+            || matches!(index.get(path.as_bytes()), Some(Entry::Directory)))
+            && current.len() == saved.len()
+            && current
+                .iter()
+                .zip(saved)
+                .all(|((name, kind), (saved, was))| *name == saved.as_bytes() && kind == was);
+        if !same {
+            return Err(Miss::Changed(path.clone()));
+        }
+    }
+    Ok(())
 }
 
 fn within(path: &[u8], tree: &[u8]) -> bool {
@@ -1414,6 +1623,8 @@ impl StoredResult {
 struct Header {
     key: String,
     evaluator: String,
+    // The NAR hash of the snapshot that was evaluated.
+    snapshot: String,
     // Recorded for diagnostics. The lock file is also a traced node.
     lock: String,
     git: Option<StoredGit>,

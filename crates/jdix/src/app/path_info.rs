@@ -82,13 +82,13 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
                 attr,
                 outputs,
             } => {
-                let (flake, inputs) = session.open_available(&flake)?;
                 let fetches = session.fetches();
-                let resolved =
-                    session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
-                for name in select_outputs(&resolved.closure, &outputs)? {
-                    let drv = resolved.closure.drv_path.clone();
-                    roots.push((resolved.closure.outputs()[&name].clone(), Some(drv)));
+                let evaluation =
+                    session.evaluate_available(&flake, Select::Package(&attr), &fetches)?;
+                let closure = &evaluation.resolved.closure;
+                for name in select_outputs(closure, &outputs)? {
+                    let drv = closure.drv_path.clone();
+                    roots.push((closure.outputs()[&name].clone(), Some(drv)));
                 }
             }
         }

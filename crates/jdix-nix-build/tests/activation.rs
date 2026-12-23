@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use jdix_nix_build::activation::{
-    ActivationCache, ActivationKey, ActivationLimits, ActivationSource, Lookup, Miss, Skipped,
+    ActivationCache, ActivationKey, ActivationLimits, ActivationSource, Lookup, Miss, Reuse,
+    Skipped,
 };
 use jdix_nix_build::{
     ClosureProfile, FetchedArchive, Installable, LocalFlake, LocalGitRevision, LockedFetch,
@@ -1236,4 +1237,248 @@ fn round_trips_and_verifies_builtins_to_file_generated_texts() {
         hit.closure.generated_texts,
         resolved.closure.generated_texts
     );
+}
+
+// Resolve through the cache as a command does.
+fn resolve(
+    project: &Project,
+    flake: &LocalFlake,
+    (installable, system, salt): (Installable<'_>, &str, &[u8]),
+) -> (ResolvedInstallable, Reuse) {
+    let key = flake.activation_key(&project.root, system, installable, salt);
+    let found = project
+        .cache()
+        .resolve(&key, flake, || {
+            Ok::<_, std::convert::Infallible>(traced(flake, system, installable))
+        })
+        .unwrap();
+    (found.resolved, found.reuse)
+}
+
+const SELECTED: (Installable<'static>, &str, &[u8]) = (DEFAULT, SYSTEM, b"salt");
+
+#[test]
+fn an_unchanged_snapshot_is_never_evaluated_again() {
+    let project = Project::new();
+    let flake = project.snapshot();
+    let (first, reuse) = resolve(&project, &flake, SELECTED);
+    assert_eq!(reuse, Reuse::Stored(Miss::Absent));
+
+    // Edits to files the evaluation never read change the snapshot, not the
+    // result.
+    for edit in [None, Some("README.md"), Some("src/ignored.txt")] {
+        if let Some(path) = edit {
+            project.write(path, "edited");
+        }
+        let flake = project.snapshot();
+        let key = flake.activation_key(&project.root, SYSTEM, DEFAULT, b"salt");
+        let found = project
+            .cache()
+            .resolve(&key, &flake, || -> Result<_, String> {
+                panic!("evaluated again after editing {edit:?}")
+            })
+            .unwrap();
+        assert_eq!(found.reuse, Reuse::Hit);
+        assert_eq!(found.resolved, first);
+        assert_eq!(
+            found.resolved,
+            traced(&flake, SYSTEM, DEFAULT).into_resolved()
+        );
+    }
+}
+
+#[test]
+fn every_change_an_evaluation_could_see_evaluates_again() {
+    type Edit = fn(&Project);
+    let edits: [(Edit, &str); 8] = [
+        (|p| p.write("data.txt", "DATA"), "data.txt"),
+        (|p| p.write("lib.nix", "{ value = \"bil\"; }"), "lib.nix"),
+        (|p| p.write("optional.nix", "{}"), "optional.nix"),
+        (|p| p.write("modules/b.nix", "{}"), "modules"),
+        (|p| p.write("src/main.c", "int niam;"), "src/main.c"),
+        (|p| p.write("flake.nix", &format!("{FLAKE}\n")), "flake.nix"),
+        (
+            |p| p.write("flake.lock", &format!("{LOCK}\n")),
+            "flake.lock",
+        ),
+        (
+            |p| {
+                fs::remove_file(p.root.join("modules/a.nix")).unwrap();
+                fs::create_dir(p.root.join("modules/a.nix")).unwrap();
+            },
+            "modules",
+        ),
+    ];
+    for (edit, path) in edits {
+        let project = Project::new();
+        resolve(&project, &project.snapshot(), SELECTED);
+        edit(&project);
+        let flake = project.snapshot();
+        let (resolved, reuse) = resolve(&project, &flake, SELECTED);
+        assert_eq!(reuse, Reuse::Stored(changed(path)));
+        assert_eq!(resolved, traced(&flake, SYSTEM, DEFAULT).into_resolved());
+        assert_eq!(resolve(&project, &flake, SELECTED).1, Reuse::Hit);
+    }
+}
+
+#[test]
+fn a_snapshot_lookup_compares_the_selection_policy_and_metadata() {
+    let mut project = Project::new();
+    project.git = Some(LocalGitRevision::clean(REV, 1, Some(1)).unwrap());
+    let flake = project.snapshot();
+    resolve(&project, &flake, SELECTED);
+    for other in [
+        (DEFAULT, "aarch64-linux", &b"salt"[..]),
+        (Installable::DevShell(None), SYSTEM, b"salt"),
+        (Installable::Package("default"), SYSTEM, b"salt"),
+        (DEFAULT, SYSTEM, b"another policy"),
+    ] {
+        assert_eq!(
+            resolve(&project, &flake, other).1,
+            Reuse::Stored(Miss::Absent),
+            "{other:?}"
+        );
+    }
+    let larger = project
+        .snapshot()
+        .with_closure_profile(ClosureProfile::Nixpkgs);
+    assert_eq!(
+        resolve(&project, &larger, SELECTED).1,
+        Reuse::Stored(Miss::Absent)
+    );
+    // A key made for another profile or directory never answers.
+    let key = larger.activation_key(&project.root, SYSTEM, DEFAULT, b"salt");
+    assert!(matches!(
+        project.cache().lookup_snapshot(&key, &flake),
+        Lookup::Miss(Miss::Key)
+    ));
+
+    // Another commit of the same files matters only if the evaluation used
+    // the revision. A dirty tree always does.
+    let rev = (Installable::Package("rev"), SYSTEM, &b"salt"[..]);
+    resolve(&project, &flake, rev);
+    project.git = Some(LocalGitRevision::clean(OTHER_REV, 2, Some(2)).unwrap());
+    let flake = project.snapshot();
+    assert_eq!(resolve(&project, &flake, SELECTED).1, Reuse::Hit);
+    let (resolved, reuse) = resolve(&project, &flake, rev);
+    assert_eq!(reuse, Reuse::Stored(Miss::Git));
+    assert!(resolved.closure.drv_path.ends_with("-rev-89abcde.drv"));
+    project.git = Some(LocalGitRevision::dirty(OTHER_REV, 2).unwrap());
+    let flake = project.snapshot();
+    assert_eq!(
+        resolve(&project, &flake, SELECTED).1,
+        Reuse::Stored(Miss::Git)
+    );
+}
+
+#[test]
+fn a_snapshot_lookup_ignores_later_edits_on_the_host() {
+    let project = Project::new();
+    let before = project.snapshot();
+    let (first, _) = resolve(&project, &before, SELECTED);
+    project.write("data.txt", "DATA");
+    // The host moved on, but this snapshot is what the caller goes on to use.
+    let (resolved, reuse) = resolve(&project, &before, SELECTED);
+    assert_eq!((resolved, reuse), (first, Reuse::Hit));
+    assert_eq!(project.miss(DEFAULT), Miss::Absent);
+    // An evaluation of a snapshot the host no longer matches is not saved.
+    let system = "aarch64-linux";
+    assert_eq!(
+        resolve(&project, &before, (DEFAULT, system, b"salt")).1,
+        Reuse::Skipped(Miss::Absent, Skipped::Changed("data.txt".into()))
+    );
+}
+
+#[test]
+fn a_damaged_result_is_evaluated_again_and_replaced() {
+    let project = Project::new();
+    let flake = project.snapshot();
+    let (first, _) = resolve(&project, &flake, SELECTED);
+    let entry = fs::read_dir(project.cache_dir.path().join("activation"))
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "entry"))
+        .unwrap();
+    // The header still verifies; only the result does not.
+    let mut bytes = fs::read(&entry).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&entry, bytes).unwrap();
+    let (resolved, reuse) = resolve(&project, &flake, SELECTED);
+    assert_eq!(resolved, first);
+    assert_eq!(reuse, Reuse::Stored(Miss::Unreadable));
+    assert_eq!(resolve(&project, &flake, SELECTED).1, Reuse::Hit);
+}
+
+#[test]
+fn a_failed_evaluation_is_reported_and_not_saved() {
+    let project = Project::new();
+    let flake = project.snapshot();
+    let key = flake.activation_key(&project.root, SYSTEM, DEFAULT, b"salt");
+    let failed = project.cache().resolve(&key, &flake, || Err("failed"));
+    assert_eq!(failed.unwrap_err(), "failed");
+    assert_eq!(
+        resolve(&project, &flake, SELECTED).1,
+        Reuse::Stored(Miss::Absent)
+    );
+}
+
+#[test]
+fn an_overridden_lock_neither_finds_nor_leaves_an_entry() {
+    let project = Project::new();
+    resolve(&project, &project.snapshot(), SELECTED);
+    let mut overridden = project.snapshot();
+    overridden.set_lock_override(LOCK.into(), Vec::new());
+    assert_eq!(
+        resolve(&project, &overridden, SELECTED).1,
+        Reuse::Skipped(Miss::Key, Skipped::Overrides)
+    );
+}
+
+#[test]
+fn an_evaluation_that_reads_a_build_output_is_not_cached() {
+    struct Refuse;
+    impl LockedFetcher for Refuse {
+        fn fetch(&self, _: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+            panic!("nothing is fetched")
+        }
+    }
+    let project = Project::new();
+    project.write(
+        "flake.nix",
+        r#"{ outputs = { self }: let
+  mk = name: derivation { inherit name; system = "x86_64-linux"; builder = "/never"; };
+in {
+  packages.x86_64-linux.default = mk (import (mk "generator"));
+  packages.x86_64-linux.plain = mk "plain";
+}; }"#,
+    );
+    let flake = project.snapshot();
+    let inputs = flake.fetch(no_network).unwrap();
+    let run = |name: &'static str| {
+        let installable = Installable::Package(name);
+        let key = flake.activation_key(&project.root, SYSTEM, installable, b"salt");
+        project.cache().resolve(&key, &flake, || {
+            flake.resolve_with_imports_traced(&inputs, SYSTEM, installable, &Refuse, |producer| {
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join("default.nix"), "\"generated\"").unwrap();
+                let output = jdix_store::source::SourceSnapshot::capture(
+                    dir.path(),
+                    |_| true,
+                    &BTreeSet::new(),
+                )
+                .unwrap();
+                Ok((producer.outputs()["out"].clone(), output))
+            })
+        })
+    };
+    for _ in 0..2 {
+        let found = run("").unwrap();
+        assert!(found.resolved.closure.drv_path.ends_with("-generated.drv"));
+        assert_eq!(found.reuse, Reuse::Skipped(Miss::Absent, Skipped::Imports));
+    }
+    // The same entry point caches what needs no build.
+    let fresh = run("plain").unwrap();
+    assert_eq!(fresh.reuse, Reuse::Stored(Miss::Absent));
+    let again = run("plain").unwrap();
+    assert_eq!((again.resolved, again.reuse), (fresh.resolved, Reuse::Hit));
 }

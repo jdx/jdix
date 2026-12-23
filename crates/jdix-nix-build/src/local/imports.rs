@@ -11,7 +11,35 @@ use crate::{
 use jdix_nix_eval::verified::{
     AvailableInputs, FlakeClosure, SourceOptions, plan_installable_with_available,
 };
+use jdix_store::source::LargeSource;
+use std::cell::Cell;
 use std::io::{self, Read};
+
+type Planner<'a> = dyn Fn(Sources<'_>) -> Result<EvaluationStep, jdix_nix_eval::Error> + 'a;
+
+// Evaluate with `plan`, realizing each output that a read demands.
+fn resolve_outputs(
+    installable: Installable<'_>,
+    trees: &[FetchTree<'_>],
+    plan: &Planner<'_>,
+    mut realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+) -> Result<ResolvedInstallable, BuildError> {
+    retry(
+        installable,
+        GitDemands::default(),
+        |_| -> io::Result<io::Empty> { Err(io::ErrorKind::PermissionDenied.into()) },
+        |held| {
+            let realizer = held.realizer.map(Narrow);
+            plan(Sources {
+                trees,
+                imports: held.imports,
+                realizer: realizer.as_ref().map(|narrow| narrow as _),
+            })
+        },
+        |producer, _| realize(producer),
+    )
+    .map(|answer| answer.resolved)
+}
 
 impl LocalFlake {
     /// Plan a trusted selection offline. If evaluation needs an intermediate
@@ -77,30 +105,47 @@ impl LocalFlake {
         self.resolve_imports(inputs, system, installable, (trees, Some(fetcher)), realize)
     }
 
+    /// Like [Self::resolve_with_imports_trusted_with_fetches], recording
+    /// what the evaluation reads as [Self::resolve_installable_traced] does.
+    /// [crate::activation::ActivationCache::store] refuses the result if
+    /// evaluation called `realize`.
+    pub fn resolve_with_imports_traced(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        fetcher: &dyn LockedFetcher,
+        mut realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<crate::TracedResolution, BuildError> {
+        let imported = Cell::new(false);
+        let mut traced = self.trace(
+            inputs,
+            system,
+            installable,
+            Some(fetcher),
+            |root, fetcher| {
+                self.with_planner_at(root, inputs, system, installable, fetcher, |plan| {
+                    resolve_outputs(installable, &[], plan, |producer| {
+                        imported.set(true);
+                        realize(producer)
+                    })
+                })
+            },
+        )?;
+        traced.imported = imported.get();
+        Ok(traced)
+    }
+
     fn resolve_imports(
         &self,
         inputs: &FetchedSources,
         system: &str,
         installable: Installable<'_>,
         (trees, fetcher): (&[FetchTree<'_>], Option<&dyn LockedFetcher>),
-        mut realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+        realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
     ) -> Result<ResolvedInstallable, BuildError> {
         self.with_planner(inputs, system, installable, fetcher, |plan| {
-            retry(
-                installable,
-                GitDemands::default(),
-                |_| -> io::Result<io::Empty> { Err(io::ErrorKind::PermissionDenied.into()) },
-                |held| {
-                    let realizer = held.realizer.map(Narrow);
-                    plan(Sources {
-                        trees,
-                        imports: held.imports,
-                        realizer: realizer.as_ref().map(|narrow| narrow as _),
-                    })
-                },
-                |producer, _| realize(producer),
-            )
-            .map(|answer| answer.resolved)
+            resolve_outputs(installable, trees, plan, realize)
         })
     }
 
@@ -228,17 +273,28 @@ impl LocalFlake {
         system: &str,
         installable: Installable<'_>,
         fetcher: Option<&dyn LockedFetcher>,
-        f: impl FnOnce(
-            &dyn Fn(Sources<'_>) -> Result<EvaluationStep, jdix_nix_eval::Error>,
-        ) -> Result<T, BuildError>,
+        f: impl FnOnce(&Planner<'_>) -> Result<T, BuildError>,
     ) -> Result<T, BuildError> {
         let root = self.bound_source(inputs)?;
+        self.with_planner_at(&root, inputs, system, installable, fetcher, f)
+    }
+
+    // `root` is this snapshot's index, bound to `inputs`.
+    fn with_planner_at<T>(
+        &self,
+        root: &LargeSource<'_>,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        fetcher: Option<&dyn LockedFetcher>,
+        f: impl FnOnce(&Planner<'_>) -> Result<T, BuildError>,
+    ) -> Result<T, BuildError> {
         inputs.with_sources(|sources| {
             f(&|held| {
                 let realizer = held.realizer.map(Narrow);
                 plan_installable_with_available(
                     &self.lock,
-                    &root,
+                    root,
                     &self.flake_dir,
                     AvailableInputs::new(sources, inputs.unavailable()),
                     system,
