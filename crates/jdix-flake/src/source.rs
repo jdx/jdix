@@ -283,6 +283,41 @@ pub struct SelectedDir {
     pub git: bool,
 }
 
+// The directories that a decoded `dir` leads through.
+fn dir_names(dir: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for name in dir.split('/') {
+        match name {
+            "" | "." => {}
+            // As in Nix, this stays at the root.
+            ".." => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+    }
+    names
+}
+
+/// A decoded `dir` as [selected_dir] reads it: relative to the root, without
+/// `.`, `..` and empty parts. Empty for the root.
+pub fn normal_dir(dir: &str) -> String {
+    dir_names(dir).join("/")
+}
+
+/// A directory as the value of a `dir` parameter.
+pub fn encode_dir(dir: &str) -> String {
+    let mut out = String::with_capacity(dir.len());
+    for byte in dir.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/._-~".contains(&byte) {
+            out.push(byte.into());
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Find the flake that a local reference with a `dir` parameter selects.
 /// None if it has no such parameter. Nothing is searched for in `dir`: a
 /// missing flake there is an error, as in Nix.
@@ -320,20 +355,8 @@ pub fn selected_dir(flake: &FlakeRef) -> Result<Option<SelectedDir>> {
             (found, git)
         }
     };
-    let text = percent_decode(param);
-    let mut names = Vec::new();
-    for name in text.split('/') {
-        match name {
-            "" | "." => {}
-            // As in Nix, this stays at the root.
-            ".." => {
-                names.pop();
-            }
-            name => names.push(name),
-        }
-    }
     let mut dir = root.clone();
-    for name in names {
+    for name in dir_names(&percent_decode(param)) {
         dir.push(name);
         if dir.is_symlink() {
             return Err(Error::msg(format!(

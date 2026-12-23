@@ -60,14 +60,55 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-/// The word that names the project at `root` to `jdix trust`: its path, or
-/// `path:<root>` if the path alone would mean a project around it.
-fn project_word(root: &Path) -> String {
-    let path = root.display();
-    shell_word(&match source::project_root(root) {
-        Ok(project) if project != root => format!("path:{path}"),
-        _ => path.to_string(),
-    })
+/// How `jdix trust` names a project on a command line.
+struct Named {
+    /// `cd <dir> && ` for a path that would read as a reference with parameters.
+    cd: String,
+    word: String,
+}
+
+impl Named {
+    /// A directory by its plain path.
+    fn path(path: &Path) -> Self {
+        let text = path.display().to_string();
+        match text.split_once('?') {
+            Some((_, query)) if query.contains('=') => Self {
+                cd: format!("cd {} && ", shell_word(&text)),
+                word: ".".into(),
+            },
+            _ => Self {
+                cd: String::new(),
+                word: shell_word(&text),
+            },
+        }
+    }
+
+    /// The source at `root`, whose flake is in `flake`, `.` for the top. Its
+    /// path if that means the same, else the `path:` reference. `path_source`
+    /// tells whether the user named it with `path:`: at the top of a Git
+    /// worktree, the plain path leaves out the files that Git does not track.
+    fn source(root: &Path, flake: &str, path_source: bool) -> Self {
+        let own = source::project_root(root).is_ok_and(|project| project == root);
+        if own && !(path_source && root.join(".git").exists()) {
+            return Self::path(root);
+        }
+        let query = match flake {
+            "." => String::new(),
+            dir => format!("?dir={}", source::encode_dir(dir)),
+        };
+        let text = root.display().to_string();
+        if text.contains('?') {
+            Self {
+                cd: format!("cd {} && ", shell_word(&text)),
+                word: shell_word(&format!("path:.{query}")),
+            }
+        } else {
+            Self {
+                cd: String::new(),
+                word: shell_word(&format!("path:{text}{query}")),
+            }
+        }
+    }
 }
 
 /// What `jdix trust` is asked about.
@@ -81,32 +122,65 @@ struct Project {
 }
 
 impl Project {
-    /// `path` is a directory in the project, or `path:<dir>[?dir=<flake>]` for
-    /// the source `<dir>`, as [project_word] prints it. An absolute `<dir>` is
-    /// always a source, whatever the current directory contains.
+    /// `path` is a directory in the project or a reference to a local flake. A
+    /// reference means the source that `jdix build` reads for it, also if a
+    /// directory has the same name.
     fn find(path: &Path) -> Result<Self> {
-        let named = path.to_str().and_then(|text| text.strip_prefix("path:"));
-        let Some(named) = named.filter(|named| named.starts_with('/') || !path.exists()) else {
-            return Ok(Self {
-                root: source::project_root(path)?,
-                start: path.canonicalize()?,
-                source: false,
-            });
+        let reference = path.to_str().filter(|text| {
+            text.starts_with(['.', '/', '~'])
+                || ["?dir=", "path:", "git+file://"]
+                    .iter()
+                    .any(|prefix| text.starts_with(prefix))
+        });
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from);
+        let flake = match reference {
+            Some(text) => flakeref::parse_flake(text, home.as_deref())?,
+            None => flakeref::FlakeRef::Local {
+                path: path.to_owned(),
+                git: None,
+                params: BTreeMap::new(),
+            },
         };
-        if let Ok(root) = Path::new(named).canonicalize() {
+        let flakeref::FlakeRef::Local { path, git, params } = &flake else {
+            return Err(Error::msg(format!(
+                "'{}' is not a local flake",
+                path.display()
+            )));
+        };
+        if let Some(name) = params.keys().find(|name| *name != "dir") {
+            return Err(Error::Unsupported(format!(
+                "the parameter '{}' of the project to trust",
+                visible(name)
+            )));
+        }
+        let source = *git == Some(false);
+        if let Some(selected) = source::selected_dir(&flake)? {
             return Ok(Self {
-                start: root.clone(),
-                root,
-                source: true,
+                root: selected.root,
+                start: selected.dir,
+                source,
             });
         }
-        let flake = flakeref::parse_flake(&path.display().to_string(), None)?;
-        let selected = source::selected_dir(&flake)?
-            .ok_or_else(|| Error::msg(format!("{named}: No such file or directory")))?;
+        let project = source::project_root(path)?;
+        let start = path.canonicalize()?;
+        if source && !start.join("flake.nix").is_file() {
+            return Err(Error::msg(format!(
+                "path '{}' does not contain a 'flake.nix'; name the flake in it with '?dir='",
+                start.display()
+            )));
+        }
+        if *git == Some(true) && !project.join(".git").exists() {
+            return Err(Error::msg(format!(
+                "'{}' is not part of a Git repository",
+                start.display()
+            )));
+        }
         Ok(Self {
-            root: selected.root,
-            start: selected.dir,
-            source: true,
+            root: if source { start.clone() } else { project },
+            start,
+            source,
         })
     }
 
@@ -120,7 +194,7 @@ impl Project {
         match below {
             Some(below) if self.source || part => {
                 let dir = (!below.is_empty())
-                    .then(|| ("dir".to_owned(), below.replace('%', "%25")))
+                    .then(|| ("dir".to_owned(), source::encode_dir(below)))
                     .into_iter();
                 flakeref::FlakeRef::Local {
                     path: self.root.clone(),
@@ -141,23 +215,19 @@ impl Project {
 /// the project itself is not trusted yet. `path` is the project root or a
 /// directory in it where the command should look for the artifact.
 pub fn allow_command(path: &Path, grant: &Grant, project: bool) -> String {
-    allow_command_for(&shell_word(&path.display().to_string()), grant, project)
+    allow_command_for(&Named::path(path), grant, project)
 }
 
-/// [allow_command] for the project at `root` itself.
-fn allow_project_command(root: &Path, grant: &Grant, project: bool) -> String {
-    allow_command_for(&project_word(root), grant, project)
-}
-
-fn allow_command_for(path: &str, grant: &Grant, project: bool) -> String {
+fn allow_command_for(named: &Named, grant: &Grant, project: bool) -> String {
+    let Named { cd, word } = named;
     let allow = format!(
-        "jdix trust --allow {} {path}",
+        "jdix trust --allow {} {word}",
         shell_word(&grant.to_string())
     );
     if project {
-        allow
+        format!("{cd}{allow}")
     } else {
-        format!("jdix trust {path} && {allow}")
+        format!("{cd}jdix trust {word} && {allow}")
     }
 }
 
@@ -191,12 +261,18 @@ fn reorders(c: char) -> bool {
 }
 
 /// Record a grant the user just agreed to, saying when it cannot apply yet.
-fn record(store: &TrustStore, root: &Path, grant: Grant, project: bool) -> Result<()> {
+fn record(
+    store: &TrustStore,
+    root: &Path,
+    grant: Grant,
+    project: bool,
+    named: &Named,
+) -> Result<()> {
     store.allow(root, grant, VIA).map_err(fail)?;
     if !project {
         eprintln!(
-            "recorded; it applies on later runs once the project is trusted: jdix trust {}",
-            project_word(root)
+            "recorded; it applies on later runs once the project is trusted: {}jdix trust {}",
+            named.cd, named.word
         );
     }
     Ok(())
@@ -241,7 +317,8 @@ pub fn caches_granted(root: &Path, requested: &NixConfig) -> Result<bool> {
 /// Whether the project's grants cover `requested`. On a terminal, ask,
 /// and `y` records a grant pinned to exactly this set. `what` names who
 /// asks, as in "flake 'path:/src'".
-pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<bool> {
+/// The flake is in `flake` of the source `root`, `.` for the top.
+pub fn caches_allowed(root: &Path, flake: &str, what: &str, requested: &NixConfig) -> Result<bool> {
     let store = store()?;
     let grants = store.load(root).map_err(fail)?;
     if grants.nix_config(requested).is_some() {
@@ -266,7 +343,8 @@ pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<
         return Ok(false);
     }
     let grant = Grant::NixConfig(requested.clone());
-    record(&store, root, grant, grants.project().is_some())?;
+    let named = Named::source(root, flake, false);
+    record(&store, root, grant, grants.project().is_some(), &named)?;
     Ok(true)
 }
 
@@ -290,15 +368,17 @@ fn hook_grant(captured: &Captured) -> Result<Option<(PathBuf, Grant)>> {
 
 /// Whether to run the dev shell's `shellHook`: a hook grant pinned to this
 /// exact hook, else a terminal answer, whose `y` records that grant.
-/// Without either, fail with the command that records the grant.
-pub fn hook_allowed(captured: &Captured) -> Result<bool> {
+/// Without either, fail with the command that records the grant. `reference` is
+/// what the user named the shell with.
+pub fn hook_allowed(captured: &Captured, reference: Option<&str>) -> Result<bool> {
     if captured.shell_hook().is_none() {
         return Ok(false);
     }
-    hook_allowed_in(&store()?, captured)
+    let path_source = reference.is_some_and(|text| text.starts_with("path:"));
+    hook_allowed_in(&store()?, captured, path_source)
 }
 
-fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
+fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -> Result<bool> {
     let Some(hook) = captured.shell_hook() else {
         return Ok(false);
     };
@@ -335,6 +415,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
     if grants.hook(flake, attribute, sha256).is_some() {
         return Ok(true);
     }
+    let named = Named::source(&root, flake, path_source);
     let hook = captured.shell_hook().unwrap_or_default();
     let prompter = super::prompter();
     if prompter.can_ask() {
@@ -347,14 +428,14 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
             .confirm_trust("Allow it for this project?", false)?
             .is_yes()
         {
-            record(store, &root, grant, grants.project().is_some())?;
+            record(store, &root, grant, grants.project().is_some(), &named)?;
             return Ok(true);
         }
     }
     Err(Error::msg(format!(
         "not running the shellHook of {}#{attribute}: it is not trusted.\nReview it in 'jdix env --json' (variable shellHook), then allow it with:\n  {}",
         root.display(),
-        allow_project_command(&root, &grant, grants.project().is_some())
+        allow_command_for(&named, &grant, grants.project().is_some())
     )))
 }
 
@@ -395,7 +476,7 @@ fn check_env_project(store: &TrustStore, root: &Path, grant: &Grant) -> Result<(
         "{grant} cannot be allowed for {} alone: it belongs to the Git repository {}. Allow it for the whole repository with:\n  {}",
         root.display(),
         project.display(),
-        allow_project_command(&project, grant, trusted)
+        allow_command(&project, grant, trusted)
     )))
 }
 
@@ -414,6 +495,11 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
         .map(ProjectGrants::env_names)
         .unwrap_or_default();
     let trusted = grants.as_ref().is_some_and(|g| g.project().is_some());
+    let origin = captured.origin.clone();
+    let named = |root: &Path| match &origin {
+        Some(origin) if origin.root == root => Named::source(root, &origin.flake, false),
+        _ => Named::path(root),
+    };
     Ok(captured
         .data_only(&accepted)
         .iter()
@@ -425,7 +511,7 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
             match (&root, Grant::env(name)) {
                 (Some(root), Ok(grant)) => format!(
                     "{what}; allow it with: {}",
-                    allow_project_command(root, &grant, trusted)
+                    allow_command_for(&named(root), &grant, trusted)
                 ),
                 (None, _) => format!("{what}, and this flake has no local project to allow it for"),
                 (_, Err(_)) => what,
@@ -814,7 +900,9 @@ mod tests {
         let sha = trust::sha256_hex(b"echo hi");
 
         // No grants and no terminal: refuse with the commands to run.
-        let err = hook_allowed_in(&store, &shell).unwrap_err().to_string();
+        let err = hook_allowed_in(&store, &shell, false)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.ends_with(&format!(
                 "  jdix trust {0} && jdix trust --allow 'hook:.#devShells.x86_64-linux.default=sha256:{sha}' {0}",
@@ -826,12 +914,12 @@ mod tests {
         let hook = Grant::hook(".", "devShells.x86_64-linux.default", &sha).unwrap();
         store.allow(&root, hook, "test").unwrap();
         // A hook grant needs the project grant.
-        assert!(hook_allowed_in(&store, &shell).is_err());
+        assert!(hook_allowed_in(&store, &shell, false).is_err());
         store.allow(&root, Grant::Project, "test").unwrap();
-        assert!(hook_allowed_in(&store, &shell).unwrap());
+        assert!(hook_allowed_in(&store, &shell, false).unwrap());
 
         // A changed hook needs a new grant.
-        let err = hook_allowed_in(&store, &captured(&root, "echo bye"))
+        let err = hook_allowed_in(&store, &captured(&root, "echo bye"), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("\n  jdix trust --allow 'hook:"), "{err}");

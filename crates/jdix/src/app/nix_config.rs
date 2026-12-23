@@ -132,7 +132,12 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
     } else {
         match trust::flake_caches(settings) {
             Ok(Some(requested)) if !flake.is_remote() => {
-                trust::caches_allowed(&flake.root, &format!("flake '{}'", flake.url()), &requested)?
+                let dir = match &*flake.flake_dir {
+                    "" => ".",
+                    dir => dir,
+                };
+                let what = format!("flake '{}'", flake.url());
+                trust::caches_allowed(&flake.root, dir, &what, &requested)?
             }
             // Nothing to grant, a remote flake, or a value a grant cannot hold.
             Ok(_) | Err(_) => false,

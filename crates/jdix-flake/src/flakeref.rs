@@ -255,7 +255,8 @@ pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable>
     })
 }
 
-pub(crate) fn percent_decode(text: &str) -> String {
+/// `text` with its percent-encoding decoded, as in a flake reference.
+pub fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
