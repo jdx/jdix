@@ -1,13 +1,15 @@
 //! `jdix run`, `shell`, `develop` and `print-dev-env`.
 use super::args::{Develop, PrintDevEnv, Run, Shell};
+use super::decide::{self, Vars};
 use super::flakeref::Installable;
 use super::realise::Purpose;
 use super::realise::select_outputs;
+use super::strict::{self, Ask};
 use super::{Context, Error, Result, devenv, gpu, store};
 use jdix_nix_build::{AppProgram, Installable as Select};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -47,7 +49,9 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>, gpu: bool) 
     let text = cmd.installable.unwrap_or_else(|| ".".into());
     let mut args: Vec<OsString> = cmd.args.into_iter().map(OsString::from).collect();
     args.extend(trailing.unwrap_or_default());
-    let (flake, attr) = match session.installable(&text)? {
+    let installable = session.installable(&text)?;
+    decide::before(&installable)?;
+    let (flake, attr) = match installable {
         Installable::Flake { flake, attr, .. } => (flake, attr),
         Installable::StorePath(_) => {
             return Err(Error::Unsupported(
@@ -59,17 +63,20 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>, gpu: bool) 
     let selected = (!attr.is_empty()).then_some(attr.as_str());
     let evaluation = session.evaluate_available(&flake, Select::App(selected), &fetches)?;
     let app = AppProgram::new(&evaluation.resolved)?;
+    decide::program(ctx, &evaluation.flake)?;
     let realised = session.realise_evaluation(&evaluation, Purpose::Run(&app), &fetches)?;
     drop(fetches);
+    strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
     let mut command = Command::new(&realised.path);
     command.args(&args);
     if gpu {
-        let nixpkgs = || gpu::nixpkgs(&flake, &evaluation.flake);
+        let source = || gpu::source(&flake, &evaluation.flake);
         supply(
             &mut command,
-            &gpu::drivers(ctx, nixpkgs, |name| std::env::var_os(name))?,
+            &gpu::drivers(ctx, source, |name| std::env::var_os(name))?,
         );
     }
+    decide::still(&evaluation.flake)?;
     exec(command, realised.path.as_os_str())
 }
 
@@ -80,10 +87,17 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
     } else {
         cmd.installables
     };
+    let installables = texts
+        .iter()
+        .map(|text| session.installable(text))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for installable in &installables {
+        decide::before(installable)?;
+    }
     let mut bins: Vec<PathBuf> = Vec::new();
     let mut evaluations = Vec::new();
-    for text in &texts {
-        match session.installable(text)? {
+    for installable in installables {
+        match installable {
             Installable::Flake {
                 flake,
                 attr,
@@ -92,14 +106,14 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
                 let fetches = session.fetches();
                 let evaluation =
                     session.evaluate_available(&flake, Select::Package(&attr), &fetches)?;
+                decide::program(ctx, &evaluation.flake)?;
                 for name in select_outputs(&evaluation.resolved.closure, &outputs)? {
                     let r =
                         session.realise_evaluation(&evaluation, Purpose::Build(&name), &fetches)?;
                     bins.push(r.path.join("bin"));
                 }
-                if gpu {
-                    evaluations.push((flake, evaluation));
-                }
+                strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
+                evaluations.push((flake, evaluation));
             }
             Installable::StorePath(path) => {
                 let r = store::find_realised(&session.root, &path)?.ok_or_else(|| {
@@ -122,11 +136,14 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).env("PATH", path);
     if gpu {
-        let nixpkgs = || gpu::choose(ctx, &evaluations);
+        let source = || gpu::choose(ctx, &evaluations);
         supply(
             &mut command,
-            &gpu::drivers(ctx, nixpkgs, |name| std::env::var_os(name))?,
+            &gpu::drivers(ctx, source, |name| std::env::var_os(name))?,
         );
+    }
+    for (_, evaluation) in &evaluations {
+        decide::still(&evaluation.flake)?;
     }
     exec(command, &argv[0])
 }
@@ -149,7 +166,7 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
 pub enum Hook {
     Run,
     Skip,
-    /// Run it only with a hook grant pinned to it, or a terminal answer.
+    /// Run it only if the project's code may run.
     Check,
 }
 
@@ -171,8 +188,8 @@ pub struct Enter {
     pub ignore_environment: bool,
     pub keep: Vec<String>,
     pub profile: Option<PathBuf>,
-    /// Without an approved hook to run, leave out the variables that carry
-    /// code and that the user has not allowed for the project.
+    /// Without a yes to the project, leave out the variables that carry code
+    /// or steer jdix, mise, Nix or Go.
     pub data_only: bool,
     /// Supply Mesa, as `--gpu` asks.
     pub gpu: bool,
@@ -182,23 +199,38 @@ pub struct Enter {
 /// interactive shell without one.
 pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result<()> {
     let session = ctx.session()?;
-    let mut captured = devenv::capture_available(&session, enter.installable.as_deref())?;
+    // Without `data_only` everything the project sets runs, also when there is
+    // no hook.
+    let data_only = enter.data_only && matches!(enter.hook, Hook::Skip);
+    if !data_only {
+        before(&session, enter.installable.as_deref())?;
+    }
+    let (mut captured, flake) = devenv::capture_source(&session, enter.installable.as_deref())?;
+    if !data_only {
+        decide::still(&flake)?;
+    }
     if let Some(profile) = &enter.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
+    let reference = enter.installable.as_deref();
+    let strict = !data_only && strict::check_shell(ctx, &captured, reference)?;
     let hook = match enter.hook {
         Hook::Run => true,
         Hook::Skip => false,
-        Hook::Check => super::trust::hook_allowed(&captured, enter.installable.as_deref())?,
+        Hook::Check if strict => captured.shell_hook().is_some(),
+        Hook::Check => decide::hook(ctx, &captured, &flake)?,
     };
-    if enter.data_only && !hook {
-        data_only(ctx, &mut captured)?;
+    if enter.data_only && !hook && !strict {
+        self::data_only(ctx, &mut captured, &flake, reference, Vars::Command)?;
     }
     let cwd = std::env::current_dir()?;
     let drivers = if enter.gpu {
         let shell: BTreeMap<String, String> = captured.exported(&cwd).into_iter().collect();
-        let nixpkgs = || gpu::of_installable(&session, enter.installable.as_deref().unwrap_or("."));
-        gpu::drivers(ctx, nixpkgs, |name| {
+        let source = || match session.installable(reference.unwrap_or("."))? {
+            Installable::Flake { flake: from, .. } => gpu::source(&from, &flake),
+            Installable::StorePath(_) => Err(gpu::none_found()),
+        };
+        gpu::drivers(ctx, source, |name| {
             shell
                 .get(name)
                 .map(OsString::from)
@@ -207,6 +239,9 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     } else {
         gpu::Drivers::default()
     };
+    if hook || !data_only {
+        decide::still(&flake)?;
+    }
     let script = captured.script_with(&cwd, hook);
     let gcroot = captured.dir(&session.root).display().to_string();
     let prompt = prompt(ctx, &session.applied.borrow());
@@ -273,9 +308,31 @@ fn append_libraries(drivers: &gpu::Drivers) -> String {
     format!("{name}=\"${{{name}:+${name}:}}\"{dir}\n")
 }
 
-/// [super::trust::data_only], with a warning for each variable left out.
-fn data_only(ctx: &Context, captured: &mut devenv::Captured) -> Result<()> {
-    for warning in super::trust::data_only(captured)? {
+/// Fail before anything is evaluated if the user ignores the project.
+fn before(session: &super::realise::Session, reference: Option<&str>) -> Result<()> {
+    decide::before(&session.installable(reference.unwrap_or("."))?)
+}
+
+/// [decide::variables], with its warning. With strict trust, only a yes to the
+/// shell keeps them.
+fn data_only(
+    ctx: &Context,
+    captured: &mut devenv::Captured,
+    flake: &jdix_flake::source::Flake,
+    reference: Option<&str>,
+    vars: Vars,
+) -> Result<()> {
+    let ask = match vars {
+        Vars::Loaded => Ask::No,
+        Vars::Command | Vars::Shown => Ask::Person,
+    };
+    let warnings = match strict::data_only(ctx, captured, reference, ask)? {
+        Some(warnings) => warnings,
+        None => decide::variables(ctx, captured, flake, vars)?
+            .into_iter()
+            .collect(),
+    };
+    for warning in warnings {
         ctx.warn(&warning);
     }
     Ok(())
@@ -322,10 +379,13 @@ fn exec_line(words: &[OsString]) -> Vec<u8> {
 
 pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
     let session = ctx.session()?;
-    let captured = devenv::capture_available(&session, cmd.installable.as_deref())?;
+    before(&session, cmd.installable.as_deref())?;
+    let (captured, flake) = devenv::capture_source(&session, cmd.installable.as_deref())?;
+    decide::still(&flake)?;
     if let Some(profile) = &cmd.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
+    strict::check_shell(ctx, &captured, cmd.installable.as_deref())?;
     let mut out = std::io::stdout().lock();
     if cmd.json {
         writeln!(out, "{}", captured.json())?;
@@ -357,7 +417,8 @@ fn prompt(ctx: &Context, applied: &jdix_flake::nix_config::Applied) -> String {
 
 /// `jdix env`: the dev shell's environment for Bash, zsh, fish or as JSON.
 /// Every form is data only, JSON included, since its readers apply it too.
-/// Only an approved hook that runs brings in the variables that carry code.
+/// Only a yes to the project brings in the variables that carry code or steer
+/// jdix, mise, Nix or Go.
 pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     let chosen = [cmd.bash, cmd.zsh, cmd.fish, cmd.json];
     if chosen.iter().filter(|c| **c).count() > 1 {
@@ -371,10 +432,22 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
         ));
     }
     let session = ctx.session()?;
-    let mut captured = devenv::capture_available(&session, cmd.flake.as_deref())?;
-    let hook = cmd.hook && super::trust::hook_allowed(&captured, cmd.flake.as_deref())?;
-    if !hook {
-        data_only(ctx, &mut captured)?;
+    let reference = cmd.flake.as_deref();
+    if cmd.hook {
+        before(&session, reference)?;
+    }
+    let (mut captured, flake) = devenv::capture_source(&session, reference)?;
+    let strict = cmd.hook && strict::check_shell(ctx, &captured, reference)?;
+    let hook = match strict {
+        true => captured.shell_hook().is_some(),
+        false => cmd.hook && decide::hook(ctx, &captured, &flake)?,
+    };
+    if !hook && !strict {
+        // A shell that loads this, as on every `cd`, is no place for a question.
+        let typed =
+            std::io::stdout().is_terminal() && std::env::var_os("DIRENV_IN_ENVRC").is_none();
+        let vars = if typed { Vars::Shown } else { Vars::Loaded };
+        data_only(ctx, &mut captured, &flake, reference, vars)?;
     }
     let cwd = std::env::current_dir()?;
     let mut out = std::io::stdout().lock();

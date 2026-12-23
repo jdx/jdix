@@ -240,6 +240,7 @@ mod tests {
         let ctx = Context {
             globals: Globals::default(),
             config: Config::default(),
+            typed: None,
         };
         let report = collect(&ctx);
         // Linux has one more, for GPU drivers.

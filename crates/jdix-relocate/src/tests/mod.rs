@@ -320,6 +320,10 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
         "/home/user/secret",
         "/dev/sda",
         "/dev/null/",
+        "/proc/mounts/",
+        "/proc//mounts",
+        "/proc/./mounts",
+        "/proc/self/mounts",
         "/etcetera/config",
         "/runner/socket",
         "/etc/../var/empty",
@@ -330,12 +334,14 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
         assert!(paths.link(Path::new(link), 2).is_err(), "{link}");
     }
     assert!(paths.link(Path::new("/dev/null"), 0).is_err());
+    assert!(paths.link(Path::new("/proc/mounts"), 0).is_err());
     assert!(paths.link(Path::new("/etc/environment"), 0).is_err());
     // Disallowed relative links that climb out of the store still say so.
     for (link, depth) in [
         ("../../../../../var/empty", 3),
         ("../../../../../etc/../var/empty", 3),
         ("../../../../../dev/sda", 3),
+        ("../../../../../proc/mounts", 3),
         ("../../..", 2),
         ("../../../..", 2),
     ] {
@@ -362,6 +368,7 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
         ("/etc/environment", 3, "/etc/environment"),
         ("/run/opengl-driver", 2, "/run/opengl-driver"),
         ("/dev/null", 2, "/dev/null"),
+        ("/proc/mounts", 2, "/proc/mounts"),
     ] {
         assert_eq!(
             paths.link(Path::new(link), depth).unwrap(),
@@ -471,6 +478,7 @@ fn climbing_and_allowlisted_external_symlinks_relocate_as_absolute_links() {
     .unwrap();
     symlink("/dev/null", root.join("lib/systemd/system/masked.service")).unwrap();
     symlink("../../../../../run/systemd", root.join("lib/systemd/run")).unwrap();
+    symlink("/proc/mounts", root.join("lib/mtab")).unwrap();
 
     let deep = private();
     let prefix = deep.path().join("a/b/c");
@@ -497,6 +505,10 @@ fn climbing_and_allowlisted_external_symlinks_relocate_as_absolute_links() {
     assert_eq!(
         fs::read_link(dest.join("lib/systemd/run")).unwrap(),
         Path::new("/run/systemd")
+    );
+    assert_eq!(
+        fs::read_link(dest.join("lib/mtab")).unwrap(),
+        Path::new("/proc/mounts")
     );
 
     // Disallowed climbing links still name the offending link path on failure.

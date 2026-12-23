@@ -71,6 +71,7 @@ pub mod capture_cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;
+mod go_settings;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local;
 mod output;
@@ -119,6 +120,7 @@ pub use derivation::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits, GoProxyRequest};
+pub use go_settings::{GoRefusal, GoSettings};
 pub use jdix_nix_eval::locked_inputs::{FetchPin, Location as FetchLocation, nixos_release_path};
 pub use jdix_nix_eval::verified::{
     ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,
@@ -132,7 +134,7 @@ pub use sources::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake,
+    locked_flake_url, prefetch_flake, printable_text, reference_parameters,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};

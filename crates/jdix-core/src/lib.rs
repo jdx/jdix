@@ -1,6 +1,7 @@
 //! Shared contracts for native packages. Providers own version matching and solving.
 
 mod env_code;
+mod env_steering;
 mod file_lock;
 mod links;
 mod policy;
@@ -13,8 +14,9 @@ pub use env_code::{
     CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy,
     RUNTIME_PATH_PREFIXES, RUNTIME_PATHS, code_class, is_code_bearing,
 };
+pub use env_steering::{AGENT_SIGNS, STEERING, STEERING_PREFIXES, is_steering, steers};
 pub use file_lock::FileLock;
-pub use links::is_null_device_link;
+pub use links::{is_null_device_link, is_system_link};
 pub use policy::{GroupPolicy, SelectionReason};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

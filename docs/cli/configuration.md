@@ -146,6 +146,18 @@ Root directory for jdix's private store, prefixes, and GC roots.
 
 Must be an absolute path outside `/nix`, short enough to fit relocated store aliases within `/nix/store/<hash>-<name>`. Global/operator only.
 
+## `strict-trust`
+
+- **Type:** `bool`
+- **Aliases:** `strict_trust`
+- **Default:** `false`
+- **Scope:** only from your own configuration, never from a project file
+- **Set with:** `JDIX_STRICT_TRUST`
+
+Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.
+
+Global/operator only. `JDIX_STRICT_TRUST` can turn it on but not off. It also applies to `jdix nix`.
+
 ## `substituters`
 
 - **Type:** `list<string>`

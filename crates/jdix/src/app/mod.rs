@@ -8,6 +8,7 @@ use std::process::ExitCode;
 mod args;
 mod build;
 mod config;
+mod decide;
 mod dirs;
 mod doctor;
 mod eval;
@@ -28,6 +29,7 @@ mod settings_cli;
 mod shell;
 mod shim;
 mod sponsors;
+mod strict;
 mod system;
 mod trust;
 mod update_check;
@@ -144,6 +146,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Context {
     pub globals: Globals,
     pub config: config::Config,
+    /// The command of jdix itself that can trust a project when a person types
+    /// it. None for the Nix-compatible commands and all others.
+    pub typed: Option<&'static str>,
 }
 
 impl Context {
@@ -211,7 +216,7 @@ impl Context {
                 self.config.bash_prompt_suffix.is_some(),
             ],
             cache_dir,
-            go_allowed: std::cell::Cell::new(false),
+            go_said: std::cell::Cell::new(false),
             offline: self.globals.offline,
         };
         let mut session = realise::Session::new(settings, Box::new(report), Box::new(trust))?;
@@ -233,6 +238,12 @@ pub fn prompter() -> jdix_ui::prompt::Prompter {
     } else {
         jdix_ui::prompt::Prompter::from_env()
     }
+}
+
+/// Whether somebody can answer a question about code that would run. Entering a
+/// directory asks none, although all three are terminals in an `.envrc`.
+pub fn asks_about_code() -> bool {
+    prompter().can_ask() && std::env::var_os("DIRENV_IN_ENVRC").is_none()
 }
 
 pub fn warn(message: &str) {
@@ -301,7 +312,10 @@ pub fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Exit(code)) => ExitCode::from(code),
         Err(err) => {
-            print_error(&err);
+            match go_proxy::explain(&err.to_string()) {
+                Some(why) => print_error(&Error::msg(format!("{err}\n{why}"))),
+                None => print_error(&err),
+            }
             if matches!(err, Error::Usage(_)) {
                 eprintln!("Try '{} --help' for more information.", program.name());
             }
@@ -411,7 +425,9 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
     let ctx = Context {
         globals: split.globals,
         config,
+        typed: None,
     };
+    strict::tell(&ctx);
     let trailing = split.trailing;
     match cli.command {
         Command::Build(cmd) => build::build(&ctx, cmd),

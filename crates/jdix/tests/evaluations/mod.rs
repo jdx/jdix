@@ -557,3 +557,73 @@ fn a_relative_input_that_changes_evaluates_again() {
         assert_eq!(project.dry_run(&[&reference]), ("app-two".into(), true));
     }
 }
+
+/// The hash and the time in a reference count on every run, also after a run
+/// without them has saved its evaluation.
+#[test]
+fn a_saved_evaluation_does_not_skip_the_parameters_of_a_reference() {
+    let project = Project::new();
+    let sub = project.dir.join("a");
+    fs::create_dir(&sub).unwrap();
+    let flake = format!(
+        r#"{{ outputs = {{ self }}: {{ packages.{}.default = derivation {{
+  name = "a-${{toString (self.lastModified or 0)}}"; system = "x"; builder = "/never";
+}}; }}; }}"#,
+        system()
+    );
+    project.write("a/flake.nix", &flake);
+    project.commit();
+    let root = project.dir.display();
+    let wrong = format!("narHash=sha256-{}=", "A".repeat(43));
+    for scheme in ["", "path:", "git+file://"] {
+        let reference = format!("{scheme}{root}?dir=a");
+        let (name, _) = project.dry_run(&[&reference]);
+        assert_eq!(project.dry_run(&[&reference]), (name.clone(), true));
+        let pinned = format!("{reference}&{wrong}");
+        let refused = || {
+            let out = project.jdix(&["-v", "build", "--dry-run", "--json", &pinned]);
+            let log = stderr(&out);
+            assert_eq!(out.status.code(), Some(1), "{pinned}: {log}");
+            assert!(!log.contains("saved evaluation"), "{pinned}: {log}");
+            log
+        };
+        // The right hash uses the saved result, and the wrong one still does not.
+        let log = refused();
+        let hash = log
+            .split(|c: char| c.is_whitespace() || "',".contains(c))
+            .find(|word| word.starts_with("sha256-") && !wrong.contains(*word))
+            .unwrap_or_else(|| panic!("{log}"));
+        let right = format!("{reference}&narHash={}", hash.replace('+', "%2B"));
+        assert_eq!(project.dry_run(&[&right]), (name.clone(), true));
+        refused();
+    }
+    let at = |time: u32| format!("path:{root}?dir=a&lastModified={time}");
+    for time in [5, 6] {
+        let expected = format!("a-{time}");
+        assert_eq!(project.dry_run(&[&at(time)]), (expected.clone(), false));
+        assert_eq!(project.dry_run(&[&at(time)]), (expected, true));
+    }
+}
+
+/// An update from a directory below the flake writes the lock that a build there
+/// reads, so the evaluation saved before it no longer counts.
+#[test]
+fn an_update_from_below_the_flake_evaluates_again() {
+    let project = Project::new();
+    let deep = project.dir.join("deep/er");
+    fs::create_dir_all(&deep).unwrap();
+    let below = |args: &[&str]| project.command(args).current_dir(&deep).output().unwrap();
+    let build = || built(&below(&["-v", "build", "--dry-run", "--json"]));
+    assert_eq!(project.dry_run(&[]), ("dep-one".into(), false));
+    assert_eq!(build(), ("dep-one".into(), true));
+
+    let dep = project.fx.base.join("dep");
+    let text = "{ outputs = { self }: { tag = \"new\"; }; }";
+    fs::write(dep.join("flake.nix"), text).unwrap();
+    git(&project.fx.base, &dep, &["commit", "-qam", "new"]);
+    assert_eq!(build(), ("dep-one".into(), true));
+    assert_success(&below(&["update"]));
+    assert!(!deep.join("flake.lock").exists());
+    assert_eq!(build(), ("new-one".into(), false));
+    assert_eq!(project.dry_run(&[]), ("new-one".into(), true));
+}

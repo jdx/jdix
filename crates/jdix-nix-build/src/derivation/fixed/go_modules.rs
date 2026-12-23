@@ -510,6 +510,31 @@ pub(super) fn go_sum(modules: &GoModules, pool: &Pool) -> Option<Vec<u8>> {
     is_file.then(|| tree.read("go.sum").ok()).flatten()
 }
 
+/// The paths of the modules that `go.mod` requires, after its `replace`
+/// directives. `None` if it can leave out one that the build asks for: that is
+/// so before Go 1.17, if a hook can change it, or with `go mod download`, which
+/// also reads the `go.mod` files that a dependency for an older Go requires.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn required(modules: &GoModules, pool: &Pool) -> Option<BTreeSet<String>> {
+    let old = modules.go.is_none_or(|minor| minor < 17);
+    if old || modules.is_download() || !modules.hooks.is_empty() {
+        return None;
+    }
+    let source = &pool.get(&modules.src.name)?.path;
+    let budget = std::rc::Rc::new(budget::Budget::new());
+    let tree = tree::Directory::new(source, &modules.dir, &budget).ok()??;
+    let text = tree::Tree::Directory(tree).read("go.mod").ok()?;
+    let main = gomod::GoMod::parse(&text, &budget).ok()?;
+    let paths = main.require.iter().filter_map(|module| {
+        match main.replacement(module) {
+            // A directory of the source.
+            Some(new) if new.version.is_empty() => None,
+            new => Some(new.unwrap_or(module).path.clone()),
+        }
+    });
+    main.at_least(17).then(|| paths.collect())
+}
+
 /// Realize the output at `out_path`, and return what to add to a hash mismatch.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn realize(

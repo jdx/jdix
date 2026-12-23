@@ -1,11 +1,14 @@
 //! Grants for the public Go proxy, through the built `jdix`. A local server
 //! stands in for `proxy.golang.org` and logs every request.
+mod settings;
+
 use crate::inputs::{Requests, archive, serve_as, sri};
 use crate::support::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Output;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -330,18 +333,43 @@ impl Go {
         self.fx.flake.display().to_string()
     }
 
-    /// The refusal of `args`, which sends nothing, and its last line.
+    /// The refusal of `args` when every module is private, which sends nothing,
+    /// and its last line.
     fn refused(&self, args: &[&str]) -> (String, String) {
-        let out = self.jdix(args);
+        let out = self.with(PRIVATE_ALL, args);
         assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
         assert_eq!(stdout(&out), "");
         let err = stderr(&out);
         assert!(err.contains("No module name was sent"), "{err}");
-        assert!(!err.contains("[y/N]"), "{err}");
         assert_eq!(self.sent(), [""; 0]);
         let command = err.lines().last().unwrap().trim().to_owned();
         (err, command)
     }
+
+    /// Without what earlier builds left.
+    fn fresh(&self, vars: &[(&str, &str)], args: &[&str]) -> Output {
+        let private = fs::Permissions::from_mode(0o700);
+        let mut root = tempfile::Builder::new();
+        let root = root.permissions(private).tempdir_in(&self.fx.base).unwrap();
+        let mut vars = vars.to_vec();
+        vars.push(("JDIX_ROOT", root.path().to_str().unwrap()));
+        self.with(&vars, args)
+    }
+
+    /// How many modules were fetched since the last look.
+    fn zips(&self) -> usize {
+        let sent = self.sent();
+        sent.iter().filter(|url| url.ends_with(".zip")).count()
+    }
+}
+
+const PRIVATE_ALL: &[(&str, &str)] = &[("GOPRIVATE", "*")];
+
+fn getting(modules: &str, whose: &str) -> String {
+    format!(
+        "jdix: getting {modules} from proxy.golang.org, which learns {whose}. GOPRIVATE keeps names \
+         private.\n"
+    )
 }
 
 fn urls(modules: &[Module], kinds: &[&str]) -> Vec<String> {
@@ -355,88 +383,139 @@ fn urls(modules: &[Module], kinds: &[&str]) -> Vec<String> {
     urls
 }
 
+/// Nobody is asked, wherever the command runs. One line says so, and a build that
+/// has everything says and sends nothing.
 #[test]
-fn modules_are_fetched_only_with_a_grant_for_this_go_sum() {
+fn public_modules_are_fetched_without_a_question() {
     let go = Go::new(&[LIB]);
-    let root = go.root();
-    let sum = go.digest("go.sum");
+    let line = getting("1 Go module", "its name");
+    for vars in [&[][..], &[("CI", "true")], &[("CLAUDECODE", "1")]] {
+        let out = go.fresh(vars, &["build", ".#one"]);
+        assert_success(&out);
+        assert_eq!(stderr(&out).matches(&line).count(), 1, "{}", stderr(&out));
+        let sent = go.sent();
+        assert!(
+            sent == urls(&[LIB], &["zip"]) || sent == urls(&[LIB], &["zip", "mod"]),
+            "{sent:?}"
+        );
+    }
+    // Nothing is recorded.
+    assert!(!crate::trust::store(&go.fx).dir().exists());
 
-    let (err, command) = go.refused(&["build", ".#one"]);
-    assert_eq!(
-        command,
-        format!("jdix trust {root} && jdix trust --allow {sum} {root}")
-    );
-    assert!(
-        err.contains("learn the name and version of 1 Go module:"),
-        "{err}"
-    );
-    assert!(err.contains("github.com (1)"), "{err}");
-    // Agreeing to everything else is no answer to this.
-    go.refused(&["nix", "build", "--accept-flake-config", ".#one"]);
-    go.refused(&["run", ".#one"]);
-    go.refused(&["--offline", "build", ".#one"]);
-
-    // A pin alone is not enough: the project has to be trusted too.
-    assert_success(&go.jdix(&["trust", "--allow", &sum]));
-    go.refused(&["build", ".#one"]);
-    assert_success(&go.jdix(&["trust", "--revoke", "go-proxy"]));
-
-    go.run_printed(&command);
-    assert_eq!(go.sent(), [""; 0]);
-    assert_success(&go.jdix(&["build", ".#one"]));
-    let sent = go.sent();
-    assert!(
-        sent == urls(&[LIB], &["zip"]) || sent == urls(&[LIB], &["zip", "mod"]),
-        "{sent:?}"
-    );
-
-    // Another go.sum is another list, and its old grant says nothing about it.
-    go.write(&[NEXT]);
-    let next = go.digest("go.sum");
-    let (_, command) = go.refused(&["build", ".#one"]);
-    // The project is trusted by now.
-    assert_eq!(command, format!("jdix trust --allow {next} {root}"));
-    let out = go.jdix(&["trust", "--allow", &sum]);
+    // Offline there is nothing to get, and nothing to say about it.
+    let out = go.fresh(&[], &["--offline", "build", ".#one"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains(&format!("current: {next}")),
-        "{}",
-        stderr(&out)
-    );
-    go.run_printed(&command);
-    assert_success(&go.jdix(&["build", ".#one"]));
-    assert!(
-        go.sent()
-            .contains(&"/github.com/acme/lib/@v/v1.3.0.zip".into())
-    );
-
-    // Taking it back applies to the next fetch.
-    go.write(&[LIB]);
-    assert_success(&go.jdix(&["trust", "--revoke", "go-proxy"]));
-    let out = go
-        .command(env!("CARGO_BIN_EXE_jdix"))
-        .env("JDIX_ROOT", go.fx.base.join("other"))
-        .args(["build", ".#one"])
-        .output()
-        .unwrap();
-    assert!(
-        stderr(&out).contains("No module name was sent"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(!stderr(&out).contains("getting"), "{}", stderr(&out));
     assert_eq!(go.sent(), [""; 0]);
+
+    // One line for all of a run, and each command of another run has its own.
+    let out = go.fresh(&[], &["build", ".#one", ".#two"]);
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out).matches("getting").count(),
+        1,
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(go.zips(), 2);
+    if go.can_build() {
+        let out = go.jdix(&["nix", "build", "--no-link", ".#both"]);
+        assert_success(&out);
+        let line = getting("2 Go modules", "their names");
+        assert_eq!(stderr(&out).matches(&line).count(), 1, "{}", stderr(&out));
+        assert_eq!(go.zips(), 2);
+        for args in [
+            &["build", ".#both"][..],
+            &["nix", "build", "--no-link", ".#both"],
+            &["--offline", "build", ".#both"],
+        ] {
+            let out = go.jdix(args);
+            assert_success(&out);
+            assert_eq!(go.sent(), [""; 0], "{args:?}");
+            assert!(!stderr(&out).contains("getting"), "{}", stderr(&out));
+        }
+    }
+    if let Some(out) = go.terminal("build .#two", "") {
+        let text = stdout(&out).replace('\r', "");
+        assert!(out.status.success(), "{text}");
+        assert!(!text.contains('?') && text.contains(&line), "{text}");
+        assert_eq!(go.zips(), 1);
+    }
 }
 
-/// The storage of the proxy is named in the question, and no other host is.
+/// A project gets its public modules without a yes, unless the user ignores it.
+/// Then nothing is sent, also with the grants that an earlier release added.
+#[test]
+fn only_an_ignored_project_gets_no_modules() {
+    let go = Go::new(&[LIB]);
+    let store = crate::trust::store(&go.fx);
+    let flake = go.fx.flake.join("flake.nix");
+    let mode = |mode| fs::set_permissions(&flake, fs::Permissions::from_mode(mode)).unwrap();
+    let pin = go.digest("go.sum");
+    let pin = pin.trim_start_matches("go-proxy=sha256:");
+    for (flag, bits) in [
+        ("--untrust", 0o600),
+        ("--untrust", 0o666),
+        ("--ignore", 0o600),
+    ] {
+        mode(bits);
+        assert_success(&go.jdix(&["trust", flag]));
+        for grant in [
+            jdix_trust::Grant::Project,
+            jdix_trust::Grant::go_proxy_sum(pin).unwrap(),
+        ] {
+            store.allow(&go.fx.flake, grant, "jdix trust").unwrap();
+        }
+        // These grants don't count beside a no.
+        let private = go.fresh(PRIVATE_ALL, &["build", ".#one"]);
+        assert_eq!(private.status.code(), Some(1));
+        assert_eq!(go.sent(), [""; 0]);
+        let err = stderr(&private);
+        assert_eq!(
+            err.contains("other accounts can write to"),
+            bits == 0o666,
+            "{err}"
+        );
+        for vars in [&[][..], &[("CI", "true")]] {
+            let out = go.fresh(vars, &["build", ".#one"]);
+            let err = stderr(&out);
+            if flag == "--untrust" {
+                assert_success(&out);
+                assert_eq!(go.zips(), 1);
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(err.contains("No module name was sent"), "{err}");
+            assert!(err.contains("is ignored: you chose"), "{err}");
+            assert_eq!(go.sent(), [""; 0]);
+        }
+    }
+    // The ignore could be in a place that can't be used.
+    let out = go.fresh(&[("JDIX_TRUST_DIR", "relative")], &["build", ".#one"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("JDIX_TRUST_DIR is set, but"));
+    assert_eq!(go.sent(), [""; 0]);
+    // Damaged grants allow nothing, which public modules don't need. But nobody
+    // can tell what a refusal says that others can write to.
+    let id = jdix_trust::project_id(&go.fx.flake).unwrap();
+    let file = |dir: &str| store.dir().join(format!("v1/{dir}/{id}.json"));
+    let refusal = file("refusals");
+    fs::set_permissions(&refusal, fs::Permissions::from_mode(0o666)).unwrap();
+    let out = go.fresh(&[], &["build", ".#one"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(go.sent(), [""; 0]);
+    fs::set_permissions(&refusal, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_success(&go.jdix(&["trust"]));
+    fs::write(file("projects"), "{").unwrap();
+    assert_success(&go.fresh(&[], &["build", ".#one"]));
+    assert_eq!(go.zips(), 1);
+}
+
+/// No other host than the proxy and its storage gets a name.
 #[test]
 fn only_the_two_named_hosts_get_a_module_name() {
     for host in ["storage.googleapis.com", "evil.example"] {
         let go = Go::redirecting(&[LIB], Some(host));
-        let (err, command) = go.refused(&["build", ".#one"]);
-        let named =
-            "proxy.golang.org and storage.googleapis.com, where it keeps large modules, may";
-        assert!(err.contains(named), "{err}");
-        go.run_printed(&command);
         let out = go.jdix(&["build", ".#one"]);
         let sent = go.sent();
         assert!(sent.contains(&"/github.com/acme/lib/@v/v1.2.3.zip".into()));
@@ -450,93 +529,98 @@ fn only_the_two_named_hosts_get_a_module_name() {
     }
 }
 
+/// The hash of the output is wrong, or that of a module.
 #[test]
-fn private_modules_come_first_and_patterns_must_cover_all() {
-    let go = Go::new(&[PRIVATE, LIB]);
-    let (err, _) = go.refused(&["build", ".#one"]);
-    let at = |text: &str| err.find(text).unwrap_or_else(|| panic!("{err}"));
-    assert!(at("name and version of 2 Go modules") < at("1 not on a well-known public host:"));
-    assert!(at("1 not on") < at("git.corp.example/secret/tool@v0.1.0"));
-    assert!(at("secret/tool@v0.1.0") < at("1 on public hosts"));
-    assert_success(&go.jdix(&["trust"]));
-    assert_success(&go.jdix(&["trust", "--allow", "go-proxy:module=github.com/*"]));
-    go.refused(&["build", ".#one"]);
-    let private = "go-proxy:module=git.corp.example/secret/*";
-    assert_success(&go.jdix(&["trust", "--allow", private]));
-    assert_success(&go.jdix(&["build", ".#one"]));
-    assert_eq!(
-        go.sent().iter().filter(|url| url.ends_with(".zip")).count(),
-        2
-    );
+fn a_module_with_another_hash_fails() {
+    let go = Go::new(&[LIB]);
+    let flake = go.fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap();
+    let good = write_go(&go.fx.flake, &[LIB]);
+    let other = write_go(&go.fx.base.join("elsewhere"), &[NEXT]);
+    fs::write(&flake, text.replace(&good, &other)).unwrap();
+    let out = go.jdix(&["build", ".#one"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("hash mismatch"), "{}", stderr(&out));
+    fs::write(&flake, text).unwrap();
+    let sum = go.fx.flake.join("go.sum");
+    let text = fs::read_to_string(&sum).unwrap();
+    let hash = h1(&module_files(LIB));
+    fs::write(&sum, text.replace(&hash, &h1(&module_files(NEXT)))).unwrap();
+    let out = go.jdix(&["build", ".#one"]);
+    let err = stderr(&out);
+    assert!(err.contains("does not match its hash in go.sum"), "{err}");
 }
 
+/// The printed command allows exactly the names that the build needs.
 #[test]
-fn two_go_derivations_are_one_question() {
-    let go = Go::new(&[LIB]);
-    if !go.can_build() {
-        return;
-    }
+fn the_command_for_private_modules_works() {
+    let go = Go::new(&[PRIVATE, LIB]);
     let root = go.root();
-    let [one, two] = [go.digest("go.sum"), go.digest("two/go.sum")];
-    let (err, command) = go.refused(&["build", ".#both"]);
-    assert!(err.contains("name and version of 2 Go modules"), "{err}");
-    assert!(err.contains(&one["go-proxy=".len()..]), "{err}");
+    let private = "go-proxy:module=git.corp.example/secret/tool@v0.1.0";
+    let lib = "go-proxy:module=github.com/acme/lib@v1.2.3";
+    let (err, command) = go.refused(&["build", ".#one"]);
+    let expected = "git.corp.example/secret/tool@v0.1.0 and 1 more module are private (GOPRIVATE)";
+    assert!(err.contains(expected), "{err}");
+    assert!(
+        err.contains("If the public proxy may learn these names, run:"),
+        "{err}"
+    );
     assert_eq!(
         command,
-        format!(
-            "jdix trust {root} && jdix trust --allow {one} {root} && jdix trust --allow {two} {root}/two"
-        )
+        format!("jdix trust {root} && jdix trust --allow {private} --allow {lib} {root}")
     );
-    // One of the two is not enough, and only the other is asked about.
-    let grant = command.rsplit_once(" && ").unwrap().0;
-    go.run_printed(grant);
-    let (err, command) = go.refused(&["build", ".#both"]);
-    assert!(!err.contains(&one["go-proxy=".len()..]), "{err}");
-    assert_eq!(command, format!("jdix trust --allow {two} {root}/two"));
+    for args in [
+        &["nix", "build", "--accept-flake-config", ".#one"][..],
+        &["run", ".#one"],
+        &["--offline", "build", ".#one"],
+    ] {
+        go.refused(args);
+    }
+    // One of them is not enough, and only the other is named.
+    assert_success(&go.jdix(&["trust"]));
+    assert_success(&go.jdix(&["trust", "--allow", lib]));
+    let (err, command) = go.refused(&["build", ".#one"]);
+    assert!(!err.contains("more module"), "{err}");
+    assert_eq!(command, format!("jdix trust --allow {private} {root}"));
     go.run_printed(&command);
-    assert_success(&go.jdix(&["build", ".#both"]));
+    assert_success(&go.with(PRIVATE_ALL, &["build", ".#one"]));
+    assert_eq!(go.zips(), 2);
+
+    // A pattern and the pin of a go.sum still work, and say that nobody needs
+    // them for public modules. Taking them back applies to the next fetch.
+    for grants in [
+        vec![
+            "go-proxy:module=github.com/*".to_owned(),
+            "go-proxy:module=git.corp.example/*".into(),
+        ],
+        vec![go.digest("go.sum")],
+    ] {
+        assert_success(&go.jdix(&["trust", "--revoke", "go-proxy"]));
+        go.fresh_refusal();
+        for grant in &grants {
+            let out = go.jdix(&["trust", "--allow", grant]);
+            assert_success(&out);
+            let text = stdout(&out);
+            assert_eq!(
+                text.matches("public Go modules need no grant any more")
+                    .count(),
+                1
+            );
+        }
+        let vars = [("GOPRIVATE", "*"), ("GOPROXY", "off")];
+        assert_success(&go.fresh(&vars, &["build", ".#one"]));
+        assert_eq!(go.zips(), 2);
+    }
+    // Another go.sum is another list, and the old grant says nothing about it.
+    go.write(&[NEXT]);
+    go.refused(&["build", ".#one"]);
 }
 
-#[test]
-fn a_person_is_asked_once_and_the_answer_is_kept() {
-    let go = Go::new(&[LIB]);
-    if !go.can_build() {
-        return;
-    }
-    // Enter is no.
-    let Some(out) = go.terminal("build .#both", "\n") else {
-        return;
-    };
-    let text = stdout(&out);
-    assert!(!out.status.success(), "{text}");
-    assert_eq!(
-        text.matches("may learn the name and version").count(),
-        1,
-        "{text}"
-    );
-    assert!(text.contains("No module name was sent"), "{text}");
-    assert_eq!(go.sent(), [""; 0]);
-
-    // A yes would fetch nothing here.
-    let out = go.terminal("--offline build .#both", "y\n").unwrap();
-    let text = stdout(&out);
-    assert!(!out.status.success(), "{text}");
-    assert!(!text.contains("[y/N]"), "{text}");
-    assert_eq!(go.sent(), [""; 0]);
-
-    assert_success(&go.jdix(&["trust"]));
-    let out = go.terminal("build .#both", "y\n").unwrap();
-    let text = stdout(&out);
-    assert_eq!(
-        text.matches("may learn the name and version").count(),
-        1,
-        "{text}"
-    );
-    let zips = |sent: Vec<String>| sent.iter().filter(|url| url.ends_with(".zip")).count();
-    assert_eq!(zips(go.sent()), 2, "{text}");
-    // Recorded for both, so nobody is asked again.
-    for package in [".#one", ".#two"] {
-        assert_success(&go.jdix(&["build", package]));
+impl Go {
+    fn fresh_refusal(&self) {
+        let out = self.fresh(PRIVATE_ALL, &["build", ".#one"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert_eq!(self.sent(), [""; 0]);
     }
 }
 
@@ -562,9 +646,9 @@ fn trust_shows_and_pins_the_modules() {
     assert!(stderr(&out).contains("needs a terminal"));
     let two = go.digest("two/go.sum");
     let out = go.jdix(&["trust", "--allow", &two]);
-    assert_eq!(out.status.code(), Some(1), "no build asked about it");
+    assert_eq!(out.status.code(), Some(1), "no build was refused for it");
     go.refused(&["build", ".#two"]);
-    // A build did, so the project's root is enough now.
+    // A build was, so the project's root is enough now.
     assert_success(&go.jdix(&["trust", "--allow", &two]));
 
     if let Some(out) = go.terminal("trust --allow go-proxy", "y\n") {
@@ -576,23 +660,29 @@ fn trust_shows_and_pins_the_modules() {
 }
 
 #[test]
-fn a_remote_flake_names_every_module_and_no_secret() {
+fn a_remote_flake_gets_public_modules() {
     let go = Go::new(&[LIB]);
-    let url = "https://proxy.golang.org/flake.tar.gz?token=s3cret#one";
-    let out = go.jdix(&["build", url]);
+    let url = "https://proxy.golang.org/flake.tar.gz?token=s3cret#two";
+    let out = go.fresh(&[], &["build", url]);
+    assert_success(&out);
+    let err = stderr(&out);
+    assert_eq!(
+        err.matches(&getting("1 Go module", "its name")).count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("s3cret"), "{err}");
+    assert_eq!(go.zips(), 1);
+    let out = go.fresh(PRIVATE_ALL, &["build", url]);
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(1), "{err}");
-    for text in [
-        "git.corp.example/secret/tool@v0.1.0",
-        "github.com/acme/lib@v1.2.3",
-        "No module name was sent",
-        "Clone it",
-    ] {
-        assert!(err.contains(text), "{text}: {err}");
-    }
-    assert!(!err.contains("s3cret"), "{err}");
+    assert!(err.contains("No module name was sent"), "{err}");
+    // Nothing could hold a grant for it.
+    assert!(
+        !err.contains("jdix trust") && !err.contains("s3cret"),
+        "{err}"
+    );
     let sent = go.sent();
-    assert!(sent.contains(&"/flake.tar.gz".into()), "{sent:?}");
     assert!(!sent.iter().any(|url| url.contains("/@v/")), "{sent:?}");
 }
 
@@ -614,7 +704,34 @@ fn a_flake_below_its_source_gets_a_command_that_works() {
         let (_, command) = go.refused(&["build", &package]);
         assert!(command.contains(&source), "{command}");
         go.run_printed(&command);
-        assert_success(&go.jdix(&["build", &package]));
-        assert!(go.sent().iter().any(|url| url.ends_with(".zip")));
+        assert_success(&go.with(PRIVATE_ALL, &["build", &package]));
+        assert_eq!(go.zips(), 1);
     }
+}
+
+/// With strict trust, the commands about modules allow those and no code, also
+/// after a no.
+#[test]
+fn a_message_about_go_modules_allows_no_code() {
+    let go = Go::new(&[LIB]);
+    let config = go.fx.config.join("jdix");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "strict-trust = true\n").unwrap();
+    let store = crate::trust::store(&go.fx);
+    let base = format!("jdix trust --allow project {}", go.root());
+    // Public modules are no code of the project.
+    assert_success(&go.fresh(&[], &["build", ".#one"]));
+    assert_eq!(go.zips(), 1);
+    for untrusted in [false, true] {
+        if untrusted {
+            assert_success(&go.jdix(&["trust", "--untrust"]));
+        }
+        let (_, command) = go.refused(&["build", ".#one"]);
+        assert!(command.starts_with(&base), "{command}");
+        go.run_printed(&command);
+        let grants = store.load(&go.fx.flake).unwrap();
+        assert!(grants.project().is_some());
+        assert_eq!(store.answer(&go.fx.flake).unwrap(), None);
+    }
+    assert_success(&go.with(PRIVATE_ALL, &["build", ".#one"]));
 }

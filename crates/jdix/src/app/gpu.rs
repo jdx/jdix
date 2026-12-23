@@ -8,9 +8,9 @@
 //! The variables make programs load code. They are set only for a command
 //! the user started with the option on, never from a project's settings.
 use super::flakeref::FlakeRef;
-use super::realise::{Evaluation, Purpose, Session};
-use super::source::{self, Flake};
-use super::{Context, Error, Result, dirs};
+use super::realise::{Evaluation, Purpose};
+use super::source::Flake;
+use super::{Context, Error, Result, dirs, strict};
 use jdix_nix_build::Installable as Select;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -64,7 +64,7 @@ pub fn wanted(ctx: &Context, flag: bool) -> Result<bool> {
 
 /// The nixpkgs a flake's programs come from.
 #[derive(Debug, PartialEq)]
-pub enum Nixpkgs {
+enum Nixpkgs {
     /// A lock whose only root input, `nixpkgs`, is that nixpkgs.
     Locked(Value),
     /// The local flake itself, which has no `nixpkgs` input.
@@ -88,9 +88,24 @@ impl Nixpkgs {
     }
 }
 
+/// Where Mesa comes from.
+pub struct Source {
+    nixpkgs: Nixpkgs,
+    /// Whether a local project chose it, so that strict trust covers it.
+    project: bool,
+}
+
+/// [nixpkgs] of an open flake, and whose choice it is.
+pub fn source(reference: &FlakeRef, flake: &Flake) -> Result<Source> {
+    Ok(Source {
+        nixpkgs: nixpkgs(reference, flake)?,
+        project: !flake.is_remote(),
+    })
+}
+
 /// The nixpkgs of an open flake: its locked input of that name, after any
 /// `--override-input`, or else the flake itself.
-pub fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
+fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
     let text = flake.snapshot.lock();
     let lock: Value = if text.trim().is_empty() {
         Value::Null
@@ -113,7 +128,7 @@ pub fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
     )))
 }
 
-fn none_found() -> Error {
+pub fn none_found() -> Error {
     Error::msg(
         "--gpu takes Mesa from the program's nixpkgs, but the flake has no input named 'nixpkgs'",
     )
@@ -256,11 +271,11 @@ fn key(text: &str) -> String {
 
 /// Substitute the Mesa of `nixpkgs`. It is never built here: that takes
 /// hours, and starting a program should not.
-fn mesa(ctx: &Context, dir: &Path, nixpkgs: &Nixpkgs) -> Result<PathBuf> {
+fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
     // Without the overrides, which the lock already has.
     let mut session = ctx.session_for_lock()?;
     session.no_build = true;
-    let reference = match nixpkgs {
+    let reference = match &source.nixpkgs {
         Nixpkgs::Local(reference) => reference.clone(),
         Nixpkgs::Locked(lock) => {
             let flake = mesa_flake(lock, &session.system())?;
@@ -295,38 +310,31 @@ fn mesa(ctx: &Context, dir: &Path, nixpkgs: &Nixpkgs) -> Result<PathBuf> {
     let realised = session
         .realise_evaluation(&evaluation, Purpose::Build(output), &fetches)
         .map_err(|err| failed(&err))?;
+    if source.project {
+        // The project's lock chooses this code. The yes is to these exact
+        // store paths, recorded for the flake that `mesa` comes from.
+        strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
+    }
     Ok(realised.path)
 }
 
 /// The nixpkgs of the first flake, with a warning when others differ: one
 /// environment can hold only one Mesa.
-pub fn choose(ctx: &Context, evaluations: &[(FlakeRef, Evaluation)]) -> Result<Nixpkgs> {
+pub fn choose(ctx: &Context, evaluations: &[(FlakeRef, Evaluation)]) -> Result<Source> {
     let mut found = evaluations
         .iter()
-        .map(|(reference, evaluation)| nixpkgs(reference, &evaluation.flake));
+        .map(|(reference, evaluation)| source(reference, &evaluation.flake));
     let first = found.next().unwrap_or_else(|| Err(none_found()))?;
     // One without a nixpkgs has no Mesa to disagree about.
-    if found.flatten().any(|other| !other.same(&first)) {
+    if found
+        .flatten()
+        .any(|other| !other.nixpkgs.same(&first.nixpkgs))
+    {
         ctx.warn(
             "the packages come from different versions of nixpkgs; --gpu uses the first one's Mesa, which the others may not be able to load",
         );
     }
     Ok(first)
-}
-
-/// The nixpkgs of the flake that `text` selects, for a command that did not
-/// keep it open.
-pub fn of_installable(session: &Session, text: &str) -> Result<Nixpkgs> {
-    let super::flakeref::Installable::Flake { flake, .. } = session.installable(text)? else {
-        return Err(none_found());
-    };
-    let open = if session.overrides.is_empty() {
-        // It was opened before, so say nothing about a dirty tree again.
-        source::open_with(&*session.report, false, &flake, session.sender())?
-    } else {
-        session.open_available(&flake)?.0
-    };
-    nixpkgs(&flake, &open)
 }
 
 /// Whether the host has the drivers where nixpkgs programs look, as NixOS
@@ -349,11 +357,11 @@ pub fn present(host: &Path) -> bool {
     })
 }
 
-/// Get Mesa for a program from the nixpkgs that `source` returns. `current`
+/// Get Mesa for a program from what `source` returns. `current`
 /// is the value a variable has when the program starts.
 pub fn drivers(
     ctx: &Context,
-    source: impl FnOnce() -> Result<Nixpkgs>,
+    source: impl FnOnce() -> Result<Source>,
     current: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Drivers> {
     let host = Path::new("/");

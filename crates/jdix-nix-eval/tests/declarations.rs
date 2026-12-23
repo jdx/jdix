@@ -400,6 +400,49 @@ fn rejects_implicit_inputs_overrides_and_computed_declarations_without_forcing_t
     }
 }
 
+// Nix records an archive without the prefix that names its type.
+#[test]
+fn a_tarball_prefix_names_the_same_archive() {
+    let hash = "sha256-NB5oMeGIWt0KOJHHbV/SfRqHjI6D/OQWHUj80Iz8glA=";
+    for path in ["demo/lib/tar.gz/refs/heads/main", "demo/lib/main.tar.gz"] {
+        let url = format!("https://codeload.example.org/{path}");
+        let lock = |kind: &str| {
+            json!({"version":7,"root":"root","nodes":{
+                "root":{"inputs":{"lib":"src"}},
+                "src":{"original":{"type":kind,"url":url},
+                    "locked":{"type":kind,"url":url,"narHash":hash}}}})
+            .to_string()
+        };
+        let source = |url: &str, more: &str| {
+            format!(
+                r#"{{ inputs.lib = {{ url = "{url}"; {more} }}; outputs = {{ self, lib }}: {{}}; }}"#
+            )
+        };
+        let declared = format!("tarball+{url}");
+        let graph = reconcile(&source(&url, ""), &lock("tarball")).unwrap();
+        for more in ["", "flake = false;"] {
+            let source = source(&declared, more);
+            assert_eq!(reconcile(&source, &lock("tarball")).unwrap(), graph);
+            // The prefix never names a file.
+            assert!(reconcile(&source, &lock("file")).is_err());
+        }
+        for other in [
+            format!("{declared}x"),
+            format!("tarball+{declared}"),
+            format!("file+{url}"),
+            declared.replace("https:", "http:"),
+        ] {
+            assert!(
+                matches!(
+                    reconcile(&source(&other, ""), &lock("tarball")),
+                    Err(Error::DeclarationMismatch(_))
+                ),
+                "{other}"
+            );
+        }
+    }
+}
+
 #[test]
 fn enforces_source_and_graph_limits_before_matching_inputs() {
     assert_eq!(

@@ -121,6 +121,11 @@ description = "Check this branch's local agent transcripts against the source po
 raw_args = true
 run = "python3 -B tools/source_policy.py scan"
 
+[tasks."policy:diff"]
+description = "Compare the lines this branch adds with the local source fingerprints"
+raw_args = true
+run = "python3 -B tools/source_policy.py diff"
+
 [tasks."test:bats"]
 description = "Exercise the local CLI from Bash"
 run = [

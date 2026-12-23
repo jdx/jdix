@@ -813,7 +813,7 @@ fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
 }
 
 #[test]
-fn only_the_exact_null_device_may_be_linked_outside_the_store() {
+fn only_the_links_nixos_makes_may_leave_the_store() {
     let install = |bytes: &[u8], store: &Path| Cache::new(bytes, bytes).install(store);
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
@@ -843,6 +843,11 @@ fn only_the_exact_null_device_may_be_linked_outside_the_store() {
         "../../dev/null",
         "../../../../dev/null",
         "/dev/zero",
+        "/proc/mounts/",
+        "../../proc/mounts",
+        "/etc/fonts/local.conf",
+        "/etc/zoneinfo/",
+        "/etc/zoneinfo/../passwd",
         "/etc/passwd",
     ] {
         let temp = tempfile::tempdir().unwrap();
@@ -851,10 +856,33 @@ fn only_the_exact_null_device_may_be_linked_outside_the_store() {
         assert!(!store.join(NAME).exists());
     }
 
+    for target in [
+        "/proc/mounts",
+        "/etc/fonts/fonts.conf",
+        "/etc/zoneinfo/Europe/Berlin",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let bytes = tree("bin", target);
+        let installed = install(&bytes, &store).unwrap();
+        let link = installed[0].path.join("link");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
+        assert_eq!(link.symlink_metadata().unwrap().mtime(), 1);
+        assert_eq!(install(&bytes, &store).unwrap(), installed);
+        fs::set_permissions(&installed[0].path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     // Never as the object itself, in either layout.
-    let bytes = nar(&["(", "type", "symlink", "target", "/dev/null", ")"]);
-    let cache = Cache::new(&bytes, &bytes);
-    for verbatim in [false, true] {
+    for (target, verbatim) in [
+        ("/dev/null", false),
+        ("/dev/null", true),
+        ("/proc/mounts", false),
+        ("/proc/mounts", true),
+        ("/etc/zoneinfo/UTC", false),
+        ("/etc/zoneinfo/UTC", true),
+    ] {
+        let bytes = nar(&["(", "type", "symlink", "target", target, ")"]);
+        let cache = Cache::new(&bytes, &bytes);
         let temp = tempfile::tempdir().unwrap();
         let store = temp.path().join("store");
         let fetch = |key: &str| Ok(cache.fetch(key));

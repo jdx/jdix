@@ -92,6 +92,11 @@ pub const CODE_BEARING: &[&str] = &[
     "GIT_TEMPLATE_DIR",
     // Mercurial config can enable extensions and hooks.
     "HGRCPATH",
+    // The GitHub CLI's config names the editor, pager and browser it runs.
+    "GH_CONFIG_DIR",
+    // zsh loads its modules from here. It ignores an inherited value, but not
+    // one that a running shell sets.
+    "MODULE_PATH",
     // Interpreter and runtime startup code, options or config that can name
     // code to run first.
     "PYTHONPATH",
@@ -171,6 +176,9 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     "NIX_LD_",
     // Exported Bash functions.
     "BASH_FUNC_",
+    // direnv's shell hook runs before every prompt. It sets the variables
+    // that `DIRENV_DIFF` holds, and sources `direnvrc` from `DIRENV_CONFIG`.
+    "DIRENV_",
     // `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`,
     // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set any Git config,
     // including commands Git runs. `GIT_CONFIG_NOSYSTEM` drops the system
@@ -269,7 +277,9 @@ pub fn code_class(name: &str) -> Option<CodeClass> {
     })
 }
 
-/// Which captured variables a data-only consumer applies.
+/// Which captured variables a data-only consumer applies. This is only about
+/// [is_code_bearing] variables: for a project the user has not approved, also
+/// leave out those that [steer](crate::steers) jdix, mise, Nix or Go.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum EnvPolicy<'a> {
     /// Every variable except the [is_code_bearing] ones.
@@ -397,6 +407,11 @@ mod tests {
             "GIT_CONFIG_KEY_0",
             "GIT_CONFIG_PARAMETERS",
             "GIT_CONFIG_NOSYSTEM",
+            "GH_CONFIG_DIR",
+            "MODULE_PATH",
+            "DIRENV_CONFIG",
+            "DIRENV_DIFF",
+            "direnv_dir",
             "PYTHONPATH",
             "PYTHONSTARTUP",
             "PERL5OPT",
@@ -452,6 +467,8 @@ mod tests {
             "LDFLAGS",
             "GIT_AUTHOR_NAME",
             "LD_DYLD_PATH",
+            "DIRENV",
+            "MODULEPATH",
         ] {
             assert!(!is_code_bearing(name), "{name}");
             assert!(EnvPolicy::Denylist.allows(name), "{name}");

@@ -3,8 +3,8 @@
 //! The null device is the one local file accepted. It is always empty, so
 //! its contents are known without opening it.
 use super::fetch::hostname;
-use super::source::{component, github_owner, revision, sha256_sri};
-use super::{Error, Forge, Source, wire};
+use super::source::{commit, component, github_owner, revision, sha256_sri};
+use super::{Error, Forge, Source, download, wire};
 
 const GITHUB_PREFIX: &str = "https://github.com/";
 const RAW_GITHUB_PREFIX: &str = "https://raw.githubusercontent.com/";
@@ -18,13 +18,27 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     let original = node.original.as_ref().ok_or_else(unsupported)?;
     let locked = node.locked.as_ref().ok_or_else(unsupported)?;
     // A declaration may pin the file itself. Nix then records the pin in
-    // `original` too.
+    // `original` too. The other attributes are in both, and Nix locks no time of
+    // its own.
     let pin = original.get("narHash");
+    let named = ["rev", "revCount", "lastModified"]
+        .iter()
+        .filter(|key| original.contains_key(**key))
+        .count();
     if node.flake
-        || original.len() != 2 + usize::from(pin.is_some())
-        || locked.len() != 3
-        || original.get("type") != locked.get("type")
-        || original.get("url") != locked.get("url")
+        || original.len() != 2 + usize::from(pin.is_some()) + named
+        || locked.len() != 3 + named
+        || original.iter().any(|(key, value)| {
+            key != "narHash" && locked.get(key) != Some(value) && {
+                // Beside a type, only the locked query is as Nix writes it.
+                let query = |url: &&str| url.contains('?');
+                !(key == "url"
+                    && value.as_str().filter(query).is_some_and(|value| {
+                        let locked = locked.get(key).and_then(|url| url.as_str());
+                        locked.is_some_and(|url| download::same_download_url(url, value))
+                    }))
+            }
+        })
     {
         return Err(unsupported());
     }
@@ -36,8 +50,14 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     };
     let url = text("url")?;
     if NULL_DEVICE.contains(&url) {
+        if named > 0 {
+            return Err(unsupported());
+        }
         if text("narHash")? != EMPTY_FILE_NAR
-            || pin.is_some_and(|hash| hash.as_str() != Some(EMPTY_FILE_NAR))
+            || pin.is_some_and(|hash| !{
+                hash.as_str()
+                    .is_some_and(|hash| download::same_hash(hash, EMPTY_FILE_NAR))
+            })
         {
             return Err(Error::InvalidSource(id.into()));
         }
@@ -54,29 +74,42 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
             submodules: false,
         });
     }
-    if pin.is_some() {
-        return Err(unsupported());
-    }
-    if !valid_url(url) {
-        return Err(unsupported());
-    }
     let (forge, owner, repo_path) = match github_commit(url) {
         Some((owner, path)) => (Forge::GithubFile, owner, path),
         None => (Forge::File, "", url),
     };
     let hash = text("narHash")?;
-    if !sha256_sri(hash) {
+    if !sha256_sri(hash)
+        || pin.is_some_and(|pin| {
+            !pin.as_str()
+                .is_some_and(|pin| download::same_hash(pin, hash))
+        })
+    {
         return Err(Error::InvalidSource(id.into()));
+    }
+    if !valid_url(url, hash) {
+        return Err(unsupported());
+    }
+    let number = |key| {
+        let value = locked.get(key);
+        value
+            .map(|v| v.as_u64().filter(|n| i64::try_from(*n).is_ok()))
+            .map(|n| n.ok_or_else(unsupported))
+            .transpose()
+    };
+    let rev = locked.get("rev").map(|_| text("rev")).transpose()?;
+    if rev.is_some_and(|rev| !commit(rev)) {
+        return Err(unsupported());
     }
     Ok(Source {
         forge,
         host: None,
         owner: owner.into(),
         repo: repo_path.into(),
-        rev: String::new(),
+        rev: rev.unwrap_or_default().into(),
         nar_hash: hash.into(),
-        last_modified: None,
-        rev_count: None,
+        last_modified: number("lastModified")?,
+        rev_count: number("revCount")?,
         dir: None,
         submodules: false,
     })
@@ -92,7 +125,7 @@ pub(super) fn declaration(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::InvalidSource(id.into()))?;
     if matches!(source.forge, Forge::EmptyFile | Forge::File) {
-        return if url == source.repo {
+        return if download::same_download_url(url, &source.repo) {
             Ok(url.into())
         } else {
             Err(Error::InvalidSource(id.into()))
@@ -120,26 +153,20 @@ pub(super) fn null_device_matches(
     pin: Option<&str>,
     original: &wire::Attrs,
 ) -> bool {
-    let (base, pin) = match (kind, pin) {
-        (Some("file"), pin) => (url, pin.map(str::to_owned)),
+    if !is_null_device(original) {
+        return false;
+    }
+    let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
+    match (kind, pin) {
+        (Some("file"), pin) => recorded("url") == Some(url) && recorded("narHash") == pin,
         (None, None) => {
             let url = url.strip_prefix("file+").unwrap_or(url);
-            match url.split_once('?') {
-                None => (url, None),
-                Some((base, query)) => {
-                    match query.strip_prefix("narHash=").and_then(percent_decoded) {
-                        Some(hash) => (base, Some(hash)),
-                        None => return false,
-                    }
-                }
-            }
+            download::recorded(url).is_some_and(|(url, attrs)| {
+                recorded("url") == Some(&url) && download::attributes_match(&attrs, original)
+            })
         }
-        _ => return false,
-    };
-    let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
-    is_null_device(original)
-        && recorded("url") == Some(base)
-        && recorded("narHash") == pin.as_deref()
+        _ => false,
+    }
 }
 
 pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
@@ -147,15 +174,8 @@ pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
     text("type") == Some("file") && text("url").is_some_and(|url| NULL_DEVICE.contains(&url))
 }
 
-fn percent_decoded(text: &str) -> Option<String> {
-    let mut parts = text.split('%');
-    let mut out = parts.next()?.to_owned();
-    for part in parts {
-        let byte = u8::from_str_radix(part.get(..2)?, 16).ok()?;
-        out.push(char::from(byte));
-        out.push_str(&part[2..]);
-    }
-    Some(out)
+pub(super) fn percent_decoded(text: &str) -> Option<String> {
+    String::from_utf8(download::decoded(text)?).ok()
 }
 
 // The owner and the rest of a GitHub URL that names a commit. Any other one,
@@ -194,7 +214,7 @@ fn github_commit(url: &str) -> Option<(&str, &str)> {
 }
 
 // HTTPS with no port, credentials or fragment.
-fn valid_url(url: &str) -> bool {
+fn valid_url(url: &str, hash: &str) -> bool {
     let (locator, query) = match url.split_once('?') {
         Some((locator, query)) => (locator, Some(query)),
         None => (url, None),
@@ -204,14 +224,21 @@ fn valid_url(url: &str) -> bool {
             .strip_prefix("https://")
             .and_then(|locator| locator.split_once('/'))
             .is_some_and(|(host, path)| hostname(host) && valid_path(path))
-        && query.is_none_or(valid_query)
+        && query.is_none_or(|query| ordered(query) && download::sent_query(query, hash))
 }
 
-// A query as Nix locks it: every option has a value, and the names are unique
-// and in byte order. Values Nix would encode are left out. So are the options
-// that it reads itself instead of sending them, and those that may hold a
-// secret.
-fn valid_query(query: &str) -> bool {
+// Nix locks the names of a query in byte order.
+fn ordered(query: &str) -> bool {
+    query
+        .split('&')
+        .map(|option| option.split('=').next())
+        .is_sorted()
+}
+
+/// An option that Nix sends and locks as it is written. Values Nix would encode
+/// are left out. So are the options that it reads itself instead of sending them,
+/// and those that may hold a secret.
+pub(super) fn valid_option(name: &str, value: &str) -> bool {
     const NIX: [&str; 8] = [
         "dir",
         "lastModified",
@@ -231,23 +258,16 @@ fn valid_query(query: &str) -> bool {
         "sig",
         "token",
     ];
-    let mut last = "";
-    query.split('&').all(|option| {
-        let Some((name, value)) = option.split_once('=') else {
-            return false;
-        };
-        let lower = name.to_ascii_lowercase();
-        // The empty start also refuses an empty name.
-        std::mem::replace(&mut last, name) < name
-            && !NIX.contains(&name)
-            && !SECRET.iter().any(|secret| lower.contains(secret))
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~:@/".contains(&b))
-    })
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && !NIX.contains(&name)
+        && !SECRET.iter().any(|secret| lower.contains(secret))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:@/".contains(&b))
 }
 
 // The characters Nix locks unchanged. It rewrites the others, such as `+` to

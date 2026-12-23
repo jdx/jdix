@@ -58,6 +58,11 @@ pub struct Config {
     pub max_free: u64,
     /// Supply Mesa to the programs that `run`, `x` and `dev` start.
     pub gpu: bool,
+    /// Run nothing of a project outside of the sandbox without a yes to its
+    /// exact contents.
+    pub strict_trust: bool,
+    /// Why nobody can tell whether `strict_trust` is on.
+    pub strict_trust_unknown: Option<String>,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -88,6 +93,8 @@ impl Default for Config {
             min_free: 0,
             max_free: 0,
             gpu: false,
+            strict_trust: false,
+            strict_trust_unknown: None,
             ignored: BTreeSet::new(),
         }
     }
@@ -160,6 +167,10 @@ impl Config {
         }
         if let Some(text) = std::env::var_os("NIX_CONFIG") {
             config.read_text(&text.to_string_lossy(), Path::new("NIX_CONFIG"), 0)?;
+        }
+        match super::settings::load_strict_trust() {
+            Ok(strict) => config.strict_trust = strict,
+            Err(err) => config.strict_trust_unknown = Some(err.to_string()),
         }
         let gc = super::settings::load_global_gc_overrides();
         if let Some(v) = gc.auto_gc {

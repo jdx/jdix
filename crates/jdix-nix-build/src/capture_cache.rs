@@ -226,6 +226,13 @@ impl SlotLock {
     /// Clear `FD_CLOEXEC` and return the underlying locked [File] without
     /// releasing the shared lock, so an `exec`'d process keeps the slot locked
     /// for its lifetime.
+    ///
+    /// The lock is never released before that process exits, unless it closes
+    /// or unlocks the file itself. If the file is passed to a spawned child
+    /// instead, the lock can last a little longer than the child: on macOS, a
+    /// spawn that fails, such as for each `PATH` directory without the program,
+    /// can leave a process that holds a copy until it has exited. So wait for
+    /// an exclusive lock, rather than expect it as soon as the child is reaped.
     pub fn keep_across_exec(mut self) -> io::Result<File> {
         let file = self
             .file
