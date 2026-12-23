@@ -44,8 +44,8 @@ impl GoSettings {
     ///
     /// It runs no Go, so it does not see the defaults in the `go.env` file of a
     /// Go installation. It reads nothing from a project. It fails if it cannot
-    /// tell what is set: where the file is there but unreadable, or has a
-    /// relative path.
+    /// tell what is set: where the file is there but unreadable or no regular
+    /// file, or has a relative path.
     pub fn from_env() -> Result<Self, BuildError> {
         Self::from_vars(|name| std::env::var_os(name))
     }
@@ -79,13 +79,40 @@ impl GoSettings {
         &self,
         modules: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<(), GoRefusal> {
-        let mut modules = modules.into_iter().peekable();
-        if modules.peek().is_none() {
+        let modules: Vec<_> = modules.into_iter().collect();
+        if modules.is_empty() {
             return Ok(());
         }
-        let (setting, list) = match &*self.no_proxy {
-            "" => ("GOPRIVATE", &*self.private),
-            list => ("GONOPROXY", list),
+        let private = self.private_modules(modules.iter().copied())?;
+        if let Some((path, version)) = private.first() {
+            return Err(GoRefusal::Private {
+                module: format!("{path}@{version}"),
+                others: private.len() - 1,
+                setting: self.private_setting(),
+            });
+        }
+        self.check_proxy(modules.len())
+    }
+
+    /// The half of [Self::check] about `GOPROXY`, which is the same for every
+    /// module. `modules` is how many there are, for the message.
+    pub fn check_proxy(&self, modules: usize) -> Result<(), GoRefusal> {
+        match self.other_proxy() {
+            Some(proxy) if modules > 0 => Err(GoRefusal::Proxy { proxy, modules }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Those of `modules` that the user calls private, as in [Self::check]. It
+    /// fails for a malformed pattern, also if there are no modules.
+    pub fn private_modules<'a>(
+        &self,
+        modules: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Vec<(&'a str, &'a str)>, GoRefusal> {
+        let setting = self.private_setting();
+        let list = match setting {
+            "GONOPROXY" => &self.no_proxy,
+            _ => &self.private,
         };
         let mut patterns = Vec::new();
         for text in list.split(',').map(str::trim) {
@@ -93,42 +120,22 @@ impl GoSettings {
             if glob.is_empty() {
                 continue;
             }
-            match Pattern::new(glob) {
-                Some(pattern) => patterns.push(pattern),
-                None => {
-                    return Err(GoRefusal::Pattern {
-                        pattern: text.into(),
-                        setting,
-                    });
-                }
-            }
-        }
-        let mut count = 0;
-        let mut private = None;
-        let mut others = 0;
-        for (path, version) in modules {
-            count += 1;
-            if !patterns.iter().any(|pattern| pattern.matches(path)) {
-                continue;
-            }
-            match private {
-                None => private = Some((path, version)),
-                Some(_) => others += 1,
-            }
-        }
-        if let Some((path, version)) = private {
-            return Err(GoRefusal::Private {
-                module: format!("{path}@{version}"),
-                others,
+            patterns.push(Pattern::new(glob).ok_or_else(|| GoRefusal::Pattern {
+                pattern: text.into(),
                 setting,
-            });
+            })?);
         }
-        match self.other_proxy() {
-            Some(proxy) => Err(GoRefusal::Proxy {
-                proxy,
-                modules: count,
-            }),
-            None => Ok(()),
+        let mut modules: Vec<_> = modules.into_iter().collect();
+        modules.retain(|(path, _)| patterns.iter().any(|pattern| pattern.matches(path)));
+        Ok(modules)
+    }
+
+    /// The variable that says what is private: `GONOPROXY` if it is set, or
+    /// else `GOPRIVATE`.
+    pub fn private_setting(&self) -> &'static str {
+        match self.no_proxy.is_empty() {
+            true => "GOPRIVATE",
+            false => "GONOPROXY",
         }
     }
 
@@ -247,7 +254,10 @@ impl GoRefusal {
         match self {
             Self::Private { others, .. } => {
                 let them = if *others == 0 { "it" } else { "them" };
-                format!("Vendor {them} with 'go mod vendor'.")
+                format!(
+                    "Vendor {them}: run 'go mod vendor', add 'vendor' to Git, and set \
+                     'vendorHash = null' in buildGoModule."
+                )
             }
             Self::Pattern { setting, .. } => format!("Correct {setting} and try again."),
             Self::Proxy { modules, .. } => {
@@ -299,13 +309,28 @@ fn read(path: PathBuf) -> Result<Vec<u8>, BuildError> {
         // It could be a file of the project.
         return Err(failed(&"the path has to be absolute"));
     }
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
+    let regular = |metadata: std::fs::Metadata| match metadata.is_file() {
+        true => Ok(()),
+        false => Err(failed(&"not a regular file")),
+    };
+    // Links are followed. A pipe is not opened, and does not block if it takes
+    // the place of the file.
+    match std::fs::metadata(&path) {
+        Ok(found) => regular(found)?,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Vec::new());
         }
         Err(error) => return Err(failed(&error)),
-    };
+    }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        rustix::fs::OFlags::NONBLOCK.bits() as i32,
+    );
+    let file = options.open(&path).map_err(|error| failed(&error))?;
+    regular(file.metadata().map_err(|error| failed(&error))?)?;
     let mut text = Vec::new();
     file.take(MAX_FILE + 1)
         .read_to_end(&mut text)

@@ -161,12 +161,14 @@ fn a_refusal_says_what_to_do() {
     assert_eq!(
         refusal("off", "corp.example", "").unwrap().to_string(),
         "corp.example/team/x@v1.2.0 is private (GOPRIVATE), and jdix gets Go modules only from \
-         proxy.golang.org. Vendor it with 'go mod vendor'."
+         proxy.golang.org. Vendor it: run 'go mod vendor', add 'vendor' to Git, and set \
+         'vendorHash = null' in buildGoModule."
     );
     assert_eq!(
         refusal("", "", "*").unwrap().to_string(),
         "github.com/acme/lib@v1.0.0 and 1 more module are private (GONOPROXY), and jdix gets Go \
-         modules only from proxy.golang.org. Vendor them with 'go mod vendor'."
+         modules only from proxy.golang.org. Vendor them: run 'go mod vendor', add 'vendor' to Git, \
+         and set 'vendorHash = null' in buildGoModule."
     );
     assert_eq!(
         refusal("https://proxy.corp.example,direct", "", "")
@@ -180,7 +182,12 @@ fn a_refusal_says_what_to_do() {
 
 #[test]
 fn nothing_to_send_is_never_refused() {
-    assert_eq!(GoSettings::new("off", "[", "").check([]), Ok(()));
+    let settings = GoSettings::new("off", "[", "");
+    assert_eq!(settings.check([]), Ok(()));
+    assert_eq!(settings.check_proxy(0), Ok(()));
+    assert!(settings.check_proxy(1).is_err());
+    // A host that shows what is private has to know that it cannot tell.
+    assert!(settings.private_modules([]).is_err());
 }
 
 /// Where Go 1.27.5 looks for its file, by `go env GOENV` on Linux and macOS and
@@ -299,6 +306,33 @@ fn a_file_that_cannot_be_read_is_an_error() {
     let odd = home.path().join("odd");
     std::fs::write(&odd, b"GOPRIVATE=\xff\n").unwrap();
     assert!(failed(&[("GOENV", odd.to_str().unwrap())]).contains("GOPRIVATE is not valid UTF-8"));
+    #[cfg(unix)]
+    {
+        let link = home.path().join("link");
+        let mut kinds = vec![
+            home.path().to_owned(),
+            "/dev/null".into(),
+            "/dev/zero".into(),
+        ];
+        let pipe = home.path().join("pipe");
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        kinds.push(pipe);
+        for path in kinds {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            for path in [&path, &link] {
+                let error = failed(&[("GOENV", path.to_str().unwrap())]);
+                assert!(error.contains("not a regular file"), "{error}");
+            }
+        }
+        let good = home.path().join("good");
+        std::fs::write(&good, "GOPRIVATE=b\n").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let found = set(home.path(), &[("GOENV", link.to_str().unwrap())]).unwrap();
+        assert_eq!(found, GoSettings::new("", "b", ""));
+    }
     // Nothing is below a file, as with `HOME=/dev/null`.
     let below = large.join("env");
     assert!(set(home.path(), &[("GOENV", below.to_str().unwrap())]).is_ok());

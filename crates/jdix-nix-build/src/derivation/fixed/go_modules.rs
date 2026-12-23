@@ -510,6 +510,29 @@ pub(super) fn go_sum(modules: &GoModules, pool: &Pool) -> Option<Vec<u8>> {
     is_file.then(|| tree.read("go.sum").ok()).flatten()
 }
 
+/// The paths of the modules that `go.mod` requires, after its `replace`
+/// directives. `None` if it can leave out one that has a package the build
+/// needs: that is so before Go 1.17, or if a hook can change it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn required(modules: &GoModules, pool: &Pool) -> Option<BTreeSet<String>> {
+    if !modules.hooks.is_empty() || modules.go.is_none_or(|minor| minor < 17) {
+        return None;
+    }
+    let source = &pool.get(&modules.src.name)?.path;
+    let budget = std::rc::Rc::new(budget::Budget::new());
+    let tree = tree::Directory::new(source, &modules.dir, &budget).ok()??;
+    let text = tree::Tree::Directory(tree).read("go.mod").ok()?;
+    let main = gomod::GoMod::parse(&text, &budget).ok()?;
+    let paths = main.require.iter().filter_map(|module| {
+        match main.replacement(module) {
+            // A directory of the source.
+            Some(new) if new.version.is_empty() => None,
+            new => Some(new.unwrap_or(module).path.clone()),
+        }
+    });
+    main.at_least(17).then(|| paths.collect())
+}
+
 /// Realize the output at `out_path`, and return what to add to a hash mismatch.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn realize(

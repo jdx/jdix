@@ -13,6 +13,8 @@ pub struct GoProxyRequest {
     drv: String,
     go_sum: Option<Vec<u8>>,
     modules: BTreeSet<GoModule>,
+    /// The paths that `go.mod` requires, if that says what is needed.
+    required: Option<BTreeSet<String>>,
 }
 
 impl GoProxyRequest {
@@ -20,11 +22,13 @@ impl GoProxyRequest {
         drv: String,
         go_sum: Option<Vec<u8>>,
         modules: BTreeSet<GoModule>,
+        required: Option<BTreeSet<String>>,
     ) -> Self {
         Self {
             drv,
             go_sum,
             modules,
+            required,
         }
     }
 
@@ -45,6 +49,16 @@ impl GoProxyRequest {
     /// only the `go.mod` hash. Never empty.
     pub fn modules(&self) -> impl Iterator<Item = (&str, &str)> {
         self.modules.iter().map(GoModule::parts)
+    }
+
+    /// Those of [Self::modules] with a path that the `go.mod` of the project
+    /// requires. The others can be old lines of the `go.sum`, or have only a
+    /// `go.mod` file that Go reads. All of them, if this cannot be told.
+    pub fn required(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.modules().filter(|(path, _)| {
+            let required = self.required.as_ref();
+            required.is_none_or(|required| required.contains(*path))
+        })
     }
 }
 

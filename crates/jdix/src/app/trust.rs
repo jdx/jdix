@@ -769,7 +769,12 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
             }
             AllowRequest::Bare(BareKind::GoProxy) => {
                 confirms()?;
-                let grants = go_proxy::review(&go_cache(ctx)?, &root, &project.start)?;
+                let grants = go_proxy::review(
+                    &go_cache(ctx)?,
+                    &root,
+                    &project.start,
+                    &go_proxy::user_settings,
+                )?;
                 if grants.is_empty() {
                     println!("nothing allowed for {arg}");
                 }
@@ -856,7 +861,13 @@ fn check_pin(ctx: &Context, project: &Project, grant: Grant) -> Result<Grant> {
                 .map_err(|err| Error::msg(format!("{flake}#{attribute}: {err}")))
         }
         Grant::GoProxySum { .. } => {
-            go_proxy::check_sum(&go_cache(ctx)?, root, &project.start, &grant)?;
+            go_proxy::check_sum(
+                &go_cache(ctx)?,
+                root,
+                &project.start,
+                &grant,
+                &go_proxy::user_settings,
+            )?;
             Ok(grant)
         }
         _ => Ok(grant),
@@ -915,7 +926,12 @@ fn current(ctx: &Context, project: &Project, kind: BareKind) -> Result<Vec<(Stri
                 .map(|(_, set)| Ok((visible(&reviewed(&set)?), Grant::NixConfig(set))))
                 .collect::<Result<_>>()?
         }
-        BareKind::GoProxy => go_proxy::current(&go_cache(ctx)?, root, &project.start)?,
+        BareKind::GoProxy => go_proxy::current(
+            &go_cache(ctx)?,
+            root,
+            &project.start,
+            &go_proxy::user_settings,
+        )?,
     })
 }
 

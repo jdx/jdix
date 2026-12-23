@@ -6,7 +6,7 @@ use super::trust::{Named, fail, record, shell_word, store, visible};
 use super::{Error, Result, dirs};
 use jdix_flake::http::redact_url;
 use jdix_flake::source::{self, Flake};
-use jdix_nix_build::{GoProxyRequest, GoSettings, PublicGoProxy};
+use jdix_nix_build::{GoProxyRequest, GoRefusal, GoSettings, PublicGoProxy};
 use jdix_store::source::Entry;
 use jdix_trust::{Grant, ProjectGrants, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -60,8 +60,22 @@ struct Sum {
     /// The modules that a build needs from it: all of them, or the ones that
     /// derivations without a `go.sum` of their own name.
     modules: BTreeSet<Module>,
+    /// Those of [Self::modules] that are more than a line in the `go.sum`.
+    required: BTreeSet<Module>,
     /// Where the project has this very file, below its root.
     file: Option<PathBuf>,
+}
+
+/// What a derivation asks for: its `go.sum`, all modules, and those of them
+/// that it certainly needs.
+type Request<'a> = (Option<&'a [u8]>, BTreeSet<Module>, BTreeSet<Module>);
+
+/// Modules that a yes covers though the user keeps them private. A build that
+/// needs one is refused, so these seem to be unused lines of a `go.sum`.
+struct Private {
+    /// The variable that says so.
+    setting: &'static str,
+    modules: Vec<Module>,
 }
 
 /// What a build needs from the public Go proxy.
@@ -71,14 +85,16 @@ struct Needs {
     sums: BTreeMap<String, Sum>,
     /// What no `go.sum` lists.
     modules: BTreeSet<Module>,
-    /// What the project's grants cover, also if a `go.sum` above has it too.
+    /// What the project's grants cover by name or in another `go.sum`.
     granted: BTreeSet<Module>,
 }
 
 fn owned<'a>(modules: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeSet<Module> {
-    modules
-        .map(|(path, version)| (path.to_owned(), version.to_owned()))
-        .collect()
+    modules.map(owned_module).collect()
+}
+
+fn owned_module((path, version): (&str, &str)) -> Module {
+    (path.to_owned(), version.to_owned())
 }
 
 fn listed(go_sum: &[u8]) -> Result<BTreeSet<Module>> {
@@ -88,15 +104,12 @@ fn listed(go_sum: &[u8]) -> Result<BTreeSet<Module>> {
 impl Needs {
     /// `own` has the project's `go.sum` files. A module without a `go.sum` of
     /// its own counts to the first of them that lists it.
-    fn new<'a>(
-        requests: impl Iterator<Item = (Option<&'a [u8]>, BTreeSet<Module>)>,
-        own: &[(PathBuf, Vec<u8>)],
-    ) -> Self {
+    fn new<'a>(requests: impl Iterator<Item = Request<'a>>, own: &[(PathBuf, Vec<u8>)]) -> Self {
         let mut needs = Self::default();
         let mut own_lists = None;
-        for (go_sum, modules) in requests {
+        for (go_sum, modules, required) in requests {
             if let Some(text) = go_sum {
-                needs.add(text, &modules, modules.clone(), own);
+                needs.add(text, &modules, (modules.clone(), required), own);
                 continue;
             }
             let lists = own_lists.get_or_insert_with(|| {
@@ -105,7 +118,7 @@ impl Needs {
                     .collect::<Vec<_>>()
             });
             match lists.iter().find(|(_, list)| modules.is_subset(list)) {
-                Some((text, list)) => needs.add(text, list, modules, own),
+                Some((text, list)) => needs.add(text, list, (modules, required), own),
                 None => needs.modules.extend(modules),
             }
         }
@@ -116,19 +129,21 @@ impl Needs {
         &mut self,
         text: &[u8],
         listed: &BTreeSet<Module>,
-        modules: BTreeSet<Module>,
+        (modules, required): (BTreeSet<Module>, BTreeSet<Module>),
         own: &[(PathBuf, Vec<u8>)],
     ) {
         let sum = self.sums.entry(sha256_hex(text)).or_insert_with(|| Sum {
             text: text.to_owned(),
             listed: listed.clone(),
             modules: BTreeSet::new(),
+            required: BTreeSet::new(),
             file: own
                 .iter()
                 .find(|(_, other)| other == text)
                 .map(|(path, _)| path.clone()),
         });
         sum.modules.extend(modules);
+        sum.required.extend(required);
     }
 
     /// Leave only what the project's grants do not cover.
@@ -138,12 +153,15 @@ impl Needs {
             let modules: Vec<String> = sum.modules.iter().map(name).collect();
             let covered = grants.go_proxy(Some(sha256), &modules).is_some();
             if covered {
-                granted.extend(sum.modules.iter().cloned());
+                // Without modules, only a grant for the whole file counts.
+                let whole = grants.go_proxy(Some(sha256), &[""; 0]).is_some();
+                let names = if whole { &sum.listed } else { &sum.modules };
+                granted.extend(names.iter().cloned());
             }
             !covered
         });
-        let modules = self.sums.values().flat_map(|sum| &sum.modules);
-        let by_name = modules
+        let listed = self.sums.values().flat_map(|sum| &sum.listed);
+        let by_name = listed
             .chain(&self.modules)
             .filter(|module| grants.go_proxy(None, &[name(module)]).is_some());
         granted.extend(by_name.cloned());
@@ -151,13 +169,18 @@ impl Needs {
             .retain(|module| grants.go_proxy(None, &[name(module)]).is_none());
     }
 
-    /// The modules that no grant covers. Those of one `go.sum` can match a
-    /// pattern in part.
+    /// The modules that a yes would newly allow. Those of one `go.sum` can match
+    /// a pattern in part.
     fn ungranted(&self) -> BTreeSet<&Module> {
-        let sums = self.sums.values().flat_map(|sum| &sum.modules);
-        sums.chain(&self.modules)
-            .filter(|module| !self.granted.contains(*module))
-            .collect()
+        let mut all = self.all();
+        all.retain(|module| !self.granted.contains(*module));
+        all
+    }
+
+    /// Whether the build needs `module` for more than an entry in a `go.sum`.
+    fn requires(&self, module: &Module) -> bool {
+        let mut sums = self.sums.values();
+        self.modules.contains(module) || sums.any(|sum| sum.required.contains(module))
     }
 
     fn is_empty(&self) -> bool {
@@ -200,7 +223,7 @@ impl Needs {
     /// The modules, those on lesser known hosts first, and what lists them.
     /// Without `every_name`, those that a `go.sum` lists are named only up to
     /// [SHOWN] and not on the well-known hosts.
-    fn summary(&self, every_name: bool) -> String {
+    fn summary(&self, private: &Private, every_name: bool) -> String {
         let is_named = |module: &Module| every_name || self.modules.contains(module);
         let all = self.all();
         let (known, others): (Vec<&Module>, Vec<&Module>) = all
@@ -208,6 +231,21 @@ impl Needs {
             .copied()
             .partition(|(path, _)| PUBLIC_HOSTS.contains(&host(path)));
         let mut text = String::new();
+        if !private.modules.is_empty() {
+            let _ = writeln!(
+                text,
+                "  {} that the build does not seem to need, and that {} keeps private:",
+                private.modules.len(),
+                private.setting
+            );
+            for module in &private.modules {
+                let _ = writeln!(text, "    {}", name(module));
+            }
+            let _ = writeln!(
+                text,
+                "  A yes or a grant for the whole go.sum covers these names too."
+            );
+        }
         if !others.is_empty() {
             let _ = writeln!(text, "  {} not on a well-known public host:", others.len());
             let (named, mut listed): (Vec<&Module>, Vec<&Module>) =
@@ -314,9 +352,10 @@ pub fn allowed(
     earlier: bool,
     offline: bool,
 ) -> Result<bool> {
-    let requests = requests
-        .iter()
-        .map(|request| (request.go_sum(), owned(request.modules())));
+    let requests = requests.iter().map(|request| {
+        let (all, required) = (request.modules(), request.required());
+        (request.go_sum(), owned(all), owned(required))
+    });
     let prompter = super::prompter();
     let mut ask = |list: &str, question: &str| -> Result<bool> {
         eprint!("{list}");
@@ -328,10 +367,9 @@ pub fn allowed(
         None
     };
     let mut needs = Needs::new(requests, &own_sums(flake)?);
-    let settings: Settings = &|| GoSettings::from_env().map_err(Into::into);
+    let settings: Settings = &user_settings;
     if flake.is_remote() {
-        respect(settings, &needs, earlier)?;
-        return remote_allowed(&redact_url(&flake.url()), &needs, ask, earlier);
+        return remote_allowed(&redact_url(&flake.url()), &needs, settings, ask, earlier);
     }
     needs.keep_current_files(&flake.root);
     let dir = match &*flake.flake_dir {
@@ -363,12 +401,37 @@ const LEARNERS: &str = "proxy.golang.org and storage.googleapis.com, where it ke
 
 type Settings<'a> = &'a dyn Fn() -> Result<GoSettings>;
 
-/// Fail if the user's Go settings keep a module without a grant from the public
-/// proxy. Nobody is asked then.
-fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<()> {
-    let modules = needs.ungranted();
-    let modules = modules.iter().map(|(path, version)| (&**path, &**version));
-    settings()?.check(modules).map_err(|refusal| {
+/// The Go settings of the user, for everything but unit tests.
+pub fn user_settings() -> Result<GoSettings> {
+    Ok(GoSettings::from_env()?)
+}
+
+fn pairs<'a>(modules: impl IntoIterator<Item = &'a Module>) -> Vec<(&'a str, &'a str)> {
+    let modules = modules.into_iter();
+    modules
+        .map(|(path, version)| (&**path, &**version))
+        .collect()
+}
+
+/// Fail if the user's Go settings keep a module that the build needs, and that
+/// has no grant, from the public proxy. Nobody is asked then. A private one
+/// that is only listed is no reason to stop, and has to be named to who decides.
+fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<Private> {
+    let settings = settings()?;
+    let check = || {
+        let ungranted = needs.ungranted();
+        let mut private = settings.private_modules(pairs(ungranted.iter().copied()))?;
+        private.retain(|module| !needs.requires(&owned_module(*module)));
+        let mut others = pairs(ungranted.iter().copied());
+        others.retain(|module| !private.contains(module));
+        settings.check(others)?;
+        settings.check_proxy(ungranted.len())?;
+        Ok(Private {
+            setting: settings.private_setting(),
+            modules: private.into_iter().map(owned_module).collect(),
+        })
+    };
+    check().map_err(|refusal: GoRefusal| {
         Error::msg(visible(&format!(
             "{}. {} {}",
             refusal.reason(),
@@ -380,17 +443,24 @@ fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<()> {
 
 type Ask<'a> = &'a mut dyn FnMut(&str, &str) -> Result<bool>;
 
-fn learns(what: &str, needs: &Needs, every_name: bool) -> String {
+fn learns(what: &str, needs: &Needs, private: &Private, every_name: bool) -> String {
     visible(&format!(
         "{what} needs the public Go proxy. {LEARNERS} may learn the name and version of {}:\n{}",
         needs.count(),
-        needs.summary(every_name)
+        needs.summary(private, every_name)
     ))
 }
 
-fn remote_allowed(url: &str, needs: &Needs, ask: Option<Ask>, earlier: bool) -> Result<bool> {
+fn remote_allowed(
+    url: &str,
+    needs: &Needs,
+    settings: Settings,
+    ask: Option<Ask>,
+    earlier: bool,
+) -> Result<bool> {
+    let private = respect(settings, needs, earlier)?;
     // No command can show the names of a flake that is not here.
-    let mut list = learns(url, needs, true);
+    let mut list = learns(url, needs, &private, true);
     if let Some(ask) = ask {
         if ask(&list, "Ask the proxy for them this once?")? {
             return Ok(true);
@@ -421,8 +491,8 @@ fn project_allowed(
     }
     // For `jdix trust`, which evaluates nothing to find these.
     Asked::new(&needs).write(cache_dir, root)?;
-    respect(settings, &needs, earlier)?;
-    let mut list = learns(&root.display().to_string(), &needs, false);
+    let private = respect(settings, &needs, earlier)?;
+    let mut list = learns(&root.display().to_string(), &needs, &private, false);
     let trusted = grants.project().is_some();
     let show = named.trust("--show go-proxy ");
     let wanted = needs.grants()?;
@@ -552,11 +622,52 @@ fn read_limited(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(text))
 }
 
-/// What `jdix trust` can grant for the project at `root` now, each with the
-/// names it covers: every `go.sum` from `start` up to the root, and what the
+/// Something that `jdix trust` can grant.
+struct Found {
+    /// All names that the grant covers.
+    text: String,
+    /// Those that the user keeps private, or nothing.
+    private: String,
+    grant: Grant,
+}
+
+/// What `jdix trust` can grant, each with the names it covers and which of them
+/// the user's Go settings keep private.
+pub fn current(
+    cache_dir: &Path,
+    root: &Path,
+    start: &Path,
+    settings: Settings,
+) -> Result<Vec<(String, Grant)>> {
+    let found = find(cache_dir, root, start, settings)?.into_iter();
+    Ok(found
+        .map(|found| (found.text + &found.private, found.grant))
+        .collect())
+}
+
+/// What `jdix trust` can grant for the project at `root` now: every `go.sum` from `start` up to the root, and what the
 /// last build without a grant needed. Warns about a file it cannot use, which
 /// is no reason to hide the others. Sends and evaluates nothing.
-pub fn current(cache_dir: &Path, root: &Path, start: &Path) -> Result<Vec<(String, Grant)>> {
+fn find(cache_dir: &Path, root: &Path, start: &Path, settings: Settings) -> Result<Vec<Found>> {
+    let settings = settings()?;
+    let private = |modules: &BTreeSet<Module>, what: &str| -> Result<String> {
+        let unknown = |refusal: GoRefusal| Error::msg(visible(&refusal.to_string()));
+        let private = settings.private_modules(pairs(modules)).map_err(unknown)?;
+        let mut text = String::new();
+        if !private.is_empty() {
+            let setting = settings.private_setting();
+            let _ = write!(
+                text,
+                "\n{setting} keeps these private. {what} covers their names too:"
+            );
+        }
+        for (path, version) in private {
+            let _ = write!(text, "\n  {path}@{version}");
+        }
+        Ok(visible(&text))
+    };
+    // This is no fault of one file, which would only be skipped below.
+    private(&BTreeSet::new(), "")?;
     let asked = Asked::read(cache_dir, root)?;
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
@@ -570,10 +681,14 @@ pub fn current(cache_dir: &Path, root: &Path, start: &Path) -> Result<Vec<(Strin
             "{from} lists {} Go modules. {LEARNERS} may learn their names and versions:",
             modules.len()
         );
-        for (path, version) in modules {
+        for (path, version) in &modules {
             let _ = write!(lines, "\n  {path}@{version}");
         }
-        found.push((visible(&lines), Grant::go_proxy_sum(&sha256).map_err(fail)?));
+        found.push(Found {
+            text: visible(&lines),
+            private: private(&modules, "A grant for the whole go.sum")?,
+            grant: Grant::go_proxy_sum(&sha256).map_err(fail)?,
+        });
         Ok(())
     };
     let dirs = start.ancestors().take_while(|dir| dir.starts_with(root));
@@ -589,13 +704,14 @@ pub fn current(cache_dir: &Path, root: &Path, start: &Path) -> Result<Vec<(Strin
         add(text.as_bytes(), ELSEWHERE)?;
     }
     for module in &asked.modules {
-        found.push((
-            visible(&format!(
+        found.push(Found {
+            text: visible(&format!(
                 "{} is in no go.sum. {LEARNERS} may learn this name and version:",
                 name(module)
             )),
-            Grant::go_proxy_module(&name(module)).map_err(fail)?,
-        ));
+            private: private(&BTreeSet::from([module.clone()]), "This grant")?,
+            grant: Grant::go_proxy_module(&name(module)).map_err(fail)?,
+        });
     }
     if found.is_empty() {
         return Err(Error::msg(format!(
@@ -606,16 +722,27 @@ pub fn current(cache_dir: &Path, root: &Path, start: &Path) -> Result<Vec<(Strin
     Ok(found)
 }
 
-/// Refuse the pin of a `go.sum` that is not a [current] one.
-pub fn check_sum(cache_dir: &Path, root: &Path, start: &Path, grant: &Grant) -> Result<()> {
-    let current = current(cache_dir, root, start)?;
-    if current.iter().any(|(_, other)| other == grant) {
+/// Refuse the pin of a `go.sum` that is not a [current] one, and tell which
+/// private names it covers.
+pub fn check_sum(
+    cache_dir: &Path,
+    root: &Path,
+    start: &Path,
+    grant: &Grant,
+    settings: Settings,
+) -> Result<()> {
+    let current = find(cache_dir, root, start, settings)?;
+    if let Some(found) = current.iter().find(|found| found.grant == *grant) {
+        if !found.private.is_empty() {
+            super::warn(found.private.trim_start());
+        }
         return Ok(());
     }
     let sums: String = current
         .iter()
-        .filter(|(_, grant)| matches!(grant, Grant::GoProxySum { .. }))
-        .map(|(_, grant)| format!("\n  current: {grant}"))
+        .map(|found| &found.grant)
+        .filter(|grant| matches!(grant, Grant::GoProxySum { .. }))
+        .map(|grant| format!("\n  current: {grant}"))
         .collect();
     Err(Error::msg(format!(
         "{grant} is not a go.sum of {}, nor one that its last build asked about{sums}",
@@ -624,8 +751,13 @@ pub fn check_sum(cache_dir: &Path, root: &Path, start: &Path, grant: &Grant) -> 
 }
 
 /// Show all that is [current] and return its grants after one `y`.
-pub fn review(cache_dir: &Path, root: &Path, start: &Path) -> Result<Vec<Grant>> {
-    let current = current(cache_dir, root, start)?;
+pub fn review(
+    cache_dir: &Path,
+    root: &Path,
+    start: &Path,
+    settings: Settings,
+) -> Result<Vec<Grant>> {
+    let current = current(cache_dir, root, start, settings)?;
     for (text, grant) in &current {
         eprintln!("{text}\n{grant}\n");
     }
@@ -656,6 +788,13 @@ mod tests {
         Ok(GoSettings::default())
     }
 
+    fn none() -> Private {
+        Private {
+            setting: "GOPRIVATE",
+            modules: Vec::new(),
+        }
+    }
+
     /// A trusted project, with its store and cache.
     fn project() -> (tempfile::TempDir, jdix_trust::TrustStore, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -675,7 +814,12 @@ mod tests {
             go_sum(&["a.example/x", "b.example/y"]),
         )];
         let requests = [module("a.example/x"), module("c.example/z")];
-        let requests = || requests.iter().map(|m| (None, BTreeSet::from([m.clone()])));
+        let requests = || {
+            requests.iter().map(|m| {
+                let one = BTreeSet::from([m.clone()]);
+                (None, one.clone(), one)
+            })
+        };
         let needs = Needs::new(requests(), &own);
         // The question has all that the grant covers, not only what is needed.
         assert_eq!(needs.count(), "3 Go modules");
@@ -714,10 +858,13 @@ mod tests {
         let text = go_sum(&["github.com/a/b", "corp.example/x"]);
         let needs = || {
             let modules = listed(&text).unwrap();
-            Needs::new([(Some(text.as_slice()), modules)].into_iter(), &[])
+            Needs::new(
+                [(Some(text.as_slice()), modules.clone(), modules)].into_iter(),
+                &[],
+            )
         };
         let pin = Grant::go_proxy_sum(&sha256_hex(&text)).unwrap();
-        assert!(check_sum(&cache, &root, &root, &pin).is_err());
+        assert!(check_sum(&cache, &root, &root, &pin, &unset).is_err());
         let error = project_allowed(
             &store,
             &cache,
@@ -730,8 +877,8 @@ mod tests {
         .unwrap_err();
         let command = Named::path(&root).trust(&format!("--allow {pin} "));
         assert_eq!(error.to_string().lines().last().unwrap().trim(), command);
-        check_sum(&cache, &root, &root, &pin).unwrap();
-        let shown = current(&cache, &root, &root).unwrap();
+        check_sum(&cache, &root, &root, &pin, &unset).unwrap();
+        let shown = current(&cache, &root, &root, &unset).unwrap();
         assert_eq!(shown.len(), 1);
         assert!(
             shown[0]
@@ -801,9 +948,12 @@ mod tests {
     fn a_remote_flake_is_allowed_only_once() {
         let text = go_sum(&["corp.example/x"]);
         let modules = listed(&text).unwrap();
-        let needs = Needs::new([(Some(text.as_slice()), modules)].into_iter(), &[]);
+        let needs = Needs::new(
+            [(Some(text.as_slice()), modules.clone(), modules)].into_iter(),
+            &[],
+        );
         let url = "github:acme/app";
-        let error = remote_allowed(url, &needs, None, false)
+        let error = remote_allowed(url, &needs, &unset, None, false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("corp.example/x@v1.0.0"), "{error}");
@@ -813,7 +963,7 @@ mod tests {
                 assert!(question.contains("this once"));
                 Ok(answer)
             };
-            let allowed = remote_allowed(url, &needs, Some(&mut ask), false);
+            let allowed = remote_allowed(url, &needs, &unset, Some(&mut ask), false);
             assert_eq!(allowed.is_ok(), answer);
         }
     }
@@ -826,7 +976,8 @@ mod tests {
         let text = go_sum(&["corp.example/x", "github.com/a/b"]);
         let other = go_sum(&["corp.example/x", "github.com/c/d"]);
         let allowed = |settings: Settings, ask: Option<Ask>| {
-            let requests = [&text, &other].map(|t| (Some(t.as_slice()), listed(t).unwrap()));
+            let requests = [&text, &other]
+                .map(|t| (Some(t.as_slice()), listed(t).unwrap(), listed(t).unwrap()));
             let needs = Needs::new(requests.into_iter(), &[]);
             let project = (&*root, &Named::path(&root));
             project_allowed(&store, &cache, project, needs, settings, ask, false)
@@ -839,7 +990,8 @@ mod tests {
         assert_eq!(
             error,
             "corp.example/x@v1.0.0 is private (GOPRIVATE), and jdix gets Go modules only from \
-             proxy.golang.org. No module name was sent. Vendor it with 'go mod vendor'."
+             proxy.golang.org. No module name was sent. Vendor it: run 'go mod vendor', add 'vendor' \
+             to Git, and set 'vendorHash = null' in buildGoModule."
         );
 
         // The pin of one go.sum allows the name, so it is no secret in the other.
@@ -874,13 +1026,112 @@ mod tests {
         }
     }
 
+    /// A private module that is only in the `go.sum` stops no build, but whoever
+    /// allows the file is told its name.
+    #[test]
+    fn a_private_module_that_is_only_listed_is_named() {
+        let (_tmp, store, cache, root) = project();
+        let mut paths: Vec<String> = (0..60).map(|n| format!("a.example/m{n}")).collect();
+        paths.extend(["github.com/corp/secret".into(), "github.com/a/b".into()]);
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let text = go_sum(&paths);
+        std::fs::write(root.join("go.sum"), &text).unwrap();
+        let own = [(PathBuf::from("go.sum"), text.clone())];
+        let all = listed(&text).unwrap();
+        let one = |path: &str| BTreeSet::from([module(path)]);
+        let private = || Ok(GoSettings::new("", "github.com/corp", ""));
+        // As gomod2nix asks, and as `buildGoModule` with an old line.
+        let requests = [
+            (None, one("github.com/a/b"), one("github.com/a/b")),
+            (Some(&*text), all.clone(), one("github.com/a/b")),
+        ];
+        let expected = "1 that the build does not seem to need, and that GOPRIVATE keeps \
+                        private:\n    github.com/corp/secret@v1.0.0\n  A yes or a grant for the \
+                        whole go.sum covers these names too.\n";
+        for request in requests {
+            let allowed = |settings: Settings, ask: Option<Ask>| {
+                let needs = Needs::new([request.clone()].into_iter(), &own);
+                let project = (&*root, &Named::path(&root));
+                project_allowed(&store, &cache, project, needs, settings, ask, false)
+            };
+            let error = allowed(&private, None).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains("jdix trust --allow go-proxy=sha256:"),
+                "{error}"
+            );
+            let mut no = |list: &str, _: &str| {
+                assert!(list.contains(expected), "{list}");
+                Ok(false)
+            };
+            assert!(allowed(&private, Some(&mut no)).is_err());
+            // The settings count for all the rest.
+            let mut never = |_: &str, _: &str| panic!("asked");
+            for (proxy, list) in [("off", "github.com/corp"), ("", "github.com/a"), ("", "[")] {
+                let settings = || Ok(GoSettings::new(proxy, list, ""));
+                let error = allowed(&settings, Some(&mut never))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("No module name was sent"), "{error}");
+            }
+            let unreadable = || Err(Error::msg("unreadable"));
+            let error = allowed(&unreadable, Some(&mut never)).unwrap_err();
+            assert_eq!(error.to_string(), "unreadable");
+
+            let needs = Needs::new([request.clone()].into_iter(), &own);
+            let error = remote_allowed("github:a/b", &needs, &private, None, false);
+            assert!(error.unwrap_err().to_string().contains(expected));
+        }
+
+        // `jdix trust` says so too, and does not guess.
+        let shown = current(&cache, &root, &root, &private).unwrap();
+        assert!(
+            shown[0].0.ends_with(
+                "\nGOPRIVATE keeps these private. A grant for the whole go.sum covers their names \
+                 too:\n  github.com/corp/secret@v1.0.0"
+            ),
+            "{}",
+            shown[0].0
+        );
+        let pin = &shown[0].1;
+        check_sum(&cache, &root, &root, pin, &private).unwrap();
+        let broken = || Ok(GoSettings::new("", "[", ""));
+        let unreadable = || Err(Error::msg("unreadable"));
+        for settings in [&broken as Settings, &unreadable] {
+            assert!(current(&cache, &root, &root, settings).is_err());
+            assert!(check_sum(&cache, &root, &root, pin, settings).is_err());
+        }
+
+        // Once its own name is granted, there is nothing to tell. With all the
+        // rest granted, it is still named.
+        let grant = |path: &str| {
+            let grant = Grant::go_proxy_module(path).unwrap();
+            store.allow(&root, grant, "test").unwrap();
+        };
+        let ask = |proxy: &'static str| {
+            let request = (Some(&*text), all.clone(), one("github.com/a/b"));
+            let needs = Needs::new([request].into_iter(), &own);
+            let settings = move || Ok(GoSettings::new(proxy, "github.com/corp", ""));
+            let project = (&*root, &Named::path(&root));
+            project_allowed(&store, &cache, project, needs, &settings, None, false)
+                .map_err(|error| error.to_string())
+        };
+        grant("github.com/a/*");
+        grant("a.example/*");
+        assert!(ask("").unwrap_err().contains(expected));
+        assert!(ask("off").unwrap_err().starts_with("GOPROXY names 'off'"));
+        grant("github.com/corp/*");
+        assert!(ask("off").unwrap());
+    }
+
     /// A yes covers what was shown: this version, whatever its host.
     #[test]
     fn a_module_in_no_go_sum_is_allowed_in_one_version() {
         let (_tmp, store, cache, root) = project();
         let needs = |version: &str| {
             let module = ("github.com/acme-private/x".to_owned(), version.to_owned());
-            Needs::new([(None, BTreeSet::from([module]))].into_iter(), &[])
+            let one = BTreeSet::from([module]);
+            Needs::new([(None, one.clone(), one)].into_iter(), &[])
         };
         let mut yes = |list: &str, _: &str| {
             assert!(list.contains("github.com/acme-private/x@v1.0.0"), "{list}");
@@ -920,7 +1171,7 @@ mod tests {
             ),
             "{error}"
         );
-        let shown = current(&cache, &root, &root).unwrap();
+        let shown = current(&cache, &root, &root, &unset).unwrap();
         assert!(
             shown[0]
                 .0
@@ -935,10 +1186,15 @@ mod tests {
         paths.push("gitlab.com/acme-private/secret");
         let text = go_sum(&paths);
         let needs = Needs::new(
-            [(Some(text.as_slice()), listed(&text).unwrap())].into_iter(),
+            [(
+                Some(text.as_slice()),
+                listed(&text).unwrap(),
+                listed(&text).unwrap(),
+            )]
+            .into_iter(),
             &[],
         );
-        let error = remote_allowed("github:a/b", &needs, None, false).unwrap_err();
+        let error = remote_allowed("github:a/b", &needs, &unset, None, false).unwrap_err();
         let error = error.to_string();
         assert!(
             paths
@@ -947,7 +1203,7 @@ mod tests {
             "{error}"
         );
         // A project has a command for that.
-        let local = learns("app", &needs, false);
+        let local = learns("app", &needs, &none(), false);
         assert!(local.contains("and 20 more"), "{local}");
         assert!(local.contains("gitlab.com (1)"), "{local}");
     }
@@ -960,7 +1216,14 @@ mod tests {
         let text = go_sum(&["corp.example/x"]);
         std::fs::write(root.join("two/go.sum"), &text).unwrap();
         let own = [(PathBuf::from("two/go.sum"), text.clone())];
-        let request = || [(Some(text.as_slice()), listed(&text).unwrap())].into_iter();
+        let request = || {
+            [(
+                Some(text.as_slice()),
+                listed(&text).unwrap(),
+                listed(&text).unwrap(),
+            )]
+            .into_iter()
+        };
         let mut needs = Needs::new(request(), &own);
         needs.keep_current_files(&root);
         let error = project_allowed(
@@ -977,8 +1240,8 @@ mod tests {
         assert!(!error.contains("No module name was sent"), "{error}");
         assert!(error.ends_with("/project/two"), "{error}");
         let pin = Grant::go_proxy_sum(&sha256_hex(&text)).unwrap();
-        check_sum(&cache, &root, &root.join("two"), &pin).unwrap();
-        assert_eq!(current(&cache, &root, &root).unwrap().len(), 1);
+        check_sum(&cache, &root, &root.join("two"), &pin, &unset).unwrap();
+        assert_eq!(current(&cache, &root, &root, &unset).unwrap().len(), 1);
 
         // A build of another revision asks about a file that is not here.
         std::fs::write(root.join("two/go.sum"), "").unwrap();
@@ -995,7 +1258,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().ends_with("/project"), "{error}");
-        check_sum(&cache, &root, &root, &pin).unwrap();
+        check_sum(&cache, &root, &root, &pin, &unset).unwrap();
     }
 
     #[test]
@@ -1019,7 +1282,7 @@ mod tests {
         needs
             .modules
             .insert(module("corp.example/\u{202e}x\u{1b}[2K"));
-        let text = learns("app", &needs, false);
+        let text = learns("app", &needs, &none(), false);
         assert!(!text.contains(['\u{202e}', '\u{1b}']), "{text}");
     }
 }

@@ -8,8 +8,9 @@ use jdix_flake::{Quiet, Settings, TrustPolicy, http};
 use jdix_nix_build::{GoProxyRequest, Installable};
 
 const NOTHING_SENT: &str = "is private (GOPRIVATE), and jdix gets Go modules only from \
-                            proxy.golang.org. No module name was sent. Vendor it with 'go mod \
-                            vendor'.";
+                            proxy.golang.org. No module name was sent. Vendor it: run 'go mod \
+                            vendor', add 'vendor' to Git, and set 'vendorHash = null' in \
+                            buildGoModule.";
 const GRANT_LIB: &str = "go-proxy:module=github.com/acme/*";
 const GRANT_PRIVATE: &str = "go-proxy:module=git.corp.example/*";
 
@@ -227,6 +228,111 @@ fn a_flake_from_elsewhere_is_no_exception() {
     assert_success(&go.jdix(&["lock", parent.to_str().unwrap()]));
     let nested = format!("path:{}#two", parent.display());
     check(stderr(&go.jdix(&["build", &nested])));
+}
+
+/// `go.sum` keeps lines of modules that nothing needs any more.
+#[test]
+fn an_old_line_of_a_private_module_does_not_stop_the_build() {
+    let go = Go::new(&[LIB]);
+    let sum = go.fx.flake.join("go.sum");
+    fs::write(&sum, go_sum(&[PRIVATE, LIB])).unwrap();
+    let private = [("GOPRIVATE", "git.corp.example")];
+    let named = "1 that the build does not seem to need, and that GOPRIVATE keeps private:\n";
+    let refused = |mod_text: &str| {
+        fs::write(go.fx.flake.join("go.mod"), mod_text).unwrap();
+        let out = go.with(&private, &["build", ".#one"]);
+        assert_eq!(go.sent(), [""; 0]);
+        stderr(&out)
+    };
+    let text = fs::read_to_string(go.fx.flake.join("go.mod")).unwrap();
+    let required = format!("require {} {}\n", PRIVATE.0, PRIVATE.1);
+    // It is needed, also as a replacement, or `go.mod` does not tell.
+    for text in [
+        format!("{text}{required}"),
+        format!("{text}replace {} => {} {}\n", LIB.0, PRIVATE.0, PRIVATE.1),
+        text.replace("go 1.24", "go 1.16"),
+    ] {
+        let err = refused(&text);
+        assert!(err.contains(NOTHING_SENT), "{text}: {err}");
+    }
+    let err = refused(&format!("{text}{required}replace {} => ./two\n", PRIVATE.0));
+    assert!(err.contains(named), "{err}");
+    let err = refused(&text);
+    assert!(err.contains(named), "{err}");
+    assert!(
+        err.contains("git.corp.example/secret/tool@v0.1.0\n"),
+        "{err}"
+    );
+    let command = err.lines().last().unwrap().to_owned();
+
+    // Every way to the grant names it.
+    let show = go.with(&private, &["trust", "--show", "go-proxy"]);
+    let kept = "GOPRIVATE keeps these private. A grant for the whole go.sum covers their names \
+                too:\n  git.corp.example/secret/tool@v0.1.0\n";
+    assert!(stdout(&show).contains(kept), "{}", stdout(&show));
+    let pin = go.digest("go.sum");
+    let unknown = go.with(&[("GOENV", "relative")], &["trust", "--allow", &pin]);
+    assert_eq!(unknown.status.code(), Some(1));
+    let allowed = go.with(&private, &["trust", "--allow", &pin]);
+    assert_success(&allowed);
+    assert!(stderr(&allowed).contains(kept), "{}", stderr(&allowed));
+    assert_success(&go.jdix(&["trust", "--revoke", "go-proxy"]));
+    fs::write(go.env_file(), "GOPRIVATE=git.corp.example\n").unwrap();
+    if let Some(out) = go.terminal("trust --allow go-proxy", "n\n") {
+        let text = stdout(&out).replace('\r', "");
+        assert!(text.contains(kept), "{text}");
+    }
+    assert_eq!(go.sent(), [""; 0]);
+
+    go.run_printed(&command);
+    assert_success(&go.with(&private, &["build", ".#one"]));
+    let sent = go.sent();
+    assert!(
+        sent.iter().any(|url| url.ends_with("/v1.2.3.zip")),
+        "{sent:?}"
+    );
+    assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
+}
+
+/// A shell is planned on another path than a package.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_development_shell_respects_the_settings() {
+    let go = Go::new(&[LIB]);
+    if !go.can_build() {
+        return;
+    }
+    let file = go.fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&file).unwrap();
+    let system = system();
+    let shell = format!("{{\n    devShells.{system}.default = self.packages.{system}.both;\n");
+    let text = text.replacen("in {\n", &format!("in {shell}"), 1);
+    fs::write(&file, text).unwrap();
+    go.allow(&[GRANT_LIB]);
+    let commands = [
+        &["dev", "--", "true"][..],
+        &["env"],
+        &["env", "--json"],
+        &["x", "--", "true"],
+        &["nix", "develop", "-c", "true"],
+        &["nix", "print-dev-env"],
+    ];
+    for args in commands {
+        let err = go.kept(&[("GOPRIVATE", "git.corp.example")], args);
+        assert!(err.contains(NOTHING_SENT), "{args:?}: {err}");
+        let err = go.kept(&[("GOPROXY", "off")], args);
+        assert!(err.contains("GOPROXY names 'off' first"), "{args:?}: {err}");
+    }
+    // It is these settings that stopped them, and a grant overrules them.
+    go.allow(&[GRANT_PRIVATE]);
+    let out = go.with(&[("GOPRIVATE", "*"), ("GOPROXY", "off")], commands[1]);
+    let err = stderr(&out);
+    assert!(
+        !err.contains("GOPRIVATE") && !err.contains("GOPROXY"),
+        "{err}"
+    );
+    let zips = go.sent().iter().filter(|url| url.ends_with(".zip")).count();
+    assert_eq!(zips, 2, "{err}");
 }
 
 /// Another package of the same command can already have been fetched.
