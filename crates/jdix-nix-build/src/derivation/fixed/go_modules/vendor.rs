@@ -83,6 +83,7 @@ pub(super) fn vendor_within(
         work: Work::new(),
         strip_module_files: loader.main.at_least(17),
         embed_tests: !(recent && loader.main.at_least(22)),
+        go: modules.go,
     };
     fs::create_dir(out)?;
     let mut order: Vec<_> = packages.into_iter().collect();
@@ -220,6 +221,8 @@ struct Output<'a> {
     strip_module_files: bool,
     /// Whether to copy the files that tests embed.
     embed_tests: bool,
+    /// The minor version of Go 1, if it is known.
+    go: Option<u32>,
 }
 
 impl Output<'_> {
@@ -237,14 +240,23 @@ impl Output<'_> {
                 && !(self.strip_module_files && matches!(name.as_str(), "go.mod" | "go.sum"));
             if name.ends_with(".go") && is_regular(tree, &from, kind)? {
                 let text = tree.read(&from)?;
+                // Go does not look for packages in files with these names.
+                let hidden = name.starts_with(['.', '_']);
+                if !hidden
+                    && self.go.is_some_and(|minor| minor < 17)
+                    && source::only_go_build(&text)
+                {
+                    let file = join(path, &name);
+                    return Err(format!("Go 1.16 needs a // +build line in {file}").into());
+                }
                 let mut embeds = false;
                 let package = source::header(&text, |import| {
                     embeds |= import == "embed";
                     self.budget.step(STEP + import.len() as u64)
                 })?;
-                keep &= package.is_err() || source::can_build(&text);
+                keep &= package.is_err() || source::can_build(&text, self.go);
                 if let Ok(package) = package
-                    && !name.starts_with(['.', '_'])
+                    && !hidden
                     && (self.embed_tests || !test)
                     && package != b"documentation"
                     && embeds
@@ -390,6 +402,7 @@ mod tests {
             work: Work::new(),
             strip_module_files: true,
             embed_tests: false,
+            go: None,
         }
     }
 
