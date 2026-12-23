@@ -181,12 +181,31 @@ fn it_matches_a_sequential_install_whatever_order_archives_arrive_in() {
     assert_eq!(stages(&store), 0);
 }
 
+/// Fixes the batch size of this thread's installs, which those of other tests
+/// in the process would otherwise shrink.
+#[cfg(target_os = "linux")]
+struct FixedBatch;
+
+#[cfg(target_os = "linux")]
+impl FixedBatch {
+    fn new(size: usize) -> Self {
+        BATCH_SIZE.with(|batch| batch.set(Some(size)));
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FixedBatch {
+    fn drop(&mut self) {
+        BATCH_SIZE.with(|batch| batch.set(None));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_batch_shares_one_flush_and_reports_only_durable_objects() {
-    // One batch, unless this process may only open few files.
-    let batch = StagingShare::new(&AtomicUsize::new(0)).batch();
-    for len in [3, 12] {
+    for (len, batch) in [(3, 12), (12, 12), (12, 5)] {
+        let _batch = FixedBatch::new(batch);
         let chain = Chain::new(len);
         let (_temp, store, registry) = setup();
         if !batched_sync(&File::open(&store).unwrap()).unwrap() {
@@ -589,6 +608,7 @@ fn proofs_before_a_failed_report_are_made_durable() {
     if !batched_sync(&File::open(&store).unwrap()).unwrap() {
         return;
     }
+    let _batch = FixedBatch::new(4);
     let mut events = Vec::new();
     let error = chain
         .client()

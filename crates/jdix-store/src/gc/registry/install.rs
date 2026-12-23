@@ -39,7 +39,9 @@ impl Registry {
     /// first, and a failure still leaves every object before the failed one
     /// installed with its proof. On Linux filesystems that report lost writes
     /// themselves, such as ext4, XFS and Btrfs, a batch of objects shares one
-    /// flush and one hold of the registry lock.
+    /// flush and one hold of the registry lock. If writing or flushing its
+    /// staged trees and proofs fails, for example because the disk is full,
+    /// none of that batch is published.
     ///
     /// Installs that run at once in one process share its open files: each
     /// then stages fewer objects ahead. The caller bounds their requests

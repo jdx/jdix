@@ -1047,6 +1047,8 @@ thread_local! {
 }
 
 thread_local! {
+    /// Replaces the batch size of the concurrent installs this thread commits.
+    pub(super) static BATCH_SIZE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Each rename into the store and each sync that covers renames, in order.
     pub(super) static SYNC_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }

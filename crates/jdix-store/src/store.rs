@@ -1613,6 +1613,10 @@ impl<'a> StagingShare<'a> {
     /// the workers stage as many again meanwhile. At most two batches, and an
     /// object per worker, then hold a stage.
     fn batch(&self) -> usize {
+        #[cfg(test)]
+        if let Some(batch) = tests::BATCH_SIZE.with(|size| size.get()) {
+            return batch;
+        }
         stage_batch(self.installs.load(Ordering::Relaxed), self.descriptors)
     }
 }
