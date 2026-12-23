@@ -14,9 +14,9 @@ use jdix_core::progress::Task;
 use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
-    AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, Installable,
-    LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, Request,
-    ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+    AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, GoProxyRequest,
+    Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PublicGoProxy,
+    Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
 };
 use jdix_relocate::Report;
 use jdix_store::Client;
@@ -246,6 +246,10 @@ impl Session {
     pub fn sender(&self) -> Send {
         let http = self.http.clone();
         let tokens = parse_access_tokens(&self.settings.access_tokens);
+        let send = move |request: &Request<'_>, headers: &[(&str, &str)]| match request.hosts {
+            Some(hosts) => http.send_retrying_to(hosts, request.url, headers, request.body),
+            None => http.send_retrying(request.url, headers, request.body),
+        };
         Box::new(move |request: &Request<'_>| {
             let answered = |body: jdix_http::Body| {
                 if let Some(slot) = request.final_url {
@@ -260,12 +264,9 @@ impl Session {
                 let mut headers = Vec::with_capacity(request.headers.len() + 1);
                 headers.extend_from_slice(request.headers);
                 headers.push((name, value.as_str()));
-                return http
-                    .send_retrying(request.url, &headers, request.body)
-                    .map(answered);
+                return send(request, &headers).map(answered);
             }
-            http.send_retrying(request.url, request.headers, request.body)
-                .map(answered)
+            send(request, request.headers).map(answered)
         })
     }
 
@@ -1331,6 +1332,31 @@ impl Session {
         Ok(Realised { path })
     }
 
+    /// Ask the [TrustPolicy] about Go modules during `run`, and prefer its own
+    /// error to the library's refusal.
+    pub(crate) fn asking_for_go_modules<T>(
+        &self,
+        flake: &Flake,
+        run: impl FnOnce(
+            &mut dyn FnMut(&[GoProxyRequest]) -> std::result::Result<bool, BuildError>,
+        ) -> std::result::Result<T, BuildError>,
+    ) -> Result<T> {
+        let mut refused = None;
+        let result = run(
+            &mut |requests| match self.trust.go_modules(flake, requests) {
+                Ok(allowed) => Ok(allowed),
+                Err(err) => {
+                    refused = Some(err);
+                    Ok(false)
+                }
+            },
+        );
+        match refused {
+            Some(err) => Err(err),
+            None => Ok(result?),
+        }
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1380,6 +1406,7 @@ impl Session {
             }
             Ok(report.relocation)
         };
+        let go_proxy = PublicGoProxy::undecided();
         // A record that no longer restores vouches for nothing: build afresh.
         let restored = runtime.read::<Local>().and_then(|saved| {
             let Some(saved) = saved else {
@@ -1389,7 +1416,9 @@ impl Session {
             hex::decode_to_slice(&saved.pin, &mut pin)
                 .map_err(|_| Error::msg("invalid jdix receipt"))?;
             let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
+            // Restoring sends nothing, so it needs no decision about Go modules.
             let mut options = jdix_nix_build::PlanOptions::new()
+                .with_public_go_proxy(&go_proxy)
                 .with_inputs(inputs)
                 .with_fetches(fetches);
             if let Some(cores) = self.settings.cores {
@@ -1427,6 +1456,7 @@ impl Session {
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let mut options = jdix_nix_build::PlanOptions::new()
+            .with_public_go_proxy(&go_proxy)
             .with_inputs(inputs)
             .with_fetches(fetches);
         if let Some(cores) = self.settings.cores {
@@ -1457,7 +1487,9 @@ impl Session {
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
-        let (package, receipt) = recorded.realize_trusted_with_requests(|request| send(request))?;
+        let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
+            recorded.realize_trusted_asking(|request| send(request), ask)
+        })?;
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;
         runtime.publish(&Local {

@@ -50,7 +50,7 @@ use go_modules::GoModules;
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use go_proxy::{GoProxyInput, GoProxyLimits};
+pub use go_proxy::{GoProxyInput, GoProxyLimits, GoProxyRequest};
 use mix_deps::MixDeps;
 use npm_deps::NpmDeps;
 use pnpm_deps::PnpmDeps;
@@ -80,6 +80,10 @@ fn boxed<'a, R: Read + 'a>(mut fetch: impl FnMut(&str) -> io::Result<R> + 'a) ->
     Box::new(move |key| fetch(key).map(|r| Box::new(r) as Box<dyn Read + 'a>))
 }
 
+/// Whether the public Go proxy may learn the modules of all these requests.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type AskGo<'a> = Box<dyn FnMut(&[GoProxyRequest]) -> Result<bool, BuildError> + 'a>;
+
 enum Upstream<'a> {
     Get(Transport<'a>),
     Send(RequestTransport<'a>),
@@ -87,6 +91,11 @@ enum Upstream<'a> {
 
 impl<'a> Upstream<'a> {
     fn get(&mut self, url: &str) -> io::Result<Box<dyn Read + 'a>> {
+        self.get_from(url, None)
+    }
+
+    /// Like [Self::get], where only `hosts` may get the request.
+    fn get_from(&mut self, url: &str, hosts: Option<&[&str]>) -> io::Result<Box<dyn Read + 'a>> {
         match self {
             Self::Get(fetch) => fetch(url),
             Self::Send(send) => send(&crate::Request {
@@ -94,6 +103,7 @@ impl<'a> Upstream<'a> {
                 headers: &[],
                 body: None,
                 final_url: None,
+                hosts,
             }),
         }
     }
@@ -124,6 +134,10 @@ pub struct Fetcher<'a> {
     upstream: Upstream<'a>,
     cache: Option<(&'a Client, Transport<'a>)>,
     public_go_proxy: Option<&'a PublicGoProxy>,
+    /// What [Self::ask_go] allowed, on top of [Self::public_go_proxy].
+    allowed_go: Option<PublicGoProxy>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ask_go: Option<AskGo<'a>>,
 }
 
 impl<'a> Fetcher<'a> {
@@ -137,6 +151,9 @@ impl<'a> Fetcher<'a> {
             upstream: Upstream::Get(boxed(upstream)),
             cache: None,
             public_go_proxy: None,
+            allowed_go: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ask_go: None,
         }
     }
 
@@ -152,6 +169,9 @@ impl<'a> Fetcher<'a> {
             })),
             cache: None,
             public_go_proxy: None,
+            allowed_go: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ask_go: None,
         }
     }
 
@@ -159,6 +179,54 @@ impl<'a> Fetcher<'a> {
     pub(crate) fn with_public_go_proxy(mut self, policy: &'a PublicGoProxy) -> Self {
         self.public_go_proxy = Some(policy);
         self
+    }
+
+    /// Ask `ask` about the Go modules that nothing approves yet, before any is
+    /// fetched. See [crate::RecordedPlan::realize_trusted_asking].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn asking_for_go_modules(
+        mut self,
+        ask: impl FnMut(&[GoProxyRequest]) -> Result<bool, BuildError> + 'a,
+    ) -> Self {
+        self.ask_go = Some(Box::new(ask));
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn asks_for_go_modules(&self) -> bool {
+        self.ask_go.is_some()
+    }
+
+    /// Ask the host about `requests`, all in one question. Those that the
+    /// caller's own list covers need none. Without a yes this fails, and then
+    /// nothing is approved.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn ask_for_go_modules(
+        &mut self,
+        mut requests: Vec<GoProxyRequest>,
+    ) -> Result<(), BuildError> {
+        requests.retain(|request| {
+            let mut lists = self.public_go_proxy.into_iter().chain(&self.allowed_go);
+            !lists.any(|list| list.covers(request))
+        });
+        let Some(first) = requests.first() else {
+            return Ok(());
+        };
+        let allowed = match &mut self.ask_go {
+            Some(ask) => ask(&requests)?,
+            None => false,
+        };
+        if !allowed {
+            let drv = first.drv();
+            return Err(unapproved(drv.strip_prefix(STORE).unwrap_or(drv)));
+        }
+        let policy = self
+            .allowed_go
+            .get_or_insert_with(|| self.public_go_proxy.cloned().unwrap_or_default());
+        for request in &requests {
+            policy.approve(request);
+        }
+        Ok(())
     }
 
     /// Look up every fixed output in a binary cache before downloading it.
@@ -414,14 +482,21 @@ pub(crate) fn fetch_input(
     public_go_proxy: Option<&PublicGoProxy>,
 ) -> Result<Result<Download, String>, BuildError> {
     let fixed = planned_fixed(drv, json, declared, input_outputs)?;
+    let undecided = public_go_proxy.is_some_and(PublicGoProxy::is_undecided);
     Ok(match fixed.recipe {
         Ok(recipe) if recipe.authorized(public_go_proxy) => Ok(Download {
             drv: drv.to_owned(),
             recipe,
         }),
-        Ok(_) => Err(format!(
-            "{drv}: public Go proxy fetch requires host approval"
-        )),
+        // Ask only if no sibling gets the same output without the proxy.
+        Ok(recipe) if undecided => Ok(Download {
+            drv: drv.to_owned(),
+            recipe: Recipe {
+                fallback: true,
+                ..recipe
+            },
+        }),
+        Ok(_) => Err(format!("{drv}: {UNAPPROVED}")),
         Err(reason) => Err(format!("fixed-output derivation {drv}: {reason}")),
     })
 }
@@ -459,6 +534,12 @@ fn planned_fixed(
         )));
     }
     Ok(fixed)
+}
+
+const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
+
+fn unapproved(drv: &str) -> BuildError {
+    Unsupported(format!("{drv}: {UNAPPROVED}"))
 }
 
 /// A supported fetcher's download, before its mirrors list is known.
@@ -839,6 +920,32 @@ impl Fixed {
         format!("{STORE}{}", self.out)
     }
 
+    /// Whether this may ask the public Go proxy for modules.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn is_go(&self) -> bool {
+        self.recipe
+            .as_ref()
+            .is_ok_and(|recipe| matches!(recipe.kind, Kind::GoModule(_) | Kind::GoModules(_)))
+    }
+
+    /// What this may ask the public Go proxy for, from its source in `pool`.
+    /// `None` if that is nothing, also when the source cannot be used: then the
+    /// fetch says why, and it has no approval.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn go_request(&self, pool: &Pool) -> Option<GoProxyRequest> {
+        let (go_sum, modules) = match &self.recipe.as_ref().ok()?.kind {
+            Kind::GoModule(module) => (None, BTreeSet::from([module.clone()])),
+            Kind::GoModules(modules) => {
+                let go_sum = go_modules::go_sum(modules, pool)?;
+                let listed = go_proxy::listed(&go_sum).ok()?;
+                (Some(go_sum), listed)
+            }
+            _ => return None,
+        };
+        let drv = format!("{STORE}{}", self.drv);
+        (!modules.is_empty()).then(|| GoProxyRequest::new(drv, go_sum, modules))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn recursive_pin(&self) -> Result<FixedHash, BuildError> {
         match (self.method, self.hash) {
@@ -971,6 +1078,14 @@ impl Fixed {
         }
         let mut refusal = None;
         for fixed in std::iter::once(self).chain(alternatives) {
+            // Nobody was asked about one that only now has to take over.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if refusal.is_some()
+                && fetcher.asks_for_go_modules()
+                && let Some(request) = fixed.go_request(pool)
+            {
+                fetcher.ask_for_go_modules(vec![request])?;
+            }
             // A recipe can refuse an input that it has only now read. That is
             // the one failure that leaves the output to another recipe, and
             // only before the first request: a failed download, a mismatch or
@@ -979,7 +1094,10 @@ impl Fixed {
             let mut watched = Fetcher {
                 upstream: fetcher.upstream.watched(&requested),
                 cache: None,
-                public_go_proxy: fetcher.public_go_proxy,
+                public_go_proxy: fetcher.allowed_go.as_ref().or(fetcher.public_go_proxy),
+                allowed_go: None,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                ask_go: None,
             };
             match fixed.fetch(directory, pool, &mut watched) {
                 Err(error @ Unsupported(_)) if !requested.get() => {
@@ -1002,11 +1120,9 @@ impl Fixed {
         let recipe = self.recipe.as_ref().map_err(|reason| {
             Unsupported(format!("fixed-output derivation {}: {reason}", self.drv))
         })?;
-        if !recipe.authorized(fetcher.public_go_proxy) {
-            return Err(Unsupported(format!(
-                "{}: public Go proxy fetch requires host approval",
-                self.drv
-            )));
+        let go_proxy = fetcher.public_go_proxy;
+        if !recipe.authorized(go_proxy) {
+            return Err(unapproved(&self.drv));
         }
         if let Kind::Inline(bytes) = &recipe.kind {
             let object = self.write_inline(bytes, directory)?;
@@ -1041,7 +1157,7 @@ impl Fixed {
                     composer_vendor::realize(&self.drv, vendor, pool, &path, &matches, upstream)?;
                 }
                 Kind::GoModules(modules) => {
-                    let policy = fetcher.public_go_proxy.expect("authorized above");
+                    let policy = go_proxy.expect("authorized above");
                     if modules.is_download() {
                         // Only this hash covers some of the output.
                         self.recursive_pin()?;
@@ -1096,10 +1212,11 @@ impl Fixed {
             return Ok((object, FixedSource::Download));
         }
         let mut failure = None;
+        let hosts = matches!(recipe.kind, Kind::GoModule(_)).then_some(PublicGoProxy::HOSTS);
         for url in urls {
             // A transport failure tries the next URL, as fetchurl does. Once
             // a response is accepted, any failure is final.
-            match fetcher.upstream.get(&url) {
+            match fetcher.upstream.get_from(&url, hosts) {
                 Ok(body) => {
                     let object = self.download(body, &recipe.kind, directory)?;
                     return Ok((object, FixedSource::Download));

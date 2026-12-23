@@ -123,7 +123,9 @@ jdix trust --show                  # inspect grants and pinned digests
 jdix trust --allow project         # base trust (eval, realization, stdenv env capture)
 jdix trust --allow hook            # pin current shellHook SHA-256
 jdix trust --allow nix-config      # approve flake.nix or project TOML substituters & public keys
-jdix trust --allow go-proxy        # approve reviewed go.sum SHA-256 or Go modules
+jdix trust --show go-proxy         # list the Go modules a build may ask the public Go proxy for
+jdix trust --allow go-proxy        # review those and pin the SHA-256 of their go.sum
+jdix trust --allow 'go-proxy:module=github.com/acme/*'  # allow Go modules by path, in any version (or one: path@version)
 jdix trust --allow env:PYTHONPATH  # allow a specific code-bearing env var on data-only paths
 jdix trust --revoke hook           # revoke one grant
 jdix trust --untrust               # revoke all grants for the project
