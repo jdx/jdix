@@ -431,12 +431,21 @@ chmod 555 "$out""#;
     assert!(staged.is_empty(), "{staged:?}");
 }
 
-/// Whether `pid` is gone or a zombie, which can't write.
+fn soon() -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(10))
+}
+
+/// Whether `pid` is gone or a zombie, which can't write: not if only its
+/// main thread has exited, which shows the same state.
 fn dead(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_some_and(|state| matches!(state, "Z" | "X"))
+        let fields: Vec<_> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        matches!(fields[0], "Z" | "X") && fields[17].parse::<u32>().unwrap() <= 1
     })
 }
 
@@ -1065,7 +1074,7 @@ fn survivors_are_counted_by_the_locks_they_share() {
             &mut line,
         )
         .unwrap();
-        let found = classify(child.id(), None, &markers, 0).unwrap();
+        let found = classify(child.id(), None, &markers, 0, soon()).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         found
@@ -1191,7 +1200,9 @@ fn made_up(parent: u32, start: u64) -> ProcessStat {
     ProcessStat {
         command: "made up".into(),
         dead: false,
+        main_exited: false,
         exiting: false,
+        threads: 1,
         parent,
         group: "1".into(),
         start,
@@ -1388,7 +1399,9 @@ fn an_unreadable_process_of_the_builder_is_waited_for() {
         None,
     );
     let pid = child.0.as_ref().unwrap().id();
-    let error = classify(pid, None, &[], 0).err().map(|e| e.to_string());
+    let error = classify(pid, None, &[], 0, soon())
+        .err()
+        .map(|e| e.to_string());
     let _ = child.0.as_mut().unwrap().kill();
     drop(child);
     drop(subreaper);
@@ -1506,4 +1519,188 @@ impl Drop for Held {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A Python program whose main thread exits while another thread runs on.
+/// Its arguments are what that thread does, the file it writes to, and the
+/// file that tells its process ID once the main thread is gone.
+const MAIN_THREAD_EXITS: &str = r#"
+import ctypes, os, platform, sys, threading, time
+libc = ctypes.CDLL(None, use_errno=True)
+mode, log, ready = sys.argv[1:]
+main = "/proc/self/task/%d/stat" % os.getpid()
+def note(text):
+    with open(log, "a") as f:
+        f.write(text)
+def run():
+    if mode == "private":
+        # A copy of the descriptors for this thread alone (CLONE_FILES).
+        assert libc.unshare(0x400) == 0
+        copied.set()
+        closed.wait()
+    else:
+        while open(main).read().rpartition(")")[2].split()[0] != "Z":
+            time.sleep(0.01)
+    with open(ready + ".tmp", "w") as f:
+        f.write(str(os.getpid()))
+    os.rename(ready + ".tmp", ready)
+    if mode == "ends":
+        time.sleep(1)
+        note("end")
+    else:
+        for _ in range(3000):
+            note("x")
+            time.sleep(0.01)
+    os._exit(0)
+copied, closed = threading.Event(), threading.Event()
+if mode == "ends":
+    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: nobody may read its descriptors.
+threading.Thread(target=run).start()
+if mode == "private":
+    copied.wait()
+    os.closerange(3, 10)
+    closed.set()
+    time.sleep(60)
+# End this thread alone.
+libc.syscall({"x86_64": 60, "aarch64": 93}[platform.machine()], 0)
+"#;
+
+const PYTHON: &str = "/usr/bin/python3";
+
+/// Build with a process that left the builder's group and runs
+/// [MAIN_THREAD_EXITS], and return its ID and what it wrote by the end of
+/// the build. None without Python.
+fn build_next_to_an_exited_main_thread(mode: &str) -> Option<(u32, PathBuf, Fixture)> {
+    for program in [PYTHON, "/usr/bin/setsid"] {
+        if !Path::new(program).exists() {
+            eprintln!("skipping: no {program}");
+            return None;
+        }
+    }
+    let fixture = Fixture::new();
+    let (log, ready) = (fixture.root.join("log"), fixture.root.join("ready"));
+    let mut plan = fixture.plan(
+        r#"/usr/bin/setsid "$PYTHON" -c "$PROGRAM" "$MODE" "$LOG" "$READY" &
+        while [ ! -e "$READY" ]; do sleep 0.01; done
+        mkdir "$out""#,
+    );
+    for (key, value) in [
+        ("PYTHON", PYTHON),
+        ("PROGRAM", MAIN_THREAD_EXITS),
+        ("MODE", mode),
+        ("LOG", log.to_str().unwrap()),
+        ("READY", ready.to_str().unwrap()),
+    ] {
+        plan.env.insert(key.into(), value.into());
+    }
+    plan.execute_unsandboxed_in(&|| fixture.open()).unwrap();
+    let pid = fs::read_to_string(ready).unwrap().parse().unwrap();
+    Some((pid, log, fixture))
+}
+
+#[test]
+fn a_process_whose_main_thread_exited_does_not_outlive_the_build() {
+    let Some((pid, log, fixture)) = build_next_to_an_exited_main_thread("writes") else {
+        return;
+    };
+    let size = || fs::metadata(&log).map_or(0, |meta| meta.len());
+    let before = size();
+    assert!(dead(pid), "{pid} still runs after the build");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(size(), before, "{pid} still writes after the build");
+    assert_eq!(fixture.claims(), 0);
+}
+
+#[test]
+fn a_process_whose_main_thread_exited_is_waited_for() {
+    // Its descriptors can't be read, so the build can only wait for it.
+    let Some((pid, log, fixture)) = build_next_to_an_exited_main_thread("ends") else {
+        return;
+    };
+    assert!(dead(pid), "the build did not wait for {pid}");
+    // Root can read them, and kills it instead.
+    if !rustix::process::geteuid().is_root() {
+        assert_eq!(fs::read_to_string(log).unwrap(), "end");
+    }
+    assert_eq!(fixture.claims(), 0);
+}
+
+#[test]
+fn a_thread_with_its_own_descriptors_is_found() {
+    if !Path::new(PYTHON).exists() {
+        eprintln!("skipping: no {PYTHON}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
+    let lock = fs::File::create(dir.path().join("lock")).unwrap();
+    lock.lock().unwrap();
+    let meta = lock.metadata().unwrap();
+    let mut command = std::process::Command::new(PYTHON);
+    command
+        .args(["-c", MAIN_THREAD_EXITS, "private"])
+        .args([&log, &ready]);
+    command
+        .fd_mappings(vec![FdMapping {
+            parent_fd: lock.into(),
+            child_fd: 3,
+        }])
+        .unwrap();
+    let subreaper = Subreaper::hold().unwrap();
+    let child = Kill(Some(command.spawn().unwrap()), None);
+    let started = Instant::now();
+    while !ready.exists() {
+        assert!(started.elapsed() < Duration::from_secs(60), "never ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = child.0.as_ref().unwrap().id();
+    let found = classify(pid, None, &[(meta.dev(), meta.ino())], 0, soon()).unwrap();
+    drop(child);
+    drop(subreaper);
+    assert_eq!(found, Some((false, 1)));
+}
+
+#[test]
+fn only_looking_again_has_a_time_limit() {
+    let past = Instant::now() - Duration::from_millis(1);
+    let error = builder_processes(None, &[], 0, Some(past)).err().unwrap();
+    assert!(error.to_string().contains("took too long"), "{error}");
+    // The first search has none.
+    assert!(builder_processes(None, &[], u64::MAX, None).is_ok());
+}
+
+#[test]
+fn a_zombie_does_not_hold_up_the_build() {
+    let fixture = Fixture::new();
+    let go = fixture.root.join("go");
+    let ready = fixture.root.join("ready");
+    let mut plan =
+        fixture.plan(r#"echo > "$READY"; while [ ! -e "$GO" ]; do sleep 0.01; done; mkdir "$out""#);
+    plan.env.insert("GO".into(), go.display().to_string());
+    plan.env.insert("READY".into(), ready.display().to_string());
+    std::thread::scope(|scope| {
+        let zombie = scope.spawn(|| {
+            while !ready.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // It started during the build and stays unreaped below this
+            // process.
+            let child = std::process::Command::new("/bin/true").spawn().unwrap();
+            while !process_stat(child.id()).unwrap().dead {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fs::write(&go, "").unwrap();
+            (child, Instant::now())
+        });
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        let (mut child, started) = zombie.join().unwrap();
+        let elapsed = started.elapsed();
+        let group = process_stat(child.id()).unwrap().group;
+        let found = classify(child.id(), Some(&group), &[], 0, soon()).unwrap();
+        child.wait().unwrap();
+        built.unwrap();
+        assert_eq!(found, None);
+        assert!(elapsed < Duration::from_secs(8), "waited {elapsed:?}");
+    });
+    assert_eq!(fixture.claims(), 0);
 }

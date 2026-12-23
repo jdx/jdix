@@ -206,7 +206,7 @@ impl StorePlan {
             .collect::<io::Result<Vec<_>>>()?;
         // Builder processes are found by the locks their descriptors hold.
         // Refuse before running anything where /proc doesn't show them.
-        if !holds_lock(std::process::id(), &lock.as_raw_fd().to_string())? {
+        if !holds_lock(Path::new("/proc/self"), &lock.as_raw_fd().to_string())? {
             return Err(Unsupported(
                 "an unsandboxed build needs /proc/<pid>/fdinfo to show file locks, \
                  to find what the builder started"
@@ -849,26 +849,30 @@ impl Reap {
     /// descriptor shares one of the build's locks, such as one that left
     /// the group with setsid. Zombies don't count: they can't write, and in
     /// a container whose init doesn't reap, they never go away. A process
+    /// whose main thread alone has exited is no zombie and counts. A process
     /// that left the group and closed the descriptors is not found. Fails
     /// if /proc can't be listed. Once it succeeds, it does nothing again.
     fn settle(&mut self) -> io::Result<()> {
         if self.settled {
             return Ok(());
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The first search always runs to its end, however busy the machine
+        // is. Only looking again is limited.
+        let mut limit = None;
         loop {
-            let (left, unreadable) = match builder_processes(self.group, &self.markers, self.since)
-            {
-                Ok(scan) => scan,
-                Err(error) => {
-                    // Nothing else can be found, but the group can still be
-                    // stopped.
-                    if let Some(group) = self.group {
-                        let _ = rustix::process::kill_process_group(group, Signal::KILL);
+            let (left, unreadable) =
+                match builder_processes(self.group, &self.markers, self.since, limit) {
+                    Ok(scan) => scan,
+                    Err(error) => {
+                        // Not everything was looked at, but the group can still
+                        // be stopped.
+                        if let Some(group) = self.group {
+                            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
+            let deadline = *limit.get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
             // Once the group has no live member, stop signalling it: its ID
             // could then be reused.
             if !left.iter().any(|found| found.member) {
@@ -895,7 +899,7 @@ impl Reap {
                 let _ = rustix::process::kill_process_group(group, Signal::KILL);
             }
             for found in &left {
-                if let Some(pidfd) = kill(found.pid, self.group, &self.markers, self.since) {
+                if let Some(pidfd) = kill(found.pid, self.group, &self.markers, self.since, limit) {
                     track(
                         &mut self.killed,
                         found.pid.as_raw_nonzero().get() as u32,
@@ -946,12 +950,13 @@ struct Found {
 /// descriptor shares one of the locks in `markers`, and the error for a
 /// process that may be the builder's but whose descriptors can't be read
 /// ([classify]), if any. That one is listed too if it is in `group`, so the
-/// group is still signalled. Fails if /proc can't be read, rather than find
-/// nothing.
+/// group is still signalled. Fails if /proc can't be read or the `deadline`
+/// passes, rather than find nothing.
 fn builder_processes(
     group: Option<Pid>,
     markers: &[(u64, u64)],
     since: u64,
+    deadline: Option<Instant>,
 ) -> io::Result<(Vec<Found>, Option<io::Error>)> {
     let me = std::process::id();
     fs::read_dir("/proc/self/fd")?;
@@ -972,7 +977,9 @@ fn builder_processes(
         let Some(id) = Pid::from_raw(pid as i32) else {
             continue;
         };
-        match classify(pid, group.as_deref(), markers, since) {
+        let process = classify(pid, group.as_deref(), markers, since, deadline);
+        in_time(deadline)?;
+        match process {
             Ok(Some((member, held))) => found.push(Found {
                 pid: id,
                 member,
@@ -1007,55 +1014,146 @@ fn classify(
     group: Option<&str>,
     markers: &[(u64, u64)],
     since: u64,
+    deadline: Option<Instant>,
 ) -> io::Result<Option<(bool, usize)>> {
-    let proc = Path::new("/proc").join(pid.to_string());
     // Zombies don't count: they can't write, and in a container whose init
     // doesn't reap, they never go away.
-    let Some(stat) = process_stat(pid).filter(|stat| !stat.dead) else {
+    let Some(mut stat) = process_stat(pid).filter(|stat| !stat.dead) else {
         return Ok(None);
     };
     let member = group.is_some_and(|group| stat.group == group);
-    let fds = match fs::read_dir(proc.join("fd")) {
-        Ok(fds) => fds,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        // Exiting: found, so settling waits until it is gone.
-        Err(_) if stat.exiting => return Ok(Some((member, 0))),
-        // Older than the builder, or unrelated to it: not one of its
-        // processes.
-        Err(_) if !may_be_builders(pid, group, since) => {
-            return Ok(member.then_some((true, 0)));
-        }
-        Err(error) => return Err(stat.unreadable(pid, &error)),
-    };
-    // The process may turn non-dumpable while its descriptors are read:
-    // then each read fails as the directory would have. A descriptor
-    // closed meanwhile is NotFound, and holds nothing.
-    let exiting = std::cell::Cell::new(false);
-    let unreadable = |error: io::Error| -> io::Result<()> {
-        match error.kind() {
-            io::ErrorKind::NotFound => Ok(()),
-            _ if !may_be_builders(pid, group, since) => Ok(()),
-            // Exiting: found, so settling waits until it is gone.
-            _ if process_stat(pid).is_some_and(|stat| stat.exiting) => {
-                exiting.set(true);
-                Ok(())
-            }
-            _ => Err(stat.unreadable(pid, &error)),
-        }
-    };
+    let main = Path::new("/proc").join(pid.to_string());
     let mut held = vec![false; markers.len()];
-    for fd in fds {
+    if !stat.main_exited {
+        match read_locks(&main, markers, &mut held) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // Older than the builder, or unrelated to it: not one of its
+            // processes.
+            Err(_) if !may_be_builders(pid, group, since) => {}
+            // Exiting: found, so settling waits until it is gone.
+            Err(_) if process_stat(pid).is_some_and(|stat| stat.exiting) => {
+                return Ok(Some((member, count(&held))));
+            }
+            Err(error) => return Err(stat.unreadable(pid, &error)),
+        }
+        // The main thread may have exited meanwhile, or been replaced by
+        // another one that called exec.
+        let threads = stat.threads;
+        match process_stat(pid).filter(|stat| !stat.dead) {
+            Some(now) => stat = now,
+            None => return Ok(None),
+        }
+        stat.threads = stat.threads.max(threads);
+    }
+    // The main thread's descriptors are the process's, unless it has exited
+    // or another thread has made its own copy of them.
+    if stat.main_exited || (stat.threads > 1 && may_be_builders(pid, group, since)) {
+        match read_threads(pid, &main, markers, &mut held, deadline) {
+            Ok(()) => {}
+            Err(_) if !may_be_builders(pid, group, since) => {}
+            Err(error) => return Err(stat.unreadable(pid, &error)),
+        }
+    }
+    let held = count(&held);
+    Ok((member || held > 0).then_some((member, held)))
+}
+
+/// Fails once `deadline`, if there is one, has passed.
+fn in_time(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+        return Err(io::Error::other(
+            "looking for the processes the builder started took too long; \
+             the outputs stay claimed until this process exits",
+        ));
+    }
+    Ok(())
+}
+
+fn count(held: &[bool]) -> usize {
+    held.iter().filter(|held| **held).count()
+}
+
+/// Set in `held` each lock in `markers` that a descriptor of any thread of
+/// `pid` shares. Fails if a thread's descriptors can't be read, or if
+/// threads keep ending while they are read: one may have started another
+/// that was not seen.
+fn read_threads(
+    pid: u32,
+    process: &Path,
+    markers: &[(u64, u64)],
+    held: &mut [bool],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    'again: for _ in 0..16 {
+        let mut alone = true;
+        let threads = match fs::read_dir(process.join("task")) {
+            Ok(threads) => threads,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for thread in threads {
+            let Ok(thread) = thread else {
+                continue 'again;
+            };
+            // The main thread stays listed after it has exited, without
+            // descriptors.
+            if thread.file_name().to_str() == Some(pid.to_string().as_str()) {
+                continue;
+            }
+            alone = false;
+            in_time(deadline)?;
+            let read = read_locks(&thread.path(), markers, held);
+            // Once it is exiting, its descriptors may be gone already.
+            if stat_file(&thread.path()).is_none_or(|stat| stat.exiting || stat.dead) {
+                if process_stat(pid).is_none_or(|stat| stat.dead) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue 'again;
+            }
+            read?;
+        }
+        if alone {
+            // A thread that calls exec becomes the main thread, and brings
+            // its descriptors.
+            let read = read_locks(process, markers, held);
+            match process_stat(pid) {
+                Some(stat) if stat.main_exited => continue 'again,
+                Some(stat) if !stat.dead => read?,
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    Err(io::Error::other("its threads keep changing"))
+}
+
+/// Set in `held` each lock in `markers` that a descriptor shares of the
+/// process or thread whose directory in /proc is `task`. NotFound if it is
+/// gone. Any other error means that a lock may have been missed: the
+/// process may turn non-dumpable while its descriptors are read, and then
+/// each read fails as the directory would have. A descriptor closed
+/// meanwhile holds nothing.
+fn read_locks(task: &Path, markers: &[(u64, u64)], held: &mut [bool]) -> io::Result<()> {
+    let mut failed = None;
+    let mut unreadable = |error: io::Error| {
+        if error.kind() != io::ErrorKind::NotFound {
+            failed.get_or_insert(error);
+        }
+    };
+    for fd in fs::read_dir(task.join("fd"))? {
         let fd = match fd {
             Ok(fd) => fd,
             Err(error) => {
-                unreadable(error)?;
+                unreadable(error);
                 continue;
             }
         };
         let meta = match fs::metadata(fd.path()) {
             Ok(meta) => meta,
             Err(error) => {
-                unreadable(error)?;
+                unreadable(error);
                 continue;
             }
         };
@@ -1065,14 +1163,13 @@ fn classify(
         else {
             continue;
         };
-        match holds_lock(pid, &fd.file_name().to_string_lossy()) {
+        match holds_lock(task, &fd.file_name().to_string_lossy()) {
             Ok(true) => held[index] = true,
             Ok(false) => {}
-            Err(error) => unreadable(error)?,
+            Err(error) => unreadable(error),
         }
     }
-    let held = held.into_iter().filter(|held| *held).count();
-    Ok((member || held > 0 || exiting.get()).then_some((member, held)))
+    failed.map_or(Ok(()), Err)
 }
 
 /// What /proc/<pid>/stat says of a process.
@@ -1080,11 +1177,18 @@ fn classify(
 struct ProcessStat {
     /// The command's name, which the process chooses itself.
     command: String,
-    /// A zombie or dead process.
+    /// A zombie or dead process: its main thread has exited and no other
+    /// thread is left.
     dead: bool,
-    /// Exiting (PF_EXITING): it runs no more code, and its descriptors close
+    /// Its main thread has exited, but another one is left. The kernel shows
+    /// the state of the main thread, so it looks like a zombie.
+    main_exited: bool,
+    /// Its only thread, or for a thread's directory that thread, is exiting
+    /// (PF_EXITING): it runs no more code, and its descriptors close
     /// shortly, but once its memory is released they can't be read.
     exiting: bool,
+    /// How many threads the process has, with an exited main thread.
+    threads: u32,
     parent: u32,
     group: String,
     /// Clock ticks since boot.
@@ -1181,8 +1285,31 @@ fn may_descend(
 }
 
 fn process_stat(pid: u32) -> Option<ProcessStat> {
+    let task = Path::new("/proc").join(pid.to_string());
+    let mut stat = stat_file(&task)?;
+    // Zero if the main thread was replaced after its state was read, by
+    // another one that called exec, or if the process is gone.
+    for _ in 0..16 {
+        if stat.threads > 0 {
+            break;
+        }
+        stat = stat_file(&task)?;
+    }
+    // The state is read before the count: if the main thread has exited and
+    // is the only one, nothing runs.
+    let exited = stat.dead;
+    stat.dead = exited && stat.threads == 1;
+    stat.main_exited = exited && !stat.dead;
+    stat.exiting &= stat.threads == 1;
+    Some(stat)
+}
+
+/// What the stat file in `task`, the directory in /proc of a process or of
+/// one thread, says. `dead` and `exiting` are that thread's own here, and
+/// for a process its main thread's.
+fn stat_file(task: &Path) -> Option<ProcessStat> {
     // The command's name need not be UTF-8.
-    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = fs::read(task.join("stat")).ok()?;
     let stat = String::from_utf8_lossy(&stat);
     // The fields after the command's closing parenthesis, from the state.
     let (command, fields) = stat.rsplit_once(')')?;
@@ -1190,17 +1317,20 @@ fn process_stat(pid: u32) -> Option<ProcessStat> {
     Some(ProcessStat {
         command: command.split_once('(')?.1.to_owned(),
         dead: matches!(*fields.first()?, "Z" | "X"),
+        main_exited: false,
         exiting: fields.get(6)?.parse::<u32>().ok()? & 0x4 != 0,
+        threads: fields.get(17)?.parse().ok()?,
         parent: fields.get(1)?.parse().ok()?,
         group: fields.get(2)?.to_string(),
         start: fields.get(19)?.parse().ok()?,
     })
 }
 
-/// Whether descriptor `fd` of `pid` holds a flock, from its fdinfo, which
-/// lists only the locks of that descriptor's open file description.
-fn holds_lock(pid: u32, fd: &str) -> io::Result<bool> {
-    let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))?;
+/// Whether descriptor `fd` of the process or thread whose directory in
+/// /proc is `task` holds a flock, from its fdinfo, which lists only the
+/// locks of that descriptor's open file description.
+fn holds_lock(task: &Path, fd: &str) -> io::Result<bool> {
+    let info = fs::read_to_string(task.join("fdinfo").join(fd))?;
     Ok(info
         .lines()
         .any(|line| line.starts_with("lock:") && line.contains(" FLOCK ")))
@@ -1215,12 +1345,13 @@ fn kill(
     group: Option<Pid>,
     markers: &[(u64, u64)],
     since: u64,
+    deadline: Option<Instant>,
 ) -> Option<rustix::fd::OwnedFd> {
     let group = group.map(|group| group.as_raw_nonzero().to_string());
     match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
         Ok(pidfd) => {
             let pid = pid.as_raw_nonzero().get() as u32;
-            if let Ok(Some(_)) = classify(pid, group.as_deref(), markers, since) {
+            if let Ok(Some(_)) = classify(pid, group.as_deref(), markers, since, deadline) {
                 let _ = rustix::process::pidfd_send_signal(&pidfd, Signal::KILL);
                 return Some(pidfd);
             }
