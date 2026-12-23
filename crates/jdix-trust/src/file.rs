@@ -1,5 +1,5 @@
 //! A project's trust file and matching against its grants.
-use super::grant::{check_attribute, module_matches, normalize_flake, sha256_pin};
+use super::grant::{check_attribute, module_matches, normalize_flake, same_env_name, sha256_pin};
 use super::{Error, Grant, NixConfig, Result, Revoke, json};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -242,11 +242,11 @@ impl ProjectGrants {
         Some(used)
     }
 
-    /// The `env:<VAR>` grant for `name`, compared ASCII case-insensitively.
+    /// The `env:<VAR>` grant for `name`, compared as in [Grant::same_pin].
     pub fn env(&self, name: &str) -> Option<&Grant> {
         self.project()?;
         self.grants()
-            .find(|g| matches!(g, Grant::Env { name: n } if n.eq_ignore_ascii_case(name)))
+            .find(|g| matches!(g, Grant::Env { name: n } if same_env_name(n, name)))
     }
 
     /// The names of every `env:<VAR>` grant, as recorded; empty without a

@@ -4498,11 +4498,12 @@ fn env_leaves_out_shell_functions_until_they_are_allowed() {
     // A grant is for one exact name, since functions differ by case.
     trust(&["--allow", "env:BASH_FUNC_LS"]);
     assert_eq!(run("--bash"), "/\nprompt\n");
-    // Revoking ignores case, so take the other one back first.
-    trust(&["--revoke", "env:BASH_FUNC_LS"]);
     trust(&["--allow", "env:BASH_FUNC_ls"]);
     assert_eq!(run("--bash"), "from-the-shell\nprompt\n");
     assert_eq!(json(), serde_json::json!({ "ls": functions["ls"] }));
+    // So is a revoke.
+    trust(&["--revoke", "env:BASH_FUNC_LS"]);
+    assert_eq!(run("--bash"), "from-the-shell\nprompt\n");
     trust(&["--revoke", "env:BASH_FUNC_ls"]);
     assert_eq!(run("--bash"), "/\nprompt\n");
     let grant = format!(
@@ -4595,6 +4596,13 @@ fn x_starts_only_the_program_it_is_given() {
             fs::remove_dir(temporary.unwrap()).unwrap();
         }
     }
+    // A script without a `#!` line runs in `/bin/sh`.
+    let plain = bin.join("plain-script");
+    fs::write(&plain, "echo \"plain $GOROOT\"\n").unwrap();
+    fs::set_permissions(&plain, fs::metadata(bin.join("sh")).unwrap().permissions()).unwrap();
+    let out = x("/usr/bin:/bin", "plain-script");
+    assert_success(&out);
+    assert_eq!(stdout(&out), "plain /s/go\n");
     // As a shell reports them.
     assert_failure(
         &x("/usr/bin:/bin", "no-such-program"),
@@ -4705,6 +4713,77 @@ fn env_and_x_leave_out_what_prompt_tools_run() {
     }
 }
 
+/// A grant holds a variable's name, so the warning says which functions have
+/// none.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_functions_warning_names_a_grant_only_where_there_is_one() {
+    let fx = Fixture::new();
+    let variables = serde_json::json!({
+        "PATH": { "type": "exported", "value": "/s/bin" },
+        "PYTHONPATH": { "type": "exported", "value": "/s/python" },
+    });
+    let drv = keep_dev_shell_of(&fx, variables.clone());
+    let grant = "; allow one with: jdix trust --allow env:BASH_FUNC_<name>";
+    let none = "; those with other characters than letters, digits and _ in their name need \
+                an approved shellHook";
+    for (names, expected) in [
+        (&["greet"][..], grant.to_owned()),
+        (&["my-greet", "a.b", "a:b"], none.to_owned()),
+        (&["greet", "my-greet"], format!("{grant}{none}")),
+    ] {
+        let functions: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| ((*name).to_owned(), " \n    :\n".into()))
+            .collect();
+        keep_capture_with(&fx, &drv, variables.clone(), &functions.into());
+        let out = fx.jdix().arg("env").output().unwrap();
+        assert_success(&out);
+        let expected =
+            format!("warning: left out the shell functions of the dev shell too{expected}\n");
+        assert!(stderr(&out).ends_with(&expected), "{}", stderr(&out));
+    }
+    let args = ["trust", "--allow", "env:BASH_FUNC_my-greet"];
+    assert!(!fx.jdix().args(args).output().unwrap().status.success());
+}
+
+/// Variables that Bash or zsh reads as a number.
+#[cfg(target_os = "linux")]
+const NUMERIC: [&str; 32] = [
+    "BAUD",
+    "COLUMNS",
+    "DIRSTACKSIZE",
+    "EGID",
+    "ERRNO",
+    "EUID",
+    "FUNCNEST",
+    "GID",
+    "HISTCMD",
+    "HISTSIZE",
+    "KEYTIMEOUT",
+    "LINENO",
+    "LINES",
+    "LISTMAX",
+    "LOGCHECK",
+    "MAILCHECK",
+    "MENUSCROLL",
+    "OPTIND",
+    "PERIOD",
+    "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
+    "SAVEHIST",
+    "SECONDS",
+    "SHLVL",
+    "SRANDOM",
+    "TMOUT",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "UID",
+    "ZFTP_TMOUT",
+    "ZLE_RPROMPT_INDENT",
+];
+
 /// Every value stays text in each shell that evaluates it, whatever it holds
 /// and whatever the caller's variables are.
 #[cfg(target_os = "linux")]
@@ -4737,33 +4816,26 @@ fn values_stay_text_in_the_shell_that_evaluates_env() {
         variables[format!("M{n}")] =
             serde_json::json!({ "type": "associative", "value": { value: value } });
     }
-    // Integers of the shells, some of them the caller's own.
-    let integers = [
-        "HISTCMD",
-        "MAILCHECK",
-        "OPTIND",
-        "RANDOM",
-        "SECONDS",
-        "SRANDOM",
-        "COLUMNS",
-        "FUNCNEST",
-        "HISTSIZE",
-        "KEYTIMEOUT",
-        "LINES",
-        "LISTMAX",
-        "SAVEHIST",
-        "MY_COUNT",
-        "MY_EMPTY",
-    ];
-    for name in integers {
-        variables[name] =
-            serde_json::json!({ "type": "exported", "value": format!("PATH[{run}]") });
+    // Numbers of the shells, and some of the caller's own. A subscript of an
+    // array that exists is evaluated.
+    let subscript = format!("path[{run}1]");
+    let numeric = |variables: &mut serde_json::Value, kind: &str| {
+        let value = match kind {
+            "array" => serde_json::json!([subscript]),
+            "associative" => serde_json::json!({ "a": subscript }),
+            _ => serde_json::json!(subscript),
+        };
+        for name in NUMERIC {
+            variables[name] = serde_json::json!({ "type": kind, "value": value });
+        }
+    };
+    for name in ["MY_COUNT", "MY_EMPTY"] {
+        variables[name] = serde_json::json!({ "type": "exported", "value": subscript });
     }
     for (name, kind) in [("MY_LIST", "array"), ("MY_VAR", "var")] {
-        let value = format!("PATH[{run}]");
         let value = match kind {
-            "array" => serde_json::json!([value]),
-            _ => serde_json::json!(value),
+            "array" => serde_json::json!([subscript]),
+            _ => serde_json::json!(subscript),
         };
         variables[name] = serde_json::json!({ "type": kind, "value": value });
     }
@@ -4778,8 +4850,12 @@ fn values_stay_text_in_the_shell_that_evaluates_env() {
     ] {
         variables[name] = serde_json::json!({ "type": "exported", "value": "x" });
     }
-    keep_dev_shell_of(&fx, variables);
+    let drv = keep_dev_shell_of(&fx, variables.clone());
     let integers = "MY_COUNT=1 MY_EMPTY MY_LIST MY_VAR=1";
+    // Bash and zsh have these by themselves. An unset one has no type, but is
+    // a number again as soon as it is set.
+    let unset = "unset COLUMNS ERRNO HISTSIZE KEYTIMEOUT LINES LISTMAX MAILCHECK OPTIND \
+                 RANDOM SAVEHIST SECONDS SRANDOM TRY_BLOCK_ERROR ZLE_RPROMPT_INDENT; ";
     let bash = format!(
         "declare -i {integers}; eval \"$(\"$JDIX\" env)\"\n\
          printf '%s|' \"$LAST\" \"$MY_COUNT\" \"$V2_exported\"; :"
@@ -4789,7 +4865,7 @@ fn values_stay_text_in_the_shell_that_evaluates_env() {
          printf '%s|' \"$LAST\" \"$MY_COUNT\" \"$V2_exported\"; :"
     );
     let fish = "$JDIX env --fish | source\nprintf '%s|' $LAST 1 $V2_exported; true";
-    for (program, flags, script) in [
+    let scripts = [
         ("bash", "-c", bash.clone()),
         ("bash", "-uc", bash.clone()),
         ("bash", "-ic", bash.clone()),
@@ -4798,35 +4874,73 @@ fn values_stay_text_in_the_shell_that_evaluates_env() {
         ("zsh", "-fuc", zsh.clone()),
         ("zsh", "-fic", zsh.clone()),
         ("zsh", "-fc", format!("setopt rcquotes; {zsh}")),
+        ("bash", "-c", format!("{unset}{bash}")),
+        ("zsh", "-fc", format!("{unset}{zsh}")),
+        ("zsh", "-fic", format!("{unset}{zsh}")),
+        ("zsh", "-fc", format!("unset PATH XDG_DATA_DIRS; {zsh}")),
         ("fish", "-c", fish.to_owned()),
-    ] {
-        // Not every host has zsh and fish.
-        if program != "bash" && !Path::new("/usr/bin").join(program).exists() {
-            continue;
+    ];
+    let has = |program: &str| Path::new("/usr/bin").join(program).exists();
+    let evaluate = |what: &str| {
+        for (program, flags, script) in &scripts {
+            // Not every host has zsh and fish.
+            if *program != "bash" && !has(program) {
+                continue;
+            }
+            let out = fx
+                .command(program)
+                .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+                .args([*flags, script])
+                .output()
+                .unwrap();
+            assert!(!mark.exists(), "{what} {program} {flags}: {}", stderr(&out));
+            let expected = format!("set|1|{}|", values[2]);
+            assert_eq!(
+                stdout(&out),
+                expected,
+                "{program} {flags}: {}",
+                stderr(&out)
+            );
         }
-        let out = fx
-            .command(program)
-            .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
-            .args([flags, &script])
-            .output()
-            .unwrap();
-        assert!(!mark.exists(), "{program} {flags}: {}", stderr(&out));
-        let expected = format!("set|1|{}|", values[2]);
-        assert_eq!(
-            stdout(&out),
-            expected,
-            "{program} {flags}: {}",
-            stderr(&out)
-        );
+    };
+    // zsh reads some of these only later, with an ordinary command.
+    let zsh_x = [
+        "x",
+        "--",
+        "zsh",
+        "-fc",
+        "cd /; pushd /usr; /usr/bin/true; :",
+    ];
+    let x = |what: &str| {
+        for args in [&["x", "--", "/usr/bin/env"][..], &zsh_x] {
+            if args.contains(&"zsh") && !has("zsh") {
+                continue;
+            }
+            assert_success(&fx.jdix().args(args).output().unwrap());
+            assert!(!mark.exists(), "{what} {args:?}");
+        }
+    };
+    for kind in ["exported", "var", "array", "associative"] {
+        numeric(&mut variables, kind);
+        keep_capture(&fx, &drv, variables.clone());
+        evaluate(kind);
+        x(kind);
+        let out = fx.jdix().args(["env", "--json"]).output().unwrap();
+        for name in NUMERIC {
+            assert!(!stdout(&out).contains(&format!("\"{name}\"")), "{name}");
+            let warning = format!("left out {name} from the dev shell");
+            assert!(stderr(&out).contains(&warning), "{name}");
+        }
     }
-    // `jdix x` applies the same values.
-    let out = fx
-        .jdix()
-        .args(["x", "--", "/usr/bin/env"])
-        .output()
-        .unwrap();
-    assert_success(&out);
-    assert!(!mark.exists());
+    // Setting one that is allowed evaluates nothing either.
+    let grants: Vec<String> = NUMERIC.iter().map(|n| format!("env:{n}")).collect();
+    let mut trust = fx.jdix();
+    trust.args(["trust", "--allow", "project"]);
+    trust.args(grants.iter().flat_map(|g| ["--allow", g]));
+    assert_success(&trust.output().unwrap());
+    numeric(&mut variables, "exported");
+    keep_capture(&fx, &drv, variables);
+    evaluate("allowed");
 }
 
 #[test]

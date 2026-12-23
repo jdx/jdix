@@ -54,7 +54,6 @@ const SANDBOX_ONLY: &[&str] = &[
 const INERT: &[(&str, &str)] = &[
     ("HOME", "/build"),
     ("HOME", "/homeless-shelter"),
-    ("OPTIND", "1"),
     ("PS4", "+ "),
 ];
 
@@ -83,7 +82,11 @@ fn is_variable_name(name: &str) -> bool {
 /// name does anything, so stdenv's own `env` array is not `ENV`, except for
 /// the lowercase names that hooks and prompt tools read in the shell itself.
 fn code_bearing(name: &str, var: &Value) -> bool {
-    jdix_core::is_code_bearing(name)
+    var["value"]
+        .as_str()
+        .map_or(jdix_core::is_code_bearing(name), |value| {
+            jdix_core::carries_code(name, value)
+        })
         && (var["type"] == "exported"
             || !name.bytes().any(|b| b.is_ascii_lowercase())
             || name.ends_with("_functions")
@@ -235,10 +238,6 @@ impl Captured {
             out += &format!("export {name}=\"$NIX_BUILD_TOP\"\n");
         }
         let local = |text: &str| self.local(cwd, text);
-        if !hook {
-            // The checks below read variables that may be unset.
-            out += "case $- in *u*) nix_saved_nounset=1; builtin set +u ;; *) nix_saved_nounset= ;; esac\n";
-        }
         if let Some(vars) = self.env["variables"].as_object() {
             for (name, var) in vars {
                 if NOT_IN_SCRIPT.contains(&name.as_str())
@@ -247,19 +246,18 @@ impl Captured {
                 {
                     continue;
                 }
-                // `@a` needs Bash 4.4.
+                // An integer turns the empty string into a number, whichever
+                // Bash this is and however the variable became one. Then it
+                // gets its own value back. `printf` only fails for a
+                // read-only one, where an assignment would end the script.
                 if !hook {
-                    out +=
-                        &format!("[[ ${{BASH_VERSINFO[0]}} -ge 5 && ${{{name}@a}} == *i* ]] ||\n");
+                    out += &format!(
+                        "nix_saved_value=${{{name}-}}\nif builtin printf -v {name} %s '' 2>/dev/null; then\nif [[ -n ${name} ]]; then {name}=$nix_saved_value; else\n"
+                    );
                 }
                 match (var["type"].as_str(), &var["value"]) {
                     (Some("exported"), Value::String(v)) => {
-                        let value = quote(&local(v));
-                        out += &if hook {
-                            format!("{name}={value}\nexport {name}\n")
-                        } else {
-                            format!("{{ {name}={value}; export {name}; }}\n")
-                        };
+                        out += &format!("{name}={}\nexport {name}\n", quote(&local(v)));
                     }
                     (Some("var"), Value::String(v)) => {
                         out += &format!("{name}={}\n", quote(&local(v)));
@@ -287,10 +285,13 @@ impl Captured {
                     // Something has to follow the check above.
                     _ => out += ":\n",
                 }
+                if !hook {
+                    out += "fi; fi\n";
+                }
             }
         }
         if !hook {
-            out += "[[ -z $nix_saved_nounset ]] || builtin set -u\nunset nix_saved_nounset\n";
+            out += "unset nix_saved_value\n";
         }
         out += "PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n";
         out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
@@ -1393,6 +1394,70 @@ eval \"${shellHook:-}\"
             ]
         );
         assert!(shell.json().contains("-mod=vendor"));
+    }
+
+    // On macOS this is Bash 3.2.
+    #[test]
+    fn a_hook_free_script_never_evaluates_a_value_in_any_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let value = format!("BASH_VERSINFO[$(/usr/bin/touch {})0]", mark.display());
+        let mut shell = captured();
+        shell.env["bashFunctions"] = json!({});
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        vars.clear();
+        for name in ["COUNT", "FIXED", "PLAIN", "SHADOWED"] {
+            vars.insert(name.into(), json!({ "type": "exported", "value": value }));
+        }
+        for name in jdix_core::NUMERIC {
+            // These assignments fail in every Bash.
+            if !["EUID", "UID"].contains(name) {
+                vars.insert(
+                    (*name).into(),
+                    json!({ "type": "exported", "value": value }),
+                );
+            }
+        }
+        vars.insert("KEPT".into(), json!({ "type": "var", "value": "new" }));
+        for name in ["LINENO", "LIST", "SECONDS"] {
+            vars.insert(name.into(), json!({ "type": "array", "value": [value] }));
+        }
+        vars.insert(
+            "ZLAST".into(),
+            json!({ "type": "exported", "value": "set" }),
+        );
+        // Not filtered: what a grant lets through is not evaluated either.
+        let script = shell.script_with(Path::new("/work"), false);
+        for before in [
+            "",
+            "unset HISTCMD LINENO OPTIND RANDOM SECONDS\n",
+            "declare -ir FIXED=8\n",
+            "set -eu\n",
+        ] {
+            let check = format!(
+                "{before}declare -i COUNT=5 LIST=6 SHADOWED=7\nexport KEPT=old\n\
+                 apply() {{\n{script}\n}}\n\
+                 shadow() {{ local SHADOWED=x; unset SHADOWED; apply; }}\nshadow\n\
+                 echo \"$COUNT $SHADOWED ${{#FIXED}} $PLAIN $ZLAST\"\n/usr/bin/env | /usr/bin/grep KEPT\n"
+            );
+            // A read-only one stays, and the script goes on.
+            let fixed = if before.contains("FIXED") {
+                1
+            } else {
+                value.len()
+            };
+            let output = std::process::Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-c", &check])
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(!mark.exists(), "{before}{errors}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("5 7 {fixed} {value} set\nKEPT=new\n"),
+                "{before}{errors}"
+            );
+        }
     }
 
     #[test]

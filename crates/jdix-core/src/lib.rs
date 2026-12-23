@@ -11,8 +11,8 @@ pub mod redact;
 pub mod sealed;
 
 pub use env_code::{
-    CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy,
-    RUNTIME_PATH_PREFIXES, RUNTIME_PATHS, code_class, is_code_bearing,
+    CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy, NUMERIC,
+    RUNTIME_PATH_PREFIXES, RUNTIME_PATHS, carries_code, code_class, is_code_bearing,
 };
 pub use env_steering::{STEERING, STEERING_PREFIXES, is_steering, steers};
 pub use file_lock::FileLock;

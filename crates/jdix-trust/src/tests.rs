@@ -482,6 +482,16 @@ fn env_names_compare_case_insensitively() {
     assert_eq!(loaded.env_names(), ["PYTHONPATH"]);
     // The same name in another case is already granted.
     assert!(!f.allow(Grant::env("pythonPath").unwrap()));
+    // Bash functions differ by case, so each name is a grant of its own.
+    assert!(f.allow(Grant::env("BASH_FUNC_ls").unwrap()));
+    assert!(f.load().env("BASH_FUNC_LS").is_none());
+    assert!(f.allow(Grant::env("BASH_FUNC_LS").unwrap()));
+    assert!(!f.allow(Grant::env("BASH_FUNC_LS").unwrap()));
+    assert!(f.load().env("BASH_FUNC_LS").is_some());
+    assert_eq!(
+        f.load().env_names(),
+        ["PYTHONPATH", "BASH_FUNC_ls", "BASH_FUNC_LS"]
+    );
     assert!(Grant::env("1X").is_err());
     assert!(Grant::env("A-B").is_err());
     assert!(Grant::env("").is_err());

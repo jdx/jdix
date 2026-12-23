@@ -591,7 +591,12 @@ fn still_allowed(store: &TrustStore, root: &Path, name: Option<&str>) -> Result<
     }
     let grants = store.load(&project).map_err(fail)?;
     let mut names = grants.env_names();
-    names.retain(|allowed| name.is_none_or(|name| allowed.eq_ignore_ascii_case(name)));
+    let wanted = name.map(Grant::env).transpose().map_err(fail)?;
+    names.retain(|allowed| {
+        wanted
+            .as_ref()
+            .is_none_or(|wanted| Grant::env(allowed).is_ok_and(|grant| wanted.same_pin(&grant)))
+    });
     if names.is_empty() {
         return Ok(());
     }
@@ -634,10 +639,9 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
         Some(origin) if origin.root == root => Named::source(root, &origin.flake, false),
         _ => Named::path(root),
     };
-    let functions = |captured: &Captured| {
-        captured.env["bashFunctions"]
-            .as_object()
-            .map_or(0, serde_json::Map::len)
+    let functions = |captured: &Captured| -> Vec<String> {
+        let functions = captured.env["bashFunctions"].as_object();
+        functions.map_or_else(Vec::new, |all| all.keys().cloned().collect())
     };
     let before = functions(captured);
     let mut warnings: Vec<String> = captured
@@ -660,12 +664,21 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
             }
         })
         .collect();
-    if !warnings.is_empty() && functions(captured) < before {
-        let what = "left out the shell functions of the dev shell too";
-        warnings.push(match root {
-            Some(_) => format!("{what}; allow one with: jdix trust --allow env:BASH_FUNC_<name>"),
-            None => what.into(),
-        });
+    let kept = functions(captured);
+    // A grant can only hold what is a variable's name.
+    let (granted, others): (Vec<&String>, Vec<&String>) = before
+        .iter()
+        .filter(|name| !kept.contains(name))
+        .partition(|name| Grant::env(&format!("BASH_FUNC_{name}")).is_ok());
+    if !warnings.is_empty() && !(granted.is_empty() && others.is_empty()) {
+        let mut what = "left out the shell functions of the dev shell too".to_owned();
+        if root.is_some() && !granted.is_empty() {
+            what += "; allow one with: jdix trust --allow env:BASH_FUNC_<name>";
+        }
+        if root.is_some() && !others.is_empty() {
+            what += "; those with other characters than letters, digits and _ in their name need an approved shellHook";
+        }
+        warnings.push(what);
     }
     Ok(warnings)
 }

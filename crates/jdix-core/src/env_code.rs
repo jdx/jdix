@@ -83,13 +83,6 @@ pub const CODE_BEARING: &[&str] = &[
     "BASH_CMDS",
     // The message for each mailbox, which Bash and zsh expand like a prompt.
     "MAILPATH",
-    // Integers in Bash: it evaluates what they are set to, and that can run
-    // a command.
-    "HISTCMD",
-    "MAILCHECK",
-    "OPTIND",
-    "RANDOM",
-    "SRANDOM",
     // Commands other programs run on the user's behalf.
     "EDITOR",
     "VISUAL",
@@ -209,6 +202,44 @@ pub const CODE_BEARING: &[&str] = &[
     "NIX_LD",
 ];
 
+/// Names that Bash or zsh reads as a number. The shell evaluates the value,
+/// when it is set or whenever the shell needs it, and that can run a command.
+/// They carry code too, except with a plain number: see [carries_code].
+pub const NUMERIC: &[&str] = &[
+    "BAUD",
+    "COLUMNS",
+    "DIRSTACKSIZE",
+    "EGID",
+    "ERRNO",
+    "EUID",
+    "FUNCNEST",
+    "GID",
+    "HISTCMD",
+    "HISTSIZE",
+    "KEYTIMEOUT",
+    "LINENO",
+    "LINES",
+    "LISTMAX",
+    "LOGCHECK",
+    "MAILCHECK",
+    "MENUSCROLL",
+    "OPTIND",
+    "PERIOD",
+    "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
+    "SAVEHIST",
+    "SECONDS",
+    "SHLVL",
+    "SRANDOM",
+    "TMOUT",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "UID",
+    "ZFTP_TMOUT",
+    "ZLE_RPROMPT_INDENT",
+];
+
 /// Name prefixes that carry code.
 pub const CODE_BEARING_PREFIXES: &[&str] = &[
     // The dynamic loaders: preloads, audit modules and library search
@@ -281,11 +312,20 @@ pub fn is_code_bearing(name: &str) -> bool {
         return false;
     }
     CODE_BEARING.contains(&name)
+        || NUMERIC.contains(&name)
         || CODE_BEARING_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
         // A Bash function exported under any name.
         || name.contains("%%")
+}
+
+/// Whether setting `name` to `value` carries code: [is_code_bearing], except
+/// for one of the [NUMERIC] names with a plain decimal number.
+pub fn carries_code(name: &str, value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    is_code_bearing(name) && !(number && NUMERIC.iter().any(|n| n.eq_ignore_ascii_case(name)))
 }
 
 /// What a [is_code_bearing] variable brings in, so that a trust flow can
@@ -381,6 +421,7 @@ mod tests {
         for name in CODE_BEARING
             .iter()
             .chain(CODE_BEARING_PREFIXES)
+            .chain(NUMERIC)
             .chain(DATA_EXCEPTIONS)
             .chain(RUNTIME_PATHS)
             .chain(RUNTIME_PATH_PREFIXES)
@@ -485,17 +526,12 @@ mod tests {
             "BASH_COMPLETION_USER_DIR",
             "BASH_COMPLETION_USER_FILE",
             "FCEDIT",
-            "HISTCMD",
             "INPUTRC",
-            "MAILCHECK",
             "MAILPATH",
             "NULLCMD",
-            "OPTIND",
             "PYENV_HOOK_PATH",
-            "RANDOM",
             "READNULLCMD",
             "SPROMPT",
-            "SRANDOM",
             "fish_complete_path",
             "fish_function_path",
             "FZF_DEFAULT_OPTS",
@@ -561,6 +597,30 @@ mod tests {
     }
 
     #[test]
+    fn a_numeric_name_carries_code_unless_it_is_a_number() {
+        // Written out again, so that a name cannot leave the list unnoticed.
+        let names = "BAUD COLUMNS DIRSTACKSIZE EGID ERRNO EUID FUNCNEST GID HISTCMD \
+                     HISTSIZE KEYTIMEOUT LINENO LINES LISTMAX LOGCHECK MAILCHECK MENUSCROLL OPTIND \
+                     PERIOD RANDOM REPORTMEMORY REPORTTIME SAVEHIST SECONDS SHLVL \
+                     SRANDOM TMOUT TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT UID ZFTP_TMOUT ZLE_RPROMPT_INDENT";
+        assert_eq!(NUMERIC, names.split_whitespace().collect::<Vec<_>>());
+        for name in NUMERIC {
+            assert!(is_code_bearing(name), "{name}");
+            for value in [
+                "", "-", "x", "path[1]", "1+1", " 1", "1\n", "--1", "0x1", "1.5",
+            ] {
+                assert!(carries_code(name, value), "{name}={value}");
+            }
+            for value in ["0", "-1", "5000"] {
+                assert!(!carries_code(name, value), "{name}={value}");
+                assert!(!carries_code(&name.to_ascii_lowercase(), value), "{name}");
+            }
+        }
+        assert!(carries_code("PS1", "1"));
+        assert!(!carries_code("PATH", "x"));
+    }
+
+    #[test]
     fn search_paths_and_settings_are_data() {
         for name in [
             "PATH",
@@ -579,7 +639,6 @@ mod tests {
             "MODULEPATH",
             "ATUIN",
             "FZF",
-            "HISTSIZE",
             "MY_FZF_OPTS",
             "STARSHIP",
             "_ZO_ECHO",

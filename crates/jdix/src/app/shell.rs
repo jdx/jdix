@@ -5,10 +5,11 @@ use super::realise::Purpose;
 use super::realise::select_outputs;
 use super::{Context, Error, Result, devenv, store};
 use jdix_nix_build::{AppProgram, Installable as Select};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// An OS error as `strerror` prints it, without Rust's `(os error N)`.
@@ -247,9 +248,14 @@ fn exec_data(
     env.insert("NIX_GCROOT".into(), gcroot.into());
     let temporary = temporary.keep();
     let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]).env_clear().envs(env);
+    command.args(&argv[1..]).env_clear().envs(&env);
     super::hold::before_exec();
-    let err = command.exec();
+    let mut err = command.exec();
+    if err.raw_os_error() == Some(rustix::io::Errno::NOEXEC.raw_os_error())
+        && let Some(mut command) = as_script(argv, &env)
+    {
+        err = command.exec();
+    }
     let _ = std::fs::remove_dir(&temporary);
     super::print_error(&Error::msg(format!(
         "unable to execute '{}': {}",
@@ -261,6 +267,38 @@ fn exec_data(
     } else {
         126
     }))
+}
+
+/// The command that runs `argv` in `/bin/sh`, for a script without a `#!`
+/// line. A shell does this, and so does `execvp` in glibc and on macOS, but
+/// not in musl. None when the file is no script.
+fn as_script(argv: &[OsString], env: &BTreeMap<OsString, OsString>) -> Option<Command> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let program = Path::new(&argv[0]);
+    let runs = |path: &PathBuf| {
+        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    };
+    let file = if argv[0].as_bytes().contains(&b'/') {
+        program.to_owned()
+    } else {
+        std::env::split_paths(env.get(OsStr::new("PATH"))?)
+            .map(|dir| dir.join(program))
+            .find(runs)?
+    };
+    // Like Bash, take a file with a NUL in its first line for a binary.
+    let mut head = Vec::new();
+    let opened = std::fs::File::open(&file).ok()?;
+    opened.take(128).read_to_end(&mut head).ok()?;
+    if head.iter().take_while(|b| **b != b'\n').any(|b| *b == 0) {
+        return None;
+    }
+    let mut command = Command::new("/bin/sh");
+    // With a directory in front, so that it is never an option. An absolute
+    // path replaces the `.`.
+    command.arg(Path::new(".").join(&file));
+    command.args(&argv[1..]).env_clear().envs(env);
+    Some(command)
 }
 
 /// [super::trust::data_only], with a warning for each variable left out.
@@ -375,13 +413,14 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
         for (name, value) in captured.exported(&cwd) {
             let line = match (cmd.fish, name.as_str()) {
                 (false, "PATH" | "XDG_DATA_DIRS") => format!(
-                    "export {name}={}\"${{{name}:+:${name}}}\"",
+                    "[[ ${{(t){name}-}} == integer* || ${{(t){name}-}} == float* ]] || export {name}={}\"${{{name}:+:${name}}}\"",
                     devenv::quote(&value)
                 ),
                 // zsh evaluates what an integer variable is set to, and that
-                // can run a command. It has many, and the caller may too.
+                // can run a command. The type of zsh's own ones shows only
+                // while they are set, but an integer never stays empty.
                 (false, _) => format!(
-                    "[[ ${{(t){name}-}} == integer* || ${{(t){name}-}} == float* ]] || export {name}={}",
+                    "if [[ ${{(t){name}-}} != integer* && ${{(t){name}-}} != float* ]]; then {name}=; [[ -n \"${name}\" ]] || export {name}={}; fi",
                     devenv::quote(&value)
                 ),
                 (true, "PATH" | "XDG_DATA_DIRS") => {
@@ -406,6 +445,40 @@ fn fish_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Called directly, since glibc and macOS never get here by themselves.
+    #[test]
+    fn a_script_without_an_interpreter_runs_in_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8], mode: u32| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let script = b"echo \"$1|$2|$NAME\"\n";
+        std::fs::create_dir(dir.path().join("first")).unwrap();
+        file("first/script", b"exit 3\n", 0o644);
+        let absolute = file("script", script, 0o755);
+        file("-c", script, 0o755);
+        file("binary", b"\x7fELF\0\0\necho wrong\n", 0o755);
+        file("empty", b"", 0o755);
+        let path = std::env::join_paths([dir.path().join("first"), dir.path().into()]).unwrap();
+        let env = BTreeMap::from([("PATH".into(), path), ("NAME".into(), "value".into())]);
+        let run = |program: &OsStr| {
+            let argv = [program.to_owned(), "it's".into(), "-n".into()];
+            let output = as_script(&argv, &env)?.output().unwrap();
+            assert!(output.status.success(), "{program:?}: {output:?}");
+            Some(String::from_utf8(output.stdout).unwrap())
+        };
+        for program in ["script".as_ref(), "-c".as_ref(), absolute.as_os_str()] {
+            assert_eq!(run(program).unwrap(), "it's|-n|value\n", "{program:?}");
+        }
+        assert_eq!(run("empty".as_ref()).unwrap(), "");
+        assert_eq!(run("binary".as_ref()), None);
+        assert_eq!(run("missing".as_ref()), None);
+    }
 
     #[test]
     fn the_exec_line_survives_what_the_environment_sets() {
