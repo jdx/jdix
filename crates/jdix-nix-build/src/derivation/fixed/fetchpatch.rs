@@ -656,12 +656,17 @@ impl FetchPatch {
             return Ok(line.to_vec());
         }
         let text = line.strip_suffix(b"\n").unwrap_or(line);
+        // patchutils takes these for blanks in some places and not in others.
+        let command = text.strip_suffix(b"\r").unwrap_or(text);
+        if command.iter().any(|b| b"\t\r\x0b\x0c".contains(b)) {
+            return Err(unsupported("an unusual diff command"));
+        }
         let mut words = text.split(|&b| b == b' ');
         let mut out = words.next().unwrap_or_default().to_vec();
         let mut sides = [b"a/", b"b/"].into_iter();
         for word in words {
             out.push(b' ');
-            if word == b"-" || word.contains(&b'\t') {
+            if word == b"-" {
                 return Err(unsupported("an unusual diff command"));
             }
             if word.starts_with(b"-") {
@@ -2333,7 +2338,14 @@ index 1111111..2222222 100644
                 assert_eq!(run(command, eol, Some("p/")).unwrap(), prefixed);
             }
         }
-        for (command, eol) in [("- a/f", "\n"), ("a/x\ty b/f", "\n"), ("-u a/f", "\r\n")] {
+        for (command, eol) in [
+            ("- a/f", "\n"),
+            ("a/x\ty b/f", "\n"),
+            ("a/f\r b/f", "\n"),
+            ("a/f\x0b b/f", "\r\n"),
+            ("a/f b/f\x0c", "\n"),
+            ("-u a/f", "\r\n"),
+        ] {
             let error = run(command, eol, Some("p/")).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{command}");
         }
