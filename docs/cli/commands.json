@@ -58,6 +58,18 @@
             "global": false
           },
           {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "override-input",
             "usage": "--override-input <INPUT> <REF>",
             "help": "Override a flake input for this command",
@@ -241,6 +253,18 @@
             "global": false
           },
           {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "override-input",
             "usage": "--override-input <INPUT> <REF>",
             "help": "Override a flake input for this command",
@@ -394,6 +418,18 @@
             "short": [],
             "long": [
               "no-build"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
             ],
             "hide": false,
             "global": false
@@ -562,6 +598,18 @@
             "short": [],
             "long": [
               "hook"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
             ],
             "hide": false,
             "global": false
@@ -738,6 +786,18 @@
             "global": false
           },
           {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "override-input",
             "usage": "--override-input <INPUT> <REF>",
             "help": "Override a flake input for this command",
@@ -888,6 +948,18 @@
             "short": [],
             "long": [
               "no-build"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
             ],
             "hide": false,
             "global": false
@@ -1213,6 +1285,18 @@
             "short": [],
             "long": [
               "all-systems"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
             ],
             "hide": false,
             "global": false
@@ -1741,7 +1825,7 @@
               "store",
               "info"
             ],
-            "usage": "store info [-r --recursive] [--json] [REFS]…",
+            "usage": "store info [FLAGS] [REFS]…",
             "subcommands": {},
             "args": [
               {
@@ -1778,6 +1862,18 @@
                 "short": [],
                 "long": [
                   "json"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "impure",
+                "usage": "--impure",
+                "help": "Let builtins.getEnv read the environment",
+                "help_first_line": "Let builtins.getEnv read the environment",
+                "short": [],
+                "long": [
+                  "impure"
                 ],
                 "hide": false,
                 "global": false

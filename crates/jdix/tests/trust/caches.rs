@@ -346,6 +346,30 @@ fn a_terminal_asks_only_about_what_the_user_does_not_have() {
     }
 }
 
+/// `timeout` in a script gives its command a process group of its own. That one
+/// can't read from the terminal, so a question would stop it for good.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_background_process_asks_nothing() {
+    let fx = Fixture::new();
+    FROM_FLAKE(&fx);
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let run = |timeout: &str, answer| {
+        let line = format!("{timeout} 30 '{jdix}' --offline build .#hello; echo code=$?");
+        let question = "Allow them for this project?";
+        super::strict::on_terminal(fx.command("script"), &line, question, answer, || {})
+    };
+    let Some(text) = run("timeout", None) else {
+        return;
+    };
+    // Only the other cache has the package, but the command ends.
+    assert!(text.contains("code=1"), "{text}");
+    assert!(text.contains("ignoring the caches and keys"), "{text}");
+    no_grant(&fx);
+    // In the script's own group there is somebody to ask.
+    run("timeout --foreground", Some("n\n"));
+}
+
 /// `--allow` for what `jdix trust` covers warns once, on stderr; stdout and the
 /// exit code stay as they were.
 #[test]

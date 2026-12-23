@@ -197,7 +197,7 @@ fn can_watch(command: &Command, more: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{bubblewrap_arguments, starter, store_plan};
+    use super::super::tests::{FORCED, bubblewrap_arguments, starter, store_plan};
     use super::super::{Workspace, go_vendor_command, program_command};
     use super::*;
     use crate::{LocalObject, StorePlan};
@@ -262,6 +262,8 @@ mod tests {
             panic!("{task}");
         };
         let (root, count) = (Path::new(root), count.parse().unwrap());
+        let (kind, way) = kind.split_once('/').unwrap_or((kind, ""));
+        FORCED.set(Some(way == "view"));
         let mut plan = plan(root, count, "echo started; exec sleep 300");
         let objects: Vec<_> = plan.closure.values().cloned().collect();
         let mut vendor = None;
@@ -435,14 +437,18 @@ mod tests {
     /// Whether the closure is mounted one by one, or through a view.
     fn sizes(kind: &str) -> &'static [usize] {
         // Vendoring has no view: its closure is small.
-        if kind == "vendor" || !Path::new("/usr/bin/nsenter").exists() {
+        let view = Path::new("/usr/bin/nsenter").exists();
+        if kind == "build/view" {
+            if view { &[SMALL] } else { &[] }
+        } else if kind == "vendor" || !view {
             &[SMALL]
         } else {
             &[SMALL, LARGE]
         }
     }
 
-    const KINDS: [&str; 4] = ["build", "shell", "program", "vendor"];
+    /// A build starts either way with [SMALL] paths.
+    const KINDS: [&str; 5] = ["build", "build/view", "shell", "program", "vendor"];
 
     #[test]
     fn no_sandbox_starts_once_jdix_died_while_it_was_mounted() {
@@ -516,8 +522,13 @@ mod tests {
         if unavailable() || sizes("build").len() == 1 {
             return;
         }
-        for kind in ["build", "shell", "program"] {
-            let jdix = Jdix::start(kind, LARGE);
+        for (kind, count) in [
+            ("build", LARGE),
+            ("build/view", SMALL),
+            ("shell", LARGE),
+            ("program", LARGE),
+        ] {
+            let jdix = Jdix::start(kind, count);
             let id = jdix.child.id();
             wait_until("no mount", || {
                 all()
@@ -533,7 +544,7 @@ mod tests {
         if unavailable() {
             return;
         }
-        for kind in ["build", "shell"] {
+        for kind in ["build", "build/view", "shell"] {
             for &count in sizes(kind) {
                 let jdix = Jdix::start(kind, count);
                 let log = jdix.root.path().join("log");
@@ -759,6 +770,7 @@ mod tests {
         for (shell, state) in cases {
             let late_watcher = |shell, status: &str| late_watcher(shell, status, state);
             let root = tempfile::tempdir().unwrap();
+            FORCED.set(Some(false));
             let command = build(root.path(), SMALL, "echo started; exec sleep 300");
             let start = |dir: &str| {
                 // Without a watcher of its own, but with its arguments.
@@ -855,6 +867,7 @@ mod tests {
             // Killing only the outer process while its parent lives is what
             // the watcher sees when jdix dies during the mounts.
             let root = tempfile::tempdir().unwrap();
+            FORCED.set(Some(false));
             let command = build(root.path(), SMALL, "echo started > /build/started");
             let mut command = with_shell(&command, &shell);
             attach(&mut command);

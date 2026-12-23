@@ -33,7 +33,7 @@ Without a yes, it depends on who runs the command:
 |---|---|---|---|
 | You [type the command](#what-counts-as-typed) on a terminal | trusts the project, says so, and runs | trusts the project, says so, and applies every variable | runs, trusts the project and says so |
 | A terminal, but not typed: `make` or a script runs it there, or the output goes elsewhere, as in `jdix dev > log` | asks | leaves variables out | runs |
-| No terminal, as in many scripts, an `.envrc` or a shell integration, an AI coding agent, or questions turned off | fails with the command to run | leaves variables out | runs |
+| No terminal, or in the background of one, as in many scripts and behind `timeout` in a script, an `.envrc` or a shell integration, an AI coding agent, or questions turned off | fails with the command to run | leaves variables out | runs |
 | CI | runs, for this run only | applies every variable, for this run only | runs |
 | The project belongs to another account, or is or holds your home directory | asks on a terminal, else fails, also in CI | leaves variables out, also in CI | runs |
 | Ignored | fails | leaves variables out | fails, but `jdix build` works |

@@ -177,6 +177,10 @@ which replaces a locked input for that command and does not write `flake.lock`. 
 dev shell is found by its derivation, so it is only used for the inputs that it was made
 from.
 
+The same verbs and `store info` accept `--impure`, with the meaning it has in the
+[shim](#global-flags): `builtins.getEnv` reads the process environment. nixpkgs needs it to
+see `NIXPKGS_ALLOW_UNFREE`.
+
 Selection, substitution, building and environment capture are the shim commands' (see
 [Nix shim commands](#nix-shim-commands)). Where the native verb differs, it differs only
 in what it prints and in the `result` link. `mise nix <verb>` takes the same verbs.
@@ -186,7 +190,7 @@ in what it prints and in the `result` link. `mise nix <verb>` takes the same ver
 jdx approved this interface on 2026-12-23.
 
 ```text
-jdix check [name...] [--flake <ref>] [--fail-fast] [--dry-run] [--json] [--no-build] [-L] [--override-input <input> <ref>]
+jdix check [name...] [--flake <ref>] [--fail-fast] [--dry-run] [--json] [--no-build] [-L] [--impure] [--override-input <input> <ref>]
 jdix build --all [flake-ref...]   # with build's other flags, except -o
 ```
 
@@ -340,7 +344,7 @@ not in this table are refused with upstream's usage error,
 | `-L`, `--print-build-logs` | Stream builder output, each line prefixed `<name>> `, as upstream. |
 | `--offline` | No network. Substitutes from local `file://` caches and builds locally when all required inputs are cached; a missing input fails. |
 | `--refresh` | Accepted, with no effect: jdix keeps no resolution of unlocked references and resolves them on every command. Its caches hold only hash-verified locked sources. |
-| `--impure` | `eval` only, where `builtins.getEnv` reads the process environment (see `eval`). Other impure builtins stay unsupported. Every other command refuses it (jdx/jdix#536). |
+| `--impure` | `builtins.getEnv` reads the process environment in every command that evaluates a flake: `build`, `run`, `shell`, `develop`, `print-dev-env`, `eval`, `path-info` and `flake show`. Other impure builtins stay unsupported, and such an evaluation is never saved. Every other command refuses it (jdx/jdix#536). |
 | `--system <system>` | Evaluates for this system. Building for another system fails. |
 | `--no-warn-dirty` | Suppresses the dirty Git tree warning. |
 | `--override-input <input> <ref>` | Replaces a locked input for this command. The lock file is not written, except by `flake lock`. |
