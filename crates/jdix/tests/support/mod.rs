@@ -80,8 +80,17 @@ pub struct Fixture {
     pub cache: PathBuf,
     /// The key trusted through NIX_CONFIG.
     pub trusted: SigningKey,
-    home: PathBuf,
+    pub home: PathBuf,
     pub config: PathBuf,
+}
+
+/// Let nobody else write to these.
+pub fn private(paths: &[&Path]) {
+    use std::os::unix::fs::PermissionsExt;
+    for path in paths {
+        let mode = if path.is_dir() { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
 }
 
 impl Fixture {
@@ -105,6 +114,8 @@ impl Fixture {
         }
         let text = FLAKE.replace("@SYSTEM@", &system()).replace("@PAD@", PAD);
         fs::write(flake.join("flake.nix"), text).unwrap();
+        // Whatever the umask is: others who can write are named in messages.
+        private(&[&flake, &flake.join("flake.nix")]);
         Self {
             _watchdog: watchdog,
             _base: dir,
@@ -269,7 +280,13 @@ pub fn hello_tree() -> Node {
     let script = format!("#!/bin/sh\necho \"{HELLO}\" \"$@\"\n");
     Node::Dir(vec![(
         "bin",
-        Node::Dir(vec![("hello", Node::File(script.into_bytes(), true))]),
+        Node::Dir(vec![
+            ("hello", Node::File(script.into_bytes(), true)),
+            (
+                "other",
+                Node::File(b"#!/bin/sh\necho other\n".to_vec(), true),
+            ),
+        ]),
     )])
 }
 

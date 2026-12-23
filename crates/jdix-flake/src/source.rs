@@ -808,31 +808,6 @@ fn open_git(
     })
 }
 
-/// What Git makes of a file in a worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum GitStatus {
-    /// The index has it.
-    Tracked,
-    /// `git add` would add it.
-    Untracked,
-    /// `git add` needs `--force` to add it.
-    Ignored,
-}
-
-/// The status of the file at `path`, relative to the root of the Git worktree
-/// at `root` and slash-separated.
-pub fn git_status(root: &Path, path: &str) -> Result<GitStatus> {
-    let (repo, index) = open_index(root)?;
-    Ok(if has_entry(&index, path) {
-        GitStatus::Tracked
-    } else if is_ignored(&repo, &index, path)? {
-        GitStatus::Ignored
-    } else {
-        GitStatus::Untracked
-    })
-}
-
 /// Let Git track a new file without staging its contents, as
 /// `git add --intent-to-add` does, so that a snapshot of the worktree at `root`
 /// has it. A file that Git tracks already stays as it is, and one that the

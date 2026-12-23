@@ -171,8 +171,8 @@ cmd shim help="Manage the optional `nix` symlink next to `jdix`" subcommand_requ
         flag "-h --help" help="Print help" action=help builtin=#true
     }
 }
-cmd trust help="Show, grant or revoke trust for a project" effect=write {
-    flag --show help="List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
+cmd trust help="Trust a project, take trust back, ignore it, or show its answer and grants" effect=write {
+    flag --show help="Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
         arg "[KIND]" var_min=0 var_max=1 required=#false
     }
     flag --allow help="Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ..." var=#true {
@@ -181,7 +181,14 @@ cmd trust help="Show, grant or revoke trust for a project" effect=write {
     flag --revoke help="Remove matching grants" var=#true {
         arg <REVOKE>
     }
-    flag --untrust help="Remove every grant for the project" effect=destructive
+    flag --untrust help="Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again" effect=destructive
+    flag --ignore help="Take trust back for good: remove every grant, never ask, and let neither a typed command nor CI trust it" effect=destructive
+    flag --attribute help="With strict-trust, trust the current code of this attribute (default: the default dev shell)" {
+        arg <ATTR>
+    }
+    flag --digest help="With --attribute, record nothing unless its code has this SHA-256, as in the command that a refusal prints" {
+        arg <SHA256>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[PATH]" help="The project (default: the one here), or a local flake reference, such as `path:<dir>`"
 }
@@ -334,5 +341,9 @@ config {
         env "JDIX_MAX_FREE"
         alias "max_free"
         source "nix-conf" "max-free"
+    }
+    prop "strict-trust" type="bool" default=#false scope="global" help="Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again." long_help="Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.\n\nGlobal/operator only. `JDIX_STRICT_TRUST` can turn it on but not off. It also applies to `jdix nix`." {
+        env "JDIX_STRICT_TRUST"
+        alias "strict_trust"
     }
 }

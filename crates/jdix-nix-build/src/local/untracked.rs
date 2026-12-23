@@ -18,11 +18,6 @@ impl LocalFlake {
         self
     }
 
-    /// The Git worktree from [Self::with_checkout].
-    pub fn checkout(&self) -> Option<&Path> {
-        self.checkout.as_deref()
-    }
-
     /// The snapshot, noting in `trace` what is read if [Self::explain] can
     /// use it.
     pub(super) fn explained_source<'a>(

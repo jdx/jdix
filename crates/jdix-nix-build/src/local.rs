@@ -103,9 +103,7 @@ impl LocalFlake {
             let bytes = source
                 .file(&format!("{prefix}flake.lock"))
                 .map_err(|err| BuildError::Invalid(format!("local flake.lock: {err}")))?;
-            if bytes.len() > 256 * 1024 {
-                return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-            }
+            crate::sources::check_lock_size(bytes.len())?;
             std::str::from_utf8(bytes)
                 .map_err(|_| BuildError::Invalid("flake.lock is not UTF-8".into()))?
         } else {

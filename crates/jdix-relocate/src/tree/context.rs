@@ -83,7 +83,8 @@ pub(super) fn renames(
         for (name, compiled) in tables.into_iter().flatten() {
             let text = format!("{name}.lua");
             let root = root(&read_file(&input.join(&text), input_limit())?)
-                .filter(|root| md5(root) == name)
+                // The name ignores case, but only the exact path is relocated.
+                .filter(|root| md5(root) == name && !paths.in_other_case(root))
                 .ok_or_else(|| unsupported("ConTeXt file database of another tree"))?;
             let new = format!("{}.lua", relocated(root, paths)?);
             if compiled {

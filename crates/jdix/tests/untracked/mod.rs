@@ -95,6 +95,15 @@ impl Project {
         self.jdix(&["--no-warn-dirty", "eval", attribute])
     }
 
+    /// The end of the warning that the native lock commands print.
+    fn lock_warning(&self) -> String {
+        let root = self.dir.display();
+        format!(
+            "warning: Git does not track '{root}/flake.lock', so evaluation and Nix ignore it; \
+             run: git -C '{root}' --literal-pathspecs add -f '{root}/flake.lock'\n"
+        )
+    }
+
     /// The error for `path`, as jdix prints it.
     fn untracked(&self, path: &str) -> String {
         let root = self.dir.display();
@@ -230,7 +239,7 @@ fn a_lock_file_above_the_current_directory_is_tracked() {
         assert_success(&out);
         out
     };
-    let hint = format!("  git -C {} add flake.lock\n", project.dir.display());
+    let hint = project.lock_warning();
     let out = below(&["lock"]);
     assert!(stderr(&out).ends_with(&hint), "{}", stderr(&out));
     assert_eq!(
@@ -248,8 +257,7 @@ fn a_lock_file_above_the_current_directory_is_tracked() {
 fn an_ignored_file_needs_force() {
     let project = Project::new("v = import ./extra.nix;");
     project.write(".gitignore", "extra.nix\nflake.lock\n");
-    let root = project.dir.display();
-    let hint = format!("  git -C {root} add -f flake.lock\n");
+    let hint = project.lock_warning();
     let out = project.jdix(&["lock"]);
     assert_success(&out);
     assert!(stderr(&out).ends_with(&hint), "{}", stderr(&out));
@@ -314,7 +322,9 @@ fn the_shim_lets_git_track_a_new_lock_file() {
     project.git(&["add", "sub", "unstaged"]);
     project.write("unstaged", "b\n");
     let index = project.git(&["ls-files", "--stage"]);
-    assert_success(&project.nix(&["flake", "lock"]));
+    let out = project.nix(&["flake", "lock"]);
+    assert_success(&out);
+    assert!(!stderr(&out).contains("track"), "{}", stderr(&out));
 
     // Its contents stay unstaged, and the rest of the index is as it was.
     let new = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tflake.lock\n";
@@ -457,7 +467,13 @@ fn the_shim_leaves_some_new_lock_files_untracked() {
 
     project.write(".gitignore", "*.lock\n");
     project.git(&["add", ".gitignore"]);
-    assert_success(&project.nix(&["flake", "lock"]));
+    let out = project.nix(&["flake", "lock"]);
+    assert_success(&out);
+    assert!(
+        stderr(&out).ends_with(&project.lock_warning()),
+        "{}",
+        stderr(&out)
+    );
     assert!(lock.exists());
     assert_eq!(project.git(&["status", "--short"]), "A  .gitignore\n");
 }
@@ -466,11 +482,7 @@ fn the_shim_leaves_some_new_lock_files_untracked() {
 fn native_lock_commands_say_how_to_track_a_new_lock_file() {
     let project = Project::new("v = dep.v;");
     let index = fs::read(project.dir.join(".git/index")).unwrap();
-    let root = project.dir.display();
-    let hint = format!(
-        "warning: Git does not track 'flake.lock', so jdix does not read it yet. To add it, run:\n  \
-         git -C {root} add flake.lock\n"
-    );
+    let hint = project.lock_warning();
     // Also when the lock file is up to date.
     for args in [&["lock"][..], &["lock"], &["update"], &["update", "dep"]] {
         let out = project.jdix(args);

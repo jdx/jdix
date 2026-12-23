@@ -163,6 +163,46 @@ fn asks_once_about_all_modules_before_any_is_requested() {
     );
 }
 
+/// The host can leave out modules. Without one that is needed nothing is sent,
+/// and a name that nobody asked about is not allowed.
+#[test]
+fn a_host_chooses_the_modules() {
+    let closure = both(GO_SRC);
+    let undecided = PublicGoProxy::undecided();
+    let (lib, tree) = (("example.org/lib", "v1.2.3"), (TREE, "v0.1.0"));
+    let other = ("example.org/other", "v1.0.0");
+    for (chosen, runs) in [
+        (Some(vec![lib, tree, other]), true),
+        (Some(vec![lib]), false),
+        (Some(vec![tree, other]), false),
+        (Some(vec![]), false),
+        (None, false),
+    ] {
+        let (root, _) = super::replay::package("root\n");
+        let mut cache = cache(LIB);
+        populate(&mut cache, b"not executed", &[TOOL]);
+        cache.add(FILE, Node::File(Vec::new(), false), &[]);
+        let dirs = Dirs::new();
+        let options = PlanOptions::new().with_public_go_proxy(&undecided);
+        let client = cache.client();
+        let recorded =
+            root.plan_dev_shell_recorded(&closure, &client, dirs.build_dirs(), options, |key| {
+                cache.fetch(key)
+            });
+        let sent = RefCell::new(0);
+        let result = recorded.unwrap().realize_dev_shell_trusted_choosing(
+            &closure,
+            |request| {
+                *sent.borrow_mut() += 1;
+                download(request.url)
+            },
+            |_| Ok(chosen.clone().map(|list| PublicGoProxy::new(list).unwrap())),
+        );
+        assert_eq!(result.is_ok(), runs, "{chosen:?}");
+        assert_eq!(sent.into_inner() > 0, runs, "{chosen:?}");
+    }
+}
+
 /// The host's own list needs no question, and does not grow by one.
 #[test]
 fn asks_only_about_modules_that_the_caller_did_not_approve() {

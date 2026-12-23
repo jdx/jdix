@@ -80,9 +80,10 @@ fn boxed<'a, R: Read + 'a>(mut fetch: impl FnMut(&str) -> io::Result<R> + 'a) ->
     Box::new(move |key| fetch(key).map(|r| Box::new(r) as Box<dyn Read + 'a>))
 }
 
-/// Whether the public Go proxy may learn the modules of all these requests.
+/// Which modules of these requests the public Go proxy may learn. None for no.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-type AskGo<'a> = Box<dyn FnMut(&[GoProxyRequest]) -> Result<bool, BuildError> + 'a>;
+type AskGo<'a> =
+    Box<dyn FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError> + 'a>;
 
 enum Upstream<'a> {
     Get(Transport<'a>),
@@ -103,6 +104,7 @@ impl<'a> Upstream<'a> {
                 headers: &[],
                 body: None,
                 final_url: None,
+                link: None,
                 hosts,
             }),
         }
@@ -186,7 +188,7 @@ impl<'a> Fetcher<'a> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn asking_for_go_modules(
         mut self,
-        ask: impl FnMut(&[GoProxyRequest]) -> Result<bool, BuildError> + 'a,
+        ask: impl FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError> + 'a,
     ) -> Self {
         self.ask_go = Some(Box::new(ask));
         self
@@ -198,8 +200,8 @@ impl<'a> Fetcher<'a> {
     }
 
     /// Ask the host about `requests`, all in one question. Those that the
-    /// caller's own list covers need none. Without a yes this fails, and then
-    /// nothing is approved.
+    /// caller's own list covers need none. Without a list that has every module
+    /// that is required, this fails, and then nothing is approved.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn ask_for_go_modules(
         &mut self,
@@ -214,17 +216,18 @@ impl<'a> Fetcher<'a> {
         };
         let allowed = match &mut self.ask_go {
             Some(ask) => ask(&requests)?,
-            None => false,
+            None => None,
         };
-        if !allowed {
+        let allowed = allowed.filter(|list| requests.iter().all(|r| list.has_required(r)));
+        let Some(allowed) = allowed else {
             let drv = first.drv();
             return Err(unapproved(drv.strip_prefix(STORE).unwrap_or(drv)));
-        }
+        };
         let policy = self
             .allowed_go
             .get_or_insert_with(|| self.public_go_proxy.cloned().unwrap_or_default());
         for request in &requests {
-            policy.approve(request);
+            policy.approve(request, &allowed);
         }
         Ok(())
     }
@@ -933,17 +936,17 @@ impl Fixed {
     /// fetch says why, and it has no approval.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn go_request(&self, pool: &Pool) -> Option<GoProxyRequest> {
-        let (go_sum, modules) = match &self.recipe.as_ref().ok()?.kind {
-            Kind::GoModule(module) => (None, BTreeSet::from([module.clone()])),
+        let (go_sum, modules, required) = match &self.recipe.as_ref().ok()?.kind {
+            Kind::GoModule(module) => (None, BTreeSet::from([module.clone()]), None),
             Kind::GoModules(modules) => {
                 let go_sum = go_modules::go_sum(modules, pool)?;
                 let listed = go_proxy::listed(&go_sum).ok()?;
-                (Some(go_sum), listed)
+                (Some(go_sum), listed, go_modules::required(modules, pool))
             }
             _ => return None,
         };
         let drv = format!("{STORE}{}", self.drv);
-        (!modules.is_empty()).then(|| GoProxyRequest::new(drv, go_sum, modules))
+        (!modules.is_empty()).then(|| GoProxyRequest::new(drv, go_sum, modules, required))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

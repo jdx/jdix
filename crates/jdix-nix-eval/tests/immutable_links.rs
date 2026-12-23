@@ -277,7 +277,6 @@ fn a_repeated_url_keeps_the_strict_shapes() {
         BRANCH.replace(".org", ".org:8443"),
         BRANCH.replace("/demo", "/.."),
         BRANCH.replace("demo", "de%6Do"),
-        format!("{BRANCH}?x=1"),
         format!("{BRANCH}?dir=sub"),
         github.replace("https", "http"),
         github.replace("demo", ".."),
@@ -376,4 +375,177 @@ fn an_immutable_link_supplies_the_locked_metadata() {
         evaluate(json!({"type":"tarball","url":LINK,"narHash":hash})),
         json!({"version":"1\n","source":{"narHash":hash}})
     );
+}
+
+// Nix 2.36.0 records the pins and the directory of a declared URL as attributes.
+// Each of them has to be the locked one.
+#[test]
+fn declared_attributes_repeat_the_lock() {
+    let encoded = HASH
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D");
+    let other = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let commit = format!("https://github.com/demo/lib/archive/{REV}.tar.gz");
+    let try_lock = |declared: &str, original: &Value, locked: &Value| {
+        let flake = format!(
+            r#"{{ inputs.lib = {{ {declared} flake = false; }}; outputs = {{ self, lib }}: {{}}; }}"#
+        );
+        reconcile(&flake, &lock(original.clone(), locked.clone())).map(drop)
+    };
+    for (kind, url) in [
+        ("tarball", BRANCH),
+        ("tarball", &*commit),
+        ("tarball", "https://github.com/demo/lib/archive/v1.tar.gz"),
+        ("file", "https://forge.example.org/data.json"),
+        (
+            "file",
+            "https://raw.githubusercontent.com/demo/lib/main/data.json",
+        ),
+    ] {
+        let mut options = vec![
+            ("narHash", encoded.clone(), json!(HASH), json!(other)),
+            ("lastModified", "7".into(), json!(7), json!(8)),
+        ];
+        if !url.starts_with("https://github.com/") {
+            options.push(("rev", REV.into(), json!(REV), json!("1".repeat(40))));
+            options.push(("revCount", "9".into(), json!(9), json!(8)));
+        }
+        if kind == "tarball" {
+            options.push(("dir", "sub".into(), json!("sub"), json!("other")));
+        }
+        for (key, text, value, wrong) in options {
+            let mut original = json!({"type":kind,"url":url});
+            let mut locked = json!({"type":kind,"url":url,"narHash":HASH});
+            let plain = (original.clone(), locked.clone());
+            original[key] = value.clone();
+            locked[key] = value.clone();
+            let declared = format!(r#"url = "{url}?{key}={text}";"#);
+            try_lock(&declared, &original, &locked)
+                .unwrap_or_else(|err| panic!("{declared}: {err}"));
+            let typed = format!(r#"type = "{kind}"; url = "{url}"; {key} = {value};"#);
+            try_lock(&typed, &original, &locked).unwrap_or_else(|err| panic!("{typed}: {err}"));
+            for (original, locked) in [
+                // The lock lacks the attribute, or has another one.
+                (&plain.0, &plain.1),
+                (&plain.0, &locked),
+                (
+                    &{
+                        let mut o = original.clone();
+                        o[key] = wrong.clone();
+                        o
+                    },
+                    &locked,
+                ),
+                (&original, &{
+                    let mut l = locked.clone();
+                    l[key] = wrong.clone();
+                    l
+                }),
+            ] {
+                for declared in [&declared, &typed] {
+                    assert!(
+                        try_lock(declared, original, locked).is_err(),
+                        "{declared} {original} {locked}"
+                    );
+                }
+            }
+            // Nix reads the first one of two. Of two different pins, neither may be
+            // dropped.
+            let bad = wrong.to_string().replace('"', "");
+            for (query, fine) in [
+                (format!("{key}={text}&{key}={text}"), true),
+                (
+                    format!(
+                        "{key}={text}&%{:02x}{}={text}",
+                        key.as_bytes()[0],
+                        &key[1..]
+                    ),
+                    true,
+                ),
+                (
+                    format!("{key}={text}&{key}={bad}"),
+                    !matches!(key, "narHash" | "rev"),
+                ),
+                (format!("{key}={bad}&{key}={text}"), false),
+            ] {
+                let declared = format!(r#"url = "{url}?{query}";"#);
+                let result = try_lock(&declared, &original, &locked);
+                assert_eq!(result.is_ok(), fine, "{declared}");
+            }
+            // The declaration lacks it or has another one.
+            for declared in [
+                format!(r#"url = "{url}";"#),
+                format!(r#"type = "{kind}"; url = "{url}";"#),
+                format!(r#"url = "{url}?{key}={bad}";"#),
+                format!(r#"type = "{kind}"; url = "{url}"; {key} = {wrong};"#),
+            ] {
+                assert!(
+                    try_lock(&declared, &original, &locked).is_err(),
+                    "{declared}"
+                );
+            }
+        }
+        // Only a hash has several spellings.
+        if kind == "tarball" {
+            let (a, b) = (
+                format!("sha256-{}A", "A".repeat(42)),
+                format!("sha256-{}B", "A".repeat(42)),
+            );
+            let locked = json!({"type":kind,"url":url,"narHash":HASH,"dir":b});
+            let original = json!({"type":kind,"url":url,"dir":b});
+            let declared = |named: &str| format!(r#"url = "{url}?dir={named}"; dir = "{b}";"#);
+            try_lock(&declared(&b), &original, &locked).unwrap();
+            assert!(try_lock(&declared(&a), &original, &locked).is_err());
+        }
+        // An older jdix recorded a hash in a typed URL as an attribute.
+        let typed = format!(r#"type = "{kind}"; url = "{url}?narHash={encoded}";"#);
+        let original = json!({"type":kind,"url":url,"narHash":HASH});
+        let locked = json!({"type":kind,"url":url,"narHash":HASH});
+        try_lock(&typed, &original, &locked).unwrap();
+        assert!(try_lock(&typed, &json!({"type":kind,"url":url}), &locked).is_err());
+        let changed = json!({"type":kind,"url":url,"narHash":other});
+        assert!(try_lock(&typed, &changed, &changed).is_err());
+        // Two hashes, or two revisions, of one input have to agree.
+        for (more, fine) in [(HASH, true), (other, false)] {
+            for input in [
+                format!(r#"{typed} narHash = "{more}";"#),
+                format!(r#"url = "{url}?narHash={encoded}"; narHash = "{more}";"#),
+            ] {
+                let mut pins = [original.clone(), locked.clone()];
+                pins[0]["narHash"] = json!(more);
+                pins[1]["narHash"] = json!(more);
+                let result = try_lock(&input, &pins[0], &pins[1]);
+                assert_eq!(result.is_ok(), fine, "{input}");
+            }
+        }
+    }
+    // A URL beside a type stays whole, and its hash is the locked one.
+    for (hash, fine) in [(&*encoded, true), (&other.replace('=', "%3D"), false)] {
+        for (kind, base) in [
+            ("tarball", BRANCH),
+            ("file", "https://forge.example.org/data"),
+        ] {
+            let url = format!("{base}?narHash={hash}");
+            let locked = json!({"type":kind,"url":url,"narHash":HASH});
+            let declared = format!(r#"type = "{kind}"; url = "{url}";"#);
+            let result = try_lock(&declared, &json!({"type":kind,"url":url}), &locked);
+            assert_eq!(result.is_ok(), fine, "{declared}");
+        }
+    }
+    // A link has no parameters of its own.
+    assert!(check(BRANCH, BRANCH, locked(&format!("{LINK}?x=1"))).is_err());
+    // A parameter for the server is part of the URL.
+    let url = format!("{BRANCH}?x=1");
+    check(
+        &url,
+        &url,
+        json!({"type":"tarball","url":url,"narHash":HASH}),
+    )
+    .unwrap();
+    for url in ["?x=1&x=1", "?x=1&", "?token=1", "?x=%20"] {
+        let url = format!("{BRANCH}{url}");
+        let pin = json!({"type":"tarball","url":url,"narHash":HASH});
+        assert!(check(&url, &url, pin).is_err(), "{url}");
+    }
 }
