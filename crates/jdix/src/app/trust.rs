@@ -414,11 +414,16 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         return Err(Error::msg("--untrust cannot be combined with other flags"));
     }
     // jdix 1.3 and earlier recorded some grants of a `path:` flake under its
-    // own directory instead of the root (see [granted_below]).
-    let below: Vec<&Path> = start.ancestors().take_while(|dir| *dir != root).collect();
+    // own directory instead of the root (see [granted_below]). Only the
+    // flake `path` selects: one above it has its own grants.
+    let below = start
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .find(|dir| dir.join("flake.nix").is_file())
+        .or((start != root).then_some(start.as_path()));
     if cmd.untrust {
         let mut removed = store.untrust(&root).map_err(fail)?;
-        for dir in &below {
+        if let Some(dir) = below {
             removed |= store.untrust(dir).map_err(fail)?;
         }
         if removed {
@@ -434,7 +439,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     for arg in &cmd.revoke {
         let revoke = Revoke::parse(arg).map_err(fail)?;
         let mut removed = store.revoke(&root, &revoke).map_err(fail)?;
-        for dir in &below {
+        if let Some(dir) = below {
             removed += store.revoke(dir, &revoke).map_err(fail)?;
         }
         if let Revoke::Hook {
@@ -486,10 +491,10 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     if show {
         list(&store, &root)?;
-        for dir in &below {
-            if store.show(dir).map_err(fail)?.is_some() {
-                list(&store, dir)?;
-            }
+        if let Some(dir) = below
+            && store.show(dir).map_err(fail)?.is_some()
+        {
+            list(&store, dir)?;
         }
     }
     if let Some(kind) = kind {

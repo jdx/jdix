@@ -3186,6 +3186,22 @@ fn hook_grants_recorded_under_a_nested_path_flake_still_work() {
     store.allow(&fx.flake, other, "test").unwrap();
     assert_eq!(env_hook(&fx).status.code(), Some(1));
 
+    // A flake below this one has its own grants.
+    store.allow(&fx.flake, old.clone(), "test").unwrap();
+    let inner = fx.flake.join("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::write(inner.join("flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    let kept = store.show(&fx.flake).unwrap();
+    for args in [&["--revoke", "hook"][..], &["--show"], &["--untrust"]] {
+        let mut trust = fx.jdix();
+        trust.current_dir(&inner).arg("trust").args(args);
+        let out = trust.output().unwrap();
+        assert_success(&out);
+        assert!(!stdout(&out).contains(&old.to_string()), "{args:?}");
+        assert_eq!(store.show(&fx.flake).unwrap(), kept, "{args:?}");
+    }
+    fs::remove_dir_all(&inner).unwrap();
+
     // Revoking finds it, by either name.
     let new = format!("hook:flake#devShells.{}.default", system());
     for (revoke, path) in [("hook", "."), (&new, base.as_str())] {
