@@ -253,6 +253,48 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
     )))
 }
 
+/// Leave out of `captured` the code-bearing variables that the project has
+/// no `env:<VAR>` grant for. Returns one warning for each, with the command
+/// that allows it.
+pub fn data_only(captured: &mut Captured) -> Result<Vec<String>> {
+    if captured.code_bearing().is_empty() {
+        return Ok(Vec::new());
+    }
+    data_only_in(&store()?, captured)
+}
+
+fn data_only_in(store: &TrustStore, captured: &mut Captured) -> Result<Vec<String>> {
+    // A remote flake has no project to hold grants.
+    let root = captured.origin.as_ref().map(|origin| origin.root.clone());
+    let grants = root
+        .as_deref()
+        .map(|root| store.load(root).map_err(fail))
+        .transpose()?;
+    let accepted = grants
+        .as_ref()
+        .map(ProjectGrants::env_names)
+        .unwrap_or_default();
+    let trusted = grants.as_ref().is_some_and(|g| g.project().is_some());
+    Ok(captured
+        .data_only(&accepted)
+        .iter()
+        .map(|name| {
+            let what = format!(
+                "left out {} from the dev shell: it can make other programs run code",
+                visible(name)
+            );
+            match (&root, Grant::env(name)) {
+                (Some(root), Ok(grant)) => format!(
+                    "{what}; allow it with: {}",
+                    allow_command(root, &grant, trusted)
+                ),
+                (None, _) => format!("{what}, and this flake has no local project to allow it for"),
+                (_, Err(_)) => what,
+            }
+        })
+        .collect())
+}
+
 /// The kind `--show` names, and the project path. A word after `--show`
 /// that is not a kind is the path, so `--show <path>` still lists grants.
 fn show_args(
@@ -642,6 +684,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("\n  jdix trust --allow 'hook:"), "{err}");
+    }
+
+    #[test]
+    fn a_remote_flake_has_no_grants_for_variables() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = TrustStore::new(root.join("trust")).unwrap();
+        let mut shell = captured(&root, "");
+        shell.origin = None;
+        shell.env["variables"]["LD_PRELOAD"] =
+            serde_json::json!({ "type": "exported", "value": "/x.so" });
+        assert_eq!(
+            data_only_in(&store, &mut shell).unwrap(),
+            [
+                "left out LD_PRELOAD from the dev shell: it can make other programs run code, and this flake has no local project to allow it for"
+            ]
+        );
+        assert!(shell.code_bearing().is_empty());
+        // Nothing to leave out needs no trust store.
+        assert!(data_only(&mut shell).unwrap().is_empty());
     }
 
     #[test]

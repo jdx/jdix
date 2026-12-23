@@ -154,9 +154,9 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | Verb | Does | Shim equivalent |
 |---|---|---|
 | `jdix dev [ref] [-- cmd...]`, alias `develop` | Interactive dev shell on the live checkout with `$SHELL`, or `--bash` for stdenv's phase functions. Runs the `shellHook` once a `hook` grant covers it. With `-- cmd`, runs the command in that environment. | `develop` |
-| `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`. | `shell -c`, `develop -c` |
+| `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`, and without an approved hook leaves out code-bearing variables that have no `env:<VAR>` grant. | `shell -c`, `develop -c` |
 | `jdix run [ref] [-- args...]` | Runs a flake app, or a package's `mainProgram`. | `run` |
-| `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`. | `print-dev-env` |
+| `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`, and leaves out code-bearing variables as `jdix x` does, in every format. | `print-dev-env` |
 | `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). | `build --print-out-paths --no-link` |
 | `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
 | `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |

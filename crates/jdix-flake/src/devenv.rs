@@ -48,6 +48,27 @@ const SANDBOX_ONLY: &[&str] = &[
     "SSL_CERT_FILE",
 ];
 
+/// Values the sandbox and Bash give code-bearing names in every capture.
+/// They name no code, so a data-only shell keeps them.
+const INERT: &[(&str, &str)] = &[
+    ("HOME", "/build"),
+    ("HOME", "/homeless-shelter"),
+    ("PS4", "+ "),
+];
+
+/// Whether a captured variable makes a shell or another program run code
+/// its value chooses (see [jdix_core::is_code_bearing]). One that is not
+/// exported still counts: it can set a prompt, and it replaces the value of
+/// a variable the caller already exports. There only the exact uppercase
+/// name does anything, so stdenv's own `env` array is not `ENV`.
+fn code_bearing(name: &str, var: &Value) -> bool {
+    jdix_core::is_code_bearing(name)
+        && (var["type"] == "exported" || !name.bytes().any(|b| b.is_ascii_lowercase()))
+        && !INERT
+            .iter()
+            .any(|(inert, value)| *inert == name && var["value"] == *value)
+}
+
 /// A captured environment and where its inputs live.
 #[derive(Serialize, Deserialize)]
 pub struct Captured {
@@ -83,6 +104,39 @@ impl Captured {
         root.join(&self.prefix)
     }
 
+    /// Names of the variables that carry code, sorted (see
+    /// [jdix_core::is_code_bearing]).
+    pub fn code_bearing(&self) -> Vec<&str> {
+        let Some(vars) = self.env["variables"].as_object() else {
+            return Vec::new();
+        };
+        vars.iter()
+            .filter(|(name, var)| code_bearing(name, var))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Remove the variables that carry code, except those in `accepted`,
+    /// and return the names removed. A caller that applies or prints the
+    /// shell without running its approved hook does this first, whatever
+    /// form it uses. `accepted` holds the user's `env:<VAR>` grants, never
+    /// names a project chose.
+    pub fn data_only(&mut self, accepted: &[&str]) -> Vec<String> {
+        let policy = jdix_core::EnvPolicy::DenylistExcept(accepted);
+        let removed: Vec<String> = self
+            .code_bearing()
+            .into_iter()
+            .filter(|name| !policy.allows(name))
+            .map(str::to_owned)
+            .collect();
+        if let Some(vars) = self.env["variables"].as_object_mut() {
+            for name in &removed {
+                vars.remove(name);
+            }
+        }
+        removed
+    }
+
     /// The `--json` document. Keys are sorted, as upstream prints them.
     pub fn json(&self) -> String {
         self.env.to_string()
@@ -96,7 +150,9 @@ impl Captured {
 
     /// The Bash script, running the shell hook only when `hook` is set.
     /// Without the hook, nothing in it runs package code: its commands run
-    /// before the captured `PATH` and functions are in place.
+    /// before the captured `PATH` and functions are in place. It still sets
+    /// every captured variable: call [Self::data_only] first to leave out
+    /// those that carry code.
     pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
         let mut out = String::from(
             "unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n",
@@ -147,6 +203,15 @@ impl Captured {
         if let Some(functions) = self.env["bashFunctions"].as_object()
             && !functions.is_empty()
         {
+            // A redefined function stays exported, which would hand the
+            // captured one to every Bash started from here.
+            if !hook {
+                out += "builtin unset -f --";
+                for name in functions.keys() {
+                    out += &format!(" {}", quote(name));
+                }
+                out += "\n";
+            }
             // Setup may have parsed its functions with `extglob`, which
             // only adds syntax. Parse them all as one group with it on.
             // The group puts the caller's setting back before it defines
@@ -994,6 +1059,61 @@ greet ()
 eval \"${shellHook:-}\"
 ";
         assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn data_only_leaves_out_what_carries_code() {
+        let mut shell = captured();
+        assert!(shell.code_bearing().is_empty(), "HOME is the sandbox's");
+        assert!(shell.data_only(&[]).is_empty());
+        shell.env["variables"]["HOME"]["value"] = json!("/build");
+        assert!(shell.code_bearing().is_empty(), "so is its build directory");
+
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        for (name, kind, value) in [
+            ("BASH_ENV", "exported", json!("/x/rc")),
+            ("PYTHONPATH", "exported", json!("/x/python")),
+            // Assigned, these still reach a prompt or an exported name.
+            ("PS1", "var", json!("$(x)")),
+            ("PROMPT_COMMAND", "array", json!(["x"])),
+            // zsh reads lowercase `prompt`, and Bash's own default is inert.
+            ("prompt", "exported", json!("$(x)")),
+            ("PS4", "var", json!("+ ")),
+            // stdenv's structured attributes, not `ENV`.
+            ("env", "associative", json!({ "A": "b" })),
+            ("HOME", "exported", json!("/x/home")),
+        ] {
+            vars.insert(name.into(), json!({ "type": kind, "value": value }));
+        }
+        let names = [
+            "BASH_ENV",
+            "HOME",
+            "PROMPT_COMMAND",
+            "PS1",
+            "PYTHONPATH",
+            "prompt",
+        ];
+        assert_eq!(shell.code_bearing(), names);
+        let removed = shell.data_only(&["pythonpath"]);
+        assert_eq!(
+            removed,
+            ["BASH_ENV", "HOME", "PROMPT_COMMAND", "PS1", "prompt"]
+        );
+        assert_eq!(shell.code_bearing(), ["PYTHONPATH"]);
+        for text in [
+            shell.json(),
+            shell.script_with(Path::new("/work"), false),
+            format!("{:?}", shell.exported(Path::new("/work"))),
+        ] {
+            assert!(
+                text.contains("PYTHONPATH") && text.contains("FOO"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("BASH_ENV") && !text.contains("$(x)"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

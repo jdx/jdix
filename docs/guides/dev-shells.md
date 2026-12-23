@@ -36,7 +36,7 @@ jdix env --fish
 jdix env --json
 ```
 
-`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`.
+`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and leaves out [code-bearing variables](#how-shellhook-and-code-bearing-env-vars-work) in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`.
 
 ## How `shellHook` and code-bearing env vars work
 
@@ -45,7 +45,7 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
 1. **Sandboxed capture:** `stdenv` setup runs once inside a sandbox with no network, no credentials, and no access to your home directory. The resulting environment is recorded as plain, verifiable data.
 2. **Scoped `hook` grant:** `jdix dev` prompts once to approve `shellHook` (with `[v]iew` to inspect it) and pins the grant to the hook's SHA-256. It never re-prompts online or offline unless the hook text changes. Pass `--no-hook` to skip it.
 3. **Code-bearing variable filtering:** On data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`), code-bearing variables are dropped by default so entering a directory never runs untrusted code:
-   - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): can be approved per-project with `jdix trust --allow env:PYTHONPATH` (or interactively when prompted).
+   - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): can be approved per-project with `jdix trust --allow env:PYTHONPATH`.
    - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`): stay strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
    - Whenever a variable is dropped on a data-only path, `jdix` prints one actionable line on stderr with the exact `trust --allow env:<VAR>` command.
 
