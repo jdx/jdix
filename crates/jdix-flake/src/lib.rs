@@ -10,11 +10,13 @@
 //! `nixConfig`. Calls are blocking.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+pub mod batch;
 pub mod cache;
 pub mod devenv;
 pub mod flakeref;
 pub mod fs;
 pub use jdix_http as http;
+mod memory;
 pub mod metadata;
 pub mod nix_config;
 pub mod realise;

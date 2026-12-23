@@ -1,0 +1,410 @@
+//! Evaluate several packages at once, one evaluator per worker thread, and
+//! hand the results over in order.
+//!
+//! The caller sees what it would see if it opened, evaluated and finished
+//! one package after another: warnings, trust questions, the session's cache
+//! settings and results all come in the order of the packages, on the
+//! caller's thread. Only the evaluations overlap. They share a flake's
+//! verified sources, which are read-only, and never an evaluator's heap.
+use crate::flakeref::FlakeRef;
+use crate::nix_config::{self, Applied};
+use crate::realise::{Send, Session, evaluate};
+use crate::source::Flake;
+use crate::{Reporter, Result, memory};
+use jdix_core::progress;
+use jdix_nix_build::{
+    FetchedArchive, FetchedSources, Installable, LockedFetch, LockedFetcher, LockedFetches,
+    ResolvedInstallable,
+};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread;
+
+/// What one evaluation is assumed to need when another could start. A small
+/// NixOS system peaks at 1.2 GiB, and larger ones pass 2 GiB.
+const EVALUATION_MEMORY: u64 = 2 << 30;
+
+/// The most distinct flakes to hold open at once. Each keeps its sources.
+const MAX_FLAKES: usize = 8;
+
+/// A package to evaluate.
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub flake: FlakeRef,
+    pub attr: String,
+}
+
+/// An evaluated package and what it takes to realise it.
+pub struct Evaluated<'a> {
+    pub flake: &'a Flake,
+    pub inputs: &'a FetchedSources,
+    pub fetches: &'a LockedFetches<'a, Send>,
+    pub resolved: ResolvedInstallable,
+}
+
+impl Session {
+    /// Evaluate `packages` concurrently and call `finish` with each index and
+    /// result in order, on this thread. While it runs, this session has that
+    /// package's flake applied, as after [Session::open]. `None` marks a place
+    /// in the order that has nothing to evaluate, and `finish` gets `None`.
+    ///
+    /// An error from `finish` stops: nothing after it is reported and no
+    /// further evaluation starts, but this returns only when those already
+    /// running have ended. To go on after a failed evaluation, return `Ok`.
+    pub fn evaluate_packages<E>(
+        &self,
+        packages: &[Option<Package>],
+        mut finish: impl FnMut(usize, Option<Result<Evaluated<'_>>>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut next = 0;
+        while let Some(package) = packages.get(next) {
+            if package.is_none() {
+                finish(next, None)?;
+                next += 1;
+                continue;
+            }
+            let run = packages[next..].iter().map_while(Option::as_ref);
+            next += self.batch(next, run, &mut finish)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluate as many of `packages` as can be opened ahead of their turn,
+    /// at least one, and return how many that was.
+    fn batch<'p, E>(
+        &self,
+        base: usize,
+        packages: impl Iterator<Item = &'p Package>,
+        finish: &mut impl FnMut(usize, Option<Result<Evaluated<'_>>>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<usize, E> {
+        let mut opened: Vec<(&FlakeRef, Opened)> = Vec::new();
+        let mut slots: Vec<(usize, &str)> = Vec::new();
+        for package in packages {
+            let known = opened
+                .iter()
+                .position(|(flake, _)| **flake == package.flake);
+            let index = match known {
+                Some(index) => index,
+                None => {
+                    let new = if opened.is_empty() {
+                        match self.open_now(&package.flake) {
+                            Ok(new) => new,
+                            Err(err) => {
+                                finish(base, Some(Err(err)))?;
+                                return Ok(1);
+                            }
+                        }
+                    } else if opened.len() == MAX_FLAKES {
+                        break;
+                    } else if let Some(new) = self.open_ahead(&package.flake) {
+                        new
+                    } else {
+                        break;
+                    };
+                    opened.push((&package.flake, new));
+                    opened.len() - 1
+                }
+            };
+            slots.push((index, &package.attr));
+        }
+
+        let system = self.system();
+        let environment = self.environment.as_ref();
+        let downloads = Downloads::default();
+        let mut jobs = VecDeque::new();
+        let mut waiting = Vec::new();
+        for (index, attr) in &slots {
+            let fetches = Arc::new(self.fetches());
+            let (send, receive) = mpsc::channel();
+            jobs.push_back((&opened[*index].1, *attr, fetches.clone(), send));
+            waiting.push((&opened[*index].1, fetches, receive));
+        }
+        let count = jobs.len();
+        let queue = Queue::new(jobs, |running| {
+            memory::available().is_some_and(|bytes| fits(bytes, running))
+        });
+        let work = || {
+            while let Some((opened, attr, fetches, send)) = queue.next() {
+                // Reported on its turn, like any other result.
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    evaluate(
+                        &opened.flake,
+                        &opened.inputs,
+                        &system,
+                        Installable::Package(attr),
+                        &Shared {
+                            fetches: fetches.as_ref(),
+                            downloads: &downloads,
+                        },
+                        environment,
+                    )
+                }));
+                let _ = send.send(result);
+                drop(fetches);
+                queue.done();
+            }
+        };
+        let progress = progress::context();
+        thread::scope(|scope| {
+            // However this ends, no further evaluation starts.
+            let _stop = Stop(&queue);
+            let threads = match count {
+                1 => 0,
+                _ => thread::available_parallelism().map_or(1, usize::from),
+            };
+            let started = (0..threads.min(count))
+                .map_while(|_| {
+                    thread::Builder::new()
+                        .spawn_scoped(scope, || progress::enter(progress.as_ref(), work))
+                        .ok()
+                })
+                .count();
+            if started == 0 {
+                work();
+            }
+            for (offset, (opened, fetches, receive)) in waiting.into_iter().enumerate() {
+                let ready = if offset == 0 {
+                    // Opening the other flakes may have changed it.
+                    self.apply(opened.applied.clone())
+                } else {
+                    self.reopen(opened)
+                };
+                let result = ready.and_then(|()| {
+                    match receive.recv().expect("a worker answers every job") {
+                        Ok(resolved) => {
+                            resolved.map_err(|err| self.flake_error(&opened.flake, err))
+                        }
+                        Err(panic) => resume_unwind(panic),
+                    }
+                });
+                let evaluated = result.map(|resolved| Evaluated {
+                    flake: &opened.flake,
+                    inputs: &opened.inputs,
+                    fetches: &fetches,
+                    resolved,
+                });
+                finish(base + offset, Some(evaluated))?;
+            }
+            Ok(count)
+        })
+    }
+
+    /// [Session::open], keeping what a later package of the same flake
+    /// repeats.
+    fn open_now(&self, flake: &FlakeRef) -> Result<Opened> {
+        let read = Recorder::live(&*self.report);
+        let mut flake = self.read(&read, flake)?;
+        let settings = nix_config::read(&flake);
+        let applied = self.trust.decide(&flake, &settings)?;
+        self.apply(applied.clone())?;
+        let fetched = Recorder::live(&*self.report);
+        let inputs = self.inputs(&fetched, &mut flake)?;
+        Ok(Opened {
+            flake,
+            inputs,
+            settings,
+            applied,
+            read: read.messages(),
+            fetched: fetched.messages(),
+        })
+    }
+
+    /// Open a flake before its turn, saying nothing yet. `None` leaves it for
+    /// its turn: its `nixConfig` needs a trust decision, which may ask and
+    /// which chooses its caches, or it does not open.
+    fn open_ahead(&self, flake: &FlakeRef) -> Option<Opened> {
+        let read = Recorder::default();
+        let mut flake = self.read(&read, flake).ok()?;
+        let settings = nix_config::read(&flake);
+        if !settings.is_empty() {
+            return None;
+        }
+        let applied = Applied::default();
+        self.apply(applied.clone()).ok()?;
+        let fetched = Recorder::default();
+        let inputs = self.inputs(&fetched, &mut flake).ok()?;
+        Some(Opened {
+            flake,
+            inputs,
+            settings,
+            applied,
+            read: read.messages(),
+            fetched: fetched.messages(),
+        })
+    }
+
+    /// Say and decide what opening this flake again would.
+    fn reopen(&self, opened: &Opened) -> Result<()> {
+        replay(&opened.read, &*self.report);
+        self.apply(self.trust.decide(&opened.flake, &opened.settings)?)?;
+        replay(&opened.fetched, &*self.report);
+        Ok(())
+    }
+}
+
+/// An open flake, and what it said before and after the trust decision.
+struct Opened {
+    flake: Flake,
+    inputs: FetchedSources,
+    settings: BTreeMap<String, String>,
+    applied: Applied,
+    read: Vec<Message>,
+    fetched: Vec<Message>,
+}
+
+enum Message {
+    Warn(String),
+    Progress(String),
+    Debug(String),
+}
+
+/// Keeps every message, and passes it on when live.
+#[derive(Default)]
+struct Recorder<'a> {
+    messages: RefCell<Vec<Message>>,
+    live: Option<&'a dyn Reporter>,
+}
+
+impl<'a> Recorder<'a> {
+    fn live(report: &'a dyn Reporter) -> Self {
+        Self {
+            messages: RefCell::default(),
+            live: Some(report),
+        }
+    }
+
+    fn messages(self) -> Vec<Message> {
+        self.messages.into_inner()
+    }
+
+    fn add(&self, message: Message) {
+        if let Some(report) = self.live {
+            replay(std::slice::from_ref(&message), report);
+        }
+        self.messages.borrow_mut().push(message);
+    }
+}
+
+impl Reporter for Recorder<'_> {
+    fn warn(&self, message: &str) {
+        self.add(Message::Warn(message.to_owned()));
+    }
+
+    fn progress(&self, message: &str) {
+        self.add(Message::Progress(message.to_owned()));
+    }
+
+    fn debug(&self, message: &str) {
+        self.add(Message::Debug(message.to_owned()));
+    }
+}
+
+fn replay(messages: &[Message], report: &dyn Reporter) {
+    for message in messages {
+        match message {
+            Message::Warn(text) => report.warn(text),
+            Message::Progress(text) => report.progress(text),
+            Message::Debug(text) => report.debug(text),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Fetches under way in any evaluation. Each evaluation has its own fetch
+/// budget, as it would alone, but the same source is downloaded once: the
+/// others wait, then find it in the cache.
+type Downloads = Mutex<HashMap<LockedFetch, Arc<Mutex<()>>>>;
+
+struct Shared<'a> {
+    fetches: &'a dyn LockedFetcher,
+    downloads: &'a Downloads,
+}
+
+impl LockedFetcher for Shared<'_> {
+    fn fetch(&self, request: &LockedFetch) -> std::result::Result<FetchedArchive<'_>, String> {
+        let turn = lock(self.downloads)
+            .entry(request.clone())
+            .or_default()
+            .clone();
+        let _turn = lock(&turn);
+        self.fetches.fetch(request)
+    }
+}
+
+/// Whether another evaluation fits in `available` bytes next to `running`
+/// ones. Those may not have grown to their full size yet, so each still
+/// counts in full.
+fn fits(available: u64, running: usize) -> bool {
+    let evaluations = u64::try_from(running).unwrap_or(u64::MAX).saturating_add(1);
+    available >= evaluations.saturating_mul(EVALUATION_MEMORY)
+}
+
+/// Jobs handed out in order. One may always run; another starts next to it
+/// only when `admits` allows that many running jobs one more.
+struct Queue<J, A> {
+    state: Mutex<State<J>>,
+    changed: Condvar,
+    admits: A,
+}
+
+struct State<J> {
+    jobs: VecDeque<J>,
+    running: usize,
+}
+
+impl<J, A: Fn(usize) -> bool> Queue<J, A> {
+    fn new(jobs: VecDeque<J>, admits: A) -> Self {
+        Self {
+            state: Mutex::new(State { jobs, running: 0 }),
+            changed: Condvar::new(),
+            admits,
+        }
+    }
+
+    /// The next job, once it may start, or `None` when none is left. Call
+    /// [Self::done] when it ends.
+    fn next(&self) -> Option<J> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.jobs.is_empty() {
+                return None;
+            }
+            if state.running == 0 || (self.admits)(state.running) {
+                state.running += 1;
+                return state.jobs.pop_front();
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn done(&self) {
+        lock(&self.state).running -= 1;
+        self.changed.notify_all();
+    }
+
+    fn stop(&self) {
+        // Drop the jobs after the lock is released.
+        let jobs = std::mem::take(&mut lock(&self.state).jobs);
+        self.changed.notify_all();
+        drop(jobs);
+    }
+}
+
+struct Stop<'a, J, A: Fn(usize) -> bool>(&'a Queue<J, A>);
+
+impl<J, A: Fn(usize) -> bool> Drop for Stop<'_, J, A> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests;

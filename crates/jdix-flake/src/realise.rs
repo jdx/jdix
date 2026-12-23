@@ -11,8 +11,9 @@ use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::progress::Task;
 use jdix_http::Retry;
 use jdix_nix_build::{
-    AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
-    LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+    AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, Installable,
+    LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, Request,
+    ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
 };
 use jdix_relocate::Report;
 use jdix_store::Client;
@@ -37,7 +38,7 @@ const ID_LEN: usize = 2;
 pub struct Session {
     pub settings: Settings,
     pub report: Box<dyn Reporter>,
-    trust: Box<dyn TrustPolicy>,
+    pub(crate) trust: Box<dyn TrustPolicy>,
     pub http: Http,
     pub client: RefCell<Client>,
     pub substituters: RefCell<Vec<String>>,
@@ -54,6 +55,10 @@ pub struct Session {
     /// In-memory `--override-input <name> <ref>` overrides applied during
     /// `Session::open` without modifying `flake.lock` on disk.
     pub overrides: Vec<(String, String)>,
+    /// Resource limits for evaluating every flake this session opens. The
+    /// default is [ClosureProfile::Standard]. A NixOS system needs
+    /// [ClosureProfile::Nixpkgs], which can use over 2 GiB of memory.
+    pub profile: ClosureProfile,
 }
 
 impl Session {
@@ -85,6 +90,7 @@ impl Session {
             environment: None,
             no_build: false,
             overrides: Vec::new(),
+            profile: ClosureProfile::default(),
             settings,
             report,
             trust,
@@ -132,12 +138,28 @@ impl Session {
 
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        let mut send = self.sender();
-        let mut flake =
-            source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
-                send(request)
-            })?;
+        let mut flake = self.read(&*self.report, flake)?;
         self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
+        let inputs = self.inputs(&*self.report, &mut flake)?;
+        Ok((flake, inputs))
+    }
+
+    /// The part of [Self::open] before the trust decision: the flake's own
+    /// source. Changes nothing in this session.
+    pub(crate) fn read(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
+        let mut flake = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
+        flake.snapshot = flake.snapshot.with_closure_profile(self.profile);
+        Ok(flake)
+    }
+
+    /// The part of [Self::open] after the trust decision: apply the
+    /// overrides and fetch the locked inputs.
+    pub(crate) fn inputs(
+        &self,
+        report: &dyn Reporter,
+        flake: &mut Flake,
+    ) -> Result<FetchedSources> {
+        let mut send = self.sender();
         if !self.overrides.is_empty() {
             let flake_nix_path = if flake.flake_dir.is_empty() {
                 "flake.nix".to_owned()
@@ -155,7 +177,7 @@ impl Session {
             }
             let outcome = locker.resolve(|request| send(request))?;
             for warning in outcome.warnings() {
-                self.report.warn(warning);
+                report.warn(warning);
             }
             let overridden_inputs: Vec<String> = self
                 .overrides
@@ -169,16 +191,15 @@ impl Session {
         flake
             .snapshot
             .substitute_paths(&self.cache, &self.client.borrow(), |key| {
-                self.substitute(key)
+                self.substitute_reporting(report, key)
             })?;
-        let inputs = flake
+        Ok(flake
             .snapshot
-            .fetch_with(&self.cache, |request| send(request))?;
-        Ok((flake, inputs))
+            .fetch_with(&self.cache, |request| send(request))?)
     }
 
     /// Use the trusted cache settings of a flake for this command.
-    fn apply(&self, applied: nix_config::Applied) -> Result<()> {
+    pub(crate) fn apply(&self, applied: nix_config::Applied) -> Result<()> {
         let mut substituters = applied
             .substituters
             .clone()
@@ -215,12 +236,16 @@ impl Session {
     /// error. Offline, a network substituter has nothing, so only local
     /// caches can hit. Callers verify what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
+        self.substitute_reporting(&*self.report, key)
+    }
+
+    fn substitute_reporting(&self, report: &dyn Reporter, key: &str) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
         let result = substitute_from(&self.substituters.borrow(), &self.http, key, |msg| {
             debug.push(msg)
         });
         for msg in debug {
-            self.report.debug(&msg);
+            report.debug(&msg);
         }
         result
     }
@@ -254,18 +279,30 @@ impl Session {
         installable: Installable<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<ResolvedInstallable> {
-        let resolved = flake
-            .snapshot
-            .resolve_installable_with_env(
-                inputs,
-                &self.system(),
-                installable,
-                fetches,
-                self.environment.as_ref(),
-            )
-            .map_err(|err| self.flake_error(flake, err))?;
-        Ok(resolved)
+        evaluate(
+            flake,
+            inputs,
+            &self.system(),
+            installable,
+            fetches,
+            self.environment.as_ref(),
+        )
+        .map_err(|err| self.flake_error(flake, err))
     }
+}
+
+/// Evaluate an installable of an open flake. Any thread can.
+pub(crate) fn evaluate(
+    flake: &Flake,
+    inputs: &FetchedSources,
+    system: &str,
+    installable: Installable<'_>,
+    fetcher: &dyn LockedFetcher,
+    environment: Option<&BTreeMap<String, String>>,
+) -> std::result::Result<ResolvedInstallable, BuildError> {
+    flake
+        .snapshot
+        .resolve_installable_with_env(inputs, system, installable, fetcher, environment)
 }
 
 fn is_missing(err: &io::Error) -> bool {

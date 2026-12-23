@@ -1,10 +1,11 @@
 //! `jdix build`.
 use super::args::Build;
 use super::flakeref::Installable;
+use super::flakeref::Outputs;
 use super::realise::select_outputs;
 use super::realise::{self, Purpose, Realised, Session};
 use super::{Context, Error, Result, store};
-use jdix_nix_build::Installable as Select;
+use jdix_flake::batch::{Evaluated, Package};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,16 +29,17 @@ pub fn build(ctx: &Context, cmd: Build) -> Result<()> {
     }
     let mut built = Vec::new();
     let mut failures = Vec::new();
-    for text in &texts {
-        match build_one(&session, text) {
+    each(&session, &texts, |text, target| {
+        match target.and_then(|target| build_one(&session, target)) {
             Ok(b) => built.push(b),
             Err(err) if ctx.globals.keep_going => {
                 super::print_error(&err);
-                failures.push(text.clone());
+                failures.push(text.to_owned());
             }
             Err(err) => return Err(err),
         }
-    }
+        Ok(())
+    })?;
     if !cmd.no_link {
         let base = cmd
             .out_link
@@ -90,22 +92,60 @@ fn json(b: &Built) -> serde_json::Value {
     serde_json::json!({ "drvPath": b.drv_path, "outputs": outputs })
 }
 
-fn build_one(session: &Session, text: &str) -> Result<Built> {
-    let (flake, attr, outputs) = match session.installable(text)? {
-        Installable::Flake {
-            flake,
-            attr,
-            outputs,
-        } => (flake, attr, outputs),
-        Installable::StorePath(path) => return built_store_path(session, &path),
+/// What an installable names, evaluated.
+enum Target<'a> {
+    Package(Box<Evaluated<'a>>, Outputs),
+    StorePath(String),
+}
+
+/// Evaluate `texts` concurrently and call `finish` with each in order, until
+/// it fails.
+fn each(
+    session: &Session,
+    texts: &[String],
+    mut finish: impl FnMut(&str, Result<Target<'_>>) -> Result<()>,
+) -> Result<()> {
+    let parsed: Vec<_> = texts.iter().map(|text| session.installable(text)).collect();
+    let packages: Vec<_> = parsed
+        .iter()
+        .map(|installable| match installable {
+            Ok(Installable::Flake { flake, attr, .. }) => Some(Package {
+                flake: flake.clone(),
+                attr: attr.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut parsed = parsed.into_iter();
+    session.evaluate_packages(&packages, |i, evaluated| {
+        let installable = parsed.next().expect("one result per installable");
+        let target = match (installable, evaluated) {
+            (Ok(Installable::Flake { outputs, .. }), Some(evaluated)) => evaluated
+                .map(|evaluated| Target::Package(Box::new(evaluated), outputs))
+                .map_err(Error::from),
+            (Ok(Installable::StorePath(path)), _) => Ok(Target::StorePath(path)),
+            (Err(err), _) => Err(err.into()),
+            (Ok(Installable::Flake { .. }), None) => unreachable!("every package is evaluated"),
+        };
+        finish(&texts[i], target)
+    })
+}
+
+fn build_one(session: &Session, target: Target<'_>) -> Result<Built> {
+    let (package, outputs) = match target {
+        Target::Package(package, outputs) => (package, outputs),
+        Target::StorePath(path) => return built_store_path(session, &path),
     };
-    let (flake, inputs) = session.open(&flake)?;
-    let fetches = session.fetches();
-    let resolved = session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
+    let Evaluated {
+        flake,
+        inputs,
+        fetches,
+        resolved,
+    } = *package;
     let names = select_outputs(&resolved.closure, &outputs)?;
     let mut realised = Vec::new();
     for name in names {
-        let r = session.realise(&flake, &inputs, &resolved, Purpose::Build(&name), &fetches)?;
+        let r = session.realise(flake, inputs, &resolved, Purpose::Build(&name), fetches)?;
         realised.push((name, r));
     }
     Ok(Built {
@@ -130,23 +170,16 @@ fn built_store_path(session: &Session, path: &str) -> Result<Built> {
 fn dry_run(session: &Session, texts: &[String], as_json: bool) -> Result<()> {
     let mut entries = Vec::new();
     let mut to_build = Vec::new();
-    for text in texts {
-        let (flake, attr, outputs) = match session.installable(text)? {
-            Installable::Flake {
-                flake,
-                attr,
-                outputs,
-            } => (flake, attr, outputs),
+    each(session, texts, |_, target| {
+        let (package, outputs) = match target? {
+            Target::Package(package, outputs) => (package, outputs),
             // Nothing to build: report it as a build would, or fail as one.
-            Installable::StorePath(path) => {
+            Target::StorePath(path) => {
                 entries.push(json(&built_store_path(session, &path)?));
-                continue;
+                return Ok(());
             }
         };
-        let (flake, inputs) = session.open(&flake)?;
-        let fetches = session.fetches();
-        let resolved = session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
-        let closure = &resolved.closure;
+        let closure = &package.resolved.closure;
         let names = select_outputs(closure, &outputs)?;
         let mut map = BTreeMap::new();
         let mut cached = true;
@@ -168,7 +201,8 @@ fn dry_run(session: &Session, texts: &[String], as_json: bool) -> Result<()> {
             to_build.push(closure.drv_path.clone());
         }
         entries.push(serde_json::json!({ "drvPath": closure.drv_path, "outputs": map }));
-    }
+        Ok(())
+    })?;
     if !to_build.is_empty() {
         if to_build.len() == 1 {
             jdix_ui::progress::eprintln("this derivation will be built:");

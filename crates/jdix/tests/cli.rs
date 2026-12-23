@@ -937,6 +937,148 @@ fn dry_run_reports_what_would_be_built() {
 }
 
 #[test]
+fn several_installables_keep_their_order() {
+    let fx = Fixture::cached();
+    more_packages(&fx);
+    let build = |args: &[&str]| fx.shim().arg("build").args(args).output().unwrap();
+    let (hello, fail) = (build_path(&fx, ".#hello"), build_path(&fx, ".#fail"));
+
+    let out = build(&[
+        ".#fail",
+        ".#hello",
+        ".#fail",
+        "--no-link",
+        "--print-out-paths",
+    ]);
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}\n{}\n{}\n",
+            fail.display(),
+            hello.display(),
+            fail.display()
+        )
+    );
+
+    // Failures to evaluate, parse, open and look up, between two builds.
+    let missing = "/nix/store/00000000000000000000000000000000-absent";
+    let system = system();
+    let nope = |name: &str| {
+        format!(
+            "error: flake '{}' does not provide attribute 'packages.{system}.{name}', \
+             'legacyPackages.{system}.{name}' or '{name}'\n",
+            fx.flake_url()
+        )
+    };
+    let absent = format!(
+        "error: path '{missing}' is not valid in jdix's store; build it from its flake first\n"
+    );
+    let mixed = [
+        ".#hello",
+        ".#nope",
+        missing,
+        ".#gone",
+        ".#fail",
+        "--no-link",
+        "--print-out-paths",
+    ];
+    let out = build(&[&mixed[..], &["--keep-going"]].concat());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!("{}{absent}{}", nope("nope"), nope("gone"))
+    );
+    assert_eq!(
+        stdout(&out),
+        format!("{}\n{}\n", hello.display(), fail.display())
+    );
+    // Without it, only the first failure is reported.
+    assert_failure(&build(&mixed), 1, &nope("nope"));
+
+    // A dry run stops at the first failure and lists in order.
+    assert_failure(
+        &build(&[".#src", ".#gone", ".#nope", "--dry-run", "--keep-going"]),
+        1,
+        &nope("gone"),
+    );
+    let drv = |name: &str| fx.eval_raw(&format!(".#{name}.drvPath"));
+    let out = build(&[
+        ".#src",
+        ".#hello",
+        ".#multi",
+        ".#src",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "these 2 derivations will be built:\n  {}\n  {}\n",
+            drv("src"),
+            drv("multi")
+        )
+    );
+    let text = stdout(&out);
+    let at = |name: &str| text.find(&drv(name)).unwrap();
+    assert!(
+        at("src") < at("hello") && at("hello") < at("multi"),
+        "{text}"
+    );
+    assert!(text.rfind(&drv("src")).unwrap() > at("multi"), "{text}");
+}
+
+/// NixOS systems recurse past the evaluator's standard limits.
+#[test]
+fn every_command_evaluates_deep_recursion() {
+    const LIMIT: &str = "exceeds evaluator limits";
+    let fx = Fixture::new();
+    let path = fx.flake.join("flake.nix");
+    let deep = r#"(let f = n: if n == 0 then "" else f (n - 1) + ""; in f 1000)"#;
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "number = 42;",
+        &format!(
+            r#"number = 42;
+      nested = {deep};
+      packages.${{system}} = {{ inherit hello fail; default = hello;
+        deep = mk "deep${{{deep}}}" {{ }}; }};
+      devShells.${{system}}.default = mk "shell${{{deep}}}" {{ }};
+      endless = let f = n: 1 + f n; in f 0;"#
+        ),
+        1,
+    );
+    let start = text.find("      packages.${system} = {\n").unwrap();
+    let end = start + text[start..].find("};\n").unwrap() + 3;
+    fs::write(&path, format!("{}{}", &text[..start], &text[end..])).unwrap();
+
+    assert_eq!(fx.eval_raw(".#nested"), "");
+    let file = fx.base.join("deep.nix");
+    fs::write(&file, deep).unwrap();
+    for args in [
+        &["eval", "--raw", "--expr", deep][..],
+        &["eval", "--raw", "-f", file.to_str().unwrap()],
+        &["build", ".#deep", ".#hello", "--dry-run"],
+    ] {
+        assert_success(&fx.shim().args(args).output().unwrap());
+    }
+    // Nothing can build or substitute the shell here, but it evaluates.
+    let out = fx
+        .shim()
+        .args(["print-dev-env", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!stderr(&out).contains(LIMIT), "{}", stderr(&out));
+
+    // Recursion without an end still stops.
+    let out = fx.shim().args(["eval", ".#endless"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains(LIMIT), "{}", stderr(&out));
+}
+
+#[test]
 fn empty_key_and_substituter_lists() {
     let fx = Fixture::cached();
     let drv = fx.eval_raw(".#hello.drvPath");

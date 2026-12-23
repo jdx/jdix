@@ -1,0 +1,330 @@
+use super::*;
+use crate::nix_config::Applied;
+use crate::realise::host_system;
+use crate::{Error, Settings, TrustPolicy};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const LONG: Duration = Duration::from_secs(30);
+
+/// Take every job of `queue` on `threads` threads, running `run` for each.
+fn drain<J: std::marker::Send, A: Fn(usize) -> bool + Sync>(
+    queue: &Queue<J, A>,
+    threads: usize,
+    run: impl Fn(J) + Sync,
+) {
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(job) = queue.next() {
+                    run(job);
+                    queue.done();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn admitted_jobs_overlap() {
+    let queue = Queue::new(VecDeque::from([0, 1]), |_| true);
+    let (sends, receives): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+    let receives: Vec<_> = receives.into_iter().map(Mutex::new).collect();
+    // Each job ends only after the other started.
+    drain(&queue, 2, |job: usize| {
+        sends[1 - job].send(()).unwrap();
+        lock(&receives[job]).recv_timeout(LONG).unwrap();
+    });
+}
+
+#[test]
+fn jobs_that_do_not_fit_wait_but_one_always_runs() {
+    for limit in [0, 1, 3] {
+        let queue = Queue::new((0..12).collect(), |running| running < limit);
+        let (running, most, ran) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        drain(&queue, 6, |_| {
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(2));
+            ran.fetch_add(1, Ordering::SeqCst);
+            running.fetch_sub(1, Ordering::SeqCst);
+        });
+        assert_eq!(ran.into_inner(), 12);
+        assert!(most.into_inner() <= limit.max(1), "limit {limit}");
+    }
+}
+
+#[test]
+fn a_stopped_queue_starts_nothing_more() {
+    let queue = Queue::new(VecDeque::from([0, 1, 2]), |_| false);
+    assert_eq!(queue.next(), Some(0));
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| queue.next());
+        drop(Stop(&queue));
+        assert_eq!(waiting.join().unwrap(), None);
+    });
+}
+
+#[test]
+fn every_running_evaluation_counts_in_full() {
+    const GIB: u64 = 1 << 30;
+    assert!(!fits(4 * GIB - 1, 1));
+    assert!(fits(4 * GIB, 1));
+    assert!(!fits(4 * GIB, 2));
+    assert!(!fits(u64::MAX - 1, usize::MAX));
+}
+
+/// Appends everything said and decided to one log.
+#[derive(Clone, Default)]
+struct Log(std::rc::Rc<RefCell<Vec<String>>>);
+
+impl Log {
+    fn add(&self, line: String) {
+        self.0.borrow_mut().push(line);
+    }
+
+    fn take(&self) -> Vec<String> {
+        self.0.take()
+    }
+}
+
+impl Reporter for Log {
+    fn warn(&self, message: &str) {
+        let message = message.rsplit('/').next().unwrap().trim_end_matches('\'');
+        self.add(format!("warn {message}"));
+    }
+}
+
+impl TrustPolicy for Log {
+    fn decide(&self, flake: &Flake, settings: &BTreeMap<String, String>) -> Result<Applied> {
+        let name = flake.root.file_name().unwrap().to_string_lossy();
+        if !settings.is_empty() {
+            self.add(format!("decide {name}"));
+        }
+        let list = |name: &str| settings.get(name).map(|text| vec![text.clone()]);
+        Ok(Applied {
+            substituters: list("substituters"),
+            ..Applied::default()
+        })
+    }
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    base: PathBuf,
+    log: Log,
+    session: Session,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("root");
+        crate::fs::private_dir(&root).unwrap();
+        let log = Log::default();
+        let session = Session::new(
+            Settings {
+                root,
+                cache_dir: base.join("cache"),
+                substituters: vec!["file:///configured".into()],
+                trusted_public_keys: Vec::new(),
+                offline: true,
+                connect_timeout: 0,
+                system: None,
+                warn_dirty: true,
+                proxy: None,
+                home: None,
+                cores: None,
+                access_tokens: Vec::new(),
+                auto_gc: crate::store::AutoGcPolicy::default(),
+            },
+            Box::new(log.clone()),
+            Box::new(log.clone()),
+        )
+        .unwrap();
+        Self {
+            _dir: dir,
+            base,
+            log,
+            session,
+        }
+    }
+
+    /// A flake with packages `a` and `b`, and `bad`, which throws. In a Git
+    /// tree without commits when `dirty`.
+    fn flake(&self, name: &str, config: &str, dirty: bool) -> PathBuf {
+        let dir = self.base.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let system = host_system();
+        let text = format!(
+            r#"{{ {config} outputs = {{ self }}: {{ packages.{system} = let
+                mk = name: derivation {{ inherit name; system = "{system}"; builder = "/bin/sh"; }};
+            in {{ a = mk "{name}-a"; b = mk "{name}-b"; bad = throw "{name} is bad"; }}; }}; }}"#
+        );
+        std::fs::write(dir.join("flake.nix"), text).unwrap();
+        if dirty {
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            };
+            git(&["init", "-q"]);
+            git(&["add", "flake.nix"]);
+        }
+        dir
+    }
+
+    fn package(flake: &Path, attr: &str) -> Option<Package> {
+        Some(Package {
+            flake: crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap(),
+            attr: attr.into(),
+        })
+    }
+
+    /// Log each result, stopping at the first failure unless `keep_going`.
+    fn run(&self, packages: &[Option<Package>], keep_going: bool) -> Vec<String> {
+        let end = self.session.evaluate_packages(packages, |i, evaluated| {
+            let cache = self.session.substituters.borrow().join(" ");
+            match evaluated {
+                None => self.log.add(format!("{i} nothing")),
+                Some(Ok(evaluated)) => {
+                    let name = crate::realise::short_name(&evaluated.resolved.closure.drv_path);
+                    self.log.add(format!("{i} {name} {cache}"));
+                }
+                Some(Err(err)) => {
+                    let text = err.to_string();
+                    let bad = text.contains("is bad");
+                    self.log
+                        .add(format!("{i} {}", if bad { "bad" } else { "unopened" }));
+                    if !keep_going {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok::<(), Error>(())
+        });
+        if end.is_err() {
+            self.log.add("stopped".into());
+        }
+        self.log.take()
+    }
+}
+
+#[test]
+fn everything_comes_in_the_order_of_the_packages() {
+    let setup = Setup::new();
+    let one = setup.flake("one", "", true);
+    let two = setup.flake("two", "", true);
+    let asks = setup.flake(
+        "asks",
+        r#"nixConfig.substituters = "file:///asked";"#,
+        false,
+    );
+    let packages = [
+        Setup::package(&one, "a"),
+        Setup::package(&two, "a"),
+        Setup::package(&one, "bad"),
+        None,
+        Setup::package(&asks, "b"),
+        Setup::package(&asks, "a"),
+        Setup::package(&two, "b"),
+        Setup::package(&setup.base.join("absent"), "a"),
+        Setup::package(&asks, "b"),
+    ];
+    let expected = [
+        "warn one' is dirty",
+        "0 one-a.drv file:///configured",
+        "warn two' is dirty",
+        "1 two-a.drv file:///configured",
+        "warn one' is dirty",
+        "2 bad",
+        "3 nothing",
+        "decide asks",
+        "4 asks-b.drv file:///asked",
+        "decide asks",
+        "5 asks-a.drv file:///asked",
+        "warn two' is dirty",
+        "6 two-b.drv file:///configured",
+        "7 unopened",
+        "decide asks",
+        "8 asks-b.drv file:///asked",
+    ];
+    assert_eq!(setup.run(&packages, true), expected);
+    // One at a time says the same.
+    let alone: Vec<String> = packages
+        .iter()
+        .enumerate()
+        .flat_map(|(i, package)| {
+            let lines = setup.run(std::slice::from_ref(package), true);
+            lines
+                .into_iter()
+                .map(move |line| match line.strip_prefix("0 ") {
+                    Some(rest) => format!("{i} {rest}"),
+                    None => line,
+                })
+        })
+        .collect();
+    assert_eq!(alone, expected);
+}
+
+#[test]
+fn nothing_after_a_failure_is_reported() {
+    let setup = Setup::new();
+    let one = setup.flake("one", "", true);
+    let two = setup.flake("two", "", true);
+    let packages = [
+        Setup::package(&one, "b"),
+        Setup::package(&one, "bad"),
+        Setup::package(&two, "a"),
+        Setup::package(&two, "bad"),
+    ];
+    assert_eq!(
+        setup.run(&packages, false),
+        [
+            "warn one' is dirty",
+            "0 one-b.drv file:///configured",
+            "warn one' is dirty",
+            "1 bad",
+            "stopped",
+        ]
+    );
+}
+
+#[test]
+fn one_source_is_fetched_by_one_evaluation_at_a_time() {
+    struct Counting(AtomicUsize);
+    impl LockedFetcher for Counting {
+        fn fetch(&self, _: &LockedFetch) -> std::result::Result<FetchedArchive<'_>, String> {
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+            thread::sleep(Duration::from_millis(5));
+            self.0.fetch_sub(1, Ordering::SeqCst);
+            Err("offline".into())
+        }
+    }
+    let fetches = Counting(AtomicUsize::new(0));
+    let downloads = Downloads::default();
+    let request = LockedFetch::Tarball {
+        url: "https://example.invalid/x.tar.gz".into(),
+        nar_hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+    };
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let shared = Shared {
+                    fetches: &fetches,
+                    downloads: &downloads,
+                };
+                assert!(shared.fetch(&request).is_err());
+            });
+        }
+    });
+}
