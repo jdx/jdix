@@ -215,7 +215,7 @@ impl Context {
                 self.config.bash_prompt_suffix.is_some(),
             ],
             cache_dir,
-            go_allowed: std::cell::Cell::new(false),
+            go_said: std::cell::Cell::new(false),
             offline: self.globals.offline,
         };
         let mut session = realise::Session::new(settings, Box::new(report), Box::new(trust))?;
@@ -311,7 +311,10 @@ pub fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Exit(code)) => ExitCode::from(code),
         Err(err) => {
-            print_error(&err);
+            match go_proxy::explain(&err.to_string()) {
+                Some(why) => print_error(&Error::msg(format!("{err}\n{why}"))),
+                None => print_error(&err),
+            }
             if matches!(err, Error::Usage(_)) {
                 eprintln!("Try '{} --help' for more information.", program.name());
             }

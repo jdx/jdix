@@ -1235,10 +1235,14 @@ fn every_message_with_a_trust_command_is_tested() {
         ("go_proxy.rs", "allow_commands", HELPER),
         (
             "go_proxy.rs",
-            "project_allowed",
+            "command",
             "a_message_about_go_modules_allows_no_code",
         ),
-        ("go_proxy.rs", "remote_allowed", "names no project"),
+        (
+            "go_proxy.rs",
+            "note_withheld",
+            "keeps what `command` above would print",
+        ),
         (
             "native.rs",
             "project_caches",

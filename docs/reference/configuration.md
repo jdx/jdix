@@ -124,14 +124,14 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 `jdix` and `mise` share one persistent per-project trust store outside your repositories. Manage grants anytime with `jdix trust` (or `mise trust`):
 
 ```sh
-jdix trust                         # trust the project; caches and Go modules still need grants
+jdix trust                         # trust the project; caches still need grants
 jdix trust --show                  # inspect the answer, grants and pinned digests
 jdix trust --allow project         # let single grants count, without trusting the project
 jdix trust --allow hook            # pin current shellHook SHA-256
 jdix trust --allow nix-config      # approve flake.nix or project TOML substituters & public keys
-jdix trust --show go-proxy         # list the Go modules a build may ask the public Go proxy for
-jdix trust --allow go-proxy        # review those and pin the SHA-256 of their go.sum
-jdix trust --allow 'go-proxy:module=github.com/acme/*'  # allow Go modules by path, in any version (or one: path@version)
+jdix trust --show go-proxy         # list the Go modules of the project, and which are private
+jdix trust --allow go-proxy        # let the public Go proxy learn private ones too, by the SHA-256 of go.sum
+jdix trust --allow 'go-proxy:module=github.com/acme/*'  # the same by path, in any version (or one: path@version)
 jdix trust --allow env:PYTHONPATH  # allow a specific code-bearing env var on data-only paths
 jdix trust --attribute hello        # with strict-trust: show the current code of one attribute, and ask
 jdix trust --attribute hello --digest <SHA256>  # trust only that code, also without a terminal

@@ -475,6 +475,82 @@ func main() {
 }
 "#;
 
+/// What nobody is asked about: public modules, and never a private name that is
+/// only listed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn approves_what_is_needed_and_not_private() {
+    use crate::GoProxyRequest;
+    let [lib, secret, old] = [
+        ("example.org/lib", "v1.0.0"),
+        ("corp.example/secret", "v1.0.0"),
+        ("corp.example/old", "v1.0.0"),
+    ];
+    let vendor = GoProxyRequest::of(&[lib, secret, old], Some(&[lib.0]));
+    let needs_secret = GoProxyRequest::of(&[lib, secret], Some(&[lib.0, secret.0]));
+    let nobody_knows = GoProxyRequest::of(&[lib, old], None);
+    let none = |_: &str, _: &str| false;
+    let approve = |[proxy, private]: [&str; 2], requests: &[GoProxyRequest], granted: &[&str]| {
+        let settings = GoSettings::new(proxy, private, "");
+        let approved = settings.approve(requests, |path, _| granted.contains(&path));
+        approved.map(|list| {
+            let modules = list.modules().map(|(path, _)| path.to_owned());
+            modules.collect::<Vec<_>>()
+        })
+    };
+    let private = ["", "corp.example"];
+    let all = [old.0, secret.0, lib.0];
+    let vendor = std::slice::from_ref(&vendor);
+    assert_eq!(approve(["", ""], vendor, &[]).unwrap(), all);
+    assert_eq!(approve(private, vendor, &[]).unwrap(), [lib.0]);
+    // Another output of the same build needs it.
+    let both = [vendor[0].clone(), needs_secret];
+    let refused = |result: Result<Vec<String>, GoRefusal>| result.unwrap_err().to_string();
+    let error = refused(approve(private, &both, &[]));
+    assert!(
+        error.starts_with("corp.example/secret@v1.0.0 is private"),
+        "{error}"
+    );
+    let error = refused(approve(private, &[nobody_knows], &[]));
+    assert!(
+        error.starts_with("corp.example/old@v1.0.0 is private"),
+        "{error}"
+    );
+    // A grant is for one name.
+    assert_eq!(
+        approve(private, &both, &[secret.0]).unwrap(),
+        [secret.0, lib.0]
+    );
+    assert_eq!(approve(["off", "["], vendor, &all).unwrap(), all);
+
+    let error = refused(approve(["off", "corp.example"], vendor, &[]));
+    assert!(error.contains("may learn the module name, run"), "{error}");
+    let error = refused(approve(["off", ""], vendor, &[lib.0]));
+    assert!(
+        error.contains("may learn the 2 module names, run"),
+        "{error}"
+    );
+    // Nothing of it would be sent.
+    let one = approve(["off", "corp.example"], vendor, &[lib.0]);
+    assert_eq!(one.unwrap(), [lib.0]);
+    assert!(refused(approve(["", "["], vendor, &[])).contains("cannot read"));
+    assert!(GoSettings::default().approve(&[], none).is_ok());
+}
+
+/// A host can only leave out modules of the request.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_host_allows_no_more_than_it_names() {
+    use crate::{GoProxyRequest, PublicGoProxy};
+    let [lib, old, other] = ["a.example/lib", "a.example/old", "a.example/other"];
+    let version = "v1.0.0";
+    let request = GoProxyRequest::of(&[(lib, version), (old, version)], Some(&[lib]));
+    let allowed = PublicGoProxy::new([(lib, version), (other, version)]).unwrap();
+    let mut policy = PublicGoProxy::default();
+    policy.approve(&request, &allowed);
+    assert_eq!(policy.modules().collect::<Vec<_>>(), [(lib, version)]);
+}
+
 /// Set `MISE_PKG_TEST_GO` to a `go` program. It sends nothing.
 #[test]
 #[ignore = "needs Go"]

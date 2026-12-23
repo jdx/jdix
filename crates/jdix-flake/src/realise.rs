@@ -1335,26 +1335,23 @@ impl Session {
         Ok(Realised { path })
     }
 
-    /// Ask the [TrustPolicy] about Go modules during `run`, unless its Go
-    /// settings refuse one, and prefer its own error to the library's refusal.
+    /// Ask the [TrustPolicy] about Go modules during `run`, and prefer its own
+    /// error to the library's refusal.
     pub(crate) fn asking_for_go_modules<T>(
         &self,
         flake: &Flake,
         run: impl FnOnce(
-            &mut dyn FnMut(&[GoProxyRequest]) -> std::result::Result<bool, BuildError>,
+            &mut dyn FnMut(
+                &[GoProxyRequest],
+            ) -> std::result::Result<Option<PublicGoProxy>, BuildError>,
         ) -> std::result::Result<T, BuildError>,
     ) -> Result<T> {
         let mut refused = None;
-        let ask = |requests: &[GoProxyRequest]| {
-            let modules = requests.iter().flat_map(GoProxyRequest::modules);
-            let checked = self.trust.go_settings()?.check(modules);
-            checked.map_err(|refusal| Error::msg(refusal.to_string()))?;
-            self.trust.go_modules(flake, requests)
-        };
         let result = run(&mut |requests| {
-            Ok(ask(requests).unwrap_or_else(|err| {
+            let chosen = self.trust.go_proxy(flake, requests);
+            Ok(chosen.unwrap_or_else(|err| {
                 refused = Some(err);
-                false
+                None
             }))
         });
         match refused {
@@ -1494,7 +1491,7 @@ impl Session {
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
-            recorded.realize_trusted_asking(|request| send(request), ask)
+            recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;

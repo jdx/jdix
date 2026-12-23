@@ -880,7 +880,7 @@ fn local_plan(
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
-        recorded.realize_dev_shell_trusted_asking(closure, |request| send(request), ask)
+        recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
     Ok(plan)
 }

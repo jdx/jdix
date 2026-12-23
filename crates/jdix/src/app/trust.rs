@@ -1180,8 +1180,7 @@ fn trust_project(store: &TrustStore, root: &Path) -> Result<()> {
 }
 
 /// What a yes doesn't cover in this version.
-const STILL_NEEDED: &str =
-    "Go modules and caches still need a grant each, which jdix names when it needs one";
+const STILL_NEEDED: &str = "caches still need a grant, which jdix names when it needs one";
 
 /// Fail early if single grants can't be recorded for the source at `root`,
 /// since it or the Git repository around it is ignored. [grant] makes sure.
@@ -1385,6 +1384,10 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     if !cmd.allow.is_empty() {
         repository_refuses(&store, &root)?;
         let grants = |arg: &String| ["hook", "env:"].iter().any(|kind| arg.starts_with(kind));
+        let needless = |arg: &String| go_proxy::needless(arg, &go_proxy::user_settings);
+        if cmd.allow.iter().any(needless) {
+            println!("{}", go_proxy::NEEDLESS);
+        }
         if ctx.config.strict_trust && cmd.allow.iter().any(grants) {
             println!("strict trust is on, so hook and env: grants do not count");
         }
@@ -1406,7 +1409,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
 pub(super) fn strict_hint(attribute: &str, err: Error) -> Error {
     match (attribute, err) {
         ("", Error::Msg(text)) => Error::Msg(format!(
-            "strict trust is on, so this trusts the current code of the default dev shell: {text}\nName something else with --attribute, or use '--allow project' if only caches or Go modules need it"
+            "strict trust is on, so this trusts the current code of the default dev shell: {text}\nName something else with --attribute, or use '--allow project' if only caches or private Go modules need it"
         )),
         (_, err) => err,
     }

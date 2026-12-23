@@ -817,8 +817,21 @@ impl RecordedPlan {
         send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
         ask: impl FnMut(&[crate::GoProxyRequest]) -> Result<bool, BuildError>,
     ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        self.realize_trusted_choosing(send, super::execute::all_or_none(ask))
+    }
+
+    /// Like [Self::realize_trusted_asking], for a host that says which modules
+    /// the proxy may be asked for. `None` stops the run with nothing sent, and so
+    /// does a list without one of the [crate::GoProxyRequest::required] modules.
+    /// Any other module that the list lacks is never sent. The run fails if it
+    /// needs that one after all. What nobody asked about is not allowed by it.
+    pub fn realize_trusted_choosing<R: Read>(
+        self,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+        choose: impl FnMut(&[crate::GoProxyRequest]) -> Result<Option<crate::PublicGoProxy>, BuildError>,
+    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
         let upstream = super::execute::send_upstream(send);
-        self.realize_package_with_fetcher(super::execute::asking(upstream, ask))
+        self.realize_package_with_fetcher(super::execute::asking(upstream, choose))
     }
 
     fn realize_package_with_fetcher(
@@ -868,8 +881,19 @@ impl RecordedPlan {
         send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
         ask: impl FnMut(&[crate::GoProxyRequest]) -> Result<bool, BuildError>,
     ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
+        self.realize_dev_shell_trusted_choosing(closure, send, super::execute::all_or_none(ask))
+    }
+
+    /// Like [Self::realize_dev_shell_trusted_with_requests], with a choice of Go
+    /// modules as in [Self::realize_trusted_choosing].
+    pub fn realize_dev_shell_trusted_choosing<R: Read>(
+        self,
+        closure: &FlakeClosure,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+        choose: impl FnMut(&[crate::GoProxyRequest]) -> Result<Option<crate::PublicGoProxy>, BuildError>,
+    ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
         let upstream = super::execute::send_upstream(send);
-        self.realize_dev_shell_with_fetcher(closure, super::execute::asking(upstream, ask))
+        self.realize_dev_shell_with_fetcher(closure, super::execute::asking(upstream, choose))
     }
 
     fn realize_dev_shell_with_fetcher(

@@ -80,9 +80,10 @@ fn boxed<'a, R: Read + 'a>(mut fetch: impl FnMut(&str) -> io::Result<R> + 'a) ->
     Box::new(move |key| fetch(key).map(|r| Box::new(r) as Box<dyn Read + 'a>))
 }
 
-/// Whether the public Go proxy may learn the modules of all these requests.
+/// Which modules of these requests the public Go proxy may learn. None for no.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-type AskGo<'a> = Box<dyn FnMut(&[GoProxyRequest]) -> Result<bool, BuildError> + 'a>;
+type AskGo<'a> =
+    Box<dyn FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError> + 'a>;
 
 enum Upstream<'a> {
     Get(Transport<'a>),
@@ -187,7 +188,7 @@ impl<'a> Fetcher<'a> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn asking_for_go_modules(
         mut self,
-        ask: impl FnMut(&[GoProxyRequest]) -> Result<bool, BuildError> + 'a,
+        ask: impl FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError> + 'a,
     ) -> Self {
         self.ask_go = Some(Box::new(ask));
         self
@@ -199,8 +200,8 @@ impl<'a> Fetcher<'a> {
     }
 
     /// Ask the host about `requests`, all in one question. Those that the
-    /// caller's own list covers need none. Without a yes this fails, and then
-    /// nothing is approved.
+    /// caller's own list covers need none. Without a list that has every module
+    /// that is required, this fails, and then nothing is approved.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn ask_for_go_modules(
         &mut self,
@@ -215,17 +216,18 @@ impl<'a> Fetcher<'a> {
         };
         let allowed = match &mut self.ask_go {
             Some(ask) => ask(&requests)?,
-            None => false,
+            None => None,
         };
-        if !allowed {
+        let allowed = allowed.filter(|list| requests.iter().all(|r| list.has_required(r)));
+        let Some(allowed) = allowed else {
             let drv = first.drv();
             return Err(unapproved(drv.strip_prefix(STORE).unwrap_or(drv)));
-        }
+        };
         let policy = self
             .allowed_go
             .get_or_insert_with(|| self.public_go_proxy.cloned().unwrap_or_default());
         for request in &requests {
-            policy.approve(request);
+            policy.approve(request, &allowed);
         }
         Ok(())
     }
