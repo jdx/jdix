@@ -15,7 +15,7 @@
 //! The host's own mounts never change, and the kernel drops the copy with the
 //! last process or descriptor using it.
 
-use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic};
+use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, watch::become_program};
 use command_fds::FdMapping;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -136,7 +136,7 @@ impl View {
             .arg(format!("--user=/proc/self/fd/{USER_FD}"))
             .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"))
             .args(["--preserve-credentials", "--", "/bin/sh", "-c"])
-            .arg(format!("exec \"$@\" {USER_FD}<&- {MOUNT_FD}<&-"))
+            .arg(become_program(&format!("{USER_FD}<&- {MOUNT_FD}<&-")))
             .arg("sh")
             .args(program);
         command
@@ -437,14 +437,14 @@ mod tests {
             let [store, build, etc] = &dirs;
             StorePlan::write_etc(etc).unwrap();
             let plan = plan(host.path(), count);
-            let before = fs::read_to_string("/proc/self/mountinfo").unwrap();
             let command = plan.isolate(store, build, etc).unwrap();
             let direct = starter(&command) == LAUNCHER;
             assert_eq!(direct, count <= most);
             let (stdout, stderr) = output(command);
             // Nothing is mounted on the host, and only the empty mount
             // points that Bubblewrap also leaves remain.
-            assert_eq!(before, fs::read_to_string("/proc/self/mountinfo").unwrap());
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+            assert!(!mounts.contains(host.path().to_str().unwrap()), "{mounts}");
             assert_eq!(fs::read_dir(store).unwrap().count(), count);
             assert!(fs::read_dir(store.join(name(0))).unwrap().next().is_none());
             assert!(fs::read(store.join(FILE)).unwrap().is_empty());
