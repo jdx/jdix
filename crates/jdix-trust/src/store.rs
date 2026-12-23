@@ -246,12 +246,24 @@ impl TrustStore {
     pub fn allow(&self, root: &Path, grant: Grant, via: &str) -> Result<bool> {
         let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
-        let grant = grant.validate()?;
-        let Some(locked) = sys::lock(self, true)? else {
+        let Some(locked) = self.locked(true)? else {
             return Err(Error::invalid("trust store could not be created"));
         };
+        self.allow_in(&locked, &name, &root, grant, via)
+    }
+
+    /// [TrustStore::allow] with the lock held.
+    pub(super) fn allow_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        grant: Grant,
+        via: &str,
+    ) -> Result<bool> {
+        let grant = grant.validate()?;
         let mut project =
-            read_project(&locked, &name, &root)?.unwrap_or_else(|| ProjectGrants::empty(&root));
+            read_project(locked, name, root)?.unwrap_or_else(|| ProjectGrants::empty(root));
         // A `project` grant given again must not bring a taken back yes back
         // to life, even in the second that yes was given.
         let mut now = SystemTime::now();
@@ -262,7 +274,7 @@ impl TrustStore {
             sys::sync(&locked.projects)?;
             return Ok(false);
         }
-        sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
+        sys::replace(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
         Ok(true)
     }
 
@@ -274,16 +286,27 @@ impl TrustStore {
     pub fn revoke(&self, root: &Path, revoke: &Revoke) -> Result<usize> {
         let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
-        let Some(locked) = sys::lock(self, false)? else {
+        let Some(locked) = self.locked(false)? else {
             return Ok(0);
         };
-        let Some(mut project) = read_project(&locked, &name, &root)? else {
+        self.revoke_in(&locked, &name, &root, revoke)
+    }
+
+    /// [TrustStore::revoke] with the lock held.
+    pub(super) fn revoke_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        revoke: &Revoke,
+    ) -> Result<usize> {
+        let Some(mut project) = read_project(locked, name, root)? else {
             sys::sync(&locked.projects)?;
             return Ok(0);
         };
         let removed = project.remove(revoke);
         if removed > 0 {
-            sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
+            sys::replace(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
         } else {
             sys::sync(&locked.projects)?;
         }
@@ -304,10 +327,20 @@ impl TrustStore {
     pub fn untrust(&self, root: &Path) -> Result<bool> {
         let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
-        let Some(locked) = sys::lock(self, false)? else {
+        let Some(locked) = self.locked(false)? else {
             return Ok(false);
         };
         self.delete_project(&locked, &name, &root)
+    }
+
+    /// Wait for the writers' lock and take it. `None` when there is no store and
+    /// `create` isn't set.
+    pub(super) fn locked(&self, create: bool) -> Result<Option<sys::Locked>> {
+        #[cfg(test)]
+        if let Some(other) = BEFORE_LOCK.take() {
+            other();
+        }
+        sys::lock(self, create)
     }
 
     fn v1_path(&self) -> PathBuf {
@@ -357,6 +390,21 @@ pub(super) fn is_record_path(path: &Path) -> bool {
 
 pub(super) fn file_name(id: &str) -> String {
     format!("{id}.json")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What another process does for a test while the next writer on this
+    /// thread waits for the lock.
+    pub(super) static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl sys::Locked {
+    /// Whether anything is in the place of a project's file.
+    pub(super) fn has_project(&self, name: &str) -> Result<bool> {
+        sys::exists(&self.projects, name)
+    }
 }
 
 #[cfg(test)]

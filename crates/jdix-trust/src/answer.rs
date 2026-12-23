@@ -11,7 +11,7 @@
 //! the yes they read.
 use super::file::{Contents, OLD_VIA, Yes};
 use super::store::{MAX_FILE, REFUSALS, checked_root, file_name, read_project, rfc3339_utc, sys};
-use super::{Entry, Error, ProjectGrants, Result, TrustStore, json, project_id};
+use super::{Entry, Error, Grant, ProjectGrants, Result, TrustStore, json, project_id};
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::time::SystemTime;
@@ -170,7 +170,14 @@ impl TrustStore {
             (Answer::Trusted, _) => {
                 self.record_yes(root, via, |project, granted| project.trust(granted, via))
             }
-            (_, Some(name)) => self.record_no(root, answer, name, via),
+            (_, Some(_)) => {
+                let root = checked_root(root)?;
+                let name = file_name(&project_id(&root)?);
+                let Some(locked) = self.locked(true)? else {
+                    return Err(Error::invalid("trust store could not be created"));
+                };
+                self.record_no_in(&locked, &name, &root, answer, via)
+            }
             (_, None) => Err(Error::invalid(
                 "a yes to exact contents needs those contents; use trust_contents",
             )),
@@ -192,29 +199,39 @@ impl TrustStore {
         let name = file_name(&project_id(&root)?);
         // A refusal can stand in a store without a projects directory.
         let create = self.read_refusal(&root)?.is_some();
-        let Some(locked) = sys::lock(self, create)? else {
+        let Some(locked) = self.locked(create)? else {
             return Ok(false);
         };
+        self.clear_revoked_in(&locked, &name, &root)
+    }
+
+    /// [TrustStore::clear_revoked] with the lock held.
+    pub(super) fn clear_revoked_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+    ) -> Result<bool> {
         if let Some(refusals) = locked.refusals(self, false)?
-            && let Some(bytes) = sys::read_in(&refusals, &name, MAX_REFUSAL)?
+            && let Some(bytes) = sys::read_in(&refusals, name, MAX_REFUSAL)?
         {
-            if parse_refusal(&root, &bytes).is_none_or(|no| no.answer != Answer::Revoked) {
+            if parse_refusal(root, &bytes).is_none_or(|no| no.answer != Answer::Revoked) {
                 return Ok(false);
             }
             // Finish the no first, if a crash kept it from deleting the yes.
-            sys::remove(&locked.projects, &name)?;
+            sys::remove(&locked.projects, name)?;
             step()?;
-            return sys::remove(&refusals, &name);
+            return sys::remove(&refusals, name);
         }
-        let Some(mut project) = read_project(&locked, &name, &root)? else {
-            self.settle(&locked)?;
+        let Some(mut project) = read_project(locked, name, root)? else {
+            self.settle(locked)?;
             return Ok(false);
         };
         if !project.clear_broken() {
-            self.settle(&locked)?;
+            self.settle(locked)?;
             return Ok(false);
         }
-        sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
+        sys::replace(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
         Ok(true)
     }
 
@@ -323,57 +340,88 @@ impl TrustStore {
         via: &str,
         record: impl FnOnce(&mut ProjectGrants, &str) -> bool,
     ) -> Result<bool> {
-        if via == OLD_VIA {
-            return Err(Error::invalid(format!(
-                "a yes can't be recorded via {OLD_VIA:?}: older releases write that"
-            )));
-        }
+        check_via(via)?;
         let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
-        let Some(locked) = sys::lock(self, true)? else {
+        let Some(locked) = self.locked(true)? else {
             return Err(Error::invalid("trust store could not be created"));
         };
+        self.record_yes_in(&locked, &name, &root, record)
+    }
+
+    /// Trust the project with the lock held, and let grants count that no
+    /// `project` grant stood beside, unless there was a no.
+    pub(super) fn trust_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        via: &str,
+    ) -> Result<bool> {
+        check_via(via)?;
+        self.record_yes_in(locked, name, root, |project, granted| {
+            if matches!(project.yes(), Yes::Nothing) {
+                // Gives way to the one of the yes.
+                project.add(Grant::Project, granted.to_owned(), OLD_VIA);
+            }
+            project.trust(granted, via)
+        })
+    }
+
+    fn record_yes_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        record: impl FnOnce(&mut ProjectGrants, &str) -> bool,
+    ) -> Result<bool> {
         let refusals = match locked.refusals(self, false)? {
-            Some(refusals) if sys::exists(&refusals, &name)? => Some(refusals),
+            Some(refusals) if sys::exists(&refusals, name)? => Some(refusals),
             _ => None,
         };
         // Nothing in the file counted beside a refusal, and it must not start
         // to when the refusal goes.
         let old = match refusals {
             Some(_) => None,
-            None => read_project(&locked, &name, &root)?,
+            None => read_project(locked, name, root)?,
         };
-        let mut project = old.unwrap_or_else(|| ProjectGrants::empty(&root));
+        let mut project = old.unwrap_or_else(|| ProjectGrants::empty(root));
         if project.has_unknown_fields() {
             return Err(Error::malformed(
-                locked.projects.path.join(&name),
+                locked.projects.path.join(name),
                 "it has a field this version does not know, so no yes in it would count",
             ));
         }
         if !record(&mut project, &rfc3339_utc(SystemTime::now())) && refusals.is_none() {
-            self.settle(&locked)?;
+            self.settle(locked)?;
             return Ok(false);
         }
-        sys::replace(&locked.projects, &name, &project.to_bytes()?, MAX_FILE)?;
+        sys::replace(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
         step()?;
         if let Some(refusals) = refusals {
-            sys::remove(&refusals, &name)?;
+            sys::remove(&refusals, name)?;
         }
         Ok(true)
     }
 
-    fn record_no(&self, root: &Path, answer: Answer, answer_name: &str, via: &str) -> Result<bool> {
-        let root = checked_root(root)?;
-        let name = file_name(&project_id(&root)?);
-        let Some(locked) = sys::lock(self, true)? else {
-            return Err(Error::invalid("trust store could not be created"));
+    /// Record a no with the lock held.
+    pub(super) fn record_no_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        answer: Answer,
+        via: &str,
+    ) -> Result<bool> {
+        let Some(answer_name) = answer.refusal_name() else {
+            return Err(Error::invalid("a yes is not a refusal"));
         };
-        let written = match self.write_refusal(&locked, &name, &root, answer, answer_name, via) {
+        let written = match self.write_refusal(locked, name, root, answer, answer_name, via) {
             Ok(written) => written,
-            Err(e) => return Err(self.take_back_only(&locked, &name, &root, e)),
+            Err(e) => return Err(self.take_back_only(locked, name, root, e)),
         };
         step()?;
-        let removed = sys::remove(&locked.projects, &name)?;
+        let removed = sys::remove(&locked.projects, name)?;
         Ok(written || removed)
     }
 
@@ -463,6 +511,16 @@ impl TrustStore {
         }
         Ok(())
     }
+}
+
+/// Refuse the `via` of older releases for a yes.
+fn check_via(via: &str) -> Result<()> {
+    if via == OLD_VIA {
+        return Err(Error::invalid(format!(
+            "a yes can't be recorded via {OLD_VIA:?}: older releases write that"
+        )));
+    }
+    Ok(())
 }
 
 fn refusal_bytes(root: &Path, answer: &str, via: &str) -> Result<Vec<u8>> {

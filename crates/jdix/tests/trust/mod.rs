@@ -53,7 +53,9 @@ fn each_command_records_its_answer() {
     assert_eq!(answer(), Some(Answer::Declined));
     shown("ignored");
     // It says what this doesn't stop.
-    assert!(text.contains("does not stop 'jdix run'"), "{text}");
+    for still in ["not stop 'jdix run'", "--accept-flake-config", "'jdix nix'"] {
+        assert!(text.contains(still), "{text}");
+    }
     let again = done(&fx, &["--ignore"]);
     assert!(again.contains("was ignored already"), "{again}");
     // An old command doesn't undo that, and records nothing.
@@ -341,6 +343,209 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
     for args in with_hook {
         assert_eq!(run(args).status.code(), Some(1), "{args:?}");
     }
+}
+
+/// The commands that change what is recorded.
+#[cfg(target_os = "linux")]
+const CHANGES: [&[&str]; 7] = [
+    &[],
+    &["--allow", "project"],
+    &["--allow", "env:A"],
+    &["--revoke", "project"],
+    &["--revoke", "env:A"],
+    &["--untrust"],
+    &["--ignore"],
+];
+
+/// Run `case` for the numbers below `count`, eight at a time.
+#[cfg(target_os = "linux")]
+fn in_parallel(count: usize, case: impl Fn(usize) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    case(i);
+                }
+            });
+        }
+    });
+}
+
+/// Each command decides on what is there when it has the lock. While it waits,
+/// another one finishes: the end is as if they had run in that order.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_that_waits_sees_what_another_one_did() {
+    let fx = Fixture::new();
+    let starts: [&[&[&str]]; 5] = [
+        &[&["--revoke", "env:B"]],
+        &[&["--allow", "env:A"]],
+        &[&[], &["--allow", "env:A"]],
+        &[&["--untrust"]],
+        &[&["--ignore"]],
+    ];
+    let jdix = |dir: &Path, args: &[&str]| {
+        let mut jdix = fx.jdix();
+        jdix.env("JDIX_TRUST_DIR", dir).arg("trust").args(args);
+        jdix
+    };
+    let run = |dir: &Path, args: &[&str]| jdix(dir, args).output().unwrap().status.code();
+    let state = |dir: &Path| {
+        let store = TrustStore::new(dir).unwrap();
+        let grants = store.load(&fx.flake).unwrap();
+        let grants: Vec<String> = grants.grants().map(ToString::to_string).collect();
+        (store.answer(&fx.flake).unwrap(), grants)
+    };
+    let copy = |from: &Path, to: &Path| {
+        for kind in ["projects", "refusals"] {
+            let (from, to) = (from.join("v1").join(kind), to.join("v1").join(kind));
+            if to.exists() {
+                fs::remove_dir_all(&to).unwrap();
+            }
+            if from.exists() {
+                let copied = fx.command("cp").arg("-a").args([&from, &to]).output();
+                assert_success(&copied.unwrap());
+            }
+        }
+    };
+    let count = starts.len() * CHANGES.len() * CHANGES.len();
+    in_parallel(count, |i| {
+        let start = starts[i / CHANGES.len() / CHANGES.len()];
+        let waiting = CHANGES[i / CHANGES.len() % CHANGES.len()];
+        let other = CHANGES[i % CHANGES.len()];
+        let what = format!("{start:?}, then {other:?} while {waiting:?} waits");
+        let [raced, ordered] = ["raced", "ordered"].map(|name| {
+            let dir = fx.base.join(format!("{name}-{i}"));
+            // So that there is a lock to hold.
+            run(&dir, &["--allow", "env:B"]);
+            run(&dir, &["--revoke", "env:B"]);
+            for args in start {
+                assert_eq!(run(&dir, args), Some(0), "{what}");
+            }
+            dir
+        });
+        run(&ordered, other);
+
+        let lock = fs::File::open(raced.join("v1/lock")).unwrap();
+        lock.lock().unwrap();
+        let mut command = jdix(&raced, waiting);
+        let mut child = command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
+        let waits = || {
+            let locks = fs::read_to_string("/proc/locks").unwrap();
+            locks
+                .lines()
+                .any(|line| line.contains("->") && line.split_whitespace().any(|word| word == pid))
+        };
+        let mut early = false;
+        while !early && !waits() {
+            early = child.try_wait().unwrap().is_some();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if early {
+            child.wait().unwrap();
+            // It failed before, without a change: an ignored project.
+            assert_eq!(waiting[0], "--allow", "{what}");
+            assert_eq!(state(&raced).0, Some(Answer::Declined), "{what}");
+            return;
+        }
+        // The other one's files, under the lock as if it had it.
+        copy(&ordered, &raced);
+        drop(lock);
+        let code = child.wait().unwrap().code();
+        assert_eq!(code, run(&ordered, waiting), "{what}");
+        assert_eq!(state(&raced), state(&ordered), "{what}");
+    });
+}
+
+/// The same without holding anything up, with as many at once as there are.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ignored_project_stays_so_whatever_else_runs() {
+    let fx = Fixture::new();
+    in_parallel(64, |i| {
+        let dir = fx.base.join(format!("trust-{i}"));
+        let start = |args: &[&str]| {
+            let mut jdix = fx.jdix();
+            jdix.env("JDIX_TRUST_DIR", &dir).arg("trust").args(args);
+            jdix.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        assert!(start(&[]).wait().unwrap().success());
+        let running = [
+            &["--revoke", "project"][..],
+            &["--ignore"],
+            &["--revoke", "project"],
+            &["--allow", "project"],
+            &["--revoke", "env:A"],
+            &["--allow", "env:A"],
+        ]
+        .map(start);
+        for mut child in running {
+            child.wait().unwrap();
+        }
+        let store = TrustStore::new(&dir).unwrap();
+        assert_eq!(store.answer(&fx.flake).unwrap(), Some(Answer::Declined));
+        assert!(store.load(&fx.flake).unwrap().entries().is_empty());
+    });
+}
+
+/// Without a yes or a grant there is nothing to take back, so this works also
+/// where nothing can be written.
+#[test]
+fn untrust_works_where_nothing_can_be_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let mode = |dir: &Path, mode| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let home = fx.base.join("read-only");
+    fs::create_dir(&home).unwrap();
+    let store = TrustStore::new(home.join("trust")).unwrap();
+    let run = |args: &[&str]| {
+        let mut jdix = fx.jdix();
+        jdix.env("JDIX_TRUST_DIR", store.dir()).arg("trust");
+        jdix.args(args).output().unwrap()
+    };
+    mode(&home, 0o500);
+    if fs::create_dir(home.join("x")).is_ok() {
+        // Root can write everywhere.
+        return;
+    }
+    let out = run(&["--untrust"]);
+    assert_success(&out);
+    let root = fx.flake.display();
+    assert_eq!(stdout(&out), format!("{root} had no grants\n"));
+    assert!(stderr(&out).starts_with("warning: could not record"));
+    for args in [&["--ignore"][..], &[], &["--allow", "project"]] {
+        assert_eq!(run(args).status.code(), Some(1), "{args:?}");
+    }
+    mode(&home, 0o700);
+    assert!(!store.dir().exists());
+
+    // With a yes it is an error.
+    assert_success(&run(&[]));
+    let projects = store.dir().join("v1/projects");
+    let v1 = store.dir().join("v1");
+    mode(&projects, 0o500);
+    mode(&v1, 0o500);
+    let out = run(&["--untrust"]);
+    mode(&v1, 0o700);
+    mode(&projects, 0o700);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("may still stand"), "{}", stderr(&out));
+    assert_eq!(store.answer(&fx.flake).unwrap(), Some(Answer::Trusted));
 }
 
 /// Commands that run at the same time leave one of their answers, whole.

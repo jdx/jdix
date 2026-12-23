@@ -7,8 +7,8 @@ use jdix_flake::devenv::{self, Captured};
 use jdix_flake::http::{redact_text, url_to_approve};
 use jdix_flake::{flakeref, nix_config, source};
 use jdix_trust::{
-    self as trust, AllowRequest, Answer, BareKind, Grant, NixConfig, ProjectGrants, Revoke,
-    TrustStore,
+    self as trust, AllowRequest, Answer, BareKind, Change, Changed, Grant, NixConfig, Outcome,
+    ProjectGrants, Revoke, TrustStore,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -397,8 +397,8 @@ fn reorders(c: char) -> bool {
 #[derive(Clone)]
 struct Runner {
     uid: u32,
-    /// Who ran `sudo`, from `SUDO_UID`.
-    sudo: Option<u32>,
+    /// Who became root to run this, as `sudo`, `doas` or `pkexec` tells.
+    invoker: Option<u32>,
     /// `HOME` and whose it is.
     home: Option<(PathBuf, u32)>,
 }
@@ -410,11 +410,13 @@ impl Runner {
         if let Some(runner) = RUNNER.with_borrow(Clone::clone) {
             return runner;
         }
-        let sudo = std::env::var("SUDO_UID").ok();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         Self {
             uid: rustix::process::geteuid().as_raw(),
-            sudo: sudo.and_then(|uid| uid.parse().ok()),
+            invoker: invoker(
+                |name| std::env::var(name).ok(),
+                || std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
+            ),
             home: home
                 .filter(|home| home.is_absolute())
                 .and_then(|home| Some((home.metadata().ok()?.uid(), home)))
@@ -423,62 +425,104 @@ impl Runner {
     }
 }
 
+/// The account that `sudo` and `pkexec` name by its number, and `doas` by its
+/// name.
+fn invoker(var: impl Fn(&str) -> Option<String>, passwd: impl Fn() -> String) -> Option<u32> {
+    ["SUDO_UID", "PKEXEC_UID"]
+        .iter()
+        .find_map(|name| var(name)?.parse().ok())
+        .or_else(|| {
+            let user = var("DOAS_USER")?;
+            passwd().lines().find_map(|line| {
+                let mut fields = line.split(':');
+                (fields.next()? == user).then(|| fields.nth(1)?.parse().ok())?
+            })
+        })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Another runner for a test, which has only one account.
     static RUNNER: std::cell::RefCell<Option<Runner>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Refuse to write as root in the home of the account that ran `sudo`, which
-/// could not read a store that belongs to root. `yes` also refuses a store
-/// that is there already. Root in a container, whose home can belong to
-/// anyone, is not refused.
-fn check_home(store: &TrustStore, yes: bool) -> Result<()> {
-    let Runner { uid, sudo, home } = Runner::current();
-    let dir = store.dir();
-    let Some((_, owner)) = home.filter(|(home, _)| dir.starts_with(home)) else {
+/// Where `path` is or would be, with the links in what exists of it resolved.
+fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|there| {
+            let rest = path.strip_prefix(there).ok()?;
+            Some(there.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// Refuse to create a store as root in the home of the account that ran
+/// `sudo` or the like, which could not read it. One that is there already
+/// says itself whether root can use it. Root in a container, whose home can
+/// belong to anyone, is not refused.
+fn check_home(store: &TrustStore) -> Result<()> {
+    let Runner { uid, invoker, home } = Runner::current();
+    let Some((home, owner)) = home else {
         return Ok(());
     };
-    // The store itself says whether one that is there takes a no.
-    if uid != 0 || owner == 0 || sudo != Some(owner) || (!yes && dir.exists()) {
+    if uid != 0
+        || owner == 0
+        || invoker != Some(owner)
+        || store.dir().join("v1").exists()
+        || !resolved(store.dir()).starts_with(resolved(&home))
+    {
         return Ok(());
     }
     Err(Error::msg(format!(
-        "nothing was recorded: this runs as root under sudo, but the trust store {} is in the home of the account that ran it (uid {owner}), \
-         which could not read what root writes there. Run this without sudo, or set JDIX_TRUST_DIR to a directory of root",
-        shown(dir)
+        "nothing was recorded: this runs as root, and the new trust store {} would be in the home of the account that became root (uid {owner}), \
+         which could not read it. Run this as that account, or set JDIX_TRUST_DIR to a directory of root",
+        shown(store.dir())
     )))
+}
+
+/// Make a change that depends on what is recorded, in one step. A no of the
+/// Git repository around `root` counts as well.
+fn change(store: &TrustStore, root: &Path, change: Change) -> Result<Changed> {
+    let (yes, via) = match change {
+        Change::Trust => (true, ANSWER_VIA),
+        Change::Allow(_) => (true, VIA),
+        _ => (false, ANSWER_VIA),
+    };
+    // A no works for a directory that is gone.
+    let around = match yes {
+        true => Some(env_project(root)?).filter(|around| around != root),
+        false => None,
+    };
+    if !matches!(change, Change::Revoke(_)) {
+        check_home(store)?;
+    }
+    match store
+        .change(root, around.as_deref(), change, via)
+        .map_err(fail)?
+    {
+        Outcome::Done(done) => Ok(done),
+        Outcome::Declined(root) => Err(Error::msg(ignored(&root))),
+        _ => Err(Error::msg(format!(
+            "the trust record of {} says no in a way this version of jdix can't undo for one grant. To trust the project, run:\n  {}",
+            shown(root),
+            Named::path(root).trust("")
+        ))),
+    }
 }
 
 /// Record one grant, as in every release. After [Answer::Revoked] this starts
 /// anew, without what was there before. [Answer::Declined] stands, and then
 /// this is an error. Returns false when the grant was there already.
 fn grant(store: &TrustStore, root: &Path, grant: Grant) -> Result<bool> {
-    check_home(store, true)?;
-    let answer = || store.answer(root).map_err(fail);
-    let mut now = answer()?;
-    if now == Some(Answer::Revoked) {
-        store.clear_revoked(root).map_err(fail)?;
-        now = answer()?;
-        if now.is_none() {
-            // Not on stdout, which a shell can be reading as code.
-            eprintln!(
-                "{} is no longer recorded as not trusted; only what is allowed from now on counts",
-                shown(root)
-            );
-        }
+    let done = change(store, root, Change::Allow(grant))?;
+    if done.before() == Some(Answer::Revoked) {
+        // Not on stdout, which a shell can be reading as code.
+        eprintln!(
+            "{} is no longer recorded as not trusted; only what is allowed from now on counts",
+            shown(root)
+        );
     }
-    match now {
-        None | Some(Answer::Trusted | Answer::ContentsOnly) => {
-            store.allow(root, grant, VIA).map_err(fail)
-        }
-        Some(Answer::Declined) => Err(Error::msg(ignored(root))),
-        Some(_) => Err(Error::msg(format!(
-            "the trust record of {} says no in a way this version of jdix can't undo for one grant. To trust the project, run:\n  {}",
-            shown(root),
-            Named::path(root).trust("")
-        ))),
-    }
+    Ok(done.changed())
 }
 
 /// Record a grant the user just agreed to, saying when it cannot apply yet.
@@ -944,53 +988,66 @@ fn gone(store: &TrustStore, path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// What a declined project can't do in this version, and what it still can.
-const IGNORE_STOPS: &str = "jdix doesn't run its shellHook, use its caches or send its Go module names, 'jdix env' and 'jdix x' leave out variables that carry code, and jdix doesn't ask about any of this. It does not stop 'jdix run', or 'jdix dev' without a hook";
+const IGNORE_STOPS: &str = "jdix doesn't run its shellHook, use its caches or send its Go module names, 'jdix env' and 'jdix x' leave out variables that carry code, and jdix doesn't ask about any of this. It does not stop 'jdix run', 'jdix dev' without a hook, the 'jdix nix' commands, which also run hooks, or caches with --accept-flake-config";
 
 /// Record a no, which takes every grant along.
 fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
-    check_home(store, false)?;
-    let had = !matches!(store.show(root), Ok(None));
-    let before = store.answer(root).ok().flatten();
-    let changed = store.set_answer(root, answer, ANSWER_VIA).map_err(|err| {
-        Error::msg(format!(
-            "could not record that {} is not trusted, and an earlier yes may still stand: {}",
-            shown(root),
-            fail(err)
-        ))
-    })?;
     let name = shown(root);
-    if had {
-        println!("removed every grant for {name}");
-    } else {
-        println!("{name} had no grants");
-    }
-    match answer {
-        Answer::Declined if changed => println!(
-            "ignoring {name}: {IGNORE_STOPS}. To change that, run:\n  {}",
-            Named::path(root).trust("")
-        ),
-        Answer::Declined => println!("{name} was ignored already"),
-        _ if before == Some(Answer::Declined) => {
-            println!("{name} is no longer ignored, but still not trusted");
+    let nothing = || matches!((store.answer(root), store.show(root)), (Ok(None), Ok(None)));
+    let declined = answer == Answer::Declined;
+    let nothing_before = nothing();
+    let new = match declined {
+        true => Change::Ignore,
+        false => Change::Untrust,
+    };
+    match change(store, root, new) {
+        Ok(done) => refused(root, &done, declined),
+        // As in every release, there is nothing to take back. That also goes
+        // for a home that can't be written.
+        Err(err) if !declined && nothing_before && nothing() => {
+            println!("{name} had no grants");
+            eprintln!("warning: could not record that {name} is not trusted: {err}");
         }
-        _ if changed => println!("recorded that {name} is not trusted"),
-        _ => println!("{name} was recorded as not trusted already"),
+        Err(err) if nothing_before && nothing() => {
+            return Err(Error::msg(format!(
+                "could not record that {name} is ignored: {err}"
+            )));
+        }
+        Err(err) => {
+            return Err(Error::msg(format!(
+                "could not record that {name} is not trusted, and an earlier yes may still stand: {err}"
+            )));
+        }
     }
     Ok(())
 }
 
-/// Record the yes of plain `jdix trust`.
-fn trust_project(store: &TrustStore, root: &Path) -> Result<()> {
-    check_home(store, true)?;
-    if store.answer(root).map_err(fail)?.is_none() {
-        // As in every release, grants recorded before count from now on. A yes
-        // alone would remove them. After a no there is nothing to keep.
-        store.allow(root, Grant::Project, VIA).map_err(fail)?;
+/// Say what a no did.
+fn refused(root: &Path, done: &Changed, declined: bool) {
+    let name = shown(root);
+    if done.had_grants() {
+        println!("removed every grant for {name}");
+    } else {
+        println!("{name} had no grants");
     }
-    if store
-        .set_answer(root, Answer::Trusted, ANSWER_VIA)
-        .map_err(fail)?
-    {
+    match declined {
+        true if done.changed() => println!(
+            "ignoring {name}: {IGNORE_STOPS}. To change that, run:\n  {}",
+            Named::path(root).trust("")
+        ),
+        true => println!("{name} was ignored already"),
+        false if done.before() == Some(Answer::Declined) => {
+            println!("{name} is no longer ignored, but still not trusted");
+        }
+        false if done.changed() => println!("recorded that {name} is not trusted"),
+        false => println!("{name} was recorded as not trusted already"),
+    }
+}
+
+/// Record the yes of plain `jdix trust`. As in every release, grants recorded
+/// before count from now on, but not after a no.
+fn trust_project(store: &TrustStore, root: &Path) -> Result<()> {
+    if change(store, root, Change::Trust)?.changed() {
         println!("trusted {}", shown(root));
         println!("{STILL_NEEDED}");
     } else {
@@ -1002,14 +1059,10 @@ fn trust_project(store: &TrustStore, root: &Path) -> Result<()> {
 /// What a yes doesn't cover in this version.
 const STILL_NEEDED: &str = "its shellHook, variables that carry code, Go modules and caches still need a grant each, which jdix names when it needs one";
 
-/// Fail if the Git repository around the source at `root` is ignored, or if
-/// the source is and this is for single `grants`: a yes would not count, and
-/// an old command must not undo that choice.
-fn check_ignored(store: &TrustStore, root: &Path, grants: bool) -> Result<()> {
-    match refusals(store, root)?
-        .iter()
-        .find(|no| no.declined && (grants || no.root != root))
-    {
+/// Fail early if single grants can't be recorded for the source at `root`,
+/// since it or the Git repository around it is ignored. [grant] makes sure.
+fn check_ignored(store: &TrustStore, root: &Path) -> Result<()> {
+    match refusals(store, root)?.iter().find(|no| no.declined) {
         Some(no) => Err(Error::msg(ignored(&no.root))),
         None => Ok(()),
     }
@@ -1070,13 +1123,12 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         return refuse(&store, &root, no);
     }
     if !changes && !show {
-        check_ignored(&store, &root, false)?;
         trust_project(&store, &root)?;
         return repository_refuses(&store, &root);
     }
     if !cmd.allow.is_empty() {
-        check_ignored(&store, &root, true)?;
-        check_home(&store, true)?;
+        check_ignored(&store, &root)?;
+        check_home(&store)?;
     }
     // Before anything is changed.
     for arg in &cmd.allow {
@@ -1086,15 +1138,16 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     for arg in &cmd.revoke {
         let revoke = Revoke::parse(arg).map_err(fail)?;
-        let answer = store.answer(&root).map_err(fail)?;
-        let yes = matches!(answer, Some(Answer::Trusted | Answer::ContentsOnly));
-        if yes && revoke == Revoke::Grant(Grant::Project) {
-            refuse(&store, &root, Answer::Revoked)?;
-            println!("revoked 1 grant(s) matching {arg}");
+        let done = change(&store, &root, Change::Revoke(revoke.clone()))?;
+        let yes = matches!(done.before(), Some(Answer::Trusted | Answer::ContentsOnly));
+        let all = yes && revoke == Revoke::Grant(Grant::Project);
+        if all {
+            refused(&root, &done, false);
+        }
+        println!("revoked {} grant(s) matching {arg}", done.removed());
+        if all {
             continue;
         }
-        let removed = store.revoke(&root, &revoke).map_err(fail)?;
-        println!("revoked {removed} grant(s) matching {arg}");
         if yes && !of_caches(&revoke) {
             println!(
                 "{} is still trusted; to take that back, run:\n  {}",
@@ -1656,14 +1709,17 @@ mod tests {
         // Runs `write` for a new store in the home, and tells whether it
         // was refused.
         type Write = fn(&TrustStore, &Path) -> Result<()>;
-        let run = |name: &str, uid, sudo, home: (&Path, u32), write: Write| {
+        let run = |name: &str, uid, invoker, home: (&Path, u32), write: Write| {
             let store = TrustStore::new(dir.path().canonicalize().unwrap().join(name)).unwrap();
             let home = Some((home.0.to_owned(), home.1));
-            RUNNER.set(Some(Runner { uid, sudo, home }));
+            RUNNER.set(Some(Runner { uid, invoker, home }));
             let result = write(&store, &root);
             RUNNER.set(None);
             if let Err(err) = &result {
-                assert!(err.to_string().contains("Run this without sudo"), "{err}");
+                assert!(
+                    err.to_string().contains("Run this as that account"),
+                    "{err}"
+                );
                 assert!(!store.dir().exists());
             } else {
                 assert!(store.dir().exists());
@@ -1677,7 +1733,7 @@ mod tests {
                 record(store, root, Grant::Project, &[])
             }),
             ("untrust", |store, root| {
-                refuse(store, root, Answer::Revoked)
+                change(store, root, Change::Untrust).map(drop)
             }),
             ("ignore", |store, root| {
                 refuse(store, root, Answer::Declined)
@@ -1702,19 +1758,60 @@ mod tests {
     }
 
     #[test]
-    fn root_under_sudo_can_only_refuse_in_a_store_that_is_there() {
+    fn root_under_sudo_uses_a_store_that_is_there() {
         let (dir, store, root) = project();
+        let home = dir.path().canonicalize().unwrap();
+        let sudo = |home: &Path| {
+            RUNNER.set(Some(Runner {
+                uid: 0,
+                invoker: Some(1000),
+                home: Some((home.to_owned(), 1000)),
+            }));
+        };
         trust_project(&store, &root).unwrap();
-        RUNNER.set(Some(Runner {
-            uid: 0,
-            sudo: Some(1000),
-            home: Some((dir.path().canonicalize().unwrap(), 1000)),
-        }));
-        assert!(allow(&store, &root, Grant::env("A").unwrap()).is_err());
+        sudo(&home);
+        for _ in 0..2 {
+            assert!(!change(&store, &root, Change::Trust).unwrap().changed());
+        }
+        allow(&store, &root, Grant::env("A").unwrap()).unwrap();
         refuse(&store, &root, Answer::Revoked).unwrap();
-        assert!(trust_project(&store, &root).is_err());
+        trust_project(&store, &root).unwrap();
+
+        // Links hide neither the home nor the store.
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        for (home, new) in [
+            (&home, link.join("new/trust")),
+            (&link, home.join("new/trust")),
+            (&home, link.join("project/../new/trust")),
+        ] {
+            sudo(home);
+            let store = TrustStore::new(&new).unwrap();
+            assert!(trust_project(&store, &root).is_err(), "{new:?}");
+            // To take back what isn't there works, and to ignore doesn't.
+            refuse(&store, &root, Answer::Revoked).unwrap();
+            assert!(refuse(&store, &root, Answer::Declined).is_err());
+            assert!(!home.join("new").exists());
+        }
         RUNNER.set(None);
-        assert_eq!(store.answer(&root).unwrap(), Some(Answer::Revoked));
+        assert_eq!(store.answer(&root).unwrap(), Some(Answer::Trusted));
+    }
+
+    #[test]
+    fn who_became_root_is_known_by_number_or_name() {
+        let passwd = || "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\n".into();
+        for (name, value, expected) in [
+            ("SUDO_UID", "1000", Some(1000)),
+            ("SUDO_UID", "ann", None),
+            ("PKEXEC_UID", "1000", Some(1000)),
+            ("DOAS_USER", "ann", Some(1000)),
+            ("DOAS_USER", "an", None),
+            ("OTHER", "1000", None),
+        ] {
+            let var = |asked: &str| (asked == name).then(|| value.to_owned());
+            assert_eq!(invoker(var, passwd), expected, "{name}={value}");
+        }
     }
 
     #[test]
@@ -1744,12 +1841,15 @@ mod tests {
         for (answer, fails) in [(Answer::Revoked, false), (Answer::Declined, true)] {
             store.set_answer(&repository, answer, ANSWER_VIA).unwrap();
             for grants in [false, true] {
-                let checked = check_ignored(&store, &source, grants);
-                assert_eq!(checked.is_err(), fails, "{answer:?} {grants}");
+                let new = match grants {
+                    true => Change::Allow(Grant::Project),
+                    false => Change::Trust,
+                };
+                let changed = change(&store, &source, new);
+                assert_eq!(changed.is_err(), fails, "{answer:?} {grants}");
             }
-            // Its own no is for a yes to end, but not for a single grant.
-            assert!(check_ignored(&store, &repository, false).is_ok());
-            assert_eq!(check_ignored(&store, &repository, true).is_err(), fails);
+            assert_eq!(check_ignored(&store, &source).is_err(), fails);
+            assert_eq!(check_ignored(&store, &repository).is_err(), fails);
         }
     }
 

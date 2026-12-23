@@ -1,0 +1,152 @@
+//! Changes that depend on what is recorded already, each in one step.
+use super::store::{checked_root, file_name};
+use super::{Answer, Error, Grant, Result, Revoke, TrustStore, project_id};
+use std::path::{Path, PathBuf};
+
+/// A change to what is recorded for a project; see [TrustStore::change].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Change {
+    /// Trust the project. Like [TrustStore::set_answer] with [Answer::Trusted],
+    /// but grants that were recorded for a project without an answer count from
+    /// then on. After a no, nothing from before returns.
+    Trust,
+    /// Record a single grant. This is no yes to the project. After
+    /// [Answer::Revoked] it ends that no and starts anew with only this grant.
+    /// It never ends [Answer::Declined].
+    Allow(Grant),
+    /// Remove the grants this matches. To revoke the `project` grant of a
+    /// project with a yes takes the whole answer back, as [Change::Untrust].
+    Revoke(Revoke),
+    /// Record [Answer::Revoked] and remove every grant.
+    Untrust,
+    /// Record [Answer::Declined] and remove every grant.
+    Ignore,
+}
+
+/// What became of a [Change].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    Done(Changed),
+    /// Nothing changed, since the project with this root is [Answer::Declined].
+    Declined(PathBuf),
+    /// Nothing changed, since the project has a no that this version doesn't
+    /// understand, which might be [Answer::Declined].
+    Unclear,
+}
+
+/// What a [Change] found and did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    before: Option<Answer>,
+    had_file: bool,
+    changed: bool,
+    removed: usize,
+}
+
+impl Changed {
+    /// The answer that stood just before. `None` also when [Change::Untrust] or
+    /// [Change::Ignore] found a record that can't be read.
+    pub fn before(&self) -> Option<Answer> {
+        self.before
+    }
+
+    /// Whether the project had a file with grants or a yes, readable or not.
+    pub fn had_grants(&self) -> bool {
+        self.had_file
+    }
+
+    /// Whether anything was written.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// How many grants [Change::Revoke] matched and removed.
+    pub fn removed(&self) -> usize {
+        self.removed
+    }
+}
+
+impl TrustStore {
+    /// Look at what is recorded for a project and change it, all while no
+    /// other writer can. Use this rather than [TrustStore::answer] and another
+    /// call: in between, another process can record a no, which the second call
+    /// would undo.
+    ///
+    /// `around` is the root of a project whose [Answer::Declined] also stops
+    /// [Change::Trust] and [Change::Allow] here, such as the Git repository
+    /// around a source. `via` is as in [TrustStore::allow] for
+    /// [Change::Allow], and as in [TrustStore::set_answer] otherwise, also for
+    /// what an error means.
+    ///
+    /// Both roots are canonical, as [super::canonical_root] gives them, and need
+    /// not exist any more. All but [Change::Revoke] create the store as needed.
+    pub fn change(
+        &self,
+        root: &Path,
+        around: Option<&Path>,
+        change: Change,
+        via: &str,
+    ) -> Result<Outcome> {
+        let root = checked_root(root)?;
+        let name = file_name(&project_id(&root)?);
+        let create = !matches!(change, Change::Revoke(_));
+        let Some(locked) = self.locked(create)? else {
+            if create {
+                return Err(Error::invalid("trust store could not be created"));
+            }
+            return Ok(Outcome::Done(Changed {
+                before: None,
+                had_file: false,
+                changed: false,
+                removed: 0,
+            }));
+        };
+        // Readers take no lock, so they can be used here. What they find stays
+        // so, as every writer of every release takes it.
+        let no = matches!(change, Change::Untrust | Change::Ignore);
+        let before = match self.answer(&root) {
+            // A no replaces whatever is there.
+            Err(_) if no => None,
+            before => before?,
+        };
+        if matches!(change, Change::Trust | Change::Allow(_))
+            && let Some(around) = around
+            && self.answer(around)? == Some(Answer::Declined)
+        {
+            return Ok(Outcome::Declined(around.to_owned()));
+        }
+        let mut done = Changed {
+            before,
+            had_file: locked.has_project(&name)?,
+            changed: false,
+            removed: 0,
+        };
+        let yes = matches!(before, Some(Answer::Trusted | Answer::ContentsOnly));
+        done.changed = match change {
+            Change::Trust => self.trust_in(&locked, &name, &root, via)?,
+            Change::Allow(grant) => {
+                match before {
+                    Some(Answer::Declined) => return Ok(Outcome::Declined(root.into_owned())),
+                    Some(Answer::Revoked) if !self.clear_revoked_in(&locked, &name, &root)? => {
+                        return Ok(Outcome::Unclear);
+                    }
+                    _ => {}
+                }
+                self.allow_in(&locked, &name, &root, grant, via)?
+            }
+            Change::Revoke(Revoke::Grant(Grant::Project)) if yes => {
+                done.removed = 1;
+                self.record_no_in(&locked, &name, &root, Answer::Revoked, via)?
+            }
+            Change::Revoke(revoke) => {
+                done.removed = self.revoke_in(&locked, &name, &root, &revoke)?;
+                done.removed > 0
+            }
+            Change::Untrust => self.record_no_in(&locked, &name, &root, Answer::Revoked, via)?,
+            Change::Ignore => self.record_no_in(&locked, &name, &root, Answer::Declined, via)?,
+        };
+        Ok(Outcome::Done(done))
+    }
+}

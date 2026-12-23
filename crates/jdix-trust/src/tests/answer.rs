@@ -1574,3 +1574,133 @@ fn a_refusal_is_never_read_through_a_junction() {
         }
     }
 }
+
+/// What a test compares after two commands: the answer and the grants.
+fn recorded(fx: &Fixture) -> (Option<Answer>, Vec<String>) {
+    let grants = fx.store.load(&fx.root).unwrap();
+    let grants = grants.grants().map(ToString::to_string).collect();
+    (fx.answer(), grants)
+}
+
+fn change(fx: &Fixture, change: Change) -> Outcome {
+    let via = match change {
+        Change::Allow(_) => "jdix trust",
+        _ => VIA,
+    };
+    fx.store.change(&fx.root, None, change, via).unwrap()
+}
+
+/// A command that waits for the lock while another one finishes ends as if it
+/// had started after that one.
+#[test]
+fn a_change_never_acts_on_what_stood_before_it_had_the_lock() {
+    use super::super::store::BEFORE_LOCK;
+    let env = |name| Grant::env(name).unwrap();
+    let commands = [
+        Change::Trust,
+        Change::Allow(Grant::Project),
+        Change::Allow(env("A")),
+        Change::Revoke(Revoke::Grant(Grant::Project)),
+        Change::Revoke(Revoke::Grant(env("A"))),
+        Change::Untrust,
+        Change::Ignore,
+    ];
+    let starts: [&[Change]; 5] = [
+        &[],
+        &[Change::Allow(env("A"))],
+        &[Change::Trust, Change::Allow(env("A"))],
+        &[Change::Untrust],
+        &[Change::Ignore],
+    ];
+    for start in starts {
+        for waiting in &commands {
+            for other in &commands {
+                let what = format!("{start:?}, then {other:?} while {waiting:?} waits");
+                let [raced, ordered] = [fixture(), fixture()];
+                for first in start {
+                    change(&raced, first.clone());
+                    change(&ordered, first.clone());
+                }
+                let (store, root, late) = (raced.store.clone(), raced.root.clone(), other.clone());
+                BEFORE_LOCK.set(Some(Box::new(move || {
+                    let via = match late {
+                        Change::Allow(_) => "jdix trust",
+                        _ => VIA,
+                    };
+                    store.change(&root, None, late, via).unwrap();
+                })));
+                let outcome = change(&raced, waiting.clone());
+                assert!(BEFORE_LOCK.take().is_none(), "{what}");
+                change(&ordered, other.clone());
+                let expected = change(&ordered, waiting.clone());
+                match (&outcome, &expected) {
+                    // Each fixture has a root of its own.
+                    (Outcome::Declined(_), Outcome::Declined(_)) => {}
+                    _ => assert_eq!(outcome, expected, "{what}"),
+                }
+                assert_eq!(recorded(&raced), recorded(&ordered), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_change_says_what_it_found() {
+    let fx = fixture();
+    let done = |change_: Change| match change(&fx, change_) {
+        Outcome::Done(done) => done,
+        other => panic!("{other:?}"),
+    };
+    let project = || Change::Revoke(Revoke::Grant(Grant::Project));
+    // To revoke creates nothing.
+    assert!(!done(project()).changed());
+    assert!(!fx.store.dir().exists());
+
+    let first = done(Change::Allow(Grant::env("A").unwrap()));
+    assert_eq!((first.before(), first.changed()), (None, true));
+    assert!(!first.had_grants());
+    // A grant from before the yes counts with it.
+    let trusted = done(Change::Trust);
+    assert_eq!((trusted.before(), trusted.changed()), (None, true));
+    assert!(trusted.had_grants());
+    assert_eq!(recorded(&fx).0, Some(Trusted));
+    assert_eq!(fx.store.load(&fx.root).unwrap().env_names(), ["A"]);
+    assert!(!done(Change::Trust).changed());
+
+    let revoked = done(project());
+    assert_eq!((revoked.before(), revoked.removed()), (Some(Trusted), 1));
+    assert_eq!(recorded(&fx), (Some(Revoked), vec![]));
+    assert_eq!(done(project()).removed(), 0);
+
+    // A no around the project stops a yes and a grant, but not another no.
+    let around = fx.root.parent().unwrap();
+    fx.store.set_answer(around, Declined, VIA).unwrap();
+    for (change, stopped) in [
+        (Change::Trust, true),
+        (Change::Allow(Grant::Project), true),
+        (project(), false),
+        (Change::Untrust, false),
+    ] {
+        let outcome = fx.store.change(&fx.root, Some(around), change, VIA);
+        let expected = Outcome::Declined(around.to_owned());
+        assert_eq!(outcome.unwrap() == expected, stopped);
+        assert_eq!(fx.answer(), Some(Revoked));
+    }
+
+    // One that isn't understood ends only with a yes to the project.
+    fs::write(fx.refusal_file(), "{}").unwrap();
+    let grant = Change::Allow(Grant::Project);
+    assert_eq!(change(&fx, grant), Outcome::Unclear);
+    assert_eq!(recorded(&fx), (Some(Revoked), vec![]));
+    // The `via` of older releases stays reserved.
+    let via = "jdix trust";
+    assert!(fx.store.change(&fx.root, None, Change::Trust, via).is_err());
+    assert!(done(Change::Trust).changed());
+    assert_eq!(fx.answer(), Some(Trusted));
+
+    // A no replaces a project file that can't be read.
+    fs::write(fx.file(), "{}").unwrap();
+    let ignored = done(Change::Ignore);
+    assert_eq!((ignored.before(), ignored.had_grants()), (None, true));
+    assert_eq!(fx.answer(), Some(Declined));
+}

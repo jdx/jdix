@@ -29,11 +29,13 @@ Rather than scattering separate CLI approval flags across commands, `jdix trust`
 
 - **A yes is not enough for everything yet.** A trusted project's `shellHook`, code-bearing variables, Go modules and caches still need a grant each, from the table below.
 - **A no wins.** While a project is ignored or not trusted, no grant for it counts in any command, not even one that an earlier release of `jdix` adds later. `jdix dev` and `--hook` don't run its `shellHook` and fail, `jdix env` and `jdix x` leave out its code-bearing variables, its caches are not used, and its Go module names are not sent.
-- **A no does not stop everything yet.** `jdix run`, builds, and `jdix dev` without a hook or with `--no-hook` still work for an ignored project, and so does `--accept-flake-config`. The commands under `jdix nix` run hooks as Nix does, without asking for trust.
+- **A no does not stop everything yet.** `jdix run`, builds, and `jdix dev` without a hook or with `--no-hook` still work for an ignored project, and `--accept-flake-config` still uses its caches. The commands under `jdix nix` run hooks as Nix does, without asking for trust.
 - A Git repository's no also counts for a `path:` flake inside it.
 - `--allow` and `--revoke` record and remove single grants as before, and never make a project trusted as a whole. After `--untrust`, `--allow`, or a yes to a question, ends that no and starts anew with only that grant. `jdix` prints a line about it. The project is then no longer recorded as not trusted, but not trusted as a whole either. For an ignored project it fails: run `jdix trust` first. `--revoke project` on a trusted project takes the whole answer back, like `--untrust`.
 - `--untrust` and `--ignore` also work when the directory is gone, if you name it by the path that was trusted.
-- As root under `sudo`, `jdix` records nothing in the home of the account that ran `sudo`, which could not read it. Run it without `sudo`, or set `JDIX_TRUST_DIR` to a directory of root. A container that runs as root with a home of another account is not affected.
+- As root through `sudo`, `doas` or `pkexec`, `jdix` creates no trust store in the home of the account that became root, which could not read it. Run it as that account, or set `JDIX_TRUST_DIR` to a directory of root. A store that is there and belongs to root still works. `jdix` finds that account in `SUDO_UID`, `PKEXEC_UID`, or `DOAS_USER` with `/etc/passwd`, so without these, as in most containers, it creates the store.
+- The answer belongs to one exact directory. If that directory later becomes part of a Git repository, the answer of the repository counts instead.
+- If there is nothing to take back and the store can't be written, `--untrust` prints a warning that it recorded nothing, and succeeds. If there may be a yes, it fails.
 - `mise` and releases of `jdix` that don't know these answers yet find the grants removed, but not the no itself.
 
 ### Grant kinds
