@@ -102,6 +102,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 | Variables | What they decide |
 |---|---|
 | `CI` | Whether anybody can be asked |
+| `AC_APPCIRCLE`, `AGOLA_REPOSITORY_URL`, `APPCENTER_BUILD_ID`, `APPVEYOR`, `bamboo_planKey`, `BITBUCKET_COMMIT`, `BITRISE_IO`, `BUDDY_WORKSPACE_ID`, `BUILDER_OUTPUT`, `BUILDKITE`, `BUILD_NUMBER`, `CF_BUILD_ID`, `CIRCLECI`, `CIRRUS_CI`, `CI_NAME`, `CI_XCODE_PROJECT`, `CM_BUILD_ID`, `CODEBUILD_BUILD_ARN`, `CONTINUOUS_INTEGRATION`, `DRONE`, `DSARI`, `EARTHLY_CI`, `FLOWCI_JOB_BUILD_NUM`, `GERRIT_PROJECT`, `GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`, `GO_PIPELINE_LABEL`, `HARNESS_BUILD_ID`, `HUDSON_URL`, `JENKINS_URL`, `JX_CHART_REPOSITORY`, `LAYERCI`, `MAGNUM`, `NETLIFY`, `NEVERCODE`, `NOW_BUILDER`, `PROW_JOB_ID`, `RENDER`, `RUN_ID`, `SAILCI`, `SCREWDRIVER`, `SEMAPHORE`, `STRIDER`, `TEAMCITY_VERSION`, `TF_BUILD`, `TRAVIS`, `VELA_BUILD_NUMBER`, `VERCEL`, `XCS`; `NODE` if it contains `heroku`, `JOB_URL` if it contains `builds.sr.ht` | The same: mise takes these names of CI services for CI and then doesn't ask |
 | `JDIX_*`, `MISE_*`, `__MISE_*` | Every setting of jdix and mise, such as caches, keys and the trust store |
 | `XDG_CACHE_HOME`, `XDG_CONFIG_DIRS`, `XDG_DATA_HOME`, `XDG_STATE_HOME`; on Windows `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `USERPROFILE` | Where settings, trust records, caches and plugins are |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`, `CURL_HOME`, `CURL_CA_BUNDLE`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH` | Which server downloads go through, and which certificates count, also for the Git and curl that these tools run |
@@ -118,7 +119,7 @@ If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jd
 
 `SHELL` is left out without a warning, because nixpkgs sets it to its own Bash in every shell. Yours stays, and `jdix trust --allow env:SHELL` lets the project's through.
 
-Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. So do search paths and toolchain settings such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
+Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. `GOFLAGS`, `NODE` and `JOB_URL` are always left out when they contain the path of the dev shell's own output, because that path becomes one below the current directory. Search paths and toolchain settings stay too, such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
 
 ## Single-user store model
 
