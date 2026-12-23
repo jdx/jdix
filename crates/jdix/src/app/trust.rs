@@ -1172,6 +1172,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
                 "--attribute cannot be combined with other flags".into(),
             ));
         }
+        strict::known(ctx)?;
         if !ctx.config.strict_trust {
             return Err(Error::Usage(
                 "--attribute needs strict-trust; without it, a yes covers the whole project".into(),
@@ -1204,6 +1205,9 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     let root = project.root.clone();
     if let Some(no) = no {
         return refuse(&store, &root, no);
+    }
+    if !changes && !show {
+        strict::known(ctx)?;
     }
     if !changes && !show && ctx.config.strict_trust {
         let flake = project.flake(&project.start);
@@ -1539,11 +1543,10 @@ fn current(ctx: &Context, project: &Project, kind: BareKind) -> Result<Vec<(Stri
     })
 }
 
-/// The hook of the dev shell `target` names, captured once as `jdix dev`
-/// would, with the grant that pins that same text. A shell of another
-/// project is refused, since its grant would be recorded under `root`.
 /// The hook of `attribute` (empty for the default shell) in the flake in
-/// `dir`, which is passed as a path: a `#` in it is not an attribute.
+/// `dir`, which is passed as a path: a `#` in it is not an attribute. With
+/// the grant that pins that same text. A shell of another project is refused,
+/// since its grant would be recorded under the project's root.
 fn current_hook(
     ctx: &Context,
     project: &Project,
@@ -1552,7 +1555,13 @@ fn current_hook(
 ) -> Result<Option<(Grant, String)>> {
     let root = &project.root;
     let session = ctx.session()?;
-    let captured = devenv::capture_flake_available(&session, &project.flake(dir), attribute)?;
+    let flake = project.flake(dir);
+    let captured = match attribute {
+        "" => devenv::capture_flake_available(&session, &flake, "")?,
+        // A grant has the full attribute, which a short name could hide.
+        name => devenv::capture_flake_available(&session, &flake, &format!(".{name}"))
+            .or_else(|_| devenv::capture_flake_available(&session, &flake, name))?,
+    };
     let target = if attribute.is_empty() {
         dir.display().to_string()
     } else {

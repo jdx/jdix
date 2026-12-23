@@ -260,6 +260,24 @@ fn the_home_directory_is_no_project() {
     assert_ne!(home(&p.base).err().map(|err| err.why), Some(Why::Home));
 }
 
+/// The user's own link says nothing about the directory behind it.
+#[test]
+fn a_root_with_another_spelling_is_refused() {
+    let p = Project::new();
+    let link = p.base.join("link");
+    symlink(Path::new("/tmp"), &link).unwrap();
+    let app = p.base.join("link-to-app");
+    symlink(&p.root, &app).unwrap();
+    let dots = p.root.join("sub/..");
+    let slash = PathBuf::from(format!("{}/", p.root.display()));
+    for root in [&link, &app, &dots, &slash, &PathBuf::from(".")] {
+        let err = Check::new(p.me, root).run(None, [""; 0]).unwrap_err();
+        assert!(matches!(err.why, Why::Unknown(_)), "{err}");
+        assert_eq!(err.path(), root);
+    }
+    p.check().unwrap();
+}
+
 /// `/tmp` belongs to root and everybody may write there, so a `.git` in it says
 /// nothing about who asks.
 #[test]

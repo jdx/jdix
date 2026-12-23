@@ -82,7 +82,15 @@ impl std::error::Error for NotOwned {}
 /// This is about the files at this moment. A yes that was recorded because of
 /// it says nothing about files that another account puts there later.
 ///
-/// `root` is a canonical root, as [super::canonical_root] gives it.
+/// `root` must be a canonical root, as [super::canonical_root] gives it. Any
+/// other spelling of it, such as a link, is refused.
+///
+/// These are not looked at, so check them yourself or don't rely on them:
+///
+/// - what is in `.git`, such as its configuration, hooks and objects;
+/// - where a `.git` file points, as in a linked worktree or a submodule: that
+///   repository can belong to another account;
+/// - local inputs of a flake outside of `root`, unless `files` has them.
 pub fn check_owner<P: AsRef<Path>>(
     root: &Path,
     home: Option<&Path>,
@@ -154,6 +162,16 @@ impl<'a, A: Look> Check<'a, A> {
             if real.starts_with(self.root) || home.starts_with(self.root) {
                 return Err(NotOwned::new(self.root, Why::Home));
             }
+        }
+        // Only the owner of a link would be looked at, and a second spelling has
+        // no answer of its own.
+        match super::canonical_root(self.root) {
+            Ok(real) if real.as_os_str() == self.root.as_os_str() => {}
+            Ok(_) => {
+                let why = Why::Unknown("this is not its canonical path".into());
+                return Err(NotOwned::new(self.root, why));
+            }
+            Err(err) => return Err(NotOwned::new(self.root, Why::Unknown(err.to_string()))),
         }
         self.dir(self.root)?;
         self.file(Path::new(".git"))?;

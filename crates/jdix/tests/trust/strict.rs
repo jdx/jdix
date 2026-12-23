@@ -24,6 +24,27 @@ fn refused(fx: &Fixture, args: &[&str], attribute: &str) {
     assert_eq!(err.lines().last().unwrap().trim(), command);
 }
 
+/// Refused with a command that is typed as printed, and then allowed.
+/// `recorded` is what that command says that it recorded.
+fn printed_command_leads_back(fx: &Fixture, args: &[&str], recorded: &str) {
+    let out = run(fx, args);
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("strict trust is on"), "{args:?}: {err}");
+    let command = err.lines().last().unwrap().trim();
+    assert!(command.starts_with("jdix trust --attribute "), "{err}");
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let line = format!("jdix() {{ '{jdix}' \"$@\"; }}; {command}");
+    let out = fx.command("sh").args(["-c", &line]).output().unwrap();
+    assert_success(&out);
+    let said = format!(
+        "trusted exactly the current code of the {}\n",
+        recorded.replace('#', &format!("{}#", fx.flake.display()))
+    );
+    assert_eq!(stdout(&out), said, "{command}");
+    assert_success(&run(fx, args));
+}
+
 /// The shell command `line` on a terminal, run by `script`, which is script(1)
 /// with its environment: all it prints, after typing `answer` to `question`.
 /// None without a script(1) here.
@@ -289,6 +310,94 @@ mod shells {
         assert!(stderr(&shim("1")).contains("strict trust is on"));
     }
 
+    /// A project can use one name in several places. The printed command means
+    /// the shell that was refused, and no other.
+    #[test]
+    fn the_printed_command_means_the_refused_shell() {
+        let fx = Fixture::new();
+        let system = system();
+        let path = fx.flake.join("flake.nix");
+        let odd = "it's $(touch ran).y";
+        let text = fs::read_to_string(&path).unwrap();
+        let text = text.replacen(
+            "      number = 42;",
+            &format!(
+                r#"      devShells.${{system}} = {{
+        hello = mk "one" {{ }};
+        "{odd}" = mk "two" {{ }};
+        packages.${{system}}.hello = mk "three" {{ }};
+        devShells.${{system}}.hello = mk "four" {{ }};
+      }};
+      tools.shell = mk "five" {{ }};"#
+            ),
+            1,
+        );
+        fs::write(&path, text).unwrap();
+        let shells = format!("devShells.{system}");
+        let package = format!("packages.{system}.hello");
+        let names = [
+            package.clone(),
+            format!("{shells}.hello"),
+            format!("{shells}.\"{odd}\""),
+            "tools.shell".to_owned(),
+        ];
+        let lures = [
+            format!("{shells}.{package}"),
+            format!("{shells}.{shells}.hello"),
+        ];
+        for name in names.iter().chain(&lures) {
+            let drv = fx.eval_raw(&format!(".#{name}.drvPath"));
+            crate::keep_capture(&fx, &drv, variables());
+        }
+        strict(&fx);
+        // `.#.x` is exactly x, as Nix has it.
+        let references = names.each_ref().map(|name| format!(".#.{name}"));
+        let dev = |reference: &str| run(&fx, &["dev", reference, "--", "/bin/echo", "in"]);
+        for (i, name) in names.iter().enumerate() {
+            let args = ["dev", &references[i], "--", "/bin/echo", "in"];
+            printed_command_leads_back(&fx, &args, &format!("dev shell #{name}"));
+            for later in &references[i + 1..] {
+                assert_eq!(dev(later).status.code(), Some(1), "{name}: {later}");
+            }
+        }
+        for lure in &lures {
+            assert_eq!(dev(&format!(".#.{lure}")).status.code(), Some(1));
+        }
+        assert!(!fx.flake.join("ran").exists());
+    }
+
+    /// The same for the command that allows a hook.
+    #[test]
+    fn a_hook_grant_is_for_the_shell_it_names() {
+        let fx = Fixture::new();
+        let system = system();
+        let path = fx.flake.join("flake.nix");
+        let text = fs::read_to_string(&path).unwrap().replacen(
+            "      number = 42;",
+            r#"      devShells.${system}.packages.${system}.hello = mk "lure" { };"#,
+            1,
+        );
+        fs::write(&path, text).unwrap();
+        let package = format!("packages.{system}.hello");
+        for (name, hook) in [
+            (package.clone(), "echo hook-ran"),
+            (format!("devShells.{system}.{package}"), "echo lure"),
+        ] {
+            let drv = fx.eval_raw(&format!(".#.{name}.drvPath"));
+            let mut variables = variables();
+            variables["shellHook"] = exported(hook);
+            crate::keep_capture(&fx, &drv, variables);
+        }
+        let hook = jdix_trust::sha256_hex(b"echo hook-ran");
+        let pin = format!("hook:.#{package}=sha256:{hook}");
+        done(&fx, &["--allow", "project", "--allow", &pin]);
+        let out = run(&fx, &["dev", &format!(".#.{package}"), "--", "/bin/true"]);
+        assert_success(&out);
+        assert_eq!(stdout(&out), "hook-ran\n");
+        // A short name works, too.
+        done(&fx, &["--allow", &pin.replace(&package, "hello")]);
+    }
+
     /// `jdix` with `args` on a terminal: all it prints, after typing `answer` to
     /// the question. Without a question the answer is None. `after` is shell.
     fn typed(fx: &Fixture, args: &str, after: &str, answer: Option<&str>) -> Option<String> {
@@ -524,5 +633,80 @@ fn programs_and_packages_need_a_yes_to_their_store_paths() {
         let out = run(&fx, args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(stderr(&out).contains("is ignored"), "{}", stderr(&out));
+    }
+}
+
+/// Also for programs and packages, whatever else has the same name.
+#[test]
+fn the_printed_command_means_the_refused_program() {
+    let fx = Fixture::cached();
+    let system = system();
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen(
+            "        inherit hello fail;",
+            "        inherit hello fail;\n        packages.${system}.hello = fail;",
+            1,
+        )
+        .replacen(
+            "      apps.${system}.hello = {",
+            r#"      tools.hello = hello;
+      apps.${system}.apps.${system}.hello = {
+        type = "app";
+        program = "${fail}/bin/fail";
+      };
+      apps.${system}.hello = {"#,
+            1,
+        )
+        // Only static names of one set can be in several places.
+        .replace("apps.${system}", &format!("apps.{system}"));
+    fs::write(&path, text).unwrap();
+    strict(&fx);
+    let app = format!("apps.{system}.hello");
+    printed_command_leads_back(&fx, &["run", ".#hello"], &format!("app #{app}"));
+    let package = format!("packages.{system}.hello");
+    let args = ["x", ".#hello", "--", "hello"];
+    printed_command_leads_back(&fx, &args, &format!("package #{package}"));
+    // `--attribute tools.hello` would be a dev shell.
+    let out = run(&fx, &["x", ".#tools.hello", "--", "hello"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.ends_with("Run the same command on a terminal to review it\n"),
+        "{err}"
+    );
+}
+
+/// When `config.toml` can't tell whether it is on, no command guesses, and what
+/// runs nothing of the project works.
+#[test]
+#[cfg(unix)]
+fn an_unreadable_setting_stops_every_program() {
+    let fx = Fixture::cached();
+    let config = fx.config.join("jdix/config.toml");
+    fs::create_dir_all(&config).unwrap();
+    let stopped = |args: &[&str]| {
+        let out = run(&fx, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("config.toml"), "{args:?}: {err}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+    };
+    let programs: [&[&str]; 4] = [
+        &["run", ".#hello"],
+        &["x", ".#hello", "--", "hello"],
+        &["nix", "run", ".#hello"],
+        &["nix", "shell", ".#hello", "-c", "hello"],
+    ];
+    programs.iter().for_each(|args| stopped(args));
+    fs::remove_dir(&config).unwrap();
+    std::os::unix::fs::symlink(fx.base.join("gone"), &config).unwrap();
+    programs.iter().for_each(|args| stopped(args));
+    assert_success(&run(&fx, &["nix", "build", "--no-link", ".#hello"]));
+    fs::remove_file(&config).unwrap();
+    fs::write(&config, "warn-dirty = true # not strict-trust\n").unwrap();
+    for args in programs {
+        assert_success(&run(&fx, args));
     }
 }

@@ -17,8 +17,10 @@ pub struct Code {
     /// The flake's directory below `root`, or `.`.
     flake: String,
     attribute: String,
-    /// What `jdix trust --attribute` takes to find it again.
-    name: String,
+    /// `dev shell`, `app` or `package`.
+    kind: &'static str,
+    /// What `jdix trust --attribute` takes to find exactly this again.
+    name: Option<String>,
     sha256: String,
     /// What a person is shown.
     text: String,
@@ -78,19 +80,32 @@ fn shell(ctx: &Context, captured: &Captured) -> Result<Option<Code>> {
         root: origin.root.clone(),
         flake: origin.flake.clone(),
         attribute: origin.attribute.clone(),
-        name: shell_name(&origin.attribute),
+        kind: "dev shell",
+        name: Some(match kind_of(&origin.attribute) {
+            Some(Kind::Shell) => origin.attribute.clone(),
+            _ => format!(".{}", origin.attribute),
+        }),
         sha256: digest("shell", &json!(derivation)),
         text,
     }))
 }
 
-/// A package's dev shell is found by its short name: with the full one,
-/// `--attribute` means the package.
-fn shell_name(attribute: &str) -> String {
-    let mut parts = attribute.splitn(3, '.');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("packages" | "legacyPackages"), Some(_), Some(name)) => name.to_owned(),
-        _ => attribute.to_owned(),
+enum Kind {
+    Shell,
+    App,
+    Package,
+}
+
+/// What `jdix trust --attribute` takes a full attribute for. It then means only
+/// that one. A project can have the same names in several places, so a short
+/// name can lead to other code. With a dot before it, any attribute means its
+/// dev shell.
+fn kind_of(attribute: &str) -> Option<Kind> {
+    match attribute.split('.').next() {
+        Some("devShells" | "devShell") => Some(Kind::Shell),
+        Some("apps" | "defaultApp") => Some(Kind::App),
+        Some("packages" | "legacyPackages" | "defaultPackage") => Some(Kind::Package),
+        _ => None,
     }
 }
 
@@ -118,7 +133,13 @@ fn installable(flake: &Flake, resolved: &ResolvedInstallable) -> Option<Code> {
             dir => dir.into(),
         },
         attribute: closure.attribute.clone(),
-        name: closure.attribute.clone(),
+        kind: if app { "app" } else { "package" },
+        name: match kind_of(&closure.attribute) {
+            Some(Kind::App) => resolved.program.is_some(),
+            Some(Kind::Package) => true,
+            Some(Kind::Shell) | None => false,
+        }
+        .then(|| closure.attribute.clone()),
         sha256,
         text,
     })
@@ -130,7 +151,13 @@ impl Code {
     }
 
     fn shown(&self) -> String {
-        visible(&format!("{}#{}", self.root.display(), self.attribute))
+        let shown = format!(
+            "the {} {}#{}",
+            self.kind,
+            self.root.display(),
+            self.attribute
+        );
+        visible(&shown)
     }
 
     /// Show the code, and record a yes to it. `Change::Contents` is for a
@@ -177,15 +204,21 @@ impl Code {
         {
             return Ok(None);
         }
-        let named = Named::source(&self.root, &self.flake, path_source);
         let foreign = match trust::foreign(&self.root, &self.flake) {
             Some(foreign) => format!(" {foreign}."),
             None => String::new(),
         };
+        let how = match &self.name {
+            Some(name) => format!(
+                "Review it, then run:\n  {}",
+                Named::source(&self.root, &self.flake, path_source)
+                    .trust(&format!("--attribute {} ", trust::shell_word(name)))
+            ),
+            None => "Run the same command on a terminal to review it".into(),
+        };
         Ok(Some(format!(
-            "strict trust is on, and the code of {} is new or has changed.{foreign} Review it, then run:\n  {}",
+            "strict trust is on, and the code of {} is new or has changed.{foreign} {how}",
             self.shown(),
-            named.trust(&format!("--attribute {} ", trust::shell_word(&self.name)))
         )))
     }
 
@@ -204,24 +237,41 @@ fn is_path(reference: Option<&str>) -> bool {
 /// Fail unless all of the dev shell may run. True when strict trust decided:
 /// not when it is off, or for a flake that is no local project.
 pub fn check_shell(ctx: &Context, captured: &Captured, reference: Option<&str>) -> Result<bool> {
-    if !ctx.config.strict_trust {
+    if !undecided(ctx) {
         return Ok(false);
     }
-    match shell(ctx, captured)? {
-        Some(code) => code.check(is_path(reference)).map(|()| true),
-        None => Ok(false),
+    let Some(code) = shell(ctx, captured)? else {
+        return Ok(false);
+    };
+    known(ctx)?;
+    code.check(is_path(reference)).map(|()| true)
+}
+
+/// Whether strict trust is on, or can't be known.
+fn undecided(ctx: &Context) -> bool {
+    ctx.config.strict_trust || ctx.config.strict_trust_unknown.is_some()
+}
+
+/// Fail when nobody can tell whether strict trust is on. What runs none of a
+/// project's code works anyway.
+pub fn known(ctx: &Context) -> Result<()> {
+    match &ctx.config.strict_trust_unknown {
+        Some(why) => Err(Error::msg(why)),
+        None => Ok(()),
     }
 }
 
 /// Fail unless what `resolved` selects may run.
 pub fn check(ctx: &Context, flake: &Flake, resolved: &ResolvedInstallable) -> Result<()> {
-    let code = ctx
-        .config
-        .strict_trust
-        .then(|| installable(flake, resolved))
-        .flatten();
+    if !undecided(ctx) {
+        return Ok(());
+    }
+    let Some(code) = installable(flake, resolved) else {
+        return Ok(());
+    };
+    known(ctx)?;
     // Only `path:` leaves Git out at the top of a worktree.
-    code.map_or(Ok(()), |code| code.check(flake.git.is_none()))
+    code.check(flake.git.is_none())
 }
 
 /// Without a yes to the dev shell, leave out its Bash, its functions and the
@@ -233,12 +283,13 @@ pub fn data_only(
     reference: Option<&str>,
     ask: Ask,
 ) -> Result<Option<Vec<String>>> {
-    if !ctx.config.strict_trust {
+    if !undecided(ctx) {
         return Ok(None);
     }
     let Some(code) = shell(ctx, captured)? else {
         return Ok(None);
     };
+    known(ctx)?;
     let mut data = Captured {
         env: captured.env.clone(),
         outputs: captured.outputs.clone(),
@@ -286,10 +337,16 @@ pub fn trust_now(
 ) -> Result<bool> {
     let session = ctx.session()?;
     let attribute = attribute.unwrap_or_default();
-    let select = match attribute.split('.').next() {
-        Some("apps") => Some(Select::App(Some(attribute))),
-        Some("packages" | "legacyPackages") => Some(Select::Package(attribute)),
-        _ => None,
+    let kind = kind_of(attribute);
+    // With a dot, no other attribute with this name at its end is found.
+    let exact = match kind {
+        Some(_) => format!(".{attribute}"),
+        None => attribute.to_owned(),
+    };
+    let select = match kind {
+        Some(Kind::App) => Some(Select::App(Some(&exact))),
+        Some(Kind::Package) => Some(Select::Package(&exact)),
+        Some(Kind::Shell) | None => None,
     };
     let code = match select {
         Some(select) => {
@@ -298,7 +355,7 @@ pub fn trust_now(
             installable(&evaluation.flake, &evaluation.resolved)
         }
         None => {
-            let captured = devenv::capture_flake_available(&session, flake, attribute)?;
+            let captured = devenv::capture_flake_available(&session, flake, &exact)?;
             shell(ctx, &captured)?
         }
     }
