@@ -263,17 +263,22 @@ fn mount_below(objects: &[(&str, &Path)]) -> io::Result<Option<(PathBuf, PathBuf
             sources.insert(fs::canonicalize(source)?);
         }
     }
-    Ok(fs::read("/proc/self/mountinfo")?
+    let table = fs::read("/proc/self/mountinfo")?;
+    Ok(mount_points(&table).find_map(|mount| {
+        let object = mount
+            .ancestors()
+            .skip(1)
+            .find(|dir| sources.contains(*dir))?;
+        Some((mount.clone(), object.to_owned()))
+    }))
+}
+
+/// The mount points in a table in the format of proc_pid_mountinfo(5).
+fn mount_points(table: &[u8]) -> impl Iterator<Item = PathBuf> {
+    table
         .split(|byte| *byte == b'\n')
         .filter_map(|line| line.split(|byte| *byte == b' ').nth(4))
         .map(unescape)
-        .find_map(|mount| {
-            let object = mount
-                .ancestors()
-                .skip(1)
-                .find(|dir| sources.contains(*dir))?;
-            Some((mount.clone(), object.to_owned()))
-        }))
 }
 
 /// Refuse a closure that would exceed the kernel's mounts per namespace.
@@ -422,6 +427,31 @@ mod tests {
         unavailable
     }
 
+    /// The mounts in `table` at or below `dir`. Other programs mount and
+    /// unmount elsewhere at any time, so tests can't compare whole tables.
+    fn mounts_within(table: &[u8], dir: &Path) -> Vec<PathBuf> {
+        mount_points(table)
+            .filter(|mount| mount.starts_with(dir))
+            .collect()
+    }
+
+    #[test]
+    fn only_mounts_within_a_directory_count_as_left_behind() {
+        let table = br"22 1 0:20 / / rw - ext4 /dev/sda rw
+23 22 0:21 / /tmp rw shared:1 - tmpfs tmpfs rw
+24 23 0:22 / /tmp/a\040b\134c rw - tmpfs tmpfs rw
+25 24 0:23 /x /tmp/a\040b\134c/store/d ro - ext4 /dev/sda rw
+26 23 0:24 / /tmp/a\040b\134cd rw - overlay overlay rw
+27 22 0:4 net:[1] /run/docker/netns/1 rw - nsfs nsfs rw
+";
+        let dir = Path::new(r"/tmp/a b\c");
+        assert_eq!(
+            mounts_within(table, dir),
+            [dir.to_owned(), dir.join("store/d")]
+        );
+        assert!(mounts_within(table, &dir.join("build")).is_empty());
+    }
+
     #[test]
     fn a_closure_beyond_the_argument_limit_looks_the_same_to_its_builder() {
         if unavailable() {
@@ -442,9 +472,11 @@ mod tests {
             assert_eq!(direct, count <= most);
             let (stdout, stderr) = output(command);
             // Nothing is mounted on the host, and only the empty mount
-            // points that Bubblewrap also leaves remain.
-            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
-            assert!(!mounts.contains(host.path().to_str().unwrap()), "{mounts}");
+            // points that Bubblewrap also leaves remain. The kernel shows
+            // paths without symbolic links.
+            let table = fs::read("/proc/self/mountinfo").unwrap();
+            let left = mounts_within(&table, &fs::canonicalize(host.path()).unwrap());
+            assert!(left.is_empty(), "{left:?}");
             assert_eq!(fs::read_dir(store).unwrap().count(), count);
             assert!(fs::read_dir(store.join(name(0))).unwrap().next().is_none());
             assert!(fs::read(store.join(FILE)).unwrap().is_empty());
