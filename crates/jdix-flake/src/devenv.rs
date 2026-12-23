@@ -220,13 +220,15 @@ impl Captured {
             // Under `set -a` new functions are exported too. Without the
             // hook the group is a function, so that Bash itself puts `-a`
             // back when it returns: a command after the definitions could
-            // be one of them.
+            // be one of them. Bash before 4.4 has no `local -`, so there
+            // `-a` stays off rather than export package code.
             if !hook {
                 out += "nix_define_functions ()\n";
             }
             out += "{\n";
             if !hook {
-                out += "builtin unset -f nix_define_functions\nbuiltin local -\nbuiltin set +a\n";
+                out += "builtin unset -f nix_define_functions\n";
+                out += "[[ $- != *a* ]] || { builtin local - 2>/dev/null || builtin true; builtin set +a; }\n";
             }
             out += "[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
             for (name, body) in functions {

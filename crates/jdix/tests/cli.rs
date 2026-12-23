@@ -2900,7 +2900,7 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
     assert!(!text.contains("BASH_FUNC_greet"), "{text}");
 
     // `set -a` exports new functions. The caller's setting stays on.
-    let script = "set -a; eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
+    let script = "set -ae; eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
          greet; [[ $- == *a* ]] || exit 3\n\
          ! declare -F nix_define_functions || exit 4\n/usr/bin/env\n";
     let out = fx
