@@ -731,6 +731,173 @@ fn an_ignore_during_the_evaluation_counts() {
     }
 }
 
+/// The project of [project] as a Git repository, with the same flake in `N`, and
+/// a reference that takes `N` as a source of its own.
+fn with_source() -> (Fixture, std::path::PathBuf, String) {
+    let fx = project();
+    let source = fx.flake.join("N");
+    fs::create_dir(&source).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
+    assert_success(&fx.command("git").args(["init", "-q"]).output().unwrap());
+    let reference = format!("path:{}", source.display());
+    (fx, source, reference)
+}
+
+/// The commands that something of `reference` starts with, and one that goes on
+/// without the variables that carry code.
+fn starts(reference: &str) -> [String; 8] {
+    [
+        format!("run {reference}#hello"),
+        format!("x {reference}#hello -- hello"),
+        format!("dev --no-hook {reference} -- /bin/echo {HELLO}"),
+        format!("dev {reference} -- /bin/echo {HELLO}"),
+        format!("env --hook {reference}"),
+        format!("nix run {reference}#hello"),
+        format!("nix develop {reference} -c /bin/echo {HELLO}"),
+        format!("nix print-dev-env {reference}"),
+    ]
+}
+
+/// A no while a question is open counts, for the repository and for the source in
+/// it, whichever of them the yes would be for.
+#[test]
+fn an_ignore_during_the_question_counts() {
+    for strict in [false, true] {
+        for inner in [false, true] {
+            for command in ["dev", "env --hook"] {
+                let (fx, source, reference) = with_source();
+                let store = store(&fx);
+                let no = if inner { &source } else { &fx.flake };
+                let mut script = fx.command("script");
+                let mut question = QUESTION;
+                if strict {
+                    script.env("JDIX_STRICT_TRUST", "1");
+                    question = "Trust exactly this?";
+                }
+                let jdix = env!("CARGO_BIN_EXE_jdix");
+                let argv = match command {
+                    "env --hook" => "",
+                    _ => " -- /bin/echo started",
+                };
+                // Not typed, as another program starts it.
+                let line = format!("'{jdix}' {command} {reference}{argv}; echo code=$?");
+                let all = on_terminal(script, &line, question, Some("y\n"), || {
+                    store.set_answer(no, Answer::Declined, "test").unwrap();
+                });
+                let Some(all) = all else { return };
+                let case = format!("{command} strict={strict} inner={inner}: {all}");
+                assert!(all.contains("code=1"), "{case}");
+                assert!(all.contains("is ignored: you chose"), "{case}");
+                let (_, after) = all.rsplit_once(question).unwrap();
+                for ran in ["hook-ran", "started", CODE] {
+                    assert!(!after.contains(ran), "{case}");
+                }
+                assert_eq!(store.answer(no).unwrap(), Some(Answer::Declined), "{case}");
+            }
+        }
+    }
+}
+
+/// A record that can't be read hides no ignore in another one. If neither says
+/// so, what needs no answer goes on with a warning.
+#[test]
+fn an_unreadable_record_hides_no_ignore() {
+    if is_root() {
+        eprintln!("skipped: root can read everything");
+        return;
+    }
+    let (fx, source, reference) = with_source();
+    let store = store(&fx);
+    let file = |root: &std::path::Path, dir: &str| {
+        let id = jdix_trust::project_id(root).unwrap();
+        store.dir().join(format!("v1/{dir}/{id}.json"))
+    };
+    let refused = |out: &Out| out.err.contains("is ignored: you chose");
+    for (ignored, other) in [(&source, &fx.flake), (&fx.flake, &source)] {
+        let _ = fs::remove_dir_all(store.dir());
+        store.set_answer(ignored, Answer::Declined, "test").unwrap();
+        // It has a no as well, but nobody can tell which.
+        store.set_answer(other, Answer::Revoked, "test").unwrap();
+        mode(&file(other, "refusals"), 0);
+        assert!(store.answer(other).is_err());
+        for args in starts(&reference) {
+            for place in [Piped, Ci] {
+                let out = run_in(&fx, place, &args, None).unwrap();
+                let case = format!("{args} {place:?} {}: {}", ignored.display(), out.err);
+                assert_eq!(out.code, "1", "{case}");
+                assert!(refused(&out), "{case}");
+                assert!(
+                    !out.text.contains(HELLO) && !out.text.contains(CODE),
+                    "{case}"
+                );
+            }
+        }
+        let args = format!("env {reference}");
+        let out = run_in(&fx, Piped, &args, None).unwrap();
+        assert!(!out.text.contains(CODE), "{}", out.err);
+        // The other one alone.
+        store.set_answer(ignored, Answer::Trusted, "test").unwrap();
+        let args = format!("run {reference}#hello");
+        let out = run_in(&fx, Piped, &args, None).unwrap();
+        assert!(out.text.contains(HELLO), "{}", out.err);
+        assert_eq!(out.err.matches("nobody can tell whether").count(), 1);
+        let args = format!("dev {reference} -- /bin/true");
+        assert_eq!(run_in(&fx, Piped, &args, None).unwrap().code, "1");
+    }
+}
+
+/// An ignore could be in the place that the user named, so nothing starts if that
+/// can't be used.
+#[test]
+fn a_place_for_records_that_cannot_be_used_stops_everything() {
+    let fx = project();
+    done(&fx, &["--ignore"]);
+    for (name, value) in [
+        ("JDIX_TRUST_DIR", "relative"),
+        ("JDIX_TRUST_DIR", "/"),
+        ("HOME", "relative"),
+        ("XDG_STATE_HOME", "relative"),
+    ] {
+        let mut all = starts(".").to_vec();
+        all.push("x -- /usr/bin/env".into());
+        all.push("env".into());
+        for args in all {
+            let mut command = fx.jdix();
+            if name != "JDIX_TRUST_DIR" {
+                command.env_remove("XDG_STATE_HOME").env_remove("HOME");
+            }
+            let out = command.env(name, value).args(args.split(' ')).output();
+            let out = out.unwrap();
+            let (text, err) = (stdout(&out), stderr(&out));
+            let case = format!("{name}={value} {args}: {err}");
+            assert_eq!(out.status.code(), Some(1), "{case}");
+            assert_eq!(text, "", "{case}");
+            assert!(err.contains(name), "{case}");
+        }
+    }
+}
+
+/// Without any place for records, as in a small container, there is no ignore.
+#[test]
+fn without_a_place_for_records_programs_still_run() {
+    let fx = project();
+    let run = |args: &str| {
+        let mut command = fx.jdix();
+        for name in ["HOME", "XDG_STATE_HOME", "JDIX_TRUST_DIR"] {
+            command.env_remove(name);
+        }
+        let out = command.args(args.split(' ')).output().unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    run("build .#hello");
+    for args in ["run .#hello", "x .#hello -- hello", "nix run .#hello"] {
+        assert!(run(args).contains(HELLO), "{args}");
+    }
+    run("dev --no-hook -- /usr/bin/env");
+    run("nix develop -c /usr/bin/env");
+}
+
 fn is_root() -> bool {
     use std::os::unix::fs::MetadataExt;
     fs::metadata("/proc/self").unwrap().uid() == 0
@@ -740,12 +907,7 @@ fn is_root() -> bool {
 /// well, and a no to either one wins.
 #[test]
 fn a_source_in_a_worktree_shares_its_answer() {
-    let fx = project();
-    let source = fx.flake.join("N");
-    fs::create_dir(&source).unwrap();
-    fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
-    assert_success(&fx.command("git").args(["init", "-q"]).output().unwrap());
-    let reference = format!("path:{}", source.display());
+    let (fx, source, reference) = with_source();
     let args = format!("env --hook {reference}");
     let run = |place| run_in(&fx, place, &args, None);
     let store = store(&fx);

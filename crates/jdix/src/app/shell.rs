@@ -196,6 +196,9 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     if enter.data_only && !hook && !strict {
         self::data_only(ctx, &mut captured, &flake, reference, Vars::Command)?;
     }
+    if hook || !data_only {
+        decide::still(&flake)?;
+    }
     let cwd = std::env::current_dir()?;
     let script = captured.script_with(&cwd, hook);
     let gcroot = captured.dir(&session.root).display().to_string();

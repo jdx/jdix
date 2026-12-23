@@ -20,7 +20,15 @@ const VIA: &str = "jdix trust";
 const ANSWER_VIA: &str = concat!("jdix ", env!("CARGO_PKG_VERSION"));
 
 pub(super) fn store() -> Result<TrustStore> {
-    TrustStore::from_env().map_err(fail)
+    TrustStore::from_env().map_err(|err| {
+        let text = err.to_string();
+        // That a path has no name at its end doesn't say whose.
+        let ours = std::env::var_os("JDIX_TRUST_DIR").is_some_and(|dir| !dir.is_empty());
+        match ours && !text.contains("JDIX_TRUST_DIR") {
+            true => Error::msg(redact_text(&format!("JDIX_TRUST_DIR: {text}"))),
+            false => fail(err),
+        }
+    })
 }
 
 pub(super) fn fail(err: trust::Error) -> Error {
@@ -73,37 +81,51 @@ pub(super) fn standing_of(store: &TrustStore, source: &Path, project: PathBuf) -
     })
 }
 
-fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
-    let around = env_project(source)?;
-    let mut roots = vec![around.as_path()];
-    if around != source {
-        roots.push(source);
+/// The projects whose answers count for the source at `source`: the Git
+/// repository around it, and itself.
+fn roots(source: &Path) -> Result<Vec<PathBuf>> {
+    let mut roots = vec![env_project(source)?];
+    if roots[0] != source {
+        roots.push(source.to_owned());
     }
+    Ok(roots)
+}
+
+/// What [read_nos] found.
+struct Nos {
+    nos: Vec<No>,
+    /// Those of [roots] whose record can't be read, and why.
+    failed: Vec<(PathBuf, Error)>,
+}
+
+/// Every no that counts for the source at `source`, and the [roots] whose record
+/// can't be read. The only loop over them: one that can't be read must not hide
+/// what another one says.
+fn read_nos(store: &TrustStore, source: &Path) -> Result<Nos> {
     let mut nos = Vec::new();
-    let mut failed = None;
-    for root in roots {
-        let answer = match store.answer(root) {
-            Ok(answer) => answer,
+    let mut failed = Vec::new();
+    for root in roots(source)? {
+        let declined = match store.answer(&root) {
             Err(err) => {
-                failed = Some(err);
+                failed.push((root, fail(err)));
                 continue;
             }
-        };
-        let declined = match answer {
-            None | Some(Answer::Trusted | Answer::ContentsOnly) => continue,
-            Some(Answer::Declined) => true,
+            Ok(None | Some(Answer::Trusted | Answer::ContentsOnly)) => continue,
+            Ok(Some(Answer::Declined)) => true,
             // Any answer that is new here is no yes.
-            Some(_) => false,
+            Ok(Some(_)) => false,
         };
-        nos.push(No {
-            root: root.to_owned(),
-            declined,
-        });
+        nos.push(No { root, declined });
     }
-    match failed {
+    Ok(Nos { nos, failed })
+}
+
+fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
+    let Nos { nos, failed } = read_nos(store, source)?;
+    match failed.into_iter().next() {
         // The one that can't be read could be declined too, so nothing may be
         // asked, unless the other one is.
-        Some(err) if !nos.iter().any(|no| no.declined) => Err(fail(err)),
+        Some((_, err)) if !nos.iter().any(|no| no.declined) => Err(err),
         _ => Ok(nos),
     }
 }
@@ -114,6 +136,72 @@ pub(super) fn ignored_or_not(store: &TrustStore, source: &Path) -> Result<Option
     let nos = refusals(store, source)?;
     let declined = nos.iter().find(|no| no.declined);
     Ok((!nos.is_empty()).then(|| declined.map(|no| ignored(&no.root))))
+}
+
+/// Fail if the user ignores the source at `source` or the Git repository around
+/// it. For everything that runs, also what needs no yes: look right before it
+/// starts, as the user can say so at any time.
+///
+/// If a record can't be read, because it is damaged or the store is another
+/// account's, as under `sudo`, this goes on, unless there is or could be an
+/// ignore. If the user named a place for records that can't be used, one could be
+/// there. Without any place, as in a container without a home directory, there is
+/// none.
+pub(super) fn not_ignored(source: &Path) -> Result<()> {
+    let store = match store() {
+        Ok(store) => store,
+        Err(err) => {
+            let set = |name: &&str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+            let places = ["JDIX_TRUST_DIR", "HOME", "XDG_STATE_HOME"];
+            return match places.iter().find(|name| set(name)) {
+                None => Ok(()),
+                Some(name) => Err(Error::msg(format!(
+                    "{name} is set, but names no place for trust records, so nobody can tell whether you ignore {}: {err}",
+                    shown(source)
+                ))),
+            };
+        }
+    };
+    not_ignored_in(&store, source)
+}
+
+pub(super) fn not_ignored_in(store: &TrustStore, source: &Path) -> Result<()> {
+    let Nos { nos, failed } = read_nos(store, source)?;
+    let mut declined: Vec<PathBuf> = nos
+        .into_iter()
+        .filter(|no| no.declined)
+        .map(|no| no.root)
+        .collect();
+    let (mut unknown, mut denied) = (None, None);
+    for (root, err) in failed {
+        match store.refusal(&root) {
+            Ok(Some(Answer::Declined)) => declined.push(root),
+            Ok(_) => {}
+            // As in a container whose home is another account's.
+            Err(trust::Error::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                denied = Some((root, err));
+            }
+            Err(err) => unknown = Some(fail(err)),
+        }
+    }
+    if let Some(root) = declined.first() {
+        return Err(Error::msg(ignored(root)));
+    }
+    if let Some(err) = unknown {
+        return Err(err);
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some((root, err)) = denied
+        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        super::warn(&format!(
+            "nobody can tell whether {} is ignored: {err}",
+            shown(&root)
+        ));
+    }
+    Ok(())
 }
 
 /// Whose the project is, if not the user's: a clause for a question or refusal.

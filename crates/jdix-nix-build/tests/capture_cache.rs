@@ -244,8 +244,12 @@ fn keep_across_exec_holds_shared_lock_for_child_lifetime() {
             .unwrap()
             .contains(rustix::io::FdFlags::CLOEXEC)
     );
-    let mut child = Command::new("sleep")
-        .arg("30")
+    // Name the program by its full path. For a bare name, macOS starts a
+    // process for each directory in PATH until one has the program. A process
+    // whose start failed exits on its own, and until it has, it holds a copy
+    // of the locked descriptor that no one can wait for.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 30"])
         .stdin(Stdio::from(inherited))
         .spawn()
         .unwrap();

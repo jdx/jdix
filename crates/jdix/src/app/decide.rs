@@ -191,6 +191,8 @@ fn decide(store: &TrustStore, source: &Source<'_>, who: Who) -> Result<(Verdict,
     let standing = trust::standing_of(store, source.root, around.clone())?;
     let mut trusted = false;
     if standing.nos.is_empty() {
+        // A no that comes from now on is seen by [trust::not_ignored_in], before
+        // anything starts.
         for root in [&*around, source.root] {
             trusted |= store.answer(root).map_err(fail)? == Some(Answer::Trusted);
         }
@@ -213,8 +215,10 @@ fn decide(store: &TrustStore, source: &Source<'_>, who: Who) -> Result<(Verdict,
     Ok((verdict, standing))
 }
 
-/// Record a yes that ends each no but an ignore, also one that came just now.
+/// Record a yes that ends each no but an ignore. One that came just now, for the
+/// source or for the repository around it, makes this fail.
 fn record(store: &TrustStore, source: &Source<'_>, standing: &Standing) -> Result<PathBuf> {
+    trust::not_ignored_in(store, source.root)?;
     let around = trust::env_project(source.root)?;
     let others = standing.nos.iter().map(|no| &no.root);
     for root in std::iter::once(&around).chain(others.filter(|root| **root != around)) {
@@ -270,47 +274,15 @@ pub fn before(installable: &Installable) -> Result<()> {
     let Installable::Flake { flake, .. } = installable else {
         return Ok(());
     };
-    match (root_of(flake), trust::store()) {
-        (Some(root), Ok(store)) => not_ignored(&store, &root),
-        _ => Ok(()),
-    }
+    root_of(flake).map_or(Ok(()), |root| trust::not_ignored(&root))
 }
 
 /// Fail if the project is ignored, just before a program of it starts.
 pub fn still(flake: &Flake) -> Result<()> {
-    match (flake.is_remote(), trust::store()) {
-        (false, Ok(store)) => not_ignored(&store, &flake.root),
-        // Without a place for records, there is none.
-        _ => Ok(()),
+    match flake.is_remote() {
+        true => Ok(()),
+        false => trust::not_ignored(&flake.root),
     }
-}
-
-fn not_ignored(store: &TrustStore, root: &Path) -> Result<()> {
-    let err = match trust::ignored_or_not(store, root) {
-        Ok(Some(Some(ignored))) => return Err(Error::msg(ignored)),
-        Ok(_) => return Ok(()),
-        Err(err) => err,
-    };
-    // The record is damaged, or the store is another account's, as under `sudo`.
-    // What needs no yes goes on, unless there is or could be an ignore.
-    for root in [&*trust::env_project(root)?, root] {
-        match store.refusal(root) {
-            Ok(Some(Answer::Declined)) => return Err(Error::msg(trust::ignored(root))),
-            Ok(_) => {}
-            // As in a container whose home is another account's.
-            Err(jdix_trust::Error::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                warn(&format!(
-                    "nobody can tell whether {} is ignored: {err}",
-                    shown(root)
-                ));
-                return Ok(());
-            }
-            Err(err) => return Err(fail(err)),
-        }
-    }
-    Ok(())
 }
 
 /// For what runs without an answer: `jdix run`, `jdix x REF`, and a dev shell
@@ -364,7 +336,11 @@ pub fn hook(ctx: &Context, captured: &Captured, flake: &Flake) -> Result<bool> {
         program(ctx, flake)?;
         return Ok(false);
     }
-    hook_in(&trust::store()?, captured, &source, Who::now(ctx))
+    let store = trust::store()?;
+    let runs = hook_in(&store, captured, &source, Who::now(ctx))?;
+    // Also one that came during a question.
+    trust::not_ignored_in(&store, source.root)?;
+    Ok(runs)
 }
 
 fn hook_in(store: &TrustStore, captured: &Captured, source: &Source<'_>, who: Who) -> Result<bool> {
@@ -466,13 +442,19 @@ fn variables_in(
     let left_out = data.data_only(&accepted);
     if let Verdict::Record(command) = verdict {
         verdict = match record_typed(store, source, &standing, command) {
-            Ok(()) => return Ok(None),
+            Ok(()) => Verdict::Trusted,
             Err(err) => {
                 warn(&format!("could not trust {}: {err}", shown(source.root)));
                 // It can be ignored by now.
                 decide(store, source, Who::default())?.0
             }
         };
+    }
+    // Also one that came just now.
+    if matches!(verdict, Verdict::Trusted | Verdict::ThisRun)
+        && let Some(Some(ignored)) = trust::ignored_or_not(store, source.root)?
+    {
+        verdict = Verdict::Ignored(ignored);
     }
     let trusted = "If you trust its code, run:";
     let command = source.command(&standing);
