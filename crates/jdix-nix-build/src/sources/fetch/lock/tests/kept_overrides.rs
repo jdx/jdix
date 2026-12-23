@@ -423,6 +423,37 @@ fn an_update_does_not_open_another_place_than_the_reference_names() {
     }
 }
 
+// Nix before 2.28 repeats the directory in the URL. Either URL of an entry can have it.
+#[test]
+fn an_update_keeps_the_overrides_of_a_flake_in_a_subdirectory() {
+    let mut repos = Repos::new();
+    let inputs = repos.input("dep", "dep") + &repos.input("y", "y") + FOLLOWS;
+    let mine = GitRepo::new();
+    mine.commit(&[("sub/flake.nix", flake(&inputs).as_bytes())], TIME);
+    let url = format!("file://{}", mine.path().display());
+    let root = flake(&format!(r#"inputs.mine.url = "git+{url}?dir=sub";"#));
+    let old = json(lock(&root).lock());
+    repos.commit("dep", &(repos.input("x", "x") + &repos.input("z", "z")));
+    for repeated in [&[][..], &["original"], &["locked"], &["original", "locked"]] {
+        let mut old = old.clone();
+        for record in repeated {
+            old["nodes"]["mine"][record]["url"] = format!("{url}?dir=sub").into();
+        }
+        let new = FlakeLocker::new(&root, Some(&old.to_string()))
+            .update_inputs(["mine/dep"])
+            .resolve(offline)
+            .unwrap();
+        assert!(
+            new.warnings().is_empty(),
+            "{repeated:?}: {:?}",
+            new.warnings()
+        );
+        let dep = &json(new.lock())["nodes"]["dep"];
+        assert_eq!(dep["inputs"]["x"], json!(["mine", "y"]), "{repeated:?}");
+        assert!(dep["inputs"]["z"].is_string(), "{repeated:?}");
+    }
+}
+
 // What CodeRabbit found on #901: the updated flake names a local path itself, but
 // the user's flake decides that input.
 #[test]

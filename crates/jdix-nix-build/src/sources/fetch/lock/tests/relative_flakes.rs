@@ -536,6 +536,34 @@ fn an_update_reads_a_relative_flake_that_overrides_a_downloaded_one() {
     }
 }
 
+// Only the flake at the place that the reference names is the user's own.
+#[test]
+fn an_update_does_not_take_names_from_another_place_than_the_reference_names() {
+    let setup = Setup::new();
+    let repo = |text: &str| {
+        let repo = GitRepo::new();
+        repo.commit(&[("flake.nix", text.as_bytes())], TIME);
+        let url = format!("git+file://{}", repo.path().display());
+        let root = flake(&format!(r#"inputs.mine.url = "{url}";"#));
+        let lock = FlakeLocker::new(&root, None)
+            .resolve(|request| setup.fake.send(request))
+            .unwrap();
+        let mine = json(lock.lock())["nodes"]["mine"].take();
+        (repo, root, mine)
+    };
+    let (_named, root, named) = repo(&flake(""));
+    let (_other, _, other) = repo(&setup.naming());
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &[("flake.nix", &root)]);
+    let mut mine = other;
+    mine["original"] = named["original"].clone();
+    let lock = setup.lock(
+        json!({ "mine": mine }),
+        &[("root", "mine", "mine"), ("mine", "dep", "dep")],
+    );
+    setup.assert_refused(&snapshot(dir.path()), &lock, "mine/dep/lib");
+}
+
 #[test]
 fn an_update_refuses_what_no_relative_flake_of_the_user_names() {
     let setup = Setup::new();

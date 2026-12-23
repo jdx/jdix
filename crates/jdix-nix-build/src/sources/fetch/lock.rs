@@ -869,9 +869,7 @@ where
         let local = if named {
             is_local(&node.locked)
         } else {
-            is_local(&node.original)
-                && optional(&node.original, "type") == optional(&node.locked, "type")
-                && names_local_path(&node.original) == names_local_path(&node.locked)
+            is_local(&node.original) && locked_as_named(&node)
         };
         self.entries.push(Entry {
             downloaded: origin.downloaded || !local || copied,
@@ -1247,20 +1245,15 @@ where
             let place = self.place(&path[..above])?;
             return Ok(place.and_then(|place| place.join(&relative)));
         }
-        if let Some(place) = self.own.place(path) {
-            return Ok(Some(place));
-        }
         let (original, locked) = (node.original.clone(), node.locked.clone());
         // An entry that a downloaded flake names can be in the user's lock, but
-        // nothing here opens it, nor one that is locked to another place.
-        let elsewhere = optional(&original, "type") != Some("indirect")
-            && ["type", "path", "url"]
-                .iter()
-                .any(|key| original.get(*key) != locked.get(*key));
-        if (names_local_path(&original) || names_local_path(&locked))
-            && (self.entries[id].downloaded || elsewhere)
+        // nothing here opens it.
+        if self.entries[id].downloaded && (names_local_path(&original) || names_local_path(&locked))
         {
             return Ok(None);
+        }
+        if let Some(place) = self.own.place(path) {
+            return Ok(Some(place));
         }
         let source = self.locked_source(&original, &locked, &path.join("/"))?;
         self.charge(&source.archive);
@@ -1603,6 +1596,21 @@ fn same_declaration(recorded: &Attrs, declared: &Attrs) -> bool {
     let mut recorded = recorded.clone();
     recorded.insert("url".into(), url.into());
     recorded == *declared
+}
+
+// Whether an entry with a local reference is locked to the place that it names. Nix
+// 2.18 to 2.36 and jdix write the same path or URL in both records, but one of the URLs
+// can repeat the directory.
+fn locked_as_named(node: &Node) -> bool {
+    let (original, locked) = (&node.original, &node.locked);
+    let kind = optional(original, "type");
+    if kind != optional(locked, "type") {
+        return false;
+    }
+    let key = if kind == Some("path") { "path" } else { "url" };
+    original.get(key) == locked.get(key)
+        || kind == Some("git")
+            && without_directory(original).is_some_and(|url| without_directory(locked) == Some(url))
 }
 
 fn indirect(id: &str) -> Attrs {
