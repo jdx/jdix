@@ -19,4 +19,6 @@ pub mod events;
 pub mod progress;
 pub mod prompt;
 
-pub use situation::{PROGRESS_VAR, PROMPT_VARS, Situation, ci_value, prompt_opt_out};
+pub use situation::{
+    PROGRESS_VAR, PROMPT_VARS, Situation, ci_value, prompt_opt_out, signs_turned_off,
+};

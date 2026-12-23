@@ -20,7 +20,7 @@ pub enum FlakeRef {
     /// A local directory. `git` is None to detect a Git worktree, Some(false)
     /// for `path:` and Some(true) for `git+file:`. `params` is the query of
     /// a `path:` or `git+file:` URL, such as `ref` and `rev`, as written, or
-    /// that of a plain path, such as `.?dir=sub`.
+    /// that of a plain path, such as `.?dir=sub`. Names are decoded.
     Local {
         path: PathBuf,
         git: Option<bool>,
@@ -69,11 +69,11 @@ pub enum Installable {
 pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
     for (prefix, git) in [("path:", false), ("git+file://", true)] {
         if let Some(rest) = text.strip_prefix(prefix) {
-            let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+            let path = rest.split('?').next().unwrap_or(rest);
             return Ok(FlakeRef::Local {
                 path: PathBuf::from(path),
                 git: Some(git),
-                params: params(query),
+                params: jdix_nix_build::reference_parameters(text)?,
             });
         }
     }
@@ -95,15 +95,18 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
             owner: owner.into(),
             repo: repo.into(),
             reference: parts.next().map(str::to_owned),
+            // Resolving the reference checks them.
             params: params(raw_query.unwrap_or_default()),
             raw_query: raw_query.map(str::to_owned),
         });
     }
     if text.starts_with(['.', '/', '~']) || text.starts_with("?dir=") {
         // Without a value it is part of a file name.
-        let (text, query) = match text.split_once('?') {
-            Some((path, query)) if query.contains('=') => (path, query),
-            _ => (text, ""),
+        let (text, params) = match text.split_once('?') {
+            Some((path, query)) if query.contains('=') => {
+                (path, jdix_nix_build::reference_parameters(text)?)
+            }
+            _ => (text, BTreeMap::new()),
         };
         let text = if text.is_empty() { "." } else { text };
         let path = match text.strip_prefix('~') {
@@ -129,7 +132,7 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
         return Ok(FlakeRef::Local {
             path,
             git: None,
-            params: params(query),
+            params,
         });
     }
     if [
@@ -221,25 +224,27 @@ impl FlakeRef {
         let mut m = serde_json::Map::new();
         m.insert("id".into(), id.clone().into());
         if let Some(r) = reference {
+            let r = r.split('?').next().unwrap_or(r);
+            let params = jdix_nix_build::reference_parameters(reference.as_deref().unwrap_or(r));
+            for (name, value) in params.unwrap_or_default() {
+                m.insert(name, percent_decode(&value).into());
+            }
             let is_rev = r.len() == 40
                 && r.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            m.insert(if is_rev { "rev" } else { "ref" }.into(), r.clone().into());
+            m.insert(if is_rev { "rev" } else { "ref" }.into(), r.into());
         }
         m.insert("type".into(), "indirect".into());
         Some(serde_json::Value::Object(m))
     }
 }
 
-// As in Nix, the first value counts, and a name without a value is ignored.
 fn params(query: &str) -> BTreeMap<String, String> {
-    let mut params = BTreeMap::new();
-    for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
-        params
-            .entry(key.to_owned())
-            .or_insert_with(|| value.to_owned());
-    }
-    params
+    query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
 }
 
 /// Parse `flake#attr^outputs` or a store path. A bare path or flake
@@ -366,7 +371,6 @@ mod tests {
             (".?dir=sub", ".", None, "sub"),
             ("?dir=sub", ".", None, "sub"),
             ("./a?dir=sub", "./a", None, "sub"),
-            ("/a?dir=sub&dir=other", "/a", None, "sub"),
             ("~/a?dir=sub", "/home/u/a", None, "sub"),
             ("path:/a?dir=sub", "/a", Some(false), "sub"),
             ("git+file:///a?dir=sub", "/a", Some(true), "sub"),
@@ -374,6 +378,9 @@ mod tests {
             ("./a?b", "./a?b", None, ""),
         ] {
             assert_eq!(parse(text), (path.into(), git, dir.into()), "{text}");
+        }
+        for text in ["/a?dir=sub&dir=sub", "path:/a?dir", "git+file:///a?dir=a&x"] {
+            assert!(parse_flake(text, None).is_err(), "{text}");
         }
     }
 

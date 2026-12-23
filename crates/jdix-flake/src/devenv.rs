@@ -7,6 +7,7 @@
 //! package code.
 use crate::flakeref::{FlakeRef, Installable};
 use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
+use crate::source::Flake;
 use crate::{Error, Result, store};
 #[cfg(target_os = "linux")]
 use jdix_nix_build::ShellVariable;
@@ -69,6 +70,26 @@ fn code_bearing(name: &str, var: &Value) -> bool {
             .any(|(inert, value)| *inert == name && var["value"] == *value)
 }
 
+/// Whether a captured variable steers jdix, mise, Nix or Go (see
+/// [jdix_core::steers]). One that is not exported counts as in
+/// [code_bearing], and proxies are read in lowercase too.
+///
+/// An ordinary value counts as well when it has a path of the shell's own
+/// `outputs`: that becomes one below the current directory, whose name can
+/// then mean something else.
+fn steering(name: &str, var: &Value, outputs: &BTreeMap<String, String>) -> bool {
+    let is_final = |value: &str| !outputs.values().any(|path| value.contains(path.as_str()));
+    var["value"]
+        .as_str()
+        .filter(|value| is_final(value))
+        .map_or(jdix_core::is_steering(name), |value| {
+            jdix_core::steers(name, value)
+        })
+        && (var["type"] == "exported"
+            || !name.bytes().any(|b| b.is_ascii_lowercase())
+            || name.ends_with("_proxy"))
+}
+
 /// A captured environment and where its inputs live.
 #[derive(Serialize, Deserialize)]
 pub struct Captured {
@@ -116,22 +137,44 @@ impl Captured {
             .collect()
     }
 
-    /// Remove the variables that carry code, except those in `accepted`,
-    /// and return the names removed. A caller that applies or prints the
+    /// Names of the variables that steer jdix, mise, Nix or Go, sorted (see
+    /// [jdix_core::steers]).
+    pub fn steering(&self) -> Vec<&str> {
+        let Some(vars) = self.env["variables"].as_object() else {
+            return Vec::new();
+        };
+        vars.iter()
+            .filter(|(name, var)| steering(name, var, &self.outputs))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Remove the variables that carry code or steer jdix, mise, Nix or Go,
+    /// except those in `accepted`, and return the names removed, sorted.
+    /// `SHELL` and `XDG_DATA_DIRS` are removed too but not returned. stdenv sets
+    /// the first in every shell to its own Bash, and `jdix dev` and mise start
+    /// what it names. Shells load completions from the second, which stdenv
+    /// sets in most shells. A caller that applies or prints the
     /// shell without running its approved hook does this first, whatever
     /// form it uses. `accepted` holds the user's `env:<VAR>` grants, never
     /// names a project chose.
     pub fn data_only(&mut self, accepted: &[&str]) -> Vec<String> {
-        let policy = jdix_core::EnvPolicy::DenylistExcept(accepted);
-        let removed: Vec<String> = self
+        let mut removed: Vec<String> = self
             .code_bearing()
             .into_iter()
-            .filter(|name| !policy.allows(name))
+            .chain(self.steering())
+            .filter(|name| !accepted.iter().any(|n| n.eq_ignore_ascii_case(name)))
             .map(str::to_owned)
             .collect();
+        removed.sort();
         if let Some(vars) = self.env["variables"].as_object_mut() {
             for name in &removed {
                 vars.remove(name);
+            }
+            for name in ["SHELL", "XDG_DATA_DIRS"] {
+                if !accepted.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    vars.remove(name);
+                }
             }
         }
         removed
@@ -152,11 +195,14 @@ impl Captured {
     /// Without the hook, nothing in it runs package code: its commands run
     /// before the captured `PATH` and functions are in place. It still sets
     /// every captured variable: call [Self::data_only] first to leave out
-    /// those that carry code.
+    /// those that carry code or steer the user's tools.
     pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
-        let mut out = String::from(
-            "unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n",
-        );
+        let mut out = String::from("unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\n");
+        // Without a value to put before it, the caller's stays as it is.
+        let data_dirs = hook || self.env["variables"]["XDG_DATA_DIRS"].is_object();
+        if data_dirs {
+            out += "XDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n";
+        }
         // The caller's own `mktemp`, as it was before any of this.
         out += "export NIX_BUILD_TOP=\"$(command mktemp -d -t nix-shell.XXXXXX)\"\n";
         for name in ["TMP", "TMPDIR", "TEMP", "TEMPDIR"] {
@@ -199,7 +245,9 @@ impl Captured {
             }
         }
         out += "PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n";
-        out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
+        if data_dirs {
+            out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
+        }
         // Without the hook, a function called `builtin` is left out: the
         // script, and much shell integration, relies on that command to get
         // past functions.
@@ -581,12 +629,18 @@ fn function_body(declared: &str) -> String {
 /// if one of the flake's locked inputs cannot be had.
 pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
     let (flake, attr) = shell(session, text)?;
-    capture_flake(session, &flake, &attr, Missing::Refuse)
+    Ok(capture_flake(session, &flake, &attr, Missing::Refuse)?.0)
 }
 
 /// Like [capture], but go on without inputs that cannot be had unless
 /// evaluation needs one.
 pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captured> {
+    Ok(capture_source(session, text)?.0)
+}
+
+/// [capture_available], also returning the flake that the shell comes from, for
+/// a caller that looks at its files before it runs any of the shell.
+pub fn capture_source(session: &Session, text: Option<&str>) -> Result<(Captured, Flake)> {
     let (flake, attr) = shell(session, text)?;
     capture_flake(session, &flake, &attr, Missing::Record)
 }
@@ -596,13 +650,13 @@ pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captur
 /// part of the path.
 pub fn capture_dir(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
     let flake = flake_in(dir)?;
-    capture_flake(session, &flake, attr, Missing::Refuse)
+    Ok(capture_flake(session, &flake, attr, Missing::Refuse)?.0)
 }
 
 /// [capture_available] for a directory, as [capture_dir].
 pub fn capture_dir_available(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
     let flake = flake_in(dir)?;
-    capture_flake(session, &flake, attr, Missing::Record)
+    Ok(capture_flake(session, &flake, attr, Missing::Record)?.0)
 }
 
 /// [capture_available] for a parsed reference.
@@ -614,7 +668,7 @@ pub fn capture_flake_available(
     if cfg!(not(target_os = "linux")) {
         return Err(unsupported());
     }
-    capture_flake(session, flake, attr, Missing::Record)
+    Ok(capture_flake(session, flake, attr, Missing::Record)?.0)
 }
 
 // The flake and attribute that `text` selects.
@@ -647,7 +701,7 @@ fn capture_flake(
     flake: &FlakeRef,
     attr: &str,
     missing: Missing,
-) -> Result<Captured> {
+) -> Result<(Captured, Flake)> {
     let fetches = session.fetches();
     let selected = Select::DevShell((!attr.is_empty()).then_some(attr));
     let evaluation = session.evaluate_with(flake, selected, &fetches, missing)?;
@@ -691,14 +745,16 @@ fn capture_flake(
     {
         drop(runtime);
         session.maybe_auto_gc();
-        return Ok(with_origin(saved));
+        let saved = with_origin(saved);
+        return Ok((saved, evaluation.flake));
     }
 
     let plan = dev_shell_plan(session, &evaluation, &runtime, &fetches)?;
     let captured = capture_plan(session, &plan, closure.drv_path.as_str(), &runtime)?;
     drop(runtime);
     session.maybe_auto_gc();
-    Ok(with_origin(captured))
+    let captured = with_origin(captured);
+    Ok((captured, evaluation.flake))
 }
 
 /// Whether kept prefix `id` still holds the capture of `drv_path`. After
@@ -824,7 +880,7 @@ fn local_plan(
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
-        recorded.realize_dev_shell_trusted_asking(closure, |request| send(request), ask)
+        recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
     Ok(plan)
 }
@@ -1185,6 +1241,105 @@ eval \"${shellHook:-}\"
                 !text.contains("BASH_ENV") && !text.contains("$(x)"),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn data_only_leaves_out_what_steers_the_users_tools() {
+        let set = |entries: &[(&str, &str, Value)]| {
+            let mut shell = captured();
+            let vars = shell.env["variables"].as_object_mut().unwrap();
+            for (name, kind, value) in entries {
+                vars.insert((*name).into(), json!({ "type": kind, "value": value }));
+            }
+            shell
+        };
+        let mut names = jdix_core::STEERING.to_vec();
+        names.extend(["JDIX_X", "MISE_X", "__MISE_X", "https_proxy"]);
+        for name in &names {
+            let mut shell = set(&[
+                // Some names count only with a value that says so.
+                (name, "exported", json!("heroku builds.sr.ht")),
+                ("GOROOT", "exported", json!("x")),
+            ]);
+            assert!(shell.code_bearing().is_empty(), "{name}");
+            // A grant for a similar name does not help, one for this does.
+            let similar = format!("{name}_");
+            assert!(shell.data_only(&[name]).is_empty(), "{name}");
+            assert_eq!(shell.steering(), [*name]);
+            assert_eq!(shell.data_only(&[&similar, "GOROOT"]), [*name]);
+            assert!(shell.steering().is_empty());
+            for text in [
+                shell.json(),
+                shell.script_with(Path::new("/work"), false),
+                format!("{:?}", shell.exported(Path::new("/work"))),
+            ] {
+                assert!(text.contains("GOROOT") && !text.contains(name), "{text}");
+            }
+        }
+
+        let mut shell = set(&[
+            ("GOFLAGS", "exported", json!("-mod=vendor -trimpath")),
+            // Assigned, these replace what the caller exports.
+            ("CI", "var", json!("1")),
+            ("GOPROXY", "array", json!(["x"])),
+            ("no_proxy", "var", json!("x")),
+            ("JDIX_X", "associative", json!({ "a": "b" })),
+            // Names compare without case, as on Windows.
+            ("Jdix_Root", "exported", json!("x")),
+            ("nix_config", "exported", json!("x")),
+            // Not exported and not a name anything reads.
+            ("ci", "var", json!("1")),
+            ("BASH_ENV", "exported", json!("x")),
+        ]);
+        assert_eq!(
+            shell.data_only(&[]),
+            [
+                "BASH_ENV",
+                "CI",
+                "GOPROXY",
+                "JDIX_X",
+                "Jdix_Root",
+                "nix_config",
+                "no_proxy"
+            ]
+        );
+        assert!(shell.json().contains("-mod=vendor"));
+
+        // An ordinary value stays, unless it has a path that is still to be
+        // replaced by one below the current directory.
+        for (path, removed) in [
+            ("/nix/store/bbbb-node", false),
+            ("/nix/store/aaaa-shell", true),
+        ] {
+            for (name, value) in [
+                ("GOFLAGS", format!("-mod=vendor -tags={path}")),
+                ("JOB_URL", format!("file://{path}/job")),
+                ("NODE", format!("{path}/bin/node")),
+            ] {
+                for kind in ["exported", "var"] {
+                    let mut shell = set(&[(name, kind, json!(value))]);
+                    let names = shell.data_only(&[]);
+                    assert_eq!(names == [name], removed, "{name}={value}");
+                    assert_eq!(names.is_empty(), !removed, "{name}={value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn data_only_leaves_out_shell_without_naming_it() {
+        for kind in ["exported", "var"] {
+            let mut shell = captured();
+            let vars = shell.env["variables"].as_object_mut().unwrap();
+            for name in ["SHELL", "shell"] {
+                vars.insert(name.into(), json!({ "type": kind, "value": "/x/sh" }));
+            }
+            assert!(shell.data_only(&["SHELL"]).is_empty());
+            assert!(shell.env["variables"]["SHELL"].is_object());
+            assert!(shell.data_only(&["CI"]).is_empty());
+            assert!(shell.env["variables"]["SHELL"].is_null());
+            assert!(shell.env["variables"]["shell"].is_object());
         }
     }
 

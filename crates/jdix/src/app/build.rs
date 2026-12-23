@@ -30,6 +30,9 @@ pub fn build(ctx: &Context, cmd: Build) -> Result<()> {
     let mut built = Vec::new();
     let mut failures = Vec::new();
     each(&session, &texts, |text, target| {
+        if let Ok(Target::Package(package, _)) = &target {
+            super::decide::build(ctx, package.flake);
+        }
         match target.and_then(|target| build_one(&session, target)) {
             Ok(b) => built.push(b),
             Err(err) if ctx.globals.keep_going => {

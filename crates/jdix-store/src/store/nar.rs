@@ -43,9 +43,10 @@ fn verbatim(target: &Path) -> io::Result<PathBuf> {
 }
 
 /// Any other link below an object's root: one that stays inside the object, or
-/// one to exactly `/dev/null`, which is kept as signed and never followed.
+/// one of the few NixOS makes to a file of the system, which is kept as signed
+/// and never followed.
 fn check_link(target: &[u8], depth: usize) -> io::Result<()> {
-    if depth > 0 && jdix_core::is_null_device_link(target) {
+    if depth > 0 && jdix_core::is_system_link(target) {
         return Ok(());
     }
     nar::check_link(target, depth)

@@ -416,8 +416,9 @@ impl Client {
     /// directories, regular files or a single alias to a regular sibling file.
     /// Relative root symlinks, links through symlinked dependency directories and
     /// targets containing `..` after a named component are unsupported.
-    /// A link whose target is exactly `/dev/null` is kept as it is unless it
-    /// is the object itself. NixOS writes one for a disabled systemd unit.
+    /// A link to one of the few files of the system that NixOS links to
+    /// ([jdix_core::is_system_link]), such as `/dev/null` for a disabled
+    /// systemd unit, is kept as it is unless it is the object itself.
     /// Earlier releases refuse relative links into a dependency, so they
     /// cannot verify, reuse or collect a store that holds such an object.
     pub fn install<R: Read>(

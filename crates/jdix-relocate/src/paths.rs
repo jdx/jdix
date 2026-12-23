@@ -494,6 +494,17 @@ impl Paths {
             })
     }
 
+    /// Whether `path` starts with a closure object's path in another case,
+    /// also of the store directory or the hash part. [Self::rewrite] would
+    /// not map it to that object.
+    pub(super) fn in_other_case(&self, path: &[u8]) -> bool {
+        self.by_source.keys().any(|source| {
+            path.get(..source.len()).is_some_and(|head| {
+                head != source.as_bytes() && head.eq_ignore_ascii_case(source.as_bytes())
+            })
+        })
+    }
+
     /// Replace complete references at exactly the same byte offsets, including
     /// strings used outside loader metadata, e.g. glibc's compiled-in paths.
     /// Like Nix, treat a path whose hash part names no object of the closure
@@ -613,7 +624,10 @@ impl Paths {
             // such as /nix//store/./<object>. Keep the suffix byte-for-byte:
             // trailing slashes and /. require a directory.
             let Ok(relative) = target.strip_prefix(STORE) else {
-                if depth > 0 && allowed_external(target) {
+                if depth > 0
+                    && (allowed_external(target)
+                        || jdix_core::is_system_link(target.as_os_str().as_bytes()))
+                {
                     return Ok(target.to_path_buf());
                 }
                 return Err(unsupported(format!(

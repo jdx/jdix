@@ -323,20 +323,30 @@ pub fn encode_dir(dir: &str) -> String {
 /// None if it has no such parameter. Nothing is searched for in `dir`: a
 /// missing flake there is an error, as in Nix.
 pub fn selected_dir(flake: &FlakeRef) -> Result<Option<SelectedDir>> {
+    find_selected_dir(flake).map_err(printable)
+}
+
+fn find_selected_dir(flake: &FlakeRef) -> Result<Option<SelectedDir>> {
     let FlakeRef::Local { path, git, params } = flake else {
         return Ok(None);
     };
-    refuse_params(flake)?;
+    check_params(flake)?;
     let Some(param) = params.get("dir") else {
         return Ok(None);
     };
+    let decoded = percent_decode(param);
+    // Only for messages. Another URL can be here by mistake.
+    let mut shown = shown_path(Path::new(&decoded));
+    if shown == decoded {
+        shown.clone_from(param);
+    }
     let start = canonical(path)?;
     let repo_root = git_root(&start);
     let (root, git) = match git {
         Some(true) => {
             if repo_root.as_ref() != Some(&start) {
                 return Err(Error::msg(format!(
-                    "'{}' is not the top directory of a Git repository, which 'dir={param}' starts from",
+                    "'{}' is not the top directory of a Git repository, which 'dir={shown}' starts from",
                     start.display()
                 )));
             }
@@ -349,7 +359,7 @@ pub fn selected_dir(flake: &FlakeRef) -> Result<Option<SelectedDir>> {
             let git = repo_root.is_some();
             if repo_root.is_some_and(|root| root != found) {
                 return Err(Error::msg(format!(
-                    "'dir={param}' cannot be used with the flake in '{}', which is not at the top of its Git repository",
+                    "'dir={shown}' cannot be used with the flake in '{}', which is not at the top of its Git repository",
                     found.display()
                 )));
             }
@@ -357,47 +367,119 @@ pub fn selected_dir(flake: &FlakeRef) -> Result<Option<SelectedDir>> {
         }
     };
     let mut dir = root.clone();
-    for name in dir_names(&percent_decode(param)) {
+    for name in dir_names(&decoded) {
         dir.push(name);
         if dir.is_symlink() {
             return Err(Error::msg(format!(
-                "'dir={param}' leads through the symbolic link '{}'",
-                dir.display()
+                "'dir={shown}' leads through the symbolic link '{}'",
+                shown_path(&dir)
             )));
         }
     }
     if !dir.join("flake.nix").is_file() {
         return Err(Error::msg(format!(
             "path '{}' does not contain a 'flake.nix'",
-            dir.display()
+            shown_path(&dir)
         )));
     }
     Ok(Some(SelectedDir { root, dir, git }))
 }
 
-// The worktree is read, so a selected ref or rev cannot be honored.
-fn refuse_params(flake: &FlakeRef) -> Result<()> {
-    let FlakeRef::Local { git, params, .. } = flake else {
-        return Ok(());
+/// What the parameters of a local reference ask for, apart from `dir`.
+#[derive(Default)]
+struct Options {
+    nar_hash: Option<String>,
+    last_modified: Option<u64>,
+    shallow: bool,
+}
+
+// Every parameter is used or refused here.
+fn check_params(flake: &FlakeRef) -> Result<Options> {
+    read_params(flake).map_err(printable)
+}
+
+// Parameters are decoded, so an error can repeat control characters.
+fn printable(err: Error) -> Error {
+    match err {
+        Error::Msg(text) => Error::Msg(jdix_nix_build::printable_text(&text)),
+        Error::Unsupported(text) => Error::Unsupported(jdix_nix_build::printable_text(&text)),
+    }
+}
+
+fn read_params(flake: &FlakeRef) -> Result<Options> {
+    let mut options = Options::default();
+    let FlakeRef::Local { path, git, params } = flake else {
+        return Ok(options);
     };
-    if params.contains_key("ref") || params.contains_key("rev") {
-        return Err(Error::Unsupported(
-            "selecting a ref or rev of a local flake yet; check out that revision instead".into(),
-        ));
+    if params.is_empty() {
+        return Ok(options);
     }
-    if git.is_none()
-        && let Some(name) = params.keys().find(|name| *name != "dir")
-    {
-        return Err(Error::Unsupported(format!(
-            "the parameter '{name}' of a local path"
-        )));
+    let git = match git {
+        Some(git) => *git,
+        None => git_root(&canonical(path)?).is_some(),
+    };
+    for (name, value) in params {
+        let value = percent_decode(value);
+        let invalid = || Error::msg(format!("invalid value '{value}' of the parameter '{name}'"));
+        match (name.as_str(), git) {
+            ("dir", _) => {}
+            ("narHash", _) => options.nar_hash = Some(value),
+            // The worktree is read, so a selected ref or rev cannot be honored.
+            ("ref" | "rev", _) => {
+                return Err(Error::Unsupported(
+                    "selecting a ref or rev of a local flake yet; check out that revision instead"
+                        .into(),
+                ));
+            }
+            ("lastModified", false) => {
+                options.last_modified = Some(value.parse().map_err(|_| invalid())?);
+            }
+            ("shallow" | "submodules" | "allRefs" | "lfs" | "exportIgnore", true) => {
+                match (value.as_str(), name.as_str()) {
+                    ("0" | "false", _) => {}
+                    ("1" | "true", "shallow") => options.shallow = true,
+                    ("1" | "true", _) => {
+                        return Err(Error::Unsupported(format!(
+                            "the parameter '{name}' of a local flake yet"
+                        )));
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
+            _ => {
+                let kind = if git { "Git repository" } else { "directory" };
+                return Err(Error::Unsupported(format!(
+                    "the parameter '{name}' of a local {kind}"
+                )));
+            }
+        }
     }
-    Ok(())
+    Ok(options)
 }
 
 /// Snapshot a local flake. `warn_dirty` reports a dirty Git tree.
 pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result<Flake> {
-    refuse_params(flake)?;
+    let options = check_params(flake)?;
+    let flake = open_local(report, warn_dirty, flake, &options)?;
+    // Before anything in the source is used.
+    if let Some(expected) = options.nar_hash {
+        let found = flake.snapshot.nar_hash();
+        if jdix_store::source::canonical_nar_hash(&expected).as_deref() != Some(found) {
+            return Err(printable(Error::msg(format!(
+                "NAR hash mismatch in '{}': expected '{expected}', got '{found}'",
+                flake.url()
+            ))));
+        }
+    }
+    Ok(flake)
+}
+
+fn open_local(
+    report: &dyn Reporter,
+    warn_dirty: bool,
+    flake: &FlakeRef,
+    options: &Options,
+) -> Result<Flake> {
     let (path, git) = match flake {
         FlakeRef::Local { path, git, .. } => (path, *git),
         FlakeRef::Indirect { id, .. } => {
@@ -425,9 +507,9 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
     };
     if let Some(SelectedDir { root, dir, git }) = selected_dir(flake)? {
         return if git {
-            open_git(report, warn_dirty, &root, &dir)
+            open_git(report, warn_dirty, &root, &dir, options)
         } else {
-            open_directory(root, &dir)
+            open_directory(root, &dir, options)
         };
     }
     let start = canonical(path)?;
@@ -444,9 +526,9 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
                 dir.display()
             ))
         })?;
-        open_git(report, warn_dirty, &root, &dir)
+        open_git(report, warn_dirty, &root, &dir, options)
     } else {
-        open_directory(dir.clone(), &dir)
+        open_directory(dir.clone(), &dir, options)
     }
 }
 
@@ -471,6 +553,13 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// The directory of the flake that a plain path names: the nearest one at or
+/// above `path` with a `flake.nix`, up to the Git root as [open] searches.
+pub fn find_flake_dir(path: &Path) -> Result<PathBuf> {
+    let start = canonical(path)?;
+    search_up(&start, git_root(&start).as_deref())
+}
+
 // Upstream searches parent directories for flake.nix, up to the Git root.
 fn search_up(start: &Path, repo_root: Option<&Path>) -> Result<PathBuf> {
     start
@@ -487,15 +576,21 @@ fn search_up(start: &Path, repo_root: Option<&Path>) -> Result<PathBuf> {
 }
 
 // Every file below `root`, with the flake in `dir`.
-fn open_directory(root: PathBuf, dir: &Path) -> Result<Flake> {
+fn open_directory(root: PathBuf, dir: &Path, options: &Options) -> Result<Flake> {
     let flake_dir = dir
         .strip_prefix(&root)
         .ok()
         .and_then(Path::to_str)
         .ok_or_else(|| Error::msg("flake directory is not UTF-8"))?
         .to_owned();
-    let snapshot = LocalFlake::snapshot_at(&root, &flake_dir, |_| true)?.with_archive_source();
-    let last_modified = newest_mtime(&root);
+    let mut snapshot = LocalFlake::snapshot_at(&root, &flake_dir, |_| true)?.with_archive_source();
+    let last_modified = match options.last_modified {
+        Some(time) => {
+            snapshot = snapshot.with_last_modified(time);
+            time
+        }
+        None => newest_mtime(&root),
+    };
     Ok(Flake {
         snapshot,
         root,
@@ -570,7 +665,13 @@ fn newest_mtime(dir: &Path) -> u64 {
     newest
 }
 
-fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) -> Result<Flake> {
+fn open_git(
+    report: &dyn Reporter,
+    warn_dirty: bool,
+    root: &Path,
+    dir: &Path,
+    options: &Options,
+) -> Result<Flake> {
     let repo = gix::open_opts(root, gix::open::Options::isolated())
         .map_err(|err| Error::msg(format!("opening Git repository {}: {err}", root.display())))?;
     let index = repo
@@ -669,7 +770,11 @@ fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) ->
     let clean = !replaced_gitlink && tree_id(&source, &links)? == head_tree;
     drop(source);
     let (snapshot, git) = if clean {
-        let rev_count = revision_count(&repo, &commit)?;
+        // As in Nix, a shallow source has no count.
+        let rev_count = match options.shallow {
+            true => None,
+            false => revision_count(&repo, &commit)?,
+        };
         (
             snapshot.with_git_revision(&rev, last_modified, rev_count)?,
             GitInfo {
@@ -973,7 +1078,6 @@ mod tests {
                 ("/sub/", "sub"),
                 ("./sub/deep/..", "sub"),
                 ("a%20b", "a b"),
-                ("sub&dir=none", "sub"),
                 ("sub/..", ""),
                 ("..", ""),
                 ("../sub", "sub"),
@@ -1019,8 +1123,83 @@ mod tests {
             "not the top directory",
         );
         refused(format!("{}?dir=deep", sub.display()), "not at the top");
-        for name in ["ref", "rev", "submodules"] {
-            refused(format!("{git}?{name}=1"), "does not support");
+    }
+
+    // No parameter of a local flake is ignored.
+    #[test]
+    fn parameters_are_used_or_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        for name in ["git", "plain"] {
+            std::fs::create_dir_all(base.join(name).join("sub")).unwrap();
+            for dir in ["", "sub"] {
+                let file = base.join(name).join(dir).join("flake.nix");
+                std::fs::write(file, "{ outputs = _: { }; }").unwrap();
+            }
+        }
+        let (git, plain) = (base.join("git"), base.join("plain"));
+        commit(&git);
+        let try_open = |text: &str| {
+            let flake = crate::flakeref::parse_flake(text, None)?;
+            open(&Quiet, false, &flake)
+        };
+        for (form, is_git) in [
+            (format!("git+file://{}", git.display()), true),
+            (git.display().to_string(), true),
+            (format!("path:{}", git.display()), false),
+            (format!("path:{}", plain.display()), false),
+            (plain.display().to_string(), false),
+        ] {
+            let refused = |query: &str, reason: &str| {
+                let text = format!("{form}?{query}");
+                let err = try_open(&text).err().unwrap_or_else(|| panic!("{text}"));
+                assert!(err.to_string().contains(reason), "{text}: {err}");
+            };
+            let hash = try_open(&form).unwrap().snapshot.nar_hash().to_owned();
+            let encoded = hash.replace('+', "%2B").replace('/', "%2F");
+            for query in [
+                format!("narHash={hash}"),
+                format!("narHash={encoded}"),
+                format!("narHash={}", encoded.trim_end_matches('=')),
+                format!("dir=sub&narHash={hash}"),
+            ] {
+                try_open(&format!("{form}?{query}")).unwrap();
+            }
+            let wrong = format!("sha256-{}=", "A".repeat(43));
+            for query in [
+                format!("narHash={wrong}"),
+                format!("dir=sub&narHash={wrong}"),
+                format!("narHash={wrong}&shallow=0"),
+                format!("narHash={}", wrong.trim_end_matches('=')),
+                "narHash=".to_owned(),
+                "narHash=sha256-xx".to_owned(),
+            ] {
+                let reason = if query.contains("shallow") && !is_git {
+                    "does not support"
+                } else {
+                    "NAR hash mismatch"
+                };
+                refused(&query, reason);
+            }
+            refused(&format!("narHash={hash}&narHash={hash}"), "repeated");
+            refused("%1b%5b31mX=1", "'\\u{1b}[31mX'");
+            refused("narHash=%1b", "'\\u{1b}'");
+            for name in ["ref", "rev", "revCount", "submodules", "lfs", "other"] {
+                refused(&format!("{name}=1"), "does not support");
+            }
+            let timed = format!("{form}?lastModified=5");
+            let shallow = format!("{form}?shallow=1");
+            if is_git {
+                refused("lastModified=5", "does not support");
+                refused("shallow=x", "invalid value");
+                try_open(&format!("{form}?submodules=0")).unwrap();
+                let count = |text: &str| try_open(text).unwrap().git.unwrap().rev_count;
+                assert_eq!((count(&form), count(&shallow)), (Some(1), None));
+            } else {
+                refused("shallow=1", "does not support");
+                refused("lastModified=x", "invalid value");
+                assert_eq!(try_open(&timed).unwrap().last_modified, 5);
+            }
         }
     }
 

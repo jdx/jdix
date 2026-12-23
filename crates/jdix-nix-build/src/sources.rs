@@ -20,7 +20,7 @@ pub(crate) use retry::{Narrow, Sources, retry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake,
+    locked_flake_url, prefetch_flake, printable_text, reference_parameters,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
@@ -38,6 +38,19 @@ use jdix_store::source::{Entry, VerifiedSource};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io;
+
+/// Check the size of a lock before it is read, and of a new one before it is
+/// written, so that jdix can read every lock that it writes.
+pub(crate) fn check_lock_size(bytes: usize) -> Result<(), BuildError> {
+    let limit = locked_inputs::MAX_LOCK_BYTES;
+    if bytes <= limit {
+        return Ok(());
+    }
+    Err(BuildError::Invalid(format!(
+        "flake.lock has {bytes} bytes and exceeds {} KiB ({limit} bytes), the largest that jdix reads",
+        limit / 1024
+    )))
+}
 
 /// Verified external inputs of one independently pinned v7 flake lock.
 ///
@@ -64,9 +77,7 @@ impl<'a> FlakeSources<'a> {
         lock_sha256: [u8; 32],
         archives: &BTreeMap<String, &'a [u8]>,
     ) -> Result<Self, BuildError> {
-        if lock.len() > 256 * 1024 {
-            return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-        }
+        check_lock_size(lock.len())?;
         if Sha256::digest(lock)[..] != lock_sha256 {
             return Err(BuildError::Invalid("flake lock digest mismatch".into()));
         }

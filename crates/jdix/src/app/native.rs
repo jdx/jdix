@@ -341,7 +341,7 @@ pub struct Lock {
     /// Override a flake input when writing flake.lock
     #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
     pub override_input: Vec<String>,
-    /// Flake reference
+    /// Flake reference (default: the flake here or in the nearest directory above)
     #[usage(arg)]
     pub flake: Option<String>,
 }
@@ -350,7 +350,7 @@ pub struct Lock {
 #[derive(Args)]
 #[usage(effect = "write")]
 pub struct Update {
-    /// The flake (default: the one here)
+    /// The flake (default: the one here or in the nearest directory above)
     #[usage(long)]
     pub flake: Option<String>,
     /// Override a flake input when updating flake.lock
@@ -480,11 +480,11 @@ pub struct ShimInstall {}
 #[usage(effect = "destructive")]
 pub struct ShimRemove {}
 
-/// Show, grant or revoke trust for a project
+/// Trust a project, take trust back, ignore it, or show its answer and grants
 #[derive(Args)]
 #[usage(effect = "write")]
 pub struct Trust {
-    /// List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
+    /// Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
     #[usage(long, value_name = "KIND")]
     pub show: Option<Option<String>>,
     /// Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...
@@ -493,12 +493,33 @@ pub struct Trust {
     /// Remove matching grants
     #[usage(long, var)]
     pub revoke: Vec<String>,
-    /// Remove every grant for the project
+    /// Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again
     #[usage(long, effect = "destructive")]
     pub untrust: bool,
+    /// Take trust back for good: remove every grant, never ask, and let neither a typed command nor CI trust it
+    #[usage(long, effect = "destructive")]
+    pub ignore: bool,
+    /// With strict-trust, trust the current code of this attribute (default: the default dev shell)
+    #[usage(long, value_name = "ATTR")]
+    pub attribute: Option<String>,
+    /// With --attribute, record nothing unless its code has this SHA-256, as in the command that a refusal prints
+    #[usage(long, value_name = "SHA256")]
+    pub digest: Option<String>,
     /// The project (default: the one here), or a local flake reference, such as `path:<dir>`
     #[usage(arg)]
     pub path: Option<PathBuf>,
+}
+
+impl Trust {
+    /// Whether this only shows or takes back what was recorded.
+    fn allows_nothing(&self) -> bool {
+        // `--show hook` and the like evaluate the project.
+        let evaluates =
+            matches!(&self.show, Some(Some(word)) if super::trust::shown_kind(word).is_some());
+        self.allow.is_empty()
+            && (self.untrust || self.ignore || !self.revoke.is_empty() || self.show.is_some())
+            && !evaluates
+    }
 }
 
 /// Emit JSON Schema for jdix.toml and config.toml
@@ -627,12 +648,32 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         _ => {}
     }
 
+    let settings = match settings::load_native(&cli_layer) {
+        Ok(settings) => settings,
+        Err(err) => {
+            return match cli.command {
+                // A no needs no settings, and must work when they are broken.
+                Verb::Trust(cmd) if cmd.allows_nothing() => {
+                    super::warn(&err.to_string());
+                    // Nobody can tell, so no message may assume that it is off.
+                    super::strict::assume();
+                    let ctx = Context {
+                        globals: Globals::default(),
+                        config: super::config::Config::default(),
+                        typed: None,
+                    };
+                    super::trust::trust(&ctx, cmd)
+                }
+                _ => Err(err),
+            };
+        }
+    };
     let settings::NativeResolution {
         config,
         mut resolved,
         project_caches: requested_project_caches,
         active_files,
-    } = settings::load_native(&cli_layer)?;
+    } = settings;
     let verbosity = if cli.quiet {
         -1
     } else {
@@ -645,7 +686,12 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         no_warn_dirty: !config.warn_dirty,
         ..Globals::default()
     };
-    let mut ctx = Context { globals, config };
+    let mut ctx = Context {
+        globals,
+        config,
+        typed: None,
+    };
+    super::strict::tell(&ctx);
     // Untrusting reads no grants, so an unreadable project file can go.
     // Passive commands inspect state without prompting to modify grants.
     if !matches!(
@@ -666,6 +712,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
     }
     match cli.command {
         Verb::Dev(cmd) => {
+            ctx.typed = Some("jdix dev");
             cmd.deny.check()?;
             ctx.globals.impure = cmd.impure;
             override_inputs(&mut ctx, &cmd.override_input)?;
@@ -685,6 +732,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             shell::enter(&ctx, enter, command(cmd.command))
         }
         Verb::X(cmd) => {
+            ctx.typed = Some("jdix x");
             cmd.deny.check()?;
             cmd.build.apply(&mut ctx)?;
             if cmd.command.is_empty() {
@@ -714,6 +762,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             shell::shell(&ctx, packages, command(cmd.command))
         }
         Verb::Run(cmd) => {
+            ctx.typed = Some("jdix run");
             cmd.deny.check()?;
             cmd.build.apply(&mut ctx)?;
             let run = args::Run {
@@ -723,11 +772,13 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             shell::run(&ctx, run, None)
         }
         Verb::Env(cmd) => {
+            ctx.typed = Some("jdix env");
             ctx.globals.impure = cmd.impure;
             override_inputs(&mut ctx, &cmd.override_input)?;
             shell::env(&ctx, cmd)
         }
         Verb::Build(cmd) => {
+            ctx.typed = Some("jdix build");
             ctx.globals.keep_going = cmd.keep_going;
             cmd.build.apply(&mut ctx)?;
             let build = args::Build {
@@ -874,6 +925,8 @@ fn project_caches(
             super::trust::caches_allowed(
                 &root,
                 ".",
+                // Canonical like the root, so that it is seen to be in it.
+                &project.dir.canonicalize()?,
                 &format!("{}", project.file.display()),
                 &requested,
             )?
@@ -904,16 +957,15 @@ fn project_caches(
             // Without any that can be granted, the warnings said it all.
             && let (Some(requested), _) = super::trust::certain(&requested)?
         {
-            let grants = super::trust::grants(&root)?;
             ctx.warn(&format!(
                 "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
                 project.file.display(),
                 // The command looks for project config files at or above its path.
                 super::trust::allow_command(
+                    &root,
                     &project.dir,
                     &jdix_trust::Grant::NixConfig(requested),
-                    grants.project().is_some()
-                )
+                )?
             ));
         }
     }
