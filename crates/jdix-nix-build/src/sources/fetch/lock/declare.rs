@@ -359,10 +359,11 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
             if key != "type"
                 && parsed.get(&key).is_some_and(|given| {
                     *given != value
-                        && !given
-                            .as_str()
-                            .zip(value.as_str())
-                            .is_some_and(|(given, value)| super::same_nar_hash(given, value))
+                        && !(key == "narHash"
+                            && given
+                                .as_str()
+                                .zip(value.as_str())
+                                .is_some_and(|(given, value)| super::same_nar_hash(given, value)))
                 })
             {
                 return Err(invalid(format!(

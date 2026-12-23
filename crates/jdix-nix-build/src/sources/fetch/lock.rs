@@ -303,7 +303,6 @@ impl FlakeLocker {
             warnings: Vec::new(),
             flake_nix: &self.flake_nix,
             parent_bytes: 0,
-            ignored: Vec::new(),
             fetched: HashMap::new(),
             remaining: TarballLimits {
                 nar_bytes: MAX_NAR_BYTES,
@@ -536,6 +535,7 @@ struct OldLock {
 struct Override {
     reference: Option<Attrs>,
     unread_options: bool,
+    ignored: Vec<String>,
     origin: Origin,
     follows: Option<Vec<String>>,
     flake: Option<bool>,
@@ -549,6 +549,7 @@ impl Override {
         Self {
             reference: declaration.reference.clone(),
             unread_options: declaration.unread_options,
+            ignored: declaration.ignored.clone(),
             origin: Origin::declared(base, downloaded),
             follows: declaration
                 .follows
@@ -564,32 +565,20 @@ impl Override {
             return Want::Follows(follows.clone());
         }
         let declared = match &want {
-            Want::Input { flake, .. } => *flake,
+            Want::Input(input) => input.flake,
             Want::Follows(_) => true,
         };
         if let Some(original) = &self.reference {
-            return Want::Input {
+            return Want::Input(WantedInput {
                 original: original.clone(),
                 unread_options: self.unread_options,
+                ignored: self.ignored.clone(),
                 origin: self.origin.clone(),
                 flake: self.flake.unwrap_or(declared),
-            };
+            });
         }
         match (self.flake, want) {
-            (
-                Some(flake),
-                Want::Input {
-                    original,
-                    unread_options,
-                    origin,
-                    ..
-                },
-            ) => Want::Input {
-                original,
-                unread_options,
-                origin,
-                flake,
-            },
+            (Some(flake), Want::Input(input)) => Want::Input(WantedInput { flake, ..input }),
             (_, want) => want,
         }
     }
@@ -599,6 +588,7 @@ impl Override {
         if self.reference.is_none() && self.follows.is_none() && self.problem.is_none() {
             self.reference = other.reference;
             self.unread_options = other.unread_options;
+            self.ignored = other.ignored;
             self.origin = other.origin;
             self.follows = other.follows;
             self.problem = other.problem;
@@ -611,13 +601,18 @@ impl Override {
 #[derive(Debug, Clone, PartialEq)]
 enum Want {
     Follows(Vec<String>),
-    Input {
-        original: Attrs,
-        // See [Declaration::unread_options].
-        unread_options: bool,
-        origin: Origin,
-        flake: bool,
-    },
+    Input(WantedInput),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WantedInput {
+    original: Attrs,
+    // See [Declaration::unread_options].
+    unread_options: bool,
+    // See [Declaration::ignored].
+    ignored: Vec<String>,
+    origin: Origin,
+    flake: bool,
 }
 
 /// A resolved source and the files of it the resolver reads.
@@ -687,9 +682,6 @@ struct Resolver<'a, S> {
     flake_nix: &'a str,
     // The length of what [Resolver::reuse] put before the `parent` of nodes.
     parent_bytes: usize,
-    // The references that were declared with parameters that the lock leaves out,
-    // and their names.
-    ignored: Vec<(Attrs, String)>,
     fetched: HashMap<String, Rc<Fetched<'a>>>,
     remaining: TarballLimits,
 }
@@ -712,28 +704,19 @@ where
         for (name, declaration) in declarations {
             let path = [prefix, std::slice::from_ref(&name)].concat();
             self.collect_overrides(&path, &declaration.inputs, prefix, origin.downloaded);
-            self.note_ignored(&declaration);
             let want = match declaration.follows {
                 Some(follows) => Want::Follows([prefix, &follows].concat()),
-                None => Want::Input {
+                None => Want::Input(WantedInput {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
                     unread_options: declaration.unread_options,
+                    ignored: declaration.ignored,
                     origin: origin.clone(),
                     flake: declaration.flake.unwrap_or(true),
-                },
+                }),
             };
             wants.insert(name, want);
         }
         wants
-    }
-
-    fn note_ignored(&mut self, declaration: &Declaration) {
-        if let Some(reference) = &declaration.reference
-            && !declaration.ignored.is_empty()
-        {
-            let names = declaration.ignored.join(", ");
-            self.ignored.push((reference.clone(), names));
-        }
     }
 
     fn collect_overrides(
@@ -746,7 +729,6 @@ where
         for (name, declaration) in nested {
             let path = [path, std::slice::from_ref(name)].concat();
             let incoming = Override::declared(declaration, base, downloaded);
-            self.note_ignored(declaration);
             self.overrides
                 .entry(path.clone())
                 .or_default()
@@ -799,12 +781,7 @@ where
             };
             let edge = match want {
                 Want::Follows(target) => Edge::Follows(target),
-                Want::Input {
-                    original,
-                    unread_options,
-                    origin,
-                    flake,
-                } => {
+                Want::Input(input) => {
                     let previous = old.iter().find_map(|&(lock, node)| {
                         match self.olds[lock].graph.nodes[node].inputs.get(&name) {
                             Some(Edge::Node(child)) => Some((lock, *child)),
@@ -813,14 +790,14 @@ where
                     });
                     // An old entry with the same meaning would lock, but
                     // evaluation still refuses this declaration.
-                    if unread_options {
+                    if input.unread_options {
                         return Err(BuildError::Invalid(format!(
                             "input '{}': evaluation reads Git URL options only as 'ref', 'rev', \
                              'dir' and 'shallow=1' without percent-encoding or empty options",
                             path.join("/")
                         )));
                     }
-                    Edge::Node(self.input(&path, original, origin, flake, previous, real)?)
+                    Edge::Node(self.input(&path, input, previous, real)?)
                 }
             };
             self.graph.nodes[id].inputs.insert(name, edge);
@@ -831,12 +808,17 @@ where
     fn input(
         &mut self,
         path: &[String],
-        original: Attrs,
-        origin: Origin,
-        flake: bool,
+        wanted: WantedInput,
         previous: Option<(usize, usize)>,
         parent_real: bool,
     ) -> Result<usize, BuildError> {
+        let WantedInput {
+            original,
+            ignored,
+            origin,
+            flake,
+            ..
+        } = wanted;
         if optional(&original, "type") == Some("git") {
             check_git_directory(&original, &path.join("/"))?;
         }
@@ -893,11 +875,11 @@ where
             return self.reuse(path, 0, node, origin, parent_real);
         }
         let fetched = self.fetch(path, &original, flake)?;
-        if let Some((_, names)) = self.ignored.iter().find(|(from, _)| *from == original) {
+        if !ignored.is_empty() {
             self.warnings.push(format!(
                 "input '{}': like Nix, jdix ignores {} in its URL",
                 printable_text(&path.join("/")),
-                printable_text(names)
+                printable_text(&ignored.join(", "))
             ));
         }
         let unread = reference::unread_parameters(&original);
@@ -1072,12 +1054,13 @@ where
                         .get(&child_path)
                         .is_some_and(|rule| rule.reference.is_some());
                     stale |= parent_real && outside && !declared && !updates_below;
-                    Want::Input {
+                    Want::Input(WantedInput {
                         original: child.original.clone(),
                         unread_options: false,
+                        ignored: Vec::new(),
                         origin: self.recorded_origin(id, &child_path, lock, child),
                         flake: child.flake,
-                    }
+                    })
                 }
                 Edge::Follows(target) => {
                     let target = [prefix.as_slice(), target].concat();
@@ -2132,10 +2115,6 @@ const DOWNLOAD_NAMED: [&str; 4] = ["dir", "rev", "revCount", "lastModified"];
 fn check_lock_limits(lock: &str) -> Result<(), BuildError> {
     use jdix_nix_eval::locked_inputs::{Error, MAX_INPUTS, MAX_NODES, resolve};
     crate::sources::check_lock_size(lock.len())?;
-    // What evaluation does not support in an input is no reason to stop here.
-    if !matches!(resolve(lock), Err(Error::Limit)) {
-        return Ok(());
-    }
     let value: Value = serde_json::from_str(lock).map_err(|err| {
         BuildError::Invalid(format!("the new flake.lock is not valid JSON: {err}"))
     })?;
@@ -2147,12 +2126,16 @@ fn check_lock_limits(lock: &str) -> Result<(), BuildError> {
         .filter_map(|node| node["inputs"].as_object())
         .map(Attrs::len)
         .sum();
+    // Evaluation can refuse the lock for another reason before it counts.
     Err(BuildError::Invalid(if count > MAX_NODES {
         format!("the new flake.lock has {count} nodes, but jdix evaluates at most {MAX_NODES}")
     } else if inputs > MAX_INPUTS {
         format!("the new flake.lock has {inputs} inputs, but jdix evaluates at most {MAX_INPUTS}")
-    } else {
+    } else if matches!(resolve(lock), Err(Error::Limit)) {
         format!("the new flake.lock cannot be evaluated: {}", Error::Limit)
+    } else {
+        // What evaluation does not support in an input is no reason to stop here.
+        return Ok(());
     }))
 }
 
@@ -2601,6 +2584,36 @@ fn download<R: Read>(
     Ok(bytes)
 }
 
+// The links of one `Link` header (RFC 8288), and whether each is immutable.
+fn header_links(header: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut rest = header;
+    while let Some((url, after)) = rest
+        .split_once('<')
+        .and_then(|(_, link)| link.split_once('>'))
+    {
+        // A quoted text can have a comma or a semicolon.
+        let mut quoted = false;
+        let separates = |separator: char| {
+            move |c: char| {
+                quoted ^= c == '"';
+                c == separator && !quoted
+            }
+        };
+        let end = after.find(separates(',')).unwrap_or(after.len());
+        let immutable = after[..end].split(separates(';')).any(|parameter| {
+            parameter.split_once('=').is_some_and(|(name, value)| {
+                let mut relations = value.trim().trim_matches('"').split_ascii_whitespace();
+                name.trim().eq_ignore_ascii_case("rel")
+                    && relations.any(|name| name.eq_ignore_ascii_case("immutable"))
+            })
+        });
+        out.push((url, immutable));
+        rest = &after[end..];
+    }
+    out
+}
+
 // If the server names an immutable link of an archive, Nix takes the commit from
 // that link and refuses it if the flake declares another one. Without such a link
 // it records the declared commit. Nix compares no other parameter.
@@ -2612,16 +2625,25 @@ fn check_link(
     let (Some(declared), Some(links)) = (declared, links) else {
         return Ok(());
     };
-    // Nix reads no other form of the header, and the last one of several.
-    let immutable = links.lines().rev().find_map(|link| {
+    // Nix reads only this form of the header, and the last one of several.
+    let exact = links.lines().rev().find_map(|link| {
         let (url, relation) = link.trim().strip_prefix('<')?.split_once('>')?;
         let relation = relation.trim_end();
         (relation.eq_ignore_ascii_case("; rel=\"immutable\"")).then_some(url)
     });
-    let Some(url) = immutable else {
-        return Ok(());
+    // In another form, a different commit is still a reason to stop. That is a link
+    // beside others in one header, or one with other parameters.
+    let other = || {
+        let mut links = links.lines().flat_map(header_links);
+        links.rfind(|(_, immutable)| *immutable)
     };
-    let named = reference::link_commit(url);
+    let named = match exact {
+        Some(url) => reference::link_commit(url),
+        None => match other().and_then(|(url, _)| reference::link_commit(url)) {
+            None => return Ok(()),
+            named => named,
+        },
+    };
     if named.as_deref() == Some(declared) {
         return Ok(());
     }

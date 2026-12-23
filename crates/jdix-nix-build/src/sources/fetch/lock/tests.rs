@@ -1838,8 +1838,9 @@ fn a_declared_commit_must_be_the_one_of_the_server() {
     let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
     fake.bodies.insert(url.into(), archive);
     let link = |query: &str| format!("<https://example.com/b.tar.gz{query}>; rel=\"immutable\"");
+    let other = link(&format!("?rev={REV_B}"));
     let refused = [
-        link(&format!("?rev={REV_B}")),
+        other.clone(),
         link(&format!("?revCount=1&%72ev={REV_B}")),
         link("?rev=main"),
         link("?rev=\u{1b}"),
@@ -1853,6 +1854,15 @@ fn a_declared_commit_must_be_the_one_of_the_server() {
             link(&format!("?rev={REV_B}"))
         ),
         format!("<x>; rel=\"next\"\n{}", link("")),
+        // Nix does not read these, but the commit differs all the same.
+        format!("<x>; rel=\"next\", {}", other),
+        format!("{other}, <x>; rel=\"next\""),
+        format!("<x>; title=\"a, <b>; c\"; rel=next ,{other}"),
+        format!("{}, {other}", link(&format!("?rev={REV_A}"))),
+        other.replace("; ", ";"),
+        other.replace('"', ""),
+        other.replace("; rel", "; type=\"x;y\"; rel"),
+        other.replace("immutable", "next immutable"),
     ];
     let fine = [
         link(&format!("?rev={REV_A}&revCount=9&lastModified=9")),
@@ -1861,7 +1871,11 @@ fn a_declared_commit_must_be_the_one_of_the_server() {
             link(&format!("?rev={REV_B}")),
             link(&format!("?rev={REV_A}"))
         ),
-        // Nix reads no link here.
+        format!("<x>; rel=\"next\", {}", link(&format!("?rev={REV_A}"))),
+        format!("{other}, {}", link(&format!("?rev={REV_A}"))),
+        format!("<x?rev={REV_B}>; rel=\"next\", {}", link("")),
+        format!("<x?rev={REV_B}>; title=\"; rel=immutable\""),
+        // Nix reads no link here, and jdix no other commit.
         link("").replace("immutable", "canonical"),
         link("").replace("; ", ";"),
         link("").replace('"', ""),
@@ -1907,10 +1921,14 @@ fn a_declared_commit_must_be_the_one_of_the_server() {
 fn an_attribute_must_agree_with_the_url_beside_it() {
     let base = "https://example.com/a.tar.gz";
     let mut fake = Fake::default();
+    let digest = format!("sha256-{}", "A".repeat(42));
+    let odd = ["A", "B"].map(|last| format!("{digest}{last}/flake.nix"));
     let files = [
         ("flake.nix", LEAF),
         ("sub/flake.nix", LEAF),
         ("other/flake.nix", LEAF),
+        (&*odd[0], LEAF),
+        (&*odd[1], LEAF),
     ];
     fake.bodies
         .insert(base.into(), github_tarball(REV_A, &files, TIME));
@@ -1930,6 +1948,12 @@ fn an_attribute_must_agree_with_the_url_beside_it() {
         ("?revCount=5", "revCount = 5;", true),
         ("?revCount=5", "revCount = 6;", false),
         ("?lastModified=5", "lastModified = 6;", false),
+        // Only a hash has several spellings.
+        (
+            &*format!("?dir={digest}A"),
+            &*format!("dir = \"{digest}B\";"),
+            false,
+        ),
     ] {
         let declared = flake(query, attrs);
         let result = FlakeLocker::new(&declared, None).resolve(|request| fake.send(request));
@@ -1957,26 +1981,89 @@ fn an_attribute_must_agree_with_the_url_beside_it() {
     }
 }
 
-// Evaluation reads at most 512 nodes, so no larger lock is written.
+// Evaluation reads at most 512 nodes and 4096 inputs, so no larger lock is written.
 #[test]
-fn a_lock_with_too_many_nodes_is_not_written() {
+fn a_lock_with_too_many_nodes_or_inputs_is_not_written() {
+    use jdix_nix_eval::locked_inputs::resolve;
     let mut fake = Fake::default();
     fake.bodies
         .insert("https://example.com/data".into(), b"x\n".to_vec());
-    let lock = |inputs: usize| {
+    let lock = |inputs: usize, follows: usize, old: Option<&str>| {
         let inputs: String = (0..inputs)
             .map(|i| format!("i{i} = {{ url = \"https://example.com/data\"; flake = false; }};\n"))
+            .chain((0..follows).map(|i| format!("f{i}.follows = \"i0\";\n")))
             .collect();
         let flake = format!("{{ inputs = {{ {inputs} }}; outputs = _: {{ }}; }}");
-        FlakeLocker::new(&flake, None).resolve(|request| fake.send(request))
+        FlakeLocker::new(&flake, old).resolve(|request| fake.send(request))
     };
     // The flake itself is a node too.
-    let fine = lock(511).unwrap();
-    jdix_nix_eval::locked_inputs::resolve(fine.lock()).unwrap();
-    let err = lock(512).unwrap_err().to_string();
-    assert!(
-        err.contains("has 513 nodes, but jdix evaluates at most 512"),
-        "{err}"
+    for (fine, over, expected) in [
+        (
+            (511, 0),
+            (512, 0),
+            "has 513 nodes, but jdix evaluates at most 512",
+        ),
+        (
+            (1, 4095),
+            (1, 4096),
+            "has 4097 inputs, but jdix evaluates at most 4096",
+        ),
+    ] {
+        let fine = lock(fine.0, fine.1, None).unwrap();
+        resolve(fine.lock()).unwrap();
+        // Also if evaluation refuses the lock for another reason before it counts.
+        let mut unknown = json(fine.lock());
+        unknown["nodes"]["i0"]["future"] = true.into();
+        let unknown = unknown.to_string();
+        assert!(resolve(&unknown).is_err());
+        for old in [None, Some(fine.lock()), Some(&*unknown)] {
+            let err = lock(over.0, over.1, old).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+}
+
+// The warning is about the URL of the input that it names.
+#[test]
+fn a_warning_names_the_ignored_parameters_of_its_input() {
+    let mut fake = Fake::default();
+    let url = "https://example.com/data";
+    fake.bodies.insert(url.into(), b"x\n".to_vec());
+    fake.github(
+        "o",
+        "dep",
+        REV_A,
+        &[(
+            "flake.nix",
+            b"{ inputs.n = { url = \"https://example.com/data?name=x\"; flake = false; }; outputs = _: { }; }",
+        )],
+    );
+    let flake = format!(
+        "{{ inputs = {{
+            a = {{ url = \"{url}\"; flake = false; }};
+            b = {{ url = \"{url}?name=x\"; flake = false; }};
+            c = {{ url = \"{url}?unpack=1\"; flake = false; }};
+            dep.url = \"github:o/dep/{REV_A}\";
+            dep.inputs.n.url = \"{url}?revCount=x\";
+            dep2.url = \"github:o/dep/{REV_A}\";
+            dep2.inputs.n.url = \"{url}\";
+            dep3.url = \"github:o/dep/{REV_A}\";
+        }}; outputs = _: {{ }}; }}"
+    );
+    let outcome = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(
+        outcome.warnings(),
+        [
+            ("b", "name"),
+            ("c", "unpack"),
+            ("dep/n", "revCount"),
+            ("dep3/n", "name")
+        ]
+        .map(|(input, name)| format!(
+            "input '{input}': like Nix, jdix ignores '{name}' in its URL"
+        ))
     );
 }
 

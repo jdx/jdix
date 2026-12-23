@@ -90,10 +90,11 @@ fn download_matches(
         // Neither of two pins may be dropped, nor one of two directories.
         if let Some(named) = attrs.get(&key)
             && *named != value
-            && !named
-                .as_str()
-                .zip(value.as_str())
-                .is_some_and(|(named, value)| download::same_hash(named, value))
+            && !(key == "narHash"
+                && named
+                    .as_str()
+                    .zip(value.as_str())
+                    .is_some_and(|(named, value)| download::same_hash(named, value)))
         {
             return Ok(false);
         }

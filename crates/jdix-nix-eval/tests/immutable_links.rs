@@ -486,6 +486,18 @@ fn declared_attributes_repeat_the_lock() {
                 );
             }
         }
+        // Only a hash has several spellings.
+        if kind == "tarball" {
+            let (a, b) = (
+                format!("sha256-{}A", "A".repeat(42)),
+                format!("sha256-{}B", "A".repeat(42)),
+            );
+            let locked = json!({"type":kind,"url":url,"narHash":HASH,"dir":b});
+            let original = json!({"type":kind,"url":url,"dir":b});
+            let declared = |named: &str| format!(r#"url = "{url}?dir={named}"; dir = "{b}";"#);
+            try_lock(&declared(&b), &original, &locked).unwrap();
+            assert!(try_lock(&declared(&a), &original, &locked).is_err());
+        }
         // An older jdix recorded a hash in a typed URL as an attribute.
         let typed = format!(r#"type = "{kind}"; url = "{url}?narHash={encoded}";"#);
         let original = json!({"type":kind,"url":url,"narHash":HASH});

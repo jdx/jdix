@@ -2673,6 +2673,52 @@ fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
     }
 }
 
+// Git reads a path as a pattern, unless it is told not to.
+#[test]
+fn the_printed_command_adds_only_the_lock_that_it_names() {
+    let fx = Fixture::new();
+    let root = fx.base.join("patterns");
+    let git = |script: &str| {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for name in ["a[1]", "a1"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(
+            root.join(name).join("flake.nix"),
+            "{ outputs = { self }: { }; }\n",
+        )
+        .unwrap();
+        fs::write(root.join(name).join("flake.lock"), "{}\n").unwrap();
+    }
+    fs::remove_file(root.join("a[1]/flake.lock")).unwrap();
+    git("git init -q && git add '*flake.nix'");
+    let out = fx
+        .jdix()
+        .current_dir(root.join("a[1]"))
+        .arg("lock")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = String::from_utf8(out.stderr).unwrap();
+    let (_, command) = text.split_once("; run: ").unwrap();
+    git(command.lines().next().unwrap());
+    assert_eq!(
+        git("git ls-files"),
+        "a1/flake.nix\na[1]/flake.lock\na[1]/flake.nix\n"
+    );
+}
+
 #[test]
 fn lock_commands_warn_about_a_dirty_tree() {
     let fx = Fixture::new();
