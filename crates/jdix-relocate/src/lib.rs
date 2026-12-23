@@ -340,6 +340,9 @@ impl Report {
 /// cover them. A script before a ZIP, as in an Erlang escript or a Python
 /// zipapp, is rewritten if the store paths are only in the script, which no
 /// checksum covers: members are inflated to look for others.
+/// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
+/// are rewritten. The formats of its other engines are compressed and keep the
+/// original names.
 /// Unrecognized binaries without store references are copied unchanged.
 /// In a ConTeXt cache that nixpkgs' TeX Live wrote into `share/texmf-var`, the
 /// configuration's directory and the file databases in it are named after the
