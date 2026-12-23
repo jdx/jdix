@@ -2258,6 +2258,13 @@ const STDENV_HOOKS: [&str; 25] = [
     "passAsFile",
 ];
 
+/// The store path in the `src` of a fetcher that reads a source directory.
+/// `src = "${self}/"` is that directory too: stdenv's `unpackPhase` copies it
+/// under the same name. The caller must refuse a `src` that is no directory.
+fn source_directory(src: &str) -> &str {
+    src.trim_end_matches('/')
+}
+
 /// The declared input whose store path is `src`: a source, or an output of an
 /// input derivation.
 fn source_input(

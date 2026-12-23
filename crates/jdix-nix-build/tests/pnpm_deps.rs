@@ -625,6 +625,14 @@ fn skips_the_document_before_the_lockfile() {
     }
 }
 
+#[test]
+fn accepts_a_slash_after_the_src_directory() {
+    let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+    drv["env"]["src"] = json!(format!("{STORE}{SRC}/"));
+    let dirs = Dirs::new();
+    dirs.realize(&drv, &dirs.workspace(), get).unwrap();
+}
+
 /// The lockfile of a workspace whose root project does not link to another one,
 /// but `packages/other` does.
 fn unlinked() -> String {

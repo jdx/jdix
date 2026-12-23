@@ -18,8 +18,8 @@ use super::npm_deps::{Attributes, Integrity, normal_url, read_lock, write_file};
 use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, TarRules, decompress, invalid, walk_tar};
 use super::yaml::{TOO_MANY_FLOWS, Yaml};
 use super::{
-    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
-    stdenv_script,
+    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_directory,
+    source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -373,7 +373,7 @@ fn parse(
             "fetchPnpmDeps with pnpm {version} keeps links to its projects"
         ));
     }
-    let src = source_input(&attrs.get("src")?, inputs, input_outputs)
+    let src = source_input(source_directory(&attrs.get("src")?), inputs, input_outputs)
         .ok_or("fetchPnpmDeps requires src among the inputs")?;
     Ok(Recipe {
         urls: Vec::new(),
