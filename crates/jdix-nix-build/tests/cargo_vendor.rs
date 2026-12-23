@@ -608,7 +608,12 @@ fn fails_closed_on_unsupported_attributes() {
             json!(true),
             "doCheck/doInstallCheck is unsupported",
         ),
-        ("doCheck", json!("1"), "doCheck is not a boolean"),
+        (
+            "doCheck",
+            json!("1"),
+            "doCheck/doInstallCheck is unsupported",
+        ),
+        ("doCheck", json!("no"), "doCheck is not a boolean"),
         (
             "env",
             json!({ "CARGO_HOME": "/tmp" }),
