@@ -713,7 +713,9 @@ fn request(
     }
     let final_url = response.get_uri().to_string();
     let links = response.headers().get_all("link").iter();
-    let links: Vec<_> = links.filter_map(|value| value.to_str().ok()).collect();
+    let links: Vec<_> = links
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
+        .collect();
     let link = (!links.is_empty()).then(|| links.join("\n"));
     let body = response.into_body();
     let task = Task::bytes(
@@ -1210,7 +1212,10 @@ mod tests {
         let server = Server::start(|req, _| match req.path.as_str() {
             "/old?q=1" => redirect("/new?q=1".into()),
             _ => Response {
-                links: &["<https://a.org/1>; rel=\"next\"", "<https://a.org/2>"],
+                links: &[
+                    "<https://a.org/1>; rel=\"next\"",
+                    "<https://a.org/2>; title=\"\u{e9}\"",
+                ],
                 ..ok("x")
             },
         });
@@ -1227,7 +1232,7 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(body.url(), server.url(answered));
-                let links = "<https://a.org/1>; rel=\"next\"\n<https://a.org/2>";
+                let links = "<https://a.org/1>; rel=\"next\"\n<https://a.org/2>; title=\"\u{e9}\"";
                 assert_eq!(body.link(), Some(links));
             }
         }

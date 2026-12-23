@@ -1829,6 +1829,221 @@ fn a_query_is_locked_and_compared_as_nix_writes_it() {
     }
 }
 
+// Locking and evaluation have to read a declaration in the same way. A lock that jdix
+// writes never stops the evaluation of the flake that it was written for.
+#[test]
+fn evaluation_accepts_the_lock_of_any_parameters() {
+    use crate::LocalFlake;
+    use crate::sources::fetch::cache::Disabled;
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+
+    let file = b"x\n".to_vec();
+    let files: [(&str, &[u8]); 2] = [("flake.nix", LEAF), ("sub/flake.nix", LEAF)];
+    let archive = github_tarball(REV_A, &files, TIME);
+    // The hashes of both, so that a pin can be right.
+    let hash = |url: &str, bytes: &[u8]| {
+        let mut fake = Fake::default();
+        fake.bodies.insert(url.into(), bytes.to_vec());
+        let flake =
+            format!("{{ inputs.t = {{ url = \"{url}\"; flake = false; }}; outputs = _: {{ }}; }}");
+        let new = FlakeLocker::new(&flake, None)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        let lock = json(new.lock());
+        let hash = lock["nodes"]["t"]["locked"]["narHash"].as_str();
+        hash.unwrap().to_owned()
+    };
+    let sources = [
+        ("tarball", "https://example.com/a.tar.gz", archive),
+        ("file", "https://example.com/data", file),
+    ]
+    .map(|(kind, url, bytes)| (kind, url, hash(url, &bytes), bytes));
+    let names = [
+        "narHash",
+        "rev",
+        "revCount",
+        "lastModified",
+        "dir",
+        "name",
+        "unpack",
+        "url",
+        "a",
+        "%72ev",
+        "nar%48ash",
+        "revC%6funt",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut below = |end: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % end as u64).unwrap()
+    };
+    let (mut locked, mut repeated, mut refused) = (0, 0, 0);
+    for _ in 0..3_000 {
+        let (kind, base, hash, bytes) = &sources[below(2)];
+        let encoded = hash
+            .replace('+', "%2B")
+            .replace('/', "%2f")
+            .replace('=', "%3D");
+        let values = [
+            hash.as_str(),
+            &encoded,
+            hash,
+            &encoded,
+            "sha256-x",
+            REV_A,
+            REV_A,
+            REV_B,
+            "main",
+            "",
+            "0",
+            "7",
+            "7",
+            "007",
+            "+7",
+            "-7",
+            "9223372036854775807",
+            "9223372036854775808",
+            "99999999999999999999",
+            "x",
+            "%37",
+            "%",
+            "%+7",
+            "%zz",
+            "%ff",
+            "a|b",
+            "a b",
+            "a+b",
+            "sub",
+            "a%26b",
+            "a=b",
+            "%00",
+            "0000000000000000000000000000000000000000",
+        ];
+        // Few names, so that most are repeated.
+        let used = [names[below(names.len())], names[below(names.len())]];
+        let query: Vec<_> = (0..1 + below(4))
+            .map(|_| {
+                let name = used[below(2)];
+                // Mostly values that fit the name.
+                let value = match (name, below(3)) {
+                    ("narHash" | "nar%48ash", 1..) => values[below(4)],
+                    ("rev" | "%72ev", 1..) => values[5 + below(4)],
+                    ("revCount" | "revC%6funt" | "lastModified", 1..) => values[9 + below(12)],
+                    _ => values[below(values.len())],
+                };
+                format!("{name}={value}")
+            })
+            .collect();
+        let query = query.join("&");
+        let attrs = match below(6) {
+            0 => format!("type = \"{kind}\"; "),
+            1 => format!("rev = \"{REV_A}\"; "),
+            2 => "revCount = 7; ".to_owned(),
+            _ => String::new(),
+        };
+        let is_flake = if below(4) == 0 { "" } else { "flake = false; " };
+        let flake = format!(
+            "{{ inputs.t = {{ {attrs}url = \"{base}?{query}\"; {is_flake}}}; \
+             outputs = _: {{ v = 7; }}; }}"
+        );
+        // The server ignores the parameters.
+        let send = |_: &Request<'_>| Ok::<_, io::Error>(io::Cursor::new(bytes.clone()));
+        let Ok(new) = FlakeLocker::new(&flake, None).resolve(send) else {
+            refused += 1;
+            continue;
+        };
+        locked += 1;
+        repeated += usize::from(new.warnings().join("").contains("a repeated"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("flake.nix"), &flake).unwrap();
+        std::fs::write(dir.path().join("flake.lock"), new.lock()).unwrap();
+        let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+        let inputs = root
+            .fetch_available(&Disabled, send)
+            .unwrap_or_else(|err| panic!("{flake}: {err}\n{}", new.lock()));
+        root.evaluate_attribute(
+            &inputs,
+            "x86_64-linux",
+            AttributeRequest::new(Attribute::Fragment("v")),
+            None,
+        )
+        .unwrap_or_else(|err| panic!("{flake}: {err}\n{}", new.lock()));
+        // Nor is the lock written again.
+        let again = FlakeLocker::new(&flake, Some(new.lock()))
+            .resolve(offline)
+            .unwrap_or_else(|err| panic!("{flake}: {err}\n{}", new.lock()));
+        assert_eq!(again.lock(), new.lock(), "{flake}");
+    }
+    // The generator reaches each outcome often.
+    assert!(
+        locked > 500 && repeated > 200 && refused > 200,
+        "{locked} {repeated} {refused}"
+    );
+}
+
+// The first of a repeated parameter counts, also if it is then ignored.
+#[test]
+fn the_first_of_a_repeated_parameter_counts() {
+    let url = "https://example.com/a.tar.gz";
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    let lock = |query: &str| {
+        let flake = format!(
+            "{{ inputs.t = {{ url = \"{url}?{query}\"; flake = false; }}; outputs = _: {{ }}; }}"
+        );
+        FlakeLocker::new(&flake, None).resolve(|_| Ok(io::Cursor::new(archive.clone())))
+    };
+    for (query, name, value, warned) in [
+        (
+            "revCount=7&revCount=8",
+            "revCount",
+            Some(7),
+            "a repeated 'revCount'",
+        ),
+        (
+            "revCount=x&revCount=8",
+            "revCount",
+            None,
+            "'revCount', a repeated 'revCount'",
+        ),
+        (
+            "revCount=7&revCount=x",
+            "revCount",
+            Some(7),
+            "a repeated 'revCount'",
+        ),
+        (
+            "lastModified=&last%4dodified=8",
+            "lastModified",
+            None,
+            "'lastModified', a repeated 'lastModified'",
+        ),
+    ] {
+        let new = lock(query).unwrap();
+        let original = &json(new.lock())["nodes"]["t"]["original"];
+        assert_eq!(original.get(name).and_then(Value::as_i64), value, "{query}");
+        let warnings = new.warnings().join("\n");
+        assert!(
+            warnings.contains(&format!("ignores {warned} in its URL")),
+            "{warnings}"
+        );
+    }
+    // A pin is never dropped for another one.
+    for query in [
+        format!("rev=main&rev={REV_A}"),
+        format!("rev={REV_A}&rev=main"),
+        format!("rev={REV_A}&%72ev={REV_B}"),
+        format!("narHash=x&narHash={}", sri(b"a")),
+    ] {
+        let err = lock(&query).unwrap_err().to_string();
+        assert!(
+            err.contains("is repeated with another value"),
+            "{query}: {err}"
+        );
+    }
+}
+
 // A server can name an immutable link with the commit of an archive. As in Nix, that
 // has to be the declared commit, if there is one.
 #[test]
@@ -1862,6 +2077,7 @@ fn a_declared_commit_must_be_the_one_of_the_server() {
         other.replace("; ", ";"),
         other.replace('"', ""),
         other.replace("; rel", "; type=\"x;y\"; rel"),
+        other.replace("; rel", "; title=\"a\\\"b\"; rel"),
         other.replace("immutable", "next immutable"),
     ];
     let fine = [
@@ -1875,6 +2091,7 @@ fn a_declared_commit_must_be_the_one_of_the_server() {
         format!("{other}, {}", link(&format!("?rev={REV_A}"))),
         format!("<x?rev={REV_B}>; rel=\"next\", {}", link("")),
         format!("<x?rev={REV_B}>; title=\"; rel=immutable\""),
+        format!("<x?rev={REV_B}>; title=\"\\\"; rel=immutable\""),
         // Nix reads no link here, and jdix no other commit.
         link("").replace("immutable", "canonical"),
         link("").replace("; ", ";"),

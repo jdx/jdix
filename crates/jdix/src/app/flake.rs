@@ -547,9 +547,10 @@ fn warn_untracked(ctx: &Context, flake: &source::Flake, lock: &Path) {
         // for another one. Git would expand a `*` or `[` in the path itself.
         Ok(None) => ctx.warn(&format!(
             "Git does not track '{name}', so evaluation and Nix ignore it; {}",
-            match lock.to_str() {
-                Some(path) if path == name => format!(
-                    "run: git --literal-pathspecs add -f {}",
+            match (flake.root.to_str(), lock.to_str()) {
+                (Some(root), Some(path)) if path == name => format!(
+                    "run: git -C {} --literal-pathspecs add -f {}",
+                    jdix_flake::devenv::quote(root),
                     jdix_flake::devenv::quote(path)
                 ),
                 // Escaped or redacted, so no command can name it.

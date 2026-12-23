@@ -5,7 +5,7 @@ use super::super::notice::printable_text;
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::canonical_download_url;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The attributes of a flake reference, keyed as in a lock's `original`
 /// and `locked` sets. JSON objects keep their keys sorted.
@@ -91,18 +91,6 @@ pub(super) enum NamedBy {
 /// The parameters of a download that Nix reads from the URL of an input, besides
 /// `narHash` and `dir`. On the command line, jdix refuses them.
 const UNREAD: [&str; 6] = ["rev", "revCount", "lastModified", "name", "unpack", "url"];
-
-/// All that Nix reads there.
-const DOWNLOAD_PARAMETERS: [&str; 8] = [
-    "narHash",
-    "dir",
-    "rev",
-    "revCount",
-    "lastModified",
-    "name",
-    "unpack",
-    "url",
-];
 
 /// Those of [UNREAD] in the URL of a tarball or file input, among them a `rev`
 /// that is no commit. They are in the lock and sent to the server, and
@@ -328,7 +316,21 @@ fn pinned_url(
         return Ok(());
     };
     let mut kept = Vec::new();
+    let mut seen = BTreeMap::new();
     for Parameter { name, value, part } in parameters(reference, query)? {
+        // Nix takes the first of a repeated parameter, also if it then ignores it.
+        // Of two different pins, neither may be dropped.
+        if named_by == NamedBy::Input {
+            let value = decode(reference, value)?;
+            match seen.get(&name) {
+                None => drop(seen.insert(name.clone(), value)),
+                Some(first) if matches!(&*name, "narHash" | "rev") && *first != value => {
+                    let reason = format!("parameter '{name}' is repeated with another value");
+                    return Err(invalid(reference, &reason));
+                }
+                Some(_) => continue,
+            }
+        }
         let value = match (name.as_str(), named_by) {
             ("narHash" | "dir", NamedBy::TypedInput { download: true })
             | ("dir", NamedBy::TypedInput { .. }) => None,
@@ -360,9 +362,9 @@ fn pinned_url(
     } else {
         format!("{base}?{}", kept.join("&"))
     };
-    // Nix writes and sends the query in its own form. It refuses one without it. Of a
-    // repeated parameter, it takes the first. [ignored_parameters] names one of an
-    // input. Nothing would name another one, so such a URL stays.
+    // Nix writes and sends the query in its own form. Of a repeated parameter, it takes
+    // the first. [ignored_parameters] names one of an input. Nothing would name another
+    // one, so such a URL stays.
     let as_nix = match named_by {
         NamedBy::Input => true,
         NamedBy::Command => repeated_parameters(&url).is_empty(),
@@ -378,6 +380,7 @@ fn pinned_url(
 
 /// The commit in the query of a server's immutable link.
 pub(super) fn link_commit(url: &str) -> Option<String> {
+    let url = url.split('#').next().unwrap_or(url);
     let (_, query) = url.split_once('?')?;
     query
         .split('&')
@@ -402,14 +405,15 @@ fn ignored(name: &str, value: &str) -> bool {
 /// out, for a warning.
 pub(super) fn ignored_parameters(url: &str) -> Vec<String> {
     let query = url.split_once('?').map_or("", |(_, query)| query);
+    let mut seen = BTreeSet::new();
     let mut names: Vec<_> = parameters(url, query)
         .unwrap_or_default()
         .into_iter()
+        .filter(|param| seen.insert(param.name.clone()))
         .filter(|param| decode(url, param.value).is_ok_and(|value| ignored(&param.name, &value)))
         .map(|param| param.name)
         .collect();
     names.sort();
-    names.dedup();
     let names = names.into_iter().map(|name| format!("'{name}'"));
     let repeated = repeated_parameters(url).into_iter();
     names
@@ -417,15 +421,15 @@ pub(super) fn ignored_parameters(url: &str) -> Vec<String> {
         .collect()
 }
 
-/// The parameters for the server that a URL has more than once. Nix sends only the
-/// first.
+/// The parameters that a URL has more than once. Nix reads only the first. Those that
+/// it ignores anyway are left out.
 pub(super) fn repeated_parameters(url: &str) -> Vec<String> {
     let query = url.split_once('?').map_or("", |(_, query)| query);
     let mut names: Vec<_> = parameters(url, query)
         .unwrap_or_default()
         .into_iter()
         .map(|param| param.name)
-        .filter(|name| !DOWNLOAD_PARAMETERS.contains(&name.as_str()))
+        .filter(|name| !matches!(name.as_str(), "name" | "unpack" | "url"))
         .collect();
     names.sort();
     let mut repeated: Vec<_> = names
@@ -671,6 +675,7 @@ fn decode(reference: &str, text: &str) -> Result<String, BuildError> {
         if bytes[i] == b'%' {
             let hex = bytes
                 .get(i + 1..i + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
                 .and_then(|hex| std::str::from_utf8(hex).ok())
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())
                 .ok_or_else(|| invalid(reference, "invalid percent encoding"))?;

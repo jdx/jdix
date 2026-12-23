@@ -16,7 +16,8 @@ const DROPPED: [&str; 3] = ["name", "unpack", "url"];
 type Parameter<'a> = (&'a str, Vec<u8>, Vec<u8>);
 
 /// The parameters of a query in the order that they are written. Nix reads none
-/// without a `=`. None if Nix refuses the query.
+/// without a `=`. None for an invalid escape. Nix also refuses some characters. Here
+/// they count as if they were encoded, as when jdix locks such a URL.
 fn parameters(query: &str) -> Option<Vec<Parameter<'_>>> {
     let mut out = Vec::new();
     for part in query.split('&') {
@@ -28,18 +29,16 @@ fn parameters(query: &str) -> Option<Vec<Parameter<'_>>> {
     Some(out)
 }
 
-// None for a character or an escape that Nix refuses.
-fn decoded(text: &str) -> Option<Vec<u8>> {
+/// Text without its percent-encoding. None for an invalid escape.
+pub(super) fn decoded(text: &str) -> Option<Vec<u8>> {
     let mut bytes = text.bytes();
     let mut out = Vec::with_capacity(text.len());
     while let Some(byte) = bytes.next() {
-        out.push(match byte {
-            b'%' => {
-                let mut digit = || char::from(bytes.next()?).to_digit(16);
-                u8::try_from(digit()? * 16 + digit()?).ok()?
-            }
-            _ if byte.is_ascii_alphanumeric() || b"-._~:/?[]@!$'()*+,;=".contains(&byte) => byte,
-            _ => return None,
+        out.push(if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            u8::try_from(digit()? * 16 + digit()?).ok()?
+        } else {
+            byte
         });
     }
     Some(out)
@@ -59,8 +58,8 @@ fn encoded(text: &[u8]) -> String {
 
 /// A URL of a tarball or a file with its query as Nix 2.36 locks and sends it: the
 /// parameters in the order of their names, the first of each name, and in the
-/// encoding of Nix. The rest of the URL stays as it is. None if Nix refuses the
-/// query, or if it has two different hashes or commits.
+/// encoding of Nix. The rest of the URL stays as it is. None for an invalid escape,
+/// and for two different hashes or commits.
 pub fn canonical_download_url(url: &str) -> Option<String> {
     let Some((base, query)) = url.split_once('?') else {
         return Some(url.into());
@@ -92,6 +91,9 @@ pub fn same_download_url(a: &str, b: &str) -> bool {
         let (address, query) = url.split_once('?').unwrap_or((&url, ""));
         let (scheme, rest) = address.split_once("://")?;
         let (host, path) = rest.split_once('/')?;
+        // Nix refuses the other characters.
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/[]@!$'()*+,;=%".contains(&b);
+        let path = Some(path).filter(|path| path.bytes().all(plain))?;
         let path: Vec<_> = path.split('/').map(decoded).collect::<Option<_>>()?;
         Some((scheme.to_owned(), host.to_owned(), path, query.to_owned()))
     };
@@ -303,8 +305,13 @@ mod tests {
             assert!(same_download_url(&locked, &declared), "{declared}");
         }
         assert_eq!(canonical_download_url(URL).as_deref(), Some(URL));
+        // Nix refuses these characters, so any reading is as good.
+        assert!(same_download_url(
+            &format!("{URL}?a=x|y"),
+            &format!("{URL}?a=x%7Cy")
+        ));
         // Nix refuses these.
-        for query in ["a=%zz", "a=%2", "a=%", "a=%+1", "a=x^y", "a=x|y", "foo%"] {
+        for query in ["a=%zz", "a=%2", "a=%", "a=%+1", "foo%"] {
             let url = format!("{URL}?{query}");
             assert_eq!(canonical_download_url(&url), None, "{url}");
         }

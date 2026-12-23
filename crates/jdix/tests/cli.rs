@@ -2664,10 +2664,12 @@ fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
         fs::write(dir.join(".gitignore"), "flake.lock\n").unwrap();
         let printed = command(&["lock"]).unwrap();
         assert_eq!(fs::read_to_string(&lock).unwrap(), text);
-        // The command works as it is, for an ignored file too.
+        // The command works as it is, in any directory and for an ignored file too.
         let status = std::process::Command::new("sh")
             .args(["-c", &printed])
-            .current_dir(&dir)
+            .current_dir(&fx.base)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &fx.base)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")

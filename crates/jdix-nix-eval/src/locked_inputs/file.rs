@@ -153,33 +153,20 @@ pub(super) fn null_device_matches(
     pin: Option<&str>,
     original: &wire::Attrs,
 ) -> bool {
-    let (base, pin) = match (kind, pin) {
-        (Some("file"), pin) => (url, pin.map(str::to_owned)),
+    if !is_null_device(original) {
+        return false;
+    }
+    let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
+    match (kind, pin) {
+        (Some("file"), pin) => recorded("url") == Some(url) && recorded("narHash") == pin,
         (None, None) => {
             let url = url.strip_prefix("file+").unwrap_or(url);
-            let (base, query) = url.split_once('?').unwrap_or((url, ""));
-            let mut parts = query.split('&').filter(|part| !part.is_empty());
-            let pin = match (parts.next(), parts.next()) {
-                (None, _) => None,
-                (Some(part), None) => match part.split_once('=') {
-                    Some((name, hash)) if percent_decoded(name).as_deref() == Some("narHash") => {
-                        let Some(hash) = percent_decoded(hash) else {
-                            return false;
-                        };
-                        Some(hash)
-                    }
-                    _ => return false,
-                },
-                _ => return false,
-            };
-            (base, pin)
+            download::recorded(url).is_some_and(|(url, attrs)| {
+                recorded("url") == Some(&url) && download::attributes_match(&attrs, original)
+            })
         }
-        _ => return false,
-    };
-    let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
-    is_null_device(original)
-        && recorded("url") == Some(base)
-        && recorded("narHash") == pin.as_deref()
+        _ => false,
+    }
 }
 
 pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
@@ -188,14 +175,7 @@ pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
 }
 
 pub(super) fn percent_decoded(text: &str) -> Option<String> {
-    let mut parts = text.split('%');
-    let mut out = parts.next()?.to_owned();
-    for part in parts {
-        let byte = u8::from_str_radix(part.get(..2)?, 16).ok()?;
-        out.push(char::from(byte));
-        out.push_str(&part[2..]);
-    }
-    Some(out)
+    String::from_utf8(download::decoded(text)?).ok()
 }
 
 // The owner and the rest of a GitHub URL that names a commit. Any other one,

@@ -6,6 +6,7 @@
 mod declare;
 pub(crate) mod downloaded;
 mod graph;
+mod link;
 mod origin;
 mod own;
 pub(super) mod reference;
@@ -2584,36 +2585,6 @@ fn download<R: Read>(
     Ok(bytes)
 }
 
-// The links of one `Link` header (RFC 8288), and whether each is immutable.
-fn header_links(header: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
-    let mut rest = header;
-    while let Some((url, after)) = rest
-        .split_once('<')
-        .and_then(|(_, link)| link.split_once('>'))
-    {
-        // A quoted text can have a comma or a semicolon.
-        let mut quoted = false;
-        let separates = |separator: char| {
-            move |c: char| {
-                quoted ^= c == '"';
-                c == separator && !quoted
-            }
-        };
-        let end = after.find(separates(',')).unwrap_or(after.len());
-        let immutable = after[..end].split(separates(';')).any(|parameter| {
-            parameter.split_once('=').is_some_and(|(name, value)| {
-                let mut relations = value.trim().trim_matches('"').split_ascii_whitespace();
-                name.trim().eq_ignore_ascii_case("rel")
-                    && relations.any(|name| name.eq_ignore_ascii_case("immutable"))
-            })
-        });
-        out.push((url, immutable));
-        rest = &after[end..];
-    }
-    out
-}
-
 // If the server names an immutable link of an archive, Nix takes the commit from
 // that link and refuses it if the flake declares another one. Without such a link
 // it records the declared commit. Nix compares no other parameter.
@@ -2634,12 +2605,12 @@ fn check_link(
     // In another form, a different commit is still a reason to stop. That is a link
     // beside others in one header, or one with other parameters.
     let other = || {
-        let mut links = links.lines().flat_map(header_links);
-        links.rfind(|(_, immutable)| *immutable)
+        let mut links = links.lines().flat_map(link::immutable);
+        links.next_back()
     };
     let named = match exact {
         Some(url) => reference::link_commit(url),
-        None => match other().and_then(|(url, _)| reference::link_commit(url)) {
+        None => match other().and_then(reference::link_commit) {
             None => return Ok(()),
             named => named,
         },
