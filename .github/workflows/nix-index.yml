@@ -40,6 +40,7 @@ jobs:
     outputs:
       bump: ${{ steps.changes.outputs.routine == 'true' && steps.propose.outputs.number || '' }}
       head: ${{ steps.propose.outputs.head }}
+      review: ${{ steps.changes.outputs.review }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,7 +83,8 @@ jobs:
           python3 -B -m catalog.rows changes "$RUNNER_TEMP/candidate" >"$RUNNER_TEMP/changes.md"
           cat "$RUNNER_TEMP/changes.md" >>"$GITHUB_STEP_SUMMARY"
           routine=$(python3 -B -m catalog.rows routine "$RUNNER_TEMP/candidate")
-          echo "routine=$routine" >>"$GITHUB_OUTPUT"
+          review=$(jq -c . "$RUNNER_TEMP/candidate/review.json")
+          printf 'routine=%s\nreview=%s\n' "$routine" "$review" >>"$GITHUB_OUTPUT"
       - name: Require green main before exposing the bucket credential
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:
@@ -110,6 +112,8 @@ jobs:
   verify-bump:
     # Buildkite verifies only the Linux rows of a proposal. A bad Apple
     # Silicon row on main would stop every publish, so check it before merging.
+    # This runs main's code and takes only the review descriptor, the one file
+    # a proposal changes, so it never executes code from the PR's branch.
     needs: discover
     if: needs.discover.outputs.bump != ''
     runs-on: xcode-27
@@ -119,12 +123,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.discover.outputs.head }}
-          # The parent is the main commit the proposal started from.
-          fetch-depth: 2
           persist-credentials: false
       - name: Verify the bumped Apple Silicon outputs without executing them
-        run: bash catalog/check-platform.sh --since "$GITHUB_SHA"
+        env:
+          REVIEW: ${{ needs.discover.outputs.review }}
+        run: |
+          printf '%s\n' "$REVIEW" >catalog/review.json
+          bash catalog/check-platform.sh --since "$GITHUB_SHA"
 
   merge-bump:
     # Publishing aborts if main advances, so wait for it to finish. Whether it
