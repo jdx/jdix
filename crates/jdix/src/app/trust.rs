@@ -261,7 +261,12 @@ pub(super) fn visible(text: &str) -> String {
 
 /// The name of a project, for a message.
 fn shown(path: &Path) -> String {
-    visible(&path.display().to_string())
+    one_line(&path.display().to_string())
+}
+
+/// [visible] text that cannot start another line or column either.
+fn one_line(text: &str) -> String {
+    visible(text).replace('\n', "\\n").replace('\t', "\\t")
 }
 
 /// The marks and embedding, override and isolate controls of bidirectional
@@ -666,9 +671,14 @@ fn show_args(
     }
 }
 
-/// Add the way out to an error for a reference that is also the name of a
-/// directory.
+/// Make the error of [Project::find] safe to show, since it can repeat the
+/// reference. If that is also the name of a directory, add the way out.
 fn directory_hint(path: &Path, err: Error) -> Error {
+    let err = match err {
+        Error::Msg(text) => Error::Msg(one_line(&text)),
+        Error::Unsupported(text) => Error::Unsupported(one_line(&text)),
+        err => err,
+    };
     let name = path.display().to_string();
     let reference = name.contains('?')
         || ["path:", "git+file:", "~"]
@@ -679,7 +689,7 @@ fn directory_hint(path: &Path, err: Error) -> Error {
     }
     let hint = format!(
         "'{}' is read as a flake reference; to use the directory with that name, go into it and run 'jdix trust .'",
-        visible(&name)
+        one_line(&name)
     );
     match err {
         Error::Unsupported(what) => Error::Unsupported(format!("{what}\n{hint}")),

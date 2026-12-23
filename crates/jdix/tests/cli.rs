@@ -4145,6 +4145,45 @@ fn trust_shows_control_characters_in_a_project_name_as_escapes() {
     }
 }
 
+/// Nor can it add a line to what `jdix trust` prints, and neither can a reference
+/// in an error.
+#[test]
+fn trust_shows_a_project_name_on_one_line() {
+    let fx = Fixture::new();
+    let project = fx.base.join("a\nFORGED\tb");
+    fs::create_dir(&project).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), project.join("flake.nix")).unwrap();
+    for args in [&[][..], &["--show"], &["--untrust"], &["--untrust"]] {
+        let mut command = fx.jdix();
+        let out = command.current_dir(&project).arg("trust").args(args);
+        let out = out.output().unwrap();
+        assert_success(&out);
+        let text = stdout(&out) + &stderr(&out);
+        assert!(text.contains("a\\nFORGED\\tb"), "{args:?}: {text:?}");
+        assert!(!text.contains("\nFORGED"), "{args:?}: {text:?}");
+    }
+    for (name, there) in [
+        ("~a\u{1b}[2K\nFORGED\tb", true),
+        ("~c\u{1b}[2K\nFORGED\tb", false),
+        ("path:x\u{1b}[2K\nFORGED\tb", true),
+        ("./a?dir=x\u{1b}[2K\nFORGED\tb", true),
+        ("./a?x\u{1b}[2K\nFORGED\tb=1", true),
+    ] {
+        if there {
+            fs::create_dir(fx.base.join(name)).unwrap();
+        }
+        let mut command = fx.jdix();
+        let out = command.current_dir(&fx.base).args(["trust", name]);
+        let out = out.output().unwrap();
+        assert!(!out.status.success(), "{name:?}");
+        let text = stderr(&out);
+        assert!(!text.contains(['\u{1b}', '\t']), "{name:?}: {text:?}");
+        assert!(!text.contains("\nFORGED"), "{name:?}: {text:?}");
+        let hint = "use the directory with that name";
+        assert_eq!(text.contains(hint), there, "{name:?}: {text:?}");
+    }
+}
+
 #[test]
 fn no_settings_error_shows_the_secret_of_a_url() {
     let fx = Fixture::new();
