@@ -45,6 +45,9 @@ pub struct Output {
     pub name: String,
     /// The fragment that selects exactly this attribute, for
     /// [Package::attr](crate::batch::Package::attr).
+    ///
+    /// Fragments cannot express a name that is empty or contains `"` or `^`.
+    /// Evaluating this one then fails: it never selects something else.
     pub attr: String,
     /// Set only for [Category::Packages]. A package that is unfree or
     /// insecure is not marked, though nixpkgs refuses it too: only the
@@ -102,7 +105,7 @@ impl Session {
         Ok(entries
             .into_iter()
             .map(|(name, unavailable)| Output {
-                attr: format!("{prefix}.\"{name}\""),
+                attr: fragment(&prefix, &name),
                 name,
                 unavailable,
             })
@@ -129,6 +132,16 @@ impl Session {
                 .snapshot
                 .evaluate_attribute(inputs, &system, request, Some(&fetches))?;
         Ok(entries(evaluated.value))
+    }
+}
+
+/// The fragment for `name` below `prefix`. Quotes cannot be escaped in one, so
+/// `a"."b` would select `b` in `a`. An open quote is never a valid path.
+fn fragment(prefix: &str, name: &str) -> String {
+    if name.contains('"') {
+        format!("{prefix}.\"")
+    } else {
+        format!("{prefix}.\"{name}\"")
     }
 }
 

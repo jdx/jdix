@@ -216,6 +216,25 @@ fn a_check_that_is_broken_or_no_derivation_fails() {
     assert_eq!(stdout(&out), "failed broken\nfailed set\n");
 }
 
+/// No fragment selects these names, so they must not pass or be left out, nor
+/// select `a`.
+#[test]
+fn a_check_with_a_name_that_no_fragment_can_express_fails() {
+    let fx = Fixture::cached();
+    add(
+        &fx,
+        r#"checks.${system} = { a = hello // { b = fail; }; "" = hello; "a^out" = hello; "a\"b" = hello; "a\".\"b" = hello; };"#,
+    );
+    let out = run(&fx, &["check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        "failed \npassed a\nfailed a\".\"b\nfailed a\"b\nfailed a^out\n",
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// Packages as nixpkgs marks them. Only `legacyPackages` has `never`.
 const PACKAGES: &str = r#"
         inherit hello;
