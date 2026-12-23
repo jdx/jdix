@@ -1,7 +1,7 @@
 //! Write the `vendor` directory of a module, see
 //! <https://go.dev/ref/mod#go-mod-vendor>.
 
-use super::embed::{self, Work, join};
+use super::embed::{self, Listed, Work, join};
 use super::gomod::{Version, compare};
 use super::loader::{Loader, Package, is_regular};
 use super::source;
@@ -220,8 +220,10 @@ impl Output<'_> {
         }
         self.metadata(tree, module, path, dir)?;
         let mut embedded = BTreeSet::new();
+        let mut listed = Listed::default();
         for pattern in patterns {
-            embedded.extend(embed::resolve(tree, dir, &pattern, &mut self.work)?);
+            let files = embed::resolve(tree, dir, &pattern, &mut listed, &mut self.work)?;
+            embedded.extend(files);
         }
         for file in embedded {
             let to = join(path, &file);

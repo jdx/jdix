@@ -3,6 +3,7 @@
 use super::Stop;
 use super::tree::{Entries, Kind, Tree};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 /// The most patterns that one package has, and the bytes of one. A pattern names
 /// a path, and those have at most 4 KiB.
@@ -51,6 +52,34 @@ impl Work {
     }
 }
 
+/// The directories that the last pattern of a package was matched in, by their
+/// depth. Packages can name each file of a large directory in a pattern of its
+/// own, so those are not listed again for each.
+#[derive(Default)]
+pub(super) struct Listed(Vec<(String, Rc<Entries>)>);
+
+impl Listed {
+    /// The entries of the directory `path` in the package directory `dir`.
+    fn get(
+        &mut self,
+        tree: &Tree,
+        dir: &str,
+        path: &str,
+        depth: usize,
+        work: &mut Work,
+    ) -> Result<Rc<Entries>, Stop> {
+        if let Some((last, entries)) = self.0.get(depth)
+            && last == path
+        {
+            return Ok(entries.clone());
+        }
+        self.0.truncate(depth);
+        let entries = Rc::new(work.list(tree, &join(dir, path))?);
+        self.0.push((path.to_owned(), entries.clone()));
+        Ok(entries)
+    }
+}
+
 /// Add the patterns of a file in the package directory `dir` to `patterns`.
 pub(super) fn add(
     patterns: &mut BTreeSet<String>,
@@ -70,11 +99,12 @@ pub(super) fn add(
 }
 
 /// The paths of all files in the package directory `dir` that `pattern` embeds,
-/// relative to `dir`.
+/// relative to `dir`. `listed` is for all patterns of this package only.
 pub(super) fn resolve(
     tree: &Tree,
     dir: &str,
     pattern: &str,
+    listed: &mut Listed,
     work: &mut Work,
 ) -> Result<BTreeSet<String>, Stop> {
     let (all, glob) = match pattern.strip_prefix("all:") {
@@ -91,21 +121,30 @@ pub(super) fn resolve(
         .collect::<Result<Vec<_>, _>>()?;
     // Directories the first parts match, with paths relative to `dir`.
     let mut found = vec![(String::new(), Kind::Directory)];
-    for part in &glob {
+    for (depth, part) in glob.iter().enumerate() {
+        let literal = part.literal();
         let mut next = Vec::new();
         for (path, kind) in found {
             // A module in the package's directory is no part of the package.
             if kind != Kind::Directory {
                 continue;
             }
-            let entries = work.list(tree, &join(dir, &path))?;
+            let entries = listed.get(tree, dir, &path, depth, work)?;
             if !path.is_empty() && has_go_mod(&entries) {
                 continue;
             }
-            for (name, kind) in entries {
-                let mut steps = 0;
-                if part.matches(&name, &mut steps) {
-                    next.push((join(&path, &name), kind));
+            if let Some(name) = &literal {
+                work.charge(dir, ENTRY_WORK + (path.len() + name.len()) as u64)?;
+                if let Some(kind) = entries.get(name) {
+                    next.push((join(&path, name), *kind));
+                }
+                continue;
+            }
+            for (name, kind) in entries.iter() {
+                let mut steps = ENTRY_WORK;
+                if part.matches(name, &mut steps) {
+                    steps += (path.len() + name.len()) as u64;
+                    next.push((join(&path, name), *kind));
                 }
                 work.charge(dir, steps)?;
             }
@@ -310,6 +349,15 @@ impl Matcher {
         Some(Self(tokens))
     }
 
+    /// The only name that this matches, if it has no special characters.
+    fn literal(&self) -> Option<String> {
+        let chars = self.0.iter().map(|token| match token {
+            Token::Char(c) => Some(*c),
+            _ => None,
+        });
+        chars.collect()
+    }
+
     /// Adds what it did to `steps`.
     fn matches(&self, name: &str, steps: &mut u64) -> bool {
         // Which numbers of tokens can match what was read of the name.
@@ -437,16 +485,21 @@ mod tests {
         let mut work = Work::new();
         // Each of these has the same files.
         for pattern in ["a", "a/b", "a/*/c", "all:a"] {
-            assert_eq!(resolve(&tree, "p", pattern, &mut work).unwrap().len(), 100);
+            assert_eq!(
+                resolve(&tree, "p", pattern, &mut Listed::default(), &mut work)
+                    .unwrap()
+                    .len(),
+                100
+            );
         }
         let used = MAX_WORK - work.0;
         assert!(used > 4 * 100 * ENTRY_WORK && used < MAX_WORK / 10_000);
         // The limit is for all of them together.
         let mut work = Work(used / 2);
-        resolve(&tree, "p", "a", &mut work).unwrap();
-        let stop = ["a/b", "a/*/c", "all:a"]
-            .iter()
-            .find_map(|pattern| resolve(&tree, "p", pattern, &mut work).err());
+        resolve(&tree, "p", "a", &mut Listed::default(), &mut work).unwrap();
+        let stop = ["a/b", "a/*/c", "all:a"].iter().find_map(|pattern| {
+            resolve(&tree, "p", pattern, &mut Listed::default(), &mut work).err()
+        });
         let Some(Stop::Reason(reason)) = stop else {
             panic!("{stop:?}");
         };
@@ -456,10 +509,46 @@ mod tests {
         );
         // Matching costs something too, not only the entries.
         let (mut short, mut long) = (Work::new(), Work::new());
-        resolve(&tree, "p", "a/b/c/*", &mut short).unwrap();
+        resolve(&tree, "p", "a/b/c/*", &mut Listed::default(), &mut short).unwrap();
         let pattern = format!("a/b/c/{}", "*".repeat(1000));
-        resolve(&tree, "p", &pattern, &mut long).unwrap();
+        resolve(&tree, "p", &pattern, &mut Listed::default(), &mut long).unwrap();
         assert!(short.0 - long.0 > 100 * 1000);
+    }
+
+    /// `cogentcore.org/core/icons` v0.5.68 has 8,068 patterns like these.
+    #[test]
+    fn a_pattern_for_each_file_of_a_large_directory_is_no_large_work() {
+        const FILES: u64 = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("p/svg")).unwrap();
+        for i in 0..FILES {
+            fs::write(dir.path().join(format!("p/svg/{i}.svg")), "").unwrap();
+        }
+        let tree = Tree::Directory(Directory::new(dir.path(), "").unwrap().unwrap());
+        let (mut listed, mut work) = (Listed::default(), Work::new());
+        for i in 0..FILES {
+            let name = format!("svg/{i}.svg");
+            let files = resolve(&tree, "p", &name, &mut listed, &mut work).unwrap();
+            assert_eq!(files.into_iter().collect::<Vec<_>>(), [name]);
+        }
+        assert!(MAX_WORK - work.0 < 1000 * FILES);
+        // Neither a pattern for another directory nor one for no file is
+        // answered from what the last one listed.
+        fs::create_dir(dir.path().join("p/other")).unwrap();
+        fs::write(dir.path().join("p/other/a.svg"), "").unwrap();
+        let mut listed = Listed::default();
+        for (pattern, found) in [
+            ("svg/1.svg", true),
+            ("other/a.svg", true),
+            ("other/1.svg", false),
+            ("svg/a.svg", false),
+            ("*/a.svg", true),
+            ("svg/2.svg", true),
+            ("svg/\\3.svg", true),
+        ] {
+            let files = resolve(&tree, "p", pattern, &mut listed, &mut work);
+            assert_eq!(files.is_ok(), found, "{pattern}");
+        }
     }
 
     #[test]
@@ -483,7 +572,14 @@ mod tests {
         std::os::unix::fs::symlink("a.txt", dir.path().join("p/link.txt")).unwrap();
         let tree = Tree::Directory(Directory::new(dir.path(), "").unwrap().unwrap());
         let files = |pattern| {
-            let files = resolve(&tree, "p", pattern, &mut Work::new()).ok()?;
+            let files = resolve(
+                &tree,
+                "p",
+                pattern,
+                &mut Listed::default(),
+                &mut Work::new(),
+            )
+            .ok()?;
             Some(files.into_iter().collect::<Vec<_>>().join(" "))
         };
         assert_eq!(files("a.txt").unwrap(), "a.txt");
