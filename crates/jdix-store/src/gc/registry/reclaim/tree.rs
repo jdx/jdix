@@ -66,7 +66,11 @@ pub(super) fn opened_up_root(
         Err(rustix::io::Errno::NOENT) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if stat.st_mode & 0o7777 != 0o755 {
+    // Only the root's inode can be the journaled tree. Anything else is left
+    // alone without reading it.
+    let mut root = node_hash(store_stamp(store)?, None, &stat);
+    root.update(b"d");
+    if stat.st_mode & 0o7777 != 0o755 || !nodes.contains::<Stamp>(&root.finalize().into()) {
         return Ok(false);
     }
     match capture(store, name, size) {
@@ -79,7 +83,6 @@ pub(super) fn opened_up_root(
                 io::ErrorKind::InvalidData
                     | io::ErrorKind::NotFound
                     | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::CrossesDevices
             ) =>
         {
             Ok(false)
