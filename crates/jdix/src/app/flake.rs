@@ -618,11 +618,12 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
                 ))
             })?;
             let git = git.unwrap_or_else(|| path.join(".git").exists());
-            // Selectors such as `ref` and `rev` pass through as written.
+            // Selectors such as `ref` and `rev` pass through as written. Their names
+            // are decoded.
             let mut query = Vec::new();
             for (name, value) in params {
                 if name != "dir" {
-                    query.push(format!("{name}={value}"));
+                    query.push(format!("{}={value}", source::encode_dir(name)));
                     continue;
                 }
                 let decoded = flakeref::percent_decode(value);

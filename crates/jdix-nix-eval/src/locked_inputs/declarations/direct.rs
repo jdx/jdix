@@ -2,6 +2,7 @@ use super::{
     Error, Expr, Fields, Forge, github_archive_ref, github_ref, gitlab_ref, literal, revision,
     take_dir, unsupported, value, wire,
 };
+use crate::locked_inputs::file::percent_decoded;
 use std::borrow::Cow;
 
 pub(super) fn direct_matches(
@@ -46,15 +47,17 @@ pub(super) fn direct_matches(
         // Read an equal FlakeHub range in the lock's own spelling.
         let same_range = super::super::archives::same_range(declared, url);
         let declared = if same_range { url } else { declared };
-        // Nix does not record the empty directory of a download.
+        // Nix does not record the empty parts of a download's query.
         let download = matches!(
             original.get("type").and_then(|v| v.as_str()),
             Some("tarball" | "file")
         );
-        let declared = match declared.strip_suffix("?dir=") {
-            Some(base) if download && base == url => url,
-            _ => declared,
+        let recorded = if download && declared != url {
+            without_empty_parts(declared)
+        } else {
+            None
         };
+        let declared = recorded.as_deref().unwrap_or(declared);
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
             return Ok(declared.strip_prefix("file+") == Some(url)
                 || (declared == url && !declared_flake && !names_archive(url)));
@@ -75,6 +78,21 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(declared, url));
     }
     fields_match(declaration, original)
+}
+
+// A URL without the empty parts of its query, among them an empty `dir`. None if
+// it has no query.
+fn without_empty_parts(url: &str) -> Option<String> {
+    let (base, query) = url.split_once('?')?;
+    let empty = |part: &str| {
+        let directory = |name: &str| percent_decoded(name).as_deref() == Some("dir");
+        part.is_empty() || part.strip_suffix('=').is_some_and(directory)
+    };
+    let parts: Vec<_> = query.split('&').filter(|part| !empty(part)).collect();
+    Some(match parts.as_slice() {
+        [] => base.to_owned(),
+        parts => format!("{base}?{}", parts.join("&")),
+    })
 }
 
 // The caller checked that this flake is the one recorded as the parent.

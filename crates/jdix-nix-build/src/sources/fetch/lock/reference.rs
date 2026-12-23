@@ -322,7 +322,11 @@ fn pinned_url(
             _ => kept.push(part),
         }
     }
-    let url = if kept.is_empty() {
+    // Beside a `type`, Nix and the evaluator take the URL as it is.
+    let written = named_by == NamedBy::TypedInput && !attrs.contains_key("narHash");
+    let url = if written {
+        url.to_owned()
+    } else if kept.is_empty() {
         base.to_owned()
     } else {
         format!("{base}?{}", kept.join("&"))
@@ -390,6 +394,12 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
                 "input '{name}': '{key}' must be a string"
             )));
         }
+    }
+    // The lock of a directory records the time as it is given.
+    if kind == "path" && attrs.get("lastModified").is_some_and(|time| !time.is_u64()) {
+        return Err(BuildError::Invalid(format!(
+            "input '{name}': 'lastModified' must be an integer that is not negative"
+        )));
     }
     check_rev(name, attrs)
 }

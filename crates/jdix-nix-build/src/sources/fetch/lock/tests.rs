@@ -1563,9 +1563,18 @@ fn an_empty_directory_is_not_recorded() {
         .insert("https://example.com/a.tar.gz".into(), archive);
     fake.bodies
         .insert("https://example.com/data".into(), b"x\n".to_vec());
+    fake.bodies
+        .insert("https://example.com/data?x=1".into(), b"x\n".to_vec());
     for input in [
         "url = \"https://example.com/a.tar.gz?dir=\";",
         "url = \"https://example.com/data?dir=\";",
+        "url = \"https://example.com/data?x=1&dir=\";",
+        "url = \"https://example.com/data?dir=&x=1\";",
+        "url = \"https://example.com/data?x=1&%64ir=&\";",
+        "url = \"https://example.com/data?&\";",
+        "url = \"file+https://example.com/data?dir=\";",
+        "url = \"file+https://example.com/data?dir=&x=1\";",
+        "url = \"https://example.com/a.tar.gz?&dir=\";",
         "type = \"tarball\"; url = \"https://example.com/a.tar.gz\"; dir = \"\";",
     ] {
         let flake = format!(
@@ -1600,9 +1609,90 @@ fn an_empty_directory_is_not_recorded() {
                 .check_declarations(&root, root_digest)
         };
         check(&flake).unwrap();
-        for other in ["?dir=sub", "?x="] {
-            assert!(check(&flake.replace("?dir=", other)).is_err());
+        // Anything else in the query is another input.
+        for other in ["?dir=sub&", "?y=&", "?x=2&"] {
+            let changed = flake.replacen('?', other, 1);
+            assert!(check(&changed).is_err(), "{changed}");
         }
+    }
+}
+
+// Beside a type, the URL is recorded as it is.
+#[test]
+fn a_typed_input_keeps_its_url() {
+    let mut fake = Fake::default();
+    for query in ["?", "?x=1&", "?dir=", "?a=1&&dir=sub"] {
+        let url = format!("https://example.com/data{query}");
+        fake.bodies.insert(url.clone(), b"x\n".to_vec());
+        let flake = format!(
+            r#"{{ inputs.t = {{ type = "file"; url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#
+        );
+        let lock = FlakeLocker::new(&flake, None).resolve(|request| fake.send(request));
+        let lock = json(lock.unwrap().lock());
+        for part in ["original", "locked"] {
+            assert_eq!(lock["nodes"]["t"][part]["url"], url);
+            assert!(lock["nodes"]["t"][part].get("dir").is_none());
+        }
+    }
+}
+
+// The lock keeps the time that a declaration gives, so it has to be one.
+#[test]
+fn the_time_of_a_directory_is_an_integer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let path = path.display();
+    for (time, fine) in [
+        ("5", true),
+        ("\"5\"", false),
+        ("true", false),
+        ("(-5)", false),
+    ] {
+        for input in [
+            format!("type = \"path\"; path = \"{path}\"; lastModified = {time};"),
+            format!("url = \"path:{path}\"; lastModified = {time};"),
+        ] {
+            let flake = format!("{{ inputs.t = {{ {input} }}; outputs = _: {{ }}; }}");
+            let result = FlakeLocker::new(&flake, None)
+                .resolve(|_| -> io::Result<io::Empty> { unreachable!() });
+            match result {
+                Ok(outcome) => {
+                    assert!(fine, "{input}");
+                    let time = &json(outcome.lock())["nodes"]["t"]["locked"]["lastModified"];
+                    assert_eq!(time, 5, "{input}");
+                }
+                Err(err) => {
+                    assert!(!fine, "{input}: {err}");
+                    assert!(err.to_string().contains("'lastModified' must be"), "{err}");
+                }
+            }
+        }
+    }
+}
+
+// Every spelling of a directory that can be locked can also be opened.
+#[test]
+fn a_flake_is_opened_in_every_spelling_of_its_directory() {
+    let files = [("flake.nix", LEAF), ("sub/flake.nix", LEAF)];
+    let archive = github_tarball(REV_A, &files, TIME);
+    let mut fake = Fake::default();
+    let url = "https://example.com/a.tar.gz";
+    fake.bodies.insert(url.into(), archive);
+    for (dir, found) in [
+        ("sub", "sub"),
+        ("./sub", "sub"),
+        ("/sub/./", "sub"),
+        (".", ""),
+    ] {
+        let reference = format!("{url}?dir={dir}");
+        let fetched = fetch_flake(&reference, |request| fake.send(request)).unwrap();
+        assert_eq!(fetched.flake.flake_dir(), found, "{dir}");
+        assert_eq!(fetched.locked["dir"], dir);
+    }
+    for dir in ["../sub", "sub/../sub", "missing"] {
+        let reference = format!("{url}?dir={dir}");
+        assert!(fetch_flake(&reference, |request| fake.send(request)).is_err());
     }
 }
 

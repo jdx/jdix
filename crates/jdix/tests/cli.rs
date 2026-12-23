@@ -2347,6 +2347,16 @@ fn commands_use_the_flake_that_dir_selects() {
         for dir in ["", "."] {
             run(&["prefetch", &format!("{form}?dir={dir}")]);
         }
+        // A name is decoded once. This one is not `dir`.
+        let unknown = format!("{form}?%2564ir=sub");
+        let out = fx
+            .jdix()
+            .current_dir(&top)
+            .args(["prefetch", &unknown])
+            .output();
+        let out = out.unwrap();
+        assert!(!out.status.success(), "{unknown}");
+        assert!(stderr(&out).contains("%64ir"), "{}", stderr(&out));
     };
     let path = format!("path:{}?dir=sub", top.display());
     check(&path);

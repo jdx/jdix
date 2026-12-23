@@ -147,7 +147,7 @@ pub(super) fn is_null_device(original: &wire::Attrs) -> bool {
     text("type") == Some("file") && text("url").is_some_and(|url| NULL_DEVICE.contains(&url))
 }
 
-fn percent_decoded(text: &str) -> Option<String> {
+pub(super) fn percent_decoded(text: &str) -> Option<String> {
     let mut parts = text.split('%');
     let mut out = parts.next()?.to_owned();
     for part in parts {

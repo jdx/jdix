@@ -1886,13 +1886,8 @@ pub fn fetch_flake<R: Read>(
         .index()
         .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
         .source_path()?;
-    let flake_dir = source
-        .locked
-        .get("dir")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim_matches('/')
-        .to_owned();
+    let dir = optional(&source.locked, "dir").unwrap_or_default();
+    let flake_dir = flake_directory(dir).unwrap_or_else(|| dir.to_owned());
     let flake_nix = match &*flake_dir {
         "" => "flake.nix".to_owned(),
         dir => format!("{dir}/flake.nix"),
