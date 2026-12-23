@@ -940,10 +940,7 @@ impl Fixed {
                     // Only clean a reservation this invocation created, with the
                     // private state a substitution into it records beside it.
                     let _ = remove_tree(&directory);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if let Ok(state) = jdix_store::state_directory(&directory) {
-                        let _ = remove_tree(&state);
-                    }
+                    let _ = remove_state(&directory);
                 })?;
             receipts.insert(directory, filled.clone());
             filled
@@ -985,8 +982,7 @@ impl Fixed {
             match fixed.fetch(directory, pool, &mut watched) {
                 Err(error @ Unsupported(_)) if !requested.get() => {
                     refusal.get_or_insert(error);
-                    remove_tree(directory)?;
-                    reserve(directory)?;
+                    clear(directory)?;
                 }
                 result => return result,
             }
@@ -1541,6 +1537,25 @@ fn reserve(directory: &Path) -> Result<(), BuildError> {
         }
         result => Ok(result?),
     }
+}
+
+/// Empty a reserved directory, with the private state beside it, for another
+/// recipe. The directory itself stays, as it is the reservation: another build
+/// could take a new one first. Links are removed, not followed.
+fn clear(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        remove_tree(&entry?.path())?;
+    }
+    remove_state(directory)
+}
+
+/// Remove the private state that jdix-store keeps beside `directory`, if any.
+fn remove_state(directory: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    remove_tree(&jdix_store::state_directory(directory)?)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = directory;
+    Ok(())
 }
 
 fn file_digest<D: Digest>(file: &mut fs::File) -> io::Result<sha2::digest::Output<D>> {
@@ -2679,6 +2694,38 @@ fn parse_inline_shell_file(script: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn clearing_keeps_the_reservation_and_what_links_lead_to() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, reserved) = (dir.path().join("outside"), dir.path().join("reserved"));
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("kept"), "").unwrap();
+        reserve(&reserved).unwrap();
+        let before = fs::metadata(&reserved).unwrap();
+        let tree = reserved.join("tree");
+        fs::create_dir(&tree).unwrap();
+        for link in [reserved.join("link"), tree.join("link")] {
+            symlink(&outside, link).unwrap();
+        }
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
+        let state = jdix_store::state_directory(&reserved).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("claim"), "").unwrap();
+
+        clear(&reserved).unwrap();
+        let after = fs::metadata(&reserved).unwrap();
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(fs::read_dir(&reserved).unwrap().count(), 0);
+        assert!(!state.exists());
+        assert!(outside.join("kept").exists());
+        assert!(matches!(reserve(&reserved), Err(BuildError::Occupied(_))));
+        // Without any state, it is the same.
+        clear(&reserved).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
