@@ -180,6 +180,17 @@ pub trait TrustPolicy {
     ) -> Result<bool> {
         Ok(false)
     }
+
+    /// The Go settings that keep modules from the public proxy. A build checks
+    /// all modules against them before it asks [Self::go_modules], whose yes
+    /// does not overrule them. The default is what the environment and the
+    /// `go env -w` file of the user have, see
+    /// [jdix_nix_build::GoSettings::from_env]. A policy with approvals that do
+    /// overrule them returns [jdix_nix_build::GoSettings::default] here, and
+    /// checks the other modules in [Self::go_modules].
+    fn go_settings(&self) -> Result<jdix_nix_build::GoSettings> {
+        Ok(jdix_nix_build::GoSettings::from_env()?)
+    }
 }
 
 /// Applies no flake setting.

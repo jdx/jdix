@@ -108,6 +108,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |
+| `GOPRIVATE`, `GONOPROXY`, `GOPROXY`, `GOENV` | Your Go settings. They can keep Go modules from the public proxy, see [Go modules](../architecture/security.md#go-modules) |
 | `CI` | Any value but empty, `0` or `false` turns questions off and prints progress as plain lines |
 | `MISE_FLAKE` | Attach a flake reference to `mise` commands for the current shell |
 | `MISE_NIX_ROOT` | Override the private Nix store root when invoked through `mise` |

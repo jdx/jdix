@@ -40,6 +40,14 @@ A build that vendors Go modules gets them from the public Go proxy, `proxy.golan
 - A remote flake such as `github:owner/repo` has no project to hold a grant. On a terminal, `jdix` asks for that one run. In CI, clone it and grant the modules to the clone.
 - Whatever is granted, each module has to match its hash in `go.sum`, and the output has to match the hash that the flake pins.
 
+Your own Go settings come before the question. If they keep one of the modules from the public proxy, the build stops before it requests any of them:
+
+- **`GOPRIVATE` and `GONOPROXY`** name private modules, with the [patterns that Go uses](https://go.dev/ref/mod#private-modules). `GONOPROXY` replaces `GOPRIVATE` if both are set, so `GONOPROXY=none` makes no module private. `jdix` can't get a private module from its own host. Vendor it with `go mod vendor`.
+- **`GOPROXY`** must be unset or have `https://proxy.golang.org` as its first entry. With anything else there (a company's proxy, `direct` or `off`), Go would not have asked the public proxy first, so `jdix` doesn't either. It never uses another proxy.
+- They are read from the environment, then from the file that `go env -w` writes (`$GOENV`, or `go/env` in your user configuration directory). An empty variable counts as unset. No file of a project and no `nixConfig` can change them. `jdix` runs no Go, so it doesn't see defaults that a distribution puts in `go.env` of its Go installation: set them with `go env -w` if a build should respect them.
+- `jdix` is stricter than Go in a few cases. A malformed pattern, a settings file that can't be read and a relative `$GOENV` are errors, and spaces around a pattern are ignored. Go goes on without the pattern or the file and sends the name, and it looks for a relative `$GOENV` in the current directory, which can be a project.
+- A `go-proxy` grant for a module is an explicit yes to its name, so it applies whatever these settings say.
+
 ### Interactive vs. CI behavior
 
 - **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.

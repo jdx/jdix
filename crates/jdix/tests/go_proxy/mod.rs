@@ -1,5 +1,7 @@
 //! Grants for the public Go proxy, through the built `jdix`. A local server
 //! stands in for `proxy.golang.org` and logs every request.
+mod settings;
+
 use crate::inputs::{Requests, archive, serve_as, sri};
 use crate::support::*;
 use sha2::{Digest, Sha256};

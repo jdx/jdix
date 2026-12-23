@@ -1,11 +1,12 @@
 //! Which Go modules a build may ask the public Go proxy for. The proxy learns
 //! their names, so each project needs a `go-proxy` grant in the shared store:
 //! for one exact `go.sum`, for one version of a module, or for module paths.
+//! Without one, the user's own Go settings can refuse a module unasked.
 use super::trust::{Named, fail, record, shell_word, store, visible};
 use super::{Error, Result, dirs};
 use jdix_flake::http::redact_url;
 use jdix_flake::source::{self, Flake};
-use jdix_nix_build::{GoProxyRequest, PublicGoProxy};
+use jdix_nix_build::{GoProxyRequest, GoSettings, PublicGoProxy};
 use jdix_store::source::Entry;
 use jdix_trust::{Grant, ProjectGrants, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,8 @@ struct Needs {
     sums: BTreeMap<String, Sum>,
     /// What no `go.sum` lists.
     modules: BTreeSet<Module>,
+    /// What the project's grants cover, also if a `go.sum` above has it too.
+    granted: BTreeSet<Module>,
 }
 
 fn owned<'a>(modules: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeSet<Module> {
@@ -130,12 +133,31 @@ impl Needs {
 
     /// Leave only what the project's grants do not cover.
     fn retain_ungranted(&mut self, grants: &ProjectGrants) {
+        let granted = &mut self.granted;
         self.sums.retain(|sha256, sum| {
             let modules: Vec<String> = sum.modules.iter().map(name).collect();
-            grants.go_proxy(Some(sha256), &modules).is_none()
+            let covered = grants.go_proxy(Some(sha256), &modules).is_some();
+            if covered {
+                granted.extend(sum.modules.iter().cloned());
+            }
+            !covered
         });
+        let modules = self.sums.values().flat_map(|sum| &sum.modules);
+        let by_name = modules
+            .chain(&self.modules)
+            .filter(|module| grants.go_proxy(None, &[name(module)]).is_some());
+        granted.extend(by_name.cloned());
         self.modules
             .retain(|module| grants.go_proxy(None, &[name(module)]).is_none());
+    }
+
+    /// The modules that no grant covers. Those of one `go.sum` can match a
+    /// pattern in part.
+    fn ungranted(&self) -> BTreeSet<&Module> {
+        let sums = self.sums.values().flat_map(|sum| &sum.modules);
+        sums.chain(&self.modules)
+            .filter(|module| !self.granted.contains(*module))
+            .collect()
     }
 
     fn is_empty(&self) -> bool {
@@ -278,12 +300,13 @@ fn own_sums(flake: &Flake) -> Result<Vec<(PathBuf, Vec<u8>)>> {
 }
 
 /// Whether the public Go proxy may learn the modules of `requests`: the
-/// project's grants cover all, or a person at the terminal allows the rest in
-/// one question, whose `y` records the grants. Otherwise fail with the command
-/// that records them. A remote flake has no project to hold grants, so `y`
-/// allows its modules for this run only, as for a `shellHook`. `earlier` tells
-/// whether this run was already allowed other modules. Nobody is asked
-/// `offline`, where a yes would fetch nothing.
+/// project's grants cover all, or the user's Go settings keep none of the rest
+/// from it and a person at the terminal allows them in one question, whose `y`
+/// records the grants. Otherwise fail with the command that records them. A
+/// remote flake has no project to hold grants, so `y` allows its modules for
+/// this run only, as for a `shellHook`. `earlier` tells whether this run was
+/// already allowed other modules. Nobody is asked `offline`, where a yes would
+/// fetch nothing.
 pub fn allowed(
     cache_dir: &Path,
     flake: &Flake,
@@ -305,7 +328,9 @@ pub fn allowed(
         None
     };
     let mut needs = Needs::new(requests, &own_sums(flake)?);
+    let settings: Settings = &|| GoSettings::from_env().map_err(Into::into);
     if flake.is_remote() {
+        respect(settings, &needs, earlier)?;
         return remote_allowed(&redact_url(&flake.url()), &needs, ask, earlier);
     }
     needs.keep_current_files(&flake.root);
@@ -316,7 +341,7 @@ pub fn allowed(
     // Only `path:` leaves Git out at the top of a worktree.
     let named = Named::source(&flake.root, dir, flake.git.is_none());
     let project = (&*flake.root, &named);
-    project_allowed(&store()?, cache_dir, project, needs, ask, earlier)
+    project_allowed(&store()?, cache_dir, project, needs, settings, ask, earlier)
 }
 
 /// What an error says instead of the list after a question with the list.
@@ -335,6 +360,23 @@ fn sent(earlier: bool) -> &'static str {
 
 /// Who learns the names, as [PublicGoProxy::HOSTS]. Redirects to others fail.
 const LEARNERS: &str = "proxy.golang.org and storage.googleapis.com, where it keeps large modules,";
+
+type Settings<'a> = &'a dyn Fn() -> Result<GoSettings>;
+
+/// Fail if the user's Go settings keep a module without a grant from the public
+/// proxy. Nobody is asked then.
+fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<()> {
+    let modules = needs.ungranted();
+    let modules = modules.iter().map(|(path, version)| (&**path, &**version));
+    settings()?.check(modules).map_err(|refusal| {
+        Error::msg(visible(&format!(
+            "{}. {} {}",
+            refusal.reason(),
+            sent(earlier),
+            refusal.advice()
+        )))
+    })
+}
 
 type Ask<'a> = &'a mut dyn FnMut(&str, &str) -> Result<bool>;
 
@@ -368,6 +410,7 @@ fn project_allowed(
     cache_dir: &Path,
     (root, named): (&Path, &Named),
     mut needs: Needs,
+    settings: Settings,
     ask: Option<Ask>,
     earlier: bool,
 ) -> Result<bool> {
@@ -378,6 +421,7 @@ fn project_allowed(
     }
     // For `jdix trust`, which evaluates nothing to find these.
     Asked::new(&needs).write(cache_dir, root)?;
+    respect(settings, &needs, earlier)?;
     let mut list = learns(&root.display().to_string(), &needs, false);
     let trusted = grants.project().is_some();
     let show = named.trust("--show go-proxy ");
@@ -608,6 +652,10 @@ mod tests {
         (path.into(), "v1.0.0".into())
     }
 
+    fn unset() -> Result<GoSettings> {
+        Ok(GoSettings::default())
+    }
+
     /// A trusted project, with its store and cache.
     fn project() -> (tempfile::TempDir, jdix_trust::TrustStore, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -652,6 +700,7 @@ mod tests {
                 &cache,
                 (&root, &Named::path(&root)),
                 needs,
+                &unset,
                 None,
                 false
             )
@@ -674,6 +723,7 @@ mod tests {
             &cache,
             (&root, &Named::path(&root)),
             needs(),
+            &unset,
             None,
             false,
         )
@@ -696,6 +746,7 @@ mod tests {
                 &cache,
                 (&root, &Named::path(&root)),
                 needs(),
+                &unset,
                 None,
                 false
             )
@@ -708,6 +759,7 @@ mod tests {
                 &cache,
                 (&root, &Named::path(&root)),
                 needs(),
+                &unset,
                 Some(&mut no),
                 false
             )
@@ -725,6 +777,7 @@ mod tests {
                 &cache,
                 (&root, &Named::path(&root)),
                 needs(),
+                &unset,
                 Some(&mut yes),
                 false
             )
@@ -736,6 +789,7 @@ mod tests {
                 &cache,
                 (&root, &Named::path(&root)),
                 needs(),
+                &unset,
                 None,
                 false
             )
@@ -764,6 +818,62 @@ mod tests {
         }
     }
 
+    /// What the user's Go settings refuse is not asked, unless a grant for just
+    /// that module says otherwise.
+    #[test]
+    fn a_grant_overrules_the_go_settings_for_its_modules() {
+        let (_tmp, store, cache, root) = project();
+        let text = go_sum(&["corp.example/x", "github.com/a/b"]);
+        let other = go_sum(&["corp.example/x", "github.com/c/d"]);
+        let allowed = |settings: Settings, ask: Option<Ask>| {
+            let requests = [&text, &other].map(|t| (Some(t.as_slice()), listed(t).unwrap()));
+            let needs = Needs::new(requests.into_iter(), &[]);
+            let project = (&*root, &Named::path(&root));
+            project_allowed(&store, &cache, project, needs, settings, ask, false)
+        };
+        let private = || Ok(GoSettings::new("", "corp.example", ""));
+        let off = || Ok(GoSettings::new("off", "corp.example", ""));
+        let unreadable = || Err(Error::msg("unreadable"));
+        let mut never = |_: &str, _: &str| panic!("asked");
+        let error = allowed(&private, Some(&mut never)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "corp.example/x@v1.0.0 is private (GOPRIVATE), and jdix gets Go modules only from \
+             proxy.golang.org. No module name was sent. Vendor it with 'go mod vendor'."
+        );
+
+        // The pin of one go.sum allows the name, so it is no secret in the other.
+        let pin = Grant::go_proxy_sum(&sha256_hex(&text)).unwrap();
+        store.allow(&root, pin.clone(), "test").unwrap();
+        let mut asked = 0;
+        let mut no = |_: &str, _: &str| {
+            asked += 1;
+            Ok(false)
+        };
+        assert!(allowed(&private, Some(&mut no)).is_err());
+        assert_eq!(asked, 1);
+        let error = allowed(&off, Some(&mut never)).unwrap_err().to_string();
+        assert!(error.contains("may learn the module name, run"), "{error}");
+        assert!(error.starts_with("GOPROXY names 'off' first"), "{error}");
+
+        store
+            .revoke(&root, &jdix_trust::Revoke::AllGoProxy)
+            .unwrap();
+        let grant = |path: &str| {
+            let grant = Grant::go_proxy_module(path).unwrap();
+            store.allow(&root, grant, "test").unwrap();
+        };
+        grant("corp.example/*");
+        let error = allowed(&private, None).unwrap_err().to_string();
+        assert!(error.contains("jdix trust --allow"), "{error}");
+        assert!(allowed(&unreadable, None).is_err());
+        grant("github.com/*");
+        // Nothing is left to look up.
+        for settings in [&private as Settings, &off, &unreadable] {
+            assert!(allowed(settings, None).unwrap());
+        }
+    }
+
     /// A yes covers what was shown: this version, whatever its host.
     #[test]
     fn a_module_in_no_go_sum_is_allowed_in_one_version() {
@@ -784,6 +894,7 @@ mod tests {
                 &cache,
                 (&root, &Named::path(&root)),
                 needs("v1.0.0"),
+                &unset,
                 ask,
                 false
             )
@@ -795,6 +906,7 @@ mod tests {
                 &cache,
                 (&root, &Named::path(&root)),
                 needs(version),
+                &unset,
                 None,
                 false,
             )
@@ -856,6 +968,7 @@ mod tests {
             &cache,
             (&root, &Named::path(&root)),
             needs,
+            &unset,
             None,
             true,
         )
@@ -876,6 +989,7 @@ mod tests {
             &cache,
             (&root, &Named::path(&root)),
             needs,
+            &unset,
             None,
             false,
         )
