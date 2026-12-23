@@ -959,7 +959,7 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
 | `accept-flake-config` | The nixConfig trust decision. |
 | `experimental-features`, `extra-experimental-features` | Ignored. |
-| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does: what a binary cache has still works, and any other package is refused, even if it was built locally before. A development environment that jdix kept from an earlier run is still used, since that builds nothing. |
+| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does: a flake's package that no binary cache has is refused, even if it was built locally before. Reuse that never gets as far as a build still works: a store path named directly, and a development environment that jdix kept from an earlier run. |
 | `warn-dirty` | `false` suppresses the dirty warning. |
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |

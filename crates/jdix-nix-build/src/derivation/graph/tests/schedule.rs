@@ -7,6 +7,7 @@ use crate::LocalBuild;
 use jdix_core::progress::{self, Event, Outcome, Recorder, Sink, Task, outcomes};
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
+use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -278,14 +279,23 @@ fn a_failure_starts_nothing_more_and_keeps_what_finished() {
 /// must find the graph stopped already.
 #[test]
 fn nothing_starts_while_a_failure_is_reported() {
+    /// Logs the end of the thread that holds it.
+    struct Leave(Arc<Log>);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            self.0.add("leave 1".into());
+        }
+    }
+    thread_local! {
+        static LEAVE: RefCell<Option<Leave>> = const { RefCell::new(None) };
+    }
     let f = fixture(WIDE);
     let log = Arc::new(Log::default());
     let reports = log.clone();
     let slow = OnFailure(move || {
         reports.add("report 0".into());
-        reports.wait(|events| Log::has(events, "end 1"));
-        // Time for the thread that ran `1` to look for more.
-        std::thread::sleep(Duration::from_millis(200));
+        // The thread that ran `1` looks for more, and ends if it finds none.
+        reports.wait(|events| Log::has(events, "leave 1") || Log::has(events, "start 2"));
     });
     let error = progress::scoped(Arc::new(slow), || {
         f.graph
@@ -297,6 +307,7 @@ fn nothing_starts_while_a_failure_is_reported() {
                     return Err(Invalid("first".into()));
                 }
                 if name == "1" {
+                    LEAVE.set(Some(Leave(log.clone())));
                     log.wait(|events| Log::has(events, "report 0"));
                 }
                 let built = write(plan);
@@ -308,28 +319,33 @@ fn nothing_starts_while_a_failure_is_reported() {
     assert!(matches!(error, Invalid(reason) if reason == "first"));
     let mut events = log.all();
     events.sort();
-    assert_eq!(events, ["end 1", "report 0", "start 0", "start 1"]);
+    assert_eq!(
+        events,
+        ["end 1", "leave 1", "report 0", "start 0", "start 1"]
+    );
 }
 
 #[test]
 fn the_first_failure_in_graph_order_is_reported() {
     let f = fixture(WIDE);
-    let log = Log::default();
-    let error = f
-        .graph
-        .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
-            let name = name(&plan);
-            log.add(format!("start {name}"));
-            log.wait(|events| events.len() >= 2);
-            // `1` fails well before `0` does.
-            if name == "0" {
-                log.wait(|events| Log::has(events, "fail 1"));
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            log.add(format!("fail {name}"));
-            Err(Invalid(name))
-        })
-        .unwrap_err();
+    let log = Arc::new(Log::default());
+    let reports = log.clone();
+    let sink = Arc::new(OnFailure(move || reports.add("report".into())));
+    let error = progress::scoped(sink, || {
+        f.graph
+            .run_concurrently(&mut BuildCache::default(), None, limits(2), |plan| {
+                let name = name(&plan);
+                log.add(format!("start {name}"));
+                if name == "0" {
+                    // The graph has the failure of `1` before that of `0`.
+                    log.wait(|events| Log::has(events, "report"));
+                } else {
+                    log.wait(|events| Log::has(events, "start 0"));
+                }
+                Err(Invalid(name))
+            })
+    })
+    .unwrap_err();
     assert!(matches!(error, Invalid(name) if name == "0"));
 }
 
