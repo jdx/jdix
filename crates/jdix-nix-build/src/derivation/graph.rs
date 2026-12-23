@@ -809,16 +809,15 @@ impl BuildGraph {
             Ok(built)
         };
         let nodes = if limits.jobs > 1 {
-            match self.run_concurrently(CHECKING, &mut cache, None, limits, check) {
-                // Several audits need more files and memory than one, and a
-                // caller may delete a build that fails to replay. So only
-                // checks that ran alone decide that one can't be read.
-                Err(BuildError::Io(_)) => {
+            // Several audits need more files and memory than one. Running
+            // out of either can look like a bad output, and a caller may
+            // delete a build that fails to replay. So only checks that ran
+            // one at a time reject a receipt.
+            self.run_concurrently(CHECKING, &mut cache, None, limits, check)
+                .or_else(|_| {
                     cache.receipts.clear();
-                    self.run_each(CHECKING, &mut cache, None, true, check)?
-                }
-                nodes => nodes?,
-            }
+                    self.run_each(CHECKING, &mut cache, None, true, check)
+                })?
         } else {
             self.run_each(CHECKING, &mut cache, None, true, check)?
         };

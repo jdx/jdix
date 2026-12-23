@@ -565,37 +565,38 @@ fn a_replay_refuses_a_changed_output_at_any_place_in_the_graph() {
 }
 
 #[test]
-fn a_replay_that_cannot_read_everything_at_once_reads_one_at_a_time() {
+fn only_checks_that_ran_one_at_a_time_reject_a_receipt() {
     let f = fixture(WIDE);
     let (_, records) = recorded(&f);
     let caller = std::thread::current().id();
     let alone = || std::thread::current().id() == caller;
-    let exhausted = || BuildError::Io(rustix::io::Errno::MFILE.into());
     let replay = |audit: &(dyn Fn(&StorePlan) -> Result<Built, BuildError> + Sync)| {
         f.graph.replay_with(&records, &[], limits(4), audit)
     };
+    // What running out of files looks like depends on where it happens.
+    let failures: [fn(&StorePlan) -> BuildError; 3] = [
+        |_| BuildError::Io(rustix::io::Errno::MFILE.into()),
+        |_| Invalid("path is not canonical".into()),
+        |plan| BuildError::Output(plan.directory.clone()),
+    ];
+    for failure in failures {
+        let (nodes, effective) = replay(&|plan| {
+            if alone() {
+                plan.audit()
+            } else {
+                Err(failure(plan))
+            }
+        })
+        .unwrap();
+        assert_eq!(nodes.len(), WIDE.len());
+        assert_eq!(effective, records);
+    }
 
-    let (nodes, effective) = replay(&|plan| {
-        if alone() {
-            plan.audit()
-        } else {
-            Err(exhausted())
-        }
-    })
-    .unwrap();
-    assert_eq!(nodes.len(), WIDE.len());
-    assert_eq!(effective, records);
-
-    let error = replay(&|_| Err(exhausted())).unwrap_err();
-    assert!(matches!(error, BuildError::Io(_)), "{error}");
-
-    // A changed output is a verdict, which nothing repeats.
-    let error = replay(&|plan| {
-        assert!(!alone());
-        Err(BuildError::Output(plan.directory.clone()))
-    })
-    .unwrap_err();
-    assert!(matches!(error, BuildError::Output(_)), "{error}");
+    let error = replay(&|_| Err(Invalid(format!("alone: {}", alone())))).unwrap_err();
+    assert!(
+        matches!(&error, Invalid(e) if e == "alone: true"),
+        "{error}"
+    );
 }
 
 #[test]
