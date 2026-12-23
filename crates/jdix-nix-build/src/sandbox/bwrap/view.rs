@@ -39,6 +39,24 @@ pub(super) const SCRATCH: &str = "/sys";
 const USER_FD: i32 = 8;
 const MOUNT_FD: i32 = 9;
 
+/// A view is only a faster way if each limit on namespaces is at least this.
+/// It needs a few more of them than Bubblewrap alone, and the kernel frees
+/// them late, so near a low limit the build itself could no longer start.
+const SPARE_NAMESPACES: u64 = 1000;
+
+/// Whether every limit on the namespaces of a sandbox leaves room for a view,
+/// with `read` for the files of namespaces(7). A limit that can't be read
+/// counts as too low. One set in an outer user namespace doesn't show here.
+pub(super) fn namespaces_to_spare(read: impl Fn(&str) -> Option<String>) -> bool {
+    ["user", "mnt", "pid", "net", "ipc", "uts", "cgroup"]
+        .iter()
+        .all(|kind| {
+            read(&format!("/proc/sys/user/max_{kind}_namespaces"))
+                .and_then(|limit| limit.trim().parse::<u64>().ok())
+                .is_some_and(|limit| limit >= SPARE_NAMESPACES)
+        })
+}
+
 /// The namespaces holding a closure's mounts.
 pub(super) struct View {
     user: File,
@@ -636,6 +654,68 @@ mod tests {
             let objects: Vec<_> = std::mem::take(&mut plan.closure).into_values().collect();
             let program = program_command(Path::new("/x"), &objects, &["x"]).unwrap();
             assert_eq!(starter(&program), LAUNCHER);
+        }
+    }
+
+    #[test]
+    fn every_namespace_limit_must_leave_room_for_a_view() {
+        let spare = |kind: &str, limit: Option<&str>| {
+            namespaces_to_spare(|path| {
+                if path == format!("/proc/sys/user/max_{kind}_namespaces") {
+                    limit.map(str::to_owned)
+                } else {
+                    Some("1000\n".into())
+                }
+            })
+        };
+        for kind in ["user", "mnt", "pid", "net", "ipc", "uts", "cgroup"] {
+            for limit in ["1000\n", "2147483647\n"] {
+                assert!(spare(kind, Some(limit)), "{kind} {limit}");
+            }
+            for limit in [None, Some(""), Some("x\n"), Some("0\n"), Some("999\n")] {
+                assert!(!spare(kind, limit), "{kind} {limit:?}");
+            }
+        }
+    }
+
+    const EXPECTED: &str = "JDIX_TEST_EXPECTED_STARTER";
+
+    #[test]
+    #[ignore = "a helper process of the test below"]
+    fn builds_under_a_namespace_limit() {
+        let Ok(expected) = std::env::var(EXPECTED) else {
+            return;
+        };
+        let host = tempfile::tempdir().unwrap();
+        let mut plan = plan(host.path(), VIEW_PATHS);
+        plan.args = vec!["-c".into(), "echo ran".into()];
+        for build in 0..5 {
+            let [store, build, etc] = build_dirs(host.path(), &build.to_string());
+            let command = plan.isolate(&store, &build, &etc).unwrap();
+            assert_eq!(starter(&command), expected);
+            assert_eq!(output(command), ("ran\n".into(), String::new()));
+        }
+    }
+
+    #[test]
+    fn builds_with_many_paths_work_with_a_low_namespace_limit() {
+        if unavailable() {
+            return;
+        }
+        for (limit, starts) in [(3, LAUNCHER), (SPARE_NAMESPACES, NSENTER)] {
+            // The limit only holds in the namespaces of this holder.
+            let holder = Holder::start(true).unwrap();
+            let run = holder
+                .enter("/bin/sh")
+                .args(["-c", "echo $1 >/proc/sys/user/max_user_namespaces; exec \"$2\" --exact --ignored sandbox::bwrap::view::tests::builds_under_a_namespace_limit"])
+                .args(["sh", &limit.to_string()])
+                .arg(std::env::current_exe().unwrap())
+                .env(EXPECTED, starts)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{limit}: {run:?}");
+            assert!(stdout.contains("1 passed"), "{limit}: {stdout}");
         }
     }
 

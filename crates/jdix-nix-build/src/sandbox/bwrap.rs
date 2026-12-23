@@ -472,8 +472,8 @@ const VIEW_PATHS: usize = 250;
 /// The only place that decides how a sandbox gets its closure: through a view
 /// of `objects` in `directory` if Bubblewrap doesn't take the usual command,
 /// or if that is a faster way to the same mounts. `build` makes the whole
-/// command for either way. A host that can't make a view still gets every
-/// sandbox that Bubblewrap can start directly.
+/// command for either way. A host that can't make a view, or has a low limit
+/// on namespaces, still gets every sandbox that Bubblewrap can start directly.
 #[cfg(target_os = "linux")]
 fn launch(
     directory: Option<&Path>,
@@ -491,7 +491,9 @@ fn launch(
     };
     // Without a directory of its own, a view shows `/nix/store` as one more
     // mount than Bubblewrap makes.
-    let faster = directory.is_some() && objects.len() >= VIEW_PATHS;
+    let faster = directory.is_some()
+        && objects.len() >= VIEW_PATHS
+        && view::namespaces_to_spare(|path| fs::read_to_string(path).ok());
     #[cfg(test)]
     let faster = tests::FORCED.get().unwrap_or(faster);
     let direct = build(Closure::Direct)?;
