@@ -12,11 +12,12 @@ use crate::derivation::fixed::go_proxy::PublicGoProxy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-/// The most files in the output, and their size. A store path of more entries
-/// is refused later.
-const MAX_FILES: usize = 400_000;
+/// The most files and directories in the output, without its root, and the size
+/// of the files.
+const MAX_ENTRIES: usize = 400_000;
 const MAX_BYTES: u64 = 16 << 30;
 
 /// How the names of files start that vendoring copies from the parents of a
@@ -59,6 +60,7 @@ pub(super) fn vendor(
     let mut output = Output {
         root: out,
         files: BTreeSet::new(),
+        directories: 0,
         bytes: 0,
         visited: BTreeSet::new(),
         work: Work::new(),
@@ -174,6 +176,8 @@ struct Output<'a> {
     root: &'a Path,
     /// What was written, by its path in the output.
     files: BTreeSet<String>,
+    /// How many directories were created below `root`.
+    directories: usize,
     bytes: u64,
     /// Modules and directories in the output that have their metadata.
     visited: BTreeSet<(String, String)>,
@@ -251,8 +255,33 @@ impl Output<'_> {
         Ok(())
     }
 
-    fn directory(&self, path: &str) -> Result<(), Stop> {
-        Ok(fs::create_dir_all(self.root.join(path))?)
+    /// Create the directory `path` and its parents. Each counts, as a short list
+    /// of files can have very many.
+    fn directory(&mut self, path: &str) -> Result<(), Stop> {
+        let mut missing = Vec::new();
+        let mut next = Some(path).filter(|path| !path.is_empty());
+        while let Some(path) = next {
+            match fs::symlink_metadata(self.root.join(path)) {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
+                Err(error) => return Err(error.into()),
+            }
+            next = path.rsplit_once('/').map(|(parent, _)| parent);
+        }
+        for path in missing.into_iter().rev() {
+            self.check_entries()?;
+            fs::create_dir(self.root.join(path))?;
+            self.directories += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether the output can have one more file or directory.
+    fn check_entries(&self) -> Result<(), Stop> {
+        if self.files.len() + self.directories >= MAX_ENTRIES {
+            return Err(format!("more than {MAX_ENTRIES} files and directories").into());
+        }
+        Ok(())
     }
 
     /// Copy a file, over what another module may have had there.
@@ -279,8 +308,8 @@ impl Output<'_> {
         let dest = self.root.join(to);
         if self.files.contains(to) {
             fs::remove_file(&dest)?;
-        } else if self.files.len() == MAX_FILES {
-            return Err(format!("more than {MAX_FILES} files").into());
+        } else {
+            self.check_entries()?;
         }
         self.files.insert(to.to_owned());
         Ok(dest)
@@ -289,35 +318,85 @@ impl Output<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tree::Directory;
     use super::*;
 
-    #[test]
-    fn counts_the_list_of_modules_in_the_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = |files: usize, bytes| Output {
-            root: dir.path(),
+    fn output(root: &Path, files: usize, directories: usize, bytes: u64) -> Output<'_> {
+        Output {
+            root,
             files: (0..files).map(|i| i.to_string()).collect(),
+            directories,
             bytes,
             visited: BTreeSet::new(),
             work: Work::new(),
             strip_module_files: true,
             embed_tests: false,
-        };
+        }
+    }
+
+    fn reason(result: Result<(), Stop>) -> String {
+        match result {
+            Err(Stop::Reason(reason)) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const ENTRIES: &str = "more than 400000 files and directories";
+
+    #[test]
+    fn counts_the_list_of_modules_in_the_output() {
+        let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("modules.txt");
-        for (files, bytes, reason) in [
-            (MAX_FILES, 0, "more than 400000 files"),
-            (0, MAX_BYTES - 3, "the vendored files exceed the size limit"),
+        for (files, directories, bytes, expected) in [
+            (MAX_ENTRIES, 0, 0, ENTRIES),
+            (1, MAX_ENTRIES - 1, 0, ENTRIES),
+            (
+                0,
+                0,
+                MAX_BYTES - 3,
+                "the vendored files exceed the size limit",
+            ),
         ] {
-            let stop = output(files, bytes).write("modules.txt", "list");
-            let Err(Stop::Reason(stop)) = stop else {
-                panic!("{stop:?}");
-            };
-            assert_eq!(stop, reason);
+            let mut output = output(dir.path(), files, directories, bytes);
+            assert_eq!(reason(output.write("modules.txt", "list")), expected);
             assert!(!list.exists());
         }
-        let mut output = output(MAX_FILES - 1, MAX_BYTES - 4);
+        let mut output = output(dir.path(), 1, MAX_ENTRIES - 2, MAX_BYTES - 4);
         output.write("modules.txt", "list").unwrap();
-        assert_eq!((output.files.len(), output.bytes), (MAX_FILES, MAX_BYTES));
+        assert_eq!((output.files.len(), output.bytes), (2, MAX_BYTES));
         assert_eq!(fs::read_to_string(list).unwrap(), "list");
+    }
+
+    /// One path can have very many directories.
+    #[test]
+    fn counts_directories_before_they_are_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let deep = "d/".repeat(50);
+        fs::create_dir_all(source.join("p/tree").join(&deep)).unwrap();
+        fs::write(source.join("p/tree").join(&deep).join("file"), "").unwrap();
+        let text = "package p\n\nimport _ \"embed\"\n\n//go:embed tree\nvar tree string\n";
+        fs::write(source.join("p/p.go"), text).unwrap();
+        let tree = Tree::Directory(Directory::new(&source, "").unwrap().unwrap());
+
+        // `m`, `m/p`, `p.go`, `tree`, those below it and the file.
+        let entries = 3 + 1 + 50 + 1;
+        let root = dir.path().join("whole");
+        fs::create_dir(&root).unwrap();
+        let mut whole = output(&root, 0, MAX_ENTRIES - entries, 0);
+        whole.package(&tree, "m", "m/p", "p").unwrap();
+        // What is there already does not count again.
+        whole.directory("m/p/tree/d").unwrap();
+        assert_eq!(whole.files.len() + whole.directories, MAX_ENTRIES);
+        assert_eq!(reason(whole.directory("m/q")), ENTRIES);
+        assert!(!root.join("m/q").exists());
+
+        let root = dir.path().join("part");
+        fs::create_dir(&root).unwrap();
+        let mut part = output(&root, 0, MAX_ENTRIES - 10, 0);
+        assert_eq!(reason(part.package(&tree, "m", "m/p", "p")), ENTRIES);
+        // Six below `tree`, and none after them.
+        assert!(root.join("m/p/tree").join("d/".repeat(6)).exists());
+        assert!(!root.join("m/p/tree").join("d/".repeat(7)).exists());
     }
 }
