@@ -153,6 +153,8 @@ pub(super) struct Loader<'a, 'b> {
     source: &'a Path,
     /// The main module's directory in the source.
     dir: &'a str,
+    /// The minor version of Go 1, if it is known.
+    go: Option<u32>,
     /// The version of every module that can have packages, by its path.
     selected: BTreeMap<String, String>,
     downloads: Downloads<'a, 'b>,
@@ -201,7 +203,7 @@ impl<'a, 'b> Loader<'a, 'b> {
             return Err(format!("src has no {}", join(dir, "go.mod")).into());
         }
         let main = GoMod::parse(&main_tree.read("go.mod")?, &budget);
-        let main = main.map_err(|stop| stop.in_file("go.mod"))?;
+        let mut main = main.map_err(|stop| stop.in_file("go.mod"))?;
         let path = main
             .module
             .clone()
@@ -215,6 +217,15 @@ impl<'a, 'b> Loader<'a, 'b> {
             return Err(
                 format!("go.mod requires go >= {go}, but the builder has Go 1.{minor}").into(),
             );
+        }
+        // Go 1.16 vendors for a newer version as for its own: what depends on the
+        // version since then came with Go 1.17.
+        if modules.go.is_some_and(|minor| minor < 17) && main.at_least(17) {
+            main.go = Some("1.16".to_owned());
+        }
+        // Go before 1.21 chooses a version itself, not always the same one.
+        if modules.go.is_some_and(|minor| minor < 21) && main.go.is_none() {
+            return Err("go.mod has no go directive".to_owned().into());
         }
         if !modules.ignore_workspace {
             refuse_workspace(source, dir, &budget)?;
@@ -242,6 +253,7 @@ impl<'a, 'b> Loader<'a, 'b> {
             main_tree,
             source,
             dir,
+            go: modules.go,
             selected: BTreeMap::new(),
             downloads: Downloads {
                 policy,
@@ -415,6 +427,7 @@ impl<'a, 'b> Loader<'a, 'b> {
     /// Every package the main module needs, by its import path.
     pub(super) fn packages(&mut self) -> Result<BTreeMap<String, Package>, Stop> {
         let budget = self.budget.clone();
+        let go = self.go;
         let mut packages = BTreeMap::new();
         let mut queue = Queue {
             budget: &budget,
@@ -431,7 +444,7 @@ impl<'a, 'b> Loader<'a, 'b> {
             };
             let tree = self.tree(package.module.as_deref())?;
             let is_main = package.module.is_none();
-            let found = scan(&tree, &package.dir, &budget, |import, test| {
+            let found = scan(&tree, &package.dir, go, &budget, |import, test| {
                 if test && !is_main {
                     return Ok(());
                 }
@@ -456,7 +469,7 @@ impl<'a, 'b> Loader<'a, 'b> {
         let ignore = ignore.map(|ignore| STEP + ignore.len() as u64).sum();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
-            if scan(tree, &dir, &self.budget, |_, _| Ok(()))? {
+            if scan(tree, &dir, self.go, &self.budget, |_, _| Ok(()))? {
                 packages.add(&join(&self.main_path, &dir))?;
             }
             if dir == "vendor" || dir.ends_with("/vendor") {
@@ -625,6 +638,7 @@ pub(super) fn is_regular(tree: &Tree, path: &str, kind: Kind) -> Result<bool, St
 fn scan(
     tree: &Tree,
     dir: &str,
+    go: Option<u32>,
     budget: &Budget,
     mut add: impl FnMut(&str, bool) -> Result<(), Stop>,
 ) -> Result<bool, Stop> {
@@ -636,7 +650,7 @@ fn scan(
             continue;
         }
         let text = tree.read(&path)?;
-        let builds = source::can_build(&text);
+        let builds = source::can_build(&text, go);
         let test = name.ends_with("_test.go");
         let header = source::header(&text, |import| {
             budget.step(STEP + import.len() as u64)?;

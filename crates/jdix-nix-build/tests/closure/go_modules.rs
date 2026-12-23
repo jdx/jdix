@@ -52,6 +52,26 @@ fi
 runHook postInstall
 "#;
 
+// Those of NixOS 21.05 to 22.05.
+const OLD_GO: &str = "/nix/store/33333333333333333333333333333333-go-1.16.13";
+const OLD_BUILD: &str = r#"runHook preBuild
+  if [ -d vendor ]; then
+    echo "vendor folder exists, please set 'vendorSha256 = null;' in your expression"
+    exit 10
+  fi
+
+go mod vendor
+
+
+  mkdir -p vendor
+
+  runHook postBuild
+"#;
+const OLD_INSTALL: &str = r#"runHook preInstall
+cp -r --reflink=auto vendor $out
+runHook postInstall
+"#;
+
 fn file(text: &str) -> Node {
     Node::File(text.into(), false)
 }
@@ -123,6 +143,17 @@ fn modules(src: &str) -> Value {
     drv
 }
 
+/// The same from a nixpkgs that had Go 1.16.
+fn old_modules(src: &str) -> Value {
+    let mut drv = modules(src);
+    let env = &mut drv["env"];
+    env["buildPhase"] = json!(OLD_BUILD);
+    env["installPhase"] = json!(OLD_INSTALL);
+    env["nativeBuildInputs"] = json!(OLD_GO);
+    env["GO111MODULE"] = json!("on");
+    drv
+}
+
 /// The package with two sources of the same output path, in `.drv` order.
 fn siblings(first: Value, second: Value) -> FlakeClosure {
     let mut closure = with_second_source();
@@ -186,6 +217,7 @@ fn plans_the_first_sibling_that_can_be_vendored() {
     proxied["env"]["buildPhase"] = json!(BUILD.replace("mod vendor", "mod download"));
     for (first, second, chosen) in [
         (good.clone(), good.clone(), SRC_DRV),
+        (old_modules(GO_SRC), good.clone(), SRC_DRV),
         (proxied, good.clone(), SRC2_DRV),
         (modules(UNCACHED), good, SRC2_DRV),
     ] {
@@ -226,16 +258,19 @@ fn vendors_only_approved_modules_from_a_cached_source() {
     // Without any approval there is no plan, in either planner.
     let error = dirs.plan_closure(&closure, &cache).map(|_| ()).unwrap_err();
     assert!(error.to_string().contains("requires host approval"));
-    let doc = json!({ "derivations": { base(SRC_DRV): modules(GO_SRC) }, "version": 4 });
-    let doc = serde_json::to_vec(&doc).unwrap();
     let refuse =
         |url: &str| -> std::io::Result<Cursor<Vec<u8>>> { panic!("unexpected download of {url}") };
-    let graph = BuildGraph::from_json(&doc, base(SRC_DRV), &dirs.builds, &StoreInputs::default());
-    let error = graph
-        .unwrap()
-        .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(refuse));
-    let error = error.map(|_| ()).unwrap_err().to_string();
-    assert!(error.contains("requires host approval"), "{error}");
+    for drv in [modules(GO_SRC), old_modules(GO_SRC)] {
+        let doc = json!({ "derivations": { base(SRC_DRV): drv }, "version": 4 });
+        let doc = serde_json::to_vec(&doc).unwrap();
+        let graph =
+            BuildGraph::from_json(&doc, base(SRC_DRV), &dirs.builds, &StoreInputs::default());
+        let error = graph
+            .unwrap()
+            .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(refuse));
+        let error = error.map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("requires host approval"), "{error}");
+    }
 
     // `go.sum` names the modules, but does not approve them.
     let other = PublicGoProxy::new([("example.org/other", "v1.0.0")]).unwrap();
@@ -260,6 +295,51 @@ fn vendors_only_approved_modules_from_a_cached_source() {
         .unwrap();
     assert_eq!(report.fetched[0].store_path, output().0);
     assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected()));
+}
+
+#[test]
+fn vendors_for_an_older_nixpkgs() {
+    let app = APP_MOD.replace("go 1.24", "go 1.16");
+    let list = "# example.org/lib v1.2.3\n## explicit\nexample.org/lib\n";
+    let lib = Node::Dir(vec![("go.mod", file(LIB_MOD)), ("lib.go", file(LIB))]);
+    let expected = Node::Dir(vec![
+        ("example.org", Node::Dir(vec![("lib", lib)])),
+        ("modules.txt", file(list)),
+    ]);
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, &expected);
+    let hash = FixedHash::Nar(Sha256::digest(&nar).into());
+    let out = FixedOutput::from_hash(NAME, hash).unwrap().path;
+    let mut drv = old_modules(GO_SRC);
+    drv["env"]["out"] = json!(out);
+    drv["env"]["outputHash"] = json!(hash.sri());
+    drv["outputs"]["out"]["hash"] = json!(hash.sri());
+    let mut closure = siblings(drv.clone(), drv);
+    for drv in [SRC_DRV, SRC2_DRV] {
+        let entry = closure.derivations.get_mut(drv).unwrap();
+        entry.outputs.insert("out".into(), out.clone());
+    }
+    closure.drv_path = SRC_DRV.into();
+    let Node::Dir(mut files) = source(LIB) else {
+        unreachable!()
+    };
+    files[0].1 = file(&app);
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV]);
+    cache.add(GO_SRC, Node::Dir(files), &[]);
+    let dirs = Dirs::new();
+    let plan = plan(&dirs, &closure, &cache, &approved()).unwrap();
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| get(url, LIB),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(report.fetched[0].store_path, out);
+    assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected));
 }
 
 #[test]

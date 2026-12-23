@@ -223,8 +223,28 @@ pub(super) fn unquote(literal: &str) -> Option<Cow<'_, str>> {
 
 /// Whether some choice of tags builds the file. That depends on its `//go:build`
 /// lines and its `// +build` lines, which are looked at one by one, as a file can
-/// have millions.
-pub(super) fn can_build(contents: &[u8]) -> bool {
+/// have millions. `go` is the minor version of Go 1: `//go:build` lines count
+/// since Go 1.17, see <https://go.dev/doc/go1.17#build-lines>.
+pub(super) fn can_build(contents: &[u8], go: Option<u32>) -> bool {
+    let Constraints { build, plus } = constraints(contents);
+    let build = build.filter(|_| go.is_none_or(|minor| minor >= 17));
+    build.or(plus).unwrap_or(true)
+}
+
+/// Whether a file has only `//go:build` lines. Go 1.16 vendors no dependency
+/// with such a file.
+pub(super) fn only_go_build(contents: &[u8]) -> bool {
+    let Constraints { build, plus } = constraints(contents);
+    build.is_some() && plus.is_none()
+}
+
+/// Whether the lines of each kind can be met, or `None` without such lines.
+struct Constraints {
+    build: Option<bool>,
+    plus: Option<bool>,
+}
+
+fn constraints(contents: &[u8]) -> Constraints {
     // What follows a word that ends the line or has a space after it.
     fn after<'a>(line: &'a str, word: &str) -> Option<&'a str> {
         let rest = line.strip_prefix(word)?;
@@ -233,7 +253,11 @@ pub(super) fn can_build(contents: &[u8]) -> bool {
     // Whether the only `//go:build` line can be met, if there is one.
     let mut build = None;
     // `// +build` lines count only before a blank line, before other text.
-    let (mut plus, mut pending) = (true, true);
+    let (mut plus, mut pending) = (None, None);
+    let both = |a: Option<bool>, b: Option<bool>| match (a, b) {
+        (Some(a), Some(b)) => Some(a && b),
+        (a, b) => a.or(b),
+    };
     let mut others = false;
     let mut comment = false;
     'lines: for line in text(contents).split(|b| *b == b'\n') {
@@ -241,13 +265,13 @@ pub(super) fn can_build(contents: &[u8]) -> bool {
         let mut line = line.trim();
         if line.is_empty() {
             if !others {
-                plus &= std::mem::replace(&mut pending, true);
+                plus = both(plus, pending.take());
             }
             continue;
         }
         if let Some(line) = line.strip_prefix("//") {
             if !others && let Some(line) = after(line.trim(), "+build") {
-                pending &= can_meet_plus(line);
+                pending = both(pending, Some(can_meet_plus(line)));
             }
         } else {
             others = true;
@@ -273,7 +297,7 @@ pub(super) fn can_build(contents: &[u8]) -> bool {
             }
         }
     }
-    build.unwrap_or(plus)
+    Constraints { build, plus }
 }
 
 /// A tag can be set or not, except `ignore`, which never is.
@@ -633,7 +657,7 @@ mod tests {
             ("// +build !!a !\n\npackage a", false),
             ("//go:build a\n// +build ignore\n\npackage a", true),
         ] {
-            assert_eq!(can_build(text.as_bytes()), can, "{text}");
+            assert_eq!(can_build(text.as_bytes(), None), can, "{text}");
         }
     }
 
@@ -658,7 +682,12 @@ mod tests {
             (build_plus(&chain("ignore", ",", 102)), true),
         ] {
             let start: String = text.chars().take(40).collect();
-            assert_eq!(can_build(text.as_bytes()), can, "{} {start}", text.len());
+            assert_eq!(
+                can_build(text.as_bytes(), None),
+                can,
+                "{} {start}",
+                text.len()
+            );
         }
     }
 
