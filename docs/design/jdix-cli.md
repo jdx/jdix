@@ -248,8 +248,9 @@ Both evaluate the names first (`Session::outputs`), then each output on its own 
 `build` does for several installables, so an output that does not evaluate cannot hide
 the others. Outputs are built one after another; the derivations of one output build in
 parallel. A warning is printed once, and a flake's `nixConfig` is decided on once. Each
-flake's source is read once (`Session::keep_sources`), so an edit during a run cannot
-add an output that is neither built nor reported.
+flake's source is read once (`Session::keep_sources`), and the target of an
+`--override-input` is pinned once, so an edit during a run cannot add an output that is
+neither built nor reported. `flake.lock` pins the other inputs.
 
 `build --all` that a person types trusts the project, as every `jdix build` does. `check`
 does not: checking somebody's branch should not record a yes to run its code. Neither

@@ -70,9 +70,20 @@ pub struct Session {
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
-    // The source of each flake read so far, with [Session::keep_sources].
-    kept: Option<RefCell<Vec<(FlakeRef, Flake)>>>,
+    // With [Session::keep_sources], what this session has read so far.
+    kept: Option<Kept>,
 }
+
+/// What a session reads only once.
+#[derive(Default)]
+struct Kept {
+    sources: RefCell<Vec<(FlakeRef, Flake)>>,
+    /// The lock that overrides gave a flake, which pins their targets.
+    locks: RefCell<BTreeMap<Overridden, String>>,
+}
+
+/// The URL and hash of a flake, and the overrides.
+type Overridden = (String, String, Vec<(String, String)>);
 
 /// An installable of an open flake, evaluated or reused from an earlier
 /// evaluation. See [Session::evaluate].
@@ -236,7 +247,8 @@ impl Session {
     /// From now on, read the source of each flake only once, and keep it in
     /// memory. What [Session::outputs] lists is then what
     /// [Session::evaluate_packages] evaluates, even if somebody edits the flake
-    /// or its branch moves in between.
+    /// or its branch moves in between. The targets of [Session::overrides] are
+    /// pinned once, too. The lock pins all other inputs.
     pub fn keep_sources(&mut self) {
         self.kept.get_or_insert_default();
     }
@@ -317,7 +329,7 @@ impl Session {
     /// source. Changes nothing in this session.
     pub(crate) fn read(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
         let kept = self.kept.as_ref().and_then(|kept| {
-            let kept = kept.borrow();
+            let kept = kept.sources.borrow();
             let (_, source) = kept.iter().find(|(reference, _)| reference == flake)?;
             Some(source.clone())
         });
@@ -326,7 +338,8 @@ impl Session {
         }
         let source = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
         if let Some(kept) = &self.kept {
-            kept.borrow_mut().push((flake.clone(), source.clone()));
+            let source = (flake.clone(), source.clone());
+            kept.sources.borrow_mut().push(source);
         }
         self.admit(source)
     }
@@ -348,22 +361,37 @@ impl Session {
         report: &dyn Reporter,
         flake: &mut Flake,
     ) -> std::result::Result<(), InputError> {
-        let mut send = self.sender();
-        if !self.overrides.is_empty() {
-            let locker = override_locker(flake, &self.overrides)?;
-            let outcome = locker.resolve_with_source(&flake.snapshot, |request| send(request))?;
-            for warning in outcome.warnings() {
-                report.warn(warning);
-            }
-            let overridden_inputs: Vec<String> = self
-                .overrides
-                .iter()
-                .map(|(input, _)| input.clone())
-                .collect();
-            flake
-                .snapshot
-                .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
+        if self.overrides.is_empty() {
+            return Ok(());
         }
+        let key = || {
+            let hash = flake.snapshot.nar_hash().to_owned();
+            (flake.url(), hash, self.overrides.clone())
+        };
+        let locks = self.kept.as_ref().map(|kept| (&kept.locks, key()));
+        let known = locks
+            .as_ref()
+            .and_then(|(locks, key)| locks.borrow().get(key).cloned());
+        let lock = match known {
+            Some(lock) => lock,
+            None => {
+                let mut send = self.sender();
+                let locker = override_locker(flake, &self.overrides)?;
+                let outcome =
+                    locker.resolve_with_source(&flake.snapshot, |request| send(request))?;
+                for warning in outcome.warnings() {
+                    report.warn(warning);
+                }
+                let lock = outcome.lock().to_owned();
+                if let Some((locks, key)) = locks {
+                    locks.borrow_mut().insert(key, lock.clone());
+                }
+                lock
+            }
+        };
+        let overridden = self.overrides.iter().map(|(input, _)| input.clone());
+        let overridden = overridden.collect();
+        flake.snapshot.set_lock_override(lock, overridden);
         Ok(())
     }
 
@@ -2045,6 +2073,51 @@ mod tests {
             assert_eq!(names(), ["a"]);
             write("a = 1; b = 2;");
             assert_eq!(names(), if keep { vec!["a"] } else { vec!["a", "b"] });
+        }
+    }
+
+    #[test]
+    fn a_kept_source_also_pins_the_targets_of_overrides() {
+        for keep in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let [flake, dep] = ["flake", "dep"].map(|name| base.join(name));
+            fs::create_dir(&flake).unwrap();
+            fs::create_dir(&dep).unwrap();
+            let text = r#"{ inputs.dep.url = "github:example/dep";
+                outputs = { self, dep }: { checks = dep.names; }; }"#;
+            fs::write(flake.join("flake.nix"), text).unwrap();
+            let mut session = offline_session(&base);
+            if keep {
+                session.keep_sources();
+            }
+            session.overrides = vec![("dep".into(), format!("git+file://{}", dep.display()))];
+            let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+            let names = || {
+                let checks = session.outputs(&reference, crate::outputs::Category::Checks)?;
+                let names = checks.into_iter().map(|check| check.name);
+                Ok::<_, Error>(names.collect::<Vec<_>>())
+            };
+            let write = |checks: &str| {
+                let system = session.system();
+                let text = format!("{{ outputs = _: {{ names.{system} = {{ {checks} }}; }}; }}");
+                fs::write(dep.join("flake.nix"), text).unwrap();
+                for args in ["init -q", "add -A", "commit -qm c"] {
+                    let status = std::process::Command::new("git")
+                        .current_dir(&dep)
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                        .args(args.split(' '))
+                        .status();
+                    assert!(status.unwrap().success());
+                }
+            };
+            write("a = 1;");
+            assert_eq!(names().unwrap(), ["a"]);
+            write("a = 1; b = 2;");
+            let expected = if keep { vec!["a"] } else { vec!["a", "b"] };
+            assert_eq!(names().unwrap(), expected);
         }
     }
 
