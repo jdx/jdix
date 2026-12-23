@@ -193,6 +193,59 @@ fn a_link_sets_only_the_attributes_that_it_names() {
     assert_eq!(found, (entry(serde_json::json!({})), Vec::new()));
 }
 
+/// Each lock has the URL that Nix 2.36.0 records for the link.
+#[test]
+fn a_link_is_recorded_in_the_encoding_of_nix() {
+    for (path, recorded) in [
+        ("a%7Eb.tar.gz", "a~b.tar.gz"),
+        ("a.tar%2egz", "a.tar.gz"),
+        ("a%2fb%2c.tar.gz", "a%2Fb%2C.tar.gz"),
+        (
+            "a!b$c&d'e(f)g,h;i=j+k.tar.gz",
+            "a%21b%24c%26d%27e%28f%29g%2Ch%3Bi%3Dj%2Bk.tar.gz",
+        ),
+    ] {
+        let url = format!("https://forge.example.org/{recorded}");
+        let link = format!("https://forge.example.org/{path}?rev={REV_A}");
+        let mut server = Linked::default();
+        server.serve(FORGE, b"x", &[&immutable(&link)]);
+        // Evaluation requests the recorded spelling and no other.
+        server.serve(&url, b"x", &[]);
+        let flake = flake(FORGE);
+        let outcome = FlakeLocker::new(&flake, None)
+            .resolve(|request| server.send(request))
+            .unwrap();
+        assert!(outcome.warnings().is_empty(), "{:?}", outcome.warnings());
+        let locked = json(outcome.lock())["nodes"]["lib"]["locked"].take();
+        assert_eq!(
+            (&locked["url"], &locked["rev"]),
+            (&url.into(), &REV_A.into())
+        );
+        assert_eq!(evaluate(&server, &flake, outcome.lock(), "v"), r#""x""#);
+        let kept = FlakeLocker::new(&flake, Some(outcome.lock()))
+            .resolve(offline)
+            .unwrap();
+        assert_eq!(kept.lock(), outcome.lock(), "{path}");
+    }
+}
+
+#[test]
+fn a_link_with_a_user_reaches_neither_the_lock_nor_a_message() {
+    for user in ["user:SECRET@", "SECRET@", "user:SECRET/x@"] {
+        for path in ["a.tar.gz", "a%7Eb%2c.tar.gz"] {
+            let link = format!("https://{user}forge.example.org/{path}?rev={REV_A}");
+            let (locked, warnings) = lock(FORGE, &[&immutable(&link)]);
+            assert_eq!(locked["url"], FORGE, "{link}");
+            assert!(locked.get("rev").is_none(), "{link}");
+            assert_eq!(warnings.len(), 1, "{link}");
+            assert!(
+                !format!("{locked} {warnings:?}").contains("SECRET"),
+                "{warnings:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn other_link_headers_are_ignored() {
     for header in [
@@ -367,10 +420,21 @@ fn flakehub_releases_are_locked_to_their_pinned_archive() {
         )
     };
     let link = immutable(&format!("{}?rev={REV_A}&revCount=106", pinned("+")));
-    let (locked, warnings) = lock(declared, &[&link]);
-    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut server = Linked::default();
+    // Both URLs are requested as the lock has them.
+    let requested = declared.replace('*', "%2A");
+    server.serve(&requested, b"x", &[&link]);
+    server.serve(&pinned("%2B"), b"x", &[]);
+    let flake = flake(declared);
+    let outcome = FlakeLocker::new(&flake, None)
+        .resolve(|request| server.send(request))
+        .unwrap();
+    assert!(outcome.warnings().is_empty(), "{:?}", outcome.warnings());
+    assert_eq!(evaluate(&server, &flake, outcome.lock(), "v"), r#""x""#);
+    let node = json(outcome.lock())["nodes"]["lib"].take();
+    assert_eq!(node["original"]["url"], requested);
     assert_eq!(
-        locked,
+        node["locked"],
         serde_json::json!({"type": "tarball", "url": pinned("%2B"), "rev": REV_A,
             "revCount": 106, "lastModified": TIME, "narHash": hash(b"x")})
     );

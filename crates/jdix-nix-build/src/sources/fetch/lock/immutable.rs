@@ -8,7 +8,7 @@ use super::super::notice::printable_text;
 use super::reference::{Attrs, Parameter, decode, parameters, redact_url};
 use super::{link, optional, same_nar_hash};
 use crate::BuildError;
-use jdix_nix_eval::locked_inputs::reconcile;
+use jdix_nix_eval::locked_inputs::{canonical_download_url, reconcile};
 use jdix_store::source::canonical_nar_hash;
 use serde_json::{Value, json};
 
@@ -82,19 +82,13 @@ fn attributes(link: &str) -> Option<Attrs> {
             return None;
         }
     }
-    // Nix writes these characters as escapes. FlakeHub sends `+` as it is.
-    let base = base
-        .replace('+', "%2B")
-        .replace('=', "%3D")
-        .replace("%2b", "%2B")
-        .replace("%2f", "%2F")
-        .replace("%3d", "%3D");
     let url = if kept.is_empty() {
-        base
+        base.to_owned()
     } else {
         format!("{base}?{}", kept.join("&"))
     };
-    attrs.insert("url".into(), url.into());
+    // As for a declared URL. FlakeHub sends `+` as it is, for example.
+    attrs.insert("url".into(), canonical_download_url(&url)?.into());
     Some(attrs)
 }
 
