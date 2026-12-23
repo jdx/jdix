@@ -763,7 +763,11 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         }
         Verb::Lock(cmd) => {
             override_inputs(&mut ctx, &cmd.override_input)?;
-            flake::lock(&ctx, args::FlakeLock { flake: cmd.flake })
+            flake::lock(
+                &ctx,
+                args::FlakeLock { flake: cmd.flake },
+                flake::Untracked::Hint,
+            )
         }
         Verb::Update(cmd) => {
             override_inputs(&mut ctx, &cmd.override_input)?;
@@ -773,6 +777,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     flake: cmd.flake,
                     inputs: cmd.inputs,
                 },
+                flake::Untracked::Hint,
             )
         }
         Verb::Prefetch(cmd) => flake::prefetch(

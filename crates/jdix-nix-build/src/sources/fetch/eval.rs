@@ -76,7 +76,8 @@ impl FetchedSources {
     ) -> Result<ResolvedInstallable, BuildError> {
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| BuildError::Invalid(format!("root source: {err}")))?;
-        self.resolve_installable_at(&root, "", system, installable, SourceOptions::default())
+        let options = SourceOptions::default();
+        self.resolve_installable_at(&root, "", system, installable, options, |err| err)
     }
 
     pub(crate) fn resolve_installable_at(
@@ -86,6 +87,7 @@ impl FetchedSources {
         system: &str,
         installable: Installable<'_>,
         options: SourceOptions<'_>,
+        explain: impl FnOnce(jdix_nix_eval::Error) -> jdix_nix_eval::Error,
     ) -> Result<ResolvedInstallable, BuildError> {
         self.with_sources(|sources| {
             verified::resolve_installable_with_available(
@@ -97,7 +99,7 @@ impl FetchedSources {
                 installable,
                 options,
             )
-            .map_err(|err| Self::selection_error(installable, err))
+            .map_err(|err| Self::selection_error(installable, explain(err)))
         })
     }
 
@@ -157,7 +159,9 @@ impl FetchedSources {
             Installable::App(_) => "app",
             _ => "installable",
         };
-        if matches!(err, jdix_nix_eval::Error::MissingAttribute(_)) {
+        if matches!(err, jdix_nix_eval::Error::MissingAttribute(_))
+            || matches!(err.root(), jdix_nix_eval::Error::UntrackedSource { .. })
+        {
             return BuildError::Eval(err);
         }
         BuildError::Invalid(format!("flake {kind}: {err}"))

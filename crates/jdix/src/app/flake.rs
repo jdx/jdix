@@ -491,10 +491,21 @@ fn local_dir(text: Option<&str>) -> Result<(PathBuf, flakeref::FlakeRef)> {
     }
 }
 
+/// What to do about a `flake.lock` that Git does not track. Commands read a
+/// Git flake's tracked files only, so they do not see it.
+#[derive(Clone, Copy)]
+pub enum Untracked {
+    /// Add it to the index without its contents, as Nix does.
+    Add,
+    /// Leave the index alone and print the command.
+    Hint,
+}
+
 /// Resolve and, when anything changed, write `flake.lock`.
 fn relock(
     ctx: &Context,
     text: Option<&str>,
+    untracked: Untracked,
     update: impl FnOnce(jdix_nix_build::FlakeLocker) -> jdix_nix_build::FlakeLocker,
 ) -> Result<()> {
     let session = ctx.session_for_lock()?;
@@ -526,6 +537,40 @@ fn relock(
     }
     if outcome.should_write() {
         publish(&guard, &lock_path, old.as_deref(), outcome.lock())?;
+    }
+    // A `path:` flake has every file, tracked or not.
+    let plain = matches!(
+        flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?,
+        flakeref::FlakeRef::Local {
+            git: Some(false),
+            ..
+        }
+    );
+    if let Some(root) = flake.snapshot.checkout()
+        && !plain
+        && lock_path.exists()
+    {
+        see_lock(ctx, root, &flake.flake_dir, untracked)?;
+    }
+    Ok(())
+}
+
+/// Let Git track the lock in `dir` of the worktree at `root`, or say how to.
+fn see_lock(ctx: &Context, root: &Path, dir: &str, untracked: Untracked) -> Result<()> {
+    let path = if dir.is_empty() {
+        "flake.lock".to_owned()
+    } else {
+        format!("{dir}/flake.lock")
+    };
+    match untracked {
+        Untracked::Add => source::track(root, &path)?,
+        Untracked::Hint if !source::is_tracked(root, &path)? => ctx.warn(&format!(
+            "Git does not track '{path}', so jdix does not read it yet. To add it, run:\n  \
+             git -C {} add {}",
+            super::trust::shell_word(&root.display().to_string()),
+            super::trust::shell_word(&path)
+        )),
+        Untracked::Hint => {}
     }
     Ok(())
 }
@@ -585,13 +630,13 @@ fn publish(dir: &std::fs::File, path: &Path, old: Option<&str>, text: &str) -> R
     dir.sync_all().map_err(context)
 }
 
-pub fn lock(ctx: &Context, cmd: FlakeLock) -> Result<()> {
-    relock(ctx, cmd.flake.as_deref(), |locker| locker)
+pub fn lock(ctx: &Context, cmd: FlakeLock, untracked: Untracked) -> Result<()> {
+    relock(ctx, cmd.flake.as_deref(), untracked, |locker| locker)
 }
 
-pub fn update(ctx: &Context, cmd: FlakeUpdate) -> Result<()> {
+pub fn update(ctx: &Context, cmd: FlakeUpdate, untracked: Untracked) -> Result<()> {
     let inputs = cmd.inputs;
-    relock(ctx, cmd.flake.as_deref(), |locker| {
+    relock(ctx, cmd.flake.as_deref(), untracked, |locker| {
         if inputs.is_empty() {
             locker.update_all()
         } else {

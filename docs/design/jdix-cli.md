@@ -161,7 +161,7 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
 | `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |
 | `jdix ls [ref]` | The flake's outputs as a tree. `--json`, `--all-systems`. | `flake show` |
-| `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`. | `flake lock`, `flake update` |
+| `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`. When Git does not track the file, they print the `git add` command and leave the index alone. | `flake lock`, `flake update` |
 | `jdix prefetch <ref>` | Fetch a source and print its locked reference and `narHash`. | `flake prefetch` |
 | `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`jdix_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
 | `jdix store gc` | Collects objects no root reaches. | `store gc` |
@@ -837,6 +837,13 @@ jdix flake update [input...] [--flake <flake-ref>]
   space follows `":` on the first line when creating, and not when updating, as
   upstream prints them. Other change kinds (removed inputs, `follows`) were not
   recorded. The differential suite pins them.
+- A lock file that Git does not track, new or not: the shim adds it to the index without
+  its contents, as `git add --intent-to-add` does and as Nix 2.36.1 does, so that the next
+  command reads it. A tracked or ignored file, and a `path:` reference, leave the index
+  alone. When the index cannot be changed, the lock file is still written and the command
+  fails. `jdix lock` and `jdix update` do not change the index. They print the `git add`
+  command instead. The shim uses gix, so it runs no Git hook and reads ignore rules from
+  the repository only, not from the user's Git configuration.
 - No change: nothing printed, file untouched.
 - `update <name>` for an unknown input: `warning: '<name>' does not match any input of this flake`, exit 0.
 - `--override-input` with `lock` writes the override into the file. The recording

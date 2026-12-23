@@ -93,7 +93,8 @@ jdix eval --expr '1 + 2' --json
 
 `jdix` follows upstream Nix's Git snapshot rules so evaluation matches `nix` byte-for-byte:
 
-- **Git repositories:** Includes tracked files (with their current working-tree contents) and ignores untracked files.
+- **Git repositories:** Includes tracked files (with their current working-tree contents) and ignores untracked files. When a flake needs a file that Git does not track, the error names it and gives the `git add` command.
+- **New lock files:** `flake.lock` has to be tracked too. `jdix lock` and `jdix update` do not change the Git index: they print the `git add` command when it is needed. `jdix nix flake lock` and `jdix nix flake update` run the equivalent of `git add --intent-to-add flake.lock`, as Nix does.
 - **Dirty metadata:** Clean checkouts receive exact `self.rev`, `self.shortRev`, `self.lastModified`, and `self.revCount`; modified checkouts receive dirty metadata matching Nix.
 - **Subdirectory flakes:** `jdix build ./dev` reads `dev/flake.nix` and `dev/flake.lock` while allowing access to tracked files in the repository.
 - **Selecting a subdirectory with `dir`:** `path:/src?dir=dev`, `git+file:///src?dir=dev` and `.?dir=dev` read the flake in `dev`, and `jdix lock` writes `dev/flake.lock`. A missing `dev/flake.nix` is an error.

@@ -7,6 +7,7 @@ mod evaluations;
 mod go_proxy;
 mod inputs;
 mod support;
+mod untracked;
 
 use std::fs;
 use std::path::{Path, PathBuf};
