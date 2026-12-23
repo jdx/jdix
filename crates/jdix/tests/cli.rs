@@ -1650,6 +1650,37 @@ fn trust_reads_a_reference_as_other_commands_do() {
         assert!(!out.status.success(), "{reference}");
     }
     assert!(store.show(&base.join("src")).unwrap().is_none());
+    // If a directory has the name of a failed reference, the error says how to
+    // use it.
+    let absolute = format!("{}/a?b=c", base.display());
+    for (reference, dir) in [
+        ("./a?b=c", Some("a?b=c")),
+        (absolute.as_str(), Some("a?b=c")),
+        ("path:gone", Some("path:gone")),
+        ("~x", Some("~x")),
+        ("./e?b=c", None),
+        ("path:e", None),
+        ("missing", None),
+    ] {
+        if let Some(dir) = dir {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let trust = |cwd: &Path, word: &str| {
+            fx.jdix()
+                .current_dir(cwd)
+                .args(["trust", word])
+                .output()
+                .unwrap()
+        };
+        let out = trust(&base, reference);
+        assert!(!out.status.success(), "{reference}");
+        let err = stderr(&out);
+        assert_eq!(err.contains("run 'jdix trust .'"), dir.is_some(), "{err}");
+        if let Some(dir) = dir {
+            assert_success(&trust(&base.join(dir), "."));
+            assert!(store.load(&base.join(dir)).unwrap().project().is_some());
+        }
+    }
 }
 
 /// `--untrust` reads no grants, so it can remove a project file this
@@ -2305,6 +2336,14 @@ fn commands_use_the_flake_that_dir_selects() {
             assert_eq!(out["original"]["dir"], recorded, "{out}");
             assert_eq!(out["locked"]["dir"], recorded, "{out}");
         }
+        let bad = fx
+            .jdix()
+            .current_dir(&top)
+            .args(["prefetch", &format!("{form}?dir=%zz")])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        assert!(stderr(&bad).contains("percent"), "{}", stderr(&bad));
         for dir in ["", "."] {
             run(&["prefetch", &format!("{form}?dir={dir}")]);
         }
@@ -2323,6 +2362,52 @@ fn commands_use_the_flake_that_dir_selects() {
     git(&["commit", "-q", "--allow-empty", "-m", "locked"]);
     spellings(&format!("git+file://{}", top.display()));
     spellings(".");
+
+    // A wrong hash stops every command before it reads or writes anything.
+    let _ = fs::remove_file(top.join("sub/flake.lock"));
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "no lock"]);
+    let wrong = format!("narHash=sha256-{}=", "A".repeat(43));
+    for reference in [
+        format!("path:{}?{wrong}&dir=sub", top.display()),
+        format!("git+file://{}?dir=sub&{wrong}", top.display()),
+        format!(".?dir=sub&{wrong}"),
+        format!(".?{wrong}"),
+    ] {
+        for args in [
+            &["lock"][..],
+            &["update", "--flake"],
+            &["eval"],
+            &["info"],
+            &["ls"],
+            &["build"],
+            &["run"],
+            &["x"],
+            &["env"],
+            &["prefetch"],
+        ] {
+            let out = fx
+                .jdix()
+                .current_dir(&top)
+                .args(args)
+                .arg(&reference)
+                .args(
+                    (args == ["x"])
+                        .then_some(["--", "true"])
+                        .into_iter()
+                        .flatten(),
+                )
+                .output()
+                .unwrap();
+            let error = stderr(&out);
+            assert!(!out.status.success(), "{args:?} {reference}");
+            assert!(
+                error.contains("NAR hash mismatch"),
+                "{args:?} {reference}: {error}"
+            );
+        }
+    }
+    assert!(!top.join("flake.lock").exists() && !top.join("sub/flake.lock").exists());
 
     // Another revision is refused here too, not replaced by the worktree.
     let url = format!("git+file://{}?ref=main", top.display());
@@ -3889,6 +3974,76 @@ fn no_missing_path_shows_the_secret_of_a_url() {
                 assert!(text.contains("No such file"), "{command}: {text}");
             }
         }
+    }
+}
+
+/// The same for a URL as the `dir` of a source that exists.
+#[test]
+fn no_missing_dir_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let source = fx.flake.display();
+    fs::create_dir(fx.flake.join("sub")).unwrap();
+    std::os::unix::fs::symlink("sub", fx.flake.join("https:")).unwrap();
+    for (dir, reason) in [
+        ("http://user:SECRET@h.example/x", "does not contain"),
+        (
+            "http%3A%2F%2Fuser%3ASECRET%40h.example/x",
+            "does not contain",
+        ),
+        ("https://user:SECRET@h.example/x", "symbolic link"),
+    ] {
+        for form in ["path:", "git+file://", ""] {
+            let reference = format!("{form}{source}?dir={dir}");
+            for command in ["trust", "lock", "info"] {
+                let out = fx.jdix().args([command, &reference]).output().unwrap();
+                assert!(!out.status.success(), "{command} {reference}");
+                let text = stdout(&out) + &stderr(&out);
+                assert!(!text.contains("SECRET"), "{command}: {text}");
+                if form != "git+file://" {
+                    assert!(text.contains(reason), "{command}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// The name of a project cannot change what the terminal shows.
+#[test]
+fn trust_shows_control_characters_in_a_project_name_as_escapes() {
+    let fx = Fixture::new();
+    let project = fx.base.join("a\u{1b}[2Kb");
+    let source = project.join("source\u{1b}[2K");
+    fs::create_dir_all(&source).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
+    let init = fx
+        .command("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&project)
+        .output();
+    assert_success(&init.unwrap());
+    let run = |dir: &Path, args: &[&str]| {
+        let mut command = fx.jdix();
+        command.current_dir(dir).arg("trust").args(args);
+        let out = command.output().unwrap();
+        let text = stdout(&out) + &stderr(&out);
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+        assert!(text.contains("b"), "{args:?}: {text:?}");
+        text
+    };
+    let reference = format!("path:{}", source.display());
+    let allow = ["--allow", "project", "--allow", "env:A"];
+    for text in [
+        run(&project, &allow),
+        run(&project, &allow),
+        run(&project, &["--show"]),
+        run(&source, &["--allow", "env:A", &reference]),
+        run(&source, &["--show", &reference]),
+        run(&source, &["--untrust", &reference]),
+        run(&project, &["--untrust"]),
+        run(&project, &["--untrust"]),
+    ] {
+        assert!(text.contains("\\u{1b}[2K"), "{text}");
     }
 }
 

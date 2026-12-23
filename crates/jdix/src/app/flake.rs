@@ -457,38 +457,31 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
 /// The directory of a local flake, for its `flake.nix` and `flake.lock`, and
 /// the reference to open it with.
 fn local_dir(text: Option<&str>) -> Result<(PathBuf, flakeref::FlakeRef)> {
-    let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
-    if let Some(selected) = source::selected_dir(&flake)? {
-        // Open what was selected, also if a link in the reference changes.
-        let mut flake = flake;
-        if let flakeref::FlakeRef::Local { path, git, params } = &mut flake {
-            let dir = selected.dir.strip_prefix(&selected.root);
-            let dir = dir.unwrap_or(&selected.dir).display().to_string();
-            params.insert("dir".into(), source::encode_dir(&dir));
-            *path = selected.root;
-            *git = Some(selected.git);
-        }
-        return Ok((selected.dir, flake));
-    }
-    match flake {
-        flakeref::FlakeRef::Local { path, .. } => {
-            let dir = path.canonicalize().map_err(|err| {
-                Error::msg(format!(
-                    "cannot open flake '{}': {err}",
-                    source::shown_path(&path)
-                ))
-            })?;
-            let flake = flakeref::FlakeRef::Local {
-                path: dir.clone(),
-                git: None,
-                params: Default::default(),
-            };
-            Ok((dir, flake))
-        }
-        _ => Err(Error::Unsupported(
+    let mut flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
+    let selected = source::selected_dir(&flake)?;
+    let flakeref::FlakeRef::Local { path, git, params } = &mut flake else {
+        return Err(Error::Unsupported(
             "locking a remote flake yet; lock a local checkout".into(),
-        )),
-    }
+        ));
+    };
+    // Open what was found here, also if a link in the reference changes.
+    let dir = if let Some(selected) = selected {
+        let dir = selected.dir.strip_prefix(&selected.root);
+        let dir = dir.unwrap_or(&selected.dir).display().to_string();
+        params.insert("dir".into(), source::encode_dir(&dir));
+        *path = selected.root;
+        *git = Some(selected.git);
+        selected.dir
+    } else {
+        *path = path.canonicalize().map_err(|err| {
+            Error::msg(format!(
+                "cannot open flake '{}': {err}",
+                source::shown_path(path)
+            ))
+        })?;
+        path.clone()
+    };
+    Ok((dir, flake))
 }
 
 /// Resolve and, when anything changed, write `flake.lock`.
@@ -609,9 +602,10 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
     let reference = match &parsed {
         flakeref::FlakeRef::Local { path, git, params } => {
             // The `dir` of a plain path starts from the flake that is found there.
-            let selected = match git {
-                None => source::selected_dir(&parsed)?,
-                Some(_) => None,
+            let selected = if git.is_none() && params.contains_key("dir") {
+                source::selected_dir(&parsed)?
+            } else {
+                None
             };
             let (path, git) = match &selected {
                 Some(selected) => (&selected.root, &Some(selected.git)),

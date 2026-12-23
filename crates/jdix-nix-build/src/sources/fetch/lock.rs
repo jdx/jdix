@@ -10,14 +10,15 @@ mod origin;
 mod own;
 pub(super) mod reference;
 
+use super::notice::printable_text;
 use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, download_key, forge_archive, git};
 use crate::BuildError;
 use declare::Declaration;
 use graph::{Edge, Flat, Graph, Node, ROOT};
 use jdix_nix_eval::locked_inputs::{Forge, flake_directory};
 use jdix_store::source::{
-    LargeSource, PinnedArchive, TarballLimits, nar_from_directory, nar_from_tarball,
-    nar_from_unpinned_tarball,
+    LargeSource, PinnedArchive, TarballLimits, canonical_nar_hash, nar_from_directory,
+    nar_from_tarball, nar_from_unpinned_tarball,
 };
 use origin::{Entry, Origin};
 use own::OwnFlakes;
@@ -825,8 +826,13 @@ where
             && !self.update.contains(path)
         {
             let old = &self.olds[lock].graph.nodes[node];
+            // A pin that the old entry does not have is checked again.
+            let pinned = optional(&old.original, "narHash").is_none_or(|pin| {
+                optional(&old.locked, "narHash").is_some_and(|locked| same_nar_hash(pin, locked))
+            });
             if same_declaration(&old.original, &original)
                 && old.flake == flake
+                && pinned
                 && self.same_place(lock, old, &origin)
                 // The user's own reference is resolved here, whatever a
                 // downloaded lock says about it.
@@ -866,6 +872,14 @@ where
             return self.reuse(path, 0, node, origin, parent_real);
         }
         let fetched = self.fetch(path, &original, flake)?;
+        let unread = reference::unread_parameters(&original);
+        if !unread.is_empty() {
+            self.warnings.push(format!(
+                "input '{}': jdix sends '{}' in its URL to the server and does not use it otherwise; evaluation fails if it needs this input",
+                printable_text(&path.join("/")),
+                unread.join("', '")
+            ));
+        }
         // Nix locks a Git input with the contents that its own flake asks for.
         if fetched.locked.get("type").and_then(Value::as_str) == Some("git")
             && let Some(flake_nix) = &fetched.flake_nix
@@ -1455,7 +1469,9 @@ where
         // A directory is read as it is now. What it says is only for this entry if
         // it is still what the entry has.
         if let (Some(place), Some(pinned)) = (&place, optional(&locked, "narHash"))
-            && place.nar_hash().is_some_and(|hash| hash != pinned)
+            && place
+                .nar_hash()
+                .is_some_and(|hash| !same_nar_hash(&hash, pinned))
         {
             let input = path.join("/");
             return Err(BuildError::Invalid(format!(
@@ -1833,7 +1849,7 @@ pub fn prefetch_flake<R: Read>(
         nar_bytes: LargeSource::MAX_NAR,
         entries: MAX_ARCHIVE_ENTRIES,
     };
-    let label = redact_url(reference);
+    let label = printable_text(&redact_url(reference));
     let source = resolve_source(&mut send, &original, limits, &label)?;
     let store_path = source
         .archive
@@ -1863,7 +1879,7 @@ pub fn fetch_flake<R: Read>(
         nar_bytes: LargeSource::MAX_NAR,
         entries: MAX_ARCHIVE_ENTRIES,
     };
-    let label = redact_url(reference);
+    let label = printable_text(&redact_url(reference));
     let source = resolve_source(&mut send, &original, limits, &label)?;
     let store_path = source
         .archive
@@ -1877,6 +1893,20 @@ pub fn fetch_flake<R: Read>(
         .unwrap_or_default()
         .trim_matches('/')
         .to_owned();
+    let flake_nix = match &*flake_dir {
+        "" => "flake.nix".to_owned(),
+        dir => format!("{dir}/flake.nix"),
+    };
+    let missing = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
+    if let Ok(tree) = source.archive.index()
+        && tree.file(&flake_nix).is_err_and(|err| missing(&err))
+    {
+        return Err(BuildError::Invalid(format!(
+            "'{}' does not contain a '{}'",
+            label,
+            printable_text(&flake_nix)
+        )));
+    }
     let mut flake = crate::LocalFlake::from_archive(source.archive, &flake_dir)?;
     let last_modified = source.locked.get("lastModified").and_then(Value::as_u64);
     if let Some(rev) = source.locked.get("rev").and_then(Value::as_str) {
@@ -2034,10 +2064,16 @@ fn copy(from: &Attrs, to: &mut Attrs, keys: &[&str]) {
     }
 }
 
+// Whether two hashes have the same digest. One without a digest equals none.
+fn same_nar_hash(a: &str, b: &str) -> bool {
+    canonical_nar_hash(a).is_some_and(|a| canonical_nar_hash(b) == Some(a))
+}
+
 fn check_pin(original: &Attrs, nar_hash: &str, label: &str) -> Result<(), BuildError> {
     match optional(original, "narHash") {
-        Some(pinned) if pinned != nar_hash => Err(BuildError::Invalid(format!(
-            "input '{label}': NAR hash mismatch: expected {pinned}, got {nar_hash}"
+        Some(pinned) if !same_nar_hash(pinned, nar_hash) => Err(BuildError::Invalid(format!(
+            "input '{label}': NAR hash mismatch: expected {}, got {nar_hash}",
+            printable_text(pinned)
         ))),
         _ => Ok(()),
     }
@@ -2055,12 +2091,13 @@ fn resolve_source<R: Read>(
         "git" => git_source(send, original, limits, label)?,
         "path" => path_source(original, limits, label)?,
         "tarball" => {
-            only(original, &["type", "url", "narHash"], label)?;
+            only(original, &["type", "url", "narHash", "dir"], label)?;
             let url = text(original, "url", label)?;
             let bytes = download(send, url, limits, false, label)?;
             let (archive, nar_hash, last_modified) =
                 unpack(&bytes, optional(original, "narHash"), limits, label)?;
             let mut locked = Attrs::new();
+            copy(original, &mut locked, &["dir"]);
             if last_modified > 0 {
                 locked.insert("lastModified".into(), last_modified.into());
             }
@@ -2074,7 +2111,7 @@ fn resolve_source<R: Read>(
             }
         }
         "file" => {
-            only(original, &["type", "url", "narHash"], label)?;
+            only(original, &["type", "url", "narHash", "dir"], label)?;
             let url = text(original, "url", label)?;
             let bytes = if reference::is_null_device(url) {
                 Vec::new()
@@ -2087,6 +2124,7 @@ fn resolve_source<R: Read>(
                 .pin_file(&bytes, &nar_hash)
                 .map_err(|err| BuildError::Invalid(format!("input '{label}': {err}")))?;
             let mut locked = Attrs::new();
+            copy(original, &mut locked, &["dir"]);
             locked.insert("narHash".into(), nar_hash.clone().into());
             locked.insert("type".into(), "file".into());
             locked.insert("url".into(), url.into());
@@ -2311,8 +2349,9 @@ fn path_source(original: &Attrs, limits: TarballLimits, label: &str) -> Result<S
         .verify_nar(nar, &nar_hash)
         .map_err(|err| BuildError::Invalid(format!("input '{label}': {err}")))?;
     let mut locked = Attrs::new();
-    copy(original, &mut locked, &["dir"]);
     locked.insert("lastModified".into(), newest_mtime(root).into());
+    // Nix takes a given time as it is.
+    copy(original, &mut locked, &["dir", "lastModified"]);
     locked.insert("narHash".into(), nar_hash.clone().into());
     locked.insert("path".into(), path.into());
     locked.insert("type".into(), "path".into());
@@ -2495,8 +2534,10 @@ fn unpack(
     };
     match pinned {
         Some(hash) => {
-            let tarball = nar_from_tarball(bytes, hash, limits).map_err(fail)?;
-            Ok((tarball.archive, hash.to_owned(), tarball.last_modified))
+            // Without a digest, the text matches no source.
+            let hash = canonical_nar_hash(hash).unwrap_or_else(|| hash.to_owned());
+            let tarball = nar_from_tarball(bytes, &hash, limits).map_err(fail)?;
+            Ok((tarball.archive, hash, tarball.last_modified))
         }
         None => {
             let (tarball, hash) = nar_from_unpinned_tarball(bytes, limits).map_err(fail)?;

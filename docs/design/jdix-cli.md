@@ -360,17 +360,23 @@ that the link still exists and still points into the store.
 
 | Form | Support |
 |---|---|
-| `.`, `./sub`, `/abs/path`, each with `[?dir=]` | Local. `dir` starts from the flake that is found without it, which has to be at the top of its Git worktree. Other parameters are refused. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
-| `path:<dir>[?dir=]` | Local, every file. |
-| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. `ref` and `rev` are honored by `flake prefetch` and by lock inputs; an installable or `flake metadata`, which read the worktree, refuses them rather than ignoring them, and so do `lock` and `update`. With `dir`, `<dir>` is the top of the worktree. |
+| `.`, `./sub`, `/abs/path`, each with `[?dir=&narHash=]` | Local. `dir` starts from the flake that is found without it, which has to be at the top of its Git worktree. The other parameters are those of `git+file` or `path`. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
+| `path:<dir>[?dir=&narHash=&lastModified=]` | Local, every file. |
+| `git+file://<dir>[?ref=&rev=&dir=&narHash=&shallow=]` | Local Git. `ref` and `rev` are honored by `flake prefetch` and by lock inputs; an installable or `flake metadata`, which read the worktree, refuses them rather than ignoring them, and so do `lock` and `update`. With `dir`, `<dir>` is the top of the worktree. `submodules`, `allRefs`, `lfs` and `exportIgnore` can only be off. |
 | `github:<owner>/<repo>[/<ref-or-rev>][?dir=]` | Remote, through the GitHub archive endpoint. The ref may contain slashes, as in the manual's `github:NixOS/nixpkgs/pull/357207/head`. |
 | `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
-| `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. A `narHash` query parameter is the pin. |
+| `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. `dir` selects a flake and a `narHash` query parameter is the pin. Every other parameter goes to the server, but `rev`, `revCount`, `lastModified`, `name`, `unpack` and `url`, which Nix reads itself, are refused on the command line. In an input of a `flake.nix` they are sent and locked with a warning. Beside a `type`, `dir` also goes to the server, as in Nix. |
 | `nixpkgs` and other registry names | Only `nixpkgs`, built in as `github:NixOS/nixpkgs/nixpkgs-unstable`. jdix does not download the global registry. Any other name fails with `error: jdix does not support flake registry lookups yet: '<name>'`. |
 | `file:///dev/null`, `file:/dev/null`, with or without `file+` | A lock input declared with `flake = false`. It is always one empty file, and nothing opens the path. |
 | `gitlab:`, `sourcehut:`, `hg+`, any other local `file+` URL, `flake:` with a custom registry | Refused with the `does not support` error. |
 | `<ref>#<attr>`, `<ref>#<attr>^<outputs>` | Attribute paths with `^out,dev` and `^*` selectors. |
 | `/nix/store/<hash>-<name>` (an installable that is a store path) | Accepted by `build`, `path-info`, `shell` and `run` when the object is in jdix's store. |
+
+The parameters of a reference are decoded and checked in one place. None is
+ignored: jdix honors it, passes it to the server of a download or refuses it by
+name, and refuses one that is given twice or has no value. A `narHash` is
+compared before anything in the source is evaluated and before a lock is
+written, for local references too. Nix ignores it for a local Git repository.
 
 Attribute lookup follows upstream's search order, which mise-pkg already implements in
 `jdix_nix_eval::verified::Installable`. A miss prints upstream's message, which names

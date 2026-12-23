@@ -1,8 +1,10 @@
 //! Flake references as the attribute sets a lock stores, parsed from and
 //! rendered to the URL syntax of the published flake reference format.
 
+use super::super::notice::printable_text;
 use crate::BuildError;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// The attributes of a flake reference, keyed as in a lock's `original`
 /// and `locked` sets. JSON objects keep their keys sorted.
@@ -23,15 +25,17 @@ pub(super) fn is_null_device(url: &str) -> bool {
 
 fn invalid(reference: &str, reason: &str) -> BuildError {
     BuildError::Invalid(format!(
-        "flake reference '{}': {reason}",
-        redact_url(reference)
+        "flake reference '{}': {}",
+        printable_text(&redact_url(reference)),
+        printable_text(reason)
     ))
 }
 
 fn unsupported(reference: &str, reason: &str) -> BuildError {
     BuildError::Unsupported(format!(
-        "flake reference '{}': {reason}",
-        redact_url(reference)
+        "flake reference '{}': {}",
+        printable_text(&redact_url(reference)),
+        printable_text(reason)
     ))
 }
 
@@ -69,8 +73,57 @@ fn plain_authority(text: &str) -> bool {
     }
 }
 
+/// Who names a reference, which decides what the parameters of a download mean.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum NamedBy {
+    /// The user, on the command line.
+    Command,
+    /// A flake, as the URL of an input.
+    Input,
+    /// A flake, as an input's URL beside a `type`. Nix reads no parameter there.
+    TypedInput,
+}
+
+/// The parameters of a download that Nix reads from the URL of an input and
+/// that jdix cannot use.
+const UNREAD: [&str; 6] = ["rev", "revCount", "lastModified", "name", "unpack", "url"];
+
+/// Those of [UNREAD] in the URL of a tarball or file input. They are in the lock
+/// and sent to the server, and evaluation refuses the input.
+pub(super) fn unread_parameters(original: &Attrs) -> Vec<String> {
+    let text = |key| original.get(key).and_then(Value::as_str);
+    let Some(url) = text("url").filter(|_| matches!(text("type"), Some("tarball" | "file"))) else {
+        return Vec::new();
+    };
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    let mut names: Vec<_> = parameters(url, query)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|param| param.name)
+        .filter(|name| UNREAD.contains(&name.as_str()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Parse a flake reference URL into its `original` attributes.
 pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
+    let mut attrs = parse_named(reference, NamedBy::Command)?;
+    drop_empty_dir(&mut attrs);
+    Ok(attrs)
+}
+
+/// As in Nix, an empty `dir` of a download is the same as none. The evaluator
+/// refuses a lock that records it.
+pub(super) fn drop_empty_dir(attrs: &mut Attrs) {
+    let text = |key| attrs.get(key).and_then(Value::as_str);
+    if matches!(text("type"), Some("tarball" | "file")) && text("dir") == Some("") {
+        attrs.remove("dir");
+    }
+}
+
+pub(super) fn parse_named(reference: &str, named_by: NamedBy) -> Result<Attrs, BuildError> {
     if reference.contains('#') {
         return Err(invalid(reference, "a fragment is not allowed here"));
     }
@@ -173,9 +226,9 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
     if is_null_device(base.strip_prefix("file+").unwrap_or(base)) {
         let url = reference.strip_prefix("file+").unwrap_or(reference);
         attrs.insert("type".into(), "file".into());
-        pinned_url(reference, url, &mut attrs)?;
+        pinned_url(reference, url, named_by, &mut attrs)?;
         // Only the pin may follow the path.
-        if !attrs["url"].as_str().is_some_and(is_null_device) {
+        if !attrs["url"].as_str().is_some_and(is_null_device) || attrs.contains_key("dir") {
             return Err(unsupported(reference, "null device parameters"));
         }
         return Ok(attrs);
@@ -186,14 +239,14 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
                 return Err(unsupported(reference, "URL scheme"));
             }
             attrs.insert("type".into(), kind.into());
-            pinned_url(reference, url, &mut attrs)?;
+            pinned_url(reference, url, named_by, &mut attrs)?;
             return Ok(attrs);
         }
     }
     if reference.starts_with("https://") || reference.starts_with("http://") {
         let kind = if is_archive(base) { "tarball" } else { "file" };
         attrs.insert("type".into(), kind.into());
-        pinned_url(reference, reference, &mut attrs)?;
+        pinned_url(reference, reference, named_by, &mut attrs)?;
         return Ok(attrs);
     }
     let id = base.strip_prefix("flake:").unwrap_or(base);
@@ -241,23 +294,30 @@ fn forge_path<'a>(path: &'a str, own_host: &str) -> Option<&'a str> {
     (host.is_empty() || host == own_host).then_some(path)
 }
 
-/// Store a tarball or file URL. Its `narHash` parameter is the pin, as
-/// [to_url] renders it; the other parameters stay in the URL.
-fn pinned_url(reference: &str, url: &str, attrs: &mut Attrs) -> Result<(), BuildError> {
+/// Store a tarball or file URL. `dir` and the pin `narHash` are attributes, as
+/// [to_url] renders them. The rest stay in the URL as written, for the server.
+/// Beside a `type`, `dir` does too, as in Nix. [UNREAD] is refused on the command
+/// line. A flake that has such an input can work without it, so it is locked.
+fn pinned_url(
+    reference: &str,
+    url: &str,
+    named_by: NamedBy,
+    attrs: &mut Attrs,
+) -> Result<(), BuildError> {
     let Some((base, query)) = url.split_once('?') else {
         attrs.insert("url".into(), url.into());
         return Ok(());
     };
     let mut kept = Vec::new();
-    for part in query.split('&') {
-        match part.split_once('=') {
-            Some(("narHash", value)) => {
-                insert_once(
-                    reference,
-                    attrs,
-                    "narHash".into(),
-                    decode(reference, value)?.into(),
-                )?;
+    for Parameter { name, value, part } in parameters(reference, query)? {
+        match name.as_str() {
+            "dir" if named_by == NamedBy::TypedInput => kept.push(part),
+            "narHash" | "dir" => {
+                let value = decode(reference, value)?;
+                insert_once(reference, attrs, name, value.into())?;
+            }
+            _ if named_by == NamedBy::Command && UNREAD.contains(&name.as_str()) => {
+                return Err(unsupported(reference, &format!("parameter '{name}'")));
             }
             _ => kept.push(part),
         }
@@ -398,17 +458,56 @@ pub(super) fn plain_git_options(reference: &str) -> bool {
         })
 }
 
-fn params(reference: &str, query: &str) -> Result<Vec<(String, String)>, BuildError> {
+struct Parameter<'a> {
+    /// Decoded.
+    name: String,
+    /// As written.
+    value: &'a str,
+    /// The whole parameter as written.
+    part: &'a str,
+}
+
+/// Split a query. Names are decoded here and nowhere else, so that a parameter
+/// is the same one however it is written.
+fn parameters<'a>(reference: &str, query: &'a str) -> Result<Vec<Parameter<'a>>, BuildError> {
     query
         .split('&')
         .filter(|part| !part.is_empty())
         .map(|part| {
-            let (key, value) = part
+            let (name, value) = part
                 .split_once('=')
                 .ok_or_else(|| invalid(reference, "a query parameter has no value"))?;
-            Ok((decode(reference, key)?, decode(reference, value)?))
+            let name = decode(reference, name)?;
+            Ok(Parameter { name, value, part })
         })
         .collect()
+}
+
+fn params(reference: &str, query: &str) -> Result<Vec<(String, String)>, BuildError> {
+    parameters(reference, query)?
+        .into_iter()
+        .map(|param| Ok((param.name, decode(reference, param.value)?)))
+        .collect()
+}
+
+/// The parameters in the query of a flake reference, by decoded name. The
+/// values stay as written. One without a value, one that is given twice and
+/// invalid percent-encoding are errors. The names are not checked otherwise.
+pub fn reference_parameters(reference: &str) -> Result<BTreeMap<String, String>, BuildError> {
+    let Some((_, query)) = reference.split_once('?') else {
+        return Ok(BTreeMap::new());
+    };
+    let mut params = BTreeMap::new();
+    for Parameter { name, value, .. } in parameters(reference, query)? {
+        decode(reference, value)?;
+        if params.insert(name.clone(), value.to_owned()).is_some() {
+            return Err(invalid(
+                reference,
+                &format!("parameter '{name}' is repeated"),
+            ));
+        }
+    }
+    Ok(params)
 }
 
 fn decode(reference: &str, text: &str) -> Result<String, BuildError> {
@@ -668,6 +767,59 @@ mod tests {
                 parse(&format!("{forge}:/{host}/{owner}/r")).unwrap(),
                 attrs(json!({"owner": host, "ref": "r", "repo": owner, "type": forge}))
             );
+        }
+    }
+
+    #[test]
+    fn parameters_are_read_by_their_decoded_name() {
+        let encode = |name: &str| {
+            let (first, rest) = name.split_at(1);
+            format!("%{:02x}{rest}", first.as_bytes()[0])
+        };
+        for base in [
+            "github:o/r",
+            "git+https://example.com/r",
+            "git+file:///r",
+            "path:/r",
+            "https://example.com/a.tar.gz",
+            "tarball+https://example.com/a",
+            "https://example.com/a",
+            "file+https://example.com/a",
+        ] {
+            for (name, value) in [("narHash", "sha256-AAAA"), ("dir", "sub")] {
+                let other = encode(name);
+                let plain = parse(&format!("{base}?{name}={value}")).unwrap();
+                assert_eq!(plain[name], value, "{base}");
+                assert_eq!(parse(&format!("{base}?{other}={value}")).unwrap(), plain);
+                for query in [
+                    format!("{name}={value}&{other}={value}"),
+                    format!("{other}={value}&{name}=x"),
+                    format!("{name}={value}&{name}={value}"),
+                ] {
+                    let text = format!("{base}?{query}");
+                    for err in [
+                        parse(&text).unwrap_err(),
+                        reference_parameters(&text).unwrap_err(),
+                    ] {
+                        assert!(err.to_string().contains("repeated"), "{text}: {err}");
+                    }
+                }
+            }
+            assert!(parse(&format!("{base}?narHash")).is_err());
+        }
+    }
+
+    // Any other parameter of a download is the server's.
+    #[test]
+    fn a_download_keeps_only_the_parameters_of_the_server() {
+        for base in ["https://example.com/a.tar.gz", "https://example.com/a"] {
+            let kept = parse(&format!("{base}?b=1&dir=sub&a=%2F&b=2")).unwrap();
+            assert_eq!(kept["url"], format!("{base}?b=1&a=%2F&b=2"));
+            assert_eq!(kept["dir"], "sub");
+            for name in ["rev", "revCount", "lastModified", "name", "unpack", "url"] {
+                let err = parse(&format!("{base}?{name}=1")).unwrap_err().to_string();
+                assert!(err.contains(&format!("parameter '{name}'")), "{err}");
+            }
         }
     }
 

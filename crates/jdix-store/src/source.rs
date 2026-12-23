@@ -32,6 +32,7 @@ pub use tarball::{
     nar_from_unpinned_tarball, nar_from_zip,
 };
 
+use crate::derivation::FixedHash;
 use crate::nar::{self, Root, Sink, invalid, too_large};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
@@ -449,6 +450,17 @@ impl<'a> VerifiedSource<'a> {
 /// it. This only hashes bytes. Verify the archive before trusting it.
 pub fn nar_hash(nar: &[u8]) -> String {
     sri(&Sha256::digest(nar).into())
+}
+
+/// The form of [nar_hash] for a `narHash` that a user or another program
+/// wrote, or `None` if it has no SHA-256 digest. As in Nix, the padding and the
+/// unused bits of the last digit do not matter. Compare hashes in this form.
+pub fn canonical_nar_hash(hash: &str) -> Option<String> {
+    if !hash.starts_with("sha256-") {
+        return None;
+    }
+    let parsed = FixedHash::parse_output_hash(hash, None, Some("recursive")).ok()?;
+    Some(parsed.sri())
 }
 
 fn sri(digest: &[u8; 32]) -> String {

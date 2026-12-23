@@ -46,6 +46,15 @@ pub(super) fn direct_matches(
         // Read an equal FlakeHub range in the lock's own spelling.
         let same_range = super::super::archives::same_range(declared, url);
         let declared = if same_range { url } else { declared };
+        // Nix does not record the empty directory of a download.
+        let download = matches!(
+            original.get("type").and_then(|v| v.as_str()),
+            Some("tarball" | "file")
+        );
+        let declared = match declared.strip_suffix("?dir=") {
+            Some(base) if download && base == url => url,
+            _ => declared,
+        };
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
             return Ok(declared.strip_prefix("file+") == Some(url)
                 || (declared == url && !declared_flake && !names_archive(url)));
