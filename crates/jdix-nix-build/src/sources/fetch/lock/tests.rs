@@ -1048,6 +1048,26 @@ fn locks_a_path_input() {
 }
 
 #[test]
+fn a_linked_directory_makes_the_worktree_dirty() {
+    let repo = GitRepo::new();
+    let files: [(&str, &[u8]); 2] = [("flake.nix", DEP_FLAKE), ("sub/file", b"marker\n")];
+    repo.commit(&files, 1_797_707_685);
+    let path = repo.path();
+    let flake = format!(
+        r#"{{ inputs.dep.url = "git+file://{}"; outputs = _: {{ }}; }}"#,
+        path.display()
+    );
+    FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+
+    // The same file, but outside the worktree. It must not even be read.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::rename(path.join("sub"), outside.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("sub"), path.join("sub")).unwrap();
+    let err = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+    assert!(err.to_string().contains("dirty"), "{err}");
+}
+
+#[test]
 fn a_later_override_wins_before_an_earlier_one_is_parsed() {
     let mut fake = Fake::default();
     fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
