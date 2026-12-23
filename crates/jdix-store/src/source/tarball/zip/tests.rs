@@ -385,6 +385,143 @@ fn rejects_overlapping_entries() {
     assert_eq!(error(&out).1, "overlapping ZIP entries");
 }
 
+/// The same local entries, listed once for each of `offsets`.
+fn listed_at(items: &[Item], offsets: &[u32]) -> Vec<u8> {
+    let (mut out, _) = parts(items);
+    let mut central = Vec::new();
+    for (index, offset) in offsets.iter().enumerate() {
+        let (_, mut record) = parts(&items[index.min(items.len() - 1)..][..1]);
+        record[42..46].copy_from_slice(&offset.to_le_bytes());
+        central.extend(record);
+    }
+    let start = out.len() as u32;
+    out.extend(&central);
+    let count = offsets.len() as u16;
+    end(&mut out, count, central.len() as u32, start, b"");
+    out
+}
+
+// Unpacking any of these entries fails with another error, so this one shows
+// that none was unpacked.
+#[test]
+fn finds_overlaps_before_unpacking() {
+    let mut damaged = deflated("top/d/", 0o040_755, b"");
+    damaged.data = vec![0xff; 4];
+    let items = [damaged];
+    assert_eq!(error(&zip(&items)).1, "malformed ZIP archive");
+    assert_eq!(
+        error(&listed_at(&items, &[0; 1000])).1,
+        "overlapping ZIP entries"
+    );
+    // Nor is a header read inside another entry. There is none at byte 1.
+    assert_eq!(error(&listed_at(&items, &[1])).1, "malformed ZIP archive");
+    assert_eq!(
+        error(&listed_at(&items, &[1, 0])).1,
+        "overlapping ZIP entries"
+    );
+
+    // An entry extends to the end of its data descriptor.
+    let mut first = stored("top/a", 0o100_644, b"x");
+    first.descriptor = Descriptor::Signed;
+    first.crc ^= 1;
+    let len = parts(std::slice::from_ref(&first)).0.len() as u32;
+    let items = [first, stored("top/b", 0o100_644, b"y")];
+    assert_eq!(
+        error(&listed_at(&items, &[0, len])).1,
+        "ZIP entry checksum mismatch"
+    );
+    assert_eq!(
+        error(&listed_at(&items, &[0, len - 1])).1,
+        "overlapping ZIP entries"
+    );
+}
+
+#[test]
+fn counts_the_bytes_that_are_really_read() {
+    let text = [b'x'; 100];
+    for item in [
+        stored("top/f", 0o100_644, &text),
+        deflated("top/f", 0o100_644, &text),
+    ] {
+        let (contents, central) = parts(std::slice::from_ref(&item));
+        let unpack = |compressed, unpacked| {
+            let mut entry = Entry::read(&mut Fields(&central)).unwrap();
+            entry.locate(&contents).unwrap();
+            let mut work = Work {
+                compressed,
+                unpacked,
+            };
+            entry.unpack(&mut Tree::new(TarballLimits::default()), &mut work)?;
+            io::Result::Ok((work.compressed, work.unpacked))
+        };
+        let len = item.data.len();
+        assert_eq!(unpack(len + 1, 102).unwrap(), (1, 2));
+        for (compressed, unpacked) in [(len - 1, 100), (len, 99)] {
+            let error = unpack(compressed, unpacked).unwrap_err();
+            assert_eq!(error.to_string(), "ZIP contents exceed size limit");
+        }
+    }
+    // A stream with no output still counts as read.
+    let empty = deflated("top/d/", 0o040_755, b"");
+    let (contents, central) = parts(&[empty]);
+    let mut entry = Entry::read(&mut Fields(&central)).unwrap();
+    entry.locate(&contents).unwrap();
+    let mut work = Work {
+        compressed: 0,
+        unpacked: 0,
+    };
+    let mut tree = Tree::new(TarballLimits::default());
+    let error = entry.unpack(&mut tree, &mut work).unwrap_err();
+    assert_eq!(error.to_string(), "ZIP contents exceed size limit");
+}
+
+#[test]
+fn accepts_any_order_and_gaps() {
+    let expected = expected_nar();
+    for method in [STORED, DEFLATED] {
+        let mut items = github_style();
+        for item in &mut items {
+            if item.method != method {
+                let mut stream = item.data.as_slice();
+                item.data = if method == STORED {
+                    let mut data = Vec::new();
+                    flate2::read::DeflateDecoder::new(&mut stream)
+                        .read_to_end(&mut data)
+                        .unwrap();
+                    data
+                } else {
+                    deflate(stream)
+                };
+                item.method = method;
+                item.needed = 20;
+            }
+        }
+        assert_eq!(try_unpack(&zip(&items)).unwrap(), expected);
+        for gap in [0, 7] {
+            // The local entries are in the opposite order of the directory.
+            let (mut out, mut records) = (vec![0; gap], Vec::new());
+            for item in items.iter().rev() {
+                let (local, mut record) = parts(std::slice::from_ref(item));
+                record[42..46].copy_from_slice(&(out.len() as u32).to_le_bytes());
+                out.extend(local);
+                out.extend(vec![0; gap]);
+                records.insert(0, record);
+            }
+            let central = records.concat();
+            let start = out.len() as u32;
+            out.extend(&central);
+            end(
+                &mut out,
+                items.len() as u16,
+                central.len() as u32,
+                start,
+                b"",
+            );
+            assert_eq!(try_unpack(&out).unwrap(), expected, "{method} {gap}");
+        }
+    }
+}
+
 #[test]
 fn rejects_unsupported_features() {
     let extra = |id: u16| [id.to_le_bytes(), 0u16.to_le_bytes()].concat();
