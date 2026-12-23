@@ -2,6 +2,7 @@
 pub(crate) mod adhoc;
 mod archive;
 mod beam;
+mod info;
 mod jimage;
 mod ocaml;
 pub(crate) mod phar;
@@ -231,7 +232,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     let text = !bytes.starts_with(b"\x7fELF")
         && !is_macho(bytes)
-        && (is_relocatable_text(bytes) || is_nul_list(bytes));
+        && (is_relocatable_text(bytes) || is_nul_list(bytes) || info::is_info(bytes));
     let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
     if !paths.rewrite(bytes)? && !split {
         return Ok(Rewritten::UNCHANGED);
