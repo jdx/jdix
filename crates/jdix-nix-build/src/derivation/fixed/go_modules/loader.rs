@@ -112,9 +112,11 @@ impl Downloads<'_, '_> {
         let section = Section::new(self.archives.clone(), start, size);
         let failed = |error: io::Error| Stop::from(format!("{url}: {error}"));
         // Reading the list takes a few times its size in memory.
-        let list = section.list_size()?;
-        self.lists = self.lists.checked_sub(list).ok_or_else(|| too_much(&url))?;
-        let open = unzip::open(BufReader::new(section), MAX_FILES - self.files, false);
+        let max_files = MAX_FILES - self.files;
+        let list = unzip::directory(section.clone(), max_files, false).map_err(failed)?;
+        let lists = self.lists.checked_sub(list.size);
+        self.lists = lists.ok_or_else(|| too_much(&url))?;
+        let open = unzip::open(BufReader::new(section), max_files, false);
         let mut zip = open.map_err(failed)?;
         self.files += zip.len();
         // The hash fails if a file has another size than the list says.
