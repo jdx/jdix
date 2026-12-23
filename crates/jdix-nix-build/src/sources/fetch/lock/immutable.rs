@@ -6,7 +6,7 @@
 
 use super::super::notice::printable_text;
 use super::reference::{Attrs, Parameter, decode, parameters, redact_url};
-use super::{optional, same_nar_hash};
+use super::{link, optional, same_nar_hash};
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::reconcile;
 use jdix_store::source::canonical_nar_hash;
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 /// Replace the declared URL and the archive's time in `locked` with what the
 /// server's link says, and return a warning if it sent one that cannot be used.
 ///
-/// `links` holds the `Link` headers in the order they came. A link is only used
+/// `links` holds the `Link` headers, one per line, in the order they came. A link is only used
 /// if evaluation accepts the resulting entry for this `original`. Otherwise
 /// the entry keeps the declared URL, as if the server had sent none, and
 /// `narHash` pins the same contents. A link with another `narHash` than the
@@ -23,10 +23,10 @@ use serde_json::{Value, json};
 pub(super) fn apply(
     original: &Attrs,
     locked: &mut Attrs,
-    links: &[(String, String)],
+    links: Option<&String>,
     label: &str,
 ) -> Result<Option<String>, BuildError> {
-    let Some(link) = links.iter().rev().find_map(|(_, value)| target(value)) else {
+    let Some(link) = links.and_then(|links| link::recorded(links)) else {
         return Ok(None);
     };
     let mut linked = attributes(link);
@@ -55,15 +55,6 @@ pub(super) fn apply(
          input with the immutable link '{}' that the server sent",
         printable_text(&redact_url(link))
     )))
-}
-
-// The URL of a header value in the protocol's only form, `<URL>; rel="immutable"`.
-// Nix ignores a value with other links or parameters.
-fn target(value: &str) -> Option<&str> {
-    let (url, parameter) = value.trim().strip_prefix('<')?.split_once('>')?;
-    parameter
-        .eq_ignore_ascii_case("; rel=\"immutable\"")
-        .then_some(url)
 }
 
 // The attributes that a link sets. `None` if one of them is malformed. The
@@ -111,19 +102,27 @@ fn attributes(link: &str) -> Option<Attrs> {
 // evaluator has its own rules for the NixOS channels and for FlakeHub, and they
 // depend on both.
 fn evaluates(original: &Attrs, locked: &Attrs) -> bool {
-    let Some(url) = original.get("url").and_then(Value::as_str) else {
-        return false;
-    };
-    let url = url
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace("${", "\\${");
-    let flake = format!(
-        r#"{{ inputs.source = {{ type = "tarball"; url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#
-    );
+    let mut declared = String::new();
+    for (name, value) in original {
+        let value = match value {
+            Value::String(text) => nix_string(text),
+            value => value.to_string(),
+        };
+        declared += &format!("{name} = {value}; ");
+    }
+    let flake =
+        format!("{{ inputs.source = {{ {declared}flake = false; }}; outputs = _: {{ }}; }}");
     let lock = json!({ "version": 7, "root": "root", "nodes": {
         "root": { "inputs": { "source": "source" } },
         "source": { "original": original, "locked": locked, "flake": false },
     }});
     reconcile(&flake, &lock.to_string()).is_ok()
+}
+
+fn nix_string(text: &str) -> String {
+    let text = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${");
+    format!("\"{text}\"")
 }

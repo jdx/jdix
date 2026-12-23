@@ -25,10 +25,8 @@ impl Linked {
     }
 
     fn send(&self, request: &Request<'_>) -> io::Result<io::Cursor<Vec<u8>>> {
-        if let Some(slot) = request.links {
-            let links = self.links.get(request.url).into_iter().flatten();
-            let links = links.map(|link| (request.url.to_owned(), link.clone()));
-            slot.set(links.collect()).unwrap();
+        if let (Some(slot), Some(links)) = (request.link, self.links.get(request.url)) {
+            slot.set(links.join("\n")).unwrap();
         }
         self.fake.send(request)
     }
@@ -259,6 +257,75 @@ fn a_link_that_evaluation_refuses_is_not_recorded() {
 }
 
 #[test]
+fn a_declared_pin_and_the_link_have_to_agree() {
+    let link = format!("{FIXED}?rev={REV_A}&revCount=9&lastModified=7");
+    let entry = |url: &str, count: u64, time: u64| {
+        serde_json::json!({"type": "tarball", "url": url, "rev": REV_A, "revCount": count,
+            "lastModified": time, "narHash": hash(b"x")})
+    };
+    let pin = hash(b"x");
+    for (pins, count, time, recorded) in [
+        (format!("rev={REV_A}"), 9, 7, true),
+        (format!("narHash={}", pin.replace('+', "%2B")), 9, 7, true),
+        (format!("revCount=9&lastModified=7&rev={REV_A}"), 9, 7, true),
+        // The entry keeps what the flake declares, as evaluation needs it.
+        (format!("rev={REV_A}&revCount=8"), 8, TIME, false),
+        (
+            format!("rev={REV_A}&revCount=9&lastModified=8"),
+            9,
+            8,
+            false,
+        ),
+    ] {
+        let mut server = Linked::default();
+        server.serve(FORGE, b"x", &[&immutable(&link)]);
+        server.serve(FIXED, b"x", &[]);
+        let flake = flake(&format!("{FORGE}?{pins}"));
+        let outcome = FlakeLocker::new(&flake, None)
+            .resolve(|request| server.send(request))
+            .unwrap();
+        let url = if recorded { FIXED } else { FORGE };
+        assert_eq!(
+            json(outcome.lock())["nodes"]["lib"]["locked"],
+            entry(url, count, time),
+            "{pins}"
+        );
+        assert_eq!(outcome.warnings().is_empty(), recorded, "{pins}");
+        assert_eq!(evaluate(&server, &flake, outcome.lock(), "v"), r#""x""#);
+        let kept = FlakeLocker::new(&flake, Some(outcome.lock()))
+            .resolve(offline)
+            .unwrap();
+        assert_eq!(kept.lock(), outcome.lock(), "{pins}");
+    }
+}
+
+#[test]
+fn a_declared_directory_stays_beside_the_link() {
+    let mut server = Linked::default();
+    let files: &[(&str, &[u8])] = &[("sub/flake.nix", LEAF), ("sub/value", b"x")];
+    let archive = github_tarball(REV_A, files, TIME);
+    for url in [FORGE, FIXED] {
+        server.fake.bodies.insert(url.into(), archive.clone());
+    }
+    let link = immutable(&format!("{FIXED}?rev={REV_A}"));
+    server.links.insert(FORGE.into(), vec![link]);
+    let flake = flake(&format!("{FORGE}?dir=sub"));
+    let outcome = FlakeLocker::new(&flake, None)
+        .resolve(|request| server.send(request))
+        .unwrap();
+    assert!(outcome.warnings().is_empty(), "{:?}", outcome.warnings());
+    let node = json(outcome.lock())["nodes"]["lib"].take();
+    assert_eq!(node["locked"]["url"], FIXED);
+    assert_eq!(node["locked"]["rev"], REV_A);
+    assert_eq!(node["locked"]["dir"], "sub");
+    assert_eq!(node["original"]["dir"], "sub");
+    assert_eq!(
+        evaluate(&server, &flake, outcome.lock(), "r"),
+        format!("\"{REV_A}\"")
+    );
+}
+
+#[test]
 fn a_link_with_another_hash_stops_the_lock() {
     let other = hash(b"y")
         .replace('+', "%2B")
@@ -283,7 +350,7 @@ fn a_file_input_and_a_kept_entry_ask_for_no_link() {
         format!(r#"{{ inputs.d = {{ url = "{url}"; flake = false; }}; outputs = _: {{ }}; }}"#);
     let outcome = FlakeLocker::new(&flake, None)
         .resolve(|request| {
-            assert!(request.links.is_none());
+            assert!(request.link.is_none());
             server.send(request)
         })
         .unwrap();

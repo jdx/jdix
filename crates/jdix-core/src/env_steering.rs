@@ -21,11 +21,67 @@
 //! [EnvPolicy]: crate::EnvPolicy
 //! [is_code_bearing]: crate::is_code_bearing
 
-/// Exact names that steer jdix, mise, Nix or Go.
+/// Exact names that steer jdix, mise, Nix or Go, with [AGENT_SIGNS].
 pub const STEERING: &[&str] = &[
     // Whether anybody can be asked. mise also answers yes to its own
     // confirmations when it is set.
     "CI",
+    // The same by the names of CI services: mise takes each of these for CI,
+    // whatever `CI` says. Two only count together with `BUILD_ID`, which is
+    // too general to list: `JENKINS_URL` and `JX_CHART_REPOSITORY`. See
+    // [steers] for `NODE` and `JOB_URL`, where the value decides.
+    "AC_APPCIRCLE",
+    "AGOLA_REPOSITORY_URL",
+    "APPCENTER_BUILD_ID",
+    "APPVEYOR",
+    "BAMBOO_PLANKEY",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "BUILD_NUMBER",
+    "CF_BUILD_ID",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CI_NAME",
+    "CI_XCODE_PROJECT",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "CONTINUOUS_INTEGRATION",
+    "DRONE",
+    "DSARI",
+    "EARTHLY_CI",
+    "FLOWCI_JOB_BUILD_NUM",
+    "GERRIT_PROJECT",
+    "GITEA_ACTIONS",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
+    "HUDSON_URL",
+    "JENKINS_URL",
+    "JOB_URL",
+    "JX_CHART_REPOSITORY",
+    "LAYERCI",
+    "MAGNUM",
+    "NETLIFY",
+    "NEVERCODE",
+    "NODE",
+    "NOW_BUILDER",
+    "PROW_JOB_ID",
+    "RENDER",
+    "RUN_ID",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
+    "STRIDER",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
+    "VELA_BUILD_NUMBER",
+    "VERCEL",
+    "XCS",
     // Where jdix, mise, Nix and Go look for settings, trust records, caches
     // and installed plugins. `HOME` and `XDG_CONFIG_HOME` carry code.
     "XDG_CACHE_HOME",
@@ -101,6 +157,67 @@ pub const STEERING: &[&str] = &[
     "GOFLAGS",
 ];
 
+/// Signs of an AI coding agent, which jdix and mise read to tell it from a
+/// person. An agent gets no question, and what it runs is no yes, so a project
+/// must not hide it. These steer as [STEERING] does. A test in `jdix-ui`, which
+/// looks for the agent, fails if one is missing. It also reads `PAGER`, `PS1`
+/// and `PROMPT_COMMAND`, which carry code.
+pub const AGENT_SIGNS: &[&str] = &[
+    "AGENT_CONTEXT_OUT",
+    "AGENT_DISPLAY_OUT",
+    "AI_AGENT",
+    "AMP_CURRENT_THREAD_ID",
+    "ANTIGRAVITY_AGENT",
+    "AUGMENT_AGENT",
+    "AWS_EXECUTION_ENV",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_IS_COWORK",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLINE_ACTIVE",
+    "CLINE_TASK_ID",
+    "CODEBUDDY",
+    "CODEBUDDY_PROJECT_DIR",
+    "CODEBUDDY_SESSION_ID",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_THREAD_ID",
+    "COPILOT_AGENT",
+    "COPILOT_AGENT_JOB_ID",
+    "COPILOT_AGENT_SESSION_ID",
+    "COPILOT_CLI",
+    "CRUSH",
+    "CURSOR_AGENT",
+    "CURSOR_EXTENSION_HOST_ROLE",
+    "CURSOR_SANDBOX",
+    "CURSOR_TRACE_ID",
+    "FIREBENDER_TERMINAL",
+    "GEMINI_CLI",
+    "GOOSE_TERMINAL",
+    "GROK_AGENT",
+    "IFLOW_CLI",
+    "KIRO_AGENT_PATH",
+    "OPENCODE",
+    "OPENCODE_APP_INFO",
+    "OPENCODE_BIN_PATH",
+    "OPENCODE_CLIENT",
+    "OPENCODE_MODES",
+    "OPENCODE_PID",
+    "OPENCODE_SERVER",
+    "OZ_RUN_ID",
+    "PI_CODING_AGENT",
+    "QWEN_CODE",
+    "REPLIT_MODE",
+    "REPL_ID",
+    "ROO_CODE_TASK_ID",
+    "TRAE_AI_SHELL_ID",
+    "VECLI_DIR",
+    "VECLI_SANDBOX",
+];
+
 /// Name prefixes that steer jdix or mise: every setting of theirs has a
 /// variable, among them the trust store, caches, keys and trusted paths.
 pub const STEERING_PREFIXES: &[&str] = &["JDIX_", "MISE_", "__MISE_"];
@@ -110,17 +227,33 @@ pub const STEERING_PREFIXES: &[&str] = &["JDIX_", "MISE_", "__MISE_"];
 pub fn is_steering(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     STEERING.contains(&name.as_str())
+        || AGENT_SIGNS.contains(&name.as_str())
         || STEERING_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
 }
 
 /// Whether `name` set to `value` steers jdix, mise, Nix or Go:
-/// [is_steering], except for a `GOFLAGS` with only ordinary build options.
-/// nixpkgs sets `-mod=vendor -trimpath` for every Go package, so the shell of
-/// nearly every such package has one.
+/// [is_steering], except for values known to do nothing:
+///
+/// - `GOFLAGS` with only ordinary build options. nixpkgs sets
+///   `-mod=vendor -trimpath` for every Go package, so the shell of nearly
+///   every such package has one.
+/// - `NODE` and `JOB_URL` that don't name the CI service they are a sign of.
+///   Projects set `NODE` to the path of their Node.
+///
+/// `value` has to be the final one: a path put into it later can change the
+/// answer.
 pub fn steers(name: &str, value: &str) -> bool {
-    is_steering(name) && !(name.eq_ignore_ascii_case("GOFLAGS") && plain_go_flags(value))
+    // In lower case as `ci_info` compares it, where a Kelvin sign is a `k`.
+    let contains = |part: &str| value.to_lowercase().contains(part);
+    is_steering(name)
+        && match name.to_ascii_uppercase().as_str() {
+            "GOFLAGS" => !plain_go_flags(value),
+            "NODE" => contains("heroku"),
+            "JOB_URL" => contains("builds.sr.ht"),
+            _ => true,
+        }
 }
 
 /// Whether every option in a `GOFLAGS` value is known to name no program,
@@ -152,6 +285,58 @@ mod tests {
     /// Written out again, so that a name cannot leave the list unnoticed.
     const NAMES: &[&str] = &[
         "CI",
+        "AC_APPCIRCLE",
+        "AGOLA_REPOSITORY_URL",
+        "APPCENTER_BUILD_ID",
+        "APPVEYOR",
+        "BAMBOO_PLANKEY",
+        "BITBUCKET_COMMIT",
+        "BITRISE_IO",
+        "BUDDY_WORKSPACE_ID",
+        "BUILDER_OUTPUT",
+        "BUILDKITE",
+        "BUILD_NUMBER",
+        "CF_BUILD_ID",
+        "CIRCLECI",
+        "CIRRUS_CI",
+        "CI_NAME",
+        "CI_XCODE_PROJECT",
+        "CM_BUILD_ID",
+        "CODEBUILD_BUILD_ARN",
+        "CONTINUOUS_INTEGRATION",
+        "DRONE",
+        "DSARI",
+        "EARTHLY_CI",
+        "FLOWCI_JOB_BUILD_NUM",
+        "GERRIT_PROJECT",
+        "GITEA_ACTIONS",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "GO_PIPELINE_LABEL",
+        "HARNESS_BUILD_ID",
+        "HUDSON_URL",
+        "JENKINS_URL",
+        "JOB_URL",
+        "JX_CHART_REPOSITORY",
+        "LAYERCI",
+        "MAGNUM",
+        "NETLIFY",
+        "NEVERCODE",
+        "NODE",
+        "NOW_BUILDER",
+        "PROW_JOB_ID",
+        "RENDER",
+        "RUN_ID",
+        "SAILCI",
+        "SCREWDRIVER",
+        "SEMAPHORE",
+        "STRIDER",
+        "TEAMCITY_VERSION",
+        "TF_BUILD",
+        "TRAVIS",
+        "VELA_BUILD_NUMBER",
+        "VERCEL",
+        "XCS",
         "XDG_CACHE_HOME",
         "XDG_CONFIG_DIRS",
         "XDG_DATA_HOME",
@@ -214,7 +399,20 @@ mod tests {
             assert_eq!(*name, name.to_ascii_uppercase());
             assert!(is_steering(name), "{name}");
             assert!(is_steering(&name.to_ascii_lowercase()), "{name}");
-            assert!(steers(name, "x"), "{name}");
+            assert!(steers(name, "heroku builds.sr.ht"), "{name}");
+        }
+    }
+
+    /// Whatever the value is: an empty one hides the agent.
+    #[test]
+    fn every_sign_of_an_agent_steers() {
+        for name in AGENT_SIGNS {
+            assert_eq!(*name, name.to_ascii_uppercase());
+            assert!(!STEERING.contains(name), "{name}");
+            for value in ["", "0", "x"] {
+                assert!(steers(name, value), "{name}={value}");
+                assert!(steers(&name.to_ascii_lowercase(), value), "{name}={value}");
+            }
         }
     }
 
@@ -236,8 +434,14 @@ mod tests {
     #[test]
     fn similar_names_and_ordinary_settings_do_not_steer() {
         for name in [
+            "BUILD_ID",
+            "BUILD_NUMBERS",
             "CIRCLE",
             "CI_PROJECT_DIR",
+            "GITHUB_TOKEN",
+            "NODE_ENV",
+            "RENDERER",
+            "TASK_ID",
             "MY_CI",
             "JDIX",
             "MISE",
@@ -268,6 +472,27 @@ mod tests {
         ] {
             assert!(!is_steering(name), "{name}");
             assert!(!steers(name, "x"), "{name}");
+        }
+    }
+
+    #[test]
+    fn some_ci_names_depend_on_the_value() {
+        for (name, value) in [
+            ("NODE", "/app/.heroku/node/bin/node"),
+            ("node", "/app/.Heroku/node/bin/node"),
+            ("NODE", "hero\u{212a}u"),
+            ("JOB_URL", "https://builds.sr.ht/~x/job/1"),
+        ] {
+            assert!(steers(name, value), "{name}={value}");
+        }
+        for (name, value) in [
+            ("NODE", "/s/bin/node"),
+            ("NODE", ""),
+            ("NODE", "builds.sr.ht"),
+            ("JOB_URL", "https://example.com/job/1"),
+            ("JOB_URL", "heroku"),
+        ] {
+            assert!(!steers(name, value), "{name}={value}");
         }
     }
 
@@ -305,7 +530,7 @@ mod tests {
 
     #[test]
     fn the_lists_do_not_overlap() {
-        for name in STEERING.iter().chain(STEERING_PREFIXES) {
+        for name in STEERING.iter().chain(AGENT_SIGNS).chain(STEERING_PREFIXES) {
             assert!(!is_code_bearing(name), "{name}");
         }
     }

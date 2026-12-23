@@ -173,6 +173,8 @@ struct Fake {
     bodies: BTreeMap<String, Vec<u8>>,
     // Repository base URL → (name, id, symref target).
     refs: BTreeMap<String, Vec<(String, String, Option<String>)>>,
+    // The `Link` headers of every archive.
+    links: Option<String>,
     log: RefCell<Vec<String>>,
 }
 
@@ -240,6 +242,9 @@ impl Fake {
             }
             out.extend_from_slice(b"0000");
             return Ok(io::Cursor::new(out));
+        }
+        if let (Some(slot), Some(links)) = (request.link, &self.links) {
+            slot.set(links.clone()).unwrap();
         }
         match self.bodies.get(url) {
             Some(body) => Ok(io::Cursor::new(body.clone())),
@@ -1224,17 +1229,36 @@ fn never_returns_a_lock_too_large_to_read_again() {
     let mut fake = Fake::default();
     let url = format!("https://example.com/{}.json", "x".repeat(4000));
     fake.bodies.insert(url.clone(), b"{}\n".to_vec());
-    let mut flake = format!("let u = \"{url}\"; in {{ inputs = {{\n");
-    for i in 0..600 {
-        flake += &format!("i{i} = {{ url = u; flake = false; }};\n");
-    }
-    flake += "}; outputs = _: { }; }\n";
-    let err = FlakeLocker::new(&flake, None)
-        .resolve(|request| fake.send(request))
-        .unwrap_err();
-    assert!(err.to_string().contains("exceeds 4 MiB"), "{err}");
-    // The source was downloaded once and reused for every input.
-    assert_eq!(fake.take_log(), [url]);
+    // Letters in the names of the inputs fill up the lock.
+    let limit = jdix_nix_eval::locked_inputs::MAX_LOCK_BYTES;
+    let lock = |fake: &mut Fake, letters: usize| {
+        let mut flake = format!("let u = \"{url}\"; in {{ inputs = {{\n");
+        for i in 0..31 {
+            let more = "a".repeat((letters + i) / 31);
+            flake += &format!("i{i}{more} = {{ url = u; flake = false; }};\n");
+        }
+        flake += "}; outputs = _: { }; }\n";
+        let outcome = FlakeLocker::new(&flake, None).resolve(|request| fake.send(request));
+        // The source was downloaded once and reused for every input.
+        assert_eq!(fake.take_log(), std::slice::from_ref(&url));
+        outcome.map(|outcome| outcome.lock().to_owned())
+    };
+    // A name is in the lock three times.
+    let (small, next) = (lock(&mut fake, 0).unwrap(), lock(&mut fake, 1).unwrap());
+    let step = next.len() - small.len();
+    let most = (limit - small.len()) / step;
+    let largest = lock(&mut fake, most).unwrap();
+    assert!(largest.len() > limit - step && largest.len() <= limit);
+    // Evaluation has the same limit.
+    use jdix_nix_eval::locked_inputs::{Error, resolve};
+    assert_ne!(resolve(&largest).err(), Some(Error::Limit));
+    assert_eq!(resolve(&" ".repeat(limit + 1)).err(), Some(Error::Limit));
+    let err = lock(&mut fake, most + 1).unwrap_err().to_string();
+    let bytes = format!("has {} bytes", largest.len() + step);
+    assert!(
+        err.contains(&bytes) && err.contains("256 KiB (262144 bytes)"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1432,6 +1456,835 @@ fn a_url_nar_hash_pins_a_tarball() {
     assert!(matches!(err, BuildError::Invalid(_)), "{err}");
 }
 
+// `jdix lock` records what Nix 2.36.0 does, and evaluation reads that lock.
+#[test]
+fn the_parameters_of_a_download_are_recorded_and_evaluated() {
+    use crate::FlakeSources;
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
+    let archive = github_tarball(REV_A, &[("data", b"x\n"), ("sub/data", b"y\n")], TIME);
+    let tar = "https://example.com/a.tar.gz";
+    let data = "https://example.com/data";
+    let mut fake = Fake::default();
+    fake.bodies.insert(data.into(), b"x\n".to_vec());
+    fake.bodies.insert(tar.into(), archive.clone());
+    // The hashes of the same inputs without a pin.
+    let hash = |fake: &Fake, url: &str| {
+        let flake =
+            format!("{{ inputs.t = {{ url = \"{url}\"; flake = false; }}; outputs = _: {{ }}; }}");
+        let lock = FlakeLocker::new(&flake, None)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        json(lock.lock())["nodes"]["t"]["locked"]["narHash"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (tree_hash, file_hash) = (hash(&fake, tar), hash(&fake, data));
+    for (base, kind, hash) in [(tar, "tarball", tree_hash), (data, "file", file_hash)] {
+        let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+        let bare = hash.trim_end_matches('=');
+        let mut cases = vec![
+            // The input, the URL in the lock and the other declared attributes.
+            (
+                format!("url = \"{base}?narHash={encoded}\";"),
+                base.to_owned(),
+                serde_json::json!({"narHash": hash}),
+            ),
+            (
+                format!("url = \"{base}?narHash={bare}\";"),
+                base.into(),
+                serde_json::json!({"narHash": bare}),
+            ),
+            (
+                format!("url = \"{kind}+{base}?%6EarHash={encoded}&\";"),
+                base.into(),
+                serde_json::json!({"narHash": hash}),
+            ),
+            (
+                format!("url = \"{base}?rev={REV_A}&revCount=05&x=1\";"),
+                format!("{base}?x=1"),
+                serde_json::json!({"rev": REV_A, "revCount": 5}),
+            ),
+            (
+                format!("url = \"{base}?lastModified=0\";"),
+                base.into(),
+                serde_json::json!({"lastModified": 0}),
+            ),
+            (
+                format!("url = \"{base}?name=a&unpack=0&url=b&revCount=-1&lastModified=\";"),
+                base.into(),
+                serde_json::json!({}),
+            ),
+            (
+                format!("url = \"{base}\"; narHash = \"{hash}\"; rev = \"{REV_A}\";"),
+                base.into(),
+                serde_json::json!({"narHash": hash, "rev": REV_A}),
+            ),
+            (
+                format!(
+                    "type = \"{kind}\"; url = \"{base}\"; narHash = \"{hash}\"; rev = \"{REV_A}\"; revCount = 3; lastModified = 9;"
+                ),
+                base.into(),
+                serde_json::json!({"narHash": hash, "rev": REV_A, "revCount": 3, "lastModified": 9}),
+            ),
+            // Nix reads nothing in the URL beside a type.
+            (
+                format!("type = \"{kind}\"; url = \"{base}?narHash={encoded}\";"),
+                format!("{base}?narHash={encoded}"),
+                serde_json::json!({}),
+            ),
+            (
+                format!(
+                    "type = \"{kind}\"; url = \"{base}?narHash={encoded}\"; narHash = \"{bare}\";"
+                ),
+                format!("{base}?narHash={encoded}"),
+                serde_json::json!({"narHash": bare}),
+            ),
+        ];
+        if kind == "tarball" {
+            cases.extend([
+                (
+                    format!("url = \"{base}?dir=sub\";"),
+                    base.into(),
+                    serde_json::json!({"dir": "sub"}),
+                ),
+                (
+                    format!("url = \"{base}?x=1&dir=/sub\";"),
+                    format!("{base}?x=1"),
+                    serde_json::json!({"dir": "/sub"}),
+                ),
+                (
+                    format!("type = \"tarball\"; url = \"{base}\"; dir = \"sub\";"),
+                    base.into(),
+                    serde_json::json!({"dir": "sub"}),
+                ),
+            ]);
+        }
+        for (input, url, attrs) in cases {
+            let bytes = if kind == "tarball" {
+                archive.clone()
+            } else {
+                b"x\n".to_vec()
+            };
+            let mut fake = Fake::default();
+            fake.bodies.insert(url.clone(), bytes);
+            let flake = format!(
+                "{{ inputs.t = {{ {input} flake = false; }}; outputs = {{ self, t }}: {{ }}; }}"
+            );
+            let outcome = FlakeLocker::new(&flake, None)
+                .resolve(|request| fake.send(request))
+                .unwrap_or_else(|err| panic!("{input}: {err}"));
+            let ignored = "input 't': like Nix, jdix ignores 'lastModified', 'name', \
+                'revCount', 'unpack', 'url' in its URL";
+            let warnings: &[&str] = match input.contains("name=a") {
+                true => &[ignored],
+                false => &[],
+            };
+            assert_eq!(outcome.warnings(), warnings, "{input}");
+            let entry = &json(outcome.lock())["nodes"]["t"];
+            let mut original = serde_json::json!({"type": kind, "url": url});
+            for (key, value) in attrs.as_object().unwrap() {
+                original[key] = value.clone();
+            }
+            assert_eq!(entry["original"], original, "{input}");
+            let mut locked = original.clone();
+            if kind == "tarball" && locked.get("lastModified").is_none() {
+                locked["lastModified"] = TIME.into();
+            }
+            locked["narHash"] = hash.clone().into();
+            assert_eq!(entry["locked"], locked, "{input}");
+            // The entry is kept without a download.
+            let kept = FlakeLocker::new(&flake, Some(outcome.lock()))
+                .resolve(|request| Fake::default().send(request))
+                .unwrap();
+            assert_eq!(kept.lock(), outcome.lock());
+            assert!(kept.warnings().is_empty());
+
+            let digest: [u8; 32] = Sha256::digest(outcome.lock()).into();
+            let fetched =
+                FetchedSources::fetch_with(outcome.lock(), digest, &Disabled, |request| {
+                    fake.send(request)
+                })
+                .unwrap_or_else(|err| panic!("{input}: {err}"));
+            assert!(fetched.unavailable().is_empty(), "{input}");
+            let archives = fetched.archives().unwrap();
+            let archives = archives.iter().map(|(k, v)| (k.clone(), &**v)).collect();
+            let root = [("flake.nix".to_owned(), flake.clone())].into();
+            let root_digest = crate::LockedFlakeBundle::digest(&root).unwrap();
+            FlakeSources::verify(outcome.lock(), digest, &archives)
+                .unwrap()
+                .check_declarations(&root, root_digest)
+                .unwrap_or_else(|err| panic!("{input}: {err}"));
+        }
+        // Every pin is checked, whatever else the input has.
+        let wrong = sri(b"other");
+        let wrong_url = wrong.replace('+', "%2B").replace('=', "%3D");
+        let pinned = format!("{base}?narHash={wrong_url}");
+        for input in [
+            format!("url = \"{pinned}\";"),
+            format!("url = \"{pinned}&rev={REV_A}&name=x\";"),
+            format!("type = \"{kind}\"; url = \"{pinned}\";"),
+            format!("type = \"{kind}\"; url = \"{base}?%6earHash={wrong_url}\";"),
+            format!("type = \"{kind}\"; url = \"{pinned}\"; narHash = \"{hash}\";"),
+            format!(
+                "type = \"{kind}\"; url = \"{base}?narHash={encoded}\"; narHash = \"{wrong}\";"
+            ),
+        ] {
+            let bytes = if kind == "tarball" {
+                archive.clone()
+            } else {
+                b"x\n".to_vec()
+            };
+            let flake =
+                format!("{{ inputs.t = {{ {input} flake = false; }}; outputs = _: {{ }}; }}");
+            let mut fake = Fake::default();
+            for url in [
+                base.to_owned(),
+                pinned.clone(),
+                format!("{base}?%6earHash={wrong_url}"),
+                format!("{base}?narHash={encoded}"),
+            ] {
+                fake.bodies.insert(url, bytes.clone());
+            }
+            // Also if the lock has an entry for it.
+            let original = declare::inputs(&flake, "").unwrap()["t"]
+                .reference
+                .clone()
+                .unwrap();
+            let old = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"t": "t"}},
+                "t": {"flake": false, "original": original,
+                    "locked": {"type": kind, "url": original["url"], "narHash": hash}}}})
+            .to_string();
+            for old in [None, Some(&*old)] {
+                let err = FlakeLocker::new(&flake, old)
+                    .resolve(|request| fake.send(request))
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("mismatch"), "{input}: {err}");
+            }
+        }
+        let flake = format!(
+            "{{ inputs.t = {{ url = \"{base}?rev={REV_A}\"; rev = \"{REV_B}\"; flake = false; }}; outputs = _: {{ }}; }}"
+        );
+        let err = FlakeLocker::new(&flake, None)
+            .resolve(|request| Fake::default().send(request))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'rev' differs"), "{err}");
+    }
+}
+
+// The lock with one input, and whether evaluation reads it for the flake: an error
+// if it refuses the flake, false if only this input is unavailable.
+fn evaluates(fake: &Fake, flake: &str, lock: &str) -> Result<bool, String> {
+    use crate::FlakeSources;
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
+    let digest: [u8; 32] = Sha256::digest(lock).into();
+    let fetched =
+        FetchedSources::fetch_available(lock, digest, &Disabled, |request| fake.send(request))
+            .map_err(|err| err.to_string())?;
+    if !fetched.unavailable().is_empty() {
+        return Ok(false);
+    }
+    let archives = fetched.archives().unwrap();
+    let archives = archives.iter().map(|(k, v)| (k.clone(), &**v)).collect();
+    let root = [("flake.nix".to_owned(), flake.to_owned())].into();
+    let root_digest = crate::LockedFlakeBundle::digest(&root).unwrap();
+    FlakeSources::verify(lock, digest, &archives)
+        .map_err(|err| err.to_string())?
+        .check_declarations(&root, root_digest)
+        .map_err(|err| err.to_string())?;
+    Ok(true)
+}
+
+// Nix sorts a query and writes it in its own encoding. Evaluation reads its lock,
+// and jdix writes the same one.
+#[test]
+fn a_query_is_locked_and_compared_as_nix_writes_it() {
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    for (kind, base, bytes) in [
+        ("tarball", "https://example.com/a.tar.gz", archive.clone()),
+        ("tarball", "tarball+https://example.com/a", archive),
+        ("file", "https://example.com/data", b"x\n".to_vec()),
+    ] {
+        let address = base.trim_start_matches("tarball+");
+        let one = |query: &str, attrs: &str| {
+            format!(
+                "{{ inputs.t = {{ {attrs} url = \"{base}{query}\"; flake = false; }}; outputs = {{ self, t }}: {{ }}; }}"
+            )
+        };
+        for (query, sent, evaluated) in [
+            ("?ref_type=heads&path=x", "?path=x&ref_type=heads", true),
+            ("?sha=refs%2Fheads%2Fmain", "?sha=refs/heads/main", true),
+            ("?a=1&a=2", "?a=1", true),
+            ("?%61=1", "?a=1", true),
+            ("?a=%2fx", "?a=/x", true),
+            // The evaluator reads no value that stays encoded.
+            ("?b=1&a=1+2", "?a=1%2B2&b=1", false),
+        ] {
+            let url = format!("{address}{sent}");
+            let mut fake = Fake::default();
+            fake.bodies.insert(url.clone(), bytes.clone());
+            let flake = one(query, "");
+            let new = FlakeLocker::new(&flake, None)
+                .resolve(|request| fake.send(request))
+                .unwrap_or_else(|err| panic!("{flake}: {err}"));
+            let lock = json(new.lock());
+            let entry = &lock["nodes"]["t"];
+            assert_eq!(
+                entry["original"],
+                serde_json::json!({"type": kind, "url": url})
+            );
+            assert_eq!(entry["locked"]["url"], *url);
+            assert_eq!(
+                evaluates(&fake, &flake, new.lock()),
+                Ok(evaluated),
+                "{flake}"
+            );
+            let warnings = new.warnings().join("\n");
+            assert_eq!(
+                warnings,
+                match query {
+                    "?a=1&a=2" => "input 't': like Nix, jdix ignores a repeated 'a' in its URL",
+                    _ => "",
+                }
+            );
+            // Beside a type, Nix locks the URL as it is written. Evaluation reads it if
+            // the values are plain, and a sorted one too.
+            if !base.starts_with("tarball+") {
+                let typed = one(query, &format!("type = \"{kind}\";"));
+                let written = format!("{address}{query}");
+                fake.bodies.insert(written.clone(), bytes.clone());
+                let new = FlakeLocker::new(&typed, None)
+                    .resolve(|request| fake.send(request))
+                    .unwrap();
+                let mut lock = json(new.lock());
+                assert_eq!(lock["nodes"]["t"]["original"]["url"], written);
+                assert_eq!(lock["nodes"]["t"]["locked"]["url"], written);
+                let plain = kind == "tarball" && query.starts_with("?ref_type");
+                assert_eq!(evaluates(&fake, &typed, new.lock()), Ok(plain), "{typed}");
+                lock["nodes"]["t"]["locked"]["url"] = url.clone().into();
+                let sorted = evaluates(&fake, &typed, &lock.to_string());
+                assert_eq!(sorted, Ok(evaluated), "{typed}");
+            }
+            // A lock with the URL as it was declared is kept, not resolved again.
+            let mut old = lock.clone();
+            for part in ["original", "locked"] {
+                old["nodes"]["t"][part]["url"] = format!("{address}{query}").into();
+            }
+            let old = FlakeLocker::new(&flake, Some(&old.to_string()))
+                .resolve(|request| Fake::default().send(request))
+                .unwrap();
+            assert_eq!(
+                json(old.lock())["nodes"]["t"]["locked"]["url"],
+                format!("{address}{query}")
+            );
+            // Another value is another input.
+            for other in ["?a=3", "", "?path=x", "?sha=refs%252Fheads%252Fmain"] {
+                let changed = one(other, "");
+                let kept = FlakeLocker::new(&changed, Some(new.lock()))
+                    .resolve(|request| Fake::default().send(request));
+                assert!(kept.is_err(), "{query} {other}");
+                if evaluated {
+                    assert!(
+                        evaluates(&fake, &changed, new.lock()).is_err(),
+                        "{query} {other}"
+                    );
+                }
+            }
+        }
+        // Two pins of one name are never one.
+        for (first, second) in [
+            (
+                format!("narHash={}", sri(b"a")),
+                format!("narHash={}", sri(b"b")),
+            ),
+            (format!("rev={REV_A}"), format!("rev={REV_B}")),
+        ] {
+            let twice = one(&format!("?{first}&{second}"), "");
+            let once = one(&format!("?{first}"), "");
+            let original = declare::inputs(&once, "").unwrap()["t"]
+                .reference
+                .clone()
+                .unwrap();
+            let mut locked = original.clone();
+            let mut fake = Fake::default();
+            fake.bodies.insert(address.into(), bytes.clone());
+            let hash = FlakeLocker::new(&one("", ""), None)
+                .resolve(|request| fake.send(request))
+                .unwrap();
+            let hash = json(hash.lock())["nodes"]["t"]["locked"]["narHash"].clone();
+            locked.insert("narHash".into(), hash);
+            let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"t": "t"}},
+                "t": {"flake": false, "original": original, "locked": locked}}})
+            .to_string();
+            assert!(evaluates(&fake, &twice, &lock).is_err(), "{twice}");
+            assert!(
+                FlakeLocker::new(&twice, None)
+                    .resolve(|request| fake.send(request))
+                    .is_err()
+            );
+        }
+    }
+}
+
+// Locking and evaluation have to read a declaration in the same way. A lock that jdix
+// writes never stops the evaluation of the flake that it was written for.
+#[test]
+fn evaluation_accepts_the_lock_of_any_parameters() {
+    use crate::LocalFlake;
+    use crate::sources::fetch::cache::Disabled;
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+
+    let file = b"x\n".to_vec();
+    let files: [(&str, &[u8]); 2] = [("flake.nix", LEAF), ("sub/flake.nix", LEAF)];
+    let archive = github_tarball(REV_A, &files, TIME);
+    // The hashes of both, so that a pin can be right.
+    let hash = |url: &str, bytes: &[u8]| {
+        let mut fake = Fake::default();
+        fake.bodies.insert(url.into(), bytes.to_vec());
+        let flake =
+            format!("{{ inputs.t = {{ url = \"{url}\"; flake = false; }}; outputs = _: {{ }}; }}");
+        let new = FlakeLocker::new(&flake, None)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        let lock = json(new.lock());
+        let hash = lock["nodes"]["t"]["locked"]["narHash"].as_str();
+        hash.unwrap().to_owned()
+    };
+    let sources = [
+        ("tarball", "https://example.com/a.tar.gz", archive),
+        ("file", "https://example.com/data", file),
+    ]
+    .map(|(kind, url, bytes)| (kind, url, hash(url, &bytes), bytes));
+    let names = [
+        "narHash",
+        "rev",
+        "revCount",
+        "lastModified",
+        "dir",
+        "name",
+        "unpack",
+        "url",
+        "a",
+        "%72ev",
+        "nar%48ash",
+        "revC%6funt",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut below = |end: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % end as u64).unwrap()
+    };
+    let (mut locked, mut repeated, mut refused) = (0, 0, 0);
+    for _ in 0..3_000 {
+        let (kind, base, hash, bytes) = &sources[below(2)];
+        let encoded = hash
+            .replace('+', "%2B")
+            .replace('/', "%2f")
+            .replace('=', "%3D");
+        let values = [
+            hash.as_str(),
+            &encoded,
+            hash,
+            &encoded,
+            "sha256-x",
+            REV_A,
+            REV_A,
+            REV_B,
+            "main",
+            "",
+            "0",
+            "7",
+            "7",
+            "007",
+            "+7",
+            "-7",
+            "9223372036854775807",
+            "9223372036854775808",
+            "99999999999999999999",
+            "x",
+            "%37",
+            "%",
+            "%+7",
+            "%zz",
+            "%ff",
+            "a|b",
+            "a b",
+            "a+b",
+            "sub",
+            "a%26b",
+            "a=b",
+            "%00",
+            "0000000000000000000000000000000000000000",
+        ];
+        // Few names, so that most are repeated.
+        let used = [names[below(names.len())], names[below(names.len())]];
+        let query: Vec<_> = (0..1 + below(4))
+            .map(|_| {
+                let name = used[below(2)];
+                // Mostly values that fit the name.
+                let value = match (name, below(3)) {
+                    ("narHash" | "nar%48ash", 1..) => values[below(4)],
+                    ("rev" | "%72ev", 1..) => values[5 + below(4)],
+                    ("revCount" | "revC%6funt" | "lastModified", 1..) => values[9 + below(12)],
+                    _ => values[below(values.len())],
+                };
+                format!("{name}={value}")
+            })
+            .collect();
+        let query = query.join("&");
+        let attrs = match below(6) {
+            0 => format!("type = \"{kind}\"; "),
+            1 => format!("rev = \"{REV_A}\"; "),
+            2 => "revCount = 7; ".to_owned(),
+            _ => String::new(),
+        };
+        let is_flake = if below(4) == 0 { "" } else { "flake = false; " };
+        let flake = format!(
+            "{{ inputs.t = {{ {attrs}url = \"{base}?{query}\"; {is_flake}}}; \
+             outputs = _: {{ v = 7; }}; }}"
+        );
+        // The server ignores the parameters.
+        let send = |_: &Request<'_>| Ok::<_, io::Error>(io::Cursor::new(bytes.clone()));
+        let Ok(new) = FlakeLocker::new(&flake, None).resolve(send) else {
+            refused += 1;
+            continue;
+        };
+        locked += 1;
+        repeated += usize::from(new.warnings().join("").contains("a repeated"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("flake.nix"), &flake).unwrap();
+        std::fs::write(dir.path().join("flake.lock"), new.lock()).unwrap();
+        let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+        let inputs = root
+            .fetch_available(&Disabled, send)
+            .unwrap_or_else(|err| panic!("{flake}: {err}\n{}", new.lock()));
+        root.evaluate_attribute(
+            &inputs,
+            "x86_64-linux",
+            AttributeRequest::new(Attribute::Fragment("v")),
+            None,
+        )
+        .unwrap_or_else(|err| panic!("{flake}: {err}\n{}", new.lock()));
+        // Nor is the lock written again.
+        let again = FlakeLocker::new(&flake, Some(new.lock()))
+            .resolve(offline)
+            .unwrap_or_else(|err| panic!("{flake}: {err}\n{}", new.lock()));
+        assert_eq!(again.lock(), new.lock(), "{flake}");
+    }
+    // The generator reaches each outcome often.
+    assert!(
+        locked > 500 && repeated > 200 && refused > 200,
+        "{locked} {repeated} {refused}"
+    );
+}
+
+// The first of a repeated parameter counts, also if it is then ignored.
+#[test]
+fn the_first_of_a_repeated_parameter_counts() {
+    let url = "https://example.com/a.tar.gz";
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    let lock = |query: &str| {
+        let flake = format!(
+            "{{ inputs.t = {{ url = \"{url}?{query}\"; flake = false; }}; outputs = _: {{ }}; }}"
+        );
+        FlakeLocker::new(&flake, None).resolve(|_| Ok(io::Cursor::new(archive.clone())))
+    };
+    for (query, name, value, warned) in [
+        (
+            "revCount=7&revCount=8",
+            "revCount",
+            Some(7),
+            "a repeated 'revCount'",
+        ),
+        (
+            "revCount=x&revCount=8",
+            "revCount",
+            None,
+            "'revCount', a repeated 'revCount'",
+        ),
+        (
+            "revCount=7&revCount=x",
+            "revCount",
+            Some(7),
+            "a repeated 'revCount'",
+        ),
+        (
+            "lastModified=&last%4dodified=8",
+            "lastModified",
+            None,
+            "'lastModified', a repeated 'lastModified'",
+        ),
+    ] {
+        let new = lock(query).unwrap();
+        let original = &json(new.lock())["nodes"]["t"]["original"];
+        assert_eq!(original.get(name).and_then(Value::as_i64), value, "{query}");
+        let warnings = new.warnings().join("\n");
+        assert!(
+            warnings.contains(&format!("ignores {warned} in its URL")),
+            "{warnings}"
+        );
+    }
+    // A pin is never dropped for another one.
+    for query in [
+        format!("rev=main&rev={REV_A}"),
+        format!("rev={REV_A}&rev=main"),
+        format!("rev={REV_A}&%72ev={REV_B}"),
+        format!("narHash=x&narHash={}", sri(b"a")),
+    ] {
+        let err = lock(&query).unwrap_err().to_string();
+        assert!(
+            err.contains("is repeated with another value"),
+            "{query}: {err}"
+        );
+    }
+}
+
+// A server can name an immutable link with the commit of an archive. As in Nix, that
+// has to be the declared commit, if there is one.
+#[test]
+fn a_declared_commit_must_be_the_one_of_the_server() {
+    let url = "https://example.com/a.tar.gz";
+    let mut fake = Fake::default();
+    let archive = github_tarball(REV_A, &[("data", b"x\n")], TIME);
+    fake.bodies.insert(url.into(), archive);
+    let link = |query: &str| format!("<https://example.com/b.tar.gz{query}>; rel=\"immutable\"");
+    let other = link(&format!("?rev={REV_B}"));
+    let refused = [
+        other.clone(),
+        link(&format!("?revCount=1&%72ev={REV_B}")),
+        link("?rev=main"),
+        link("?rev=\u{1b}"),
+        link("?revCount=1"),
+        link(""),
+        link("").replace("immutable", "Immutable"),
+        // The last one counts.
+        format!(
+            "{}\n{}",
+            link(&format!("?rev={REV_A}")),
+            link(&format!("?rev={REV_B}"))
+        ),
+        format!("<x>; rel=\"next\"\n{}", link("")),
+        // Nix does not read these, but the commit differs all the same.
+        format!("<x>; rel=\"next\", {}", other),
+        format!("{other}, <x>; rel=\"next\""),
+        format!("<x>; title=\"a, <b>; c\"; rel=next ,{other}"),
+        format!("{}, {other}", link(&format!("?rev={REV_A}"))),
+        other.replace("; ", ";"),
+        other.replace('"', ""),
+        other.replace("; rel", "; type=\"x;y\"; rel"),
+        other.replace("; rel", "; title=\"a\\\"b\"; rel"),
+        other.replace("immutable", "next immutable"),
+    ];
+    let fine = [
+        link(&format!("?rev={REV_A}&revCount=9&lastModified=9")),
+        format!(
+            "{}\n{}",
+            link(&format!("?rev={REV_B}")),
+            link(&format!("?rev={REV_A}"))
+        ),
+        format!("<x>; rel=\"next\", {}", link(&format!("?rev={REV_A}"))),
+        format!("{other}, {}", link(&format!("?rev={REV_A}"))),
+        format!("<x?rev={REV_B}>; rel=\"next\", {}", link("")),
+        format!("<x?rev={REV_B}>; title=\"; rel=immutable\""),
+        format!("<x?rev={REV_B}>; title=\"\\\"; rel=immutable\""),
+        // Nix reads no link here, and jdix no other commit.
+        link("").replace("immutable", "canonical"),
+        link("").replace("; ", ";"),
+        link("").replace('"', ""),
+        "https://example.com/b.tar.gz; rel=\"immutable\"".to_owned(),
+        String::new(),
+    ];
+    let cases = refused.iter().map(|link| (link, false));
+    for (links, accepted) in cases.chain(fine.iter().map(|link| (link, true))) {
+        fake.links = Some(links.clone());
+        for input in [
+            format!("url = \"{url}?rev={REV_A}\";"),
+            format!("type = \"tarball\"; url = \"{url}\"; rev = \"{REV_A}\";"),
+        ] {
+            let flake =
+                format!("{{ inputs.t = {{ {input} flake = false; }}; outputs = _: {{ }}; }}");
+            let outcome = FlakeLocker::new(&flake, None).resolve(|request| fake.send(request));
+            match outcome {
+                Ok(_) => assert!(accepted, "{links}"),
+                Err(err) => {
+                    let err = err.to_string();
+                    assert!(!accepted, "{links}: {err}");
+                    assert!(err.contains("immutable link names"), "{err}");
+                    assert!(err.contains(REV_A) && !err.contains('\u{1b}'), "{err}");
+                }
+            }
+        }
+        // Without a declared commit, there is nothing to compare. Nor does Nix
+        // compare the count and the time.
+        for query in ["", "?revCount=5", "?lastModified=5"] {
+            let flake = format!(
+                "{{ inputs.t = {{ url = \"{url}{query}\"; flake = false; }}; outputs = _: {{ }}; }}"
+            );
+            FlakeLocker::new(&flake, None)
+                .resolve(|request| fake.send(request))
+                .unwrap_or_else(|err| panic!("{links}: {err}"));
+        }
+    }
+}
+
+// Nix refuses every attribute beside such a URL. jdix accepts one that does not
+// contradict the URL, when it locks and when it evaluates.
+#[test]
+fn an_attribute_must_agree_with_the_url_beside_it() {
+    let base = "https://example.com/a.tar.gz";
+    let mut fake = Fake::default();
+    let digest = format!("sha256-{}", "A".repeat(42));
+    let odd = ["A", "B"].map(|last| format!("{digest}{last}/flake.nix"));
+    let files = [
+        ("flake.nix", LEAF),
+        ("sub/flake.nix", LEAF),
+        ("other/flake.nix", LEAF),
+        (&*odd[0], LEAF),
+        (&*odd[1], LEAF),
+    ];
+    fake.bodies
+        .insert(base.into(), github_tarball(REV_A, &files, TIME));
+    let flake = |query: &str, attrs: &str| {
+        format!(
+            "{{ inputs.t = {{ url = \"{base}{query}\"; {attrs} }}; outputs = {{ self, t }}: {{ }}; }}"
+        )
+    };
+    for (query, attrs, fine) in [
+        ("?dir=sub", "dir = \"sub\";", true),
+        ("?dir=sub", "dir = \"\";", false),
+        ("?dir=", "dir = \"sub\";", false),
+        ("?dir=", "dir = \"\";", true),
+        ("?dir=sub", "dir = \"other\";", false),
+        ("", "dir = \"sub\";", true),
+        ("", "dir = \"\";", true),
+        ("?revCount=5", "revCount = 5;", true),
+        ("?revCount=5", "revCount = 6;", false),
+        ("?lastModified=5", "lastModified = 6;", false),
+        // Only a hash has several spellings.
+        (
+            &*format!("?dir={digest}A"),
+            &*format!("dir = \"{digest}B\";"),
+            false,
+        ),
+    ] {
+        let declared = flake(query, attrs);
+        let result = FlakeLocker::new(&declared, None).resolve(|request| fake.send(request));
+        assert_eq!(result.is_ok(), fine, "{declared}");
+        if let Err(err) = &result {
+            assert!(
+                err.to_string().contains("differs from the one in 'url'"),
+                "{err}"
+            );
+        }
+        // Also with a lock for either of the two.
+        let [url, beside] = [flake(query, ""), flake("", attrs)].map(|flake| {
+            let outcome = FlakeLocker::new(&flake, None).resolve(|request| fake.send(request));
+            let outcome = outcome.map(|outcome| outcome.lock().to_owned());
+            outcome.unwrap_or_else(|err| panic!("{flake}: {err}"))
+        });
+        assert_eq!(
+            evaluates(&fake, &declared, &beside).is_ok(),
+            fine,
+            "{declared}"
+        );
+        if !fine {
+            assert!(evaluates(&fake, &declared, &url).is_err(), "{declared}");
+        }
+    }
+}
+
+// Evaluation reads at most 512 nodes and 4096 inputs, so no larger lock is written.
+#[test]
+fn a_lock_with_too_many_nodes_or_inputs_is_not_written() {
+    use jdix_nix_eval::locked_inputs::resolve;
+    let mut fake = Fake::default();
+    fake.bodies
+        .insert("https://example.com/data".into(), b"x\n".to_vec());
+    let lock = |inputs: usize, follows: usize, old: Option<&str>| {
+        let inputs: String = (0..inputs)
+            .map(|i| format!("i{i} = {{ url = \"https://example.com/data\"; flake = false; }};\n"))
+            .chain((0..follows).map(|i| format!("f{i}.follows = \"i0\";\n")))
+            .collect();
+        let flake = format!("{{ inputs = {{ {inputs} }}; outputs = _: {{ }}; }}");
+        FlakeLocker::new(&flake, old).resolve(|request| fake.send(request))
+    };
+    // The flake itself is a node too.
+    for (fine, over, expected) in [
+        (
+            (511, 0),
+            (512, 0),
+            "has 513 nodes, but jdix evaluates at most 512",
+        ),
+        (
+            (1, 4095),
+            (1, 4096),
+            "has 4097 inputs, but jdix evaluates at most 4096",
+        ),
+    ] {
+        let fine = lock(fine.0, fine.1, None).unwrap();
+        resolve(fine.lock()).unwrap();
+        // Also if evaluation refuses the lock for another reason before it counts.
+        let mut unknown = json(fine.lock());
+        unknown["nodes"]["i0"]["future"] = true.into();
+        let unknown = unknown.to_string();
+        assert!(resolve(&unknown).is_err());
+        for old in [None, Some(fine.lock()), Some(&*unknown)] {
+            let err = lock(over.0, over.1, old).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+}
+
+// The warning is about the URL of the input that it names.
+#[test]
+fn a_warning_names_the_ignored_parameters_of_its_input() {
+    let mut fake = Fake::default();
+    let url = "https://example.com/data";
+    fake.bodies.insert(url.into(), b"x\n".to_vec());
+    fake.github(
+        "o",
+        "dep",
+        REV_A,
+        &[(
+            "flake.nix",
+            b"{ inputs.n = { url = \"https://example.com/data?name=x\"; flake = false; }; outputs = _: { }; }",
+        )],
+    );
+    let flake = format!(
+        "{{ inputs = {{
+            a = {{ url = \"{url}\"; flake = false; }};
+            b = {{ url = \"{url}?name=x\"; flake = false; }};
+            c = {{ url = \"{url}?unpack=1\"; flake = false; }};
+            dep.url = \"github:o/dep/{REV_A}\";
+            dep.inputs.n.url = \"{url}?revCount=x\";
+            dep2.url = \"github:o/dep/{REV_A}\";
+            dep2.inputs.n.url = \"{url}\";
+            dep3.url = \"github:o/dep/{REV_A}\";
+        }}; outputs = _: {{ }}; }}"
+    );
+    let outcome = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(
+        outcome.warnings(),
+        [
+            ("b", "name"),
+            ("c", "unpack"),
+            ("dep/n", "revCount"),
+            ("dep3/n", "name")
+        ]
+        .map(|(input, name)| format!(
+            "input '{input}': like Nix, jdix ignores '{name}' in its URL"
+        ))
+    );
+}
+
 // An input that a flake may never use must not stop its lock.
 #[test]
 fn a_download_with_unread_parameters_is_locked_with_a_warning() {
@@ -1440,9 +2293,19 @@ fn a_download_with_unread_parameters_is_locked_with_a_warning() {
         let flake = format!("{{ inputs.t = {{ {input} flake = false; }}; outputs = _: {{ }}; }}");
         FlakeLocker::new(&flake, old).resolve(|request| fake.send(request))
     };
-    for name in ["rev", "revCount", "lastModified", "name", "unpack", "url"] {
+    // Nix refuses these, except for a revision in capitals and one of zeros.
+    let (capitals, zero) = (REV_A.to_uppercase(), "0".repeat(40));
+    for (name, value) in [
+        ("rev", "1"),
+        ("rev", ""),
+        ("rev", "main"),
+        ("rev", &capitals),
+        ("rev", &zero),
+        ("revCount", "99999999999999999999"),
+        ("lastModified", "9223372036854775808"),
+    ] {
         for file in ["a.tar.gz", "data.json"] {
-            let url = format!("https://example.com/{file}?{name}=1&b=2");
+            let url = format!("https://example.com/{file}?b=2&{name}={value}");
             let mut fake = Fake::default();
             fake.bodies.insert(url.clone(), archive.clone());
             let input = format!("url = \"{url}\";");
@@ -1643,11 +2506,11 @@ fn an_empty_directory_is_not_recorded() {
             let changed = flake.replacen('?', other, 1);
             assert!(check(&changed).is_err(), "{changed}");
         }
-        // So is one that names `dir` twice, which cannot be locked.
+        // Nix reads only the first one of two.
         if flake.contains("dir=") || flake.contains("%64ir=") {
             for other in ["?dir=&", "?%64ir=&", "?dir&"] {
                 let changed = flake.replacen('?', other, 1);
-                assert!(check(&changed).is_err(), "{changed}");
+                check(&changed).unwrap_or_else(|err| panic!("{changed}: {err}"));
             }
         }
     }

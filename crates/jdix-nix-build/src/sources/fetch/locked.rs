@@ -371,8 +371,8 @@ fn download<R: Read>(
         headers: &[],
         body: None,
         final_url: None,
+        link: None,
         hosts: None,
-        links: None,
     })
     .and_then(|reader| reader.take(max as u64 + 1).read_to_end(&mut bytes))
     .map_err(|source| BuildError::fetch(&url, source))?;

@@ -231,32 +231,22 @@ pub fn is_not_found(err: &io::Error) -> bool {
 pub struct Body {
     reader: BodyReader<'static>,
     url: String,
-    links: Vec<Link>,
+    link: Option<String>,
     task: Option<Task>,
 }
 
 impl Body {
+    /// The `Link` headers of the response that answered, one per line. After
+    /// [Http::send_retrying_with_links], those of each redirect before it come
+    /// first, in the order they came.
+    pub fn link(&self) -> Option<&str> {
+        self.link.as_deref()
+    }
+
     /// The URL that answered, after any redirects.
     pub fn url(&self) -> &str {
         &self.url
     }
-
-    /// The `Link` headers of the answer and of the redirects before it, in the
-    /// order they came. Empty unless [Http::send_retrying_with_links] sent the
-    /// request.
-    pub fn links(&self) -> &[Link] {
-        &self.links
-    }
-}
-
-/// One `Link` header, as a server sent it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Link {
-    /// The URL whose response had the header.
-    pub url: String,
-    /// The value of the header, which can hold several links.
-    pub value: String,
 }
 
 /// How to follow redirects.
@@ -378,7 +368,7 @@ impl Http {
     }
 
     /// Like [Http::send_retrying], but keeps the `Link` headers of every
-    /// response on the way for [Body::links]. A server can send one with a
+    /// response on the way for [Body::link]. A server can send one with a
     /// redirect.
     pub fn send_retrying_with_links(
         &self,
@@ -681,12 +671,19 @@ fn keeps_body(response: &ureq::http::Response<ureq::Body>) -> bool {
     !matches!(response.status().as_u16(), 301..=303)
 }
 
+fn link_headers(response: &ureq::http::Response<ureq::Body>) -> Vec<String> {
+    let values = response.headers().get_all("link").iter();
+    values
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect()
+}
+
 /// Follow redirects here, to look at each host before anything is sent there
 /// and at the headers of each response.
 fn send_following(
     agent: &Agent,
     hosts: Option<&[&str]>,
-    links: &mut Vec<Link>,
+    links: &mut Vec<String>,
     url: &str,
     headers: &[(&str, &str)],
     mut body: Option<&[u8]>,
@@ -698,18 +695,7 @@ fn send_following(
             check_host(hosts, url, &at)?;
         }
         let response = send_once(agent, &at, &headers, body, 0, false)?;
-        links.extend(
-            response
-                .headers()
-                .get_all("link")
-                .iter()
-                .filter_map(|value| {
-                    Some(Link {
-                        url: at.clone(),
-                        value: value.to_str().ok()?.to_owned(),
-                    })
-                }),
-        );
+        links.extend(link_headers(&response));
         let Some(target) = redirect_target(&at, &response)? else {
             return Ok(response);
         };
@@ -789,6 +775,10 @@ fn request(
         return Err(io::Error::other(Status(status)));
     }
     let final_url = response.get_uri().to_string();
+    if !matches!(redirects, Redirects::Links) {
+        links = link_headers(&response);
+    }
+    let link = (!links.is_empty()).then(|| links.join("\n"));
     let body = response.into_body();
     let task = Task::bytes(
         format!("downloading {}", redact_url(url)),
@@ -797,10 +787,7 @@ fn request(
     Ok(Body {
         reader: body.into_reader(),
         url: final_url,
-        links: match redirects {
-            Redirects::Links => links,
-            _ => Vec::new(),
-        },
+        link,
         task: Some(task),
     })
 }
@@ -902,7 +889,7 @@ mod tests {
         status: u16,
         location: Option<String>,
         retry_after: Option<&'static str>,
-        links: Vec<&'static str>,
+        links: &'static [&'static str],
         body: Vec<u8>,
     }
 
@@ -911,7 +898,7 @@ mod tests {
             status: 200,
             location: None,
             retry_after: None,
-            links: Vec::new(),
+            links: &[],
             body: body.into(),
         }
     }
@@ -921,7 +908,7 @@ mod tests {
             status: 302,
             location: Some(location),
             retry_after: None,
-            links: Vec::new(),
+            links: &[],
             body: Vec::new(),
         }
     }
@@ -931,7 +918,7 @@ mod tests {
             status,
             location: None,
             retry_after: None,
-            links: Vec::new(),
+            links: &[],
             body: b"error page".to_vec(),
         }
     }
@@ -1073,7 +1060,7 @@ mod tests {
                 status: code,
                 location: None,
                 retry_after,
-                links: Vec::new(),
+                links: &[],
                 body: b"body".to_vec(),
             }
         });
@@ -1291,12 +1278,12 @@ mod tests {
                 _ => ok("x"),
             };
             response.links = match req.path.as_str() {
-                "/a" => vec![
+                "/a" => &[
                     "<https://x.example/1>; rel=\"next\"",
                     "<https://x.example/2>",
                 ],
-                "/b" => Vec::new(),
-                _ => vec!["<https://x.example/3>"],
+                "/b" => &[],
+                _ => &["<https://x.example/3>"],
             };
             response
         });
@@ -1308,19 +1295,15 @@ mod tests {
         for headers in [&[][..], &token] {
             let body = get(Redirects::Links, headers);
             assert_eq!(body.url(), server.url("/c"));
-            let links: Vec<_> = body.links().iter().map(|l| (&*l.url, &*l.value)).collect();
-            let (a, c) = (server.url("/a"), server.url("/c"));
-            assert_eq!(
-                links,
-                [
-                    (&*a, "<https://x.example/1>; rel=\"next\""),
-                    (&*a, "<https://x.example/2>"),
-                    (&*c, "<https://x.example/3>"),
-                ]
-            );
+            let links = "<https://x.example/1>; rel=\"next\"\n<https://x.example/2>\n\
+                         <https://x.example/3>";
+            assert_eq!(body.link(), Some(links));
             assert_eq!(read_limited(body, 100).unwrap(), b"x");
         }
-        assert!(get(Redirects::Any, &[]).links().is_empty());
+        assert_eq!(
+            get(Redirects::Any, &[]).link(),
+            Some("<https://x.example/3>")
+        );
     }
 
     #[test]
@@ -1356,7 +1339,13 @@ mod tests {
     fn a_body_names_the_url_that_answered() {
         let server = Server::start(|req, _| match req.path.as_str() {
             "/old?q=1" => redirect("/new?q=1".into()),
-            _ => ok("x"),
+            _ => Response {
+                links: &[
+                    "<https://a.org/1>; rel=\"next\"",
+                    "<https://a.org/2>; title=\"\u{e9}\"",
+                ],
+                ..ok("x")
+            },
         });
         let token = [("PRIVATE-TOKEN", "glpat-top-secret")];
         for headers in [&[][..], &token] {
@@ -1371,6 +1360,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(body.url(), server.url(answered));
+                let links = "<https://a.org/1>; rel=\"next\"\n<https://a.org/2>; title=\"\u{e9}\"";
+                assert_eq!(body.link(), Some(links));
             }
         }
     }

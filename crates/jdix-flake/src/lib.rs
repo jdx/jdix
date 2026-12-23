@@ -180,6 +180,39 @@ pub trait TrustPolicy {
     ) -> Result<bool> {
         Ok(false)
     }
+
+    /// Which modules of `requests` a build of `flake` may ask the public Go proxy
+    /// for. `None` or an error stops the build, and so does a list without one
+    /// that the build requires. Nothing has been sent for them yet, and the name
+    /// of a module that the list lacks never is.
+    ///
+    /// The default is all of them, if [Self::go_settings] keep none private and
+    /// [Self::go_modules] returns true. A host that asks nobody can return
+    /// [jdix_nix_build::GoSettings::approve] here instead.
+    fn go_proxy(
+        &self,
+        flake: &source::Flake,
+        requests: &[jdix_nix_build::GoProxyRequest],
+    ) -> Result<Option<jdix_nix_build::PublicGoProxy>> {
+        let modules = requests
+            .iter()
+            .flat_map(jdix_nix_build::GoProxyRequest::modules);
+        let checked = self.go_settings()?.check(modules);
+        checked.map_err(|refusal| Error::msg(refusal.to_string()))?;
+        let allowed = self.go_modules(flake, requests)?;
+        Ok(allowed.then(|| jdix_nix_build::PublicGoProxy::for_requests(requests)))
+    }
+
+    /// The Go settings that keep modules from the public proxy. A build checks
+    /// all modules against them before it asks [Self::go_modules], whose yes
+    /// does not overrule them. The default is what the environment and the
+    /// `go env -w` file of the user have, see
+    /// [jdix_nix_build::GoSettings::from_env]. A policy with approvals that do
+    /// overrule them returns [jdix_nix_build::GoSettings::default] here, and
+    /// checks the other modules in [Self::go_modules].
+    fn go_settings(&self) -> Result<jdix_nix_build::GoSettings> {
+        Ok(jdix_nix_build::GoSettings::from_env()?)
+    }
 }
 
 /// Applies no flake setting.

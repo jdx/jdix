@@ -248,7 +248,7 @@ impl Session {
         let tokens = parse_access_tokens(&self.settings.access_tokens);
         let send = move |request: &Request<'_>, headers: &[(&str, &str)]| match request.hosts {
             Some(hosts) => http.send_retrying_to(hosts, request.url, headers, request.body),
-            None if request.links.is_some() => {
+            None if request.link.is_some() => {
                 http.send_retrying_with_links(request.url, headers, request.body)
             }
             None => http.send_retrying(request.url, headers, request.body),
@@ -258,9 +258,8 @@ impl Session {
                 if let Some(slot) = request.final_url {
                     let _ = slot.set(body.url().to_owned());
                 }
-                if let Some(slot) = request.links {
-                    let links = body.links().iter();
-                    let _ = slot.set(links.map(|l| (l.url.clone(), l.value.clone())).collect());
+                if let (Some(slot), Some(link)) = (request.link, body.link()) {
+                    let _ = slot.set(link.to_owned());
                 }
                 body
             };
@@ -1345,19 +1344,19 @@ impl Session {
         &self,
         flake: &Flake,
         run: impl FnOnce(
-            &mut dyn FnMut(&[GoProxyRequest]) -> std::result::Result<bool, BuildError>,
+            &mut dyn FnMut(
+                &[GoProxyRequest],
+            ) -> std::result::Result<Option<PublicGoProxy>, BuildError>,
         ) -> std::result::Result<T, BuildError>,
     ) -> Result<T> {
         let mut refused = None;
-        let result = run(
-            &mut |requests| match self.trust.go_modules(flake, requests) {
-                Ok(allowed) => Ok(allowed),
-                Err(err) => {
-                    refused = Some(err);
-                    Ok(false)
-                }
-            },
-        );
+        let result = run(&mut |requests| {
+            let chosen = self.trust.go_proxy(flake, requests);
+            Ok(chosen.unwrap_or_else(|err| {
+                refused = Some(err);
+                None
+            }))
+        });
         match refused {
             Some(err) => Err(err),
             None => Ok(result?),
@@ -1495,7 +1494,7 @@ impl Session {
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
-            recorded.realize_trusted_asking(|request| send(request), ask)
+            recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;

@@ -607,7 +607,12 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         // What the command and PID 1 show, without counters and addresses.
-        let script = "env | sort; ls /proc/self/fd; ls /proc | grep '^[0-9]'; trap; cat; \
+        // The shell lists the processes itself: a program that did would be in
+        // the list, and so would the next one of a pipeline, but only if it had
+        // been started by then.
+        let script = "env | sort; ls /proc/self/fd; \
+                      for p in /proc/[0-9]*; do read -r name <$p/comm; echo $p $name; done; \
+                      trap; cat; \
                       for p in 1 self; do \
                       grep -Ev 'ctxt|^Vm|^Rss|^Cpus|^Mems' /proc/$p/status; \
                       tr '\\0' '\\n' </proc/$p/environ; echo; cat /proc/$p/limits; \
@@ -633,7 +638,9 @@ mod tests {
             )
         };
         let expected = run(plain);
-        assert!(expected.0.contains("input"));
+        // Nothing but Bubblewrap's PID 1 and the command, then the input.
+        let processes = "\n/proc/1 bwrap\n/proc/2 sh\ninput";
+        assert!(expected.0.contains(processes), "{}", expected.0);
         // Only Bubblewrap's own arguments differ, as `/proc/1/cmdline` shows.
         let options = format!("{LAUNCHER}\n{}\n", OPTIONS.join("\n"));
         let check = |command: Command, name: &str| {

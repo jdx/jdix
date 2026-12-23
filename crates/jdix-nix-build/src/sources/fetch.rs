@@ -131,17 +131,16 @@ pub struct Request<'a> {
     /// one repository path to another refuses them. A transport that leaves
     /// it empty has not been redirected.
     pub final_url: Option<&'a OnceLock<String>>,
+    /// Where a transport stores the `Link` headers of the response and of each
+    /// redirect before it, one per line, in the order they came. [FlakeLocker]
+    /// reads the immutable link of a movable archive there. The NixOS channels
+    /// send theirs with a redirect. If a transport leaves this empty, the lock
+    /// records the declared URL.
+    pub link: Option<&'a OnceLock<String>>,
     /// The only hosts that may get this request, if there is such a limit, as
     /// for a Go module, whose name can be private. A transport that follows
     /// redirects has to refuse any other host before it sends anything there.
     pub hosts: Option<&'a [&'a str]>,
-    /// Where a transport stores the `Link` headers of the answer and of each
-    /// redirect before it, in the order they came: the URL whose response had
-    /// the header, and its value. [FlakeLocker] reads the immutable link of a
-    /// movable archive from them. The NixOS channels send theirs with a
-    /// redirect. If a transport leaves this empty, the lock records the
-    /// declared URL.
-    pub links: Option<&'a OnceLock<Vec<(String, String)>>>,
 }
 
 impl FetchedSources {
@@ -661,9 +660,7 @@ fn authenticated_pins(
     lock_sha256: [u8; 32],
     set_aside: bool,
 ) -> Result<(Pins, BTreeMap<String, String>), BuildError> {
-    if lock.len() > 256 * 1024 {
-        return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-    }
+    super::check_lock_size(lock.len())?;
     if Sha256::digest(lock)[..] != lock_sha256 {
         return Err(BuildError::Invalid("flake lock digest mismatch".into()));
     }
@@ -882,8 +879,8 @@ fn download<R: Read>(
         headers: &[],
         body: None,
         final_url: None,
+        link: None,
         hosts: None,
-        links: None,
     })
     .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
     .map_err(|source| BuildError::fetch(url, source))?;
