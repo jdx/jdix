@@ -136,9 +136,9 @@ fn wide_int(n: usize) -> Value {
 type Unit = (Vec<u8>, Vec<u8>);
 
 /// The table's entry for a unit whose code starts at `at`.
-fn entry(path: &str, at: usize, (code, debug): &Unit) -> Value {
+fn entry(path: &str, at: usize, (code, debug): &Unit, oxcaml: bool) -> Value {
     let debug_at = if debug.is_empty() { 0 } else { at + code.len() };
-    Wide(vec![
+    let mut fields = vec![
         s("Karuta"),
         wide_int(at),
         wide_int(code.len()),
@@ -149,7 +149,11 @@ fn entry(path: &str, at: usize, (code, debug): &Unit) -> Value {
         Int(0),
         wide_int(debug_at),
         wide_int(debug.len()),
-    ])
+    ];
+    if oxcaml {
+        fields.splice(7..7, [Block(vec![Int(1)]), Int(0)]);
+    }
+    Wide(fields)
 }
 
 fn with_table(kind: u8, between: &[u8], table: &Value) -> Vec<u8> {
@@ -162,10 +166,24 @@ fn with_table(kind: u8, between: &[u8], table: &Value) -> Vec<u8> {
 
 /// A `.cmo` of one unit, or a `.cma`, whose table holds `path`.
 fn library(kind: u8, units: &[Unit], path: &str) -> Vec<u8> {
+    library_from(kind, units, path, false)
+}
+
+fn oxcaml_library(kind: u8, units: &[Unit], path: &str) -> Vec<u8> {
+    oxcaml(library_from(kind, units, path, true))
+}
+
+/// The file with the version of OxCaml.
+fn oxcaml(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes[9..12].copy_from_slice(b"561");
+    bytes
+}
+
+fn library_from(kind: u8, units: &[Unit], path: &str, oxcaml: bool) -> Vec<u8> {
     let mut between = Vec::new();
     let mut entries = Vec::new();
     for unit in units {
-        entries.push(entry(path, 16 + between.len(), unit));
+        entries.push(entry(path, 16 + between.len(), unit, oxcaml));
         between.extend(&unit.0);
         between.extend(&unit.1);
     }
@@ -281,6 +299,8 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
             ]
             .concat(),
         ),
+        ("oxcaml/a.cmo", oxcaml_library(b'O', &units[1..2], path)),
+        ("oxcaml/a.cma", oxcaml_library(b'A', &units, path)),
         ("oxcaml/a.cmx", oxcaml_code(&[value()], 16)),
         (
             "oxcaml/more.cmx",
@@ -441,6 +461,7 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
     short[7] -= 1;
     let three = [value(), value(), value()];
     let len = three[0].len();
+    let units = [(vec![0x54, 0, 0, 0], [value(), plain()].concat())];
     let mut other_version = oxcaml_interface(0, &[], &three);
     other_version[11] = b'2';
     for (name, bytes) in [
@@ -484,6 +505,22 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
         (
             "OxCaml code that ends in a value cut short",
             oxcaml_code(&[value(), value()[..16].to_vec()], 0),
+        ),
+        (
+            "OCaml unit in a file from OxCaml",
+            oxcaml(library(b'O', &units, &store.store_path)),
+        ),
+        (
+            "OCaml library in a file from OxCaml",
+            oxcaml(library(b'A', &units, &store.store_path)),
+        ),
+        (
+            "OxCaml unit in another version",
+            library_from(b'O', &units, &store.store_path, true),
+        ),
+        (
+            "OxCaml library in another version",
+            library_from(b'A', &units, &store.store_path, true),
         ),
         ("OxCaml code without a digest", oxcaml_code(&three, 0)),
         ("OxCaml code with a short digest", oxcaml_code(&three, 15)),
@@ -823,7 +860,7 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
 proptest! {
     #[test]
     fn fuzz_damaged_compiled_ocaml_files_never_panic_or_resize(
-        file in 0..16usize,
+        file in 0..18usize,
         damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
     ) {
         let (store, paths) = fixture();
