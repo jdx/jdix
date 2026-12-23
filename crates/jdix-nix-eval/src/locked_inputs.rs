@@ -25,6 +25,9 @@ mod wire;
 
 pub(crate) const MAX_NODES: usize = 512;
 
+/// The largest `flake.lock` that jdix evaluates, in bytes.
+pub const MAX_LOCK_BYTES: usize = 256 * 1024;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 

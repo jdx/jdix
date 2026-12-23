@@ -654,9 +654,7 @@ fn authenticated_pins(
     lock_sha256: [u8; 32],
     set_aside: bool,
 ) -> Result<(Pins, BTreeMap<String, String>), BuildError> {
-    if lock.len() > 256 * 1024 {
-        return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-    }
+    super::check_lock_size(lock.len())?;
     if Sha256::digest(lock)[..] != lock_sha256 {
         return Err(BuildError::Invalid("flake lock digest mismatch".into()));
     }

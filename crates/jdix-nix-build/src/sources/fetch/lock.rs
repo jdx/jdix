@@ -33,6 +33,8 @@ use std::rc::Rc;
 // Inputs nested deeper than this are rejected rather than followed.
 const MAX_INPUT_DEPTH: usize = 32;
 const MAX_FLAKE_NIX: usize = 1 << 20;
+// The lock of a dependency can be larger than the new one, which leaves out the
+// entries that nobody needs.
 const MAX_FLAKE_LOCK: usize = 4 << 20;
 // A single file input is never unpacked.
 const MAX_FILE: usize = 64 << 20;
@@ -361,7 +363,7 @@ impl FlakeLocker {
             }
         }
         let lock = new.serialize();
-        graph::check_size(&lock)?;
+        crate::sources::check_lock_size(lock.len())?;
         let empty = Graph::empty();
         let before = old.as_ref().unwrap_or(&empty);
         let write = match &old {
@@ -1272,7 +1274,7 @@ where
     fn parent(&mut self, flake: &[String]) -> Result<Value, BuildError> {
         // All of it goes into the new lock.
         self.parent_bytes += flake.iter().map(String::len).sum::<usize>();
-        graph::check_length(self.parent_bytes)?;
+        crate::sources::check_lock_size(self.parent_bytes)?;
         Ok(flake.iter().cloned().map(Value::String).collect())
     }
 

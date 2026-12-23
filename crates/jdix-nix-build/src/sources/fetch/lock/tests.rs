@@ -1223,17 +1223,36 @@ fn never_returns_a_lock_too_large_to_read_again() {
     let mut fake = Fake::default();
     let url = format!("https://example.com/{}.json", "x".repeat(4000));
     fake.bodies.insert(url.clone(), b"{}\n".to_vec());
-    let mut flake = format!("let u = \"{url}\"; in {{ inputs = {{\n");
-    for i in 0..600 {
-        flake += &format!("i{i} = {{ url = u; flake = false; }};\n");
-    }
-    flake += "}; outputs = _: { }; }\n";
-    let err = FlakeLocker::new(&flake, None)
-        .resolve(|request| fake.send(request))
-        .unwrap_err();
-    assert!(err.to_string().contains("exceeds 4 MiB"), "{err}");
-    // The source was downloaded once and reused for every input.
-    assert_eq!(fake.take_log(), [url]);
+    // Letters in the names of the inputs fill up the lock.
+    let limit = jdix_nix_eval::locked_inputs::MAX_LOCK_BYTES;
+    let lock = |fake: &mut Fake, letters: usize| {
+        let mut flake = format!("let u = \"{url}\"; in {{ inputs = {{\n");
+        for i in 0..31 {
+            let more = "a".repeat((letters + i) / 31);
+            flake += &format!("i{i}{more} = {{ url = u; flake = false; }};\n");
+        }
+        flake += "}; outputs = _: { }; }\n";
+        let outcome = FlakeLocker::new(&flake, None).resolve(|request| fake.send(request));
+        // The source was downloaded once and reused for every input.
+        assert_eq!(fake.take_log(), std::slice::from_ref(&url));
+        outcome.map(|outcome| outcome.lock().to_owned())
+    };
+    // A name is in the lock three times.
+    let (small, next) = (lock(&mut fake, 0).unwrap(), lock(&mut fake, 1).unwrap());
+    let step = next.len() - small.len();
+    let most = (limit - small.len()) / step;
+    let largest = lock(&mut fake, most).unwrap();
+    assert!(largest.len() > limit - step && largest.len() <= limit);
+    // Evaluation has the same limit.
+    use jdix_nix_eval::locked_inputs::{Error, resolve};
+    assert_ne!(resolve(&largest).err(), Some(Error::Limit));
+    assert_eq!(resolve(&" ".repeat(limit + 1)).err(), Some(Error::Limit));
+    let err = lock(&mut fake, most + 1).unwrap_err().to_string();
+    let bytes = format!("has {} bytes", largest.len() + step);
+    assert!(
+        err.contains(&bytes) && err.contains("256 KiB (262144 bytes)"),
+        "{err}"
+    );
 }
 
 #[test]

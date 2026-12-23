@@ -140,7 +140,7 @@ fn unique<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 pub(super) fn parse(text: &str) -> Result<Lock, Error> {
-    if text.len() > 256 * 1024 {
+    if text.len() > super::MAX_LOCK_BYTES {
         return Err(Error::Limit);
     }
     let Object(lock) =
