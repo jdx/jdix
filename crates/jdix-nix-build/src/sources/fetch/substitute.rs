@@ -1,6 +1,7 @@
 //! Fill the source cache with locked nixpkgs store paths from a binary cache.
+use super::{Budget, Work, check_room};
 use super::{FetchedSources, MAX_ENTRIES, MAX_NAR_BYTES, Received, SourceCache};
-use super::{authenticated_pins, cache, input_limits};
+use super::{authenticated_pins, cache};
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::Location;
 use jdix_store::source::ReadNarError;
@@ -51,7 +52,8 @@ impl FetchedSources {
         client: &Client,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<usize, BuildError> {
-        Ok(substitute(lock, lock_sha256, cache, client, false, fetch)?.0)
+        let budget = Budget::new(MAX_NAR_BYTES, MAX_ENTRIES);
+        Ok(substitute(lock, lock_sha256, cache, client, budget, false, fetch)?.0)
     }
 
     /// Like [Self::substitute_paths], but keep going past a path that cannot
@@ -59,9 +61,9 @@ impl FetchedSources {
     /// size or entry limit. Return the reason for each, by node label. A lock
     /// may also hold nodes that this crate does not support.
     ///
-    /// Everything else is still an error: a narinfo without a trusted
-    /// signature or for another tree, bytes that do not match the `narHash`,
-    /// a conflict with a `git` node, a malformed lock and a cache failure.
+    /// Everything else is still an error: a narinfo that is itself too large,
+    /// has no trusted signature or is for another tree, bytes that do not match
+    /// the `narHash`, a conflict with a `git` node, a malformed lock and a cache failure.
     /// Nothing unverified is stored.
     ///
     /// Call this before [Self::fetch_available], which then finds no source
@@ -73,7 +75,8 @@ impl FetchedSources {
         client: &Client,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<MissingPaths, BuildError> {
-        Ok(substitute(lock, lock_sha256, cache, client, true, fetch)?.1)
+        let budget = Budget::new(MAX_NAR_BYTES, MAX_ENTRIES);
+        Ok(substitute(lock, lock_sha256, cache, client, budget, true, fetch)?.1)
     }
 
     /// Replace the reason of each input that is [unavailable](Self::unavailable)
@@ -93,11 +96,12 @@ impl FetchedSources {
 
 // Store the missing paths. Return how many were stored and, with `set_aside`,
 // why each other label has none. Else such a path is an error.
-fn substitute<R: Read>(
+pub(super) fn substitute<R: Read>(
     lock: &str,
     lock_sha256: [u8; 32],
     cache: &dyn SourceCache,
     client: &Client,
+    mut budget: Budget,
     set_aside: bool,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<(usize, MissingPaths), BuildError> {
@@ -127,11 +131,12 @@ fn substitute<R: Read>(
         }
         missing.push((nar_hash, labels));
     }
-    let (mut nar_bytes, mut entries) = (MAX_NAR_BYTES, MAX_ENTRIES);
     let mut stored = 0;
     let mut unavailable = MissingPaths::default();
     // Bytes of the current path's responses.
     let received = Cell::new(0);
+    // And what they decompressed to.
+    let unpacked = Cell::new(0);
     let mut fetch = |key: &str| {
         fetch(key).map(|inner| Received {
             inner,
@@ -147,42 +152,58 @@ fn substitute<R: Read>(
             Ok(FixedHash::Nar(digest)) => digest,
             _ => return Err(invalid(&"unexpected narHash")),
         };
-        let limits = input_limits(nar_bytes, entries, labels.len());
+        let limits = budget.limits(labels.len());
         received.set(0);
-        let found = match client.open_source_nar(digest, limits.nar_bytes as u64, &mut fetch) {
-            Ok(Some(nar)) => limits.read_nar(nar, nar_hash).map_err(|err| match err {
-                // The archive has the wrong length or cannot be decompressed.
-                ReadNarError::Read(source) if source.kind() == io::ErrorKind::InvalidData => {
-                    invalid(&source)
-                }
-                ReadNarError::Read(source) => BuildError::Fetch {
-                    url: format!("source node {label:?}"),
-                    source,
-                },
-                ReadNarError::Invalid(err) if err.kind() == io::ErrorKind::FileTooLarge => {
-                    BuildError::SourceLimit(format!("substituted source node {label:?}: {err}"))
-                }
-                ReadNarError::Invalid(err) => invalid(&err),
-            }),
+        unpacked.set(0);
+        let opened = check_room(limits, label).and_then(|()| {
+            let max = limits.nar_bytes as u64;
+            Ok(client.open_source_nar(digest, max, &mut fetch)?)
+        });
+        let found = match opened {
+            Ok(Some(inner)) => limits
+                .read_nar(
+                    Received {
+                        inner,
+                        bytes: &unpacked,
+                    },
+                    nar_hash,
+                )
+                .map_err(|err| match err {
+                    // The archive has the wrong length or cannot be decompressed.
+                    ReadNarError::Read(source) if source.kind() == io::ErrorKind::InvalidData => {
+                        invalid(&source)
+                    }
+                    ReadNarError::Read(source) => BuildError::Fetch {
+                        url: format!("source node {label:?}"),
+                        source,
+                    },
+                    ReadNarError::Invalid(err) if err.kind() == io::ErrorKind::FileTooLarge => {
+                        BuildError::SourceLimit(format!("substituted source node {label:?}: {err}"))
+                    }
+                    ReadNarError::Invalid(err) => invalid(&err),
+                }),
             Ok(None) => Err(BuildError::Unsupported(format!(
                 "source node {label:?}: locked store path is not in the binary cache"
             ))),
-            Err(err) => Err(err.into()),
+            Err(err) => Err(err),
         };
         let archive = match found {
             Ok(archive) => archive,
             Err(err) if set_aside && cannot_be_had(&err) => {
                 // As for a download. The signed size of a tree over the
                 // limit is known before its transfer.
-                let spent = match &err {
-                    BuildError::SourceLimit(_) => received.get().max(limits.nar_bytes),
-                    _ => received.get(),
+                let mut work = match &err {
+                    BuildError::SourceLimit(_) => Work::all(limits),
+                    _ => Work::default(),
                 };
-                nar_bytes = nar_bytes.saturating_sub(spent);
-                let over_limit = matches!(
-                    err,
-                    BuildError::SourceLimit(_) | BuildError::Cache(jdix_store::Error::Limit)
-                );
+                work.bytes = work.bytes.max(received.get()).max(unpacked.get());
+                budget.waste(work);
+                // A path that was never requested has no response to blame.
+                let over_limit = received.get() > 0
+                    && matches!(
+                        err,
+                        BuildError::SourceLimit(_) | BuildError::Cache(jdix_store::Error::Limit)
+                    );
                 let reason = match err {
                     BuildError::Unsupported(reason) => reason,
                     BuildError::Cache(err) => format!("source node {label:?}: {err}"),
@@ -198,8 +219,7 @@ fn substitute<R: Read>(
             }
             Err(err) => return Err(err),
         };
-        nar_bytes -= archive.nar_size() * labels.len();
-        entries -= archive.entries() * labels.len();
+        budget.keep(&archive, archive.entries(), labels.len());
         cache.store(nar_hash, &archive.nar()?)?;
         stored += 1;
     }

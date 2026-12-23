@@ -34,6 +34,7 @@ fn max_files() -> usize {
     MAX_FILES
 }
 
+mod budget;
 mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod declarations;
@@ -44,6 +45,7 @@ mod lock;
 mod locked;
 mod notice;
 mod substitute;
+use budget::{Budget, Work, check_room};
 pub use cache::SourceCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
@@ -218,10 +220,14 @@ impl FetchedSources {
     ///
     /// Nothing unverified is accepted. A malformed lock, an archive that does
     /// not match its `narHash`, a malformed archive and a cache failure still
-    /// stop the whole set, whether or not evaluation would use the input. An
-    /// input over its limit spends that much of the aggregate budget, and any
-    /// other one spends the bytes received before it failed. This bounds the
-    /// bytes such inputs can transfer.
+    /// stop the whole set, whether or not evaluation would use the input.
+    ///
+    /// All inputs share a size and an entry limit, and one that fails counts
+    /// toward both. An input over a limit spends all that it was allowed, as
+    /// does an xz archive that uses something unsupported. Any other one spends
+    /// the bytes received before it failed, or what they unpacked to if that
+    /// is more. Once a shared limit is used up, no other input is requested.
+    /// Cached inputs are read before the first request.
     ///
     /// The `flake.nix` of an unavailable flake cannot be compared with the
     /// lock, so evaluation also refuses any input locked below it. Every input
@@ -326,8 +332,7 @@ impl FetchedSources {
                 .1
                 .push(label);
         }
-        let mut nar_bytes = accept.nar_bytes;
-        let mut entries = MAX_ENTRIES;
+        let mut budget = Budget::new(accept.nar_bytes, accept.entries);
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
         let mut labels = BTreeMap::new();
@@ -338,10 +343,13 @@ impl FetchedSources {
         // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
-            let absent = claims_metadata(&pin.location)
-                && cache::open(cache, key.1, key.2, false)?.is_none();
-            groups.push((key, pin, shared, absent));
+            let present = cache::open(cache, key.1, key.2, false)?.is_some();
+            let absent = claims_metadata(&pin.location) && !present;
+            groups.push((key, pin, shared, absent, present));
         }
+        // Cached inputs come first, so no download that fails can use up the
+        // limits they need. The order is otherwise unchanged.
+        groups.sort_by_key(|(.., present)| !present);
         // Bytes of the current group's responses.
         let received = Cell::new(0);
         // Whether a server answered any of the group's requests.
@@ -356,10 +364,10 @@ impl FetchedSources {
             })
         };
         let task = Task::counted("fetching flake inputs", groups.len() as u64);
-        for ((url, nar_hash, file), pin, shared, absent) in groups {
+        for ((url, nar_hash, file), pin, shared, absent, _) in groups {
             task.message(shared[0]);
             let copies = shared.len();
-            let limits = input_limits(nar_bytes, entries, copies);
+            let limits = budget.limits(copies);
             // A group present at the start that has since gone is downloaded.
             let cached = if absent {
                 None
@@ -371,8 +379,12 @@ impl FetchedSources {
             let hit = cached.is_some();
             received.set(0);
             answered.set(false);
+            // What a failure below cost beyond the bytes received.
+            let mut work = Work::default();
             let found = if let Some(cached) = cached {
                 cache::verify(cached, nar_hash, limits, shared[0], file)
+            } else if let Err(err) = check_room(limits, shared[0]) {
+                Err(err)
             } else {
                 match &pin.location {
                     // The lock can only pin the known contents.
@@ -380,7 +392,7 @@ impl FetchedSources {
                         .pin_file(b"", nar_hash)
                         .map(|pinned| (pinned, 1))
                         .map_err(|err| {
-                            BuildError::Invalid(format!("source node {:?}: {err}", shared[0]))
+                            archive_error(err.kind(), format!("source node {:?}: {err}", shared[0]))
                         }),
                     Location::Git {
                         url,
@@ -409,7 +421,7 @@ impl FetchedSources {
                             }
                         } else {
                             make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
-                            git::download(
+                            git::download_counted(
                                 &mut send,
                                 &git::Pin {
                                     url,
@@ -421,13 +433,16 @@ impl FetchedSources {
                                 nar_hash,
                                 limits,
                                 shared[0],
+                                &mut work,
                             )
                         }
                     }
                     _ => match url {
                         Some(url) => {
                             make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
-                            download(&mut send, &url, nar_hash, limits, shared[0], file)
+                            download(
+                                &mut send, &url, nar_hash, limits, shared[0], file, &mut work,
+                            )
                         }
                         None => Err(BuildError::Unsupported(format!(
                             "source node {:?}: verified source missing from cache",
@@ -449,11 +464,13 @@ impl FetchedSources {
                     if !accept.unavailable {
                         return Err(err);
                     }
-                    let mut spent = received.get();
+                    // Which limit an input is over is not known, so charge all
+                    // that it was allowed.
                     if matches!(err, BuildError::SourceLimit(_)) {
-                        spent = spent.max(transfer_nar(limits, file));
+                        work = Work::all(allowance(limits, file));
                     }
-                    nar_bytes = nar_bytes.saturating_sub(spent);
+                    work.bytes = work.bytes.max(received.get());
+                    budget.waste(work);
                     // An unsupported Git feature is not a bad response.
                     let bad = match &err {
                         BuildError::SourceLimit(_) => true,
@@ -487,8 +504,7 @@ impl FetchedSources {
             if !archive.is_resident() {
                 files -= 1;
             }
-            nar_bytes -= archive.nar_size() * copies;
-            entries -= count * copies;
+            budget.keep(&archive, count, copies);
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
             }
@@ -674,6 +690,8 @@ struct Accept {
     unavailable: bool,
     /// The NAR bytes of all inputs together.
     nar_bytes: usize,
+    /// The entries of all inputs together.
+    entries: usize,
 }
 
 impl Accept {
@@ -681,16 +699,19 @@ impl Accept {
         git: false,
         unavailable: false,
         nar_bytes: MAX_NAR_BYTES,
+        entries: MAX_ENTRIES,
     };
     const GIT: Self = Self {
         git: true,
         unavailable: false,
         nar_bytes: MAX_NAR_BYTES,
+        entries: MAX_ENTRIES,
     };
     const AVAILABLE: Self = Self {
         git: true,
         unavailable: true,
         nar_bytes: MAX_NAR_BYTES,
+        entries: MAX_ENTRIES,
     };
 }
 
@@ -714,17 +735,6 @@ fn archive_error(kind: io::ErrorKind, message: String) -> BuildError {
         io::ErrorKind::Unsupported => BuildError::Unsupported(message),
         io::ErrorKind::FileTooLarge => BuildError::SourceLimit(message),
         _ => BuildError::Invalid(message),
-    }
-}
-
-// Cap each input to the store's per-archive bounds (LargeSource::MAX_NAR,
-// 400,000 entries) while dividing the remaining aggregate budget across labels
-// sharing the same download.
-fn input_limits(nar_bytes: usize, entries: usize, copies: usize) -> TarballLimits {
-    let per_archive = TarballLimits::default();
-    TarballLimits {
-        nar_bytes: (nar_bytes / copies).min(per_archive.nar_bytes),
-        entries: (entries / copies).min(per_archive.entries),
     }
 }
 
@@ -835,12 +845,15 @@ fn reopen(
     None
 }
 
-// The NAR bytes one transfer may use. A plain file stays below 64 MiB.
-fn transfer_nar(limits: TarballLimits, file: bool) -> usize {
+// What one input may use. A plain file is one entry and stays below 64 MiB.
+fn allowance(limits: TarballLimits, file: bool) -> TarballLimits {
     if file {
-        limits.nar_bytes.min(64 << 20)
+        TarballLimits {
+            nar_bytes: limits.nar_bytes.min(64 << 20),
+            entries: 1,
+        }
     } else {
-        limits.nar_bytes
+        limits
     }
 }
 
@@ -851,11 +864,12 @@ fn download<R: Read>(
     limits: TarballLimits,
     label: &str,
     file: bool,
+    work: &mut Work,
 ) -> Result<(PinnedArchive, usize), BuildError> {
     // One transfer serves every label sharing the pin. A compressed
     // archive can exceed its NAR through headers, padding and
     // incompressible content, so allow a quarter more plus 1 MiB.
-    let nar_bytes = transfer_nar(limits, file);
+    let nar_bytes = allowance(limits, file).nar_bytes;
     let max_transfer = if file {
         nar_bytes
     } else {
@@ -885,8 +899,14 @@ fn download<R: Read>(
             .map_err(|err| archive_error(err.kind(), format!("source node {label:?}: {err}")))?;
         return Ok((pinned, 1));
     }
-    let unpacked = nar_from_tarball(&archive, nar_hash, limits)
-        .map_err(|err| archive_error(err.kind(), format!("source node {label:?}: {err}")))?;
+    let unpacked = nar_from_tarball(&archive, nar_hash, limits).map_err(|err| {
+        // An xz file can use something unsupported after any amount of data.
+        // Other formats are refused before they are decoded.
+        if archive.starts_with(b"\xfd7zXZ\0") {
+            *work = Work::all(limits);
+        }
+        archive_error(err.kind(), format!("source node {label:?}: {err}"))
+    })?;
     let entries = unpacked.archive.entries();
     Ok((unpacked.archive, entries))
 }

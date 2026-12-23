@@ -1121,14 +1121,20 @@ fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
     // First input from the full aggregate budget is still clamped to the
     // per-archive cap (so git pack parsing and tree serialization cannot
     // exceed 400,000 entries for a single input).
-    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 1), per_archive);
+    assert_eq!(
+        Budget::new(MAX_NAR_BYTES, MAX_ENTRIES).limits(1),
+        per_archive
+    );
     // Two labels sharing a pin still fit under the per-archive cap when the
     // aggregate budget has room.
-    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 2), per_archive);
+    assert_eq!(
+        Budget::new(MAX_NAR_BYTES, MAX_ENTRIES).limits(2),
+        per_archive
+    );
     // Enough shared copies divide the aggregate budget below the per-archive
     // cap.
     assert_eq!(
-        input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 6).entries,
+        Budget::new(MAX_NAR_BYTES, MAX_ENTRIES).limits(6).entries,
         MAX_ENTRIES / 6
     );
 
@@ -1136,14 +1142,14 @@ fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
     let remaining_nar = 200 << 20;
     let remaining_entries = 250_000;
     assert_eq!(
-        input_limits(remaining_nar, remaining_entries, 1),
+        Budget::new(remaining_nar, remaining_entries).limits(1),
         TarballLimits {
             nar_bytes: remaining_nar,
             entries: remaining_entries,
         }
     );
     assert_eq!(
-        input_limits(remaining_nar, remaining_entries, 2),
+        Budget::new(remaining_nar, remaining_entries).limits(2),
         TarballLimits {
             nar_bytes: remaining_nar / 2,
             entries: remaining_entries / 2,

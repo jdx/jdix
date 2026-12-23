@@ -2,6 +2,7 @@
 use super::{FetchedSources, MemoryCache, REV, Request, digest, flake_tarball, github, sri};
 use crate::BuildError;
 use crate::sources::fetch::{Accept, MAX_NAR_BYTES, SourceCache};
+use base64::prelude::*;
 use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -471,6 +472,116 @@ fn failed_transfers_spend_the_aggregate_budget() {
             assert_eq!(!found.contains_key("lib"), fits, "{sent}: {found:?}");
         }
     }
+}
+
+// "gone" is a tarball that is fetched first, then come other kinds
+// of input, and last "lib" from GitHub.
+fn many_hosts() -> String {
+    let hash = flake_hash(GONE_FLAKE);
+    let node = |kind: &str, url: &str| {
+        json!({
+            "flake": false,
+            "locked": {"type": kind, "url": url, "narHash": hash},
+            "original": {"type": kind, "url": url},
+        })
+    };
+    let mut lock: Value =
+        serde_json::from_str(&lock_with(node("tarball", "https://a.example/gone.tar"))).unwrap();
+    for (label, node) in [
+        ("tarball", node("tarball", "https://b.example/other.tar")),
+        ("file", node("file", "https://d.example/data.json")),
+        ("forge", gone_node()),
+    ] {
+        lock["nodes"]["root"]["inputs"][label] = json!(label);
+        lock["nodes"][label] = node;
+    }
+    lock.to_string()
+}
+
+#[test]
+fn a_used_up_limit_ends_all_requests_but_not_the_use_of_cached_inputs() {
+    let lib = nar_from_files([("flake.nix", LIB_FLAKE, false)]).unwrap();
+    let mut crowded = tar::Builder::new(Vec::new());
+    for index in 0..20 {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(0);
+        crowded
+            .append_data(&mut header, format!("top/{index}"), io::empty())
+            .unwrap();
+    }
+    let crowded = crowded.into_inner().unwrap();
+    let lock = many_hosts();
+    // The sizes leave room for "lib", and "gone" takes more than the rest.
+    let bytes = Accept {
+        nar_bytes: lib.len() + 1000,
+        ..Accept::AVAILABLE
+    };
+    let entries = Accept {
+        entries: 10,
+        ..Accept::AVAILABLE
+    };
+    let endless: fn(&[u8]) -> Box<dyn Read> = |_| Box::new(io::repeat(0));
+    let whole: fn(&[u8]) -> Box<dyn Read> = |body| Box::new(io::Cursor::new(body.to_vec()));
+    for (accept, body, reason) in [(bytes, endless, "budget"), (entries, whole, "limit")] {
+        for cached in [true, false] {
+            let cache = MemoryCache::default();
+            if cached {
+                cache.store(&nar_hash(&lib), &lib).unwrap();
+            }
+            let requests = std::cell::RefCell::new(Vec::new());
+            let send = |request: &Request<'_>| -> Response {
+                requests.borrow_mut().push(request.url.to_owned());
+                Ok(body(&crowded))
+            };
+            let inputs =
+                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, send).unwrap();
+            assert_eq!(*requests.borrow(), ["https://a.example/gone.tar"]);
+            let found = inputs.unavailable();
+            assert!(found["gone"].contains(reason), "{found:?}");
+            for label in ["tarball", "file", "forge"] {
+                assert!(found[label].contains("used up"), "{found:?}");
+            }
+            assert_eq!(found.contains_key("lib"), !cached, "{found:?}");
+            // Only the first input had a response that can be blamed.
+            assert_eq!(inputs.warnings().into_keys().collect::<Vec<_>>(), ["gone"]);
+        }
+    }
+}
+
+#[test]
+fn an_archive_that_fails_after_decoding_spends_what_it_may_use() {
+    // An xz file of two streams. The first one decodes to a tar header and a
+    // MiB of zeros. The second one has a check type that does not exist.
+    let body = BASE64_STANDARD
+        .decode(
+            "/Td6WFoAAATm1rRGAgAhARwAAAAQz1jM8AH/AQZdADobymMoKByst4WOqhOPU8wvJCCs66/z\
+         5su6OS9R0rJqHJMO78cGDUjYriPJfMxiGXWJk1HXMISG600fp6ouJymwW2hc5zXnYwXb0yJU\
+         6zF5WfBSZhlDQrsGSpx1jeivVotwoQJ6FjMYMNJbX92VU1e6bKQzzhQginXoHav8+SOkJSbs\
+         tHPUFcvCyzS7ajKxfnFGcQgjAW0TVzRPHp++rnwxGp+3jTFucJ6nI1/sKMuF0ZWYin4qkfIn\
+         dfcZwAaYTZj92K/VkA/EJVP49ZE2MQWlsO5vwXBNRwzRkRGqrWAdus6xJxhcWYbpZlJYvul2\
+         rFnk5VsFCPnH2q38+1IrdM0dLYObFgAAAACuDJi5YJcsygABogKAhEAAOn1dFrHEZ/sCAAAA\
+         AARZWv03elhaAAAPbg9m0QAAAAAAAAAAAAAAAA==",
+        )
+        .unwrap();
+    assert!(body.len() < 1000);
+
+    let lock = many_hosts();
+    let accept = Accept {
+        nar_bytes: 2 << 20,
+        ..Accept::AVAILABLE
+    };
+    let send = |request: &Request<'_>| -> Response {
+        assert_eq!(request.url, "https://a.example/gone.tar");
+        Ok(Box::new(io::Cursor::new(body.clone())))
+    };
+    let cache = MemoryCache::default();
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, send).unwrap();
+    let found = inputs.unavailable();
+    assert_eq!(found.len(), 5);
+    assert!(!found["gone"].contains("limit"), "{found:?}");
+    assert!(found["lib"].contains("used up"), "{found:?}");
 }
 
 #[test]

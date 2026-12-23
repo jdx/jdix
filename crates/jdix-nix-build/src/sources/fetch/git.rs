@@ -2,7 +2,7 @@
 //! (gitprotocol-http and gitprotocol-v2), through the caller's transport.
 //! No `git` binary, SSH or local repository is involved.
 
-use super::Request;
+use super::{Request, budget::Work};
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
@@ -98,6 +98,37 @@ pub(super) fn download<R: Read>(
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, usize), BuildError> {
+    download_counted(send, pin, nar_hash, limits, label, &mut Work::default())
+}
+
+/// Like [download], and also count in `work` what the packs unpacked to, up to
+/// `limits`. That matters when the repository is refused afterwards.
+pub(super) fn download_counted<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    pin: &Pin<'_>,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+    work: &mut Work,
+) -> Result<(PinnedArchive, usize), BuildError> {
+    let mut budget = FetchBudget::new(limits, pin.submodules);
+    let whole = budget.pack;
+    let result = download_within(send, pin, nar_hash, limits, &mut budget, label);
+    *work = Work {
+        bytes: (whole.inflated - budget.pack.inflated).min(limits.nar_bytes),
+        entries: (whole.objects - budget.pack.objects).min(limits.entries),
+    };
+    result
+}
+
+fn download_within<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    pin: &Pin<'_>,
+    nar_hash: &str,
+    limits: TarballLimits,
+    budget: &mut FetchBudget,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
     let fail = |e| remote_failure(label, pin.url, e);
     let rev = tree::hex_id(pin.rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("source node {label:?}: invalid git rev")))?;
@@ -105,7 +136,6 @@ pub(super) fn download<R: Read>(
 
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
-    let mut budget = FetchBudget::new(limits, pin.submodules);
     budget.charge_transfer(remote.advertised);
     let tree_fetch = Fetch {
         deepen: remote.caps.shallow,
@@ -123,7 +153,7 @@ pub(super) fn download<R: Read>(
     let (archive, entries, _) = if pin.submodules {
         let commit = locked_commit(&objects, rev, pin.last_modified, label)?;
         let (nar, entries) =
-            expand_submodules(send, &objects, &commit, pin.url, limits, &mut budget, label)?;
+            expand_submodules(send, &objects, &commit, pin.url, limits, budget, label)?;
         let (archive, entries) = pin_nar(nar, entries, Some(nar_hash), limits, label)?;
         (archive, entries, commit.time)
     } else {

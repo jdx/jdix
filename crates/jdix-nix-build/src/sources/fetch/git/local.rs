@@ -5,7 +5,7 @@
 
 use super::pack::{Kind, Objects, Oid, object_id};
 use super::tree::{self, Node};
-use super::{MAX_HISTORY_OBJECTS, failure, invalid, too_large, unsupported};
+use super::{MAX_HISTORY_OBJECTS, failure, invalid, too_large};
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
@@ -264,7 +264,7 @@ fn count_history(
         for parent in commit.parents {
             if seen.insert(parent) {
                 if seen.len() > MAX_HISTORY_OBJECTS {
-                    return Err(fail(unsupported("git history exceeds the commit limit")));
+                    return Err(fail(too_large("git history exceeds the commit limit")));
                 }
                 queue.push(parent);
             }

@@ -309,6 +309,17 @@ fn serve(remote: &Remote, key: &str) -> io::Result<Box<dyn io::Read>> {
     Ok(Box::new(io::Cursor::new(bytes)))
 }
 
+/// A cache whose signed size for `nar` is far over the limit.
+fn oversized(nar: &[u8], seed: [u8; 32]) -> Remote {
+    let mut remote = Remote::sized(nar, nar, seed, 2 << 30);
+    remote.info = remote
+        .info
+        .replace(&format!("FileSize: {}", 2u32 << 30), "FileSize: 9")
+        .replace("Compression: none", "Compression: xz")
+        .replace(".nar\n", ".nar.xz\n");
+    remote
+}
+
 /// Fails after the first bytes of a response.
 struct Cut(bool);
 
@@ -327,13 +338,7 @@ fn a_store_path_that_cannot_be_had_leaves_the_others() {
     let (nar, gone) = (tree(), expected_nar());
     let remote = Remote::new(&nar, &nar, KEY);
     let lost = Remote::new(&gone, &gone, KEY);
-    // The signed size is far over the limit.
-    let mut huge = Remote::sized(&gone, &gone, KEY, 2 << 30);
-    huge.info = huge
-        .info
-        .replace(&format!("FileSize: {}", 2u32 << 30), "FileSize: 9")
-        .replace("Compression: none", "Compression: xz")
-        .replace(".nar\n", ".nar.xz\n");
+    let huge = oversized(&gone, KEY);
     let mut lock = lock(&nar);
 
     lock["nodes"]["gone"] = self::lock(&gone)["nodes"]["src"].take();
@@ -441,6 +446,89 @@ fn a_wrong_store_path_is_never_only_missing() {
         let err = result.err().unwrap().to_string();
         assert!(err.contains(expected), "{expected}: {err}");
         assert!(cache.0.borrow().is_empty());
+    }
+}
+
+#[test]
+fn an_oversized_narinfo_stops_and_an_oversized_tree_does_not() {
+    let nar = tree();
+    let lock = lock(&nar).to_string();
+    let large = oversized(&nar, KEY);
+    let cache = MemoryCache::default();
+    let (reasons, sources) = available(&lock, &cache, |key| serve(&large, key)).unwrap();
+    assert!(reasons["src"].contains("limit"), "{reasons:?}");
+    assert!(sources.warnings().contains_key("src"));
+
+    // Whether its signature is good or not.
+    for seed in [KEY, [8; 32]] {
+        for mut remote in [Remote::new(&nar, &nar, seed), oversized(&nar, seed)] {
+            remote.info += &"Padding: x\n".repeat(6000);
+            let cache = MemoryCache::default();
+            let err = available(&lock, &cache, |key| serve(&remote, key));
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("narinfo exceeds the size limit"), "{err}");
+            assert!(remote.substitute(&lock, &cache).is_err());
+            assert!(cache.0.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn failed_store_paths_spend_the_limits_that_all_share() {
+    use crate::sources::fetch::{Budget, MAX_ENTRIES, substitute::substitute};
+    // Paths are requested in the order of their hashes.
+    let mut trees: Vec<Vec<u8>> = (0..2u8)
+        .map(|seed| nar_from_files([("zeros", vec![seed; 1 << 20].as_slice(), false)]).unwrap())
+        .collect();
+    trees.sort_by_key(|nar| nar_hash(nar));
+    let first = Remote::new(&trees[0], &trees[0], KEY);
+    let mut lock = lock(&trees[0]);
+    lock["nodes"]["next"] = self::lock(&trees[1])["nodes"]["src"].take();
+    lock["nodes"]["root"]["inputs"] = json!({"nixpkgs":"src","next":"next"});
+    let lock = lock.to_string();
+    let next = format!(
+        "{}.narinfo",
+        &store_path(&trees[1])["/nix/store/".len()..][..32]
+    );
+
+    // The connection breaks at the end of a small archive that unpacks to 1 MiB.
+    let packed = zstd::encode_all(trees[0].as_slice(), 3).unwrap();
+    assert!(packed.len() < 10_000);
+    let mut broken = Remote::new(&trees[0], &packed, KEY);
+    broken.info = broken
+        .info
+        .replace("Compression: none", "Compression: zstd")
+        .replace(".nar\n", ".nar.zst\n");
+    let size = trees[0].len();
+    for (remote, cut, nar_bytes, entries, requested) in [
+        (&broken, true, 4 * size, MAX_ENTRIES, true),
+        (&broken, true, size, MAX_ENTRIES, false),
+        // Each tree has two entries.
+        (&first, false, 4 * size, 1, false),
+    ] {
+        let asked = std::cell::Cell::new(false);
+        let cache = MemoryCache::default();
+        let fetch = |key: &str| -> io::Result<Box<dyn io::Read>> {
+            if key == next {
+                asked.set(true);
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if cut && key.starts_with("nar/") {
+                let start = io::Cursor::new(remote.file.clone());
+                return Ok(Box::new(io::Read::chain(start, Cut(true))));
+            }
+            serve(remote, key)
+        };
+        let budget = Budget::new(nar_bytes, entries);
+        let (stored, missing) =
+            substitute(&lock, digest(&lock), &cache, &client(), budget, true, fetch).unwrap();
+        assert_eq!(stored, 0);
+        assert_eq!(asked.get(), requested, "{missing:?}");
+        assert_eq!(missing.reasons.len(), 2, "{missing:?}");
+        assert_eq!(missing.reasons["next"].contains("used up"), !requested);
+        // Nothing was received that a warning could blame.
+        assert!(!missing.over_limit.contains("next"));
     }
 }
 
