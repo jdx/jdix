@@ -413,6 +413,17 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
   holding the same derivation. Upstream printed `multi`, not `multi-dev`, and so does jdix.
 - stderr: the progress lines above. `--dry-run` prints only the `will be built` and
   `will be fetched` blocks.
+- Several installables evaluate concurrently, one evaluator each. Another evaluation
+  starts only while the available memory covers 2 GiB for itself and for each one that
+  is running or whose result still waits for its turn, and at most one runs per CPU.
+  Warnings, trust questions, errors and results come in the order of the installables,
+  as if they ran one by one. Each installable is built before the next one starts to
+  build, and no evaluation runs during a build. After a failure without `--keep-going`,
+  jdix waits for the evaluations already running before it exits. It may by then have
+  fetched the sources of later installables. A flake that changes while the command runs
+  may be used as it was at the start. A source that fails verification early is reported
+  on its turn, not fetched again. If an evaluation fails while one of the flake's inputs
+  could not be had, jdix opens the flake and evaluates it again on its turn.
 - Exit: 0, or 1 on any failure.
 
 Mapping, all inside `jdix-flake` (jdix only formats the result):
