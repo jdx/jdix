@@ -27,6 +27,7 @@ mod settings_cli;
 mod shell;
 mod shim;
 mod sponsors;
+mod strict;
 mod system;
 mod trust;
 mod update_check;

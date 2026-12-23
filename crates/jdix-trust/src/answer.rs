@@ -414,6 +414,38 @@ impl TrustStore {
         })
     }
 
+    /// Trust exact contents with the lock held.
+    pub(super) fn trust_contents_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        new: &Contents,
+        via: &str,
+    ) -> Result<bool> {
+        check_via(via)?;
+        self.record_yes_in(locked, name, root, |project, granted| {
+            project.trust_contents(new, granted, via)
+        })
+    }
+
+    /// Whether a refusal file, if there is one, is a [Answer::Revoked] that this
+    /// version understands.
+    pub(super) fn clear_no_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+    ) -> Result<bool> {
+        let Some(refusals) = locked.refusals(self, false)? else {
+            return Ok(true);
+        };
+        let no = sys::read_in(&refusals, name, MAX_REFUSAL)?;
+        Ok(no.is_none_or(|no| {
+            parse_refusal(root, &no).is_some_and(|no| no.answer == Answer::Revoked)
+        }))
+    }
+
     fn record_yes_in(
         &self,
         locked: &sys::Locked,

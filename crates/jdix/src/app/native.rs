@@ -483,6 +483,9 @@ pub struct Trust {
     /// Remove every grant for the project, let none count from now on, and never ask about it
     #[usage(long, effect = "destructive")]
     pub ignore: bool,
+    /// With strict-trust, trust the current code of this attribute (default: the default dev shell)
+    #[usage(long, value_name = "ATTR")]
+    pub attribute: Option<String>,
     /// The project (default: the one here), or a local flake reference, such as `path:<dir>`
     #[usage(arg)]
     pub path: Option<PathBuf>,

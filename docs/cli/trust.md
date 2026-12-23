@@ -19,4 +19,5 @@ Trust a project, take trust back, ignore it, or show its answer and grants
 - **`--ignore`** — Remove every grant for the project, let none count from now on, and never ask about it
 
   **Effect:** destructive — may delete or irreversibly overwrite
+- **`--attribute <ATTR>`** — With strict-trust, trust the current code of this attribute (default: the default dev shell)
 - **`-h --help`** — Print help

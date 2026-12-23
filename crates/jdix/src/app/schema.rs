@@ -182,6 +182,7 @@ mod tests {
             "gc-interval-hours",
             "min-free",
             "max-free",
+            "strict-trust",
         ] {
             assert!(props.contains_key(key), "missing property '{key}'");
         }

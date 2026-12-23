@@ -50,6 +50,9 @@ warn-dirty = true
 # gc-interval-hours = 24
 # min-free = 0
 # max-free = 0
+
+# Global-only, off by default: trust exact contents instead of projects
+# strict-trust = true
 ```
 
 ### Settings reference
@@ -106,6 +109,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys (`name:base64`), replacing lower-precedence keys |
 | `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys appended after `trusted-public-keys` |
 | `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store |
+| `JDIX_STRICT_TRUST` | Set to `1` or `true` to turn on [strict trust](/architecture/security#strict-trust). It can't turn off `strict-trust` in `config.toml` |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |
 | `GOPRIVATE`, `GONOPROXY`, `GOPROXY`, `GOENV` | Your Go settings. They can keep Go modules from the public proxy, see [Go modules](../architecture/security.md#go-modules) |
@@ -129,6 +133,7 @@ jdix trust --show go-proxy         # list the Go modules a build may ask the pub
 jdix trust --allow go-proxy        # review those and pin the SHA-256 of their go.sum
 jdix trust --allow 'go-proxy:module=github.com/acme/*'  # allow Go modules by path, in any version (or one: path@version)
 jdix trust --allow env:PYTHONPATH  # allow a specific code-bearing env var on data-only paths
+jdix trust --attribute hello        # with strict-trust: trust the current code of one attribute
 jdix trust --revoke hook           # revoke one grant
 jdix trust --untrust               # take trust back, with all grants for the project
 jdix trust --ignore                # the same, and never ask about the project again

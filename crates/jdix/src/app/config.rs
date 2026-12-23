@@ -56,6 +56,9 @@ pub struct Config {
     /// Target free bytes for a `min-free` collection (`0` frees up to
     /// `min-free`). Mirrors `nix.conf` `max-free`.
     pub max_free: u64,
+    /// Run nothing of a project outside of the sandbox without a yes to its
+    /// exact contents.
+    pub strict_trust: bool,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -85,6 +88,7 @@ impl Default for Config {
             gc_interval_hours: 24,
             min_free: 0,
             max_free: 0,
+            strict_trust: false,
             ignored: BTreeSet::new(),
         }
     }
@@ -158,6 +162,7 @@ impl Config {
         if let Some(text) = std::env::var_os("NIX_CONFIG") {
             config.read_text(&text.to_string_lossy(), Path::new("NIX_CONFIG"), 0)?;
         }
+        config.strict_trust = super::settings::load_strict_trust();
         let gc = super::settings::load_global_gc_overrides();
         if let Some(v) = gc.auto_gc {
             config.auto_gc = v;

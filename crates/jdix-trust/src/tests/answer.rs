@@ -1762,6 +1762,8 @@ fn a_change_that_fails_leaves_nothing_looser() {
         Change::Revoke(Revoke::Grant(env("A"))),
         Change::Untrust,
         Change::Ignore,
+        Change::Contents(contents(B)),
+        Change::AllowContents(contents(B)),
     ] {
         let via = match new {
             Change::Allow(_) => "jdix trust",
@@ -1894,4 +1896,55 @@ fn a_new_no_stays_when_its_sync_fails() {
     };
     with_faults(fails, || f.store.set_answer(&f.root, Revoked, VIA)).unwrap_err();
     assert_eq!(f.answer(), Some(Revoked));
+}
+
+fn contents(sha256: &str) -> crate::Contents {
+    crate::Contents::new(".", ATTR, sha256).unwrap()
+}
+
+/// A question can't end a no that the user recorded while it was open.
+#[test]
+fn contents_that_were_asked_about_end_no_decline() {
+    let f = fixture();
+    let run = |new: Change| f.store.change(&f.root, None, new, VIA).unwrap();
+    let trusted = |sha256| {
+        f.store
+            .contents_trusted(&f.root, ".", ATTR, sha256)
+            .unwrap()
+    };
+    f.set(Declined);
+    let declined = Outcome::Declined(f.root.clone());
+    assert_eq!(run(Change::AllowContents(contents(A))), declined);
+    assert_eq!(f.answer(), Some(Declined));
+    assert!(!trusted(A));
+    // The command does.
+    run(Change::Contents(contents(A)));
+    assert!(trusted(A) && !trusted(B));
+    f.set(Revoked);
+    assert!(!trusted(A));
+    run(Change::AllowContents(contents(B)));
+    assert!(trusted(B) && !trusted(A));
+    assert_eq!(f.answer(), Some(ContentsOnly));
+
+    // One of the repository around it stops both.
+    let around = f.root.parent().unwrap().to_owned();
+    f.store.set_answer(&around, Declined, VIA).unwrap();
+    for new in [
+        Change::Contents(contents(A)),
+        Change::AllowContents(contents(A)),
+    ] {
+        let out = f.store.change(&f.root, Some(&around), new, VIA).unwrap();
+        assert_eq!(out, Outcome::Declined(around.clone()));
+    }
+
+    // Nor one that isn't understood.
+    f.set(Revoked);
+    let refusal = f
+        .store
+        .dir()
+        .join("v1/refusals")
+        .join(f.file().file_name().unwrap());
+    fs::write(&refusal, "{}").unwrap();
+    assert_eq!(run(Change::AllowContents(contents(A))), Outcome::Unclear);
+    assert!(!trusted(A));
 }

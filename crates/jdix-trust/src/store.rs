@@ -1150,6 +1150,24 @@ pub(super) mod sys {
         if checks != Checks::All {
             return Ok(());
         }
+        check_owner(file, path)
+    }
+
+    /// Whether the user owns a file or directory that may be anywhere.
+    pub(crate) fn own(path: &Path) -> Result<()> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| Error::io(path, e))?;
+        let meta = file.metadata().map_err(|e| Error::io(path, e))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::insecure(path, "is a reparse point"));
+        }
+        check_owner(&file, path)
+    }
+
+    fn check_owner(file: &File, path: &Path) -> Result<()> {
         let sd = GetSecurityInfo(
             file,
             SeObjectType::SE_FILE_OBJECT,

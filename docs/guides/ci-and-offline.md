@@ -33,6 +33,8 @@ In non-interactive shells and CI, `jdix` never prompts and always fails closed i
 
 A project with Go dependencies needs a `go-proxy` grant, because `proxy.golang.org` and, for large modules, `storage.googleapis.com` learn the names of its modules. The error prints the command for the current `go.sum`, for example `jdix trust --allow go-proxy=sha256:<digest> .`, and the digest changes with that file. To keep one command in CI, allow the module paths instead: `jdix trust --allow 'go-proxy:module=github.com/acme/*'`. A remote flake cannot get this grant: clone it and build the clone. If the job sets `GOPRIVATE`, `GONOPROXY` or `GOPROXY`, the build also stops for a module without a grant that these keep from the public proxy ([details](../architecture/security.md#go-modules)).
 
+With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers only the current code, so a job needs a new one after each change to its dev shell. For CI, leave it off, unless that is what you want.
+
 `jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. No variable ever approves a trust question. In CI and for agents, progress is printed as plain lines instead of spinners.
 
 ### Linux containers & Bubblewrap

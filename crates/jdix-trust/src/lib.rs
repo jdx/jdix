@@ -22,6 +22,8 @@
 //!   answer to whether the project is trusted (see below).
 //! - [TrustStore::change] is for a command that depends on what is recorded: it
 //!   looks and writes in one step.
+//! - [check_owner] tells whether a project's files are the user's own, which
+//!   they must be before a yes that nobody gave in so many words.
 //! - [ProjectGrants] matches requests against a project's grants.
 //! - [AllowRequest] and [Revoke] parse the `trust --allow` and `--revoke`
 //!   arguments.
@@ -116,6 +118,7 @@ mod change;
 mod file;
 mod grant;
 mod json;
+mod owner;
 mod spec;
 mod store;
 #[cfg(test)]
@@ -123,8 +126,9 @@ mod tests;
 
 pub use answer::{Answer, Answered};
 pub use change::{Change, Changed, Outcome};
-pub use file::{Entry, ProjectGrants};
+pub use file::{Contents, Entry, ProjectGrants};
 pub use grant::{Grant, NixConfig, grants_digest};
+pub use owner::{NotOwned, check_owner};
 pub use spec::{AllowRequest, BareKind, Revoke};
 pub use store::{TrustStore, canonical_root, project_id};
 

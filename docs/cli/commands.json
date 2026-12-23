@@ -1908,6 +1908,25 @@
             "effect": "destructive"
           },
           {
+            "name": "attribute",
+            "usage": "--attribute <ATTR>",
+            "help": "With strict-trust, trust the current code of this attribute (default: the default dev shell)",
+            "help_first_line": "With strict-trust, trust the current code of this attribute (default: the default dev shell)",
+            "short": [],
+            "long": [
+              "attribute"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "ATTR",
+              "usage": "<ATTR>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
             "name": "help",
             "usage": "-h --help",
             "help": "Print help",
@@ -3266,6 +3285,41 @@
         "bindings": {},
         "help": "Root directory for jdix's private store, prefixes, and GC roots.",
         "long_help": "Root directory for jdix's private store, prefixes, and GC roots.\n\nMust be an absolute path outside `/nix`, short enough to fit relocated store aliases within `/nix/store/<hash>-<name>`. Global/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "strict-trust": {
+        "aliases": [
+          "strict_trust"
+        ],
+        "default": false,
+        "default_note": null,
+        "data_type": "boolean",
+        "value_type": {
+          "kind": "base",
+          "of": "bool"
+        },
+        "env": "JDIX_STRICT_TRUST",
+        "envs": [
+          "JDIX_STRICT_TRUST"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.",
+        "long_help": "Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.\n\nGlobal/operator only. `JDIX_STRICT_TRUST` can turn it on but not off. It also applies to `jdix nix`.",
         "help_heading": null,
         "choices": [],
         "merge": "replace",

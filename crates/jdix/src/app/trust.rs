@@ -2,7 +2,7 @@
 //! shell's `shellHook` and a project's caches. The store and its grammar
 //! live in `jdix_trust`, shared with `mise trust`.
 use super::native::Trust;
-use super::{Context, Error, Result, dirs, go_proxy};
+use super::{Context, Error, Result, dirs, go_proxy, strict};
 use jdix_flake::devenv::{self, Captured};
 use jdix_flake::http::{redact_text, url_to_approve};
 use jdix_flake::{flakeref, nix_config, source};
@@ -88,6 +88,29 @@ fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
         });
     }
     Ok(nos)
+}
+
+/// None without a no for the source at `source`. Else why nothing may be asked,
+/// if the user chose that.
+pub(super) fn ignored_or_not(store: &TrustStore, source: &Path) -> Result<Option<Option<String>>> {
+    let nos = refusals(store, source)?;
+    let declined = nos.iter().find(|no| no.declined);
+    Ok((!nos.is_empty()).then(|| declined.map(|no| ignored(&no.root))))
+}
+
+/// Whose the project is, if not the user's: a clause for a question or refusal.
+/// It changes nothing about what is asked or refused. `flake` is the flake's
+/// directory below `root`, or `.`.
+pub(super) fn foreign(root: &Path, flake: &str) -> Option<String> {
+    let mut files = Vec::new();
+    let dir = root.join(if flake == "." { "" } else { flake });
+    for dir in dir.ancestors().take_while(|dir| dir.starts_with(root)) {
+        files.extend(super::settings::PROJECT_FILENAMES.map(|name| dir.join(name)));
+    }
+    files.extend(["flake.nix", "flake.lock"].map(|name| dir.join(name)));
+    // Without the home directory: a project there is still the user's own.
+    let err = trust::check_owner(root, None, files).err()?;
+    Some(one_line(&err.to_string()))
 }
 
 impl Standing {
@@ -375,7 +398,7 @@ pub(super) fn visible(text: &str) -> String {
 }
 
 /// The name of a project, for a message.
-fn shown(path: &Path) -> String {
+pub(super) fn shown(path: &Path) -> String {
     one_line(&path.display().to_string())
 }
 
@@ -482,9 +505,9 @@ fn check_home(store: &TrustStore) -> Result<()> {
 
 /// Make a change that depends on what is recorded, in one step. A no of the
 /// Git repository around `root` counts as well.
-fn change(store: &TrustStore, root: &Path, change: Change) -> Result<Changed> {
+pub(super) fn change(store: &TrustStore, root: &Path, change: Change) -> Result<Changed> {
     let (yes, via) = match change {
-        Change::Trust => (true, ANSWER_VIA),
+        Change::Trust | Change::Contents(_) | Change::AllowContents(_) => (true, ANSWER_VIA),
         Change::Allow(_) => (true, VIA),
         _ => (false, ANSWER_VIA),
     };
@@ -661,11 +684,18 @@ fn caches_allowed_in(
     }
     let ask = ask.filter(|_| standing.ignored().is_none());
     let (Some(certain), Some(ask)) = (certain, ask) else {
+        if let Some(foreign) = foreign(root, flake) {
+            super::warn(&format!(
+                "{foreign}, and {} asks for caches or keys",
+                visible(what)
+            ));
+        }
         return Ok(None);
     };
     let list = reviewed(&certain)?;
+    let foreign = foreign(root, flake).map_or_else(String::new, |foreign| foreign + "\n");
     if !ask(&visible(&format!(
-        "{what} asks to use these caches and keys:\n{list}\n"
+        "{what} asks to use these caches and keys:\n{list}\n{foreign}"
     )))? {
         return Ok(None);
     }
@@ -771,6 +801,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
     }
     let named = Named::source(&root, flake, path_source);
     let hook = captured.shell_hook().unwrap_or_default();
+    let foreign = foreign(&root, flake);
     let prompter = super::prompter();
     if prompter.can_ask() {
         eprintln!(
@@ -778,6 +809,9 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
             root.display(),
             visible(hook.trim_end())
         );
+        if let Some(foreign) = &foreign {
+            eprintln!("{foreign}");
+        }
         if prompter
             .confirm_trust("Allow it for this project?", false)?
             .is_yes()
@@ -787,8 +821,9 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
         }
     }
     Err(Error::msg(format!(
-        "not running the shellHook of {}#{attribute}: it is not trusted.\nReview it in 'jdix env --json' (variable shellHook), then allow it with:\n  {}",
+        "not running the shellHook of {}#{attribute}: it is not trusted{}.\nReview it in 'jdix env --json' (variable shellHook), then allow it with:\n  {}",
         root.display(),
+        foreign.map_or_else(String::new, |foreign| format!(", and {foreign}")),
         allow_command_for(&named, &grant, &standing.first(&named))
     )))
 }
@@ -887,8 +922,14 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
         true => ", and you chose not to trust this project",
         false => "",
     };
-    Ok(captured
-        .data_only(&accepted)
+    let left_out = captured.data_only(&accepted);
+    // One line, not one for each variable.
+    let foreign = origin
+        .as_ref()
+        .filter(|_| !left_out.is_empty())
+        .and_then(|origin| foreign(&origin.root, &origin.flake))
+        .map(|foreign| format!("{foreign}; look at the dev shell before you allow any of it"));
+    Ok(left_out
         .iter()
         .map(|name| {
             let why = if code.contains(name) {
@@ -907,6 +948,7 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
                 (_, Err(_)) => what,
             }
         })
+        .chain(foreign)
         .collect())
 }
 
@@ -1095,10 +1137,22 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         ("--untrust", cmd.untrust, cmd.ignore),
         ("--ignore", cmd.ignore, cmd.untrust),
     ] {
-        if given && (changes || show || other) {
+        if given && (changes || show || other || cmd.attribute.is_some()) {
             return Err(Error::Usage(format!(
                 "{flag} cannot be combined with other flags"
             )));
+        }
+    }
+    if cmd.attribute.is_some() {
+        if changes || show {
+            return Err(Error::Usage(
+                "--attribute cannot be combined with other flags".into(),
+            ));
+        }
+        if !ctx.config.strict_trust {
+            return Err(Error::Usage(
+                "--attribute needs strict-trust; without it, a yes covers the whole project".into(),
+            ));
         }
     }
     let store = store()?;
@@ -1127,6 +1181,16 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     let root = project.root.clone();
     if let Some(no) = no {
         return refuse(&store, &root, no);
+    }
+    if !changes && !show && ctx.config.strict_trust {
+        let flake = project.flake(&project.start);
+        let attribute = cmd.attribute.as_deref();
+        if strict::trust_now(ctx, &store, (&root, &flake), attribute)
+            .map_err(|err| strict_hint(attribute, err))?
+        {
+            repository_refuses(&store, &root)?;
+        }
+        return Ok(());
     }
     if !changes && !show {
         trust_project(&store, &root)?;
@@ -1223,6 +1287,10 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     if !cmd.allow.is_empty() {
         repository_refuses(&store, &root)?;
+        let grants = |arg: &String| ["hook", "env:"].iter().any(|kind| arg.starts_with(kind));
+        if ctx.config.strict_trust && cmd.allow.iter().any(grants) {
+            println!("strict trust is on, so hook and env: grants do not count");
+        }
     }
     if show {
         list(&store, &root, false)?;
@@ -1234,6 +1302,17 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Say what else plain `jdix trust` can do when strict trust is on and there is
+/// no default dev shell to trust.
+fn strict_hint(attribute: Option<&str>, err: Error) -> Error {
+    match (attribute, err) {
+        (None, Error::Msg(text)) => Error::Msg(format!(
+            "strict trust is on, so this trusts the current code of the default dev shell: {text}\nName something else with --attribute, or use '--allow project' if only caches or Go modules need it"
+        )),
+        (_, err) => err,
+    }
 }
 
 /// Whether `revoke` is about caches, which no yes to a project covers.
@@ -1318,7 +1397,7 @@ fn entry_line(entry: &trust::Entry) -> String {
     let mut line = match (entry.grant(), entry.kind()) {
         (Some(grant), _) => format!("  {grant}"),
         (None, "contents") => format!(
-            "  contents:{}#{}=sha256:{} (not used by this version)",
+            "  contents:{}#{}=sha256:{}",
             text("flake").unwrap_or("?"),
             text("attribute").unwrap_or("?"),
             text("sha256").unwrap_or("?")

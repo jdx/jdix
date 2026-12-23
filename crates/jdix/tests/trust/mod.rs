@@ -1,4 +1,6 @@
 //! The answer that `jdix trust` records, and who obeys it.
+mod strict;
+
 use crate::support::{Fixture, assert_success, stderr, stdout};
 use jdix_trust::{Answer, Grant, TrustStore};
 use std::fs;

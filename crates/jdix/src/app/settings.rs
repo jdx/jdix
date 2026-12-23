@@ -212,6 +212,17 @@ pub struct Settings {
         source("nix-conf", "max-free")
     )]
     pub max_free: u64,
+
+    /// Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.
+    ///
+    /// Global/operator only. `JDIX_STRICT_TRUST` can turn it on but not off. It also applies to `jdix nix`.
+    #[usage(
+        scope = "global",
+        default = false,
+        alias("strict_trust"),
+        env = "JDIX_STRICT_TRUST"
+    )]
+    pub strict_trust: bool,
 }
 
 impl Default for Settings {
@@ -325,7 +336,10 @@ pub fn process_env_layer() -> EnvLayer {
 /// empty path or system string. List settings such as `JDIX_SUBSTITUTERS=""`
 /// are kept so an exported empty value intentionally clears the default list.
 pub fn is_blank_optional_var(name: &str, value: &str) -> bool {
-    matches!(name, "JDIX_ROOT" | "JDIX_CACHE_DIR" | "JDIX_SYSTEM") && value.trim().is_empty()
+    matches!(
+        name,
+        "JDIX_ROOT" | "JDIX_CACHE_DIR" | "JDIX_SYSTEM" | "JDIX_STRICT_TRUST"
+    ) && value.trim().is_empty()
 }
 
 /// System and user `jdix/config.toml` candidates in ascending precedence
@@ -574,6 +588,15 @@ fn resolve_native_with_excluded(
     }
 
     let settings = Settings::read(&resolved).map_err(|err| unread(&err))?;
+    // The environment, which a project can reach, never turns it off.
+    let strict_trust = settings.strict_trust || strict_trust_in(xdg_files);
+    if strict_trust
+        && !settings.strict_trust
+        && let Some(found) = Settings::SETTINGS_REGISTRY.lookup("strict-trust")
+    {
+        let why = "config.toml, which JDIX_STRICT_TRUST can't overrule";
+        resolved.coerced(found.id, Value::Bool(true), why);
+    }
 
     let mut active_files = Vec::new();
     for path in &nix_caches.active_files {
@@ -620,6 +643,7 @@ fn resolve_native_with_excluded(
         gc_interval_hours: settings.gc_interval_hours,
         min_free: settings.min_free,
         max_free: settings.max_free,
+        strict_trust,
         ..Config::default()
     };
 
@@ -657,6 +681,57 @@ pub struct GlobalGcOverrides {
     pub gc_interval_hours: Option<u64>,
     pub min_free: Option<u64>,
     pub max_free: Option<u64>,
+}
+
+/// `strict-trust` for the `nix` shim, which reads nothing else that is about
+/// trust from jdix's configuration.
+pub fn load_strict_trust() -> bool {
+    let files = xdg_config_files(|name| std::env::var(name).ok());
+    let value = std::env::var_os("JDIX_STRICT_TRUST").unwrap_or_default();
+    strict_trust_by(&value.to_string_lossy()) || strict_trust_in(&files)
+}
+
+/// Whether this value of `JDIX_STRICT_TRUST` turns it on. An odd one does.
+fn strict_trust_by(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
+}
+
+/// `strict-trust` in these files, where the last one that has it wins. One
+/// that can't be read, or is wrong and names the setting, turns it on.
+fn strict_trust_in(files: &[(PathBuf, FileScope)]) -> bool {
+    let mut strict = false;
+    for (path, scope) in files {
+        let text = match std::fs::read(path) {
+            Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                strict = true;
+                continue;
+            }
+        };
+        let layer = FileLayer::at(path.clone(), *scope);
+        let value = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&layer))
+            .ok()
+            .filter(|resolved| is_explicit(resolved, "strict-trust"))
+            .and_then(|resolved| match resolved.get_key("strict-trust") {
+                Some(Value::Bool(value)) => Some(*value),
+                _ => None,
+            });
+        match value {
+            Some(value) => strict = value,
+            None => {
+                let named = text
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with('#'))
+                    .any(|line| line.contains("strict-trust") || line.contains("strict_trust"));
+                strict |= named;
+            }
+        }
+    }
+    strict
 }
 
 pub fn load_global_gc_overrides() -> GlobalGcOverrides {
@@ -1159,6 +1234,72 @@ mod tests {
         .unwrap();
         let res_sub = resolve_native(&sub, &no_cli(), &env_of(&[]), &xdg, &nix).unwrap();
         assert_eq!(res_sub.config.connect_timeout, 70);
+    }
+
+    #[test]
+    fn strict_trust_is_the_users_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (system, user) = (dir.path().join("system.toml"), dir.path().join("user.toml"));
+        let files = vec![
+            (system.clone(), FileScope::System),
+            (user.clone(), FileScope::Global),
+        ];
+        let strict = |env: &[(&str, &str)]| {
+            let nix = config::NixCaches::default();
+            let found = resolve_native(&repo, &no_cli(), &env_of(env), &files, &nix)?;
+            let shown = found.resolved.get_key("strict-trust") == Some(&Value::Bool(true));
+            assert_eq!(shown, found.config.strict_trust);
+            Ok::<_, Error>(shown)
+        };
+        let on: &[(&str, &str)] = &[("JDIX_STRICT_TRUST", "1")];
+        let off: &[(&str, &str)] = &[("JDIX_STRICT_TRUST", "0")];
+        assert!(!strict(&[]).unwrap() && !strict(off).unwrap() && strict(on).unwrap());
+
+        std::fs::write(&user, "strict-trust = true\n").unwrap();
+        assert!(strict(&[]).unwrap() && strict(off).unwrap());
+        std::fs::write(&user, "strict_trust = false\n").unwrap();
+        std::fs::write(&system, "strict-trust = true\n").unwrap();
+        assert!(!strict(&[]).unwrap() && strict(on).unwrap());
+        assert!(!strict_trust_in(&files));
+        std::fs::remove_file(&user).unwrap();
+        assert!(strict(off).unwrap() && strict_trust_in(&files));
+        std::fs::remove_file(&system).unwrap();
+
+        // A project can't say anything about it, not even "on".
+        for value in ["false", "true"] {
+            for file in PROJECT_FILENAMES {
+                let file = repo.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, format!("strict-trust = {value}\n")).unwrap();
+                let err = strict(on).unwrap_err().to_string();
+                assert!(err.contains("strict-trust"), "{err}");
+                std::fs::remove_file(&file).unwrap();
+            }
+        }
+
+        // The shim fails on nothing here, so what isn't understood is a yes to
+        // the setting.
+        for (text, expected) in [
+            ("strict-trust = \"yes\"\n", true),
+            ("strict-trust = true\noffline = 3\n", true),
+            ("strict-trust = true\n[broken\n", true),
+            ("[broken\n# strict-trust = true\n", false),
+            ("offline = 3\n", false),
+        ] {
+            std::fs::write(&user, text).unwrap();
+            assert_eq!(strict_trust_in(&files), expected, "{text}");
+        }
+        for (value, expected) in [
+            ("", false),
+            ("0", false),
+            ("False", false),
+            ("1", true),
+            ("x", true),
+        ] {
+            assert_eq!(strict_trust_by(value), expected, "{value}");
+        }
     }
 
     #[test]
