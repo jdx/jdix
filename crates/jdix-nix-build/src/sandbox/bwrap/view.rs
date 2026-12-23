@@ -6,9 +6,14 @@
 //! makes a private copy of the host's mounts, and `mount` adds the closure's
 //! objects there, read-only. The build's own Bubblewrap then starts inside
 //! that copy and binds the directory holding the objects with one argument.
-//! It creates the same namespaces and root as for a small closure, so the
-//! builder sees the same mounts. The host's own mounts never change, and
-//! the kernel drops the copy with the last process or descriptor using it.
+//! It creates the same namespaces and root as for a small closure, and every
+//! object is mounted at the same path with the same options. Two differences
+//! show in `/proc/self/mountinfo`: the order of the mounts, and, in shells and
+//! programs, a `/nix/store` that is a read-only mount of its own instead of a
+//! directory on the read-only root. In builds it is a mount either way.
+//!
+//! The host's own mounts never change, and the kernel drops the copy with the
+//! last process or descriptor using it.
 
 use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic};
 use command_fds::FdMapping;
