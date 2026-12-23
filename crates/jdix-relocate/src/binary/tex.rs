@@ -65,7 +65,8 @@ pub(super) fn rewrite(
     for name in &names {
         let mut copy = bytes[name.clone()].to_vec();
         rewrite(&mut copy)?;
-        if store.find(&copy).is_some() {
+        // It has one store path, at the start. The prefix can have `/nix/store/` too.
+        if copy.starts_with(paths::STORE.as_bytes()) {
             return Err(other());
         }
         copies.push(copy);

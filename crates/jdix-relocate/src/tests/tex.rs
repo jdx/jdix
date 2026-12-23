@@ -104,6 +104,21 @@ fn dumps_of_tex_and_metafont_are_relocated() {
 }
 
 #[test]
+fn a_prefix_that_ends_like_the_store_is_accepted() {
+    let object = fixture().0;
+    let prefix = Path::new("/h/nix/store");
+    let paths = Paths::new(prefix, std::slice::from_ref(&object)).unwrap();
+    for tex in [true, false] {
+        let mut bytes = plain(tex, &object.store_path);
+        let len = bytes.len();
+        binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+        assert_eq!(bytes.len(), len);
+        assert!(memchr::memmem::find(&bytes, b"/h/nix/store/").is_some());
+        assert!(memchr::memmem::find(&bytes, object.store_path.as_bytes()).is_none());
+    }
+}
+
+#[test]
 fn a_prefix_without_room_for_the_names_is_refused() {
     let (object, _) = fixture();
     let source = private();
