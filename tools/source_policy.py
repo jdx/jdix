@@ -4,12 +4,14 @@ hook         Read a tool call as JSON on stdin. Refuse it if it would fetch the
              source of another Nix implementation. Claude Code and Codex run it.
 scan         Check the local transcripts of the sessions that name this
              branch, or the given files. Prints places and counts, no source.
+diff         Check the lines that the commits of a branch add, their messages
+             and given texts, such as that of a pull request.
 fingerprint  Hash the lines of local source trees, so that scan can recognize
              them later without keeping the text.
 """
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from hashlib import blake2b
 import html
 import json
@@ -235,6 +237,43 @@ def candidates(text):
             yield html.unescape(line)
 
 
+# Error traces quote files that are built into Nix. Such a file has no path that
+# a project could have, and the lines after the position start with a number.
+BUILT_IN = re.compile(
+    r"""(?:<nix/[\w./+-]+> | «nix-internal»[\w./+-]* | /share/nix/corepkgs/[\w./+-]+
+      | (?<![\w.»/-])//?(?:builtin/[\w./+-]+|derivation(?:-internal)?\.nix)) :\d+
+      | \(\d+:\d+\)\ in\ file:\ (?:<nix/|/\S*/share/nix/corepkgs/|//?builtin/)""",
+    re.X,
+)
+QUOTE = re.compile(r"^[^|]*?(?<!\w)\d+\|(.*)$")
+COLOR = re.compile(r"(?:\x1b|\\u001b|\\x1b|\\033|\\e)\[[0-9;]*m", re.I)
+
+
+def quotes(text):
+    """The digests of lines that error traces in this text quote from built-in files."""
+    if not re.search(r"\d\|", text):
+        return
+    # Such a text can also be JSON in JSON, or HTML.
+    text = re.sub(r"\\+u([0-9a-f]{4})", lambda match: chr(int(match[1], 16)), text, flags=re.I)
+    text = COLOR.sub("", html.unescape(text))
+    if not BUILT_IN.search(text):
+        return
+    inside = blank = False
+    for line in re.split(r"\n|\\+n", text):
+        quote = QUOTE.match(line) if inside else None
+        if quote:
+            blank = True
+            if normal(quote[1]):
+                yield digest(normal(quote[1]))
+        elif BUILT_IN.search(line):
+            inside, blank = True, False
+        elif inside and not blank and not line.strip():
+            # Older traces have an empty line after the position.
+            blank = True
+        else:
+            inside = False
+
+
 def files(root):
     for directory, names, entries in os.walk(root):
         names[:] = [name for name in names if name not in (".git", "target", "node_modules")]
@@ -390,31 +429,51 @@ def records(path):
             yield result.name, {"text": data.decode("utf8", "replace")}
 
 
+# The kind is content, trace or call. The keys are the digests of the lines or
+# the call that it is about.
+Finding = namedtuple("Finding", "place kind text keys")
+# One or two lines of a transcript record can be a coincidence. The changes of a
+# branch are ours and far fewer, so two lines in all of them together are enough.
+# Of 846 merged pull requests, 26 added one such line, 4 added two, and none more.
+ENOUGH = 3
+ENOUGH_CHANGES = 2
+
+
 def check(path, prints, own):
-    """Findings in one transcript, as (place, description)."""
+    """Findings in one transcript."""
     names, known = prints
     seen, total = set(), defaultdict(set)
     for place, record in records(path):
         for tool, given in calls(record) if isinstance(record, dict) else ():
             if reason := refusal(tool, given):
-                yield place, f"call: {reason}"
-        found = defaultdict(set)
+                yield Finding(place, "call", reason, {digest(json.dumps([tool, given], sort_keys=True))})
+        found, quoted = defaultdict(set), set()
         for text in strings(record):
+            quoted.update(quotes(text))
             for candidate in candidates(text):
                 key = digest(candidate)
                 if key in known and key not in own:
                     found[names[known[key]]].add(key)
                     total[names[known[key]]].add(key)
         keys = set().union(*found.values())
-        # One or two lines can be a coincidence. Records repeat each other.
-        if len(keys) >= 3 and not keys <= seen:
+        # Records repeat each other.
+        if not quoted <= seen:
+            seen |= quoted
+            yield Finding(place, "trace", f"{len(quoted)} lines quoted from a built-in file", quoted)
+        if len(keys) >= ENOUGH and not keys <= seen:
             seen |= keys
             most = sorted(found, key=lambda name: -len(found[name]))[:3]
-            yield place, f"content: {len(keys)} lines known from {', '.join(most)}"
+            yield Finding(place, "content", f"{len(keys)} lines known from {', '.join(most)}", keys)
     # Source can also arrive a line or two at a time.
     for name, keys in total.items():
-        if len(keys) >= 3 and not keys <= seen:
-            yield "all", f"content: {len(keys)} lines known from {name}, over several records"
+        if len(keys) >= ENOUGH and not keys <= seen:
+            yield Finding("all", "content", f"{len(keys)} lines known from {name}, over several records", keys)
+
+
+def lines_of(revision):
+    """The digests of all lines in the files of a revision."""
+    listed = subprocess.run(["git", "grep", "-hIE", f".{{{MINIMUM},}}", revision], capture_output=True)
+    return {digest(line) for line in candidates(listed.stdout.decode("utf8", "replace"))}
 
 
 def scan(paths):
@@ -430,24 +489,137 @@ def scan(paths):
         print("source policy: no local transcripts name this branch, so nothing was checked")
         return 1
     # Lines that main already has say nothing about a session.
-    own = set()
-    if prints[1]:
-        listed = subprocess.run(["git", "grep", "-hIE", f".{{{MINIMUM},}}", "origin/main"], capture_output=True)
-        own = {digest(line) for line in candidates(listed.stdout.decode("utf8", "replace"))}
+    own = lines_of("origin/main") if prints[1] else set()
     bad = 0
     for path in paths:
         # Content comes first, so that the limit below can't hide it.
-        findings = sorted(check(path, prints, own), key=lambda finding: not finding[1].startswith("content"))
+        findings = sorted(check(path, prints, own), key=lambda finding: finding.kind == "call")
         bad += bool(findings)
-        content = sum(text.startswith("content") for _, text in findings)
+        content = sum(finding.kind != "call" for finding in findings)
         # Name clean transcripts too, to show which sessions were checked.
         print(f"{path}: {content} content, {len(findings) - content} call")
-        for place, text in findings[:20]:
-            print(f"{path}:{place}: {text}")
+        for finding in findings[:20]:
+            print(f"{path}:{finding.place}: {finding.kind}: {finding.text}")
         if len(findings) > 20:
             print(f"{path}: {len(findings) - 20} more")
     print(f"source policy: {bad} of {len(paths)} transcripts need a review")
     return bool(bad)
+
+
+class Unreadable(Exception):
+    """Something that a check needs is missing or damaged, so it must not pass."""
+
+
+def fingerprints(path):
+    """The stored fingerprints, or an error if they can't be complete."""
+    try:
+        data = json.loads(path.read_text())
+        names, known = data["files"], data["lines"]
+        whole = names and known and all(isinstance(name, str) for name in names) and all(
+            re.fullmatch(r"[0-9a-f]{16}", key) and type(index) is int and 0 <= index < len(names)
+            for key, index in known.items())
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
+        raise Unreadable(f"no usable fingerprints in {path} ({type(error).__name__})") from None
+    if not whole:
+        raise Unreadable(f"no usable fingerprints in {path}")
+    return names, known
+
+
+def read(*args, given=None):
+    # A replaced object would hide what is pushed.
+    result = subprocess.run(["git", "--no-replace-objects", *args], input=given, capture_output=True)
+    if result.returncode:
+        raise Unreadable(f"git {args[0]} failed")
+    return result.stdout
+
+
+def commit_changes(commit, parents):
+    """The files that a commit has unlike each of its parents, as (path, blob, the blobs of the parents)."""
+    changed = []
+    for parent in parents or [None]:
+        ends = [parent, commit] if parent else ["--root", "--no-commit-id", commit]
+        fields = read("diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", *ends).decode("utf8", "replace").split("\0")
+        changed.append({path: meta.lstrip(":").split() for meta, path in zip(fields[::2], fields[1::2])})
+    for path in changed[0]:
+        if not all(path in others for others in changed) or changed[0][path][4] == "D":
+            continue
+        if changed[0][path][1] == "160000":
+            raise Unreadable(f"{path} is a submodule")
+        old = {others[path][2] for others in changed if others[path][0] not in ("000000", "160000")}
+        yield path, changed[0][path][3], old
+
+
+def places(text, known):
+    """Known lines of a text, as {digest: line numbers}, and the lines that traces quote in it."""
+    found = defaultdict(list)
+    for number, line in enumerate(text.split("\n"), 1):
+        for key in {digest(candidate) for candidate in candidates(line)} & known.keys():
+            found[key].append(number)
+    return found, set(quotes(text))
+
+
+def compare(base, head, prints, texts=()):
+    """What a branch adds to its base that is known, as ({digest: places}, trace lines, counts).
+
+    It covers every commit, also what a later one removes again, the messages
+    and the texts, given as (name, text). Lines that the base has don't count.
+    """
+    known = prints[1]
+    if read("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise Unreadable("this clone is shallow, so commits are missing")
+    base, head = (read("rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}").decode().strip() for name in (base, head))
+    commits = [line.split() for line in read("rev-list", "--reverse", "--parents", head, f"^{base}").decode().splitlines()]
+    own = lines_of(base)
+    if not commits or not own:
+        raise Unreadable("there are no commits to check" if own else "the base has no lines")
+    blobs = {}
+
+    def blob(name):
+        if name not in blobs:
+            blobs[name] = places(read("cat-file", "blob", name).decode("utf8", "replace"), known)
+        return blobs[name]
+
+    matches, traces, count = defaultdict(list), defaultdict(list), 0
+    parts = list(texts)
+    for commit, *parents in commits:
+        parts.append((f"{commit[:12]}:message", read("log", "-1", "--format=%B", commit).decode("utf8", "replace")))
+        for path, name, old in commit_changes(commit, parents):
+            count += 1
+            found, quoted = blob(name)
+            if not found and not quoted:
+                continue
+            before = [blob(other) for other in old]
+            for key in found.keys() - own - {key for lines, _ in before for key in lines}:
+                matches[key] += [f"{commit[:12]}:{path}:{number}" for number in found[key]]
+            for key in quoted - {key for _, lines in before for key in lines}:
+                traces[key].append(f"{commit[:12]}:{path}")
+    if not count:
+        raise Unreadable("the commits change no files")
+    for place, text in parts:
+        if not text.strip():
+            raise Unreadable(f"{place} is empty")
+        found, quoted = places(text, known)
+        for key in found.keys() - own:
+            matches[key] += [f"{place}:{number}" for number in found[key]]
+        for key in quoted:
+            traces[key].append(place)
+    return matches, traces, f"{len(commits)} commits, {count} changed files, {len(texts)} texts"
+
+
+def diff(base, head, paths):
+    try:
+        texts = [(path, Path(path).read_text(errors="replace")) for path in paths]
+        matches, traces, counts = compare(base, head, fingerprints(FINGERPRINTS), texts)
+    except (Unreadable, OSError) as error:
+        print(f"source policy: could not check the changes: {error}")
+        return 2
+    for found, text in ((matches, "known line"), (traces, "quoted by a trace from a built-in file")):
+        for key, where in sorted(found.items()):
+            print(f"{where[0]}: {text} {key}" + (f", {len(where) - 1} more places" if len(where) > 1 else ""))
+    bad = len(matches) >= ENOUGH_CHANGES or bool(traces)
+    print(f"source policy: {len(matches)} known and {len(traces)} quoted lines in {counts}"
+          + (", which need a review" if bad else ""))
+    return int(bad)
 
 
 def main():
@@ -455,6 +627,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("hook")
     commands.add_parser("scan").add_argument("paths", nargs="*")
+    changes = commands.add_parser("diff")
+    changes.add_argument("base", nargs="?", default="origin/main")
+    changes.add_argument("head", nargs="?", default="HEAD")
+    changes.add_argument("--text", action="append", default=[], help="a file, such as the text of the pull request")
     prints = commands.add_parser("fingerprint")
     prints.add_argument("trees", nargs="+")
     prints.add_argument("--ignore", action="append", default=[], help="published text, such as the manual")
@@ -464,6 +640,8 @@ def main():
         return hook()
     if args.command == "scan":
         return scan(args.paths)
+    if args.command == "diff":
+        return diff(args.base, args.head, args.text)
     return fingerprint(args.trees, args.ignore, args.output)
 
 
