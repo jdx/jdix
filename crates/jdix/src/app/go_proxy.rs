@@ -1,7 +1,7 @@
 //! Which Go modules a build may ask the public Go proxy for. The proxy learns
 //! their names, so each project needs a `go-proxy` grant in the shared store:
 //! for one exact `go.sum`, for one version of a module, or for module paths.
-use super::trust::{Named, fail, record, shell_word, store, visible};
+use super::trust::{Named, fail, record, shell_word, standing, store, visible};
 use super::{Error, Result, dirs};
 use jdix_flake::http::redact_url;
 use jdix_flake::source::{self, Flake};
@@ -371,22 +371,30 @@ fn project_allowed(
     ask: Option<Ask>,
     earlier: bool,
 ) -> Result<bool> {
-    let grants = store.load(root).map_err(fail)?;
-    needs.retain_ungranted(&grants);
+    let standing = standing(store, root)?;
+    if let Some(grants) = standing.grants() {
+        needs.retain_ungranted(grants);
+    }
     if needs.is_empty() {
         return Ok(true);
+    }
+    if let Some(ignored) = standing.ignored() {
+        return Err(Error::msg(format!(
+            "this build needs Go modules from the public Go proxy. {} {ignored}",
+            sent(earlier)
+        )));
     }
     // For `jdix trust`, which evaluates nothing to find these.
     Asked::new(&needs).write(cache_dir, root)?;
     let mut list = learns(&root.display().to_string(), &needs, false);
-    let trusted = grants.project().is_some();
+    let first = standing.first(named);
     let show = named.trust("--show go-proxy ");
     let wanted = needs.grants()?;
     if let Some(ask) = ask {
         let text = format!("{list}To see every name, run: {show}\n");
         if ask(&text, "Allow them for this project?")? {
             for (grant, _) in wanted {
-                record(store, root, grant, trusted, named)?;
+                record(store, root, grant, &first)?;
             }
             return Ok(true);
         }
@@ -395,7 +403,7 @@ fn project_allowed(
     Err(Error::msg(format!(
         "{list}{} To see every name, run:\n  {show}\nThen allow them with:\n  {}",
         sent(earlier),
-        allow_commands(root, named, &wanted, trusted)
+        allow_commands(root, named, &wanted, &first)
     )))
 }
 
@@ -405,7 +413,7 @@ fn allow_commands(
     root: &Path,
     named: &Named,
     wanted: &[(Grant, Option<&Path>)],
-    trusted: bool,
+    first: &[Named],
 ) -> String {
     let mut by_dir = BTreeMap::<PathBuf, Vec<&Grant>>::new();
     for (grant, file) in wanted {
@@ -421,10 +429,7 @@ fn allow_commands(
             .or_default()
             .push(grant);
     }
-    let mut commands = Vec::new();
-    if !trusted {
-        commands.push(named.trust(""));
-    }
+    let mut commands: Vec<String> = first.iter().map(|named| named.trust("")).collect();
     for (dir, grants) in by_dir {
         let grants: String = grants
             .iter()

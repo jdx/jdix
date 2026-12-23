@@ -171,8 +171,8 @@ cmd shim help="Manage the optional `nix` symlink next to `jdix`" subcommand_requ
         flag "-h --help" help="Print help" action=help builtin=#true
     }
 }
-cmd trust help="Show, grant or revoke trust for a project" effect=write {
-    flag --show help="List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
+cmd trust help="Trust a project, take trust back, ignore it, or show its answer and grants" effect=write {
+    flag --show help="Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
         arg "[KIND]" var_min=0 var_max=1 required=#false
     }
     flag --allow help="Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ..." var=#true {
@@ -181,7 +181,8 @@ cmd trust help="Show, grant or revoke trust for a project" effect=write {
     flag --revoke help="Remove matching grants" var=#true {
         arg <REVOKE>
     }
-    flag --untrust help="Remove every grant for the project" effect=destructive
+    flag --untrust help="Take trust back, with every grant for the project" effect=destructive
+    flag --ignore help="Never trust the project and never ask about it, and remove every grant" effect=destructive
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[PATH]" help="The project (default: the one here), or a local flake reference, such as `path:<dir>`"
 }

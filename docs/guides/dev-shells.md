@@ -51,7 +51,7 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
    - Whenever a variable is dropped on a data-only path, `jdix` prints one actionable line on stderr with the exact `trust --allow env:<VAR>` command. A flake that is not a local project has nowhere to record a grant, so the line says that instead.
 
 ::: tip Never runs on `cd`
-Merely discovering or entering a directory with a `flake.nix` never executes `shellHook` or code-bearing variables unless you have explicitly granted trust.
+Merely discovering or entering a directory with a `flake.nix` never executes `shellHook` or code-bearing variables unless you have explicitly granted trust. To refuse a project for good, without being asked again, run `jdix trust --ignore`.
 :::
 
 ## `direnv` (`use flake`) & `devenv`

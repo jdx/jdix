@@ -1822,8 +1822,8 @@
           {
             "name": "show",
             "usage": "--show [KIND]",
-            "help": "List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin",
-            "help_first_line": "List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin",
+            "help": "Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin",
+            "help_first_line": "Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin",
             "short": [],
             "long": [
               "show"
@@ -1884,11 +1884,24 @@
           {
             "name": "untrust",
             "usage": "--untrust",
-            "help": "Remove every grant for the project",
-            "help_first_line": "Remove every grant for the project",
+            "help": "Take trust back, with every grant for the project",
+            "help_first_line": "Take trust back, with every grant for the project",
             "short": [],
             "long": [
               "untrust"
+            ],
+            "hide": false,
+            "global": false,
+            "effect": "destructive"
+          },
+          {
+            "name": "ignore",
+            "usage": "--ignore",
+            "help": "Never trust the project and never ask about it, and remove every grant",
+            "help_first_line": "Never trust the project and never ask about it, and remove every grant",
+            "short": [],
+            "long": [
+              "ignore"
             ],
             "hide": false,
             "global": false,
@@ -1916,7 +1929,7 @@
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
-        "help": "Show, grant or revoke trust for a project",
+        "help": "Trust a project, take trust back, ignore it, or show its answer and grants",
         "name": "trust",
         "aliases": [],
         "hidden_aliases": [],

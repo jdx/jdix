@@ -464,11 +464,11 @@ pub struct ShimInstall {}
 #[usage(effect = "destructive")]
 pub struct ShimRemove {}
 
-/// Show, grant or revoke trust for a project
+/// Trust a project, take trust back, ignore it, or show its answer and grants
 #[derive(Args)]
 #[usage(effect = "write")]
 pub struct Trust {
-    /// List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
+    /// Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
     #[usage(long, value_name = "KIND")]
     pub show: Option<Option<String>>,
     /// Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...
@@ -477,9 +477,12 @@ pub struct Trust {
     /// Remove matching grants
     #[usage(long, var)]
     pub revoke: Vec<String>,
-    /// Remove every grant for the project
+    /// Take trust back, with every grant for the project
     #[usage(long, effect = "destructive")]
     pub untrust: bool,
+    /// Never trust the project and never ask about it, and remove every grant
+    #[usage(long, effect = "destructive")]
+    pub ignore: bool,
     /// The project (default: the one here), or a local flake reference, such as `path:<dir>`
     #[usage(arg)]
     pub path: Option<PathBuf>,
@@ -882,16 +885,15 @@ fn project_caches(
             // Without any that can be granted, the warnings said it all.
             && let (Some(requested), _) = super::trust::certain(&requested)?
         {
-            let grants = super::trust::grants(&root)?;
             ctx.warn(&format!(
                 "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
                 project.file.display(),
                 // The command looks for project config files at or above its path.
                 super::trust::allow_command(
+                    &root,
                     &project.dir,
                     &jdix_trust::Grant::NixConfig(requested),
-                    grants.project().is_some()
-                )
+                )?
             ));
         }
     }

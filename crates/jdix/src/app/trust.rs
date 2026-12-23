@@ -7,13 +7,17 @@ use jdix_flake::devenv::{self, Captured};
 use jdix_flake::http::{redact_text, url_to_approve};
 use jdix_flake::{flakeref, nix_config, source};
 use jdix_trust::{
-    self as trust, AllowRequest, BareKind, Grant, NixConfig, ProjectGrants, Revoke, TrustStore,
+    self as trust, AllowRequest, Answer, BareKind, Grant, NixConfig, ProjectGrants, Revoke,
+    TrustStore,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// What `via` records for grants written here.
+/// What `via` records for single grants written here, as every release does. A
+/// `project` grant with it is never part of a yes to the whole project.
 const VIA: &str = "jdix trust";
+/// What `via` records for an answer to the whole project.
+const ANSWER_VIA: &str = concat!("jdix ", env!("CARGO_PKG_VERSION"));
 
 pub(super) fn store() -> Result<TrustStore> {
     TrustStore::from_env().map_err(fail)
@@ -23,9 +27,107 @@ pub(super) fn fail(err: trust::Error) -> Error {
     Error::msg(redact_text(&err.to_string()))
 }
 
-/// The grants recorded for a project.
-pub fn grants(root: &Path) -> Result<ProjectGrants> {
-    store()?.load(root).map_err(fail)
+/// A no that counts for a source.
+struct No {
+    /// The project that has it: the source, or the Git repository around it.
+    root: PathBuf,
+    declined: bool,
+}
+
+/// What the store says about a source.
+pub(super) struct Standing {
+    nos: Vec<No>,
+    /// The recorded grants, unless a no stands: beside one, nothing counts.
+    grants: Option<ProjectGrants>,
+    /// The project whose grants these are.
+    project: PathBuf,
+    /// Whether it has a `project` grant, counting or not.
+    granted: bool,
+}
+
+/// What counts for the source at `source`, from its own grants.
+pub(super) fn standing(store: &TrustStore, source: &Path) -> Result<Standing> {
+    standing_of(store, source, source.to_owned())
+}
+
+/// What counts for the source at `source`, from the grants of `project`: the
+/// source itself or the Git repository around it. A no to either one beats
+/// every grant of both.
+fn standing_of(store: &TrustStore, source: &Path, project: PathBuf) -> Result<Standing> {
+    let mut nos = refusals(store, source)?;
+    let grants = store.load(&project).map_err(fail)?;
+    if nos.is_empty() {
+        // Another process may have recorded one, and grants beside it.
+        nos = refusals(store, source)?;
+    }
+    Ok(Standing {
+        granted: grants.project().is_some(),
+        grants: nos.is_empty().then_some(grants),
+        nos,
+        project,
+    })
+}
+
+fn refusals(store: &TrustStore, source: &Path) -> Result<Vec<No>> {
+    let around = env_project(source)?;
+    let mut roots = vec![around.as_path()];
+    if around != source {
+        roots.push(source);
+    }
+    let mut nos = Vec::new();
+    for root in roots {
+        let declined = match store.answer(root).map_err(fail)? {
+            None | Some(Answer::Trusted | Answer::ContentsOnly) => continue,
+            Some(Answer::Declined) => true,
+            // Any answer that is new here is no yes.
+            Some(_) => false,
+        };
+        nos.push(No {
+            root: root.to_owned(),
+            declined,
+        });
+    }
+    Ok(nos)
+}
+
+impl Standing {
+    pub(super) fn grants(&self) -> Option<&ProjectGrants> {
+        self.grants.as_ref()
+    }
+
+    /// The projects to trust before a single grant can count.
+    fn untrusted(&self) -> Vec<&Path> {
+        let mut roots: Vec<&Path> = self.nos.iter().map(|no| &*no.root).collect();
+        if !self.granted && !roots.contains(&&*self.project) {
+            roots.push(&self.project);
+        }
+        roots
+    }
+
+    /// [Standing::untrusted] by name, where the project itself is `named`.
+    pub(super) fn first(&self, named: &Named) -> Vec<Named> {
+        self.untrusted()
+            .into_iter()
+            .map(|root| match root == self.project {
+                true => named.clone(),
+                false => Named::path(root),
+            })
+            .collect()
+    }
+
+    /// Why nothing may be asked or allowed, if the user chose that.
+    pub(super) fn ignored(&self) -> Option<String> {
+        let no = self.nos.iter().find(|no| no.declined)?;
+        Some(ignored(&no.root))
+    }
+}
+
+fn ignored(root: &Path) -> String {
+    format!(
+        "{} is ignored: you chose not to trust it. To change that, run:\n  {}",
+        shown(root),
+        Named::path(root).trust("")
+    )
 }
 
 /// A word for a shell command line, quoted only when it needs it.
@@ -62,6 +164,7 @@ pub(super) fn shell_word(text: &str) -> String {
 }
 
 /// How `jdix trust` names a project on a command line.
+#[derive(Clone, PartialEq)]
 pub(super) struct Named {
     /// `cd <dir> && ` for a path that would read as a reference with parameters.
     cd: String,
@@ -219,24 +322,36 @@ impl Project {
     }
 }
 
-/// The command that records `grant`, with `jdix trust <path>` first when
-/// the project itself is not trusted yet. `path` is the project root or a
-/// directory in it where the command should look for the artifact.
-pub fn allow_command(path: &Path, grant: &Grant, project: bool) -> String {
-    allow_command_for(&Named::path(path), grant, project)
+/// The command that records `grant` for the project at `root`, with what has to
+/// be trusted first. `dir` is the root or a directory in it where the command
+/// should look for the artifact.
+pub fn allow_command(root: &Path, dir: &Path, grant: &Grant) -> Result<String> {
+    let first = standing(&store()?, root)?.first(&Named::path(dir));
+    Ok(allow_command_for(&Named::path(dir), grant, &first))
 }
 
-fn allow_command_for(named: &Named, grant: &Grant, project: bool) -> String {
-    let Named { cd, word } = named;
-    let allow = format!(
-        "jdix trust --allow {} {word}",
-        shell_word(&grant.to_string())
-    );
-    if project {
-        format!("{cd}{allow}")
-    } else {
-        format!("{cd}jdix trust {word} && {allow}")
+fn allow_command_for(named: &Named, grant: &Grant, first: &[Named]) -> String {
+    let allow = format!("--allow {} ", shell_word(&grant.to_string()));
+    let mut commands: Vec<(&Named, &str)> = first.iter().map(|named| (named, "")).collect();
+    commands.push((named, &allow));
+    chain(&commands)
+}
+
+/// One command line of `jdix trust` with each of these arguments.
+fn chain(commands: &[(&Named, &str)]) -> String {
+    let mut line = String::new();
+    let mut cd = "";
+    for (named, args) in commands {
+        if !line.is_empty() {
+            line += " && ";
+        }
+        if named.cd != cd {
+            line += &named.cd;
+            cd = &named.cd;
+        }
+        line += &format!("jdix trust {args}{}", named.word);
     }
+    line
 }
 
 /// Text from a project, such as a hook, made safe to show on a terminal:
@@ -278,19 +393,91 @@ fn reorders(c: char) -> bool {
     )
 }
 
-/// Record a grant the user just agreed to, saying when it cannot apply yet.
-pub(super) fn record(
-    store: &TrustStore,
-    root: &Path,
-    grant: Grant,
-    project: bool,
-    named: &Named,
+/// Refuse to write in another account's home, as root would with the user's
+/// `HOME`: the user could not read a store that belongs to root. `yes` also
+/// refuses a store that is there already.
+fn check_home(store: &TrustStore, yes: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let me = rustix::process::geteuid().as_raw();
+    check_home_of(store.dir(), home.as_deref(), me, yes, |path| {
+        match path.metadata() {
+            Ok(meta) => Ok(Some(meta.uid())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(Error::msg(format!("{}: {err}", shown(path)))),
+        }
+    })
+}
+
+/// [check_home] for the store in `dir` and the account `me`, where `owner`
+/// tells whose a path is, or None if it isn't there.
+fn check_home_of(
+    dir: &Path,
+    home: Option<&Path>,
+    me: u32,
+    yes: bool,
+    owner: impl Fn(&Path) -> Result<Option<u32>>,
 ) -> Result<()> {
-    store.allow(root, grant, VIA).map_err(fail)?;
-    if !project {
+    if !yes && owner(dir)?.is_some() {
+        // The store makes sure that it is this account's.
+        return Ok(());
+    }
+    let home = home.filter(|home| home.is_absolute() && dir.starts_with(home));
+    let mut places: Vec<&Path> = home.into_iter().collect();
+    for path in dir.ancestors() {
+        if owner(path)?.is_some() {
+            // Whatever is missing would be made here.
+            places.push(path);
+            break;
+        }
+    }
+    for place in places {
+        // Directories such as /tmp belong to root.
+        if let Some(uid) = owner(place)?.filter(|uid| *uid != me && *uid != 0) {
+            return Err(Error::msg(format!(
+                "nothing was recorded: the trust store {} is or would be in {}, which belongs to another account (uid {uid}). \
+                 Run this as that account, or set JDIX_TRUST_DIR to a directory of your own",
+                shown(dir),
+                shown(place)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Record one grant, as in every release. After [Answer::Revoked] this starts
+/// anew, without what was there before. [Answer::Declined] stands, and then
+/// this is an error. Returns false when the grant was there already.
+fn grant(store: &TrustStore, root: &Path, grant: Grant) -> Result<bool> {
+    check_home(store, true)?;
+    let answer = || store.answer(root).map_err(fail);
+    let mut now = answer()?;
+    if now == Some(Answer::Revoked) {
+        store.clear_revoked(root).map_err(fail)?;
+        now = answer()?;
+    }
+    match now {
+        None | Some(Answer::Trusted | Answer::ContentsOnly) => {
+            store.allow(root, grant, VIA).map_err(fail)
+        }
+        Some(Answer::Declined) => Err(Error::msg(ignored(root))),
+        Some(_) => Err(Error::msg(format!(
+            "the trust record of {} says no in a way this version of jdix can't undo for one grant. To trust the project, run:\n  {}",
+            shown(root),
+            Named::path(root).trust("")
+        ))),
+    }
+}
+
+/// Record a grant the user just agreed to, saying when it cannot apply yet.
+/// `first` is what has to be trusted for that.
+pub(super) fn record(store: &TrustStore, root: &Path, new: Grant, first: &[Named]) -> Result<()> {
+    grant(store, root, new)?;
+    if !first.is_empty() {
+        let first: Vec<_> = first.iter().map(|named| (named, "")).collect();
         eprintln!(
-            "recorded; it applies on later runs once the project is trusted: {}jdix trust {}",
-            named.cd, named.word
+            "recorded; it applies on later runs once the project is trusted: {}",
+            chain(&first)
         );
     }
     Ok(())
@@ -351,16 +538,17 @@ fn ignoring(what: &str) {
 /// The caches and keys of `requested` that the project's grants already cover,
 /// without prompting: all of them, or the [certain] ones.
 pub fn caches_granted(root: &Path, requested: &NixConfig) -> Result<Option<NixConfig>> {
-    let grants = store()?.load(root).map_err(fail)?;
+    let standing = standing(&store()?, root)?;
     let (caches, _) = certain(requested)?;
-    Ok(granted(&grants, requested, caches.as_ref()).cloned())
+    Ok(granted(&standing, requested, caches.as_ref()).cloned())
 }
 
 fn granted<'a>(
-    grants: &ProjectGrants,
+    standing: &Standing,
     requested: &'a NixConfig,
     certain: Option<&'a NixConfig>,
 ) -> Option<&'a NixConfig> {
+    let grants = standing.grants()?;
     // An earlier release could grant all of them.
     [Some(requested), certain]
         .into_iter()
@@ -403,9 +591,9 @@ fn caches_allowed_in(
     requested: &NixConfig,
     ask: Option<Ask>,
 ) -> Result<Option<NixConfig>> {
-    let grants = store.load(root).map_err(fail)?;
+    let standing = standing(store, root)?;
     let (certain, errors) = certain(requested)?;
-    let granted = granted(&grants, requested, certain.as_ref());
+    let granted = granted(&standing, requested, certain.as_ref());
     if granted == Some(requested) {
         return Ok(granted.cloned());
     }
@@ -415,6 +603,7 @@ fn caches_allowed_in(
     if granted.is_some() {
         return Ok(granted.cloned());
     }
+    let ask = ask.filter(|_| standing.ignored().is_none());
     let (Some(certain), Some(ask)) = (certain, ask) else {
         return Ok(None);
     };
@@ -426,7 +615,7 @@ fn caches_allowed_in(
     }
     let grant = Grant::NixConfig(certain.clone());
     let named = Named::source(root, flake, false);
-    record(store, root, grant, grants.project().is_some(), &named)?;
+    record(store, root, grant, &standing.first(&named))?;
     Ok(Some(certain))
 }
 
@@ -513,9 +702,16 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
     else {
         unreachable!("hook_grant returns a hook grant")
     };
-    let grants = store.load(&root).map_err(fail)?;
-    if grants.hook(flake, attribute, sha256).is_some() {
+    let standing = standing(store, &root)?;
+    let grants = standing.grants();
+    if grants.is_some_and(|grants| grants.hook(flake, attribute, sha256).is_some()) {
         return Ok(true);
+    }
+    if let Some(ignored) = standing.ignored() {
+        return Err(Error::msg(format!(
+            "not running the shellHook of {}#{attribute}: {ignored}",
+            root.display()
+        )));
     }
     let named = Named::source(&root, flake, path_source);
     let hook = captured.shell_hook().unwrap_or_default();
@@ -530,14 +726,14 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured, path_source: bool) -
             .confirm_trust("Allow it for this project?", false)?
             .is_yes()
         {
-            record(store, &root, grant, grants.project().is_some(), &named)?;
+            record(store, &root, grant, &standing.first(&named))?;
             return Ok(true);
         }
     }
     Err(Error::msg(format!(
         "not running the shellHook of {}#{attribute}: it is not trusted.\nReview it in 'jdix env --json' (variable shellHook), then allow it with:\n  {}",
         root.display(),
-        allow_command_for(&named, &grant, grants.project().is_some())
+        allow_command_for(&named, &grant, &standing.first(&named))
     )))
 }
 
@@ -570,12 +766,13 @@ fn check_env_project(store: &TrustStore, root: &Path, grant: &Grant) -> Result<(
     if project == root {
         return Ok(());
     }
-    let trusted = store.load(&project).map_err(fail)?.project().is_some();
+    let named = Named::path(&project);
+    let first = standing(store, &project)?.first(&named);
     Err(Error::msg(format!(
         "{grant} cannot be allowed for {} alone: it belongs to the Git repository {}. Allow it for the whole repository with:\n  {}",
         shown(root),
         shown(&project),
-        allow_command(&project, grant, trusted)
+        allow_command_for(&named, grant, &first)
     )))
 }
 
@@ -587,7 +784,10 @@ fn still_allowed(store: &TrustStore, root: &Path, name: Option<&str>) -> Result<
     if project == root {
         return Ok(());
     }
-    let grants = store.load(&project).map_err(fail)?;
+    let standing = standing_of(store, root, project.clone())?;
+    let Some(grants) = standing.grants() else {
+        return Ok(());
+    };
     let mut names = grants.env_names();
     names.retain(|allowed| name.is_none_or(|name| allowed.eq_ignore_ascii_case(name)));
     if names.is_empty() {
@@ -608,20 +808,15 @@ fn still_allowed(store: &TrustStore, root: &Path, name: Option<&str>) -> Result<
 }
 
 fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<Vec<String>> {
-    let root = captured
-        .origin
-        .as_ref()
-        .map(|origin| env_project(&origin.root))
+    let standing = store
+        .zip(captured.origin.as_ref())
+        .map(|(store, origin)| standing_of(store, &origin.root, env_project(&origin.root)?))
         .transpose()?;
-    let grants = store
-        .zip(root.as_deref())
-        .map(|(store, root)| store.load(root).map_err(fail))
-        .transpose()?;
-    let accepted = grants
+    let accepted = standing
         .as_ref()
+        .and_then(Standing::grants)
         .map(ProjectGrants::env_names)
         .unwrap_or_default();
-    let trusted = grants.as_ref().is_some_and(|g| g.project().is_some());
     let origin = captured.origin.clone();
     let code: Vec<String> = captured
         .code_bearing()
@@ -631,6 +826,10 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
     let named = |root: &Path| match &origin {
         Some(origin) if origin.root == root => Named::source(root, &origin.flake, false),
         _ => Named::path(root),
+    };
+    let ignored = match standing.as_ref().is_some_and(|s| s.ignored().is_some()) {
+        true => ", and you chose not to trust this project",
+        false => "",
     };
     Ok(captured
         .data_only(&accepted)
@@ -642,11 +841,12 @@ fn data_only_in(store: Option<&TrustStore>, captured: &mut Captured) -> Result<V
                 "it can change what jdix, mise, Nix or Go trust or fetch"
             };
             let what = format!("left out {} from the dev shell: {why}", visible(name));
-            match (&root, Grant::env(name)) {
-                (Some(root), Ok(grant)) => format!(
-                    "{what}; allow it with: {}",
-                    allow_command_for(&named(root), &grant, trusted)
-                ),
+            match (&standing, Grant::env(name)) {
+                (Some(standing), Ok(grant)) => {
+                    let first: Vec<Named> = standing.untrusted().into_iter().map(named).collect();
+                    let command = allow_command_for(&named(&standing.project), &grant, &first);
+                    format!("{what}{ignored}; allow it with: {command}")
+                }
                 (None, _) => format!("{what}, and this flake has no local project to allow it for"),
                 (_, Err(_)) => what,
             }
@@ -701,27 +901,167 @@ fn directory_hint(path: &Path, err: Error) -> Error {
     }
 }
 
+/// The recorded projects that `path` can mean although it's no directory now:
+/// as typed, or below the real path of what is left of it.
+fn gone(store: &TrustStore, path: &Path) -> Result<Vec<PathBuf>> {
+    let path = path
+        .to_str()
+        .and_then(|text| text.strip_prefix("path:"))
+        .map_or(path, Path::new);
+    if path.is_dir() {
+        return Ok(Vec::new());
+    }
+    let typed: PathBuf = std::path::absolute(path)?.components().collect();
+    let mut roots = Vec::new();
+    for there in typed.ancestors() {
+        if let (Ok(real), Ok(rest)) = (there.canonicalize(), typed.strip_prefix(there)) {
+            roots.push(real.join(rest).components().collect());
+            break;
+        }
+    }
+    if !roots.contains(&typed) {
+        roots.push(typed);
+    }
+    // A record that can't be read is one, too.
+    roots.retain(|root: &PathBuf| {
+        store
+            .project_file(root)
+            .is_ok_and(|file| file.exists() || !matches!(store.answer(root), Ok(None)))
+    });
+    Ok(roots)
+}
+
+/// Record a no, which takes every grant along.
+fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
+    check_home(store, false)?;
+    let had = !matches!(store.show(root), Ok(None));
+    let before = store.answer(root).ok().flatten();
+    let changed = store.set_answer(root, answer, ANSWER_VIA).map_err(|err| {
+        Error::msg(format!(
+            "could not record that {} is not trusted, and an earlier yes may still stand: {}",
+            shown(root),
+            fail(err)
+        ))
+    })?;
+    let name = shown(root);
+    if had {
+        println!("removed every grant for {name}");
+    } else {
+        println!("{name} had no grants");
+    }
+    match answer {
+        Answer::Declined if changed => println!(
+            "ignoring {name}: jdix won't use a grant for it or ask about it. To change that, run:\n  {}",
+            Named::path(root).trust("")
+        ),
+        Answer::Declined => println!("{name} was ignored already"),
+        _ if before == Some(Answer::Declined) => {
+            println!("{name} is no longer ignored, but still not trusted");
+        }
+        _ if changed => println!("recorded that {name} is not trusted"),
+        _ => println!("{name} was recorded as not trusted already"),
+    }
+    Ok(())
+}
+
+/// Record the yes of plain `jdix trust`.
+fn trust_project(store: &TrustStore, root: &Path) -> Result<()> {
+    check_home(store, true)?;
+    if store.answer(root).map_err(fail)?.is_none() {
+        // As in every release, grants recorded before count from now on. A yes
+        // alone would remove them. After a no there is nothing to keep.
+        store.allow(root, Grant::Project, VIA).map_err(fail)?;
+    }
+    if store
+        .set_answer(root, Answer::Trusted, ANSWER_VIA)
+        .map_err(fail)?
+    {
+        println!("trusted {}", shown(root));
+        println!("{STILL_NEEDED}");
+    } else {
+        println!("{} was already trusted", shown(root));
+    }
+    Ok(())
+}
+
+/// What a yes doesn't cover in this version.
+const STILL_NEEDED: &str = "its shellHook, variables that carry code, Go modules and caches still need a grant each, which jdix names when it needs one";
+
+/// Fail if the Git repository around the source at `root` is ignored, or if
+/// the source is and this is for single `grants`: a yes would not count, and
+/// an old command must not undo that choice.
+fn check_ignored(store: &TrustStore, root: &Path, grants: bool) -> Result<()> {
+    match refusals(store, root)?
+        .iter()
+        .find(|no| no.declined && (grants || no.root != root))
+    {
+        Some(no) => Err(Error::msg(ignored(&no.root))),
+        None => Ok(()),
+    }
+}
+
+/// Say when what was just allowed for the source at `root` doesn't count,
+/// because the Git repository around it isn't trusted.
+fn repository_refuses(store: &TrustStore, root: &Path) -> Result<()> {
+    if let Some(no) = refusals(store, root)?.iter().find(|no| no.root != root) {
+        println!(
+            "it does not count yet: the Git repository {} around it is not trusted. Trust that with:\n  {}",
+            shown(&no.root),
+            Named::path(&no.root).trust("")
+        );
+    }
+    Ok(())
+}
+
 pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     let (show, kind, path) = show_args(cmd.show, cmd.path)?;
     let path = path.as_deref().unwrap_or(Path::new("."));
-    let project = Project::find(path).map_err(|err| directory_hint(path, err))?;
-    let root = project.root.clone();
-    let store = store()?;
     let changes = !cmd.allow.is_empty() || !cmd.revoke.is_empty();
-    if cmd.untrust && (changes || show) {
-        return Err(Error::msg("--untrust cannot be combined with other flags"));
-    }
-    if cmd.untrust {
-        if store.untrust(&root).map_err(fail)? {
-            println!("removed every grant for {}", shown(&root));
-        } else {
-            println!("{} had no grants", shown(&root));
+    for (flag, given, other) in [
+        ("--untrust", cmd.untrust, cmd.ignore),
+        ("--ignore", cmd.ignore, cmd.untrust),
+    ] {
+        if given && (changes || show || other) {
+            return Err(Error::Usage(format!(
+                "{flag} cannot be combined with other flags"
+            )));
         }
-        still_allowed(&store, &root, None)?;
-        return Ok(());
+    }
+    let store = store()?;
+    let no = match (cmd.untrust, cmd.ignore) {
+        (true, _) => Some(Answer::Revoked),
+        (_, true) => Some(Answer::Declined),
+        _ => None,
+    };
+    let found = Project::find(path);
+    let settled = no.is_some() || (show && !changes && kind.is_none());
+    // Without a slash at the end, which some systems accept after a file.
+    let there = path.components().collect::<PathBuf>().exists();
+    if settled && (found.is_err() || there) {
+        let gone = gone(&store, path)?;
+        for root in &gone {
+            match no {
+                Some(no) => refuse(&store, root, no)?,
+                None => list(&store, root, true)?,
+            }
+        }
+        if !gone.is_empty() {
+            return Ok(());
+        }
+    }
+    let project = found.map_err(|err| directory_hint(path, err))?;
+    let root = project.root.clone();
+    if let Some(no) = no {
+        return refuse(&store, &root, no);
     }
     if !changes && !show {
-        return allow(&store, &root, Grant::Project);
+        check_ignored(&store, &root, false)?;
+        trust_project(&store, &root)?;
+        return repository_refuses(&store, &root);
+    }
+    if !cmd.allow.is_empty() {
+        check_ignored(&store, &root, true)?;
+        check_home(&store, true)?;
     }
     // Before anything is changed.
     for arg in &cmd.allow {
@@ -731,8 +1071,22 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     }
     for arg in &cmd.revoke {
         let revoke = Revoke::parse(arg).map_err(fail)?;
+        let answer = store.answer(&root).map_err(fail)?;
+        let yes = matches!(answer, Some(Answer::Trusted | Answer::ContentsOnly));
+        if yes && revoke == Revoke::Grant(Grant::Project) {
+            refuse(&store, &root, Answer::Revoked)?;
+            println!("revoked 1 grant(s) matching {arg}");
+            continue;
+        }
         let removed = store.revoke(&root, &revoke).map_err(fail)?;
         println!("revoked {removed} grant(s) matching {arg}");
+        if yes && !of_caches(&revoke) {
+            println!(
+                "{} is still trusted; to take that back, run:\n  {}",
+                shown(&root),
+                Named::path(&root).trust("--untrust ")
+            );
+        }
         match &revoke {
             Revoke::Grant(Grant::Env { name }) => still_allowed(&store, &root, Some(name))?,
             Revoke::Grant(Grant::Project) => still_allowed(&store, &root, None)?,
@@ -788,8 +1142,11 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         };
         allow(&store, &root, grant)?;
     }
+    if !cmd.allow.is_empty() {
+        repository_refuses(&store, &root)?;
+    }
     if show {
-        list(&store, &root)?;
+        list(&store, &root, false)?;
         still_allowed(&store, &root, None)?;
     }
     if let Some(kind) = kind {
@@ -800,9 +1157,17 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
     Ok(())
 }
 
-fn allow(store: &TrustStore, root: &Path, grant: Grant) -> Result<()> {
-    let text = visible(&grant.to_string());
-    if store.allow(root, grant, VIA).map_err(fail)? {
+/// Whether `revoke` is about caches, which no yes to a project covers.
+fn of_caches(revoke: &Revoke) -> bool {
+    matches!(
+        revoke,
+        Revoke::AllNixConfig | Revoke::NixConfig { .. } | Revoke::Grant(Grant::NixConfig(_))
+    )
+}
+
+fn allow(store: &TrustStore, root: &Path, new: Grant) -> Result<()> {
+    let text = visible(&new.to_string());
+    if grant(store, root, new)? {
         println!("allowed {text} for {}", shown(root));
     } else {
         println!("{text} was already allowed for {}", shown(root));
@@ -810,30 +1175,84 @@ fn allow(store: &TrustStore, root: &Path, grant: Grant) -> Result<()> {
     Ok(())
 }
 
-fn list(store: &TrustStore, root: &Path) -> Result<()> {
-    let Some(grants) = store.show(root).map_err(fail)? else {
-        println!("{} has no grants", shown(root));
-        return Ok(());
+/// The answer for a project, its grants and the store. A project that is
+/// `gone` has no repository around it.
+fn list(store: &TrustStore, root: &Path, gone: bool) -> Result<()> {
+    let answered = store.answered(root).map_err(fail)?;
+    let answer = answered.as_ref().map(|answered| answered.answer());
+    let refused = !matches!(answer, None | Some(Answer::Trusted | Answer::ContentsOnly));
+    let grants = match store.show(root) {
+        // Beside a no it doesn't matter what else is there.
+        Err(_) if refused => None,
+        grants => grants.map_err(fail)?,
     };
-    println!("{}", shown(root));
-    if grants.project().is_none() && !grants.entries().is_empty() {
-        println!("  (not trusted: these grants apply once 'project' is allowed)");
+    match &grants {
+        Some(_) => println!("{}", shown(root)),
+        None => println!("{} has no grants", shown(root)),
     }
-    for entry in grants.entries() {
-        let what = entry.grant().map_or_else(
-            || format!("{} (unknown to jdix)", entry.kind()),
-            Grant::to_string,
-        );
-        let mut line = format!("  {what}");
-        if let Some(granted) = entry.granted() {
-            line += &format!("  granted {granted}");
-        }
-        if let Some(via) = entry.via() {
-            line += &format!(" via {via}");
-        }
-        println!("{}", visible(&line));
+    let what = match answer {
+        None => "no answer for the whole project",
+        Some(Answer::Trusted) => "trusted",
+        Some(Answer::ContentsOnly) => "trusted only with exact contents",
+        Some(Answer::Declined) => "ignored: never trusted, and never asked about",
+        Some(_) => "not trusted: a yes was taken back, or the record is not understood",
+    };
+    let mut line = format!("  answer: {what}");
+    if let Some((granted, via)) = answered.as_ref().and_then(|a| a.granted().zip(a.via())) {
+        line += &format!("  recorded {granted} via {via}");
     }
+    println!("{}", one_line(&line));
+    if answer == Some(Answer::Trusted) {
+        println!("  ({STILL_NEEDED})");
+    }
+    if !gone {
+        for no in refusals(store, root)?.iter().filter(|no| no.root != *root) {
+            println!(
+                "  (the Git repository {} around it is {}, so nothing here counts)",
+                shown(&no.root),
+                if no.declined {
+                    "ignored"
+                } else {
+                    "not trusted"
+                }
+            );
+        }
+    }
+    if let Some(grants) = &grants {
+        // `trust` is the answer above.
+        let entries = grants.entries().iter().filter(|e| e.kind() != "trust");
+        if refused {
+            println!("  (nothing below counts)");
+        } else if grants.project().is_none() && entries.clone().next().is_some() {
+            println!("  (not trusted: these grants apply once 'project' is allowed)");
+        }
+        for entry in entries {
+            println!("{}", one_line(&entry_line(entry)));
+        }
+    }
+    println!("  store: {}", shown(store.dir()));
     Ok(())
+}
+
+fn entry_line(entry: &trust::Entry) -> String {
+    let text = |key: &str| entry.raw().get(key).and_then(|value| value.as_str());
+    let mut line = match (entry.grant(), entry.kind()) {
+        (Some(grant), _) => format!("  {grant}"),
+        (None, "contents") => format!(
+            "  contents:{}#{}=sha256:{} (not used by this version)",
+            text("flake").unwrap_or("?"),
+            text("attribute").unwrap_or("?"),
+            text("sha256").unwrap_or("?")
+        ),
+        (None, kind) => format!("  {kind} (unknown to jdix)"),
+    };
+    if let Some(granted) = entry.granted() {
+        line += &format!("  granted {granted}");
+    }
+    if let Some(via) = entry.via() {
+        line += &format!(" via {via}");
+    }
+    line
 }
 
 /// Refuse a pinned grant whose pin is not the current artifact's. A hook
@@ -1007,12 +1426,11 @@ fn current_caches(ctx: &Context, project: &Project) -> Result<Vec<(NixConfig, Ni
     if sets.is_empty()
         && let Some((file, dir, owner, requested)) = elsewhere
     {
-        let trusted = grants(&owner)?.project().is_some();
         return Err(Error::msg(format!(
             "the caches and keys in {} belong to the project {}. Allow them for that project with:\n  {}",
             file.display(),
             owner.display(),
-            allow_command(dir, &Grant::NixConfig(requested), trusted)
+            allow_command(&owner, dir, &Grant::NixConfig(requested))?
         )));
     }
     if sets.is_empty() {
@@ -1046,17 +1464,270 @@ mod tests {
     fn allow_commands_quote_and_trust_the_project_first() {
         let _watchdog = crate::app::watchdog::Watchdog::start();
         let grant = Grant::hook(".", "devShells.x86_64-linux.default", &"a".repeat(64)).unwrap();
+        let named = Named::path(Path::new("/src/my proj"));
         assert_eq!(
-            allow_command(Path::new("/src/my proj"), &grant, false),
+            allow_command_for(&named, &grant, std::slice::from_ref(&named)),
             format!(
                 "jdix trust '/src/my proj' && jdix trust --allow 'hook:.#devShells.x86_64-linux.default=sha256:{}' '/src/my proj'",
                 "a".repeat(64)
             )
         );
         assert_eq!(
-            allow_command(Path::new("/src/p"), &Grant::Project, true),
+            allow_command_for(&Named::path(Path::new("/src/p")), &Grant::Project, &[]),
             "jdix trust --allow project /src/p"
         );
+        // Such a path needs `cd`, once for each directory.
+        let odd = Named::path(Path::new("/src/a?b=c"));
+        let first = [Named::path(Path::new("/src")), odd.clone()];
+        assert_eq!(
+            allow_command_for(&odd, &Grant::Project, &first),
+            "jdix trust /src && cd '/src/a?b=c' && jdix trust . && jdix trust --allow project ."
+        );
+    }
+
+    /// A store and a project directory, both canonical.
+    fn project() -> (tempfile::TempDir, TrustStore, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        (dir, TrustStore::new(base.join("trust")).unwrap(), root)
+    }
+
+    /// What a release up to 1.3.0 records after a no, which it doesn't know.
+    fn all_grants(store: &TrustStore, root: &Path, caches: &NixConfig) {
+        let sha = trust::sha256_hex(b"echo hi");
+        for grant in [
+            Grant::Project,
+            Grant::hook(".", "devShells.x86_64-linux.default", &sha).unwrap(),
+            Grant::env("LD_PRELOAD").unwrap(),
+            Grant::NixConfig(caches.clone()),
+        ] {
+            store.allow(root, grant, VIA).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_no_beats_every_grant_beside_it() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let caches = NixConfig::new(["https://a.example"], ["k:1"]).unwrap();
+        for answer in [Answer::Declined, Answer::Revoked] {
+            let (_dir, store, root) = project();
+            let ask = |yes: bool| {
+                let mut asked = false;
+                let mut ask = |_: &str| {
+                    asked = true;
+                    Ok(yes)
+                };
+                let used =
+                    caches_allowed_in(&store, &root, ".", "x", &caches, Some(&mut ask)).unwrap();
+                (asked, used.is_some())
+            };
+            let variables = || {
+                let mut shell = captured(&root, "echo hi");
+                shell.env["variables"]["LD_PRELOAD"] =
+                    serde_json::json!({ "type": "exported", "value": "/x.so" });
+                data_only_in(Some(&store), &mut shell).unwrap().join("\n")
+            };
+            let hook = || hook_allowed_in(&store, &captured(&root, "echo hi"), false);
+            all_grants(&store, &root, &caches);
+            assert_eq!(ask(false), (false, true));
+            assert!(hook().unwrap());
+            assert_eq!(variables(), "");
+
+            store.set_answer(&root, answer, ANSWER_VIA).unwrap();
+            all_grants(&store, &root, &caches);
+            let declined = answer == Answer::Declined;
+            // Only a declined project is never asked about.
+            assert_eq!(ask(false), (!declined, false), "{answer:?}");
+            let err = hook().unwrap_err().to_string();
+            assert_eq!(err.contains("is ignored: you chose"), declined, "{err}");
+            let left_out = variables();
+            assert!(left_out.contains("left out LD_PRELOAD"), "{left_out}");
+            assert!(
+                left_out.contains(&format!(
+                    "allow it with: jdix trust {0} && jdix trust --allow env:LD_PRELOAD {0}",
+                    root.display()
+                )),
+                "{left_out}"
+            );
+            assert_eq!(left_out.contains("you chose not to"), declined);
+
+            if declined {
+                assert!(record(&store, &root, Grant::Project, &[]).is_err());
+                assert_eq!(store.answer(&root).unwrap(), Some(Answer::Declined));
+                continue;
+            }
+            // A yes to a question starts anew with only that grant.
+            assert_eq!(ask(true), (true, true));
+            assert_eq!(store.answer(&root).unwrap(), None);
+            assert_eq!(store.load(&root).unwrap().grants().count(), 1);
+            assert!(hook().is_err());
+        }
+    }
+
+    #[test]
+    fn a_no_counts_for_the_repository_and_the_source_in_it() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let caches = NixConfig::new(["https://a.example"], ["k:1"]).unwrap();
+        for answer in [Answer::Declined, Answer::Revoked] {
+            for inner in [false, true] {
+                let (_dir, store, repository) = project();
+                let source = repository.join("N");
+                std::fs::create_dir_all(repository.join(".git")).unwrap();
+                std::fs::create_dir(&source).unwrap();
+                all_grants(&store, &repository, &caches);
+                all_grants(&store, &source, &caches);
+                let shell = captured(&source, "echo hi");
+                assert!(hook_allowed_in(&store, &shell, true).unwrap());
+                let no = if inner { &source } else { &repository };
+                store.set_answer(no, answer, ANSWER_VIA).unwrap();
+                all_grants(&store, no, &caches);
+                assert!(hook_allowed_in(&store, &shell, true).is_err());
+                let mut shell = shell;
+                shell.env["variables"]["LD_PRELOAD"] =
+                    serde_json::json!({ "type": "exported", "value": "/x.so" });
+                let warnings = data_only_in(Some(&store), &mut shell).unwrap();
+                assert_eq!(warnings.len(), 1);
+                // The command names what has to be trusted.
+                let first = match inner {
+                    true => format!("jdix trust path:{} && ", source.display()),
+                    false => format!("jdix trust {} && ", repository.display()),
+                };
+                assert!(
+                    warnings[0].contains(&format!("allow it with: {first}jdix trust --allow")),
+                    "{warnings:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_trust_is_a_yes_and_keeps_grants_of_an_open_project() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let (_dir, store, root) = project();
+        let variable = || Grant::env("LD_PRELOAD").unwrap();
+        // Recorded before the project is trusted, as in every release.
+        assert!(grant(&store, &root, variable()).unwrap());
+        assert!(!standing(&store, &root).unwrap().granted);
+        trust_project(&store, &root).unwrap();
+        assert_eq!(store.answer(&root).unwrap(), Some(Answer::Trusted));
+        let answered = store.answered(&root).unwrap().unwrap();
+        assert_eq!(answered.via(), Some(ANSWER_VIA));
+        assert_eq!(store.load(&root).unwrap().env_names(), ["LD_PRELOAD"]);
+
+        // Nothing from before a no comes back, nor does a narrow grant become
+        // a yes.
+        for answer in [Answer::Revoked, Answer::Declined] {
+            store.set_answer(&root, answer, ANSWER_VIA).unwrap();
+            store.allow(&root, variable(), VIA).unwrap();
+            trust_project(&store, &root).unwrap();
+            assert!(store.load(&root).unwrap().env_names().is_empty());
+        }
+        store
+            .set_answer(&root, Answer::Revoked, ANSWER_VIA)
+            .unwrap();
+        store.allow(&root, variable(), VIA).unwrap();
+        assert!(grant(&store, &root, Grant::Project).unwrap());
+        assert_eq!(store.answer(&root).unwrap(), None);
+        let grants = store.load(&root).unwrap();
+        assert_eq!(grants.grants().collect::<Vec<_>>(), [&Grant::Project]);
+    }
+
+    #[test]
+    fn nothing_is_recorded_in_the_home_of_another_account() {
+        let store = Path::new("/home/u/.local/state/jdix/trust");
+        let home = Some(Path::new("/home/u"));
+        // Whose the paths are that exist.
+        let check = |home, me: u32, yes, owners: &[(&str, u32)]| {
+            check_home_of(store, home, me, yes, |path| {
+                let found = owners.iter().find(|(name, _)| Path::new(name) == path);
+                Ok(found.map(|(_, uid)| *uid))
+            })
+        };
+        let there = "/home/u/.local/state/jdix/trust";
+        let bare = [("/", 0), ("/home", 0), ("/home/u", 1000)];
+        let [root, user, other] = [0, 1000, 1001];
+        for yes in [true, false] {
+            check(home, user, yes, &bare).unwrap();
+            // The store would be made in the user's directory, whether or not
+            // HOME names it.
+            for me in [root, other] {
+                for home in [home, None] {
+                    let err = check(home, me, yes, &bare).unwrap_err().to_string();
+                    assert!(err.contains("/home/u, which belongs to another"), "{err}");
+                }
+            }
+            // Directories that belong to root are for everybody.
+            check(home, other, yes, &[("/", 0), ("/home", 0)]).unwrap();
+            // An earlier run as root can have made a part of the path.
+            let part = [&bare[..], &[("/home/u/.local", 0)]].concat();
+            assert!(check(home, root, yes, &part).is_err());
+        }
+        // A store that is there takes no yes in another's home. The store
+        // itself says whether it takes a no.
+        for owner in [root, user] {
+            let whole = [&bare[..], &[(there, owner)]].concat();
+            assert!(check(home, root, true, &whole).is_err());
+            check(home, root, false, &whole).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_yes_brings_back_nothing_that_was_taken_back_with_an_earlier_one() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let (_dir, store, root) = project();
+        trust_project(&store, &root).unwrap();
+        grant(&store, &root, Grant::env("LD_PRELOAD").unwrap()).unwrap();
+        // As an earlier release does it, which knows only the grant.
+        let project = Revoke::Grant(Grant::Project);
+        assert_eq!(store.revoke(&root, &project).unwrap(), 1);
+        assert_eq!(store.answer(&root).unwrap(), Some(Answer::Revoked));
+        trust_project(&store, &root).unwrap();
+        assert_eq!(store.answer(&root).unwrap(), Some(Answer::Trusted));
+        assert!(store.load(&root).unwrap().env_names().is_empty());
+    }
+
+    /// Nothing in an ignored repository is trusted or allowed on its own, and
+    /// a failed command removes nothing either.
+    #[test]
+    fn an_ignored_repository_decides_for_the_sources_in_it() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let (_dir, store, repository) = project();
+        let source = repository.join("N");
+        std::fs::create_dir_all(repository.join(".git")).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        for (answer, fails) in [(Answer::Revoked, false), (Answer::Declined, true)] {
+            store.set_answer(&repository, answer, ANSWER_VIA).unwrap();
+            for grants in [false, true] {
+                let checked = check_ignored(&store, &source, grants);
+                assert_eq!(checked.is_err(), fails, "{answer:?} {grants}");
+            }
+            // Its own no is for a yes to end, but not for a single grant.
+            assert!(check_ignored(&store, &repository, false).is_ok());
+            assert_eq!(check_ignored(&store, &repository, true).is_err(), fails);
+        }
+    }
+
+    #[test]
+    fn a_no_that_is_not_understood_stays() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let (_dir, store, root) = project();
+        store
+            .set_answer(&root, Answer::Revoked, ANSWER_VIA)
+            .unwrap();
+        let project = store.project_file(&root).unwrap();
+        let file = store
+            .dir()
+            .join("v1/refusals")
+            .join(project.file_name().unwrap());
+        std::fs::write(&file, r#"{"format": 2}"#).unwrap();
+        let err = grant(&store, &root, Grant::Project).unwrap_err();
+        assert!(err.to_string().contains("can't undo"), "{err}");
+        assert!(!project.exists() && file.exists());
+        // Only a yes to the whole project ends it.
+        trust_project(&store, &root).unwrap();
+        assert_eq!(store.answer(&root).unwrap(), Some(Answer::Trusted));
     }
 
     #[test]
