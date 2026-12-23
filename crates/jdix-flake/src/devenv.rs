@@ -547,6 +547,10 @@ fn capture_flake(
     let fetches = session.fetches();
     let selected = Select::DevShell((!attr.is_empty()).then_some(attr));
     let evaluation = session.evaluate_with(flake, selected, &fetches, missing)?;
+    if let Missing::Refuse = missing {
+        // A reused evaluation has not looked for its inputs.
+        evaluation.inputs(session)?;
+    }
     let flake = &evaluation.flake;
     let closure = &evaluation.resolved.closure;
     let origin = (!flake.is_remote()).then(|| Origin {
@@ -690,8 +694,9 @@ fn local_plan(
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
+    let inputs = evaluation.inputs(session)?;
     let mut options = jdix_nix_build::PlanOptions::new()
-        .with_inputs(evaluation.inputs(session)?)
+        .with_inputs(inputs)
         .with_fetches(fetches);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
@@ -709,6 +714,7 @@ fn local_plan(
     );
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
+    session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) =

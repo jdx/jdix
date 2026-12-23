@@ -74,6 +74,8 @@ pub struct Evaluation {
     // reused evaluation needs them.
     inputs: OnceCell<FetchedSources>,
     missing: Missing,
+    // The settings of this flake, which may not be the last one opened.
+    applied: nix_config::Applied,
 }
 
 /// What to do about a locked input that cannot be had.
@@ -87,14 +89,22 @@ pub(crate) enum Missing {
 
 impl Evaluation {
     /// The flake's locked inputs, fetched and verified now if the evaluation
-    /// was reused and nothing needed them yet.
+    /// was reused and nothing needed them yet. They come from the caches that
+    /// this flake was granted, whatever `session` has opened since. After
+    /// [Session::evaluate_available], an input that cannot be had now stays
+    /// unavailable to this evaluation.
     pub fn inputs(&self, session: &Session) -> Result<&FetchedSources> {
         if let Some(inputs) = self.inputs.get() {
             return Ok(inputs);
         }
-        let inputs = session.fetch_inputs(&self.flake, self.missing)?;
-        // The saved evaluation succeeded, so it did not need a skipped one.
-        session.warn_skipped(&self.flake, &inputs);
+        let inputs = session.fetch_inputs(&self.flake, &self.applied, self.missing)?;
+        // The build may fail for want of one of these before it can warn.
+        for label in inputs.warnings().keys() {
+            session.report.debug(&format!(
+                "flake input '{label}' is unavailable: {}",
+                inputs.unavailable()[*label]
+            ));
+        }
         Ok(self.inputs.get_or_init(|| inputs))
     }
 }
@@ -215,7 +225,8 @@ impl Session {
 
     fn open_with(&self, flake: &FlakeRef, missing: Missing) -> Result<(Flake, FetchedSources)> {
         let flake = self.open_source(flake)?;
-        let inputs = self.fetch_inputs(&flake, missing)?;
+        let applied = self.applied.borrow().clone();
+        let inputs = self.fetch_inputs(&flake, &applied, missing)?;
         Ok((flake, inputs))
     }
 
@@ -256,18 +267,22 @@ impl Session {
         Ok(flake)
     }
 
-    /// Fetch and verify the inputs in the lock of a prepared flake.
-    fn fetch_inputs(&self, flake: &Flake, missing: Missing) -> Result<FetchedSources> {
+    /// Fetch and verify the inputs in the lock of a prepared flake, from the
+    /// caches that `applied` allows.
+    fn fetch_inputs(
+        &self,
+        flake: &Flake,
+        applied: &nix_config::Applied,
+        missing: Missing,
+    ) -> Result<FetchedSources> {
         let snapshot = &flake.snapshot;
+        let (substituters, client) = self.caches(applied)?;
+        let substitute = |key: &str| self.substitute_with(&substituters, key);
         if let Missing::Refuse = missing {
-            snapshot.substitute_paths(&self.cache, &self.client.borrow(), |key| {
-                self.substitute(key)
-            })?;
+            snapshot.substitute_paths(&self.cache, &client, substitute)?;
             return Ok(snapshot.fetch_with(&self.cache, self.sender())?);
         }
-        let absent = snapshot.substitute_available(&self.cache, &self.client.borrow(), |key| {
-            self.substitute(key)
-        })?;
+        let absent = snapshot.substitute_available(&self.cache, &client, substitute)?;
         let mut inputs = snapshot.fetch_available(&self.cache, self.sender())?;
         inputs.explain(absent);
         let warned = inputs.warnings();
@@ -284,6 +299,15 @@ impl Session {
 
     /// Use the trusted cache settings of a flake for this command.
     fn apply(&self, applied: nix_config::Applied) -> Result<()> {
+        let (substituters, client) = self.caches(&applied)?;
+        *self.client.borrow_mut() = client;
+        *self.substituters.borrow_mut() = substituters;
+        *self.applied.borrow_mut() = applied;
+        Ok(())
+    }
+
+    /// The substituters and trusted keys that a flake's settings leave.
+    fn caches(&self, applied: &nix_config::Applied) -> Result<(Vec<String>, Client)> {
         let mut substituters = applied
             .substituters
             .clone()
@@ -302,11 +326,9 @@ impl Session {
             .map(String::as_str)
             .filter(|key| configured.iter().any(|c| c == key) || Client::with_keys(&[key]).is_ok())
             .collect();
-        *self.client.borrow_mut() = Client::with_keys(&keys)
+        let client = Client::with_keys(&keys)
             .map_err(|err| Error::msg(format!("invalid trusted-public-keys: {err}")))?;
-        *self.substituters.borrow_mut() = substituters;
-        *self.applied.borrow_mut() = applied;
-        Ok(())
+        Ok((substituters, client))
     }
 
     pub fn fetches(&self) -> LockedFetches<'_, Send> {
@@ -320,10 +342,12 @@ impl Session {
     /// error. Offline, a network substituter has nothing, so only local
     /// caches can hit. Callers verify what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
+        self.substitute_with(&self.substituters.borrow(), key)
+    }
+
+    fn substitute_with(&self, substituters: &[String], key: &str) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
-        let result = substitute_from(&self.substituters.borrow(), &self.http, key, |msg| {
-            debug.push(msg)
-        });
+        let result = substitute_from(substituters, &self.http, key, |msg| debug.push(msg));
         for msg in debug {
             self.report.debug(&msg);
         }
@@ -376,6 +400,7 @@ impl Session {
     /// Warn about each input that a server answered for with something
     /// unusable, once. Call this only after an evaluation of `inputs`
     /// succeeded, and so did without them. [Self::resolve] does it itself.
+    /// After a reused evaluation, the plan of a local build shows it instead.
     pub fn warn_skipped(&self, flake: &Flake, inputs: &FetchedSources) {
         for (input, warning) in inputs.warnings() {
             let key = (flake.url(), input.to_owned());
@@ -423,18 +448,34 @@ impl Session {
         missing: Missing,
     ) -> Result<Evaluation> {
         let flake = self.open_source(flake)?;
+        let applied = self.applied.borrow().clone();
         let inputs = OnceCell::new();
-        let uncached =
-            flake.is_remote() || self.environment.is_some() || !self.overrides.is_empty();
-        let cache = if uncached { None } else { self.evaluations() };
+        let never = if flake.is_remote() {
+            Some("a remote flake")
+        } else if self.environment.is_some() {
+            Some("impure")
+        } else if !self.overrides.is_empty() {
+            Some("has overridden inputs")
+        } else {
+            None
+        };
+        let cache = match never {
+            Some(_) => None,
+            None => self.evaluations(),
+        };
         let Some(cache) = cache else {
-            let fetched = self.fetch_inputs(&flake, missing)?;
+            let fetched = self.fetch_inputs(&flake, &applied, missing)?;
             let resolved = self.resolve(&flake, &fetched, installable, fetches)?;
+            if let Some(reason) = never {
+                self.report
+                    .debug(&format!("evaluated {}: not saved, {reason}", flake.url()));
+            }
             return Ok(Evaluation {
                 flake,
                 resolved,
                 inputs: fetched.into(),
                 missing,
+                applied,
             });
         };
         let system = self.system();
@@ -443,7 +484,7 @@ impl Session {
             .snapshot
             .activation_key(&flake.root, &system, installable, &salt);
         let found = cache.resolve(&key, &flake.snapshot, || {
-            let fetched = self.fetch_inputs(&flake, missing)?;
+            let fetched = self.fetch_inputs(&flake, &applied, missing)?;
             flake
                 .snapshot
                 .resolve_installable_traced(
@@ -466,6 +507,7 @@ impl Session {
             resolved: found.resolved,
             inputs,
             missing,
+            applied,
         })
     }
 
@@ -1165,7 +1207,10 @@ impl Session {
             Ok(Some(package))
         });
         match restored {
-            Ok(Some(package)) => return relocate(package),
+            Ok(Some(package)) => {
+                self.warn_skipped(flake, inputs);
+                return relocate(package);
+            }
             Ok(None) => {}
             Err(err) => self.report.debug(&format!("restoring {logical}: {err}")),
         }
@@ -1204,6 +1249,7 @@ impl Session {
         );
         substituter.flush_debug(&*self.report);
         let recorded = recorded?;
+        self.warn_skipped(flake, inputs);
         task.finish();
         check_no_build_for_plan(self.no_build, recorded.plan().builds())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
@@ -2299,7 +2345,8 @@ mod tests {
                 Missing::Refuse
             };
             let flake = session.prepare(flake)?;
-            session.fetch_inputs(&flake, missing).map(|_| ())
+            let applied = nix_config::Applied::default();
+            session.fetch_inputs(&flake, &applied, missing).map(|_| ())
         };
         let refuses = |(inputs, refused): (&[&str], &str)| {
             for available in [false, true] {

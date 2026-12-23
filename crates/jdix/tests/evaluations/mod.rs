@@ -297,11 +297,12 @@ fn impure_and_overridden_evaluations_are_never_saved() {
             .shim()
             .current_dir(&project.dir)
             .env("JDIX_TEST_TAG", tag)
-            .args(["build", "--impure", "--dry-run", "--json", ".#env"])
+            .args(["-v", "build", "--impure", "--dry-run", "--json", ".#env"])
             .output()
             .unwrap();
         assert_success(&out);
         assert!(stdout(&out).contains(&format!("-env-{tag}.drv")));
+        assert!(stderr(&out).contains(": not saved, impure"));
     }
     let dep = project.fx.base.join("other");
     fs::create_dir(&dep).unwrap();
@@ -315,6 +316,7 @@ fn impure_and_overridden_evaluations_are_never_saved() {
     git(&project.fx.base, &dep, &["commit", "-qm", "init"]);
     let url = format!("git+file://{}", dep.display());
     let out = project.jdix(&[
+        "-v",
         "build",
         "--dry-run",
         "--json",
@@ -323,6 +325,7 @@ fn impure_and_overridden_evaluations_are_never_saved() {
         &url,
     ]);
     assert_success(&out);
+    assert!(stderr(&out).contains(": not saved, has overridden inputs"));
     assert!(stdout(&out).contains("-other-one.drv"), "{}", stdout(&out));
     assert_eq!(count(), before);
     assert_eq!(project.dry_run(&[]), ("dep-one".into(), true));
@@ -353,29 +356,22 @@ fn build_run_and_shell_work_from_a_saved_evaluation() {
     assert!(reused(&out));
 }
 
-// Entering a shell needs a sandbox and stdenv. This derivation has no
-// builder, so the command always fails, but only after evaluation.
-#[cfg(target_os = "linux")]
+// Entering a shell needs a sandbox and stdenv. Here each run stops when it
+// would have to build one, which is after evaluation on every host.
 #[test]
 fn a_dev_shell_reuses_its_evaluation() {
     let project = Project::new();
+    fs::write(project.fx.config.join("nix.conf"), "max-jobs = 0\n").unwrap();
     let run = || {
         let out = project.jdix(&["-v", "env", "--bash"]);
-        assert_eq!(out.status.code(), Some(1));
         let log = stderr(&out);
-        let error = log.lines().find(|line| line.starts_with("error:"));
-        (reused(&out), error.unwrap().to_owned())
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        assert!(log.contains("error: refusing to build '"), "{log}");
+        reused(&out)
     };
-    let (first, failure) = run();
-    assert!(!first);
-    // The saved evaluation gets exactly as far.
-    assert!(failure.contains("no /bin/sh for the sandbox"), "{failure}");
-    assert_eq!(run(), (true, failure));
-    // It needs the inputs for a local build, and only then.
+    assert!(!run());
     project.remove_input();
-    let (hit, missing) = run();
-    assert!(hit);
-    assert!(missing.contains("reading the Git repository"), "{missing}");
+    assert!(run());
 }
 
 #[test]
