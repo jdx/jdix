@@ -1508,3 +1508,117 @@ fn an_envrc_never_asks_or_trusts() {
     done(&fx, &[]);
     assert!(load().unwrap().contains(CODE));
 }
+
+/// Nothing in a project's `jdix.toml` keeps the user from taking something
+/// back, or from seeing what is recorded.
+#[test]
+fn a_no_does_not_depend_on_valid_caches() {
+    const URL: &str = "extra-substituters = [\"https://a.example/x y\"]\n";
+    const KEY: &str =
+        "extra-substituters = [\"https://a.example\"]\nextra-trusted-public-keys = [\"no key\"]\n";
+    super::in_parallel(4, |case| {
+        let (toml, below) = ([URL, KEY][case / 2], case % 2 == 1);
+        let (fx, source, reference) = with_source();
+        let (root, by_reference) = match below {
+            true => (source, reference),
+            false => (fx.flake.clone(), format!("path:{}", fx.flake.display())),
+        };
+        let path = root.display().to_string();
+        let store = store(&fx);
+        let run = |args: &[&str], place: &str| {
+            let mut jdix = fx.jdix();
+            jdix.arg("trust")
+                .args(args)
+                .args((!place.is_empty()).then_some(place));
+            let out = jdix.current_dir(&root).output().unwrap();
+            (out.status.code(), stdout(&out) + &stderr(&out))
+        };
+        // The settings are those of the directory here in any case. A path in
+        // a repository means the repository.
+        let mut places = vec![by_reference.as_str()];
+        if !below {
+            places.extend([path.as_str(), ""]);
+        }
+        for place in places {
+            for (args, after) in [
+                (&["--ignore"][..], Some(Answer::Declined)),
+                (&["--untrust"], Some(Answer::Revoked)),
+                (&["--revoke", "project"], Some(Answer::Revoked)),
+                (&["--revoke", "nix-config"], Some(Answer::Trusted)),
+                (&["--revoke", "project", "--show"], Some(Answer::Revoked)),
+                (&["--show"], Some(Answer::Trusted)),
+            ] {
+                fs::remove_file(root.join("jdix.toml")).ok();
+                let (code, text) = run(&[], &by_reference);
+                assert_eq!(code, Some(0), "{text}");
+                assert_eq!(store.answer(&root).unwrap(), Some(Answer::Trusted));
+                fs::write(root.join("jdix.toml"), toml).unwrap();
+                let (code, text) = run(args, place);
+                assert_eq!(code, Some(0), "{args:?} {place}: {text}");
+                assert_eq!(
+                    store.answer(&root).unwrap(),
+                    after,
+                    "{args:?} {place}: {text}"
+                );
+                let shows = args.contains(&"--show");
+                assert_eq!(text.contains("\n  answer: "), shows, "{text}");
+                assert_eq!(text.contains("not using the caches"), shows, "{text}");
+            }
+        }
+        // What can't be combined says so, and not something about caches.
+        for no in ["--ignore", "--untrust"] {
+            let (code, text) = run(&[no, "--attribute", "default"], &path);
+            assert_ne!(code, Some(0));
+            assert!(text.contains("cannot be combined"), "{text}");
+        }
+    });
+}
+
+/// Without a record of its own, a source in a repository with a yes is not
+/// "nothing to take back".
+#[test]
+fn a_no_that_fails_names_the_yes_of_the_repository() {
+    if is_root() {
+        return;
+    }
+    let (fx, source, reference) = with_source();
+    let v1 = store(&fx).dir().join("v1");
+    let dirs = [v1.join("projects"), v1.join("refusals"), v1];
+    let failing = |no: &str| {
+        for dir in &dirs {
+            mode(dir, 0o500);
+        }
+        let out = fx.jdix().args(["trust", no, &reference]).output().unwrap();
+        for dir in dirs.iter().rev() {
+            mode(dir, 0o700);
+        }
+        (out.status.code(), stdout(&out) + &stderr(&out))
+    };
+    // So that every directory is there.
+    done(&fx, &["--untrust"]);
+    // The repository has no yes, so there is nothing to take back.
+    let (code, text) = failing("--untrust");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("could not record"), "{text}");
+
+    for (yes, counts) in [
+        (&[][..], "the yes to the Git repository"),
+        (
+            &["--allow", "env:GOROOT"],
+            "what may be allowed for the Git repository",
+        ),
+    ] {
+        done(&fx, &["--untrust"]);
+        done(&fx, yes);
+        for no in ["--untrust", "--ignore"] {
+            let (code, text) = failing(no);
+            assert_eq!(code, Some(1), "{no}: {text}");
+            assert!(!text.contains("had no grants"), "{text}");
+            assert!(
+                text.contains(counts) && text.contains("still counts"),
+                "{text}"
+            );
+            assert_eq!(store(&fx).answer(&source).unwrap(), None);
+        }
+    }
+}

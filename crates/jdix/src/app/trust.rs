@@ -1354,7 +1354,8 @@ const IGNORE_STOPS: &str = "jdix doesn't run its code, use its caches or send it
 /// Record a no, which takes every grant along.
 fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
     let name = shown(root);
-    let nothing = || matches!((store.answer(root), store.show(root)), (Ok(None), Ok(None)));
+    let none = |root: &Path| matches!((store.answer(root), store.show(root)), (Ok(None), Ok(None)));
+    let nothing = || none(root);
     let declined = answer == Answer::Declined;
     let nothing_before = nothing();
     let new = match declined {
@@ -1363,6 +1364,28 @@ fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
     };
     match change(store, root, new) {
         Ok(done) => refused(root, &done, declined),
+        // Nothing of its own, but what the repository around it has counts, too.
+        Err(err)
+            if nothing_before
+                && nothing()
+                && let Some(around) = env_project(root)
+                    .ok()
+                    .filter(|around| around != root && !none(around))
+                && !matches!(
+                    store.answer(&around),
+                    Ok(Some(Answer::Declined | Answer::Revoked))
+                ) =>
+        {
+            let what = if declined { "ignored" } else { "not trusted" };
+            let counts = match store.answer(&around) {
+                Ok(Some(Answer::Trusted)) => "the yes to",
+                _ => "what may be allowed for",
+            };
+            return Err(Error::msg(format!(
+                "could not record that {name} is {what}, and {counts} the Git repository {} around it still counts: {err}",
+                shown(&around)
+            )));
+        }
         // As in every release, there is nothing to take back. That also goes
         // for a home that can't be written.
         Err(err) if !declined && nothing_before && nothing() => {
@@ -1377,8 +1400,8 @@ fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
         Err(err) => {
             let what = if declined { "ignored" } else { "not trusted" };
             let now = match store.answer(root) {
-                Ok(Some(Answer::Declined)) => "it is still recorded as ignored",
-                Ok(Some(Answer::Revoked)) => "it is still recorded as not trusted",
+                Ok(Some(Answer::Declined)) => "its record now says that it is ignored",
+                Ok(Some(Answer::Revoked)) => "its record now says that it is not trusted",
                 _ => "an earlier yes may still stand",
             };
             return Err(Error::msg(format!(

@@ -495,15 +495,18 @@ pub struct Trust {
 }
 
 impl Trust {
-    /// Whether this records an answer to the whole project.
-    fn answers(&self) -> bool {
+    /// Whether this records a yes to the whole project.
+    fn is_yes(&self) -> bool {
+        !self.takes_back() && self.show.is_none() && self.allow.is_empty() && self.revoke.is_empty()
+    }
+
+    /// Whether this only takes back what was recorded.
+    fn takes_back(&self) -> bool {
         self.untrust
             || self.ignore
-            || (self.show.is_none() && self.allow.is_empty() && self.revoke.is_empty())
+            || (!self.revoke.is_empty() && self.allow.is_empty() && self.show.is_none())
     }
-}
 
-impl Trust {
     /// Whether this only shows or takes back what was recorded.
     fn allows_nothing(&self) -> bool {
         // `--show hook` and the like evaluate the project.
@@ -685,20 +688,28 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         typed: None,
     };
     super::strict::tell(&ctx);
-    // Untrusting reads no grants, so an unreadable project file can go.
+    // A no uses no caches, and must not depend on what the project asks for.
     // Passive commands inspect state without prompting to modify grants.
     if !matches!(
         &cli.command,
-        Verb::Trust(trust) if trust.untrust
+        Verb::Trust(trust) if trust.takes_back()
     ) && !matches!(
         &cli.command,
         Verb::Doctor(_) | Verb::Mcp(_) | Verb::SelfUpdate(_)
     ) {
         let prompt = !matches!(&cli.command, Verb::Config(_));
         let granted = match project_caches(&mut ctx, &requested_project_caches, prompt) {
+            // What is recorded can be shown, and taken back, without them.
+            Err(err) if matches!(&cli.command, Verb::Trust(trust) if trust.show.is_some() && trust.allow.is_empty()) =>
+            {
+                ctx.warn(&format!(
+                    "not using the caches that the project asks for: {err}"
+                ));
+                Vec::new()
+            }
             // This is about the very record that the command replaces.
             Err(_)
-                if matches!(&cli.command, Verb::Trust(trust) if trust.answers())
+                if matches!(&cli.command, Verb::Trust(trust) if trust.is_yes())
                     && requested_project_caches.iter().any(|project| {
                         jdix_flake::source::project_root(&project.dir)
                             .is_ok_and(|root| super::trust::is_unreadable(&root))
