@@ -1342,7 +1342,9 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
         check_root_reference: true,
         fingerprinted: false,
     };
-    let staged = stage_archive(&links, NAME.len(), false, || Ok(bytes.as_slice())).unwrap();
+    let hash = nix_hash(&Sha256::digest(&bytes).into());
+    let expected = (bytes.len() as u64, hash.as_str());
+    let staged = stage_archive(&links, NAME, expected, false, || Ok(bytes.as_slice())).unwrap();
     let stage_path = staged.stage.dir.path().to_path_buf();
     assert!(stage_path.exists());
     assert_eq!(
@@ -1903,6 +1905,143 @@ fn concurrent_staging_enforces_transfer_budget() {
     for item in &plan {
         assert!(item.path.exists(), "missing {}", item.path.display());
     }
+}
+
+// Publishing a batch waits for the disk. Workers stage the next batch
+// meanwhile, and no more than that.
+#[test]
+fn staging_continues_while_a_batch_is_published() {
+    const WORKERS: usize = 4;
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let _activity = install_lock(&store, false).unwrap();
+    let store_dir = File::open(&store).unwrap();
+    if !batched_sync(&store_dir).unwrap() {
+        return;
+    }
+    let count = 3 * STAGE_BATCH;
+    let mut archives = HashMap::new();
+    let mut records = Vec::with_capacity(count);
+    for i in 0..count {
+        let store_path = format!("{PREFIX}{:0>32}-pkg-{i}", i + 1);
+        let bytes = tree(&format!("file-{i}"), ".");
+        let cache = Cache::signed(&store_path, "", &bytes, &bytes);
+        let object = cache.client.parse(&store_path, &cache.info).unwrap();
+        archives.insert(object.url.clone(), cache.file);
+        records.push(CachedObject {
+            object,
+            cache_index: 0,
+        });
+    }
+    let client = Client::default();
+    let fetched = std::sync::atomic::AtomicUsize::new(0);
+    let fetch = |key: &str| {
+        fetched.fetch_add(1, Ordering::SeqCst);
+        Ok(archives[key].as_slice())
+    };
+    let shared_caches = [SharedCacheSource::new(&client, &fetch)];
+    let plan: Vec<PlannedObject<'_>> = records
+        .iter()
+        .map(|record| {
+            let name = &record.object.store_path[PREFIX.len()..];
+            PlannedObject {
+                record,
+                name,
+                path: store.join(name),
+                links: nar::Links {
+                    store: &store,
+                    dependencies: HashSet::new(),
+                    verbatim: true,
+                    check_root_reference: true,
+                    fingerprinted: false,
+                },
+                needs_fetch: true,
+            }
+        })
+        .collect();
+    let fetch_indices: Vec<usize> = (0..plan.len()).collect();
+    let missing = HashSet::new();
+    let install_ctx = InstallContext {
+        store: &store,
+        verbatim: true,
+        batched: true,
+        system: false,
+        missing: &missing,
+    };
+    // Hold the first publication until the workers have gone as far as they
+    // may, then a little longer to see that they stop there.
+    let limit = STAGE_BATCH + WORKERS + STAGE_BATCH;
+    let mut during_first = None;
+    let mut published = Vec::new();
+    let mut check = |event: InstallEvent<'_>| {
+        if let InstallEvent::Publishing(object) = event {
+            if during_first.is_none() {
+                let start = std::time::Instant::now();
+                while fetched.load(Ordering::SeqCst) < limit && start.elapsed().as_secs() < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                during_first = Some(fetched.load(Ordering::SeqCst));
+            }
+            published.push(object.store_path.clone());
+        }
+        Ok(())
+    };
+    let mut trusted = VerifiedObjects::default();
+    let (mut unsynced, mut verified) = (Vec::new(), HashSet::new());
+    let mut staged_batch = Vec::new();
+    install_verbatim_plan_concurrent::<_, Error>(
+        &plan,
+        &fetch_indices,
+        &shared_caches,
+        WORKERS,
+        &TransferBudget::new(MAX_CLOSURE_SIZE),
+        &Task::counted("test", count as u64),
+        &mut CommitState {
+            store_dir: &store_dir,
+            ctx: &install_ctx,
+            trusted: &mut trusted,
+            unsynced: &mut unsynced,
+            verified: &mut verified,
+            staged_batch: &mut staged_batch,
+            check: &mut check,
+        },
+    )
+    .unwrap();
+    assert!(staged_batch.is_empty());
+    assert_eq!(during_first, Some(limit));
+    let planned: Vec<_> = records
+        .iter()
+        .map(|r| r.object.store_path.clone())
+        .collect();
+    assert_eq!(published, planned);
+}
+
+// Only a tree that matches its signed NAR on disk leaves staging, so that a
+// publication never has to read it again.
+#[test]
+fn staging_verifies_the_extracted_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let _activity = install_lock(&store, false).unwrap();
+    let links = nar::Links {
+        store: &store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+        check_root_reference: true,
+        fingerprinted: false,
+    };
+    let bytes = tree("bin", "bin");
+    let other = tree("bin", "other");
+    let hash = nix_hash(&Sha256::digest(&bytes).into());
+    let expected = (bytes.len() as u64, hash.as_str());
+    let stage = |nar: &[u8]| stage_archive(&links, NAME, expected, true, || Ok(nar));
+    let staged = stage(&bytes).unwrap();
+    assert!(staged.fingerprint.is_some());
+    drop(staged);
+    assert!(stage(&other).is_err());
+    let left: Vec<_> = fs::read_dir(&store).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
