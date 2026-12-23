@@ -45,12 +45,17 @@ pub(super) fn become_program(closed: &str) -> String {
 /// signal to jdix's process group doesn't reach it, and ignores the usual
 /// ones until then. Descriptor 5 is this process's own `stat`. The watcher
 /// keeps no descriptor that could hold a lock or a namespace. A shell that
-/// can't start another process ends, and then its trap starts the program.
+/// can't start another process ends, and then its trap starts the program, or
+/// goes on without one. Bash first tries for 15 seconds, so without a watcher
+/// the program only starts if jdix is still the parent.
 fn start() -> String {
     let program = become_program("5<&- 6<&-");
     format!(
         r#"
 run() {{
+if [ -z "$!" ] && read -r stat </proc/self/stat; then
+  case $stat in "$$ "*") "?" $jdix "*) ;; "$$ "*) trap - EXIT; exit 1;; esac
+fi
 trap - EXIT HUP INT QUIT TERM
 {program}
 }}
@@ -74,10 +79,11 @@ run "$@"
 /// An open `/proc/PID/stat` belongs to one process: once that is gone, reading
 /// fails even if another process got its number. So both processes are only
 /// killed right after such a read. The inner one's file is the right one if it
-/// names a child of the outer process while that lives.
+/// names a child of the outer process, whose own file can still be read.
 ///
-/// If the outer process is gone already, the number may have been reused.
-/// Then the process must be in the PID namespace that the status names, whose
+/// Otherwise the outer process is gone or about to be: its child gets another
+/// parent before it shows as a zombie. Or the inner number was reused. Then the
+/// process must be in the PID namespace that the status names, whose
 /// number may also have been reused, and it must be a watched Bubblewrap
 /// without its outer process. No sandbox still in use looks like that. When
 /// any of this can't be read, nothing is killed.
@@ -99,23 +105,20 @@ exec 4<"/proc/$inner/stat" || exit
 read -r child <"/proc/$inner/stat" || exit
 if read -r stat <&5; then
   [ "${stat%% *}" = "$outer" ] || exit
+  case $child in "$inner (bwrap) "?" $outer "*) known=1;; esac
   case ${stat##*) } in
-    Z*) ;;
-    ?" $jdix "*) known=1;;
-    *) known=1; kill -9 "$outer";;
+    Z*|?" $jdix "*) ;;
+    *) kill -9 "$outer";;
   esac
 fi
-if [ "$known" ]; then
-  case $child in "$inner (bwrap) "?" $outer "*) ;; *) exit;; esac
-else
-  number pid-namespace
-fi
+[ "$known" ] || number pid-namespace
 while read -r line; do
   case $line in *'"exit-code"'*) exit;; esac
 done
 if [ -z "$known" ]; then
   [ "$(readlink "/proc/$inner/ns/pid")" = "pid:[$n]" ] || exit
-  read -r line <"/proc/$inner/cmdline"
+  # Shells drop the zero bytes. Some read thousands of arguments slowly.
+  line=$(head -c 62 "/proc/$inner/cmdline")
   case $line in /usr/bin/bwrap--clearenv--json-status-fd7--die-with-parent*) ;; *) exit;; esac
   read -r child <"/proc/$inner/stat" || exit
   case $child in "$inner (bwrap) "*) ;; *) exit;; esac
@@ -259,7 +262,7 @@ mod tests {
             panic!("{task}");
         };
         let (root, count) = (Path::new(root), count.parse().unwrap());
-        let mut plan = plan(root, count, "echo started; exec sleep 60");
+        let mut plan = plan(root, count, "echo started; exec sleep 300");
         let objects: Vec<_> = plan.closure.values().cloned().collect();
         let mut vendor = None;
         let mut lower = None;
@@ -672,30 +675,51 @@ mod tests {
             if rustix::process::geteuid().is_root() || !Path::new("/usr/bin/prlimit").exists() {
                 return;
             }
-            let mut command = Command::new("/usr/bin/prlimit");
-            command.args(["--nproc=1", "--"]).arg(&shell);
-            command.args(["-c", &start(), "sh", WATCH, "1"]);
-            command.args(["/usr/bin/printf", "[%s]", "a b", "c"]);
-            attach(&mut command);
-            let output = command.output().unwrap();
-            assert_eq!(output.stdout, b"[a b][c]", "{shell:?} {output:?}");
-            assert!(output.status.success());
+            // Without a watcher it must not start if jdix ended meanwhile.
+            for (jdix, expected) in [(std::process::id(), "[a b][c]"), (1, "")] {
+                let mut command = Command::new("/usr/bin/prlimit");
+                command.args(["--nproc=1", "--"]).arg(&shell);
+                command.args(["-c", &start(), "sh", WATCH, &jdix.to_string()]);
+                command.args(["/usr/bin/printf", "[%s]", "a b", "c"]);
+                attach(&mut command);
+                let output = command.output().unwrap();
+                assert_eq!(output.stdout, expected.as_bytes(), "{shell:?} {output:?}");
+                assert_eq!(output.status.success(), jdix != 1);
+            }
         }
     }
 
-    /// Run [WATCH] for a sandbox whose outer process is gone and whose
-    /// status holds `status`.
-    fn late_watcher(shell: &Path, status: &str) {
+    /// The outer process as a [late_watcher] finds it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outer {
+        Gone,
+        /// Its child already has another parent, but it isn't a zombie yet.
+        Ending,
+        /// The same, and jdix ended first.
+        Orphan,
+    }
+
+    /// Run [WATCH] for a sandbox whose status holds `status`. A `sleep`
+    /// stands in for the outer process, so the kernel's order of events
+    /// doesn't matter.
+    fn late_watcher(shell: &Path, status: &str, state: Outer) {
         use std::io::Write;
-        let mut gone = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
-        let outer = gone.id();
+        let mut stand_in = Command::new("/usr/bin/sleep").arg("300").spawn().unwrap();
+        let outer = stand_in.id();
         let stat = fs::File::open(format!("/proc/{outer}/stat")).unwrap();
-        gone.wait().unwrap();
+        if state == Outer::Gone {
+            stand_in.kill().unwrap();
+            stand_in.wait().unwrap();
+        }
+        let jdix = match state {
+            Outer::Orphan => 1,
+            _ => std::process::id(),
+        };
         let (reader, mut writer) = io::pipe().unwrap();
         writeln!(writer, "{status}").unwrap();
         drop(writer);
         let mut command = Command::new(shell);
-        command.args(["-c", WATCH, "sh", "1", &outer.to_string()]);
+        command.args(["-c", WATCH, "sh", &jdix.to_string(), &outer.to_string()]);
         command.stdin(reader).stderr(Stdio::null());
         let fds = vec![FdMapping {
             parent_fd: stat.into(),
@@ -703,6 +727,16 @@ mod tests {
         }];
         command.fd_mappings(fds).unwrap();
         command.status().unwrap();
+        // Only one that lost jdix is killed too.
+        if state == Outer::Orphan {
+            wait_until("the outer process stays", || {
+                stand_in.try_wait().unwrap().is_some()
+            });
+        }
+        let ended = stand_in.try_wait().unwrap().is_some();
+        assert_eq!(ended, state != Outer::Ending, "{shell:?} {state:?}");
+        let _ = stand_in.kill();
+        stand_in.wait().unwrap();
     }
 
     #[test]
@@ -711,9 +745,14 @@ mod tests {
             return;
         }
         let tools = tempfile::tempdir().unwrap();
-        for shell in shells(tools.path()) {
+        let states = [Outer::Gone, Outer::Ending, Outer::Orphan];
+        let cases = shells(tools.path())
+            .into_iter()
+            .flat_map(|shell| states.map(|state| (shell.clone(), state)));
+        for (shell, state) in cases {
+            let late_watcher = |shell, status: &str| late_watcher(shell, status, state);
             let root = tempfile::tempdir().unwrap();
-            let command = build(root.path(), SMALL, "echo started; exec sleep 60");
+            let command = build(root.path(), SMALL, "echo started; exec sleep 300");
             let start = |dir: &str| {
                 // Without a watcher of its own, but with its arguments.
                 let mut other = Command::new(LAUNCHER);
