@@ -50,11 +50,14 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "a{0}",
         "a{}",
         "a{2",
-        "a{1,}",
         "a{3,2}",
         "a{,3}",
         "a{1,2,3}",
-        "(ab){2}",
+        "(ab){0}",
+        "(ab){3,2}",
+        "(ab){2}{2}",
+        "(ab){2}+",
+        "(a?){2,}",
         "a{2}{2}",
         "a{2}+",
         "a{2}?",
@@ -489,8 +492,50 @@ fn exact_atom_counts_preserve_byte_width_and_capture_order() {
 }
 
 #[test]
+fn counted_groups_capture_the_last_copy_that_took_part() {
+    // Cross-checked with Nix 2.36.0. The first pattern picks the kernel
+    // versions of a vpsAdminOS checkout.
+    let number = "(0|[1-9][0-9]*)";
+    let version = format!("({number}([.]{number}){{2}})[.]nix");
+    for (text, expected) in [
+        ("6.1.12.nix", r#"["6.1.12" "6" ".12" "12"]"#),
+        ("6.1.nix", "null"),
+        ("6.01.2.nix", "null"),
+        ("6.1.2.3.nix", "null"),
+    ] {
+        let source = format!(r#"builtins.match "{version}" "{text}" == {expected}"#);
+        assert_eq!(evaluate(&source), Ok(Value::Bool(true)), "{source}");
+    }
+    for source in [
+        r#"builtins.match "(ab){2}" "abab" == ["ab"]"#,
+        r#"builtins.match "(ab){2}" "ababab" == null"#,
+        r#"builtins.match "(ab){1,2}" "ab" == ["ab"]"#,
+        r#"builtins.match "(ab){1,2}" "ababab" == null"#,
+        r#"builtins.match "(ab){0,2}" "" == [null]"#,
+        r#"builtins.match "(ab){2,}" "ab" == null"#,
+        r#"builtins.match "(ab){2,}" "ababab" == ["ab"]"#,
+        r#"builtins.match "((a)|(b)){2}" "ab" == ["b" "a" "b"]"#,
+        r#"builtins.match "((a){2}b){2}" "aabaab" == ["aab" "a"]"#,
+        r#"builtins.match "(a?){2}" "a" == [""]"#,
+        r#"builtins.match "(){2}" "" == [""]"#,
+        r#"builtins.match "a{2,}" "a" == null"#,
+        r#"builtins.match "(a{2,})(a*)" "aaaa" == ["aaaa" ""]"#,
+        r#"builtins.match "a{0,}" "" == []"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
 fn exact_counts_are_bounded_before_allocating_the_matching_table() {
-    for pattern in ["a{9999999999999999999}", ".{1025}", "a{800}b{800}"] {
+    for pattern in [
+        "a{9999999999999999999}",
+        ".{1025}",
+        "a{800}b{800}",
+        "a{1024,}",
+        "(ab){300}",
+        "(((((a){9}){9}){9}){9}){9}",
+    ] {
         assert_eq!(
             evaluate(&format!(r#"builtins.match "{pattern}" (throw "unused")"#)),
             Err(Error::Limit)
