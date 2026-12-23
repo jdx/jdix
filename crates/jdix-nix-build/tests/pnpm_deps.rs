@@ -1735,6 +1735,81 @@ fn stores_tarballs_from_no_registry_with_pnpm_11() {
 }
 
 #[test]
+fn packs_the_archive_of_a_git_repository_again() {
+    let url = "https://codeload.github.com/owner/tool/tar.gz/0123";
+    let get = |from: &str| get(if from == url { TOOL_URL } else { from });
+    let lock = lock_with_url(url);
+    let sha1 = sha1(&tarball(TOOL));
+    let pinned = format!("integrity: {sha1}, tarball: {url}");
+    assert!(lock.contains(&pinned));
+    let lock = lock.replace(&pinned, &format!("gitHosted: true, {pinned}"));
+    let older = PNPM_11.replace("11.27.0", "11.24.0");
+    for (pnpm, tool) in [(11, PNPM_11), (11, &older), (12, PNPM_12)] {
+        let mut files = store_db(pnpm, url);
+        let (dump, _) = files.get_mut("v11/index.db.sql").unwrap();
+        let mut text = String::from_utf8(dump.clone()).unwrap();
+        let start = text
+            .find(&format!("INSERT INTO package_index VALUES(unistr('{sha1}"))
+            .unwrap();
+        let end = start + text[start..].find('\n').unwrap() + 1;
+        let row = text[start..end].to_owned();
+        let index = row.split_once("X'").unwrap().1.trim_end_matches("');\n");
+        let field = |name: &str| hex::encode(self::text(name));
+        let index = if tool == older {
+            text.replace_range(start..end, "");
+            index.to_owned()
+        } else if pnpm == 11 {
+            // The index of the tarball, with another field at the end.
+            text.replace_range(start..end, "");
+            let last = field("files");
+            format!("{index}c2")
+                .replacen("d4724094", "d4724095", 1)
+                .replacen(&last, &(last.clone() + &field("requiresPrepare")), 1)
+        } else {
+            // One more for the files as unpacked and packed again.
+            text = text.replace("'3 1'", "'4 1'");
+            let build = field("requiresBuild");
+            let algo = field("files") + &field("sha512");
+            assert!(index.contains(&format!("{algo}c3")));
+            index
+                .replacen("d4724093", "d4724094", 1)
+                .replacen(&build, &(build.clone() + &field("requiresPrepare")), 1)
+                .replacen(&format!("{algo}c3"), &format!("{algo}c2c2"), 1)
+                .replace("cd0180", "cd01a4")
+        };
+        let key = format!("{url}\\u0009not-built");
+        let row = format!("INSERT INTO package_index VALUES(unistr('{key}'),X'{index}');\n");
+        let first = text.find("INSERT INTO package_index").unwrap();
+        text.insert_str(first, &row);
+        *dump = text.into();
+        let drv = deps(&finished(4, pnpm, files), 4, tool, "");
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock)]);
+        dirs.realize(&drv, &inputs, get).unwrap();
+    }
+    // Nothing would tell which archive it was.
+    let unpinned = lock.replace(&format!("integrity: {sha1}, "), "");
+    let path = "#path:/a";
+    let below = lock.replace(url, &format!("{url}{path}")).replace(
+        &format!("tarball: {url}{path}"),
+        &format!("path: /a, tarball: {url}"),
+    );
+    let without_paths = PNPM_11.replace("11.27.0", "11.6.0");
+    for (lock, pnpm, version, reason) in [
+        (&lock, PNPM_10, 3, "from no registry"),
+        (&unpinned, PNPM_11, 4, "no integrity"),
+        (&unpinned, PNPM_12, 4, "no integrity"),
+        (&below, &without_paths, 4, "unsupported before pnpm 11.7"),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("pnpm-lock.yaml", lock)]);
+        let drv = deps(&expected(3, 10, ALL), version, pnpm, "");
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
 fn fails_closed_on_unsupported_sources() {
     let lock = lock();
     let right = "'@scope/right@2.0.0-rc.1':\n    resolution: {";

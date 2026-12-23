@@ -45,12 +45,11 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>) -> Result<(
             ));
         }
     };
-    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let selected = (!attr.is_empty()).then_some(attr.as_str());
-    let resolved = session.resolve(&flake, &inputs, Select::App(selected), &fetches)?;
-    let app = AppProgram::new(&resolved)?;
-    let realised = session.realise(&flake, &inputs, &resolved, Purpose::Run(&app), &fetches)?;
+    let evaluation = session.evaluate_available(&flake, Select::App(selected), &fetches)?;
+    let app = AppProgram::new(&evaluation.resolved)?;
+    let realised = session.realise_evaluation(&evaluation, Purpose::Run(&app), &fetches)?;
     drop(fetches);
     let mut command = Command::new(&realised.path);
     command.args(&args);
@@ -72,18 +71,12 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
                 attr,
                 outputs,
             } => {
-                let (flake, inputs) = session.open_available(&flake)?;
                 let fetches = session.fetches();
-                let resolved =
-                    session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
-                for name in select_outputs(&resolved.closure, &outputs)? {
-                    let r = session.realise(
-                        &flake,
-                        &inputs,
-                        &resolved,
-                        Purpose::Build(&name),
-                        &fetches,
-                    )?;
+                let evaluation =
+                    session.evaluate_available(&flake, Select::Package(&attr), &fetches)?;
+                for name in select_outputs(&evaluation.resolved.closure, &outputs)? {
+                    let r =
+                        session.realise_evaluation(&evaluation, Purpose::Build(&name), &fetches)?;
                     bins.push(r.path.join("bin"));
                 }
             }

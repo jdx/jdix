@@ -3,6 +3,7 @@
 //! any builder: every package is substituted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod evaluations;
 mod inputs;
 mod support;
 
@@ -53,6 +54,28 @@ fn version_names_the_program() {
         assert_success(&out);
         assert_eq!(stdout(&out), "nix (Nix) 2.36.1\n");
     }
+}
+
+/// Release builds are profiled on this workload, so it must keep evaluating.
+/// The expected paths are the ones that Nix 2.36.1 computes for it.
+#[test]
+fn pgo_training_workload_evaluates_like_nix() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pgo/train.sh");
+    let out = std::process::Command::new(script)
+        .arg(env!("CARGO_BIN_EXE_jdix"))
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let expected = [
+        "fszh3nayfi4ikjymwsli3630x5hw6rzr-all-1",
+        "zir7ngfzp78s1s5gpx2j1vfhjmlzjrny-system-1",
+        "3dk7da552mfqaffcnwqzd5f4m1ffyzl2-all-1",
+        "rs335hd6r0jk8hvw8q6pjj1q8s9c7gfa-system-1",
+        "xp2yg1bxhhrig00dm0ri1laljs7w8dy2-all-1",
+        "48088wdgslww8rmnlvz74wqjk4lw2lp5-system-1",
+    ]
+    .map(|name| format!("/nix/store/{name}.drv\n"));
+    assert_eq!(stdout(&out), expected.concat());
 }
 
 #[test]
@@ -3605,7 +3628,17 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
             .output()
             .unwrap()
     };
-    let env = || stdout(&fx.jdix().args(["env", &reference]).output().unwrap());
+    let env = || {
+        let out = fx.jdix().args(["-v", "env", &reference]).output().unwrap();
+        (stdout(&out), stderr(&out).contains("reusing the saved"))
+    };
+    assert!(!env().1);
+    // From here on the evaluation is a saved one, whatever is allowed.
+    let env = || {
+        let (text, reused) = env();
+        assert!(reused, "{text}");
+        text
+    };
 
     let out = trust(&["--allow", "project", "--allow", "env:NODE_OPTIONS"]);
     assert!(!out.status.success());
@@ -3708,6 +3741,15 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
     assert!(text.contains("hook-ran\n"), "{text}");
     assert!(text.contains("PYTHONPATH=/s/python\n"), "{text}");
     assert!(!stderr(&out).contains("left out"), "{}", stderr(&out));
+
+    // The saved evaluation keeps nothing of a grant that is revoked.
+    let revoke = fx.jdix().args(["trust", "--revoke", "hook"]).output();
+    assert_success(&revoke.unwrap());
+    for out in [env_hook(), x_hook()] {
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains("it is not trusted"));
+    }
 }
 
 /// `--hook` approves nothing by itself: a shell without a hook stays data.

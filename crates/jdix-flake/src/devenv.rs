@@ -6,14 +6,11 @@
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
 use crate::flakeref::{FlakeRef, Installable};
-use crate::realise::{MARKER, Marker, Prefix, Runtime, Session};
-use crate::source::Flake;
+use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
 use crate::{Error, Result, store};
 #[cfg(target_os = "linux")]
 use jdix_nix_build::ShellVariable;
-use jdix_nix_build::{
-    DevShellPlan, DevShellReceipt, FetchedSources, Installable as Select, check_sandbox,
-};
+use jdix_nix_build::{DevShellPlan, DevShellReceipt, Installable as Select, check_sandbox};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
@@ -584,14 +581,14 @@ fn function_body(declared: &str) -> String {
 /// if one of the flake's locked inputs cannot be had.
 pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
     let (flake, attr) = shell(session, text)?;
-    capture_opened(session, session.open(&flake)?, &attr)
+    capture_flake(session, &flake, &attr, Missing::Refuse)
 }
 
 /// Like [capture], but go on without inputs that cannot be had unless
 /// evaluation needs one.
 pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captured> {
     let (flake, attr) = shell(session, text)?;
-    capture_opened(session, session.open_available(&flake)?, &attr)
+    capture_flake(session, &flake, &attr, Missing::Record)
 }
 
 /// [capture] of `attr` (empty for the default shell) in the flake in `dir`.
@@ -599,13 +596,13 @@ pub fn capture_available(session: &Session, text: Option<&str>) -> Result<Captur
 /// part of the path.
 pub fn capture_dir(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
     let flake = flake_in(dir)?;
-    capture_opened(session, session.open(&flake)?, attr)
+    capture_flake(session, &flake, attr, Missing::Refuse)
 }
 
 /// [capture_available] for a directory, as [capture_dir].
 pub fn capture_dir_available(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
     let flake = flake_in(dir)?;
-    capture_opened(session, session.open_available(&flake)?, attr)
+    capture_flake(session, &flake, attr, Missing::Record)
 }
 
 /// [capture_available] for a parsed reference.
@@ -617,7 +614,7 @@ pub fn capture_flake_available(
     if cfg!(not(target_os = "linux")) {
         return Err(unsupported());
     }
-    capture_opened(session, session.open_available(flake)?, attr)
+    capture_flake(session, flake, attr, Missing::Record)
 }
 
 // The flake and attribute that `text` selects.
@@ -645,15 +642,21 @@ fn flake_in(dir: &Path) -> Result<FlakeRef> {
     })
 }
 
-fn capture_opened(
+fn capture_flake(
     session: &Session,
-    (flake, inputs): (Flake, FetchedSources),
+    flake: &FlakeRef,
     attr: &str,
+    missing: Missing,
 ) -> Result<Captured> {
     let fetches = session.fetches();
-    let selected = (!attr.is_empty()).then_some(attr);
-    let resolved = session.resolve(&flake, &inputs, Select::DevShell(selected), &fetches)?;
-    let closure = &resolved.closure;
+    let selected = Select::DevShell((!attr.is_empty()).then_some(attr));
+    let evaluation = session.evaluate_with(flake, selected, &fetches, missing)?;
+    if let Missing::Refuse = missing {
+        // A reused evaluation has not looked for its inputs.
+        evaluation.inputs(session)?;
+    }
+    let flake = &evaluation.flake;
+    let closure = &evaluation.resolved.closure;
     let origin = (!flake.is_remote()).then(|| Origin {
         root: flake.root.clone(),
         flake: if flake.flake_dir.is_empty() {
@@ -691,14 +694,7 @@ fn capture_opened(
         return Ok(with_origin(saved));
     }
 
-    let plan = dev_shell_plan(
-        session,
-        &flake.snapshot,
-        &inputs,
-        closure,
-        &runtime,
-        &fetches,
-    )?;
+    let plan = dev_shell_plan(session, &evaluation, &runtime, &fetches)?;
     let captured = capture_plan(session, &plan, closure.drv_path.as_str(), &runtime)?;
     drop(runtime);
     session.maybe_auto_gc();
@@ -735,12 +731,12 @@ fn unsupported() -> Error {
 
 fn dev_shell_plan(
     session: &Session,
-    snapshot: &jdix_nix_build::LocalFlake,
-    inputs: &jdix_nix_build::FetchedSources,
-    closure: &jdix_nix_build::FlakeClosure,
+    evaluation: &Evaluation,
     runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
+    let snapshot = &evaluation.flake.snapshot;
+    let closure = &evaluation.resolved.closure;
     #[derive(Serialize, Deserialize)]
     struct Saved {
         receipt: DevShellReceipt,
@@ -769,18 +765,18 @@ fn dev_shell_plan(
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            local_plan(session, snapshot, inputs, closure, fetches)
+            local_plan(session, evaluation, fetches)
         }
     }
 }
 
 fn local_plan(
     session: &Session,
-    snapshot: &jdix_nix_build::LocalFlake,
-    inputs: &jdix_nix_build::FetchedSources,
-    closure: &jdix_nix_build::FlakeClosure,
+    evaluation: &Evaluation,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
+    let snapshot = &evaluation.flake.snapshot;
+    let closure = &evaluation.resolved.closure;
     if session.no_build {
         return Err(Error::msg(format!(
             "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
@@ -802,6 +798,7 @@ fn local_plan(
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
+    let inputs = evaluation.inputs(session)?;
     let mut options = jdix_nix_build::PlanOptions::new()
         .with_inputs(inputs)
         .with_fetches(fetches);
@@ -821,6 +818,7 @@ fn local_plan(
     );
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
+    session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) =

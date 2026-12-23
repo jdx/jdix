@@ -81,7 +81,7 @@ pub struct Fixture {
     /// The key trusted through NIX_CONFIG.
     pub trusted: SigningKey,
     home: PathBuf,
-    config: PathBuf,
+    pub config: PathBuf,
 }
 
 impl Fixture {

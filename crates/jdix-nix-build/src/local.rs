@@ -539,6 +539,33 @@ impl LocalFlake {
         installable: Installable<'_>,
         fetcher: Option<&dyn crate::LockedFetcher>,
     ) -> Result<TracedResolution, BuildError> {
+        self.trace(inputs, system, installable, fetcher, |root, fetcher| {
+            inputs.resolve_installable_at(
+                root,
+                &self.flake_dir,
+                system,
+                installable,
+                SourceOptions {
+                    fetcher,
+                    ..self.source_options()
+                },
+            )
+        })
+    }
+
+    // Evaluate with `evaluate`, which gets the traced snapshot and a fetcher
+    // that notes its use, and keep what the result depended on.
+    fn trace(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        fetcher: Option<&dyn crate::LockedFetcher>,
+        evaluate: impl FnOnce(
+            &LargeSource<'_>,
+            Option<&dyn crate::LockedFetcher>,
+        ) -> Result<ResolvedInstallable, BuildError>,
+    ) -> Result<TracedResolution, BuildError> {
         let trace = SourceTrace::new();
         let root = self.bound_source(inputs)?.traced(&trace);
         let snapshot = root.nar_hash().to_owned();
@@ -546,17 +573,11 @@ impl LocalFlake {
             inner,
             used: AtomicBool::new(false),
         });
-        let resolved = inputs.resolve_installable_at(
+        let resolved = evaluate(
             &root,
-            &self.flake_dir,
-            system,
-            installable,
-            SourceOptions {
-                fetcher: counted
-                    .as_ref()
-                    .map(|fetcher| fetcher as &dyn crate::LockedFetcher),
-                ..self.source_options()
-            },
+            counted
+                .as_ref()
+                .map(|fetcher| fetcher as &dyn crate::LockedFetcher),
         )?;
         Ok(TracedResolution {
             resolved,
@@ -573,7 +594,31 @@ impl LocalFlake {
             },
             overridden: self.has_overrides(),
             fetched: counted.is_some_and(|fetcher| fetcher.used.into_inner()),
+            imported: false,
+            incomplete: !inputs.unavailable().is_empty(),
         })
+    }
+
+    /// The [activation](crate::activation::ActivationCache) key of an
+    /// installable of this snapshot. `root` is the absolute source root it
+    /// was captured from. See
+    /// [ActivationKey::salt](crate::activation::ActivationKey::salt) for
+    /// what `salt` must hold.
+    pub fn activation_key<'a>(
+        &'a self,
+        root: &'a Path,
+        system: &'a str,
+        installable: Installable<'a>,
+        salt: &'a [u8],
+    ) -> crate::activation::ActivationKey<'a> {
+        crate::activation::ActivationKey {
+            root,
+            flake_dir: &self.flake_dir,
+            system,
+            installable,
+            profile: self.profile,
+            salt,
+        }
     }
 
     fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
@@ -595,6 +640,8 @@ pub struct TracedResolution {
     context: TracedContext,
     overridden: bool,
     fetched: bool,
+    imported: bool,
+    incomplete: bool,
 }
 
 // Everything besides the reads that the evaluation depended on.
@@ -635,6 +682,17 @@ impl TracedResolution {
     // Whether the lock was replaced in memory, which no read shows.
     pub(crate) fn overridden(&self) -> bool {
         self.overridden
+    }
+
+    // Whether evaluation asked for a derivation output.
+    pub(crate) fn imported(&self) -> bool {
+        self.imported
+    }
+
+    // Whether a locked input could not be had. The result does not depend on
+    // it, but a later evaluation could have it and refuse its contents.
+    pub(crate) fn incomplete(&self) -> bool {
+        self.incomplete
     }
 
     // Whether evaluated code fetched a locked source, whose metadata
