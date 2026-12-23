@@ -299,6 +299,19 @@ impl LocalFlake {
         self.snapshot.index()
     }
 
+    /// Refuse a downloaded flake whose lock has an input with a local path, in any
+    /// spelling and whether or not it is pinned. Call this before
+    /// [Self::substitute_paths] and the fetch methods, which cannot tell that the
+    /// snapshot was downloaded and read a pinned local repository. A relative path
+    /// is part of a source and is fine, and so is nixpkgs as the exact store path
+    /// that its `narHash` gives, since nothing opens that path. This opens nothing.
+    ///
+    /// To replace such inputs, use [FlakeLocker](crate::FlakeLocker) with
+    /// `downloaded_root()` instead, which makes the same check for the others.
+    pub fn refuse_local_inputs(&self) -> Result<(), BuildError> {
+        crate::sources::check_downloaded_lock(&self.lock)
+    }
+
     /// Resolve the snapshot's own lock. The caller must authorize the root
     /// and apply transport restrictions as described by [FetchedSources::fetch].
     pub fn fetch<R: Read>(

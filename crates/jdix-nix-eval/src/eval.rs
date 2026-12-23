@@ -272,6 +272,24 @@ pub(crate) fn run(
     eval.materialize(head, &mut Vec::new())
 }
 
+/// Force only `inputs` of a flake. No source tree is attached, so a path
+/// literal is inert unless an input declaration uses it.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn flake_inputs(source: &str) -> Result<Value> {
+    use crate::parse;
+    // The grammar for a verified flake, as declaration checks use. This origin
+    // also leaves `../lib` inert, which is valid in a flake in a subdirectory.
+    let state = parse::ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
+    let origin = crate::bundle::Origin::local_root();
+    let expr = parse::parse_file(source, Some(origin), &state)?;
+    let (mut eval, globals) = Eval::new(&expr, &state.order, false, None)?;
+    let flake = eval.evaluate(&expr, &globals, 0)?;
+    match eval.try_select(&flake, "inputs", 0)? {
+        Some(inputs) => eval.materialize(inputs, &mut Vec::new()),
+        None => Ok(Value::Attrs(BTreeMap::new())),
+    }
+}
+
 #[cfg(feature = "verified-sources")]
 pub(crate) fn archive<'a>(
     expr: &'a Expr,

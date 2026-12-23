@@ -108,6 +108,23 @@ fn object(kind: u8, parts: &[Vec<u8>]) -> Vec<u8> {
     bytes
 }
 
+/// An interface from OxCaml, with `len` as the length of the section.
+fn oxcaml_interface(len: usize, section: &[Vec<u8>], values: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = b"Caml1999I561".to_vec();
+    bytes.extend((len as u64).to_le_bytes());
+    bytes.extend(section.concat());
+    bytes.extend(values.concat());
+    bytes
+}
+
+/// A `.cmx` from OxCaml.
+fn oxcaml_code(values: &[Vec<u8>], digest: usize) -> Vec<u8> {
+    let mut bytes = b"Caml1999Y561".to_vec();
+    bytes.extend(values.concat());
+    bytes.extend(vec![0x41; digest]);
+    bytes
+}
+
 /// An integer in its four-byte form.
 fn wide_int(n: usize) -> Value {
     let mut bytes = vec![2];
@@ -119,9 +136,9 @@ fn wide_int(n: usize) -> Value {
 type Unit = (Vec<u8>, Vec<u8>);
 
 /// The table's entry for a unit whose code starts at `at`.
-fn entry(path: &str, at: usize, (code, debug): &Unit) -> Value {
+fn entry(path: &str, at: usize, (code, debug): &Unit, oxcaml: bool) -> Value {
     let debug_at = if debug.is_empty() { 0 } else { at + code.len() };
-    Wide(vec![
+    let mut fields = vec![
         s("Karuta"),
         wide_int(at),
         wide_int(code.len()),
@@ -132,7 +149,11 @@ fn entry(path: &str, at: usize, (code, debug): &Unit) -> Value {
         Int(0),
         wide_int(debug_at),
         wide_int(debug.len()),
-    ])
+    ];
+    if oxcaml {
+        fields.splice(7..7, [Block(vec![Int(1)]), Int(0)]);
+    }
+    Wide(fields)
 }
 
 fn with_table(kind: u8, between: &[u8], table: &Value) -> Vec<u8> {
@@ -145,10 +166,24 @@ fn with_table(kind: u8, between: &[u8], table: &Value) -> Vec<u8> {
 
 /// A `.cmo` of one unit, or a `.cma`, whose table holds `path`.
 fn library(kind: u8, units: &[Unit], path: &str) -> Vec<u8> {
+    library_from(kind, units, path, false)
+}
+
+fn oxcaml_library(kind: u8, units: &[Unit], path: &str) -> Vec<u8> {
+    oxcaml(library_from(kind, units, path, true))
+}
+
+/// The file with the version of OxCaml.
+fn oxcaml(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes[9..12].copy_from_slice(b"561");
+    bytes
+}
+
+fn library_from(kind: u8, units: &[Unit], path: &str, oxcaml: bool) -> Vec<u8> {
     let mut between = Vec::new();
     let mut entries = Vec::new();
     for unit in units {
-        entries.push(entry(path, 16 + between.len(), unit));
+        entries.push(entry(path, 16 + between.len(), unit, oxcaml));
         between.extend(&unit.0);
         between.extend(&unit.1);
     }
@@ -234,7 +269,10 @@ fn darwin_launch_info(path: &str, library: &str) -> Vec<u8> {
 /// A file of each kind, holding `path` wherever compilers put one.
 fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
     let value = || tree(path).marshal();
-    let interface = || object(b'I', &[value(), plain(), value()]);
+    let values = [value(), plain(), value()];
+    let interface = || object(b'I', &values);
+    let section = [plain(), value()];
+    let section_len = section.concat().len();
     // Code that holds the magic of a value, and a unit without `-g`.
     let units = [
         (
@@ -248,6 +286,26 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("a.cmt", object(b'T', &[value()])),
         ("a.cmi", interface()),
         ("a.cmti", [interface(), object(b'T', &[value()])].concat()),
+        ("oxcaml/empty.cmi", oxcaml_interface(0, &[], &values)),
+        (
+            "oxcaml/a.cmi",
+            oxcaml_interface(section_len, &section, &values),
+        ),
+        (
+            "oxcaml/a.cmti",
+            [
+                oxcaml_interface(section_len, &section, &values),
+                [b"Caml1999T561".to_vec(), value()].concat(),
+            ]
+            .concat(),
+        ),
+        ("oxcaml/a.cmo", oxcaml_library(b'O', &units[1..2], path)),
+        ("oxcaml/a.cma", oxcaml_library(b'A', &units, path)),
+        ("oxcaml/a.cmx", oxcaml_code(&[value()], 16)),
+        (
+            "oxcaml/more.cmx",
+            oxcaml_code(&[plain(), value(), value()], 16),
+        ),
         ("a.cmx", object(b'Y', &[value(), vec![0x41; 16]])),
         ("a.cmxa", object(b'Z', &[value()])),
         ("flambda.cmx", object(b'y', &[value(), vec![0x41; 16]])),
@@ -401,6 +459,11 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
     long.push(0x40);
     let mut short = value();
     short[7] -= 1;
+    let three = [value(), value(), value()];
+    let len = three[0].len();
+    let units = [(vec![0x54, 0, 0, 0], [value(), plain()].concat())];
+    let mut other_version = oxcaml_interface(0, &[], &three);
+    other_version[11] = b'2';
     for (name, bytes) in [
         ("kind", object(b'Q', &[value()])),
         ("trailing data", object(b'T', &[value(), vec![0]])),
@@ -413,6 +476,58 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
                 object(b'Z', &[value()]),
             ]
             .concat(),
+        ),
+        (
+            "OxCaml interface without a section",
+            [b"Caml1999I561".to_vec(), three.concat()].concat(),
+        ),
+        ("section in another version", other_version),
+        (
+            "section that ends in a value",
+            oxcaml_interface(len - 1, &three[..1], &three),
+        ),
+        (
+            "section that ends after a value",
+            oxcaml_interface(len + 1, &three[..1], &three),
+        ),
+        (
+            "section past the end",
+            oxcaml_interface(usize::MAX, &[], &three),
+        ),
+        (
+            "section of all values",
+            oxcaml_interface(3 * len, &three, &[]),
+        ),
+        (
+            "section that is no value",
+            oxcaml_interface(8, &[vec![0; 8]], &three),
+        ),
+        (
+            "OxCaml code that ends in a value cut short",
+            oxcaml_code(&[value(), value()[..16].to_vec()], 0),
+        ),
+        (
+            "OCaml unit in a file from OxCaml",
+            oxcaml(library(b'O', &units, &store.store_path)),
+        ),
+        (
+            "OCaml library in a file from OxCaml",
+            oxcaml(library(b'A', &units, &store.store_path)),
+        ),
+        (
+            "OxCaml unit in another version",
+            library_from(b'O', &units, &store.store_path, true),
+        ),
+        (
+            "OxCaml library in another version",
+            library_from(b'A', &units, &store.store_path, true),
+        ),
+        ("OxCaml code without a digest", oxcaml_code(&three, 0)),
+        ("OxCaml code with a short digest", oxcaml_code(&three, 15)),
+        ("OxCaml code with a long digest", oxcaml_code(&three, 17)),
+        (
+            "more values in another version",
+            object(b'Y', &[three.concat(), vec![0x41; 16]]),
         ),
         ("missing digest", object(b'Y', &[value()])),
         ("missing flambda digest", object(b'y', &[value()])),
@@ -679,7 +794,7 @@ fn refuses_every_truncated_compiled_ocaml_file() {
         let first = memchr::memmem::find(&bytes, store.store_path.as_bytes()).unwrap();
         for len in first + store.store_path.len()..bytes.len() {
             // An interface without its typed tree is a whole `.cmi`.
-            if name == "a.cmti" && bytes[len..].starts_with(b"Caml1999") {
+            if name.ends_with(".cmti") && bytes[len..].starts_with(b"Caml1999") {
                 continue;
             }
             refused(&bytes[..len]);
@@ -703,7 +818,9 @@ fn relocates_compiled_ocaml_files_in_a_tree_and_verifies_the_report() {
     let objects = std::slice::from_ref(&store);
     let source = private();
     let root = input(source.path(), &store);
-    fs::create_dir_all(root.join("darwin")).unwrap();
+    for dir in ["darwin", "oxcaml"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
     let originals = files(&store.store_path);
     for (name, bytes) in &originals {
         fs::write(root.join(name), bytes).unwrap();
@@ -743,7 +860,7 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
 proptest! {
     #[test]
     fn fuzz_damaged_compiled_ocaml_files_never_panic_or_resize(
-        file in 0..11usize,
+        file in 0..18usize,
         damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
     ) {
         let (store, paths) = fixture();

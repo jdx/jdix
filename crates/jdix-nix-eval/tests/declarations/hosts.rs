@@ -77,6 +77,29 @@ fn gitlab_urls_name_the_locked_host() {
 }
 
 #[test]
+fn empty_path_components_do_not_hide_the_host() {
+    let plain = hosted(json!({}));
+    let named = hosted(json!({"ref": "main"}));
+    let declared = |locator: &str| format!(r#"lib.url = "gitlab:{locator}";"#);
+    for path in ["/tools/helpers", "tools//helpers/", "///tools/helpers"] {
+        let path = format!("{path}?host={HOST}");
+        assert!(accepts(&declared(&path), &plain), "{path}");
+        assert!(!accepts(&declared(&path), &named), "{path}");
+    }
+    let named_path = format!("/tools/helpers//main?host={HOST}");
+    assert!(accepts(&declared(&named_path), &named));
+    for wrong in [
+        "/tools/helpers".to_owned(),
+        "/tools/helpers?host=other.example.org".into(),
+        format!("//{HOST}/tools/helpers"),
+        format!("//tools/helpers?host={HOST}"),
+        format!("/tools/other?host={HOST}"),
+    ] {
+        assert!(!accepts(&declared(&wrong), &plain), "{wrong}");
+    }
+}
+
+#[test]
 fn another_or_omitted_host_does_not_match_the_lock() {
     let plain = hosted(json!({}));
     for query in [

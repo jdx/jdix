@@ -84,32 +84,28 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
     };
     let mut attrs = Attrs::new();
     if let Some((forge, path)) = [
-        ("github", "//github.com/"),
-        ("gitlab", "//gitlab.com/"),
-        ("sourcehut", "//git.sr.ht/"),
+        ("github", "github.com"),
+        ("gitlab", "gitlab.com"),
+        ("sourcehut", "git.sr.ht"),
     ]
     .iter()
-    .find_map(|(forge, host)| {
+    .find_map(|(forge, own_host)| {
         let path = base.strip_prefix(forge)?.strip_prefix(':')?;
-        // Nix drops any host here. Accept only the one it then uses.
-        Some((*forge, path.strip_prefix(host).unwrap_or(path)))
+        Some((*forge, forge_path(path, own_host)))
     }) {
-        // Path segments after the repository name one ref, as in
-        // `github:NixOS/nixpkgs/pull/357207/head`.
-        let mut parts = path.splitn(3, '/');
-        let owner = parts.next().unwrap_or_default();
-        let repo = parts.next().unwrap_or_default();
-        let named = parts.next();
-        if owner.is_empty()
-            || repo.is_empty()
-            || named.is_some_and(|named| named.split('/').any(str::is_empty))
-        {
+        let path = path.ok_or_else(|| invalid(reference, "expected no host or the forge's own"))?;
+        // Nix ignores empty segments anywhere in the path. Those after the
+        // repository name one ref, as in `github:NixOS/nixpkgs/pull/357207/head`.
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
             return Err(invalid(reference, "expected OWNER/REPO[/REF-OR-REV]"));
-        }
+        };
+        let named = parts.collect::<Vec<_>>().join("/");
+        let named = (!named.is_empty()).then_some(named);
         attrs.insert("type".into(), forge.into());
         attrs.insert("owner".into(), decode(reference, owner)?.into());
         attrs.insert("repo".into(), decode(reference, repo)?.into());
-        if let Some(named) = named {
+        if let Some(named) = &named {
             let named = decode(reference, named)?;
             let key = if is_rev(&named) { "rev" } else { "ref" };
             attrs.insert(key.into(), named.into());
@@ -230,6 +226,16 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
         ));
     }
     Err(unsupported(reference, "unknown reference type"))
+}
+
+/// The path of a forge URL without its host. Nix drops any host after `//`.
+/// Accept only none and the one it then uses.
+fn forge_path<'a>(path: &'a str, own_host: &str) -> Option<&'a str> {
+    let Some(rest) = path.strip_prefix("//") else {
+        return Some(path);
+    };
+    let (host, path) = rest.split_once('/')?;
+    (host.is_empty() || host == own_host).then_some(path)
 }
 
 /// Store a tarball or file URL. Its `narHash` parameter is the pin, as
@@ -570,8 +576,7 @@ mod tests {
         for url in [
             "github:o",
             "github:/r",
-            "github:o/r/",
-            "github:o/r/a//b",
+            "github:/r/",
             "github:o/r/main?ref=x",
             "github:o/r?rev=abc",
             "git+ftp://x",
@@ -608,13 +613,58 @@ mod tests {
             "github://example.org/o/r",
             "github://user@github.com/o/r",
             "github://github.com:443/o/r",
-            "github://github.com//o/r",
+            "github://github.com",
             "github://github.com/o",
-            "github:///o/r",
+            "github://o/r",
+            "github://o/r/main",
             "gitlab://github.com/o/r",
             "sourcehut://hg.sr.ht/~o/r",
         ] {
             assert!(parse(url).is_err(), "{url}");
+        }
+    }
+
+    /// Each pair has the same `original` in a lock by Nix 2.36.0.
+    #[test]
+    fn empty_segments_of_a_forge_path_are_ignored() {
+        for (forge, owner, host) in [
+            ("github", "o", "github.com"),
+            ("gitlab", "o", "gitlab.com"),
+            ("sourcehut", "~o", "git.sr.ht"),
+        ] {
+            for path in [
+                format!("/{owner}/r"),
+                format!("///{owner}/r"),
+                format!("////{owner}/r"),
+                format!("{owner}//r"),
+                format!("{owner}/r/"),
+                format!("/{owner}//r//"),
+                format!("//{host}//{owner}/r"),
+            ] {
+                for (rest, plain) in [
+                    ("", ""),
+                    ("/main", "/main"),
+                    ("//main/", "/main"),
+                    ("/a//b", "/a/b"),
+                    ("?ref=main", "/main"),
+                    ("?dir=sub", "?dir=sub"),
+                    ("?dir=sub&ref=main", "/main?dir=sub"),
+                ] {
+                    let url = format!("{forge}:{path}{rest}");
+                    let plain = format!("{forge}:{owner}/r{plain}");
+                    assert_eq!(parse(&url).unwrap(), parse(&plain).unwrap(), "{url}");
+                }
+                let rev = "0123456789abcdef0123456789abcdef01234567";
+                let pinned = parse(&format!("{forge}:{path}//{rev}/")).unwrap();
+                assert_eq!(pinned["rev"], rev);
+                assert!(!pinned.contains_key("ref"));
+                assert!(parse(&format!("{forge}:{path}/main?ref=main")).is_err());
+            }
+            // Without `//` before it, the host would be the owner.
+            assert_eq!(
+                parse(&format!("{forge}:/{host}/{owner}/r")).unwrap(),
+                attrs(json!({"owner": host, "ref": "r", "repo": owner, "type": forge}))
+            );
         }
     }
 
