@@ -10,6 +10,6 @@ Update inputs in flake.lock
 - **`[INPUTS]…`** — Inputs to update; all when none
 
 ## Flags
-- **`--flake <FLAKE>`** — The flake (default: the one here)
+- **`--flake <FLAKE>`** — The flake (default: the one here or in the nearest directory above)
 - **`--override-input <INPUT> <REF>`** — Override a flake input when updating flake.lock
 - **`-h --help`** — Print help

@@ -112,10 +112,10 @@ cmd lock help="Create or complete flake.lock" effect=write {
         arg "<INPUT> <REF>" var_min=2 var_max=2
     }
     flag "-h --help" help="Print help" action=help builtin=#true
-    arg "[FLAKE]" help="Flake reference"
+    arg "[FLAKE]" help="Flake reference (default: the flake here or in the nearest directory above)"
 }
 cmd update help="Update inputs in flake.lock" effect=write {
-    flag --flake help="The flake (default: the one here)" {
+    flag --flake help="The flake (default: the one here or in the nearest directory above)" {
         arg <FLAKE>
     }
     flag --override-input help="Override a flake input when updating flake.lock" {
