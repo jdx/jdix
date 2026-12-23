@@ -8,7 +8,7 @@
 use super::closure::Meta;
 use super::{Eval, FieldName, Fields, Head, Id};
 use crate::bundle::TreeId;
-use crate::locked_inputs::{FetchPin, Source};
+use crate::locked_inputs::{FetchPin, KeptHash, KeptSource, Source};
 use crate::verified::{LockedFetch, LockedFetcher, TreePin};
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
@@ -43,6 +43,8 @@ pub(super) struct GitTree {
 #[derive(Default)]
 pub(super) struct Fetched<'a> {
     pub(super) fetcher: Option<&'a dyn LockedFetcher>,
+    // Hashes from the root lock for inputs without a tree.
+    kept: Vec<KeptHash>,
     // Each request's tree, fetched and verified once, and its time.
     archives: Vec<(LockedFetch, Rc<LargeSource<'a>>, u64)>,
     // A tree per archive and store name.
@@ -52,9 +54,10 @@ pub(super) struct Fetched<'a> {
 }
 
 impl<'a> Fetched<'a> {
-    pub(super) fn new(fetcher: Option<&'a dyn LockedFetcher>) -> Self {
+    pub(super) fn new(fetcher: Option<&'a dyn LockedFetcher>, kept: &[KeptHash]) -> Self {
         Self {
             fetcher,
+            kept: kept.to_vec(),
             archives: Vec::new(),
             trees: Vec::new(),
             flakes: Vec::new(),
@@ -105,6 +108,43 @@ impl<'a> Eval<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The hash a request must match: the one it gives, or else the one the
+    /// root lock gives for the same source in an input that has no tree. A
+    /// present input's tree is found by [Self::github_tree]. Different hashes
+    /// for one source are an error, whatever the source holds.
+    pub(super) fn required_hash(
+        &mut self,
+        given: Option<String>,
+        same: impl Fn(&KeptSource) -> bool,
+        mismatch: &Error,
+    ) -> Result<Option<String>> {
+        self.charge(self.fetched.kept.len().saturating_mul(512))?;
+        let mut required = given;
+        for kept in self.fetched.kept.iter().filter(|kept| same(&kept.source)) {
+            match &required {
+                Some(hash) if *hash != kept.nar_hash => return Err(mismatch.clone()),
+                Some(_) => {}
+                None => required = Some(kept.nar_hash.clone()),
+            }
+        }
+        Ok(required)
+    }
+
+    /// [Self::required_hash] for the tree of a Git commit.
+    fn required_git_hash(
+        &mut self,
+        given: Option<String>,
+        commit: &str,
+        with_submodules: bool,
+        mismatch: &Error,
+    ) -> Result<Option<String>> {
+        let same = |source: &KeptSource| {
+            matches!(source, KeptSource::Git { rev, submodules }
+                if rev == commit && *submodules == with_submodules)
+        };
+        self.required_hash(given, same, mismatch)
     }
 
     pub(super) fn fetch_tree(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -394,6 +434,8 @@ impl<'a> Eval<'a> {
             return Err(REQUEST);
         }
         let url = git::repository_url(url);
+        let mismatch = Error::Unsupported("builtins.fetchTree narHash mismatch");
+        let hash = self.required_git_hash(hash, &rev, false, &mismatch)?;
         self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
         // SourceOptions rejects duplicate URL/revision pairs before evaluation.
         let Some(tree) = self.git_trees.iter().find(|p| p.url == url && p.rev == rev) else {
@@ -429,7 +471,7 @@ impl<'a> Eval<'a> {
             )));
         };
         if hash.as_deref().is_some_and(|given| given != tree.hash) {
-            return Err(Error::Unsupported("builtins.fetchTree narHash mismatch"));
+            return Err(mismatch);
         }
         let id = tree.info;
         self.force(id, depth)

@@ -414,7 +414,7 @@ impl Show {
 pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
     let session = ctx.session()?;
     let flake = flakeref::parse_flake(cmd.flake.as_deref().unwrap_or("."), home().as_deref())?;
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let classifier = CLASSIFIER
         .replace("@SYSTEM@", &format!("\"{}\"", session.system()))
@@ -427,6 +427,7 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
         .snapshot
         .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
         .map_err(|err| session.flake_error(&flake, err))?;
+    session.warn_skipped(&flake, &inputs);
     let tree: Value = serde_json::from_str(
         &evaluated
             .value

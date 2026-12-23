@@ -56,8 +56,9 @@ pub struct Evaluated<'a> {
 impl Session {
     /// Evaluate `packages` concurrently and call `finish` with each index and
     /// result in order, on this thread. While it runs, this session has that
-    /// package's flake applied, as after [Session::open]. `None` marks a place
-    /// in the order that has nothing to evaluate, and `finish` gets `None`.
+    /// package's flake applied, as after [Session::open_available]. `None`
+    /// marks a place in the order that has nothing to evaluate, and `finish`
+    /// gets `None`.
     ///
     /// `finish` can build: it is called once the running evaluations have
     /// ended, and no other starts until it returns.
@@ -154,7 +155,7 @@ impl Session {
             let fetches = Arc::new(self.fetches());
             let (send, receive) = mpsc::channel();
             jobs.push_back((&opened[*index].1, *attr, fetches.clone(), send));
-            waiting.push((&opened[*index].1, fetches, receive));
+            waiting.push((*index, *attr, fetches, receive));
         }
         let count = jobs.len();
         let queue = Queue::new(jobs, |held| {
@@ -197,7 +198,24 @@ impl Session {
                         .ok()
                 })
                 .count();
-            for (offset, (opened, fetches, receive)) in waiting.into_iter().enumerate() {
+            for (offset, (index, attr, fetches, receive)) in waiting.into_iter().enumerate() {
+                let (flake, opened) = &opened[index];
+                // Without workers each evaluation runs on its turn. Nothing
+                // is held then, so it never waits for this thread.
+                if started == 0 {
+                    step();
+                }
+                let answer = receive.recv().expect("a worker answers every job");
+                // It may have needed an input that is there by now.
+                if offset > 0
+                    && matches!(answer, Ok(Err(_)))
+                    && !opened.inputs.unavailable().is_empty()
+                {
+                    queue.pause();
+                    self.evaluate_now(flake, attr, |result| finish(base + offset, Some(result)))?;
+                    queue.delivered();
+                    continue;
+                }
                 let ready = if offset == 0 {
                     // Opening the other flakes may have changed it.
                     self.apply(opened.applied.clone())
@@ -209,21 +227,18 @@ impl Session {
                         &opened.fetched,
                     )
                 };
-                // Without workers each evaluation runs on its turn. Nothing
-                // is held then, so it never waits for this thread.
-                if started == 0 {
-                    step();
-                }
-                let answer = receive.recv().expect("a worker answers every job");
                 let result = ready.and_then(|()| match answer {
                     Ok(resolved) => resolved.map_err(|err| self.flake_error(&opened.flake, err)),
                     Err(panic) => resume_unwind(panic),
                 });
-                let evaluated = result.map(|resolved| Evaluated {
-                    flake: &opened.flake,
-                    inputs: &opened.inputs,
-                    fetches: &fetches,
-                    resolved,
+                let evaluated = result.map(|resolved| {
+                    self.warn_skipped(&opened.flake, &opened.inputs);
+                    Evaluated {
+                        flake: &opened.flake,
+                        inputs: &opened.inputs,
+                        fetches: &fetches,
+                        resolved,
+                    }
                 });
                 // It may build, and nothing here knows how much memory that
                 // takes. After an error the queue stops instead.
@@ -241,8 +256,29 @@ impl Session {
         Ok(count)
     }
 
-    /// [Session::open], keeping what a later package of the same flake
-    /// repeats.
+    /// Open a flake and evaluate one package of it, on this thread.
+    fn evaluate_now<E>(
+        &self,
+        flake: &FlakeRef,
+        attr: &str,
+        finish: impl FnOnce(Result<Evaluated<'_>>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let (flake, inputs) = match self.open_available(flake) {
+            Ok(open) => open,
+            Err(err) => return finish(Err(err)),
+        };
+        let fetches = self.fetches();
+        let resolved = self.resolve(&flake, &inputs, Installable::Package(attr), &fetches);
+        finish(resolved.map(|resolved| Evaluated {
+            flake: &flake,
+            inputs: &inputs,
+            fetches: &fetches,
+            resolved,
+        }))
+    }
+
+    /// [Session::open_available], keeping what a later package of the same
+    /// flake repeats.
     fn open_now(&self, flake: &FlakeRef) -> Result<Opened> {
         let read = Recorder::live(&*self.report);
         let mut flake = self.read(&read, flake)?;
@@ -250,7 +286,7 @@ impl Session {
         let applied = self.trust.decide(&flake, &settings)?;
         self.apply(applied.clone())?;
         let fetched = Recorder::live(&*self.report);
-        let inputs = self.inputs(&fetched, &mut flake)?;
+        let inputs = self.available_inputs(&fetched, &mut flake)?;
         Ok(Opened {
             flake,
             inputs,
@@ -288,7 +324,7 @@ impl Session {
             return Ahead::Later;
         }
         let fetched = Recorder::default();
-        let inputs = self.inputs(&fetched, &mut flake);
+        let inputs = self.available_inputs(&fetched, &mut flake);
         let (read, fetched) = (read.messages(), fetched.messages());
         match inputs {
             Ok(inputs) => Ahead::Open(Box::new(Opened {

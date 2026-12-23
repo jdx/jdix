@@ -803,6 +803,146 @@ fn fails_closed_on_server_problems() {
 }
 
 #[test]
+fn a_server_refusal_is_a_failed_fetch_and_not_malformed_data() {
+    let lock = lock(shallow(&fixture()));
+    let cache = super::super::cache::Disabled;
+    let upload = format!("{URL}/git-upload-pack");
+    let refuse_at = |refused: &'static str| {
+        let server = Server::new(fixture().repo);
+        move |request: &Request<'_>| {
+            if request.url.ends_with(refused) {
+                let mut response = Vec::new();
+                pkt::write_line(&mut response, "ERR access denied");
+                return Ok(io::Cursor::new(response));
+            }
+            server.respond(request)
+        }
+    };
+    let side_band = {
+        let mut server = Server::new(fixture().repo);
+        server.mode = Mode::SideBandError;
+        move |request: &Request<'_>| server.respond(request)
+    };
+    type Send<'a> = &'a dyn Fn(&Request<'_>) -> io::Result<io::Cursor<Vec<u8>>>;
+    for (send, reason) in [
+        (
+            &refuse_at("/info/refs?service=git-upload-pack") as Send<'_>,
+            "access denied",
+        ),
+        (&refuse_at("/git-upload-pack"), "access denied"),
+        (&side_band, "not our ref"),
+    ] {
+        let err = FetchedSources::fetch_with(&lock, digest(&lock), &cache, send)
+            .err()
+            .unwrap();
+        // As in 1.2.0.
+        assert!(
+            matches!(&err, BuildError::Invalid(message) if message.contains(reason)),
+            "{err}"
+        );
+        let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send).unwrap();
+        let found = &inputs.unavailable()["src"];
+        assert!(found.contains(URL) && found.contains(reason), "{found}");
+    }
+
+    // What the server did send is still checked, whether used or not.
+    let malformed = |request: &Request<'_>| {
+        if request.url == upload {
+            return Ok(io::Cursor::new(b"0010short".to_vec()));
+        }
+        Server::new(fixture().repo).respond(request)
+    };
+    let corrupt = |mode| {
+        let mut server = Server::new(fixture().repo);
+        server.mode = mode;
+        move |request: &Request<'_>| server.respond(request)
+    };
+    for (send, reason) in [
+        (&malformed as Send<'_>, "truncated git pkt-line"),
+        (&corrupt(Mode::CorruptPack), "checksum mismatch"),
+        (&corrupt(Mode::OmitRev), "does not contain the locked rev"),
+    ] {
+        let err = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, BuildError::Invalid(message) if message.contains(reason)),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_repository_refused_after_parsing_spends_what_it_unpacked_to() {
+    use super::super::{Accept, MAX_ENTRIES};
+    // 1 MiB of zeros in a small pack, and a submodule that cannot be fetched.
+    let mut repo = Repo::default();
+    let zeros = repo.blob(&vec![0; 1 << 20]);
+    let modules = repo.blob(b"[submodule \"s\"]\n\tpath = s\n\turl = ssh://git@sub.example/s\n");
+    let tree = repo.tree(&[
+        ("100644", ".gitmodules", modules),
+        ("160000", "s", [1; 20]),
+        ("100644", "zeros", zeros),
+    ]);
+    let rev = hex::encode(repo.commit(tree, &[], 1_700_000_000));
+    let server = Server::new(repo);
+    // These sort after the first input.
+    let other = "https://z.example/other.tar";
+    let other_git = "https://z.example/repo";
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"a": "a", "b": "b", "c": "c"}},
+        "a": {
+            "locked": {
+                "type": "git", "url": URL, "rev": rev, "submodules": true,
+                "narHash": sri(b"never compared"),
+            },
+            "original": {"type": "git", "url": URL, "submodules": true},
+        },
+        "b": {
+            "flake": false,
+            "locked": {"type": "tarball", "url": other, "narHash": sri(b"other")},
+            "original": {"type": "tarball", "url": other},
+        },
+        "c": {
+            "flake": false,
+            "locked": {
+                "type": "git", "url": other_git, "rev": rev, "narHash": sri(b"other"),
+            },
+            "original": {"type": "git", "url": other_git},
+        },
+    }})
+    .to_string();
+    // Without a limit in reach, both others are requested. They are
+    // unavailable either way.
+    for (nar_bytes, entries, requested) in [
+        (4 << 20, MAX_ENTRIES, 2),
+        (1 << 20, MAX_ENTRIES, 0),
+        (4 << 20, 4, 0),
+    ] {
+        let accept = Accept {
+            nar_bytes,
+            entries,
+            ..Accept::AVAILABLE
+        };
+        let asked = std::cell::Cell::new(0);
+        let cache = MemoryCache::default();
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, |request| {
+                if request.url.starts_with("https://z.example/") {
+                    asked.set(asked.get() + 1);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                server.respond(request)
+            })
+            .unwrap();
+        let reasons = inputs.unavailable();
+        assert_eq!(reasons.len(), 3, "{reasons:?}");
+        assert!(!reasons["a"].contains("limit"), "{reasons:?}");
+        assert_eq!(asked.get(), requested, "{reasons:?}");
+    }
+}
+
+#[test]
 fn checks_every_label_sharing_a_commit() {
     let fixture = fixture();
     let base = deep(&fixture);
@@ -1473,7 +1613,8 @@ fn submodule_fetches_share_one_budget() {
             }
         };
         let snapshot = super::snapshot(&mut send, URL, &rev, true, pin, limits, "git")
-            .map(|(_, hash, _)| hash);
+            .map(|(_, hash, _)| hash)
+            .map_err(BuildError::from);
         let drv = "/nix/store/00000000000000000000000000000000-checkout.drv";
         let fixed = pin.map(|pin| super::fetch_fixed(&mut send, URL, &rev, true, pin, limits, drv));
         (snapshot, fixed)
@@ -1781,7 +1922,7 @@ fn leaves_gitlinks_missing_from_gitmodules_empty() {
             assert_eq!(expanded.nar().unwrap(), plain.nar().unwrap());
             assert_eq!(hash, plain_hash);
         } else {
-            let error = expanded.err().unwrap();
+            let error = BuildError::from(expanded.err().unwrap());
             assert!(error.to_string().contains("has no url"), "{error}");
         }
 

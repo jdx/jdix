@@ -17,6 +17,7 @@ pub mod flakeref;
 pub mod fs;
 pub use jdix_http as http;
 mod memory;
+pub use jdix_nix_build::MaxJobs;
 pub mod metadata;
 pub mod nix_config;
 pub mod realise;
@@ -102,7 +103,8 @@ pub struct Settings {
     /// The directory `~/` in a flake reference names. `None` refuses `~/`.
     pub home: Option<PathBuf>,
     /// Parallelism exposed as `NIX_BUILD_CORES` (`0` = every CPU, as in Nix).
-    /// `None` leaves builders at `1` and development shells at every CPU.
+    /// `None` shares the CPUs between the builds that run at once, and gives
+    /// development shells every CPU.
     pub cores: Option<u32>,
     /// `host[:port]=token` entries from `access-tokens`. A token is sent as
     /// `Authorization: Bearer <token>` only on HTTPS requests whose host (and

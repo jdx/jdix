@@ -4,11 +4,12 @@
 //! as `DerivationImports` builds in Bubblewrap.
 use super::realize;
 use jdix_nix_build::{
-    BuildError, DerivationImports, FetchedSources, Installable, LocalFlake, LockedFetches,
+    BuildError, DerivationImports, FetchedSources, Installable, LocalFlake, LockedFetches, MaxJobs,
     Request, ResolvedInstallable,
 };
 use jdix_store::Client;
 use serde_json::{Value, json};
+use std::num::NonZeroU32;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{self, Read};
@@ -53,7 +54,10 @@ where
         |key| mirror.borrow_mut().cache(key),
         |request| mirror.borrow_mut().upstream(request),
     )
-    .with_fetches(fetches);
+    .with_fetches(fetches)
+    // As much parallelism as scoreboard.py gives Nix.
+    .with_cores(1)
+    .with_max_jobs(MaxJobs::Limit(NonZeroU32::MIN));
     let resolved =
         root.resolve_with_derivation_imports(inputs, system, selected, &mut imports);
     let receipts = imports.into_receipts();

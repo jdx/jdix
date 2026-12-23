@@ -414,6 +414,13 @@ fn a_flake_waits_for_its_turn_when_files_are_scarce() {
 fn with_input(setup: &Setup) -> ([Option<Package>; 3], Vec<u8>, String) {
     let one = setup.flake("one", "", false);
     let two = setup.flake("two", r#"inputs.dep.url = "github:o/r";"#, true);
+    // `a` does not need the input, and `b` does.
+    let file = two.join("flake.nix");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = text
+        .replace("{ self, ... }", "{ self, dep }")
+        .replace("b = mk", "b = builtins.seq dep.outPath mk");
+    std::fs::write(&file, text).unwrap();
     let files = [("flake.nix", b"{ outputs = _: { }; }".as_slice(), false)];
     let nar = jdix_store::source::nar_from_files(files).unwrap();
     let hash = jdix_store::source::nar_hash(&nar);
@@ -520,13 +527,21 @@ fn an_input_that_is_missing_early_is_opened_on_its_turn() {
     use jdix_nix_build::SourceCache;
     let setup = Setup::new();
     let (packages, nar, hash) = with_input(&setup);
+    let [one, two, last] = packages;
+    let needs = two.clone().map(|two| Package {
+        attr: "b".into(),
+        ..two
+    });
+    let packages = [one, two, needs, last];
     assert_eq!(
         setup.run(&packages, true),
         [
             "0 one-a.drv file:///configured",
             "warn two' is dirty",
-            "1 unopened",
-            "2 one-b.drv file:///configured",
+            "1 two-a.drv file:///configured",
+            "warn two' is dirty",
+            "2 unopened",
+            "3 one-b.drv file:///configured",
         ]
     );
     // Finishing the first package provides it.

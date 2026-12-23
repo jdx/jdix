@@ -259,7 +259,7 @@ not in this table are refused with upstream's usage error,
 | `--no-warn-dirty` | Suppresses the dirty Git tree warning. |
 | `--override-input <input> <ref>` | Replaces a locked input for this command. The lock file is not written, except by `flake lock`. |
 | `--keep-going`, `-k` | Continue with other installables after a failed build. In `develop`, `-k <name>` is `--keep <name>`. |
-| `-j`, `--max-jobs <n>`, `--cores <n>` | Parallelism limits. `--max-jobs 0` is refused, also through `--option`, since there are no remote builders; otherwise the value is a number or `auto`. `--cores` must be a number, and a value other than 1 warns that builders still see `NIX_BUILD_CORES=1` (jdx/jdix#534). Value options also accept `--name=value`. |
+| `-j`, `--max-jobs <n>`, `--cores <n>` | How many derivations build at once, and `NIX_BUILD_CORES` for each. `--max-jobs` is a number or `auto`, one build per CPU. `--max-jobs 0` is refused, also through `--option`, since there are no remote builders. `--cores` is a number, and `0` means every CPU. Without them, see [parallelism](#parallelism). Value options also accept `--name=value`. |
 | `-h`, `--help` | Prints jdix's own help to stdout, exit 0. The text is jdix's, not upstream's. |
 | `--version` | See [`--version`](#--version). |
 
@@ -417,12 +417,13 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
   starts only while the available memory covers 2 GiB for itself and for each one that
   is running or whose result still waits for its turn, and at most one runs per CPU.
   Warnings, trust questions, errors and results come in the order of the installables,
-  as if they ran one by one. Builds do run one by one, and no evaluation runs during a
-  build. After a failure without `--keep-going`, jdix waits for the evaluations already
-  running before it exits. It may by then have fetched the sources of later
-  installables. A flake that changes while the command runs may be used as it was at the
-  start. A source that fails verification early is reported on its turn, not fetched
-  again.
+  as if they ran one by one. Each installable is built before the next one starts to
+  build, and no evaluation runs during a build. After a failure without `--keep-going`,
+  jdix waits for the evaluations already running before it exits. It may by then have
+  fetched the sources of later installables. A flake that changes while the command runs
+  may be used as it was at the start. A source that fails verification early is reported
+  on its turn, not fetched again. If an evaluation fails while one of the flake's inputs
+  could not be had, jdix opens the flake and evaluates it again on its turn.
 - Exit: 0, or 1 on any failure.
 
 Mapping, all inside `jdix-flake` (jdix only formats the result):
@@ -983,13 +984,38 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
 | `accept-flake-config` | The nixConfig trust decision. |
 | `experimental-features`, `extra-experimental-features` | Ignored. |
-| `max-jobs`, `cores` | Parallelism. |
+| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does. A flake's package that only a local build can provide is refused, even if an earlier run built it. Anything that needs no build still works, such as a download from a cache or by pinned hash, a store path named directly, or a development environment that jdix kept. |
 | `warn-dirty` | `false` suppresses the dirty warning. |
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
 | `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `jdix-flake` uses the first host entry whose host equals the request URL's host exactly, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. The token goes to its configured host and port even when the lockfile chose the URL, so a locked plain `https` file or tarball on that host gets it too. The same holds for a URL that evaluated code chose, as with `builtins.fetchTarball`, so an untrusted flake can make requests to that host with the token. Hosts on a private network are not blocked. Path scopes are not implemented yet, and an entry whose scope has a path is ignored. Once they are, the entry whose path is the longest whole-segment prefix of the request's repository path is to win. Never sent to another host or port, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
 | `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
+
+#### Parallelism
+
+`max-jobs` limits how many derivations build at once, and `cores` is what each builder
+gets as `NIX_BUILD_CORES`. A derivation starts once everything it depends on is built.
+Fixed-output downloads are not builds: they run one at a time, and beside the builds when
+several of those can run at once. With one job, or a single build, everything runs in
+graph order. After a failure no other build starts, and those already running finish.
+
+Upstream defaults to `max-jobs = 1` and `cores = 0`, one build with every CPU. jdix
+shares the same CPUs between several builds. Without either setting, jobs times cores is
+never more than the CPUs. A setting is always used as it is, so either one can ask for
+more than that:
+
+| Set | Jobs | Cores |
+|---|---|---|
+| Neither | Half the CPUs, at least 1 and at most 8 | CPUs / jobs |
+| `max-jobs` | As set | CPUs / jobs, at least 1 |
+| `cores` | CPUs / cores, at least 1 and at most 8 | As set |
+| Both | As set | As set |
+
+There are never more jobs than derivations to build, so a lone build gets every CPU
+unless `cores` is set. The limit of 8 bounds memory and disk use on large hosts. Neither
+setting is part of a derivation, a recipe ID or a receipt, so changing one never causes a
+rebuild. Builds without a sandbox always run one at a time.
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
 `-v` and above, so a shared `nix.conf` does not spam every command.

@@ -50,8 +50,8 @@ FLAKE = h.FLAKE
 # Each local build phase stops after this long; it is a timeout, not a verdict.
 PHASE_TIMEOUT = int(os.environ.get("SCOREBOARD_PHASE_TIMEOUT", 1800))
 SMOKE_TIMEOUT = 60
-# Matching build parallelism on both sides: the library sets
-# NIX_BUILD_CORES=1 and builds one derivation at a time.
+# Matching build parallelism on both sides: the tool asks the library for one
+# job with one core too.
 NIX_BUILD = {"max-jobs": "1", "cores": "1"}
 
 

@@ -3,8 +3,10 @@
 //! each fixed-size block. Later reads check every block they touch against
 //! those digests, so a file changed after verification fails closed.
 use super::{Data, PinnedArchive, ReadNarError};
-use crate::nar::invalid;
-use crate::source::{LargeSource, Positioned, RootPolicy, Scan, TarballLimits, VerifiedSource};
+use crate::nar::{invalid, too_large};
+use crate::source::{
+    LargeSource, LimitExceeded, Positioned, RootPolicy, Scan, TarballLimits, VerifiedSource,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
@@ -181,11 +183,17 @@ impl TarballLimits {
             };
             // The fetch budget, as for an archive in memory. Indexing for
             // evaluation applies the stricter link limit.
-            let scan = Scan::decode(&mut input, max, RootPolicy::Directory, true);
+            let scan = match Scan::decode(&mut input, max, RootPolicy::Directory, true) {
+                // Report too many entries only for the pinned archive.
+                Err(limit) if LimitExceeded::is_in(&limit) && !input.failed && !input.oversized => {
+                    input.drain().map(|()| Err(limit))
+                }
+                scan => scan.map(Ok),
+            };
             let scan = match scan {
                 Ok(scan) => scan,
                 Err(_) if input.oversized => {
-                    return Err(ReadNarError::Invalid(invalid(
+                    return Err(ReadNarError::Invalid(too_large(
                         "exceeds the remaining byte budget",
                     )));
                 }
@@ -197,9 +205,9 @@ impl TarballLimits {
             Ok((scan, size, whole.finish()?, blocks.finish()?))
         })?;
         let digest = VerifiedSource::check_pin(digest, nar_hash).map_err(ReadNarError::Invalid)?;
+        let mut scan = scan.map_err(ReadNarError::Invalid)?;
         // Scan::decode has bounded the size by u32::MAX.
         let size = size as u32;
-        let mut scan = scan;
         let nar = FileNar {
             file,
             size,
@@ -233,6 +241,12 @@ struct Chunks<'f, 's> {
 }
 
 impl Chunks<'_, '_> {
+    // Hash the rest of the file without decoding it.
+    fn drain(&mut self) -> io::Result<()> {
+        while self.next()? {}
+        Ok(())
+    }
+
     // Load the next chunk. Return false at the end of the file.
     fn next(&mut self) -> io::Result<bool> {
         if self.eof {
@@ -257,7 +271,7 @@ impl Chunks<'_, '_> {
         buf.truncate(len);
         if self.read + len as u64 > self.max {
             self.oversized = true;
-            return Err(invalid("source NAR exceeds size limit"));
+            return Err(too_large("source NAR exceeds size limit"));
         }
         // An empty refill at the end keeps the consumed position, so a NAR
         // that ends on a chunk boundary still reports its own size.
