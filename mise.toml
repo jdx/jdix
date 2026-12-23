@@ -26,6 +26,9 @@ tak = { version = "latest", minimum_release_age = "0s", lazy = true }
 # Update pull requests, opened by .github/workflows/dependency-updates.yml with
 # `mise upgrade --pr`. A package goes to the first group that matches it.
 # Preview them with `MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run`.
+# automerge merges a pull request once the required check, Buildkite's final,
+# passes. A breaking update that breaking = "separate" splits off never merges
+# on its own.
 [upgrade_prs]
 minimum_release_age = "7d"
 
@@ -33,6 +36,7 @@ minimum_release_age = "7d"
 [upgrade_prs.groups.tools]
 tools = ["*"]
 bump = true
+automerge = true
 
 # Crates jdx releases need no waiting period. This group also runs daily.
 [upgrade_prs.groups.cargo-jdx]
@@ -40,8 +44,11 @@ cargo = ["*"]
 source_urls = ["https://github.com/jdx/*"]
 bump = true
 minimum_release_age = "0s"
+automerge = true
 
-# These share types, so a breaking release of one needs the others.
+# These share types, so a breaking release of one needs the others. No
+# automerge: a breaking one can need a newer Rust than mise supports, and mise
+# could then not take the next jdix release.
 [upgrade_prs.groups.rattler]
 cargo = ["rattler*", "resolvo"]
 bump = true
@@ -50,12 +57,15 @@ bump = true
 cargo = ["*"]
 bump = true
 breaking = "separate"
+automerge = true
 
 [upgrade_prs.groups.fuzz]
 dir = "fuzz"
 cargo = ["*"]
 bump = true
+automerge = true
 
+# No automerge: final does not build the docs.
 [upgrade_prs.groups.docs]
 dir = "docs"
 npm = ["*"]
@@ -65,6 +75,7 @@ bump = true
 github-actions = ["*"]
 bump = true
 breaking = "separate"
+automerge = true
 
 [wrappers.cargo]
 command = "mbx"
