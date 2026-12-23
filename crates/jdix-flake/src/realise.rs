@@ -255,6 +255,9 @@ impl Session {
                 if let Some(slot) = request.final_url {
                     let _ = slot.set(body.url().to_owned());
                 }
+                if let (Some(slot), Some(link)) = (request.link, body.link()) {
+                    let _ = slot.set(link.to_owned());
+                }
                 body
             };
             if let Some(token) = matching_access_token(&tokens, request.url)
@@ -1338,19 +1341,19 @@ impl Session {
         &self,
         flake: &Flake,
         run: impl FnOnce(
-            &mut dyn FnMut(&[GoProxyRequest]) -> std::result::Result<bool, BuildError>,
+            &mut dyn FnMut(
+                &[GoProxyRequest],
+            ) -> std::result::Result<Option<PublicGoProxy>, BuildError>,
         ) -> std::result::Result<T, BuildError>,
     ) -> Result<T> {
         let mut refused = None;
-        let result = run(
-            &mut |requests| match self.trust.go_modules(flake, requests) {
-                Ok(allowed) => Ok(allowed),
-                Err(err) => {
-                    refused = Some(err);
-                    Ok(false)
-                }
-            },
-        );
+        let result = run(&mut |requests| {
+            let chosen = self.trust.go_proxy(flake, requests);
+            Ok(chosen.unwrap_or_else(|err| {
+                refused = Some(err);
+                None
+            }))
+        });
         match refused {
             Some(err) => Err(err),
             None => Ok(result?),
@@ -1488,7 +1491,7 @@ impl Session {
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
-            recorded.realize_trusted_asking(|request| send(request), ask)
+            recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;

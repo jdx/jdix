@@ -500,6 +500,17 @@ impl Paths {
             })
     }
 
+    /// Whether `path` starts with a closure object's path in another case,
+    /// also of the store directory or the hash part. [Self::rewrite] would
+    /// not map it to that object.
+    pub(super) fn in_other_case(&self, path: &[u8]) -> bool {
+        self.by_source.keys().any(|source| {
+            path.get(..source.len()).is_some_and(|head| {
+                head != source.as_bytes() && head.eq_ignore_ascii_case(source.as_bytes())
+            })
+        })
+    }
+
     /// Replace complete references at exactly the same byte offsets, including
     /// strings used outside loader metadata, e.g. glibc's compiled-in paths.
     /// Like Nix, treat a path whose hash part names no object of the closure

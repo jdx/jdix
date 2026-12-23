@@ -105,10 +105,11 @@ pub struct Trust {
     /// Whether nix.conf sets `bash-prompt-prefix`, `bash-prompt` and
     /// `bash-prompt-suffix`, which the flake's values join.
     pub conf_prompts: [bool; 3],
-    /// Where [super::go_proxy] keeps what a build asked about.
+    /// Where [super::go_proxy] keeps what a build was refused.
     pub cache_dir: std::path::PathBuf,
-    /// Whether [super::go_proxy] allowed a fetch, which may have been sent.
-    pub go_allowed: std::cell::Cell<bool>,
+    /// Whether [super::go_proxy] said that modules are fetched, so that names may
+    /// have been sent.
+    pub go_said: std::cell::Cell<bool>,
     pub offline: bool,
 }
 
@@ -121,15 +122,20 @@ impl jdix_flake::TrustPolicy for Trust {
         decide(self, flake, settings).map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
 
-    fn go_modules(
+    fn go_proxy(
         &self,
         flake: &Flake,
         requests: &[jdix_nix_build::GoProxyRequest],
-    ) -> jdix_flake::Result<bool> {
-        let earlier = self.go_allowed.get();
-        super::go_proxy::allowed(&self.cache_dir, flake, requests, earlier, self.offline)
-            .inspect(|allowed| self.go_allowed.set(earlier || *allowed))
-            .map_err(|err| jdix_flake::Error::msg(err.to_string()))
+    ) -> jdix_flake::Result<Option<jdix_nix_build::PublicGoProxy>> {
+        super::go_proxy::allowed(
+            &self.cache_dir,
+            flake,
+            requests,
+            &self.go_said,
+            self.offline,
+        )
+        .map(Some)
+        .map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
 }
 
@@ -154,7 +160,13 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
                     dir => dir,
                 };
                 let what = format!("flake '{}'", redact_url(&flake.url()));
-                only = trust::caches_allowed(&flake.root, dir, &what, &requested)?;
+                only = trust::caches_allowed(
+                    &flake.root,
+                    dir,
+                    &flake.root.join(dir),
+                    &what,
+                    &requested,
+                )?;
                 only.is_some()
             }
             // Nothing to grant, a remote flake, or a value a grant cannot hold.

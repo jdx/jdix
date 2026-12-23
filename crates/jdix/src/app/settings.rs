@@ -212,6 +212,17 @@ pub struct Settings {
         source("nix-conf", "max-free")
     )]
     pub max_free: u64,
+
+    /// Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.
+    ///
+    /// Global/operator only. `JDIX_STRICT_TRUST` can turn it on but not off. It also applies to `jdix nix`.
+    #[usage(
+        scope = "global",
+        default = false,
+        alias("strict_trust"),
+        env = "JDIX_STRICT_TRUST"
+    )]
+    pub strict_trust: bool,
 }
 
 impl Default for Settings {
@@ -325,7 +336,10 @@ pub fn process_env_layer() -> EnvLayer {
 /// empty path or system string. List settings such as `JDIX_SUBSTITUTERS=""`
 /// are kept so an exported empty value intentionally clears the default list.
 pub fn is_blank_optional_var(name: &str, value: &str) -> bool {
-    matches!(name, "JDIX_ROOT" | "JDIX_CACHE_DIR" | "JDIX_SYSTEM") && value.trim().is_empty()
+    matches!(
+        name,
+        "JDIX_ROOT" | "JDIX_CACHE_DIR" | "JDIX_SYSTEM" | "JDIX_STRICT_TRUST"
+    ) && value.trim().is_empty()
 }
 
 /// System and user `jdix/config.toml` candidates in ascending precedence
@@ -442,7 +456,7 @@ pub fn load_native(cli_layer: &CliLayer) -> Result<NativeResolution> {
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
     let excluded: Vec<PathBuf> = xdg.iter().map(|(p, _)| p.clone()).collect();
-    resolve_native_with_excluded(
+    let mut native = resolve_native_with_excluded(
         &cwd,
         cli_layer,
         &env_layer,
@@ -450,7 +464,11 @@ pub fn load_native(cli_layer: &CliLayer) -> Result<NativeResolution> {
         &nix,
         &excluded,
         home.as_deref(),
-    )
+    )?;
+    if let Err(err) = config_dirs_are_text() {
+        native.config.strict_trust_unknown = Some(err.to_string());
+    }
+    Ok(native)
 }
 
 /// Pure, injectable native resolution entry point used by unit tests.
@@ -574,6 +592,18 @@ fn resolve_native_with_excluded(
     }
 
     let settings = Settings::read(&resolved).map_err(|err| unread(&err))?;
+    // The environment, which a project can reach, never turns it off.
+    let (strict_trust, strict_trust_unknown) = match strict_trust_in(xdg_files) {
+        Ok(strict) => (strict || settings.strict_trust, None),
+        Err(err) => (settings.strict_trust, Some(err.to_string())),
+    };
+    if strict_trust
+        && !settings.strict_trust
+        && let Some(found) = Settings::SETTINGS_REGISTRY.lookup("strict-trust")
+    {
+        let why = "config.toml, which JDIX_STRICT_TRUST can't overrule";
+        resolved.coerced(found.id, Value::Bool(true), why);
+    }
 
     let mut active_files = Vec::new();
     for path in &nix_caches.active_files {
@@ -620,6 +650,8 @@ fn resolve_native_with_excluded(
         gc_interval_hours: settings.gc_interval_hours,
         min_free: settings.min_free,
         max_free: settings.max_free,
+        strict_trust,
+        strict_trust_unknown,
         ..Config::default()
     };
 
@@ -657,6 +689,117 @@ pub struct GlobalGcOverrides {
     pub gc_interval_hours: Option<u64>,
     pub min_free: Option<u64>,
     pub max_free: Option<u64>,
+}
+
+/// `strict-trust` for the `nix` shim, which reads nothing else that is about
+/// trust from jdix's configuration.
+pub fn load_strict_trust() -> Result<bool> {
+    config_dirs_are_text()?;
+    let files = xdg_config_files(|name| std::env::var(name).ok());
+    let value = std::env::var_os("JDIX_STRICT_TRUST").unwrap_or_default();
+    Ok(strict_trust_in(&files)? || strict_trust_by(&value.to_string_lossy()))
+}
+
+/// Whether this value of `JDIX_STRICT_TRUST` turns it on. An odd one does.
+fn strict_trust_by(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
+}
+
+/// `strict-trust` in these files, where the last one that has it wins. One
+/// that can't be read, or is wrong and names the setting, is an error: it could
+/// turn it on.
+fn strict_trust_in(files: &[(PathBuf, FileScope)]) -> Result<bool> {
+    let mut strict = false;
+    for (path, scope) in files {
+        let unknown = |why: &str| {
+            Error::msg(format!(
+                "{}: {why}, so jdix can't tell whether strict-trust is on",
+                path.display()
+            ))
+        };
+        let text = match std::fs::read(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !dangles(path) => continue,
+            Err(err) => return Err(unknown(&err.to_string())),
+        };
+        let layer = FileLayer::at(path.clone(), *scope);
+        let read = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&layer))
+            .ok()
+            .filter(|resolved| !resolved.warnings.iter().any(|w| is_error(&w.kind)));
+        match read {
+            Some(resolved) if is_explicit(&resolved, "strict-trust") => {
+                strict = resolved.get_key("strict-trust") == Some(&Value::Bool(true));
+            }
+            Some(_) => {}
+            None if names_strict_trust(&String::from_utf8_lossy(&text)) => {
+                return Err(unknown("it names strict-trust and has an error"));
+            }
+            None => {}
+        }
+    }
+    Ok(strict)
+}
+
+/// Whether a link on the way to `path` leads to nothing.
+fn dangles(path: &Path) -> bool {
+    path.ancestors()
+        .any(|part| part.is_symlink() && !part.exists())
+}
+
+/// Whether a file with an error has the setting's name outside of a comment.
+fn names_strict_trust(text: &str) -> bool {
+    text.split(['\n', '\r'])
+        .filter_map(|line| line.split('#').next())
+        .map(unescaped)
+        .any(|line| line.contains("strict-trust") || line.contains("strict_trust"))
+}
+
+/// `text` with the characters that TOML strings and quoted keys can give by
+/// their number.
+fn unescaped(text: &str) -> String {
+    let mut parts = text.split('\\');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let digits = match part.chars().next() {
+            Some('x') => 2,
+            Some('u') => 4,
+            Some('U') => 8,
+            _ => 0,
+        };
+        let c = part
+            .get(1..=digits)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        match c {
+            Some(c) => {
+                out.push(c);
+                out += &part[digits + 1..];
+            }
+            None => out += part,
+        }
+    }
+    out
+}
+
+/// Fail if a variable that says where `config.toml` is can't be read.
+fn config_dirs_are_text() -> Result<()> {
+    let absolute =
+        |name: &str| std::env::var_os(name).is_some_and(|dir| Path::new(&dir).is_absolute());
+    let home = (!absolute("XDG_CONFIG_HOME")).then_some("HOME");
+    for name in ["XDG_CONFIG_DIRS", "XDG_CONFIG_HOME"]
+        .into_iter()
+        .chain(home)
+    {
+        if std::env::var_os(name).is_some_and(|value| value.to_str().is_none()) {
+            return Err(Error::msg(format!(
+                "{name} is not UTF-8, so jdix can't tell whether strict-trust is on"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn load_global_gc_overrides() -> GlobalGcOverrides {
@@ -807,13 +950,21 @@ fn without_value(warning: &usage_config::Warning) -> &str {
     }
 }
 
+/// Whether jdix refuses a file with this.
+fn is_error(kind: &WarningKind) -> bool {
+    matches!(
+        kind,
+        WarningKind::UnknownSetting
+            | WarningKind::WrongType
+            | WarningKind::NotAllowed
+            | WarningKind::OutOfScope
+    )
+}
+
 fn check_warnings(resolved: &Resolved) -> Result<()> {
     for warning in &resolved.warnings {
         match warning.kind {
-            WarningKind::UnknownSetting
-            | WarningKind::WrongType
-            | WarningKind::NotAllowed
-            | WarningKind::OutOfScope => {
+            kind if is_error(&kind) => {
                 let msg = match &warning.origin {
                     Some(origin) => format!("{}: {}", origin.describe(), without_value(warning)),
                     None => without_value(warning).to_owned(),
@@ -1159,6 +1310,106 @@ mod tests {
         .unwrap();
         let res_sub = resolve_native(&sub, &no_cli(), &env_of(&[]), &xdg, &nix).unwrap();
         assert_eq!(res_sub.config.connect_timeout, 70);
+    }
+
+    #[test]
+    fn strict_trust_is_the_users_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (system, user) = (dir.path().join("system.toml"), dir.path().join("user.toml"));
+        let files = vec![
+            (system.clone(), FileScope::System),
+            (user.clone(), FileScope::Global),
+        ];
+        let strict = |env: &[(&str, &str)]| {
+            let nix = config::NixCaches::default();
+            let found = resolve_native(&repo, &no_cli(), &env_of(env), &files, &nix)?;
+            let shown = found.resolved.get_key("strict-trust") == Some(&Value::Bool(true));
+            assert_eq!(shown, found.config.strict_trust);
+            Ok::<_, Error>(shown)
+        };
+        let on: &[(&str, &str)] = &[("JDIX_STRICT_TRUST", "1")];
+        let off: &[(&str, &str)] = &[("JDIX_STRICT_TRUST", "0")];
+        assert!(!strict(&[]).unwrap() && !strict(off).unwrap() && strict(on).unwrap());
+
+        std::fs::write(&user, "strict-trust = true\n").unwrap();
+        assert!(strict(&[]).unwrap() && strict(off).unwrap());
+        std::fs::write(&user, "strict_trust = false\n").unwrap();
+        std::fs::write(&system, "strict-trust = true\n").unwrap();
+        assert!(!strict(&[]).unwrap() && strict(on).unwrap());
+        assert!(!strict_trust_in(&files).unwrap());
+        std::fs::remove_file(&user).unwrap();
+        assert!(strict(off).unwrap() && strict_trust_in(&files).unwrap());
+        std::fs::remove_file(&system).unwrap();
+
+        // A project can't say anything about it, not even "on".
+        for value in ["false", "true"] {
+            for file in PROJECT_FILENAMES {
+                let file = repo.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, format!("strict-trust = {value}\n")).unwrap();
+                let err = strict(on).unwrap_err().to_string();
+                assert!(err.contains("strict-trust"), "{err}");
+                std::fs::remove_file(&file).unwrap();
+            }
+        }
+
+        // Only a comment names it, or nobody can tell what it says (None).
+        for (text, expected) in [
+            ("warn-dirty = true # not strict-trust = true\n", Some(false)),
+            ("strict-trust = false # strict-trust = true\n", Some(false)),
+            (
+                "strict-trust = true # not strict-trust = false\n",
+                Some(true),
+            ),
+            ("[broken\n# strict-trust = true\n", Some(false)),
+            ("[broken # strict-trust = true\n", Some(false)),
+            ("offline = 3\n", Some(false)),
+            ("strict-trust = \"yes\"\n", Some(true)),
+            ("strict-trust = [3]\n", None),
+            ("strict-trust = true\noffline = 3\n", None),
+            ("strict-trust = false\n[broken\n", None),
+            ("[broken\nstrict_trust = true # on\n", None),
+            ("# a comment\rstrict-trust = true\r", None),
+            ("[broken\n\"strict\\u002dtrust\" = true\n", None),
+            ("\"strict\\u002dtrust\" = true\noffline = 3\n", None),
+            ("[broken\n\"strict\\U0000002Dtrust\" = true\n", None),
+            ("[broken\n\"\\x73trict-trust\" = true\n", None),
+            ("\"strict\\u002dtrust\" = true\n", Some(true)),
+            ("[broken\n\"\\u00\" = \"\\ü\"\n", Some(false)),
+        ] {
+            std::fs::write(&user, text).unwrap();
+            assert_eq!(strict_trust_in(&files).ok(), expected, "{text}");
+        }
+        std::fs::remove_file(&user).unwrap();
+        #[cfg(unix)]
+        {
+            // What is there but can't be read could say anything.
+            std::fs::create_dir(&user).unwrap();
+            assert!(strict_trust_in(&files).is_err());
+            std::fs::remove_dir(&user).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("gone"), &user).unwrap();
+            assert!(strict_trust_in(&files).is_err());
+            let below = vec![(user.join("config.toml"), FileScope::Global)];
+            assert!(strict_trust_in(&below).is_err());
+            for files in [&files, &below] {
+                let nix = config::NixCaches::default();
+                match resolve_native(&repo, &no_cli(), &env_of(off), files, &nix) {
+                    Ok(found) => assert!(found.config.strict_trust_unknown.is_some()),
+                    Err(err) => assert!(err.to_string().contains("user.toml"), "{err}"),
+                }
+            }
+        }
+        for (value, expected) in [
+            ("", false),
+            ("0", false),
+            ("False", false),
+            ("1", true),
+            ("x", true),
+        ] {
+            assert_eq!(strict_trust_by(value), expected, "{value}");
+        }
     }
 
     #[test]

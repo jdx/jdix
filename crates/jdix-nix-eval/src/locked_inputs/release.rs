@@ -163,7 +163,8 @@ pub(super) fn declaration(
     let text = |key| original.get(key).and_then(|v| v.as_str());
     let channel = source.owner.as_str();
     match text("type") {
-        Some("tarball") if original.len() == 2 => {
+        Some("tarball") => {
+            super::download::check_attributes(id, source, original)?;
             let exact = format!("https://releases.nixos.org/{}", source.repo);
             if text("url") == Some(exact.as_str()) {
                 return Ok(exact);

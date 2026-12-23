@@ -64,6 +64,16 @@ Use `jdix_lib::group` to solve, lock, and install a coherent set of native libra
 - Resolve and lock with `jdix_lib::group::lock(&requests, &policy, existing_lock, &sources)` (compatible locks replay deterministically after verifying every pin).
 - Materialize with `jdix_lib::group::install(&lock, &sources, &mut artifacts, &root)` (returns `Result<Installed, Error>`, with `Installed.environment` holding the `PackageEnvironment`).
 
+## Go modules and the public proxy
+
+A build that vendors Go modules sends their names to `proxy.golang.org`, so the libraries send none that your code did not approve:
+
+- **`jdix-flake`:** a build calls `TrustPolicy::go_proxy` with all modules before it requests one, and only those in the `PublicGoProxy` that it returns can be requested. To get public modules without a question, as `jdix` does, return `GoSettings::from_env()?.approve(requests, granted)`. This leaves out private modules that the build doesn't seem to need, and fails if it needs one, or if `GOPROXY` names another proxy. `granted` tells for which modules the user overruled the settings. Refuse a local project that the user ignores, and tell the user that names are sent.
+- **Without `go_proxy`**, `TrustPolicy::go_modules` decides about all modules at once, and allows nothing unless you implement it. Before that they are checked against `TrustPolicy::go_settings`, by default `GoSettings::from_env()`: a private module anywhere in a `go.sum` stops the build.
+- **`jdix-nix-build`:** the modules in a `PublicGoProxy`, and the ones that the callback of `realize_trusted_choosing` returns, are approved as they are. This crate doesn't look at the user's settings by itself.
+
+`GoSettings` reads `GOPRIVATE`, `GONOPROXY` and `GOPROXY` from the environment of your process and from the user's `go env -w` file. `GoProxyRequest::required` has the modules that `go.mod` requires, or all if that is unknown.
+
 ## Safety & dependency policy
 
 - `unsafe_code = "forbid"` workspace-wide.
