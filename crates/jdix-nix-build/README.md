@@ -570,6 +570,10 @@ The evaluator resolves the path only inside the already verified NAR of the decl
 
 An input whose URL a parent flake overrides can use the same forms. Its path is only checked for syntax: it is never read and need not exist. A path literal that leaves the source tree of its file, such as `../../sub`, is still refused: jdix never accepts a literal outside that tree. The string `"path:../../sub"` is accepted.
 
+### Local inputs of downloaded flakes
+
+`FlakeLocker` resolves an absolute `path:` or `git+file:` input only if the user names it: in the root flake, in a flake that this one names by a local path, or with `override_input`. An input with a local path that a downloaded flake or its `flake.lock` names is refused before the path is opened, although Nix 2.36.0 accepts it. An entry that the root's lock already has is kept until it is updated. Call `downloaded_root()` if the root flake itself was downloaded, for example with `fetch_flake`: `FlakeLocker` only gets its text and cannot tell.
+
 ### Bind a nested flake or a Git root with submodules
 
 `inputs.self` can set `submodules` and `lfs`, each to a literal `true` or `false`. As in Nix 2.36, they apply only to a flake whose own source is a Git tree:

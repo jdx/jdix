@@ -60,6 +60,13 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
 /// A reused lock entry is never fetched, whatever its type.
 ///
+/// Only the user's own flakes can name an absolute local path or repository:
+/// the root (unless [Self::downloaded_root] says it was downloaded), a flake
+/// that such a flake names by a local path, and [Self::override_input]. An
+/// input with a local path that a downloaded flake or its `flake.lock` names
+/// is refused before the path is opened. An entry that the root's lock already
+/// has is kept.
+///
 /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit, 512 MiB
 /// on 32-bit) of NAR and 400,000 entries, and a
 /// resolution to 4 GiB and 2,000,000 entries in total. Any transport,
@@ -70,6 +77,7 @@ pub struct FlakeLocker {
     lock: Option<String>,
     update: Update,
     overrides: Vec<(String, String)>,
+    downloaded_root: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,7 +170,15 @@ impl FlakeLocker {
             lock: lock.map(str::to_owned),
             update: Update::None,
             overrides: Vec::new(),
+            downloaded_root: false,
         }
+    }
+
+    /// The flake itself was downloaded, so its inputs cannot name local
+    /// paths. Those given to [Self::override_input] still can.
+    pub fn downloaded_root(mut self) -> Self {
+        self.downloaded_root = true;
+        self
     }
 
     /// Re-resolve every input, as `nix flake update` without arguments.
@@ -216,6 +232,7 @@ impl FlakeLocker {
             overrides: BTreeMap::new(),
             update: &self.update,
             copied: HashMap::new(),
+            downloaded: self.downloaded_root.then(Vec::new).into_iter().collect(),
             fetched: HashMap::new(),
             remaining: TarballLimits {
                 nar_bytes: MAX_NAR_BYTES,
@@ -236,6 +253,7 @@ impl FlakeLocker {
                     reference: Some(reference::parse(reference)?),
                     // Evaluation compares no declaration with this one.
                     unread_options: false,
+                    declared_by: None,
                     follows: None,
                     flake: None,
                 });
@@ -246,6 +264,7 @@ impl FlakeLocker {
                 resolver.olds.push(OldLock {
                     graph: old.clone(),
                     prefix: Vec::new(),
+                    downloaded: false,
                 });
                 Some((0, ROOT))
             }
@@ -432,6 +451,8 @@ fn diff(
 struct OldLock {
     graph: Graph,
     prefix: Vec<String>,
+    /// The lock came with a downloaded input flake.
+    downloaded: bool,
 }
 
 /// An override of a nested input. `follows` is absolute.
@@ -439,6 +460,8 @@ struct OldLock {
 struct Override {
     reference: Option<Attrs>,
     unread_options: bool,
+    // As in [Want::Input].
+    declared_by: Option<Vec<String>>,
     follows: Option<Vec<String>>,
     flake: Option<bool>,
 }
@@ -456,6 +479,7 @@ impl Override {
             return Want::Input {
                 original: original.clone(),
                 unread_options: self.unread_options,
+                declared_by: self.declared_by.clone(),
                 flake: self.flake.unwrap_or(declared),
             };
         }
@@ -465,11 +489,13 @@ impl Override {
                 Want::Input {
                     original,
                     unread_options,
+                    declared_by,
                     ..
                 },
             ) => Want::Input {
                 original,
                 unread_options,
+                declared_by,
                 flake,
             },
             (_, want) => want,
@@ -481,6 +507,7 @@ impl Override {
         if self.reference.is_none() && self.follows.is_none() {
             self.reference = other.reference;
             self.unread_options = other.unread_options;
+            self.declared_by = other.declared_by;
             self.follows = other.follows;
         }
         self.flake = self.flake.or(other.flake);
@@ -495,6 +522,9 @@ enum Want {
         original: Attrs,
         // See [Declaration::unread_options].
         unread_options: bool,
+        // The path of the downloaded flake that names the reference. `None`
+        // when the user does, in a flake of their own or an override.
+        declared_by: Option<Vec<String>>,
         flake: bool,
     },
 }
@@ -514,6 +544,8 @@ struct Resolver<'a, S> {
     update: &'a Update,
     // Old nodes already copied, so shared nodes stay shared.
     copied: HashMap<(usize, usize), usize>,
+    // The paths of the flakes that are not the user's own.
+    downloaded: BTreeSet<Vec<String>>,
     fetched: HashMap<String, Rc<Fetched>>,
     remaining: TarballLimits,
 }
@@ -531,6 +563,7 @@ where
         declarations: BTreeMap<String, Declaration>,
     ) -> BTreeMap<String, Want> {
         let mut wants = BTreeMap::new();
+        let declared_by = self.downloaded.contains(prefix).then(|| prefix.to_vec());
         for (name, declaration) in declarations {
             let path = [prefix, std::slice::from_ref(&name)].concat();
             self.collect_overrides(&path, &declaration.inputs, prefix);
@@ -539,6 +572,7 @@ where
                 None => Want::Input {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
                     unread_options: declaration.unread_options,
+                    declared_by: declared_by.clone(),
                     flake: declaration.flake.unwrap_or(true),
                 },
             };
@@ -553,11 +587,13 @@ where
         nested: &BTreeMap<String, Declaration>,
         base: &[String],
     ) {
+        let declared_by = self.downloaded.contains(base).then(|| base.to_vec());
         for (name, declaration) in nested {
             let path = [path, std::slice::from_ref(name)].concat();
             let incoming = Override {
                 reference: declaration.reference.clone(),
                 unread_options: declaration.unread_options,
+                declared_by: declared_by.clone(),
                 follows: declaration
                     .follows
                     .as_ref()
@@ -601,6 +637,7 @@ where
                 Want::Input {
                     original,
                     unread_options,
+                    declared_by,
                     flake,
                 } => {
                     let previous = old.iter().find_map(|&(lock, node)| {
@@ -618,7 +655,7 @@ where
                             path.join("/")
                         )));
                     }
-                    Edge::Node(self.input(&path, original, flake, previous, real)?)
+                    Edge::Node(self.input(&path, original, declared_by, flake, previous, real)?)
                 }
             };
             self.graph.nodes[id].inputs.insert(name, edge);
@@ -630,6 +667,7 @@ where
         &mut self,
         path: &[String],
         original: Attrs,
+        declared_by: Option<Vec<String>>,
         flake: bool,
         previous: Option<(usize, usize)>,
         parent_real: bool,
@@ -642,8 +680,25 @@ where
         {
             let old = &self.olds[lock].graph.nodes[node];
             if same_declaration(&old.original, &original) && old.flake == flake {
-                return self.reuse(path, lock, node, parent_real);
+                let local = [&old.original, &old.locked]
+                    .into_iter()
+                    .find(|attrs| self.olds[lock].downloaded && names_local_path(attrs));
+                match (local, &declared_by) {
+                    (None, _) => return self.reuse(path, lock, node, declared_by, parent_real),
+                    (Some(attrs), Some(flake)) => return Err(refuse_local(path, attrs, flake)),
+                    // The user's own reference is resolved here, whatever a
+                    // downloaded lock says about it.
+                    (Some(_), None) => {}
+                }
             }
+        }
+        if let Some(flake) = &declared_by
+            && names_local_path(&original)
+        {
+            return Err(refuse_local(path, &original, flake));
+        }
+        if declared_by.is_some() || !is_local(&original) {
+            self.downloaded.insert(path.to_vec());
         }
         let fetched = self.fetch(path, &original, flake)?;
         // Nix locks a Git input with the contents that its own flake asks for.
@@ -680,6 +735,7 @@ where
         path: &[String],
         lock: usize,
         node: usize,
+        declared_by: Option<Vec<String>>,
         parent_real: bool,
     ) -> Result<usize, BuildError> {
         // A node shared by several paths stays shared unless an update or
@@ -696,6 +752,12 @@ where
         if shared {
             self.copied.insert((lock, node), id);
         }
+        // A user's registry can resolve a name to a local path.
+        if declared_by.is_some() || !(is_local(&old.original) || is_local(&old.locked)) {
+            self.downloaded.insert(path.to_vec());
+        }
+        let own = self.own_references(path, lock, &old)?;
+        let above = self.nearest_download(path);
         let prefix = self.olds[lock].prefix.clone();
         let mut wants = BTreeMap::new();
         let mut stale = false;
@@ -706,6 +768,11 @@ where
                     Want::Input {
                         original: child.original.clone(),
                         unread_options: false,
+                        // The lock does not say who named the reference.
+                        declared_by: match own.get(name) {
+                            Some(own) if same_declaration(&child.original, own) => None,
+                            _ => above.clone(),
+                        },
                         flake: child.flake,
                     }
                 }
@@ -726,6 +793,11 @@ where
             wants.insert(name.clone(), want);
         }
         if stale {
+            if let Some(flake) = &declared_by
+                && names_local_path(&old.locked)
+            {
+                return Err(refuse_local(path, &old.locked, flake));
+            }
             // Inputs the old lock lacks come from the input's own lock.
             let fetched = self.fetch_locked(path, &old.locked, old.flake)?;
             let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
@@ -738,6 +810,44 @@ where
             self.compute(id, wants, path, &[(lock, node)], false)?;
         }
         Ok(id)
+    }
+
+    // The closest downloaded flake among the one at `path` and those above it.
+    fn nearest_download(&self, path: &[String]) -> Option<Vec<String>> {
+        (0..=path.len())
+            .rev()
+            .map(|len| &path[..len])
+            .find(|above| self.downloaded.contains(*above))
+            .map(<[String]>::to_vec)
+    }
+
+    // The references that the user's own flake at `path` names itself. Read
+    // them only when an update resolves a local path below it again and a
+    // downloaded flake above it could have named that path instead.
+    fn own_references(
+        &mut self,
+        path: &[String],
+        lock: usize,
+        old: &Node,
+    ) -> Result<BTreeMap<String, Attrs>, BuildError> {
+        let unclear = !self.downloaded.contains(path)
+            && self.nearest_download(path).is_some()
+            && old.inputs.iter().any(|(name, edge)| {
+                let child = [path, std::slice::from_ref(name)].concat();
+                matches!(edge, Edge::Node(id)
+                    if names_local_path(&self.olds[lock].graph.nodes[*id].original))
+                    && self.update.contains(&child)
+            });
+        if !unclear {
+            return Ok(BTreeMap::new());
+        }
+        let fetched = self.fetch(path, &old.original, old.flake)?;
+        let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
+        Ok(declare::inputs(flake_nix)
+            .map_err(|err| in_input(path, err))?
+            .into_iter()
+            .filter_map(|(name, declaration)| Some((name, declaration.reference?)))
+            .collect())
     }
 
     // Whether an update or override names an input below `path`.
@@ -763,6 +873,7 @@ where
         self.olds.push(OldLock {
             graph,
             prefix: path.to_vec(),
+            downloaded: self.downloaded.contains(path),
         });
         Ok(Some((self.olds.len() - 1, ROOT)))
     }
@@ -823,6 +934,51 @@ where
             flake_lock: files.flake_lock,
         }))
     }
+}
+
+/// Whether a reference reads an absolute path of this machine. The null device
+/// is never opened. A relative path stays inside the source that names it.
+fn names_local_path(attrs: &Attrs) -> bool {
+    if optional(attrs, "type") == Some("path") {
+        return optional(attrs, "path").is_some_and(|path| path.starts_with('/'));
+    }
+    let Some(url) = optional(attrs, "url") else {
+        return false;
+    };
+    if optional(attrs, "type") == Some("file") && reference::is_null_device(url) {
+        return false;
+    }
+    match url.split_once(':') {
+        // Such as `file` or `git+file`, in any case.
+        Some((scheme, _)) if !scheme.contains('/') => {
+            scheme.rsplit('+').next().is_some_and(|scheme| {
+                ["file", "path"]
+                    .iter()
+                    .any(|s| scheme.eq_ignore_ascii_case(s))
+            })
+        }
+        _ => url.starts_with(['/', '.', '~']),
+    }
+}
+
+/// Whether a flake that the user names this way is their own. That includes a
+/// relative path, which is part of the flake that names it.
+fn is_local(attrs: &Attrs) -> bool {
+    optional(attrs, "type") == Some("path") || names_local_path(attrs)
+}
+
+fn refuse_local(path: &[String], attrs: &Attrs, flake: &[String]) -> BuildError {
+    let flake = match flake {
+        [] => "the downloaded flake itself".to_owned(),
+        path => format!("the downloaded flake of input '{}'", path.join("/")),
+    };
+    let input = path.join("/");
+    BuildError::Invalid(format!(
+        "input '{input}': the local path '{}' comes from {flake}, and only your own flakes can \
+         name local paths; to use it anyway, override '{input}' in your flake.nix or with \
+         --override-input",
+        reference::to_url(attrs)
+    ))
 }
 
 fn in_input(path: &[String], err: BuildError) -> BuildError {

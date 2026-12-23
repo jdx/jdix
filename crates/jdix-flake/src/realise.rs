@@ -56,6 +56,30 @@ pub struct Session {
     pub overrides: Vec<(String, String)>,
 }
 
+/// The lock of `flake` with the inputs given on the command line. A downloaded
+/// flake cannot name local paths; the command line can.
+fn override_locker(
+    flake: &Flake,
+    overrides: &[(String, String)],
+) -> Result<jdix_nix_build::FlakeLocker> {
+    let flake_nix_path = if flake.flake_dir.is_empty() {
+        "flake.nix".to_owned()
+    } else {
+        format!("{}/flake.nix", flake.flake_dir)
+    };
+    let source = flake.snapshot.source()?;
+    let flake_nix = std::str::from_utf8(source.file(&flake_nix_path)?)
+        .map_err(|_| Error::msg("flake.nix is not valid UTF-8"))?;
+    let mut locker = jdix_nix_build::FlakeLocker::new(flake_nix, Some(flake.snapshot.lock()));
+    if flake.is_remote() {
+        locker = locker.downloaded_root();
+    }
+    for (input, reference) in overrides {
+        locker = locker.override_input(input, reference);
+    }
+    Ok(locker)
+}
+
 impl Session {
     /// `settings.root` must already be a private directory.
     pub fn new(
@@ -139,20 +163,7 @@ impl Session {
             })?;
         self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
         if !self.overrides.is_empty() {
-            let flake_nix_path = if flake.flake_dir.is_empty() {
-                "flake.nix".to_owned()
-            } else {
-                format!("{}/flake.nix", flake.flake_dir)
-            };
-            let source = flake.snapshot.source()?;
-            let flake_nix = std::str::from_utf8(source.file(&flake_nix_path)?)
-                .map_err(|_| Error::msg("flake.nix is not valid UTF-8"))?
-                .to_owned();
-            let old_lock = flake.snapshot.lock().to_owned();
-            let mut locker = jdix_nix_build::FlakeLocker::new(&flake_nix, Some(&old_lock));
-            for (input, reference) in &self.overrides {
-                locker = locker.override_input(input, reference);
-            }
+            let locker = override_locker(&flake, &self.overrides)?;
             let outcome = locker.resolve(|request| send(request))?;
             for warning in outcome.warnings() {
                 self.report.warn(warning);
@@ -1859,5 +1870,59 @@ mod tests {
             .snapshot
             .check_cached_declarations(&session.cache)
             .expect("cached declaration check should accept overridden inputs");
+    }
+
+    #[test]
+    fn a_downloaded_flake_cannot_name_local_inputs_beside_an_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, dep) = (dir.path().join("app"), dir.path().join("dep"));
+        for path in [&app, &dep] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(dep.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        let local = format!("path:{}", dep.canonicalize().unwrap().display());
+        fs::write(
+            app.join("flake.nix"),
+            format!(
+                r#"{{
+  inputs.a.url = "github:example/unused";
+  inputs.b.url = "{local}";
+  outputs = _: {{ }};
+}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app.join("flake.lock"),
+            r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+        )
+        .unwrap();
+        let mut flake = Flake {
+            snapshot: jdix_nix_build::LocalFlake::snapshot(&app, |_| true).unwrap(),
+            root: app,
+            flake_dir: String::new(),
+            git: None,
+            last_modified: 0,
+            remote: None,
+        };
+        let lock = |flake: &Flake, inputs: &[&str]| {
+            let overrides: Vec<_> = inputs
+                .iter()
+                .map(|input| ((*input).to_owned(), local.clone()))
+                .collect();
+            override_locker(flake, &overrides)
+                .unwrap()
+                .resolve(|request| -> io::Result<io::Empty> { panic!("{}", request.url) })
+        };
+        lock(&flake, &["a"]).unwrap();
+        flake.remote = Some(crate::source::RemoteInfo {
+            original: serde_json::json!({}),
+            resolved: serde_json::json!({}),
+            locked: serde_json::json!({}),
+        });
+        let err = lock(&flake, &["a"]).unwrap_err().to_string();
+        assert!(err.contains("input 'b'"), "{err}");
+        assert!(err.contains("the downloaded flake itself"), "{err}");
+        lock(&flake, &["a", "b"]).unwrap();
     }
 }

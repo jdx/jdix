@@ -10,6 +10,8 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 
+mod local_inputs;
+
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const REV_C: &str = "cccccccccccccccccccccccccccccccccccccccc";

@@ -113,7 +113,8 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         }
     }
     if let Some(url) = url {
-        let mut parsed = reference::parse(url)?;
+        let mut parsed =
+            reference::parse(url).map_err(|err| super::in_input(&[name.to_owned()], err))?;
         declaration.unread_options = !reference::plain_git_options(url);
         reference::check_null_device(name, url, &parsed, &attrs)?;
         // Attributes beside a URL refine it, as in `{ url = …; dir = …; }`.
