@@ -9,6 +9,7 @@ use crate::http::{self, Http};
 use crate::nix_config;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
+use jdix_core::FileLock;
 use jdix_core::progress::Task;
 use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
@@ -801,7 +802,9 @@ struct Local {
 /// directory. Open one per process at a time: a second open waits for the
 /// first. Use [Self::read_for] and [Self::publish_for] for other records.
 pub struct Runtime {
-    _guard: File,
+    // Unlocked explicitly, so that a child another thread is just starting
+    // doesn't keep it from the automatic collection that follows.
+    _guard: FileLock,
     pub store: PathBuf,
     metadata: PathBuf,
 }
@@ -814,7 +817,7 @@ impl Runtime {
             .read(true)
             .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32)
             .open(&dir)?;
-        guard.lock()?;
+        let guard = FileLock::exclusive(guard)?;
         let store = dir.join("store");
         crate::fs::private_dir(&store)?;
         let key = hex::encode(Sha256::digest(identity));
@@ -972,6 +975,13 @@ pub fn forget_receipt(root: &Path, selection: &str) -> Result<bool> {
     Ok(removed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called by [Prefix::retain] with the prefix after syncing its marker.
+    static MARKER_SYNCED: std::cell::Cell<fn(&Path) -> io::Result<()>> =
+        const { std::cell::Cell::new(|_| Ok(())) };
+}
+
 /// A fresh private prefix `<root>/<id>/r`, removed unless kept.
 pub struct Prefix {
     pub dir: PathBuf,
@@ -1002,7 +1012,9 @@ impl Prefix {
         }
         let dir = root.join(id);
         crate::store::hold(&dir).ok()?;
-        if dir.join("r").is_dir() {
+        // Without a marker it is another command's, which removes it if it
+        // fails.
+        if dir.join("r").is_dir() && dir.join(MARKER).is_file() {
             crate::store::touch_prefix(&dir);
             Some(Self { dir, keep: true })
         } else {
@@ -1021,8 +1033,10 @@ impl Prefix {
             .unwrap_or_default()
     }
 
+    /// Keep the prefix, so that other commands can use it. They find it by
+    /// its marker, which appears complete or not at all.
     pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
-        let mut marker = File::create_new(self.dir.join(MARKER))?;
+        let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
             &Marker {
@@ -1030,9 +1044,15 @@ impl Prefix {
                 path: path.to_owned(),
             },
         )?;
-        marker.flush()?;
-        marker.sync_all()?;
+        marker.as_file().sync_all()?;
+        #[cfg(test)]
+        MARKER_SYNCED.get()(&self.dir)?;
+        // Another command may use it from the rename on, even if that
+        // reports an error. Collection removes it if nothing does.
         self.keep = true;
+        marker
+            .persist_noclobber(self.dir.join(MARKER))
+            .map_err(|err| err.error)?;
         Ok(())
     }
 }
@@ -1981,6 +2001,65 @@ mod tests {
         let big = "a".repeat(MAX_RECEIPT as usize);
         assert!(runtime.publish(&big).is_err());
         assert_eq!(runtime.read::<String>().unwrap().as_deref(), Some("small"));
+    }
+
+    /// Some file systems report a full quota only when a file is synced. The
+    /// command then removes its prefix, which no other may use yet.
+    #[test]
+    fn a_prefix_is_not_found_before_it_is_sure_to_be_kept() {
+        const LOGICAL: &str = "/nix/store/x";
+        fn fail(dir: &Path) -> io::Result<()> {
+            let root = dir.parent().unwrap();
+            let id = dir.file_name().unwrap().to_str().unwrap();
+            assert!(
+                crate::store::find_realised(root, LOGICAL)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(Prefix::existing(root, id).is_none());
+            Err(rustix::io::Errno::DQUOT.into())
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut prefix = Prefix::new(&root).unwrap();
+        let (kept, path) = (prefix.dir.clone(), prefix.path());
+        MARKER_SYNCED.set(fail);
+        let failed = prefix.retain(LOGICAL, &path);
+        MARKER_SYNCED.set(|_| Ok(()));
+        assert!(failed.is_err());
+        drop(prefix);
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_prefix_stays_when_its_marker_may_be_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut prefix = Prefix::new(&root).unwrap();
+        let (kept, path) = (prefix.dir.clone(), prefix.path());
+        // The rename fails, as if it had been done and then reported an error.
+        fs::write(kept.join(MARKER), "").unwrap();
+        assert!(prefix.retain("/nix/store/x", &path).is_err());
+        drop(prefix);
+        assert!(kept.exists());
+        // Nothing but the marker and the output is left in it.
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 2);
+    }
+
+    /// Automatic collection runs right after a command closes its runtime. A
+    /// child another thread is just starting shares the lock's descriptor
+    /// until it execs.
+    #[test]
+    fn a_child_being_started_does_not_keep_the_runtime_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime::open(&root, "output:x").unwrap();
+        let _child = runtime._guard.file().try_clone().unwrap();
+        drop(runtime);
+        let policy = crate::store::AutoGcPolicy::default();
+        let report = crate::store::auto_gc_store(&root, &policy, true).unwrap();
+        assert!(!report.skipped_busy);
     }
 
     #[test]
