@@ -10,7 +10,6 @@ use super::{flake_directory, same_declaration};
 use crate::BuildError;
 use declare::Named;
 use jdix_store::source::{Entry, LargeSource, PinnedArchive};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -116,14 +115,13 @@ pub(super) fn relative_place(node: &Node) -> Option<(Vec<String>, String)> {
         return None;
     }
     let relative = optional(&node.original, "path")?.to_owned();
-    let Value::Array(names) = node.extra.get("parent")? else {
-        return None;
-    };
-    let parent = names
-        .iter()
-        .map(|name| name.as_str().map(str::to_owned))
-        .collect::<Option<_>>()?;
-    Some((parent, relative))
+    Some((parent(node)?, relative))
+}
+
+/// The `parent` of an entry, an input path from the root of its lock.
+pub(super) fn parent(node: &Node) -> Option<Vec<String>> {
+    let names = node.extra.get("parent")?.as_array()?.iter();
+    names.map(|name| name.as_str().map(str::to_owned)).collect()
 }
 
 #[derive(Clone)]
@@ -178,18 +176,20 @@ impl<'a> OwnFlakes<'a> {
         self.places.get(path).cloned()
     }
 
-    /// Whether one of these flakes names `reference` for the input at `path`.
-    pub(super) fn names(&self, path: &[String], reference: &Attrs) -> bool {
-        self.named(path, reference).next().is_some()
-    }
-
-    fn named(&self, path: &[String], reference: &Attrs) -> impl Iterator<Item = &'_ [String]> {
+    /// The flake among these that names `reference` for the input at `path`. For a
+    /// relative path it must be the one that the lock records as `parent`.
+    pub(super) fn names(
+        &self,
+        path: &[String],
+        reference: &Attrs,
+        parent: Option<&[String]>,
+    ) -> Option<&[String]> {
         self.references
-            .get(path)
-            .into_iter()
-            .flatten()
-            .filter(move |own| own.matches(path, reference))
+            .get(path)?
+            .iter()
+            .filter(|own| own.matches(path, reference))
             .map(|own| own.named_by.as_slice())
+            .find(|flake| parent.is_none_or(|parent| self.is_parent(flake, parent)))
     }
 
     /// Add the user's flake at an absolute path, whose input path is `path`.
@@ -218,10 +218,12 @@ impl<'a> OwnFlakes<'a> {
         Ok(())
     }
 
-    /// Add the flake that `node` has at a relative path, if one of these flakes
-    /// names it and has it in its source.
-    pub(super) fn read_relative(&mut self, path: &[String], node: &Node) {
-        if let Some(place) = self.locate(path, node)
+    /// Add the flake that `node` has at a relative path, which the flake at `named_by`
+    /// names, if that is one of these and has it in its source.
+    pub(super) fn read_relative(&mut self, path: &[String], named_by: &[String], node: &Node) {
+        if let Some((_, relative)) = relative_place(node)
+            && let Some(place) = self.places.get(named_by)
+            && let Some(place) = place.join(&relative)
             && let Some(flake_nix) = place.flake_nix()
             && let Ok(references) = declare::references(&flake_nix, &place.dir)
         {
@@ -253,15 +255,6 @@ impl<'a> OwnFlakes<'a> {
         if let Some(place) = place {
             self.places.insert(path.to_vec(), place);
         }
-    }
-
-    fn locate(&self, path: &[String], node: &Node) -> Option<Place<'a>> {
-        let (parent, relative) = relative_place(node)?;
-        // The flake that names the path must be the one that the lock records.
-        let named_by = self
-            .named(path, &node.original)
-            .find(|flake| self.is_parent(flake, &parent))?;
-        self.places.get(named_by)?.join(&relative)
     }
 
     // Earlier releases copied `parent` as it was from the lock of an input, where

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 mod kept_overrides;
 mod local_inputs;
+mod origins;
 mod relative_flakes;
 mod relative_parents;
 

@@ -139,7 +139,7 @@ fn an_update_repairs_a_parent_that_starts_at_the_dependency() {
     assert_eq!(new.lock(), good.lock());
 }
 
-fn nested_tarball(files: &[(&str, &str)]) -> (Vec<u8>, String) {
+pub(super) fn nested_tarball(files: &[(&str, &str)]) -> (Vec<u8>, String) {
     let mut tar = tar::Builder::new(Vec::new());
     let mut append = |path: &str, kind, data: &[u8]| {
         let mut header = tar::Header::new_ustar();
