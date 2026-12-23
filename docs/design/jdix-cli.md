@@ -838,7 +838,8 @@ jdix flake update [input...] [--flake <flake-ref>]
   updating `mid` also resolves `mid/x` again, and can refuse it.
 - Every command that evaluates a flake named by URL refuses it if its own `flake.lock` has
   an absolute local path, also in a complete and pinned entry, unless `--override-input`
-  replaces that input. `Session::open` checks this before it fetches any input. The
+  replaces that input. The check comes before anything opens that path. With
+  `--override-input`, other inputs may be fetched first. The
   exception is nixpkgs as the exact `/nix/store/<hash>-source` path that its `narHash`
   gives: its contents come from the source cache or a signed binary cache, and the path is
   never opened.

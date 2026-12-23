@@ -61,7 +61,10 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// absolute `path:` and `tarball`/`file` URLs. `file:///dev/null` and
 /// `file:/dev/null` lock as an empty file that is never opened. Registry references such as
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
-/// A reused lock entry is never fetched, whatever its type.
+/// A reused lock entry is never fetched, whatever its type, with one exception:
+/// if an update resolves a local path below a local flake of the user again, that
+/// flake is read to see whether it names the path. Its own entry does not change,
+/// but the update fails if the flake cannot be read.
 ///
 /// Only the user's own flakes can name an absolute local path or repository:
 /// the root (unless [Self::downloaded_root] says it was downloaded), a flake
