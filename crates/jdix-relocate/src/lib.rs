@@ -18,6 +18,7 @@ mod tree;
 use jdix_core::progress::Task;
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub use fingerprint::Check;
@@ -34,7 +35,6 @@ pub fn check_prefix_len<'a>(
     prefix: &Path,
     store_paths: impl IntoIterator<Item = &'a str>,
 ) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     let len = prefix.as_os_str().as_bytes().len();
     for path in store_paths {
         if path.len() <= len + 1 {
@@ -343,6 +343,12 @@ impl Report {
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.
+/// Fontconfig's caches of versions 7, 8, 9, 11 and 12 for 64-bit little-endian
+/// machines are rewritten and named after the relocated directories. In a
+/// closure with one, directories get the modification time 1, as in a Nix
+/// store, which the caches record. Not those of an object whose local name has
+/// fewer than 26 bytes: another prefix can use that name for something else.
+/// Fontconfig then reads that object's fonts without the cache.
 /// Unrecognized binaries without store references are copied unchanged.
 /// In a ConTeXt cache that nixpkgs' TeX Live wrote into `share/texmf-var`, the
 /// configuration's directory and the file databases in it are named after the
@@ -791,10 +797,16 @@ fn copy_all(
     state.report.dangling = paths.dangling();
     // Seal before the device cache flush, which then covers the sealed
     // modes and cleared ACLs too.
+    let font_caches = state.font_caches;
     let report = state.finish(output, |report| {
         if sealing {
             for object in &report.objects {
-                tree::seal(&output.join(object.path.file_name().unwrap()))?;
+                let name = object.path.file_name().unwrap();
+                // A short name can stand for another object in a later
+                // prefix at the same path. With the same time, Fontconfig
+                // would take the user's cache for that one as valid.
+                let store_times = font_caches && paths::is_hash_alias(name.as_bytes());
+                tree::seal(&output.join(name), store_times)?;
             }
         }
         Ok(())

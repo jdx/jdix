@@ -17,6 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 mod clone;
 mod context;
 mod existing;
+mod fontconfig;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
 pub(crate) use existing::{Checks, Existing, check_host};
@@ -67,6 +68,8 @@ pub struct CopyState {
     pub(crate) existing: Option<Existing>,
     /// Comparisons with an existing tree, run while the walk goes on.
     pub(crate) checks: Option<Checks>,
+    /// A Fontconfig cache got a new name.
+    pub(crate) font_caches: bool,
     #[cfg(target_os = "linux")]
     writes: sync::Writes,
     #[cfg(target_os = "macos")]
@@ -785,7 +788,9 @@ fn sealed_mode(executable: bool) -> u32 {
 /// Remove write access from a finished object tree: directories 0555, files
 /// 0444 or 0555. Programs such as CPython otherwise write caches back into
 /// it. Links are never followed. A directory is changed after its entries.
-pub(crate) fn seal(path: &Path) -> io::Result<()> {
+/// With `store_times` it also gets the modification time of a Nix store, which
+/// a Fontconfig cache for it records.
+pub(crate) fn seal(path: &Path, store_times: bool) -> io::Result<()> {
     #[cfg(all(test, target_os = "macos"))]
     SEALED_UNFLUSHED.with(|n| n.set(n.get() + 1));
     let meta = path.symlink_metadata()?;
@@ -799,7 +804,10 @@ pub(crate) fn seal(path: &Path) -> io::Result<()> {
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
         for path in paths {
-            seal(&path)?;
+            seal(&path, store_times)?;
+        }
+        if store_times {
+            File::open(path)?.set_modified(UNIX_EPOCH + fontconfig::STORE_MTIME)?;
         }
         0o555
     } else if meta.is_file() {
@@ -1096,25 +1104,38 @@ fn copy_node(
             fs::set_permissions(output, Permissions::from_mode(0o700))?;
             state.created();
         }
-        let renames = context::renames(input, depth, paths, source)
+        let names = directory_names(input)?;
+        let (mut renames, fonts) = context::renames(input, depth, paths, source)
+            .and_then(|renames| Ok((renames, fontconfig::renames(input, &names, paths)?)))
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
-        copy_directory(input, output, depth, state, &renames, |name, state| {
-            copy_node(
-                &input.join(name),
-                &output.join(copied_name(&renames, name)),
-                paths,
-                source,
-                state,
-                depth + 1,
-            )
-        })
+        state.font_caches |= !fonts.is_empty();
+        renames.extend(fonts);
+        copy_directory(
+            input,
+            output,
+            depth,
+            names,
+            state,
+            &renames,
+            |name, state| {
+                copy_node(
+                    &input.join(name),
+                    &output.join(copied_name(&renames, name)),
+                    paths,
+                    source,
+                    state,
+                    depth + 1,
+                )
+            },
+        )
         .map(Copied::Ready)
     } else if meta.is_symlink() {
         check_linked_python_cache(input, depth, paths, source, &state.roots)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let old = fs::read_link(input)?;
         let target = context::check_link(&old, paths, &state.roots)
-            .and_then(|()| paths.link(&old, depth))
+            .and_then(|()| fontconfig::link(input, &old, paths))
+            .and_then(|new| paths.link(new.as_deref().unwrap_or(&old), depth))
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         if let Some(existing) = &state.existing {
             existing.link(output, &target)?;
@@ -2100,15 +2121,16 @@ fn can_group(dir: &Path, depth: usize, names: &[std::ffi::OsString]) -> bool {
         })
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn copy_directory(
     input: &Path,
     output: &Path,
-    _depth: usize,
+    depth: usize,
+    mut names: Vec<OsString>,
     state: &mut CopyState,
     renames: &context::Renames,
     mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
 ) -> io::Result<[u8; 32]> {
-    let mut names = directory_names(input)?;
     if !renames.is_empty() {
         names.retain(|name| renames.get(name) != Some(&None));
         names.sort_by(|a, b| copied_name(renames, a).cmp(copied_name(renames, b)));
@@ -2119,12 +2141,12 @@ fn copy_directory(
     let mut hash = DirectoryDigest::new();
     #[cfg(target_os = "macos")]
     // Reuse signs each copy alone in its own private directory.
-    let group_size =
-        if state.existing.is_some() || state.scratch && can_group(input, _depth, &names) {
-            VERIFY_BATCH
-        } else {
-            1
-        };
+    let group_size = if state.existing.is_some() || state.scratch && can_group(input, depth, &names)
+    {
+        VERIFY_BATCH
+    } else {
+        1
+    };
     let mut rest = names.as_slice();
     while let Some((name, tail)) = rest.split_first() {
         let node = child(name, state)?;
