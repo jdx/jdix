@@ -233,6 +233,7 @@ impl FlakeLocker {
             update: &self.update,
             copied: HashMap::new(),
             downloaded: self.downloaded_root.then(Vec::new).into_iter().collect(),
+            own_references: BTreeMap::new(),
             fetched: HashMap::new(),
             remaining: TarballLimits {
                 nar_bytes: MAX_NAR_BYTES,
@@ -546,6 +547,9 @@ struct Resolver<'a, S> {
     copied: HashMap<(usize, usize), usize>,
     // The paths of the flakes that are not the user's own.
     downloaded: BTreeSet<Vec<String>>,
+    // The references, by input path, that reused flakes of the user name.
+    // See [Resolver::read_own_references].
+    own_references: BTreeMap<Vec<String>, Vec<Attrs>>,
     fetched: HashMap<String, Rc<Fetched>>,
     remaining: TarballLimits,
 }
@@ -766,23 +770,24 @@ where
         if declared_by.is_some() || !(is_local(&old.original) || is_local(&old.locked)) {
             self.downloaded.insert(path.to_vec());
         }
-        let own = self.own_references(path, lock, &old)?;
+        self.read_own_references(path, lock, node)?;
         let above = self.nearest_download(path);
         let prefix = self.olds[lock].prefix.clone();
         let mut wants = BTreeMap::new();
         let mut stale = false;
         for (name, edge) in &old.inputs {
+            let child_path = [path, std::slice::from_ref(name)].concat();
             let want = match edge {
                 Edge::Node(child) => {
                     let child = &self.olds[lock].graph.nodes[*child];
+                    let own = self.own_references.get(&child_path).is_some_and(|own| {
+                        own.iter().any(|own| same_declaration(&child.original, own))
+                    });
                     Want::Input {
                         original: child.original.clone(),
                         unread_options: false,
                         // The lock does not say who named the reference.
-                        declared_by: match own.get(name) {
-                            Some(own) if same_declaration(&child.original, own) => None,
-                            _ => above.clone(),
-                        },
+                        declared_by: if own { None } else { above.clone() },
                         flake: child.flake,
                     }
                 }
@@ -791,10 +796,9 @@ where
                     // A follows edge pointing outside this input came from
                     // an override by its parent. If the parent no longer
                     // declares it, the input's own declaration applies.
-                    let child = [path, std::slice::from_ref(name)].concat();
                     let declared = self
                         .overrides
-                        .get(&child)
+                        .get(&child_path)
                         .is_some_and(|rule| rule.follows.is_some());
                     stale |= parent_real && !target.starts_with(path) && !declared;
                     Want::Follows(target)
@@ -831,33 +835,76 @@ where
             .map(<[String]>::to_vec)
     }
 
-    // The references that the user's own flake at `path` names itself. Read
-    // them only when an update resolves a local path below it again and a
-    // downloaded flake above it could have named that path instead.
-    fn own_references(
+    // Record the references that the user's own flake at `path` names, for its
+    // inputs and as overrides below them. Read the flake only when an update
+    // needs that, and in the revision that the lock keeps.
+    fn read_own_references(
         &mut self,
         path: &[String],
         lock: usize,
-        old: &Node,
-    ) -> Result<BTreeMap<String, Attrs>, BuildError> {
-        let unclear = !self.downloaded.contains(path)
-            && self.nearest_download(path).is_some()
-            && old.inputs.iter().any(|(name, edge)| {
-                let child = [path, std::slice::from_ref(name)].concat();
-                matches!(edge, Edge::Node(id)
-                    if names_local_path(&self.olds[lock].graph.nodes[*id].original))
-                    && self.update.contains(&child)
-            });
-        if !unclear {
-            return Ok(BTreeMap::new());
+        node: usize,
+    ) -> Result<(), BuildError> {
+        if self.downloaded.contains(path) || !self.updates_unclear_path(path, lock, node) {
+            return Ok(());
         }
-        let fetched = self.fetch(path, &old.original, old.flake)?;
+        let old = self.olds[lock].graph.nodes[node].clone();
+        let fetched =
+            if optional(&old.original, "type") == Some("path") && names_local_path(&old.original) {
+                // A directory has no older revision to read.
+                self.fetch(path, &old.original, old.flake)?
+            } else if names_local_path(&old.locked) {
+                self.fetch_locked(path, &old.locked, old.flake)?
+            } else {
+                // The source of a relative path is not known here.
+                return Ok(());
+            };
         let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
-        Ok(declare::inputs(flake_nix)
-            .map_err(|err| in_input(path, err))?
-            .into_iter()
-            .filter_map(|(name, declaration)| Some((name, declaration.reference?)))
-            .collect())
+        let declarations = declare::inputs(flake_nix).map_err(|err| in_input(path, err))?;
+        self.collect_own_references(path, declarations);
+        Ok(())
+    }
+
+    fn collect_own_references(
+        &mut self,
+        path: &[String],
+        declarations: BTreeMap<String, Declaration>,
+    ) {
+        for (name, declaration) in declarations {
+            let path = [path, &[name]].concat();
+            if let Some(reference) = declaration.reference {
+                self.own_references
+                    .entry(path.clone())
+                    .or_default()
+                    .push(reference);
+            }
+            self.collect_own_references(&path, declaration.inputs);
+        }
+    }
+
+    // Whether an update resolves a local path below the old node at `path`
+    // again, and a downloaded flake above that input could have named it.
+    fn updates_unclear_path(&self, path: &[String], lock: usize, node: usize) -> bool {
+        let Update::Inputs(inputs) = self.update else {
+            return false;
+        };
+        let nodes = &self.olds[lock].graph.nodes;
+        let below_download = self.nearest_download(path).is_some();
+        inputs
+            .iter()
+            .filter_map(|input| input.strip_prefix(path))
+            .any(|names| {
+                let mut unclear = below_download;
+                let mut current = &nodes[node];
+                for (depth, name) in names.iter().enumerate() {
+                    unclear |=
+                        depth > 0 && !(is_local(&current.original) || is_local(&current.locked));
+                    let Some(Edge::Node(child)) = current.inputs.get(name) else {
+                        return false;
+                    };
+                    current = &nodes[*child];
+                }
+                unclear && !names.is_empty() && names_local_path(&current.original)
+            })
     }
 
     // Whether an update or override names an input below `path`.

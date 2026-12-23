@@ -450,6 +450,184 @@ fn the_users_own_flakes_can_name_local_paths() {
     assert_eq!(json(updated.lock())["nodes"]["b"]["locked"]["rev"], next);
 }
 
+// The revision that a lock has for the input at `path`.
+fn locked_rev(lock: &str, path: &str) -> String {
+    let lock = json(lock);
+    let mut label = "root";
+    for name in path.split('/') {
+        label = lock["nodes"][label]["inputs"][name].as_str().unwrap();
+    }
+    lock["nodes"][label]["locked"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn with_input(name: &str, repo: &GitRepo, more: &str) -> String {
+    format!(
+        r#"{{ inputs.{name}.url = "git+file://{}"; {more} outputs = _: {{ }}; }}"#,
+        repo.path().display()
+    )
+}
+
+#[test]
+fn an_update_keeps_the_overrides_of_a_reused_local_flake() {
+    let (mine, x, y) = (GitRepo::new(), GitRepo::new(), GitRepo::new());
+    y.commit(&[("flake.nix", LEAF)], TIME);
+    x.commit(&[("flake.nix", with_input("y", &y, "").as_bytes())], TIME);
+    // A local flake overrides an input of a downloaded one.
+    let more = format!(
+        r#"inputs.dep.inputs.x.url = "git+file://{}";"#,
+        x.path().display()
+    );
+    mine.commit(&[("flake.nix", user(&more).as_bytes())], TIME);
+    let dep = declare(&format!(r#"{{ url = "{}"; }}"#, github("none", REV_C)));
+    let fake = serve(&[("flake.nix", dep.as_bytes())]);
+    let top = with_input("mine", &mine, "");
+    let old = FlakeLocker::new(&top, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let next_x = x.commit(
+        &[
+            ("flake.nix", with_input("y", &y, "").as_bytes()),
+            ("n", b""),
+        ],
+        TIME + 1,
+    );
+    let next_y = y.commit(&[("flake.nix", LEAF), ("n", b"")], TIME + 1);
+    for (input, next) in [("mine/dep/x", &next_x), ("mine/dep/x/y", &next_y)] {
+        let new = FlakeLocker::new(&top, Some(old.lock()))
+            .update_inputs([input])
+            .resolve(offline)
+            .unwrap();
+        assert_eq!(&locked_rev(new.lock(), input), next);
+        assert_eq!(
+            locked_rev(new.lock(), "mine"),
+            locked_rev(old.lock(), "mine")
+        );
+    }
+}
+
+#[test]
+fn an_update_can_name_an_input_several_local_flakes_down() {
+    let (a, b, c) = (GitRepo::new(), GitRepo::new(), GitRepo::new());
+    c.commit(&[("flake.nix", LEAF)], TIME);
+    b.commit(&[("flake.nix", with_input("c", &c, "").as_bytes())], TIME);
+    a.commit(&[("flake.nix", with_input("b", &b, "").as_bytes())], TIME);
+    let dep = declare(&format!(r#"{{ url = "{}"; }}"#, github("none", REV_C)));
+    let fake = serve(&[("flake.nix", dep.as_bytes())]);
+    let flake = user(&format!(
+        r#"inputs.dep.inputs.x.url = "git+file://{}";"#,
+        a.path().display()
+    ));
+    let old = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let next = c.commit(&[("flake.nix", LEAF), ("n", b"")], TIME + 1);
+    let new = FlakeLocker::new(&flake, Some(old.lock()))
+        .update_inputs(["dep/x/b/c"])
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(locked_rev(new.lock(), "dep/x/b/c"), next);
+}
+
+#[test]
+fn an_update_reads_the_locked_revision_of_a_reused_local_flake() {
+    let (mine, c) = (GitRepo::new(), GitRepo::new());
+    c.commit(&[("flake.nix", LEAF)], TIME);
+    let naming = with_input("c", &c, "");
+    let plain = declare(&format!(r#"{{ url = "{}"; }}"#, github("none", REV_C)));
+    mine.commit(&[("flake.nix", naming.as_bytes())], TIME);
+    let fake = serve(&[("flake.nix", plain.as_bytes())]);
+    let flake = user(&format!(
+        r#"inputs.dep.inputs.x.url = "git+file://{}";"#,
+        mine.path().display()
+    ));
+    let old = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let update = |lock: &str| {
+        FlakeLocker::new(&flake, Some(lock))
+            .update_inputs(["dep/x/c"])
+            .resolve(offline)
+    };
+
+    // The locked revision names the input, the current one does not.
+    let leaf = mine.commit(&[("flake.nix", LEAF)], TIME + 1);
+    let next = c.commit(&[("flake.nix", LEAF), ("n", b"")], TIME + 1);
+    let new = update(old.lock()).unwrap();
+    assert_eq!(locked_rev(new.lock(), "dep/x/c"), next);
+    assert_eq!(
+        locked_rev(new.lock(), "dep/x"),
+        locked_rev(old.lock(), "dep/x")
+    );
+
+    // The current revision names the input, the locked one does not.
+    let at_leaf = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(locked_rev(at_leaf.lock(), "dep/x"), leaf);
+    let (mut lock, naming_lock) = (json(at_leaf.lock()), json(old.lock()));
+    lock["nodes"]["x"]["inputs"] = naming_lock["nodes"]["x"]["inputs"].clone();
+    lock["nodes"]["c"] = naming_lock["nodes"]["c"].clone();
+    mine.commit(&[("flake.nix", naming.as_bytes())], TIME + 2);
+    let err = update(&lock.to_string()).unwrap_err().to_string();
+    assert!(
+        err.contains("input 'dep/x/c': cannot update the local path"),
+        "{err}"
+    );
+}
+
+// The user's local flakes do not vouch for a path that only a downloaded flake
+// between them names.
+#[test]
+fn an_update_still_refuses_what_a_downloaded_flake_below_a_local_one_names() {
+    let (mine, x, y) = (GitRepo::new(), GitRepo::new(), GitRepo::new());
+    for repo in [&x, &y] {
+        repo.commit(&[("flake.nix", LEAF)], TIME);
+    }
+    let url = |repo: &GitRepo| format!("git+file://{}", repo.path().display());
+    // `mine` names `y`, but as another input.
+    let more = format!(
+        r#"inputs.y.url = "{0}"; inputs.dep.inputs.other.url = "{0}";"#,
+        url(&y)
+    );
+    mine.commit(&[("flake.nix", user(&more).as_bytes())], TIME);
+    let top = with_input("mine", &mine, "");
+    let dep = declare(&format!(r#"{{ url = "{}"; }}"#, url(&y)));
+    let fake = serve(&[("flake.nix", dep.as_bytes())]);
+    // Such an entry can only come from the command line or an older lock.
+    let old = FlakeLocker::new(&top, None)
+        .override_input("mine/dep/x", &url(&y))
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    for (input, refusal_of) in [
+        ("mine/dep/x", "cannot update the local path"),
+        (
+            "mine/dep",
+            "comes from the downloaded flake of input 'mine/dep'",
+        ),
+    ] {
+        let locker = FlakeLocker::new(&top, Some(old.lock())).update_inputs([input]);
+        let err = refusal(&fake, &locker);
+        assert!(err.contains(refusal_of), "{err}");
+    }
+    // Nor for the same input with another path.
+    let more = format!(r#"inputs.dep.inputs.x.url = "{}";"#, url(&x));
+    mine.commit(&[("flake.nix", user(&more).as_bytes())], TIME + 1);
+    let mut lock = json(
+        FlakeLocker::new(&top, None)
+            .resolve(|request| fake.send(request))
+            .unwrap()
+            .lock(),
+    );
+    lock["nodes"]["x"]["original"]["url"] = url(&y).replace("git+", "").into();
+    let lock = lock.to_string();
+    let locker = FlakeLocker::new(&top, Some(&lock)).update_inputs(["mine/dep/x"]);
+    let err = refusal(&fake, &locker);
+    assert!(err.contains("cannot update the local path"), "{err}");
+}
+
 #[test]
 fn a_downloaded_flake_can_name_the_null_device() {
     let dep = declare(r#"{ url = "file:///dev/null"; flake = false; }"#);
