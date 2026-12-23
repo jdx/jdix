@@ -348,10 +348,16 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
         return Err(unlocked());
     }
     let nar_hash = text("narHash")?;
+    let bad_dir = attrs
+        .get("dir")
+        .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory));
+    // `jdix lock` records such a directory of an archive as it is declared. Only
+    // what needs that input fails, as [super::archives] has it.
+    if bad_dir && kind == "tarball" && attrs["dir"].is_string() {
+        return Err(Error::UnsupportedSource(id.into()));
+    }
     if !sha256_sri(nar_hash)
-        || attrs
-            .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(subdirectory))
+        || bad_dir
         || ["lastModified", "revCount"]
             .iter()
             .any(|key| attrs.get(*key).is_some_and(|v| !v.is_u64()))

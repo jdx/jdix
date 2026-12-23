@@ -8,7 +8,6 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const ROOT: usize = 0;
-const MAX_LOCK_BYTES: usize = 4 << 20;
 const MAX_NODES: usize = 10_000;
 // Follows edges taken while resolving one path. More means a cycle.
 const MAX_FOLLOWS_HOPS: usize = 256;
@@ -60,7 +59,9 @@ impl Graph {
 
     /// Parse a version 5, 6 or 7 lock.
     pub(super) fn parse(text: &str) -> Result<Self, BuildError> {
-        check_size(text)?;
+        if text.len() > super::MAX_FLAKE_LOCK {
+            return Err(invalid("lock file exceeds 4 MiB"));
+        }
         let value: Value = serde_json::from_str(text).map_err(invalid)?;
         let version = value["version"].as_u64();
         if !matches!(version, Some(5..=7)) {
@@ -314,20 +315,6 @@ impl Graph {
         }
         Ok(())
     }
-}
-
-/// Check a lock's text against the size [Graph::parse] accepts, so a lock
-/// that is written can be read again.
-pub(super) fn check_size(text: &str) -> Result<(), BuildError> {
-    check_length(text.len())
-}
-
-/// Check the length of a part of a lock, to stop before the rest is made.
-pub(super) fn check_length(bytes: usize) -> Result<(), BuildError> {
-    if bytes > MAX_LOCK_BYTES {
-        return Err(invalid("lock file exceeds 4 MiB"));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
