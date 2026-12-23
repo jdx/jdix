@@ -159,15 +159,19 @@ fn untrusted(name: &str, own: bool) {
 /// that `flake` asks for, and how to allow the `missing` ones.
 fn left_out(flake: &Flake, requested: &NixConfig, missing: &NixConfig) -> Result<()> {
     let what = format!("flake '{}'", redact_url(&flake.url()));
-    // A grant is for all that the flake asks for. Without any that can be
-    // allowed, the warnings about each said it all.
-    let (Some(certain), errors) = trust::certain(requested)? else {
-        return Ok(());
-    };
-    let how = if flake.is_remote() {
+    let (certain, errors) = trust::certain(requested)?;
+    // For a local project, the check of its grants said this.
+    if flake.is_remote() {
         for err in errors {
             warn(&format!("ignoring a cache of {what}: {err}"));
         }
+    }
+    // A grant is for all that the flake asks for. Without any that can be
+    // allowed, the warnings about each said it all.
+    let Some(certain) = certain else {
+        return Ok(());
+    };
+    let how = if flake.is_remote() {
         "a flake that is not a local project can't get a grant for them.".to_owned()
     } else {
         let command = trust::allow_flake_command(&flake.root, dir_of(flake), certain)?;

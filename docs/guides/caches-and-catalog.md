@@ -45,7 +45,8 @@ Every substituted object passes four checks before entering the store:
 Flakes can suggest custom `extra-substituters` and `extra-trusted-public-keys` in `nixConfig`. `jdix` **never** trusts them silently:
 
 - On a terminal, `jdix` shows the exact URLs and public keys, asks once, and records a `nix-config` grant for them. `jdix trust` alone doesn't cover them.
-- Everywhere else, it goes on without them and prints a warning with the command that allows them for the project.
+- Everywhere else, it goes on without them and prints a warning with the command that allows them for the project. A job with neither a home directory nor `JDIX_TRUST_DIR` has no place for such a grant and fails instead, unless your own configuration has the caches and keys.
+- A flake from the internet, such as `github:owner/repo`, can't get a grant, so `jdix` doesn't ask and prints no command for one. Allow the caches and keys in your own configuration, or clone the flake.
 - In CI, set `JDIX_EXTRA_SUBSTITUTERS` and `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` in the job instead ([example](./ci-and-offline.md#caches-in-ci)).
 - Caches and keys that your own configuration has already need none of this.
 - The commands under `jdix nix` work like Nix: they also know `--accept-flake-config`, which takes whatever the flake asks for.

@@ -545,6 +545,10 @@ fn variables_in(
         strict::without_bash(&mut data);
     }
     *captured = data;
+    // Nothing else says that a record can't be understood.
+    if left_out.is_empty() && matches!(verdict, Verdict::Unclear(_)) {
+        return Ok(why);
+    }
     Ok(why.and_then(|why| warning(&left_out, &why)))
 }
 

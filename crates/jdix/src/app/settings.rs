@@ -632,7 +632,7 @@ fn resolve_native_with_excluded(
         }
     }
 
-    let config = Config {
+    let mut config = Config {
         substituters: op_subs,
         trusted_public_keys: op_keys,
         warn_dirty: settings.warn_dirty,
@@ -652,9 +652,12 @@ fn resolve_native_with_excluded(
         max_free: settings.max_free,
         strict_trust,
         strict_trust_unknown,
-        own_settings: true,
         ..Config::default()
     };
+    config.user_caches = Some((
+        config.substituters.clone(),
+        config.trusted_public_keys.clone(),
+    ));
 
     Ok(NativeResolution {
         config,

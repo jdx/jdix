@@ -3590,6 +3590,13 @@ fn dev_shell_variables(hook: Option<&str>) -> serde_json::Value {
 /// [keep_dev_shell] with exactly these variables.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
+    let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
+    keep_dev_shell_with(fx, variables, functions);
+}
+
+/// [keep_dev_shell_of] with exactly these functions.
+#[cfg(target_os = "linux")]
+fn keep_dev_shell_with(fx: &Fixture, variables: serde_json::Value, functions: serde_json::Value) {
     let system = support::system();
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap().replacen(
@@ -3599,7 +3606,7 @@ fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
     );
     fs::write(&path, text).unwrap();
     let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
-    keep_capture(fx, &drv, variables);
+    keep_capture_with(fx, &drv, variables, functions);
 }
 
 /// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
@@ -3898,7 +3905,7 @@ const STEERING_VALUE: &str = "/s/heroku/builds.sr.ht";
 /// Names that only look like one of [STEERING], or are ordinary settings.
 #[cfg(target_os = "linux")]
 const NOT_STEERING: [&str; 9] = [
-    "BUILD_ID",
+    "BUILD_IDS",
     "CI_PROJECT_DIR",
     "GOPATH",
     "GOPROXY_URL",

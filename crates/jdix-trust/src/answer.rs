@@ -422,7 +422,7 @@ impl TrustStore {
         let Some(locked) = self.locked(true)? else {
             return Err(Error::invalid("trust store could not be created"));
         };
-        self.record_yes_in(&locked, &name, &root, record)
+        self.record_yes_in(&locked, &name, &root, false, record)
     }
 
     /// Trust the project with the lock held, and let grants count that no
@@ -433,9 +433,10 @@ impl TrustStore {
         name: &str,
         root: &Path,
         via: &str,
+        anew: bool,
     ) -> Result<bool> {
         check_via(via)?;
-        self.record_yes_in(locked, name, root, |project, granted| {
+        self.record_yes_in(locked, name, root, anew, |project, granted| {
             if matches!(project.yes(), Yes::Nothing) {
                 // Gives way to the one of the yes.
                 project.add(Grant::Project, granted.to_owned(), OLD_VIA);
@@ -452,9 +453,10 @@ impl TrustStore {
         root: &Path,
         new: &Contents,
         via: &str,
+        anew: bool,
     ) -> Result<bool> {
         check_via(via)?;
-        self.record_yes_in(locked, name, root, |project, granted| {
+        self.record_yes_in(locked, name, root, anew, |project, granted| {
             project.trust_contents(new, granted, via)
         })
     }
@@ -478,31 +480,16 @@ impl TrustStore {
         Ok(read_project(locked, name, root)?.is_some_and(|mut project| project.clear_broken()))
     }
 
-    /// Let an explicit yes start anew where the record can't be read. The yes
-    /// itself ends a refusal, whatever is in it. A project file is replaced by a
-    /// no first, so that nothing in it can count.
-    pub(super) fn replace_damaged_in(
-        &self,
-        locked: &sys::Locked,
-        name: &str,
-        root: &Path,
-        via: &str,
-    ) -> Result<()> {
-        check_via(via)?;
-        if let Some(refusals) = locked.refusals(self, false)?
-            && sys::exists(&refusals, name)?
-        {
-            return Ok(());
-        }
-        self.record_no_in(locked, name, root, Answer::Revoked, via)?;
-        Ok(())
-    }
-
+    /// `anew` is for an explicit yes where the record can't be read: nothing in
+    /// the project file counts then, and the yes replaces it in one step. Until
+    /// then the damaged file stays, as nothing else says that there may have been
+    /// a lasting no.
     fn record_yes_in(
         &self,
         locked: &sys::Locked,
         name: &str,
         root: &Path,
+        anew: bool,
         record: impl FnOnce(&mut ProjectGrants, &str) -> bool,
     ) -> Result<bool> {
         let refusals = match locked.refusals(self, false)? {
@@ -513,6 +500,7 @@ impl TrustStore {
         // to when the refusal goes.
         let old = match refusals {
             Some(_) => None,
+            None if anew => None,
             None => read_project(locked, name, root)?,
         };
         let mut project = old.unwrap_or_else(|| ProjectGrants::empty(root));
@@ -609,12 +597,19 @@ impl TrustStore {
         root: &Path,
         failed: Error,
     ) -> Error {
-        // Without a refusal, a project file that shows a yes taken back is the
-        // only no there is.
-        if read_project(locked, name, root)
-            .is_ok_and(|p| p.is_some_and(|p| matches!(p.yes(), Yes::Broken)))
-        {
-            return failed;
+        match read_project(locked, name, root) {
+            // Without a refusal, a project file that shows a yes taken back is
+            // the only no there is.
+            Ok(Some(project)) if matches!(project.yes(), Yes::Broken) => return failed,
+            // Nor does anything else show then that nobody may trust it unasked.
+            Err(e) if e.is_unreadable_record() => {
+                let path = locked.projects.path.join(name);
+                let text = format!(
+                    "it can't be read and stays as it is, as no refusal was recorded: {failed}"
+                );
+                return Error::io(path, std::io::Error::other(text));
+            }
+            _ => {}
         }
         let Err(e) = sys::remove(&locked.projects, name) else {
             return failed;

@@ -353,7 +353,10 @@ pub fn data_only(
         true if trust::store().is_ok_and(|store| code.trusted(&store).unwrap_or(false)) => {
             return Ok(Some(Vec::new()));
         }
-        true => None,
+        true => {
+            trust::warn_unread(&code.root);
+            None
+        }
         false => match code.refusal(&trust::store()?, ask, is_path(reference))? {
             None => return Ok(Some(Vec::new())),
             why => why,

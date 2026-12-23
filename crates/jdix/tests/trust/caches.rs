@@ -214,6 +214,80 @@ fn the_warning_names_no_values_that_would_be_refused() {
     assert_eq!((printed(&text, URLS), printed(&text, KEYS)), (None, None));
 }
 
+/// A flake from the internet can't get a grant. Also when none of its caches can
+/// be used, it is told.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flake_from_the_internet_leaves_no_cache_out_silently() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let flake = |list: &str| {
+        format!("{{ nixConfig.extra-substituters = [ {list} ]; outputs = _: {{ x = 1; }}; }}")
+    };
+    let files = [
+        ("bad", "\"cache.example.invalid\""),
+        (
+            "both",
+            "\"cache.example.invalid\" \"https://good.example.invalid\"",
+        ),
+    ]
+    .map(|(name, list)| {
+        let archive = crate::inputs::archive(&[("flake.nix", &flake(list))]);
+        (format!("/{name}.tar.gz"), archive)
+    });
+    let (proxy, _requests) = crate::inputs::serve_as(&["flakes.example"], files.into(), &ca);
+    for (name, urls) in [
+        ("bad", None),
+        ("both", Some("https://good.example.invalid")),
+    ] {
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        let url = format!("https://flakes.example/{name}.tar.gz#x");
+        let out = jdix.args(["eval", &url]).output().unwrap();
+        assert_success(&out);
+        let err = stderr(&out);
+        let why = "the host of the URL 'cache.example.invalid' is not certain";
+        assert_eq!(err.matches(why).count(), 1, "{name}: {err}");
+        assert_eq!(printed(&err, URLS), urls, "{name}: {err}");
+        assert!(!err.contains("jdix trust"), "{name}: {err}");
+        let grant = "can't get a grant for them";
+        assert_eq!(err.contains(grant), urls.is_some(), "{name}: {err}");
+    }
+}
+
+/// What one project was granted is not what the user allows for every project:
+/// another flake in the same command that asks for the same is still told.
+#[test]
+fn a_grant_of_one_project_covers_no_other_flake() {
+    let fx = Fixture::new();
+    FROM_FILE(&fx);
+    let text = warning(&build(&fx, &[]));
+    let url = printed(&text, URLS).unwrap();
+    let key = printed(&text, KEYS).unwrap();
+    let line = text.lines().find(|line| line.contains("--allow")).unwrap();
+    let out = super::strict::printed(&|program| fx.command(program), line);
+    assert_success(&out);
+    let other = fx.base.join("other");
+    fs::create_dir(&other).unwrap();
+    let flake = format!(
+        "{{ nixConfig = {{ extra-substituters = [ \"{url}\" ]; extra-trusted-public-keys = [ \"{key}\" ]; }}; outputs = _: {{ x = 1; }}; }}"
+    );
+    fs::write(other.join("flake.nix"), flake).unwrap();
+    let eval = |vars: &[(&str, &str)]| {
+        let mut command = fx.jdix();
+        command.args(["eval", &format!("path:{}#x", other.display())]);
+        let out = command.envs(vars.iter().copied()).output().unwrap();
+        assert_success(&out);
+        warning(&out)
+    };
+    let text = eval(&[]);
+    assert!(text.contains("other"), "{text}");
+    assert_eq!(printed(&text, URLS), Some(url), "{text}");
+    assert_eq!(printed(&text, KEYS), Some(key), "{text}");
+    // What the user allows is enough for both.
+    assert_eq!(eval(&[(URLS, url), (KEYS, key)]), "");
+}
+
 /// The variables are about caches that the user has anyway, so they also work
 /// where a project is ignored. The Nix-compatible commands don't read them.
 #[test]

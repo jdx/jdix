@@ -1117,6 +1117,43 @@ fn ci_always_says_that_it_trusts() {
     assert_eq!(store(&fx).answered(&fx.flake).unwrap().map(|_| ()), None);
 }
 
+/// A record that can't be understood is named also if nothing was left out by
+/// name. Without a record there is nothing to say then.
+#[test]
+fn a_damaged_record_is_named_without_any_variable() {
+    let fx = Fixture::cached();
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    crate::keep_dev_shell_with(
+        &fx,
+        serde_json::json!({ "PATH": exported("/s/bin"), "SHELL": exported("/s/shell") }),
+        serde_json::json!({}),
+    );
+    let store = store(&fx);
+    let file = refusal_file(&store, &fx.flake);
+    for damaged in [false, true] {
+        if damaged {
+            store
+                .set_answer(&fx.flake, Answer::Declined, "test")
+                .unwrap();
+            fs::write(&file, "{").unwrap();
+        }
+        for strict in ["0", "1"] {
+            for args in ["env", "env --json", "env --zsh", "x -- /usr/bin/env"] {
+                let mut command = fx.jdix();
+                command.env("JDIX_STRICT_TRUST", strict);
+                let out = command.args(args.split(' ')).output().unwrap();
+                assert_success(&out);
+                let err = stderr(&out);
+                let why = format!("the trust record {} can't be understood", file.display());
+                let case = format!("{damaged} {strict} {args}: {err}");
+                assert_eq!(err.matches(&why).count(), usize::from(damaged), "{case}");
+                assert_eq!(err.contains("trust"), damaged, "{case}");
+                assert!(!stdout(&out).contains("/s/shell"), "{case}");
+            }
+        }
+    }
+}
+
 /// A command that a message prints for `root`.
 fn printed(text: &str) -> &str {
     let line = text

@@ -127,7 +127,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 jdix trust                         # trust the project's code; caches still need a grant
 jdix trust --show                  # inspect the answer, grants and pinned digests
 jdix trust --allow nix-config      # allow the caches and keys that the project asks for now
-jdix trust --allow project         # let such grants count without trusting the project's code
+jdix trust --allow project         # let every recorded grant count, but trust nothing else
 jdix trust --show go-proxy         # list the Go modules of the project, and which are private
 jdix trust --allow go-proxy        # let the public Go proxy learn private ones too, by the SHA-256 of go.sum
 jdix trust --allow 'go-proxy:module=github.com/acme/*'  # the same by path, in any version (or one: path@version)
@@ -138,7 +138,9 @@ jdix trust --untrust               # take trust back, until you type jdix dev th
 jdix trust --ignore                # take trust back for good
 ```
 
-`--allow hook` and `--allow env:<VAR>` are deprecated: `jdix trust` covers both. A no from `--untrust` or `--ignore` beats every grant. See [one answer for each project](/architecture/security#one-answer-for-each-project).
+`--allow project` also activates grants for a `shellHook` and for variables that were recorded earlier, so look at `jdix trust --show` first.
+
+`--allow hook` and `--allow env:<VAR>` are deprecated: `jdix trust` covers both. With [strict trust](/architecture/security#strict-trust) it covers only the default dev shell as it is now, and neither kind of grant counts. For another one, run `jdix trust --attribute <ATTR>`, without a terminal with the `--digest` that the refusal prints. A no from `--untrust` or `--ignore` beats every grant. See [one answer for each project](/architecture/security#one-answer-for-each-project).
 
 `--allow` with `nix-config` or `go-proxy` alone shows what it is about and asks, so it needs a terminal. Messages print the form with the digest, which works everywhere.
 

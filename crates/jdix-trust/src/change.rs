@@ -132,7 +132,7 @@ impl TrustStore {
             // A no replaces whatever is there.
             Err(_) if no => None,
             // So does a yes in so many words, unless a newer version wrote it.
-            // After this no, nothing from before can count.
+            // Nothing from before counts then.
             Err(e)
                 if matches!(change, Change::Trust | Change::Contents(_))
                     && e.is_unreadable_record()
@@ -157,9 +157,6 @@ impl TrustStore {
         {
             return Ok(Outcome::Declined(around.to_owned()));
         }
-        if damaged {
-            self.replace_damaged_in(&locked, &name, &root, via)?;
-        }
         let mut done = Changed {
             before,
             had_file: locked.has_project(&name)?,
@@ -168,7 +165,7 @@ impl TrustStore {
         };
         let yes = matches!(before, Some(Answer::Trusted | Answer::ContentsOnly));
         done.changed = match change {
-            Change::Trust => self.trust_in(&locked, &name, &root, via)?,
+            Change::Trust => self.trust_in(&locked, &name, &root, via, damaged)?,
             Change::AllowAll => {
                 if before == Some(Answer::Declined) {
                     return Ok(Outcome::Declined(root.into_owned()));
@@ -176,7 +173,7 @@ impl TrustStore {
                 if before == Some(Answer::Revoked) && !self.clear_no_in(&locked, &name, &root)? {
                     return Ok(Outcome::Unclear);
                 }
-                self.trust_in(&locked, &name, &root, via)?
+                self.trust_in(&locked, &name, &root, via, damaged)?
             }
             Change::Allow(grant) => match before {
                 Some(Answer::Declined) => return Ok(Outcome::Declined(root.into_owned())),
@@ -188,7 +185,9 @@ impl TrustStore {
                 }
                 _ => self.allow_in(&locked, &name, &root, grant, via)?,
             },
-            Change::Contents(new) => self.trust_contents_in(&locked, &name, &root, &new, via)?,
+            Change::Contents(new) => {
+                self.trust_contents_in(&locked, &name, &root, &new, via, damaged)?
+            }
             Change::AllowContents(new) => {
                 if before == Some(Answer::Declined) {
                     return Ok(Outcome::Declined(root.into_owned()));
@@ -196,7 +195,7 @@ impl TrustStore {
                 if before == Some(Answer::Revoked) && !self.clear_no_in(&locked, &name, &root)? {
                     return Ok(Outcome::Unclear);
                 }
-                self.trust_contents_in(&locked, &name, &root, &new, via)?
+                self.trust_contents_in(&locked, &name, &root, &new, via, damaged)?
             }
             Change::Revoke(Revoke::Grant(Grant::Project)) if yes => {
                 done.removed = 1;

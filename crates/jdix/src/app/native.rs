@@ -696,8 +696,16 @@ pub fn run(argv: &[OsString]) -> Result<()> {
     ) {
         let prompt = !matches!(&cli.command, Verb::Config(_));
         let granted = match project_caches(&mut ctx, &requested_project_caches, prompt) {
-            // This can be about the very record that the command replaces.
-            Err(_) if matches!(&cli.command, Verb::Trust(trust) if trust.answers()) => Vec::new(),
+            // This is about the very record that the command replaces.
+            Err(_)
+                if matches!(&cli.command, Verb::Trust(trust) if trust.answers())
+                    && requested_project_caches.iter().any(|project| {
+                        jdix_flake::source::project_root(&project.dir)
+                            .is_ok_and(|root| super::trust::is_unreadable(&root))
+                    }) =>
+            {
+                Vec::new()
+            }
             granted => granted?,
         };
         settings::record_granted_caches(
@@ -903,6 +911,11 @@ fn project_caches(
     allow_prompt: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut granted_files = Vec::new();
+    // Without what another file is granted in this loop.
+    let (substituters, keys) = (
+        ctx.config.substituters.clone(),
+        ctx.config.trusted_public_keys.clone(),
+    );
     for project in projects {
         let Some(requested) = super::trust::requested_caches(
             project.substituters.clone(),
@@ -912,11 +925,7 @@ fn project_caches(
             continue;
         };
         let root = jdix_flake::source::project_root(&project.dir)?;
-        let missing = super::trust::not_in(
-            &requested,
-            &ctx.config.substituters,
-            &ctx.config.trusted_public_keys,
-        )?;
+        let missing = super::trust::not_in(&requested, &substituters, &keys)?;
         let allowed = if allow_prompt && missing.is_some() {
             super::trust::caches_allowed(
                 &root,

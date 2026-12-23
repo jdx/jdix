@@ -257,9 +257,9 @@ pub(super) fn ignored_or_not(store: &TrustStore, source: &Path) -> Result<Option
 ///
 /// If a record can't be read, because it is damaged or the store is another
 /// account's, as under `sudo`, this goes on, unless there is or could be an
-/// ignore. With `warns`, it says so once. If the user named a place for records that can't be used, one could be
-/// there. Without any place, as in a container without a home directory, there is
-/// none.
+/// ignore. With `warns`, it says so once. If the user named a place for records
+/// that can't be used, one could be there. Without any place, as in a container
+/// without a home directory, there is none.
 pub(super) fn not_ignored(source: &Path, warns: bool) -> Result<()> {
     match store_if_any()? {
         Some(store) => not_ignored_by(&store, source, warns),
@@ -273,24 +273,25 @@ pub(super) fn not_ignored_in(store: &TrustStore, source: &Path) -> Result<()> {
 
 fn not_ignored_by(store: &TrustStore, source: &Path, warns: bool) -> Result<()> {
     let Nos { nos, failed } = read_nos(store, source)?;
-    let (mut unknown, mut denied) = (None, None);
+    let mut unknown = None;
+    let mut denied = Vec::new();
     let mut declined = Vec::new();
     for no in nos {
         if no.declined {
             declined.push(no.root);
         } else if let Some(why) = no.lasting() {
-            denied = Some(why);
+            denied.push(why);
         }
     }
     for (root, err) in failed {
         match store.refusal(&root) {
             Ok(Some(Answer::Declined)) => declined.push(root),
-            Ok(_) => denied = Some(err.to_string()),
+            Ok(_) => denied.push(err.to_string()),
             // As in a container whose home is another account's.
             Err(trust::Error::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::PermissionDenied =>
             {
-                denied = Some(err.to_string());
+                denied.push(err.to_string());
             }
             Err(err) => unknown = Some(fail_for(&root, err)),
         }
@@ -301,10 +302,35 @@ fn not_ignored_by(store: &TrustStore, source: &Path, warns: bool) -> Result<()> 
     if let Some(err) = unknown {
         return Err(err);
     }
-    if let Some(why) = denied.filter(|_| warns) {
-        warn_once(&why);
+    if warns {
+        denied.iter().for_each(|why| warn_once(why));
     }
     Ok(())
+}
+
+/// Warn about records for the source at `source` that can't be read, for what
+/// goes on in any case. Not if an ignore is certain anyway.
+pub(super) fn warn_unread(source: &Path) {
+    let read = match store_if_any() {
+        Ok(None) => return,
+        Ok(Some(store)) => read_nos(&store, source),
+        Err(err) => Err(err),
+    };
+    match read {
+        Ok(found) if found.nos.iter().any(|no| no.declined) => {}
+        Ok(found) => {
+            let unclear = found.nos.iter().filter_map(No::lasting);
+            let failed = found.failed.iter().map(|(_, err)| err.to_string());
+            unclear.chain(failed).for_each(|why| warn_once(&why));
+        }
+        Err(err) => warn_once(&err.to_string()),
+    }
+}
+
+/// Whether a record for the source at `source` can't be read at all.
+pub(super) fn is_unreadable(source: &Path) -> bool {
+    let read = store().and_then(|store| read_nos(&store, source));
+    read.is_ok_and(|found| !found.failed.is_empty())
 }
 
 /// Warn, unless this process has said the same before.
