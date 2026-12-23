@@ -576,6 +576,15 @@ fn an_update_reads_the_locked_revision_of_a_reused_local_flake() {
         err.contains("input 'dep/x/c': cannot update the local path"),
         "{err}"
     );
+
+    // The locked revision counts only with its own hash.
+    let mut lock = json(old.lock());
+    lock["nodes"]["x"]["locked"]["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
+    let err = update(&lock.to_string()).unwrap_err().to_string();
+    assert!(
+        err.contains("dep/x") && !err.contains("cannot update"),
+        "{err}"
+    );
 }
 
 // The user's local flakes do not vouch for a path that only a downloaded flake
@@ -626,6 +635,82 @@ fn an_update_still_refuses_what_a_downloaded_flake_below_a_local_one_names() {
     let locker = FlakeLocker::new(&top, Some(&lock)).update_inputs(["mine/dep/x"]);
     let err = refusal(&fake, &locker);
     assert!(err.contains("cannot update the local path"), "{err}");
+}
+
+// `mine` and `inner` are the user's local flakes, with `dep` between them. `dep`
+// names `y` in each way it can, and an older lock has that entry.
+#[test]
+fn a_downloaded_flake_between_local_flakes_does_not_pass_as_local() {
+    let (mine, inner, y) = (GitRepo::new(), GitRepo::new(), GitRepo::new());
+    let url = |repo: &GitRepo| format!("git+file://{}", repo.path().display());
+    let none = github("none", REV_C);
+    y.commit(&[("flake.nix", LEAF)], TIME);
+    inner.commit(
+        &[(
+            "flake.nix",
+            declare(&format!(r#"{{ url = "{none}"; }}"#)).as_bytes(),
+        )],
+        TIME,
+    );
+    let more = format!(r#"inputs.dep.inputs.inner.url = "{}";"#, url(&inner));
+    mine.commit(&[("flake.nix", user(&more).as_bytes())], TIME);
+    let top = with_input("mine", &mine, "");
+    let y_url = url(&y);
+    for (names, input) in [
+        // An override in the local flake below it.
+        (
+            format!(r#"inputs.inner.inputs.x.url = "{y_url}";"#),
+            "mine/dep/inner/x",
+        ),
+        // The target of a follows, for its own input and for that flake's.
+        (
+            format!(r#"inputs.z.url = "{y_url}"; inputs.a.follows = "z";"#),
+            "mine/dep/z",
+        ),
+        (
+            format!(r#"inputs.z.url = "{y_url}"; inputs.inner.inputs.x.follows = "z";"#),
+            "mine/dep/z",
+        ),
+    ] {
+        let dep = format!(r#"{{ inputs.inner.url = "{none}"; {names} outputs = _: {{ }}; }}"#);
+        let mut fake = serve(&[("flake.nix", dep.as_bytes())]);
+        fake.github("o", "none", REV_C, &[("flake.nix", LEAF)]);
+        let old = FlakeLocker::new(&top, None)
+            .override_input(input, &y_url)
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        let update = |inputs: &[&str]| {
+            FlakeLocker::new(&top, Some(old.lock()))
+                .update_inputs(inputs)
+                .resolve(|request| fake.send(request))
+        };
+        let refused = |err: BuildError| {
+            let err = err.to_string();
+            assert!(
+                err.contains(&format!("input '{input}'")) && err.contains("local path"),
+                "{names}: {err}"
+            );
+        };
+        refused(update(&[input]).unwrap_err());
+        // Resolving the local flake again too can select its own declaration,
+        // but never the path that `dep` names.
+        match update(&["mine/dep/inner", input]) {
+            Ok(new) => assert!(!new.lock().contains(&y_url["git+".len()..]), "{names}"),
+            Err(err) => refused(err),
+        }
+        // An update of the path that follows it reads nothing.
+        for follower in ["mine/dep/a", "mine/dep/inner/x"] {
+            if follower == input {
+                continue;
+            }
+            let kept = FlakeLocker::new(&top, Some(old.lock()))
+                .update_inputs([follower])
+                .resolve(|request| fake.send(request))
+                .unwrap();
+            let z = |lock: &str| locked_rev(lock, input);
+            assert_eq!(z(kept.lock()), z(old.lock()));
+        }
+    }
 }
 
 #[test]
