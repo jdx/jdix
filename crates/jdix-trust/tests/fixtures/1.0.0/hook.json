@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "grants": [
+    {
+      "granted": "2026-12-23T15:16:14Z",
+      "kind": "project",
+      "via": "jdix trust"
+    },
+    {
+      "attribute": "devShells.x86_64-linux.default",
+      "flake": ".",
+      "granted": "2026-12-23T15:16:30Z",
+      "kind": "hook",
+      "sha256": "56a79f3b115448072387c2480044bfa2cf8f90e4f5fddd8c943b4e051b81f80b",
+      "via": "jdix trust"
+    }
+  ],
+  "root": "/tmp/app"
+}

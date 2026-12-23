@@ -1,11 +1,52 @@
 //! A project's trust file and matching against its grants.
-use super::grant::{module_matches, normalize_flake, sha256_pin};
-use super::{Error, Grant, NixConfig, Result, Revoke};
+use super::grant::{check_attribute, module_matches, normalize_flake, sha256_pin};
+use super::{Error, Grant, NixConfig, Result, Revoke, json};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 /// The only format this version reads and writes.
 const FORMAT: u64 = 1;
+
+/// The entry kind of a yes to the whole project, and its only answer.
+const TRUST: &str = "trust";
+const TRUSTED: &str = "trusted";
+/// The entry kind of a yes to exact contents.
+const CONTENTS: &str = "contents";
+/// What jdix up to 1.3.0 writes as `via`, whatever it records. No yes may
+/// have it, or such a release could give a yes its partner back.
+pub(super) const OLD_VIA: &str = "jdix trust";
+
+/// The yes in a project file.
+pub(super) enum Yes<'a> {
+    Nothing,
+    /// To the whole project, by this `trust` entry.
+    Trusted(&'a Entry),
+    /// Only to exact contents; this is the entry recorded last.
+    ContentsOnly(&'a Entry),
+    /// A `trust` or `contents` entry that lost its partner, or a `trust` entry
+    /// that isn't understood: the yes was taken back, or can't be told from
+    /// that.
+    Broken,
+}
+
+/// What a yes to exact contents is for, in normalized form.
+#[derive(PartialEq)]
+pub(super) struct Contents {
+    flake: String,
+    attribute: String,
+    sha256: String,
+}
+
+impl Contents {
+    pub(super) fn new(flake: &str, attribute: &str, sha256: &str) -> Result<Self> {
+        check_attribute(attribute)?;
+        Ok(Self {
+            flake: normalize_flake(flake)?,
+            attribute: attribute.to_owned(),
+            sha256: sha256_pin(sha256)?,
+        })
+    }
+}
 
 /// One recorded grant with its `granted` time and `via`, or a grant of a kind
 /// this version does not know, kept as written.
@@ -28,13 +69,56 @@ impl Entry {
         }
     }
 
+    fn of_kind(kind: &str, fields: &[(&str, &str)]) -> Self {
+        let mut raw = Map::new();
+        raw.insert("kind".into(), kind.into());
+        for (key, value) in fields {
+            raw.insert((*key).into(), (*value).into());
+        }
+        Self {
+            kind: kind.to_owned(),
+            grant: None,
+            raw,
+        }
+    }
+
+    /// Whether the entry has exactly these fields beside `kind`, all text.
+    fn has_exactly(&self, fields: &[&str]) -> bool {
+        self.raw.len() == fields.len() + 1
+            && fields
+                .iter()
+                .all(|f| self.raw.get(*f).is_some_and(Value::is_string))
+    }
+
+    /// Whether this is a `trust` entry this version fully understands. It
+    /// counts only with its partner.
+    fn is_plain_yes(&self) -> bool {
+        self.kind == TRUST
+            && self.has_exactly(&["answer", "granted", "via"])
+            && self.raw.get("answer").and_then(Value::as_str) == Some(TRUSTED)
+    }
+
+    /// What a `contents` entry this version fully understands approves.
+    fn contents(&self) -> Option<Contents> {
+        if self.kind != CONTENTS
+            || !self.has_exactly(&["flake", "attribute", "sha256", "granted", "via"])
+        {
+            return None;
+        }
+        let text = |key: &str| self.raw.get(key).and_then(Value::as_str).unwrap_or("");
+        let found = Contents::new(text("flake"), text("attribute"), text("sha256")).ok()?;
+        // Not in normalized form: not written by this store.
+        (found.flake == text("flake") && found.sha256 == text("sha256")).then_some(found)
+    }
+
     /// The `kind` as written, known or not.
     pub fn kind(&self) -> &str {
         &self.kind
     }
 
     /// The grant, or `None` for a kind this version does not know. Unknown
-    /// kinds match nothing.
+    /// kinds match nothing. The kinds `trust` and `contents` are not grants
+    /// either: [super::TrustStore::answer] reads them.
     pub fn grant(&self) -> Option<&Grant> {
         self.grant.as_ref()
     }
@@ -61,6 +145,10 @@ impl Entry {
 /// [super::grants_digest]; add [ProjectGrants::project] to them. Every
 /// matcher except `project` returns nothing unless the project has an
 /// explicit `project` grant.
+///
+/// None of them knows whether the project is refused, since that is not in this
+/// file. Ask [super::TrustStore::answer] first: grants can stand beside a no
+/// when an older release recorded them after it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectGrants {
     root: PathBuf,
@@ -188,6 +276,165 @@ impl ProjectGrants {
         true
     }
 
+    /// The yes this file holds. Whether it counts also depends on the refusal
+    /// file.
+    pub(super) fn yes(&self) -> Yes<'_> {
+        let mut trusts = self.entries.iter().filter(|e| e.kind == TRUST);
+        if let Some(trust) = trusts.next() {
+            // More than one, or a field this version doesn't know, may mean
+            // less than a yes.
+            return if trusts.next().is_none() && self.extra.is_empty() && self.is_paired(trust) {
+                Yes::Trusted(trust)
+            } else {
+                Yes::Broken
+            };
+        }
+        if !self.contents_have_partner() {
+            return Yes::Broken;
+        }
+        if !self.extra.is_empty() {
+            return Yes::Nothing;
+        }
+        self.entries
+            .iter()
+            .rfind(|e| e.contents().is_some())
+            .map_or(Yes::Nothing, Yes::ContentsOnly)
+    }
+
+    /// Whether `trust` is a yes with its partner: a `project` entry with the
+    /// same `granted` and `via`. Releases before this entry kind can remove
+    /// only the partner, and what they add in its place has [OLD_VIA].
+    fn is_paired(&self, trust: &Entry) -> bool {
+        trust.is_plain_yes()
+            && trust.via() != Some(OLD_VIA)
+            && self.entries.iter().any(|e| {
+                e.grant == Some(Grant::Project)
+                    && e.granted() == trust.granted()
+                    && e.via() == trust.via()
+            })
+    }
+
+    /// The place of the first `project` entry that isn't from an older release.
+    fn new_project(&self) -> Option<usize> {
+        self.entries.iter().position(|e| {
+            e.grant == Some(Grant::Project)
+                && e.granted().is_some()
+                && e.via().is_some_and(|via| via != OLD_VIA)
+        })
+    }
+
+    /// Whether the `contents` entries, if any, have their partner: one such
+    /// `project` entry before all of them. They share it, so that a new
+    /// approval doesn't end the others. Every release adds entries at the end,
+    /// so a `project` grant given after the partner was taken back stands
+    /// behind them. They stay then, as the trace of what was taken back.
+    fn contents_have_partner(&self) -> bool {
+        let first = self.entries.iter().position(|e| e.kind == CONTENTS);
+        first.is_none_or(|first| self.new_project().is_some_and(|partner| partner < first))
+    }
+
+    /// Remove what a new yes would bring back to life: a yes that was taken
+    /// back, and grants that count for nothing because the `project` grant was
+    /// taken back. Entries of unknown kinds stay.
+    fn drop_taken_back(&mut self) {
+        if matches!(self.yes(), Yes::Broken) {
+            self.entries
+                .retain(|e| e.kind != TRUST && e.kind != CONTENTS);
+        }
+        if self.project().is_none() {
+            self.entries.retain(|e| e.grant.is_none());
+        }
+    }
+
+    /// Whether a `project` entry with these values would be the partner of a
+    /// `trust` entry.
+    pub(super) fn would_pair(&self, granted: &str, via: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.kind == TRUST && e.granted() == Some(granted) && e.via() == Some(via))
+    }
+
+    /// Whether the file has a field this version doesn't know, so that no yes
+    /// in it counts.
+    pub(super) fn has_unknown_fields(&self) -> bool {
+        !self.extra.is_empty()
+    }
+
+    /// Record a yes: a `trust` entry and its partner. Returns false when there
+    /// is one already.
+    pub(super) fn trust(&mut self, granted: &str, via: &str) -> bool {
+        if matches!(self.yes(), Yes::Trusted(_)) {
+            return false;
+        }
+        self.drop_taken_back();
+        self.entries.retain(|e| e.grant != Some(Grant::Project));
+        // First, since it is the partner of `contents` entries too.
+        self.entries
+            .insert(0, Entry::new(Grant::Project, granted.to_owned(), via));
+        self.entries.push(Entry::of_kind(
+            TRUST,
+            &[("answer", TRUSTED), ("granted", granted), ("via", via)],
+        ));
+        true
+    }
+
+    /// Whether these exact contents have a yes.
+    pub(super) fn has_contents(&self, wanted: &Contents) -> bool {
+        self.extra.is_empty()
+            && !matches!(self.yes(), Yes::Broken)
+            && self
+                .entries
+                .iter()
+                .any(|e| e.contents().as_ref() == Some(wanted))
+    }
+
+    /// Record a yes to exact contents, in place of an older one for the same
+    /// flake and attribute, and the `project` entry it needs unless there is
+    /// one. Returns false when nothing changed.
+    pub(super) fn trust_contents(&mut self, new: &Contents, granted: &str, via: &str) -> bool {
+        if self.has_contents(new) {
+            return false;
+        }
+        self.drop_taken_back();
+        self.entries.retain(|e| {
+            e.contents()
+                .is_none_or(|old| old.flake != new.flake || old.attribute != new.attribute)
+        });
+        if self.new_project().is_none() {
+            self.entries.retain(|e| e.grant != Some(Grant::Project));
+            self.entries
+                .push(Entry::new(Grant::Project, granted.to_owned(), via));
+        }
+        self.entries.push(Entry::of_kind(
+            CONTENTS,
+            &[
+                ("flake", &new.flake),
+                ("attribute", &new.attribute),
+                ("sha256", &new.sha256),
+                ("granted", granted),
+                ("via", via),
+            ],
+        ));
+        true
+    }
+
+    /// Forget a yes that was taken back, with the grants taken back along with
+    /// it. When one `trust` entry does not count, none does, so none may be
+    /// left to count alone, nor a `contents` entry beside it. A `trust` entry
+    /// this version doesn't understand stays, and then everything does.
+    /// Returns whether there was one to forget.
+    pub(super) fn clear_broken(&mut self) -> bool {
+        let unclear = |e: &Entry| e.kind == TRUST && !e.is_plain_yes();
+        if !matches!(self.yes(), Yes::Broken)
+            || !self.extra.is_empty()
+            || self.entries.iter().any(unclear)
+        {
+            return false;
+        }
+        self.drop_taken_back();
+        true
+    }
+
     /// Remove the known grants `revoke` matches. Returns how many.
     pub(super) fn remove(&mut self, revoke: &Revoke) -> usize {
         let before = self.entries.len();
@@ -200,7 +447,7 @@ impl ProjectGrants {
     /// errors.
     pub(super) fn parse(root: &Path, path: &Path, bytes: &[u8]) -> Result<Self> {
         let malformed = |reason: String| Error::malformed(path, reason);
-        let value: Value = serde_json::from_slice(bytes).map_err(|e| malformed(e.to_string()))?;
+        let value = json::parse(bytes).map_err(|e| malformed(e.to_string()))?;
         let Value::Object(mut top) = value else {
             return Err(malformed("not a JSON object".into()));
         };
