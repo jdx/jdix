@@ -35,6 +35,26 @@ pub fn rename_noreplace(
     )
 }
 
+/// [rename_noreplace] for taking back out what must not stay at `from`: the
+/// move stands even if the directory cannot be sealed at `to`.
+pub fn withdraw_noreplace(
+    from_dir: impl AsFd,
+    from: &Path,
+    to_dir: impl AsFd,
+    to: &Path,
+) -> io::Result<()> {
+    let (from_dir, to_dir) = (from_dir.as_fd(), to_dir.as_fd());
+    retrying_unsealed(
+        from_dir,
+        from,
+        || {
+            renameat_with(from_dir, from, to_dir, to, RenameFlags::NOREPLACE)
+                .map_err(io::Error::from)
+        },
+        || Ok(()),
+    )
+}
+
 /// [rename_noreplace] for two paths.
 pub fn rename_path_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     rename_noreplace(CWD, from, CWD, to)
