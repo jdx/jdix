@@ -2541,39 +2541,40 @@ fn native_build_no_build_substitutes_or_fails_closed() {
     );
 }
 
+/// A committed flake in the new directory `dir` that has only `tag`.
+fn tagged_flake(dir: &Path, tag: &str) {
+    fs::create_dir(dir).unwrap();
+    fs::write(
+        dir.join("flake.nix"),
+        format!(r#"{{ outputs = {{ self }}: {{ tag = "{tag}"; }}; }}"#),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "Test"],
+        &["add", "flake.nix"],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+}
+
 #[test]
-fn native_build_override_input_applies_in_memory_without_rewriting_lock() {
+fn native_override_input_applies_in_memory_without_rewriting_lock() {
     let fx = Fixture::new();
     let sys = system();
-
-    let init_dep = |dir: &Path, tag: &str| {
-        fs::create_dir(dir).unwrap();
-        fs::write(
-            dir.join("flake.nix"),
-            format!(r#"{{ outputs = {{ self }}: {{ tag = "{tag}"; }}; }}"#),
-        )
-        .unwrap();
-        for args in [
-            &["init", "-q"][..],
-            &["config", "user.email", "test@example.invalid"],
-            &["config", "user.name", "Test"],
-            &["add", "flake.nix"],
-            &["commit", "-q", "-m", "init"],
-        ] {
-            let status = std::process::Command::new("git")
-                .current_dir(dir)
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        }
-    };
 
     let dep_a = fx.base.join("dep-a");
     let dep_b = fx.base.join("dep-b");
     let app = fx.base.join("app-flake");
-    init_dep(&dep_a, "from-a");
-    init_dep(&dep_b, "from-b");
+    tagged_flake(&dep_a, "from-a");
+    tagged_flake(&dep_b, "from-b");
     fs::create_dir(&app).unwrap();
 
     fs::write(
@@ -2639,6 +2640,40 @@ fn native_build_override_input_applies_in_memory_without_rewriting_lock() {
             .unwrap()
             .ends_with("-pkg-from-b.drv"),
         "{ov_json}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("flake.lock")).unwrap(),
+        lock_before
+    );
+
+    // `eval` and `ls` use the same input, and leave the lock alone too.
+    let dep_b_url = format!("git+file://{}", dep_b.display());
+    let with_option = |args: &[&str]| {
+        fx.jdix()
+            .current_dir(&app)
+            .args(args)
+            .args(["--override-input", "dep", &dep_b_url])
+            .output()
+            .unwrap()
+    };
+    let name = format!(".#packages.{sys}.default.name");
+    let evaluated = with_option(&["eval", "--raw", &name]);
+    assert_success(&evaluated);
+    assert_eq!(stdout(&evaluated), "pkg-from-b");
+    let listed = with_option(&["ls", "--json"]);
+    assert_success(&listed);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(
+        listed["packages"][&sys]["default"]["name"], "pkg-from-b",
+        "{listed}"
+    );
+    // An expression has no inputs to replace.
+    let expression = with_option(&["eval", "--expr", "1"]);
+    assert!(!expression.status.success());
+    assert!(
+        stderr(&expression).contains("cannot be used with --expr or --file"),
+        "{}",
+        stderr(&expression)
     );
     assert_eq!(
         fs::read_to_string(app.join("flake.lock")).unwrap(),
@@ -2831,7 +2866,6 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
 /// kind Bash records, and `hook` as its `shellHook`.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
-    use jdix_flake::realise::{Prefix, Runtime};
     let system = support::system();
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap().replacen(
@@ -2859,8 +2893,15 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
     if let Some(hook) = hook {
         variables["shellHook"] = exported(hook);
     }
+    keep_capture(fx, &drv, variables);
+}
+
+/// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
+#[cfg(target_os = "linux")]
+fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
+    use jdix_flake::realise::{Prefix, Runtime};
     let mut prefix = Prefix::new(&fx.root).unwrap();
-    prefix.retain(&drv, &prefix.path()).unwrap();
+    prefix.retain(drv, &prefix.path()).unwrap();
     Runtime::open(&fx.root, &format!("devenv-v2:{drv}"))
         .unwrap()
         .publish(&serde_json::json!({
@@ -2872,6 +2913,81 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
             "prefix": prefix.id(),
         }))
         .unwrap();
+}
+
+/// A kept shell is found by its derivation, which the inputs decide, so an
+/// overridden input never gets the shell of another one.
+#[cfg(target_os = "linux")]
+#[test]
+fn dev_and_env_keep_the_shells_of_overridden_inputs_apart() {
+    let fx = Fixture::new();
+    let system = support::system();
+    let dep = |tag: &str| {
+        let dir = fx.base.join(tag);
+        tagged_flake(&dir, tag);
+        format!("git+file://{}", dir.canonicalize().unwrap().display())
+    };
+    let (own, first, second) = (dep("own"), dep("first"), dep("second"));
+    let app = fx.base.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs.dep.url = "{own}";
+  outputs = {{ self, dep }}: {{
+    devShells.{system}.default = derivation {{
+      name = "shell-" + dep.tag;
+      system = "{system}";
+      builder = "/never";
+    }};
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+    let jdix = |args: &[&str], reference: Option<&str>, command: &[&str]| {
+        let mut jdix = fx.jdix();
+        jdix.current_dir(&app).args(args);
+        if let Some(reference) = reference {
+            jdix.args(["--override-input", "dep", reference]);
+        }
+        jdix.args(command).output().unwrap()
+    };
+    assert_success(&jdix(&["lock"], None, &[]));
+    let lock = fs::read_to_string(app.join("flake.lock")).unwrap();
+
+    let commands: [(&[&str], &[&str]); 2] = [
+        (&["env", "--json"], &[]),
+        (&["dev"], &["--", "printenv", "TAG"]),
+    ];
+    let cases = [
+        (None, "own"),
+        (Some(first.as_str()), "first"),
+        (Some(second.as_str()), "second"),
+    ];
+    for (reference, tag) in cases {
+        // The shells kept so far belong to other inputs. This one cannot be
+        // built, so nothing else can stand in for it.
+        for (args, command) in commands {
+            let out = jdix(args, reference, command);
+            assert!(!out.status.success(), "{args:?} {tag}: {}", stdout(&out));
+            assert_eq!(stdout(&out), "", "{args:?} {tag}");
+        }
+        let name = format!(".#devShells.{system}.default.drvPath");
+        let drv = jdix(&["eval", "--raw", &name], reference, &[]);
+        assert_success(&drv);
+        let variables = serde_json::json!({ "TAG": { "type": "exported", "value": tag } });
+        keep_capture(&fx, &stdout(&drv), variables);
+    }
+    for (reference, tag) in cases {
+        for (args, command) in commands {
+            let out = jdix(args, reference, command);
+            assert_success(&out);
+            assert!(stdout(&out).contains(tag), "{args:?}: {}", stdout(&out));
+        }
+    }
+    assert_eq!(fs::read_to_string(app.join("flake.lock")).unwrap(), lock);
 }
 
 /// The code-bearing variables of [keep_dev_shell], in the order reported.
