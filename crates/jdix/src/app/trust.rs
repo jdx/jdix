@@ -705,17 +705,28 @@ fn list(store: &TrustStore, root: &Path, dir: &Path) -> Result<()> {
         println!("  (not trusted: these grants apply once 'project' is allowed)");
     }
     for entry in grants.entries() {
+        let mut note = "";
         let what = match (entry.grant(), dir.strip_prefix(root)) {
             (None, _) => format!("{} (unknown to jdix)", entry.kind()),
             (
-                Some(Grant::Hook {
-                    flake,
-                    attribute,
-                    sha256,
-                }),
+                Some(
+                    stored @ Grant::Hook {
+                        flake,
+                        attribute,
+                        sha256,
+                    },
+                ),
                 Ok(below),
             ) if dir != root && flake == "." => {
-                format!("hook:{}#{attribute}=sha256:{sha256}", below.display())
+                // The name that `--revoke` takes, if there is one.
+                let named = below
+                    .to_str()
+                    .and_then(|below| Grant::hook(below, attribute, sha256).ok());
+                if named.is_none() {
+                    note = "\n    (no grant can name this directory: '--revoke hook' with its path \
+                            removes this and the hooks of the project root)";
+                }
+                named.as_ref().unwrap_or(stored).to_string()
             }
             (Some(grant), _) => grant.to_string(),
         };
@@ -726,7 +737,7 @@ fn list(store: &TrustStore, root: &Path, dir: &Path) -> Result<()> {
         if let Some(via) = entry.via() {
             line += &format!(" via {via}");
         }
-        println!("{line}");
+        println!("{line}{note}");
     }
     Ok(())
 }

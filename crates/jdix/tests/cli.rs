@@ -3611,8 +3611,24 @@ fn hook_grants_work_for_a_directory_that_a_grant_cannot_name() {
     assert!(err.contains("it is not trusted"), "{err}");
     assert!(err.contains("cannot name a flake"), "{err}");
     assert!(!err.contains("--allow"), "{err}");
-    store.allow(&dir, grant, "test").unwrap();
+    store.allow(&dir, grant.clone(), "test").unwrap();
     assert_success(&env_hook());
+
+    // The list shows no name that `--revoke` would read as another flake's.
+    let trust = |args: &[&str]| {
+        let out = fx.jdix().arg("trust").args(args).arg(&dir).output();
+        let out = out.unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let shown = trust(&["--show"]);
+    assert!(!shown.contains("hook:a#b"), "{shown}");
+    assert_eq!(shown.matches(&grant.to_string()).count(), 2, "{shown}");
+    assert_eq!(shown.matches("'--revoke hook'").count(), 1, "{shown}");
+    // What the note says to run does remove it.
+    let revoked = trust(&["--revoke", "hook"]);
+    assert!(revoked.contains("revoked 2 grant(s)"), "{revoked}");
+    assert_eq!(env_hook().status.code(), Some(1));
 }
 
 /// Approving the caches of a flake replaces its older grant however the flake
