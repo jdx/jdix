@@ -216,7 +216,30 @@ impl BuildError {
         }
         matches!(self, Self::Sandbox(SandboxError::Command(_)))
     }
+
+    /// Whether a locked source was only absent: the cache lacks it and the
+    /// lock names no other origin, or no binary cache has its store path.
+    /// It may be available later. False for a source that was refused, also
+    /// with [BuildError::Unsupported], and for a failed download.
+    pub fn is_missing_source(&self) -> bool {
+        let Self::Unsupported(message) = self else {
+            return false;
+        };
+        // Only the lock's label comes before the reason. Every other message
+        // about a source goes on after the label.
+        MISSING_SOURCE.iter().any(|reason| {
+            (message.strip_suffix(reason))
+                .and_then(|start| start.strip_suffix(": "))
+                .and_then(|start| start.strip_prefix("source node "))
+                .is_some_and(|label| serde_json::from_str::<String>(label).is_ok())
+        })
+    }
 }
+
+/// How [BuildError::Unsupported] ends for [BuildError::is_missing_source].
+const MISSING_SOURCE: [&str; 2] = [NOT_CACHED, NOT_IN_BINARY_CACHE];
+const NOT_CACHED: &str = "verified source missing from cache";
+const NOT_IN_BINARY_CACHE: &str = "locked store path is not in the binary cache";
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {

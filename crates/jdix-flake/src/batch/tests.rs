@@ -449,6 +449,21 @@ fn without_workers_each_evaluation_runs_on_its_turn() {
 }
 
 #[test]
+fn only_an_absent_input_is_tried_again() {
+    use crate::realise::InputError;
+    use jdix_nix_build::BuildError;
+    let unavailable = |err: BuildError| InputError::from(err).unavailable;
+    let fetch = |kind: std::io::ErrorKind| BuildError::Fetch {
+        url: "https://example.com".into(),
+        source: kind.into(),
+    };
+    assert!(unavailable(fetch(std::io::ErrorKind::ConnectionRefused)));
+    assert!(!unavailable(fetch(std::io::ErrorKind::InvalidData)));
+    assert!(!unavailable(BuildError::Invalid("hash mismatch".into())));
+    assert!(!unavailable(BuildError::Unsupported("a symlink".into())));
+}
+
+#[test]
 fn an_input_that_is_missing_early_is_opened_on_its_turn() {
     use jdix_nix_build::SourceCache;
     let setup = Setup::new();

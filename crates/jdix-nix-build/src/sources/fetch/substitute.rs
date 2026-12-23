@@ -81,7 +81,8 @@ impl FetchedSources {
                 .open_source_nar(digest, limits.nar_bytes as u64, &mut fetch)?
                 .ok_or_else(|| {
                     BuildError::Unsupported(format!(
-                        "source node {label:?}: locked store path is not in the binary cache"
+                        "source node {label:?}: {}",
+                        crate::NOT_IN_BINARY_CACHE
                     ))
                 })?;
             let archive = limits.read_nar(nar, nar_hash).map_err(|err| match err {

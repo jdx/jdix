@@ -341,8 +341,9 @@ impl FetchedSources {
                     _ => {
                         let url = url.ok_or_else(|| {
                             BuildError::Unsupported(format!(
-                                "source node {:?}: verified source missing from cache",
-                                shared[0]
+                                "source node {:?}: {}",
+                                shared[0],
+                                crate::NOT_CACHED
                             ))
                         })?;
                         make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;

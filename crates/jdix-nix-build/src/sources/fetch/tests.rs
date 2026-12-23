@@ -300,6 +300,7 @@ fn fails_closed_before_or_during_transfer() {
         .err()
         .unwrap();
     assert!(matches!(err, BuildError::Unsupported(_)), "{err}");
+    assert!(!err.is_missing_source(), "{err}");
 
     // An endless response stops at the remaining budget.
     let err = FetchedSources::fetch(&lock, digest(&lock), |_| Ok(io::repeat(0)))

@@ -317,9 +317,7 @@ impl From<jdix_nix_build::BuildError> for InputError {
             | BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => {
                 source.kind() != io::ErrorKind::InvalidData
             }
-            // Includes a store path that no cache has.
-            BuildError::Unsupported(_) => true,
-            _ => false,
+            _ => err.is_missing_source(),
         };
         Self {
             error: err.into(),

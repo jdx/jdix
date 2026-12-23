@@ -197,12 +197,22 @@ fn a_path_the_binary_cache_lacks_fails() {
         &client(),
         |_| -> io::Result<io::Empty> { Err(io::ErrorKind::NotFound.into()) },
     );
-    let err = result.unwrap_err().to_string();
+    let err = result.unwrap_err();
+    assert!(err.is_missing_source(), "{err}");
+    let err = err.to_string();
     assert!(
         err.contains("locked store path is not in the binary cache"),
         "{err}"
     );
     assert!(cache.0.borrow().is_empty());
+    // Without a binary cache, too.
+    let result = FetchedSources::fetch_cached::<&[u8]>(&lock, digest(&lock), &cache, |_| {
+        panic!("a store path has no URL")
+    });
+    let err = result.err().unwrap();
+    assert!(err.is_missing_source(), "{err}");
+    let quoted = format!("source node \"a\": unpacking {err}");
+    assert!(!BuildError::Unsupported(quoted).is_missing_source());
 }
 
 #[test]
