@@ -546,6 +546,27 @@ fn untrust_works_where_nothing_can_be_recorded() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("may still stand"), "{}", stderr(&out));
     assert_eq!(store.answer(&fx.flake).unwrap(), Some(Answer::Trusted));
+
+    // Where a no stands already, there is no earlier yes to warn of.
+    let refusals = v1.join("refusals");
+    for (no, other, answer, still) in [
+        ("--ignore", "--untrust", Answer::Declined, "ignored"),
+        ("--untrust", "--ignore", Answer::Revoked, "not trusted"),
+    ] {
+        assert_success(&run(&[no]));
+        for dir in [&projects, &refusals, &v1] {
+            mode(dir, 0o500);
+        }
+        let out = run(&[other]);
+        for dir in [&v1, &refusals, &projects] {
+            mode(dir, 0o700);
+        }
+        assert_eq!(out.status.code(), Some(1));
+        let err = stderr(&out);
+        assert!(!err.contains("may still stand"), "{err}");
+        assert!(err.contains(&format!("still recorded as {still}")), "{err}");
+        assert_eq!(store.answer(&fx.flake).unwrap(), Some(answer));
+    }
 }
 
 /// Commands that run at the same time leave one of their answers, whole.

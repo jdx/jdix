@@ -10,7 +10,10 @@
 //! lock and look at the refusal last, so they can't miss a no that overtook
 //! the yes they read.
 use super::file::{Contents, OLD_VIA, Yes};
-use super::store::{MAX_FILE, REFUSALS, checked_root, file_name, read_project, rfc3339_utc, sys};
+use super::store::{
+    MAX_FILE, REFUSALS, checked_root, file_name, read_project, remove_refusal, replace_or_restore,
+    rfc3339_utc, sys,
+};
 use super::{Entry, Error, Grant, ProjectGrants, Result, TrustStore, json, project_id};
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -155,7 +158,8 @@ impl TrustStore {
     ///   written, as on a full disk, the project file is deleted all the same,
     ///   unless it already shows a yes that was taken back.
     ///
-    /// On an error, nothing is certain: **an earlier yes may still stand** after a
+    /// An error never leaves more trusted than before: a no that a yes would
+    /// have ended still stands. But **an earlier yes may still stand** after a
     /// no that failed. Report the error, and don't tell the user that the
     /// project is no longer trusted. Calling this again is safe.
     /// Whether the user said so is the caller's job. Record a yes only from an
@@ -221,7 +225,7 @@ impl TrustStore {
             // Finish the no first, if a crash kept it from deleting the yes.
             sys::remove(&locked.projects, name)?;
             step()?;
-            return sys::remove(&refusals, name);
+            return remove_refusal(&refusals, name, MAX_REFUSAL);
         }
         let Some(mut project) = read_project(locked, name, root)? else {
             self.settle(locked)?;
@@ -231,7 +235,49 @@ impl TrustStore {
             self.settle(locked)?;
             return Ok(false);
         }
-        sys::replace(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
+        replace_or_restore(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
+        Ok(true)
+    }
+
+    /// End [Answer::Revoked] with a single grant, with the lock held, and
+    /// without anything from before. The grant is on disk before the no goes.
+    /// Returns false, changing nothing, for a no that
+    /// [TrustStore::clear_revoked] doesn't clear either.
+    pub(super) fn allow_anew_in(
+        &self,
+        locked: &sys::Locked,
+        name: &str,
+        root: &Path,
+        grant: Grant,
+        via: &str,
+    ) -> Result<bool> {
+        let refusals = match locked.refusals(self, false)? {
+            Some(refusals) => sys::read_in(&refusals, name, MAX_REFUSAL)?.map(|no| (refusals, no)),
+            None => None,
+        };
+        let mut project = match &refusals {
+            Some((_, no)) => {
+                if parse_refusal(root, no).is_none_or(|no| no.answer != Answer::Revoked) {
+                    return Ok(false);
+                }
+                ProjectGrants::empty(root)
+            }
+            None => {
+                let Some(mut project) = read_project(locked, name, root)? else {
+                    return Ok(false);
+                };
+                if !project.clear_broken() {
+                    return Ok(false);
+                }
+                project
+            }
+        };
+        project.add(grant, rfc3339_utc(SystemTime::now()), via);
+        replace_or_restore(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
+        step()?;
+        if let Some((refusals, _)) = refusals {
+            remove_refusal(&refusals, name, MAX_REFUSAL)?;
+        }
         Ok(true)
     }
 
@@ -396,10 +442,10 @@ impl TrustStore {
             self.settle(locked)?;
             return Ok(false);
         }
-        sys::replace(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
+        replace_or_restore(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
         step()?;
         if let Some(refusals) = refusals {
-            sys::remove(&refusals, name)?;
+            remove_refusal(&refusals, name, MAX_REFUSAL)?;
         }
         Ok(true)
     }
@@ -416,12 +462,23 @@ impl TrustStore {
         let Some(answer_name) = answer.refusal_name() else {
             return Err(Error::invalid("a yes is not a refusal"));
         };
+        // Beside a no nothing in the project file counts, so it goes first:
+        // when that fails, the stricter of two noes must still stand.
+        let cleaned = match locked.refusals(self, false) {
+            Ok(Some(refusals)) if sys::exists(&refusals, name).unwrap_or(false) => {
+                Some(sys::remove(&locked.projects, name)?)
+            }
+            _ => None,
+        };
         let written = match self.write_refusal(locked, name, root, answer, answer_name, via) {
             Ok(written) => written,
             Err(e) => return Err(self.take_back_only(locked, name, root, e)),
         };
         step()?;
-        let removed = sys::remove(&locked.projects, name)?;
+        let removed = match cleaned {
+            Some(removed) => removed,
+            None => sys::remove(&locked.projects, name)?,
+        };
         Ok(written || removed)
     }
 
@@ -449,7 +506,12 @@ impl TrustStore {
             sys::sync(&refusals)?;
         } else {
             let bytes = refusal_bytes(root, answer_name, via)?;
-            sys::replace(&refusals, name, &bytes, MAX_REFUSAL)?;
+            if sys::exists(&refusals, name)? {
+                replace_or_restore(&refusals, name, &bytes, MAX_REFUSAL)?;
+            } else {
+                // A new one stays, whatever fails.
+                sys::replace(&refusals, name, &bytes, MAX_REFUSAL)?;
+            }
         }
         Ok(!recorded)
     }

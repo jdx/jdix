@@ -1704,3 +1704,194 @@ fn a_change_says_what_it_found() {
     assert_eq!((ignored.before(), ignored.had_grants()), (None, true));
     assert_eq!(fx.answer(), Some(Declined));
 }
+
+/// How much a project may do: no two noes are the same, and a yes is more than
+/// any grants.
+fn trusted_with(f: &Fixture) -> (u8, Vec<String>) {
+    let (answer, grants) = recorded(f);
+    match answer {
+        Some(Declined) => (0, vec![]),
+        Some(Revoked) => (1, vec![]),
+        None => (2, grants),
+        Some(ContentsOnly) => (3, grants),
+        Some(_) => (4, grants),
+    }
+}
+
+/// Whichever write, deletion or sync fails, alone or with those that follow, a
+/// change that reports an error leaves no more trusted than before.
+#[test]
+fn a_change_that_fails_leaves_nothing_looser() {
+    use std::{cell::Cell, rc::Rc};
+    let env = |name| Grant::env(name).unwrap();
+    let start = |f: &Fixture, n: usize| match n {
+        0 => {}
+        1 => drop(change(f, Change::Allow(env("A")))),
+        2 => {
+            change(f, Change::Allow(Grant::Project));
+            change(f, Change::Allow(env("A")));
+        }
+        3 => {
+            change(f, Change::Trust);
+            change(f, Change::Allow(env("A")));
+        }
+        4 => drop(f.trust_contents(A)),
+        5 | 6 => {
+            change(f, [Change::Untrust, Change::Ignore][n - 5].clone());
+            // What an older release adds beside it.
+            for grant in [Grant::Project, env("OLD")] {
+                f.store.allow(&f.root, grant, "jdix trust").unwrap();
+            }
+        }
+        _ => {
+            // An older release took the yes back, which leaves only a trace.
+            change(f, Change::Trust);
+            change(f, Change::Allow(env("A")));
+            let project = Revoke::Grant(Grant::Project);
+            f.store.revoke(&f.root, &project).unwrap();
+            assert_eq!(f.answer(), Some(Revoked));
+        }
+    };
+    type Run = Box<dyn Fn(&Fixture) -> Result<()>>;
+    let mut runs: Vec<(String, Run)> = Vec::new();
+    for new in [
+        Change::Trust,
+        Change::Allow(Grant::Project),
+        Change::Allow(env("B")),
+        Change::Revoke(Revoke::Grant(Grant::Project)),
+        Change::Revoke(Revoke::Grant(env("A"))),
+        Change::Untrust,
+        Change::Ignore,
+    ] {
+        let via = match new {
+            Change::Allow(_) => "jdix trust",
+            _ => VIA,
+        };
+        let run = move |f: &Fixture| f.store.change(&f.root, None, new.clone(), via).map(drop);
+        runs.push((format!("run {}", runs.len()), Box::new(run)));
+    }
+    for answer in [Trusted, Revoked, Declined] {
+        let run = move |f: &Fixture| f.store.set_answer(&f.root, answer, VIA).map(drop);
+        runs.push((format!("{answer:?}"), Box::new(run)));
+    }
+    runs.push((
+        "contents".into(),
+        Box::new(|f| {
+            let done = f.store.trust_contents(&f.root, ".", ATTR, A, VIA);
+            done.map(drop)
+        }),
+    ));
+    runs.push((
+        "clear".into(),
+        Box::new(|f| f.store.clear_revoked(&f.root).map(drop)),
+    ));
+
+    let mut failed = 0;
+    for (name, run) in &runs {
+        for n in 0..8 {
+            for after in ["none", "same", "all"] {
+                for step in 0.. {
+                    let f = fixture();
+                    // So that the store is there.
+                    f.store.allow(&f.root, env("X"), "test").unwrap();
+                    f.store.untrust(&f.root).unwrap();
+                    start(&f, n);
+                    let before = trusted_with(&f);
+                    let count = Rc::new(Cell::new(0));
+                    let seen = count.clone();
+                    let first = Rc::new(Cell::new(' '));
+                    let kept = first.clone();
+                    // The one at `step`, then none, those of its kind or all.
+                    let fails = move |kind: &str, _: &Path| {
+                        let at = seen.replace(seen.get() + 1);
+                        let kind = kind.chars().next().unwrap();
+                        if at == step {
+                            kept.set(kind);
+                        }
+                        at == step
+                            || at > step
+                                && (after == "all" || after == "same" && kind == kept.get())
+                    };
+                    let result = with_faults(fails, || run(&f));
+                    if count.get() <= step {
+                        result.unwrap();
+                        break;
+                    }
+                    let what = format!("{name} from {n}, step {step}, then {after}");
+                    // A sync fails with the new file in place already. When
+                    // nothing can be written after that, nothing can be put back.
+                    if result.is_err() && (first.get(), after) != ('s', "all") {
+                        failed += 1;
+                        let now = trusted_with(&f);
+                        let fewer = now.1.iter().all(|grant| before.1.contains(grant));
+                        assert!(now.0 <= before.0 && fewer, "{what}: {before:?}, {now:?}");
+                    }
+                }
+            }
+        }
+    }
+    // Fewer on Windows, which has no sync of a directory.
+    assert!(failed > 300, "{failed}");
+}
+
+#[test]
+fn an_invalid_grant_changes_nothing() {
+    let f = fixture();
+    let odd = || {
+        Change::Allow(Grant::Env {
+            name: "not valid".into(),
+        })
+    };
+    let run = || f.store.change(&f.root, None, odd(), "jdix trust");
+    assert!(run().is_err());
+    assert!(!f.store.dir().exists());
+    f.set(Revoked);
+    assert!(run().is_err());
+    assert_eq!(recorded(&f), (Some(Revoked), vec![]));
+}
+
+/// A crash between the grant and the end of the no leaves the no.
+#[test]
+fn a_crash_before_a_no_ends_leaves_it() {
+    let f = fixture();
+    f.set(Revoked);
+    let grant = Change::Allow(Grant::Project);
+    with_faults(
+        |kind, path| kind == "delete" && is_refusal(path),
+        || f.store.change(&f.root, None, grant.clone(), "jdix trust"),
+    )
+    .unwrap_err();
+    assert!(f.file().exists());
+    assert_eq!(f.answer(), Some(Revoked));
+    change(&f, grant);
+    assert_eq!(recorded(&f), (None, vec!["project".into()]));
+}
+
+#[test]
+fn a_grant_after_a_no_brings_nothing_back() {
+    let f = fixture();
+    f.set(Revoked);
+    // What an older release adds beside it.
+    f.store
+        .allow(&f.root, Grant::Project, "jdix trust")
+        .unwrap();
+    change(&f, Change::Allow(Grant::env("A").unwrap()));
+    assert_eq!(recorded(&f), (None, vec!["env:A".into()]));
+}
+
+/// A no that is in place but not surely on disk is reported, and stays.
+#[cfg(unix)]
+#[test]
+fn a_new_no_stays_when_its_sync_fails() {
+    let f = fixture();
+    f.set(Trusted);
+    // So that the directory of the refusals is there.
+    f.set(Revoked);
+    f.set(Trusted);
+    let failed = std::cell::Cell::new(false);
+    let fails = move |kind: &str, path: &Path| {
+        kind == "sync" && path.ends_with("refusals") && !failed.replace(true)
+    };
+    with_faults(fails, || f.store.set_answer(&f.root, Revoked, VIA)).unwrap_err();
+    assert_eq!(f.answer(), Some(Revoked));
+}

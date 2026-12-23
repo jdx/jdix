@@ -274,7 +274,7 @@ impl TrustStore {
             sys::sync(&locked.projects)?;
             return Ok(false);
         }
-        sys::replace(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
+        replace_or_restore(&locked.projects, name, &project.to_bytes()?, MAX_FILE)?;
         Ok(true)
     }
 
@@ -405,6 +405,34 @@ impl sys::Locked {
     pub(super) fn has_project(&self, name: &str) -> Result<bool> {
         sys::exists(&self.projects, name)
     }
+}
+
+/// Replace a record. If that fails when the new one is in place already, as
+/// when the directory can't be brought to disk, put back what was there: after
+/// an error nothing may count that didn't before.
+pub(super) fn replace_or_restore(dir: &sys::Dir, name: &str, bytes: &[u8], max: u64) -> Result<()> {
+    let old = sys::read_in(dir, name, max);
+    sys::replace(dir, name, bytes, max).inspect_err(|_| {
+        // Nothing more can be done if this fails, too.
+        let _ = match old {
+            Ok(old) if sys::read_in(dir, name, max).is_ok_and(|now| now == old) => Ok(()),
+            Ok(Some(old)) => sys::replace(dir, name, &old, max),
+            Ok(None) => sys::remove(dir, name).map(drop),
+            Err(_) => Ok(()),
+        };
+    })
+}
+
+/// Remove a refusal, as the last step of what ends it. If that fails, it
+/// stands.
+pub(super) fn remove_refusal(refusals: &sys::Dir, name: &str, max: u64) -> Result<bool> {
+    let old = sys::read_in(refusals, name, max).ok().flatten();
+    sys::remove(refusals, name).inspect_err(|_| {
+        if sys::exists(refusals, name).is_ok_and(|there| !there) {
+            // One that can't be read is a no as well.
+            let _ = sys::replace(refusals, name, &old.unwrap_or_else(|| b"{}".into()), max);
+        }
+    })
 }
 
 #[cfg(test)]

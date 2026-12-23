@@ -71,8 +71,9 @@
 //!   for nothing. A yes that finds none removes them, except entries of kinds
 //!   it doesn't know, instead of bringing them back. So does
 //!   [TrustStore::clear_revoked]. Only these two end a [Answer::Revoked], and
-//!   [Change::Allow], which clears it first. [Change::Trust] keeps such grants
-//!   if there is neither a no nor the trace of one. The one exception is `--untrust` of releases up to 1.3.0, which deletes the project
+//!   [Change::Allow], which starts anew with its one grant. [Change::Trust]
+//!   keeps such grants if there is neither a no nor the trace of one. The one
+//!   exception is `--untrust` of releases up to 1.3.0, which deletes the project
 //!   file with the trace of a yes that was taken back in it.
 //! - **What isn't understood is never a yes.** A refusal file that is damaged,
 //!   too large or in an unknown format, or has an unknown field or answer, is
@@ -84,9 +85,11 @@
 //!   this version ignores it. A limit needs a new field in the entry or at the
 //!   top level, or a new format.
 //! - **Two files, one order.** Both change under `v1/lock`. A no writes the
-//!   refusal and then deletes the project file. A yes writes the project file
-//!   and then deletes the refusal. Readers look at the refusal last. A crash or
-//!   a race between the two therefore never ends in a yes.
+//!   refusal and then deletes the project file, or the other way round where a
+//!   refusal stands already. A yes, or a grant that ends a revoked answer,
+//!   writes the project file and deletes the refusal last. Readers look at the
+//!   refusal last. A crash, a race or a failed write between the two therefore
+//!   never ends in a yes.
 //! - **Grants stay separate.** Beside a standing `project` entry,
 //!   [Answer::Trusted] leaves a `nix-config` grant alone. It never stands for
 //!   one: caches and keys are a question of their

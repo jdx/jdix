@@ -13,7 +13,7 @@ pub enum Change {
     Trust,
     /// Record a single grant. This is no yes to the project. After
     /// [Answer::Revoked] it ends that no and starts anew with only this grant.
-    /// It never ends [Answer::Declined].
+    /// It never ends [Answer::Declined]. After an error, a no still stands.
     Allow(Grant),
     /// Remove the grants this matches. To revoke the `project` grant of a
     /// project with a yes takes the whole answer back, as [Change::Untrust].
@@ -77,8 +77,12 @@ impl TrustStore {
     /// `around` is the root of a project whose [Answer::Declined] also stops
     /// [Change::Trust] and [Change::Allow] here, such as the Git repository
     /// around a source. `via` is as in [TrustStore::allow] for
-    /// [Change::Allow], and as in [TrustStore::set_answer] otherwise, also for
-    /// what an error means.
+    /// [Change::Allow], and as in [TrustStore::set_answer] otherwise.
+    ///
+    /// After an error the project is not trusted with more than before, and a
+    /// no that stood still does. The one exception is a disk that fails after a
+    /// file was replaced and then doesn't let it be put back. An earlier yes may
+    /// still stand after a no that failed, as with [TrustStore::set_answer].
     ///
     /// Both roots are canonical, as [super::canonical_root] gives them, and need
     /// not exist any more. All but [Change::Revoke] create the store as needed.
@@ -91,6 +95,11 @@ impl TrustStore {
     ) -> Result<Outcome> {
         let root = checked_root(root)?;
         let name = file_name(&project_id(&root)?);
+        // Before anything is written.
+        let change = match change {
+            Change::Allow(grant) => Change::Allow(grant.validate()?),
+            change => change,
+        };
         let create = !matches!(change, Change::Revoke(_));
         let Some(locked) = self.locked(create)? else {
             if create {
@@ -126,16 +135,16 @@ impl TrustStore {
         let yes = matches!(before, Some(Answer::Trusted | Answer::ContentsOnly));
         done.changed = match change {
             Change::Trust => self.trust_in(&locked, &name, &root, via)?,
-            Change::Allow(grant) => {
-                match before {
-                    Some(Answer::Declined) => return Ok(Outcome::Declined(root.into_owned())),
-                    Some(Answer::Revoked) if !self.clear_revoked_in(&locked, &name, &root)? => {
+            Change::Allow(grant) => match before {
+                Some(Answer::Declined) => return Ok(Outcome::Declined(root.into_owned())),
+                Some(Answer::Revoked) => {
+                    if !self.allow_anew_in(&locked, &name, &root, grant, via)? {
                         return Ok(Outcome::Unclear);
                     }
-                    _ => {}
+                    true
                 }
-                self.allow_in(&locked, &name, &root, grant, via)?
-            }
+                _ => self.allow_in(&locked, &name, &root, grant, via)?,
+            },
             Change::Revoke(Revoke::Grant(Grant::Project)) if yes => {
                 done.removed = 1;
                 self.record_no_in(&locked, &name, &root, Answer::Revoked, via)?

@@ -1014,8 +1014,14 @@ fn refuse(store: &TrustStore, root: &Path, answer: Answer) -> Result<()> {
             )));
         }
         Err(err) => {
+            let what = if declined { "ignored" } else { "not trusted" };
+            let now = match store.answer(root) {
+                Ok(Some(Answer::Declined)) => "it is still recorded as ignored",
+                Ok(Some(Answer::Revoked)) => "it is still recorded as not trusted",
+                _ => "an earlier yes may still stand",
+            };
             return Err(Error::msg(format!(
-                "could not record that {name} is not trusted, and an earlier yes may still stand: {err}"
+                "could not record that {name} is {what}, and {now}: {err}"
             )));
         }
     }
