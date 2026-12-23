@@ -108,7 +108,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_EXTRA_SUBSTITUTERS` | Comma-separated binary cache URLs appended after `substituters` |
 | `JDIX_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys (`name:base64`), replacing lower-precedence keys |
 | `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys appended after `trusted-public-keys` |
-| `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store |
+| `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store. It must be an absolute path: with any other, `jdix` starts no program of a project, since it could not tell whether you ignore it |
 | `JDIX_STRICT_TRUST` | Set to `1` or `true` to turn on [strict trust](/architecture/security#strict-trust). It can't turn off `strict-trust` in `config.toml` |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |

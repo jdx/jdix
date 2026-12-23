@@ -203,14 +203,12 @@ impl Code {
     }
 
     /// Whether the user said yes to exactly this. A no of the project or of the
-    /// repository around it beats that.
+    /// repository around it beats that, also one that came just now.
     fn trusted(&self, store: &TrustStore) -> Result<bool> {
-        if trust::ignored_or_not(store, &self.root)?.is_some() {
-            return Ok(false);
-        }
-        store
+        let trusted = store
             .contents_trusted(&self.root, &self.flake, &self.attribute, &self.sha256)
-            .map_err(trust::fail)
+            .map_err(trust::fail);
+        Ok(trust::ignored_or_not(store, &self.root)?.is_none() && trusted?)
     }
 
     /// Why this may not run, or None when it may.
@@ -218,14 +216,20 @@ impl Code {
         if self.trusted(store)? {
             return Ok(None);
         }
-        if let Some(Some(ignored)) = trust::ignored_or_not(store, &self.root)? {
+        let ignored = || Ok::<_, Error>(trust::ignored_or_not(store, &self.root)?.flatten());
+        if let Some(ignored) = ignored()? {
             return Ok(Some(ignored));
         }
         if ask == Ask::Person
             && super::asks_about_code()
             && self.ask(store, Change::AllowContents)?
         {
-            return Ok(None);
+            if self.trusted(store)? {
+                return Ok(None);
+            }
+            if let Some(ignored) = ignored()? {
+                return Ok(Some(ignored));
+            }
         }
         let foreign = match trust::foreign(&self.root, &self.flake) {
             Some(foreign) => format!(" {foreign}."),
