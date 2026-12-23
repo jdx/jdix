@@ -3616,13 +3616,39 @@ fn env_and_x_leave_out_variables_that_carry_code() {
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
 #[cfg(target_os = "linux")]
-const STEERING: [&str; 60] = [
+const STEERING: [&str; 112] = [
+    "AC_APPCIRCLE",
+    "AGOLA_REPOSITORY_URL",
     "ALL_PROXY",
+    "APPCENTER_BUILD_ID",
     "APPDATA",
+    "APPVEYOR",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "BUILD_NUMBER",
     "CARGO_REGISTRY_INDEX",
+    "CF_BUILD_ID",
     "CI",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CI_NAME",
+    "CI_XCODE_PROJECT",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "CONTINUOUS_INTEGRATION",
     "CURL_CA_BUNDLE",
     "CURL_HOME",
+    "DRONE",
+    "DSARI",
+    "EARTHLY_CI",
+    "FLOWCI_JOB_BUILD_NUM",
+    "GERRIT_PROJECT",
+    "GITEA_ACTIONS",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
     "GIT_ALLOW_PROTOCOL",
     "GIT_SSL_CAINFO",
     "GIT_SSL_CAPATH",
@@ -3639,13 +3665,23 @@ const STEERING: [&str; 60] = [
     "GOPROXY",
     "GOSUMDB",
     "GOVCS",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
     "HTTPS_PROXY",
     "HTTP_PROXY",
+    "HUDSON_URL",
     "JDIX_EXTRA_SUBSTITUTERS",
     "JDIX_TRUST_DIR",
+    "JENKINS_URL",
+    "JOB_URL",
+    "JX_CHART_REPOSITORY",
     "Jdix_Root",
+    "LAYERCI",
     "LOCALAPPDATA",
+    "MAGNUM",
     "MISE_TRUSTED_CONFIG_PATHS",
+    "NETLIFY",
+    "NEVERCODE",
     "NIX_BUILD_SHELL",
     "NIX_CACHE_HOME",
     "NIX_CONFIG",
@@ -3659,29 +3695,51 @@ const STEERING: [&str; 60] = [
     "NIX_STATE_HOME",
     "NIX_STORE_DIR",
     "NIX_USER_CONF_FILES",
+    "NODE",
     "NODENV_ROOT",
     "NODE_BUILD_MIRROR_URL",
     "NODE_DEFAULT_PACKAGES_FILE",
+    "NOW_BUILDER",
     "NO_PROXY",
     "NVM_DIR",
     "PROGRAMDATA",
+    "PROW_JOB_ID",
     "PYENV_ROOT",
+    "RENDER",
+    "RUN_ID",
     "RUSTUP_DIST_SERVER",
     "RUSTUP_UPDATE_ROOT",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
     "SSL_CERT_DIR",
     "SSL_CERT_FILE",
+    "STRIDER",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
     "USERPROFILE",
+    "VELA_BUILD_NUMBER",
+    "VERCEL",
+    "XCS",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_DIRS",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "__MISE_DIFF",
+    "bamboo_planKey",
     "https_proxy",
 ];
 
+/// A value with which every name counts: some do only with a value that names
+/// a CI service.
+#[cfg(target_os = "linux")]
+const STEERING_VALUE: &str = "/s/heroku/builds.sr.ht";
+
 /// Names that only look like one of [STEERING], or are ordinary settings.
 #[cfg(target_os = "linux")]
-const NOT_STEERING: [&str; 7] = [
+const NOT_STEERING: [&str; 9] = [
+    "BUILD_ID",
     "CI_PROJECT_DIR",
     "GOPATH",
     "GOPROXY_URL",
@@ -3689,6 +3747,7 @@ const NOT_STEERING: [&str; 7] = [
     "MISERY",
     "MY_JDIX_ROOT",
     "NIX_PATH",
+    "NODE_ENV",
 ];
 
 /// Without a grant, no format and no command gets a variable that steers the
@@ -3701,7 +3760,7 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
         "PATH": { "type": "exported", "value": "/s/bin" },
     });
     for name in STEERING.iter().chain(&NOT_STEERING) {
-        variables[*name] = serde_json::json!({ "type": "exported", "value": "/s/set" });
+        variables[*name] = serde_json::json!({ "type": "exported", "value": STEERING_VALUE });
     }
     keep_dev_shell_of(&fx, variables);
     let root = fx.flake.display();
@@ -3721,9 +3780,9 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     // The names set by a line of any format, or by `env` in the command.
     let set = |text: &str, name: &str| {
         [
-            format!("{name}=/s/set"),
-            format!("{name}='/s/set'"),
-            format!("set -gx {name} '/s/set'"),
+            format!("{name}={STEERING_VALUE}"),
+            format!("{name}='{STEERING_VALUE}'"),
+            format!("set -gx {name} '{STEERING_VALUE}'"),
             format!("\"{name}\":{{"),
         ]
         .iter()
@@ -3757,7 +3816,13 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     check(&[], &format!("jdix trust {root} && "));
     trust(&[]);
     check(&[], "");
-    for name in ["CI", "GOPROXY", "JDIX_TRUST_DIR", "https_proxy"] {
+    for name in [
+        "BUILDKITE",
+        "CI",
+        "GOPROXY",
+        "JDIX_TRUST_DIR",
+        "https_proxy",
+    ] {
         trust(&["--allow", &format!("env:{name}")]);
         // Proxies are read in both cases, so one grant covers both.
         let granted = match name {
@@ -3785,6 +3850,7 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
             "GOPRIVATE": { "type": "exported", "value": "" },
             "GONOPROXY": { "type": "var", "value": "none" },
             "GOFLAGS": { "type": "exported", "value": "-mod=vendor -trimpath" },
+            "NODE": { "type": "exported", "value": "/s/bin/node" },
         }),
     );
     let out = fx
@@ -3798,6 +3864,8 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
     let text = stdout(&out);
     assert!(text.contains("GOPRIVATE=mine\n"), "{text}");
     assert!(text.contains("GONOPROXY=mine\n"), "{text}");
+    // An ordinary value of a name that can mean CI is the shell's own.
+    assert!(text.contains("NODE=/s/bin/node\n"), "{text}");
     assert!(text.contains("GOFLAGS=-mod=vendor -trimpath\n"), "{text}");
     assert_eq!(stderr(&out).matches("left out").count(), 2);
     // An explicit `dev` applies the whole shell, as before.

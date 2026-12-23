@@ -1234,7 +1234,8 @@ eval \"${shellHook:-}\"
         names.extend(["JDIX_X", "MISE_X", "__MISE_X", "https_proxy"]);
         for name in &names {
             let mut shell = set(&[
-                (name, "exported", json!("x")),
+                // Some names count only with a value that says so.
+                (name, "exported", json!("heroku builds.sr.ht")),
                 ("GOROOT", "exported", json!("x")),
             ]);
             assert!(shell.code_bearing().is_empty(), "{name}");
