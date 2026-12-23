@@ -20,6 +20,7 @@ VERDICT = {
     "both-absent": "absent",
     "native-only": "**native only selects**",
     "setup-error": "**setup fails**",
+    "not-ready": "**not ready**",
 }
 
 
