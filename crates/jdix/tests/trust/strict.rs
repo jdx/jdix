@@ -1,9 +1,7 @@
 //! `strict-trust`, and projects of other accounts.
-use super::{done, store, trust};
+use super::{done, trust};
 use crate::support::{Fixture, HELLO, assert_success, stderr, stdout, system};
-use jdix_trust::{Answer, Grant};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
 fn strict(fx: &Fixture) {
@@ -26,13 +24,58 @@ fn refused(fx: &Fixture, args: &[&str], attribute: &str) {
     assert_eq!(err.lines().last().unwrap().trim(), command);
 }
 
+/// The shell command `line` on a terminal, run by `script`, which is script(1)
+/// with its environment: all it prints, after typing `answer` to `question`.
+/// None without a script(1) here.
+#[cfg(target_os = "linux")]
+pub(crate) fn on_terminal(
+    mut script: std::process::Command,
+    line: &str,
+    question: &str,
+    answer: Option<&str>,
+    meanwhile: impl Fn(),
+) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    if !std::path::Path::new("/usr/bin/script").exists() {
+        eprintln!("skipped: no script(1)");
+        return None;
+    }
+    let mut child = script
+        .args(["-q", "-e", "-c", line, "/dev/null"])
+        .env("TERM", "xterm")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut all = Vec::new();
+    let mut asked = false;
+    let mut part = [0; 4096];
+    while let Ok(n) = output.read(&mut part)
+        && n > 0
+    {
+        all.extend(&part[..n]);
+        if !asked && String::from_utf8_lossy(&all).contains(question) {
+            asked = true;
+            meanwhile();
+            input.write_all(answer.unwrap_or("n").as_bytes()).unwrap();
+        }
+    }
+    child.wait().unwrap();
+    let all = String::from_utf8_lossy(&all).into_owned();
+    assert_eq!(asked, answer.is_some(), "{line}: {all}");
+    Some(all)
+}
+
 #[cfg(target_os = "linux")]
 mod shells {
+    use super::super::store;
     use super::*;
+    use jdix_trust::{Answer, Grant};
     use serde_json::{Value, json};
-    use std::io::{Read, Write};
-    use std::path::Path;
-    use std::process::Stdio;
+    use std::os::unix::fs::PermissionsExt;
 
     fn exported(value: &str) -> Value {
         json!({ "type": "exported", "value": value })
@@ -260,45 +303,9 @@ mod shells {
         answer: Option<&str>,
         meanwhile: impl Fn(),
     ) -> Option<String> {
-        if !Path::new("/usr/bin/script").exists() {
-            eprintln!("skipped: no script(1)");
-            return None;
-        }
-        let jdix = env!("CARGO_BIN_EXE_jdix");
-        let mut child = fx
-            .command("script")
-            .args([
-                "-q",
-                "-e",
-                "-c",
-                &format!("'{jdix}' {args} {after}"),
-                "/dev/null",
-            ])
-            .env("TERM", "xterm")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        let mut output = child.stdout.take().unwrap();
-        let mut all = Vec::new();
-        let mut asked = false;
-        let mut part = [0; 4096];
-        while let Ok(n) = output.read(&mut part)
-            && n > 0
-        {
-            all.extend(&part[..n]);
-            let question = String::from_utf8_lossy(&all).contains("Trust exactly this?");
-            if question && !asked {
-                asked = true;
-                meanwhile();
-                input.write_all(answer.unwrap_or("n").as_bytes()).unwrap();
-            }
-        }
-        child.wait().unwrap();
-        let all = String::from_utf8_lossy(&all).into_owned();
-        assert_eq!(asked, answer.is_some(), "{args} {after}: {all}");
-        Some(all)
+        let line = format!("'{}' {args} {after}", env!("CARGO_BIN_EXE_jdix"));
+        let script = fx.command("script");
+        on_terminal(script, &line, "Trust exactly this?", answer, meanwhile)
     }
 
     #[test]
@@ -395,6 +402,12 @@ mod shells {
         let err = stderr(&run(&fx, WHOLE[0]));
         let named = format!("other accounts can write to {}", flake.display());
         assert!(err.contains(&named), "{err}");
+        // The user's own project is not named, not even in the home directory.
+        fs::set_permissions(&flake, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut jdix = fx.jdix();
+        let out = jdix.env("HOME", &fx.flake).args(WHOLE[0]).output();
+        let err = stderr(&out.unwrap());
+        assert!(err.contains("it is not trusted.\n"), "{err}");
         // An explicit yes counts, and then there is nothing to say.
         let hook = jdix_trust::sha256_hex(b"echo hook-ran");
         let pin = format!("hook:.#{}=sha256:{hook}", attribute());

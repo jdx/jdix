@@ -1,8 +1,10 @@
 //! The answer that `jdix trust` records, and who obeys it.
-mod strict;
+pub(crate) mod strict;
 
 use crate::support::{Fixture, assert_success, stderr, stdout};
-use jdix_trust::{Answer, Grant, TrustStore};
+#[cfg(target_os = "linux")]
+use jdix_trust::Grant;
+use jdix_trust::{Answer, TrustStore};
 use std::fs;
 use std::path::Path;
 

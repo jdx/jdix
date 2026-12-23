@@ -430,6 +430,21 @@ fn modules_are_fetched_only_with_a_grant_for_this_go_sum() {
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(1), "{err}");
         assert_eq!(err.contains("other accounts can write to"), named, "{err}");
+        #[cfg(target_os = "linux")]
+        let mut script = go.command("script");
+        #[cfg(target_os = "linux")]
+        script.env("JDIX_ROOT", go.fx.base.join("refused"));
+        #[cfg(target_os = "linux")]
+        if let Some(text) = crate::trust::strict::on_terminal(
+            script,
+            &format!("'{}' build .#one", env!("CARGO_BIN_EXE_jdix")),
+            "Allow them for this project?",
+            Some("n"),
+            || {},
+        ) {
+            let (before, _) = text.split_once("Allow them for this project?").unwrap();
+            assert_eq!(before.contains("other accounts can write to"), named);
+        }
     }
     assert_success(&go.jdix(&["trust"]));
 
