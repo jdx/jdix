@@ -7,6 +7,8 @@ repository.workspace = true
 description = "Package selection and native build environment types for jdix"
 
 [dependencies]
+# The URL parser of ureq, so that messages name the host that is asked.
+http = "1"
 serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]

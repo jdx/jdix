@@ -581,6 +581,28 @@ class ScoreboardFixesTest(unittest.TestCase):
         )
 
 
+class SelectTest(unittest.TestCase):
+    def draft(self, slug, ecosystem, kind, inputs=None):
+        categories = {"package": "packages", "app": "apps", "shell": "devShells"}
+        names = {c: [] for c in ("packages", "apps", "devShells", "legacy")}
+        names[categories[kind]] = ["default"]
+        ctx = types.SimpleNamespace(cohort={"p1": ["p1", slug, "rev", ecosystem]}, slug=lambda pid: slug)
+        with mock.patch.object(scoreboard, "shell_inputs", return_value=inputs):
+            rows = scoreboard.draft_project(ctx, "p1", names, "x86_64-linux")
+        return next(row[3] for row in rows if row[1] == kind)
+
+    def test_a_node_shell_runs_a_script(self):
+        self.assertEqual(self.draft("a/b", "node", "shell"), "node -e 0")
+        self.assertEqual(self.draft("a/b", "nix", "shell", ["nodejs"]), "node -e 0")
+
+    def test_projects_have_their_own_arguments(self):
+        self.assertEqual(self.draft("a/b", "node", "package"), "--version")
+        self.assertEqual(self.draft("snowfallorg/frost", "node", "package"), "--help")
+        self.assertEqual(self.draft("numtide/devshell", "nix", "package"), "mdbook --version")
+        # The table is by kind.
+        self.assertEqual(self.draft("snowfallorg/frost", "node", "shell"), "node -e 0")
+
+
 class DrvContextTest(unittest.TestCase):
     def test_failing_drv_context_extracts_v4_and_legacy_metadata(self):
         import json

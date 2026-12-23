@@ -19,11 +19,12 @@ use super::tar::{MAX_NAMES, TarKind, TarRules, decompress, invalid, walk_tar};
 use super::yaml::{TOO_MANY_FLOWS, Yaml};
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, set_mode,
-    source_input, stdenv_script,
+    source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::redact;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,7 +142,11 @@ fn parse(
         if path.is_empty() {
             return Ok(None);
         }
-        source_input(&path, inputs, input_outputs)
+        let path = match key {
+            "src" => source_directory(&path),
+            _ => &path,
+        };
+        source_input(path, inputs, input_outputs)
             .map(Some)
             .ok_or_else(|| format!("fetchYarnBerryDeps requires {key} among the inputs"))
     };
@@ -210,21 +215,28 @@ fn packages(
         let resolution = entry
             .get("resolution")
             .and_then(Yaml::text)
-            .ok_or_else(|| BadLock(format!("{descriptor}: no resolution")))?;
+            .ok_or_else(|| BadLock(format!("{}: no resolution", redact::named(descriptor))))?;
         // A scope begins with the same character.
         let (name, reference) = resolution
             .get(1..)
             .and_then(|rest| rest.find('@'))
             .map(|at| (&resolution[..at + 1], &resolution[at + 2..]))
             .filter(|(name, _)| is_package_name(name))
-            .ok_or_else(|| BadLock(format!("{descriptor}: resolution {resolution:?}")))?;
+            .ok_or_else(|| {
+                BadLock(format!(
+                    "{}: resolution {:?}",
+                    redact::named(descriptor),
+                    redact::named(resolution)
+                ))
+            })?;
         let version = match reference.split_once(':') {
             // Projects are not in the cache, and Yarn patches packages again.
             Some(("workspace" | "patch", _)) => continue,
             Some(("npm", version)) => version,
             _ => {
                 return Err(UnsupportedLock(format!(
-                    "has a dependency {resolution} from no registry"
+                    "has a dependency {} from no registry",
+                    redact::named(resolution)
                 )));
             }
         };
@@ -233,19 +245,25 @@ fn packages(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
         {
-            return Err(UnsupportedLock(format!("has a dependency {resolution}")));
+            return Err(UnsupportedLock(format!(
+                "has a dependency {}",
+                redact::named(resolution)
+            )));
         }
         let (digest, in_lock) = match entry.get("checksum").map(Yaml::text) {
             Some(checksum) => {
                 let digest = checksum
                     .and_then(|text| text.strip_prefix(CACHE_KEY)?.strip_prefix('/'))
-                    .ok_or_else(|| UnsupportedLock(format!("has a checksum of {resolution}")))?;
+                    .ok_or_else(|| {
+                        UnsupportedLock(format!("has a checksum of {}", redact::named(resolution)))
+                    })?;
                 (digest, true)
             }
             None => {
                 let digest = missing.get(resolution).ok_or_else(|| {
                     BadLock(format!(
-                        "{resolution}: no checksum, and none in {MISSING_HASHES}"
+                        "{}: no checksum, and none in {MISSING_HASHES}",
+                        redact::named(resolution)
                     ))
                 })?;
                 (digest.as_str(), false)
@@ -254,14 +272,20 @@ fn packages(
         let checksum = hex::decode(digest)
             .ok()
             .and_then(|digest| digest.try_into().ok())
-            .ok_or_else(|| BadLock(format!("{resolution}: checksum {digest:?}")))?;
+            .ok_or_else(|| {
+                BadLock(format!(
+                    "{}: checksum {digest:?}",
+                    redact::named(resolution)
+                ))
+            })?;
         let suffix = if in_lock { &digest[..10] } else { CACHE_KEY };
         let archive = format!("{}-{suffix}.zip", slug(name, reference, version));
         let file = name.rsplit('/').next().unwrap_or_default();
         let url = format!("{REGISTRY}{name}/-/{file}-{version}.tgz");
         if !normal_url(&url) {
             return Err(UnsupportedLock(format!(
-                "has an unsupported URL for {resolution}: {url:?}"
+                "has an unsupported URL for {}: {url:?}",
+                redact::named(resolution)
             )));
         }
         let package = Package {
@@ -274,7 +298,10 @@ fn packages(
             .insert(archive, package)
             .is_some_and(|other| other.checksum != checksum)
         {
-            return Err(BadLock(format!("{resolution}: conflicting checksums")));
+            return Err(BadLock(format!(
+                "{}: conflicting checksums",
+                redact::named(resolution)
+            )));
         }
     }
     Ok(packages)
@@ -372,16 +399,18 @@ pub(super) fn realize(
     let mut unpacked = 0;
     for package in packages.values() {
         let url = &package.url;
-        let mut body = upstream.get(url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(url)
+            .map_err(|source| BuildError::fetch(url, source))?;
         let mut file = fs::File::create(&tarball)?;
         let limit = MAX_TARBALL.min(MAX_DOWNLOADS - downloaded);
         let size = io::copy(&mut body.by_ref().take(limit + 1), &mut file)?;
         drop(file);
         if size > limit {
-            return Err(failed(format!("{url} exceeds the download size limit")));
+            return Err(failed(format!(
+                "{} exceeds the download size limit",
+                redact::url(url)
+            )));
         }
         downloaded += size;
         let path = cache.join(&package.archive);

@@ -12,11 +12,12 @@
 
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, decode, downloadable,
-    file_digest, set_mode, source_input, stdenv_script,
+    file_digest, set_mode, source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::redact;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha1::Sha1;
@@ -133,7 +134,7 @@ const MAX_LOCK: u64 = 16 << 20;
 /// Maximum number of opening brackets and braces in a lockfile, since an object or
 /// array takes much more memory than its text. The densest lockfile of a large
 /// project would have half of this in 16 MiB.
-const MAX_COLLECTIONS: usize = 1 << 18;
+pub(super) const MAX_COLLECTIONS: usize = 1 << 18;
 /// Maximum size of one package tarball.
 pub(super) const MAX_TARBALL: u64 = 256 << 20;
 /// Maximum aggregate size of all tarballs in one output.
@@ -321,7 +322,7 @@ fn parse(
     ) {
         return Err("fetchNpmDeps npmRegistryOverrides is unsupported".into());
     }
-    let src = source_input(&attrs.get("src")?, inputs, input_outputs)
+    let src = source_input(source_directory(&attrs.get("src")?), inputs, input_outputs)
         .ok_or("fetchNpmDeps requires src among the inputs")?;
     Ok(Recipe {
         urls: Vec::new(),
@@ -450,10 +451,9 @@ pub(super) fn realize(
         let size = match stored.get(&integrity) {
             Some(size) => *size,
             None => {
-                let mut body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-                    url: url.clone(),
-                    source,
-                })?;
+                let mut body = upstream
+                    .get(&url)
+                    .map_err(|source| BuildError::fetch(&url, source))?;
                 let path = shard(
                     &content.join(integrity.algo()),
                     &hex::encode(integrity.digest()),
@@ -464,11 +464,15 @@ pub(super) fn realize(
                 file.sync_all()?;
                 drop(file);
                 if size > limit {
-                    return Err(failed(format!("{url} exceeds the download size limit")));
+                    return Err(failed(format!(
+                        "{} exceeds the download size limit",
+                        redact::url(&url)
+                    )));
                 }
                 if !integrity.matches(&mut fs::File::open(&path)?)? {
                     return Err(failed(format!(
-                        "{url} integrity mismatch, expected {}",
+                        "{} integrity mismatch, expected {}",
+                        redact::url(&url),
                         integrity.sri()
                     )));
                 }
@@ -626,17 +630,22 @@ fn old_dependencies(
         match package.get("bundled") {
             None | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => continue,
-            Some(_) => return Err(BadLock(format!("{name}: bundled is not a boolean"))),
+            Some(_) => {
+                return Err(BadLock(format!(
+                    "{}: bundled is not a boolean",
+                    redact::named(name)
+                )));
+            }
         }
         let version = string(name, package, "version")?
-            .ok_or_else(|| BadLock(format!("{name}: no version")))?;
+            .ok_or_else(|| BadLock(format!("{}: no version", redact::named(name))))?;
         // The version of a dependency from outside a registry is its URL. An
         // alias has `npm:<name>@<version>`, and its URL in `resolved`.
         let url = match scheme(version) {
             Some(scheme) if scheme != "npm" => version,
             _ => string(name, package, "resolved")?
                 .filter(|resolved| scheme(resolved).is_some())
-                .ok_or_else(|| BadLock(format!("{name}: no resolved URL")))?,
+                .ok_or_else(|| BadLock(format!("{}: no resolved URL", redact::named(name))))?,
         };
         add(name, url, package, found)?;
         old_dependencies(object(package, "dependencies")?, found)?;
@@ -659,28 +668,39 @@ fn add(
             "git" | "git+ssh" | "git+https" | "git+http" | "ssh" | "github" | "gitlab"
             | "bitbucket",
         ) => {
-            return Err(UnsupportedLock(format!("has a Git dependency {name}")));
+            return Err(UnsupportedLock(format!(
+                "has a Git dependency {}",
+                redact::named(name)
+            )));
         }
         _ => {
             return Err(UnsupportedLock(format!(
-                "has a dependency {name} without an HTTPS URL"
+                "has a dependency {} without an HTTPS URL",
+                redact::named(name)
             )));
         }
     }
     if !normal_url(url) {
         return Err(UnsupportedLock(format!(
-            "has an unsupported URL for {name}: {url:?}"
+            "has an unsupported URL for {}: {:?}",
+            redact::named(name),
+            redact::url(url)
         )));
     }
     let mut integrity = string(name, package, "integrity")?
-        .ok_or_else(|| BadLock(format!("{name}: no integrity")))
+        .ok_or_else(|| BadLock(format!("{}: no integrity", redact::named(name))))
         .and_then(|text| {
-            Integrity::parse(text).map_err(|reason| BadLock(format!("{name}: {reason}")))
+            Integrity::parse(text)
+                .map_err(|reason| BadLock(format!("{}: {reason}", redact::named(name))))
         })?;
     if let Some(known) = found.remove(url) {
-        integrity = known
-            .stronger(integrity)
-            .map_err(|reason| BadLock(format!("{name}: {reason} for {url}")))?;
+        integrity = known.stronger(integrity).map_err(|reason| {
+            BadLock(format!(
+                "{}: {reason} for {}",
+                redact::named(name),
+                redact::url(url)
+            ))
+        })?;
     }
     found.insert(url.to_owned(), integrity);
     Ok(())

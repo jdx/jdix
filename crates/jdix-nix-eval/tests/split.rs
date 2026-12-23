@@ -461,6 +461,7 @@ fn searches_follow_nix_2_36_backtracking() {
         ),
         (r#"split "((a)|b)+" "abab""#, r#"["",["b","a"],""]"#),
         (r#"split "x{2}" "xxxxx""#, r#"["",[],"",[],"x"]"#),
+        (r#"split "(ab|c){2}" "xabcy""#, r#"["x",["c"],"y"]"#),
         (r#"split "a{1,2}" "aaaaa""#, r#"["",[],"",[],"",[],""]"#),
         (r#"split "(a|b)" "ab""#, r#"["",["a"],"",["b"],""]"#),
         (r#"split "(x)(y)" "axyb""#, r#"["a",["x","y"],"b"]"#),

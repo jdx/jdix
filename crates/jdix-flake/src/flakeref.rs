@@ -1,7 +1,18 @@
 //! Flake references and installables, as typed on the command line.
 use crate::{Error, Result};
+use jdix_core::redact;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// A reference for a message, without what may be a secret in its URL. An `@`
+/// alone does not make a URL of a word like `nixpkgs@24.05`.
+pub(crate) fn shown(reference: &str) -> String {
+    if reference.contains(':') {
+        redact::url(reference)
+    } else {
+        redact::query(reference)
+    }
+}
 
 /// Where a flake comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +86,8 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
         let repo = parts.next().unwrap_or_default();
         if owner.is_empty() || repo.is_empty() {
             return Err(Error::msg(format!(
-                "'{text}' is not a valid flake reference"
+                "'{}' is not a valid flake reference",
+                shown(text)
             )));
         }
         return Ok(FlakeRef::GitHub {
@@ -139,7 +151,8 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(Error::msg(format!(
-            "'{text}' is not a valid flake reference"
+            "'{}' is not a valid flake reference",
+            shown(text)
         )));
     }
     Ok(FlakeRef::Indirect {
@@ -185,9 +198,10 @@ impl FlakeRef {
                 "flake registry lookups yet: '{id}'"
             ))),
             FlakeRef::Remote(url) => Ok(Some(url.clone())),
-            FlakeRef::Other(text) => {
-                Err(Error::Unsupported(format!("the flake reference '{text}'")))
-            }
+            FlakeRef::Other(text) => Err(Error::Unsupported(format!(
+                "the flake reference '{}'",
+                shown(text)
+            ))),
         }
     }
 

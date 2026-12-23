@@ -14,12 +14,13 @@
 use super::npm_deps::{Attributes, Integrity, normal_url, read_file, read_lock, write_file};
 use super::tar::invalid;
 use super::{
-    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
-    stdenv_script,
+    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_directory,
+    source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::redact;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -174,7 +175,11 @@ pub(super) fn parse(
         if path.is_empty() {
             return Ok(None);
         }
-        source_input(&path, inputs, input_outputs)
+        let path = match key {
+            "src" => source_directory(&path),
+            _ => &path,
+        };
+        source_input(path, inputs, input_outputs)
             .map(Some)
             .ok_or_else(|| format!("{hook} requires {key} among the inputs"))
     };
@@ -487,7 +492,7 @@ fn archive(name: &str, version: &str, dist: &Dist) -> Result<Archive, LockError>
     {
         return Err(UnsupportedLock(format!(
             "has an unsupported URL of {name}: {:?}",
-            dist.url
+            redact::url(&dist.url)
         )));
     }
     let integrity = match dist.shasum.as_deref() {
@@ -665,7 +670,7 @@ impl Archives {
         self.download(archive, path, upstream)
             .map_err(|err| match err {
                 BuildError::Io(err) if malformed(&err) => {
-                    context.failed(format!("{}: {err}", archive.url))
+                    context.failed(format!("{}: {err}", redact::url(&archive.url)))
                 }
                 err => err,
             })
@@ -689,10 +694,9 @@ impl Archives {
         upstream: &mut super::Upstream<'_>,
     ) -> Result<(), BuildError> {
         let url = &archive.url;
-        let mut body = upstream.get(url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(url)
+            .map_err(|source| BuildError::fetch(url, source))?;
         let mut file = fs::File::create(&self.scratch)?;
         let limit = MAX_ARCHIVE.min(self.downloads);
         let size = io::copy(&mut body.by_ref().take(limit + 1), &mut file)?;

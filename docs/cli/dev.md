@@ -13,6 +13,7 @@ Enter a flake's development shell
 ## Flags
 - **`--bash`** — Start Bash with stdenv's functions instead of $SHELL
 - **`--no-hook`** — Do not run the dev shell's shellHook
+- **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`--deny-net`** — Block all network access
 - **`--deny-write`** — Block writes except temporary and device paths
 - **`--deny-all`** — Block reads, writes, network and inherited environment

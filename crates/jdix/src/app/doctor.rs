@@ -89,7 +89,11 @@ pub fn collect(ctx: &Context) -> DoctorReport {
         Err(err) => push(Status::Fail, "source cache", err.to_string()),
     }
 
-    let caches = ctx.config.substituters.join(" ");
+    let caches = ctx.config.substituters.iter();
+    let caches: Vec<_> = caches
+        .map(|url| jdix_flake::http::redact_url(url))
+        .collect();
+    let caches = caches.join(" ");
     if ctx.config.substituters.is_empty() {
         push(
             Status::Warn,

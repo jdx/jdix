@@ -2,6 +2,7 @@
 //! pure evaluation mode. Nothing is fetched unless the caller supplies a
 //! [LockedFetcher], and then only when evaluation forces the call.
 
+use jdix_core::redact;
 use std::fmt;
 
 /// A request that pure Nix would fetch. Each one names an immutable source:
@@ -14,7 +15,7 @@ use std::fmt;
 /// for, and never forward it on a redirect: an untrusted expression can
 /// make any request to that host with it. The evaluator checks the returned
 /// NAR against any hash the expression gave before it reads a single file.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum LockedFetch {
     /// `builtins.fetchTree { type = "github"; owner; repo; rev; }`, fetched
@@ -96,15 +97,17 @@ impl LockedFetch {
     }
 }
 
+/// For messages: what may be a secret in the URL is left out. Two different
+/// requests can have the same text.
 impl fmt::Display for LockedFetch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GitHub {
                 owner, repo, rev, ..
             } => write!(f, "github:{owner}/{repo}/{rev}"),
-            Self::Tarball { url, .. } => f.write_str(url),
-            Self::File { url, .. } => write!(f, "file+{url}"),
-            Self::Url { url, .. } => write!(f, "url+{url}"),
+            Self::Tarball { url, .. } => f.write_str(&redact::url(url)),
+            Self::File { url, .. } => write!(f, "file+{}", redact::url(url)),
+            Self::Url { url, .. } => write!(f, "url+{}", redact::url(url)),
             Self::Git {
                 url,
                 rev,
@@ -112,9 +115,26 @@ impl fmt::Display for LockedFetch {
                 ..
             } => {
                 let submodules = if *submodules { "&submodules=1" } else { "" };
-                write!(f, "git+{url}?rev={rev}{submodules}")
+                write!(f, "git+{}?rev={rev}{submodules}", redact::url(url))
             }
         }
+    }
+}
+
+impl fmt::Debug for LockedFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::GitHub { .. } => "GitHub",
+            Self::Tarball { .. } => "Tarball",
+            Self::File { .. } => "File",
+            Self::Url { .. } => "Url",
+            Self::Git { .. } => "Git",
+        };
+        f.debug_struct(name)
+            .field("request", &self.to_string())
+            .field("nar_hash", &self.nar_hash())
+            .field("flat_hash", &self.flat_hash())
+            .finish()
     }
 }
 

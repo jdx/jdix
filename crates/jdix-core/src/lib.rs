@@ -4,6 +4,7 @@ mod env_code;
 mod file_lock;
 mod policy;
 pub mod progress;
+pub mod redact;
 #[cfg(unix)]
 pub mod sealed;
 

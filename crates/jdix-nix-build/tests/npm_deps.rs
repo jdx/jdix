@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchNpmDeps` realized natively from synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
@@ -362,6 +365,77 @@ fn realizes_an_npm_cache_from_a_source_lockfile() {
         // Both URLs of the same tarball have an entry, but one was downloaded.
         assert_eq!(requested.len(), 2, "{requested:?}");
     }
+}
+
+/// `src = "${self}/"`, as `snowfall-lib`'s `get-file "/"` writes it with two
+/// slashes. `unpackPhase` copies the directory all the same.
+#[test]
+fn accepts_slashes_after_the_src_directory() {
+    let files = expected();
+    let src = format!("{STORE}{SRC}");
+    for slashes in ["/", "//"] {
+        let mut drv = deps(&files, &src, json!({}));
+        drv["env"]["src"] = json!(format!("{src}{slashes}"));
+        for drv in [drv.clone(), structured(drv)] {
+            let dirs = Dirs::new();
+            let inputs = dirs.source(&[("package-lock.json", &lock())]);
+            let out = dirs.realize(&drv, &inputs, get).unwrap().object;
+            assert_eq!(out.store_path, output(&files));
+        }
+    }
+    // Nothing below the directory, beside it or above it.
+    for path in ["/.", "/..", "/../", "/web", "/web/", "//web", "x/"] {
+        let mut drv = deps(&files, &src, json!({}));
+        drv["env"]["src"] = json!(format!("{src}{path}"));
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("package-lock.json", &lock()), ("web/x", b"")]);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(
+            matches!(error, BuildError::Unsupported(_)),
+            "{path}: {error}"
+        );
+    }
+}
+
+/// A file with a slash after its name does not exist, and a link could lead
+/// out of the store object.
+#[test]
+fn a_src_with_a_slash_must_be_a_directory() {
+    let files = expected();
+    let mut drv = deps(&files, &format!("{STORE}{SRC}"), json!({}));
+    drv["env"]["src"] = json!(format!("{STORE}{SRC}/"));
+    let dirs = Dirs::new();
+    let mut inputs = dirs.source(&[]);
+    let object = &mut inputs.objects[0];
+    fs::remove_dir(&object.path).unwrap();
+    let elsewhere = dirs.store.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("package-lock.json"), lock()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &object.path).unwrap();
+    let target = elsewhere.to_str().unwrap();
+    object.nar_hash = nar_hash(&["(", "type", "symlink", "target", target, ")"]);
+    dirs.realize(&drv, &inputs, no_download).unwrap_err();
+
+    let object = &mut inputs.objects[0];
+    fs::remove_file(&object.path).unwrap();
+    fs::write(&object.path, "{}").unwrap();
+    object.nar_hash = nar_hash(&["(", "type", "regular", "contents", "{}", ")"]);
+    let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+    assert!(
+        error.to_string().contains("requires a directory src"),
+        "{error}"
+    );
+}
+
+/// The NAR hash of a single node given as its strings.
+fn nar_hash(parts: &[&str]) -> String {
+    let mut nar = Vec::new();
+    for part in ["nix-archive-1"].iter().chain(parts) {
+        nar.extend((part.len() as u64).to_le_bytes());
+        nar.extend(part.as_bytes());
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+    format!("sha256:{}", nix32(&Sha256::digest(&nar)))
 }
 
 #[test]
@@ -885,4 +959,24 @@ fn does_not_read_a_src_staged_for_another_derivation() {
             .contains(&format!("missing npm-deps src {source}")),
         "{error}"
     );
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_package() {
+    let files = expected();
+    let drv = deps(&files, &format!("{STORE}{SRC}"), json!({}));
+    let lock = String::from_utf8(lock()).unwrap();
+    for url in secrets::urls("npm.example.invalid/left.tgz") {
+        let resolved = lock.replace(LEFT_URL, &url);
+        let git = lock.replace(LEFT_URL, &url.replace("https", "git+https"));
+        // The name of a package that npm installs from a URL.
+        let name = lock.replace("node_modules/left", &format!("node_modules/{url}"));
+        let name = name.replace(&sha512(LEFT), "sha512-?");
+        for lock in [resolved, git, name] {
+            let dirs = Dirs::new();
+            let inputs = dirs.source(&[("package-lock.json", lock.as_bytes())]);
+            let error = dirs.realize(&drv, &inputs, secrets::refuse).unwrap_err();
+            secrets::check(&error, &url);
+        }
+    }
 }

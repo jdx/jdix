@@ -1,6 +1,6 @@
 //! Substitute one source tree, identified by its NAR hash.
 use crate::identity::{self, append_nix32};
-use crate::metadata::{MAX_FILE_SIZE, path_hash};
+use crate::metadata::{path_hash, transfer_limit};
 use crate::{CacheSource, Client, Compression, Error, MAX_INFO, open_narinfo};
 use std::io::{self, Read};
 
@@ -66,7 +66,9 @@ impl Client {
             source,
         };
         // FileSize is unsigned, so bound the transfer without it.
-        let transfer = fetch(&object.url).map_err(failed)?.take(MAX_FILE_SIZE);
+        let transfer = fetch(&object.url)
+            .map_err(failed)?
+            .take(transfer_limit(object.nar_size));
         let nar: Box<dyn Read + 'a> = match object.compression {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Compression::Zstd => {

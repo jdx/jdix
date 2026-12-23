@@ -379,10 +379,7 @@ fn failure(label: &str, err: io::Error) -> Failure {
 fn remote_failure(label: &str, url: &str, err: io::Error) -> Failure {
     if pkt::is_server_error(&err) {
         let error = BuildError::Invalid(format!("source node {label:?}: {err}"));
-        let refused = BuildError::Fetch {
-            url: super::lock::reference::redact_url(url),
-            source: err,
-        };
+        let refused = BuildError::fetch(url, err);
         Failure::refused(error, refused.to_string())
     } else {
         failure(label, err)
@@ -581,11 +578,17 @@ fn serialize_tree_with_submodules<R: Read>(
             let sub_url = submodules::resolve_url(req.repo_url, raw_url).map_err(fail)?;
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
-            let (sub_objects, sub_tree) =
-                fetch_rev_tree(send, &sub_url, &sub_rev, false, ctx.budget, &|err| {
-                    let url = super::lock::reference::redact_url(&sub_url);
+            let (sub_objects, sub_tree) = fetch_rev_tree(
+                send,
+                &sub_url,
+                &sub_rev,
+                RevObject::Tag,
+                ctx.budget,
+                &|err| {
+                    let url = jdix_core::redact::url(&sub_url);
                     fail(pkt::in_submodule(err, &url))
-                })?;
+                },
+            )?;
             Ok(tree::SubmoduleCheckout::Tree {
                 objects: sub_objects,
                 tree: sub_tree,
@@ -619,12 +622,14 @@ impl From<bool> for Checkout {
 /// it against `nar_hash`. When `fetch_submodules` is true, each `160000`
 /// gitlink is resolved recursively through `.gitmodules` and checked out at its
 /// pinned commit SHA; missing mappings or non-HTTPS submodule URLs fail closed.
+/// Without a `nar_hash`, `rev` must be the ID of a commit itself, which pins the
+/// tree, and not of a tag for one.
 pub(crate) fn fetch_fixed<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
     checkout: impl Into<Checkout>,
-    nar_hash: &str,
+    nar_hash: Option<&str>,
     limits: TarballLimits,
     drv: &str,
 ) -> Result<PinnedArchive, BuildError> {
@@ -634,9 +639,16 @@ pub(crate) fn fetch_fixed<R: Read>(
     } = checkout.into();
     let fail = |err| Failure::from(fixed_failure(drv, err));
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
+    if nar_hash.is_none() && tree::hex_id(rev.as_bytes()).is_none() {
+        return Err(fail(invalid("git revision without a hash is not a commit ID")).into());
+    }
     let mut budget = FetchBudget::new(limits, fetch_submodules);
     budget.pack.objects = budget.pack.objects.saturating_add(8);
-    let (objects, root_tree) = fetch_rev_tree(send, url, rev, true, &mut budget, &fail)?;
+    let allowed = match nar_hash {
+        Some(_) => RevObject::Tree,
+        None => RevObject::Commit,
+    };
+    let (objects, root_tree) = fetch_rev_tree(send, url, rev, allowed, &mut budget, &fail)?;
 
     let (nar, _) = if !fetch_submodules {
         let tree_limits = tree::Limits {
@@ -663,17 +675,34 @@ pub(crate) fn fetch_fixed<R: Read>(
         serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?
     };
     drop(objects);
+    let computed;
+    let nar_hash = match nar_hash {
+        Some(hash) => hash,
+        None => {
+            computed = jdix_store::source::nar_hash(&nar);
+            &computed
+        }
+    };
     Ok(limits.verify_nar(nar, nar_hash).map_err(fail)?)
 }
 
-/// Fetch `rev` and return its objects and root tree. With `bare_tree`, `rev`
-/// may name a tree itself. A tag object that leads to a tree is refused either
-/// way, as `nix-prefetch-git` does.
+/// What the ID of a revision may name.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RevObject {
+    Commit,
+    /// Also a tag that leads to a commit.
+    Tag,
+    /// Also a tree itself.
+    Tree,
+}
+
+/// Fetch `rev` and return its objects and root tree. A tag object that leads to
+/// a tree is refused in any case, as `nix-prefetch-git` does.
 fn fetch_rev_tree<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
-    bare_tree: bool,
+    allowed: RevObject,
     budget: &mut FetchBudget,
     fail: &impl Fn(io::Error) -> Failure,
 ) -> Result<(Objects, Oid), Failure> {
@@ -759,10 +788,10 @@ fn fetch_rev_tree<R: Read>(
                 let commit = tree::commit(data).map_err(fail)?;
                 return Ok((objects, commit.tree));
             }
-            Some((Kind::Tag, data)) => {
+            Some((Kind::Tag, data)) if allowed >= RevObject::Tag => {
                 current = tree::peel_tag(data).map_err(fail)?;
             }
-            Some((Kind::Tree, _)) if bare_tree && !peeled && current == want => {
+            Some((Kind::Tree, _)) if allowed == RevObject::Tree && !peeled && current == want => {
                 return Ok((objects, want));
             }
             Some(_) => return Err(fail(invalid("git rev is not a commit"))),
@@ -1034,10 +1063,7 @@ fn transfer_raw<R: Read>(
     let mut bytes = Vec::new();
     send(request)
         .and_then(|r| r.take(max as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|source| BuildError::Fetch {
-            url: super::lock::reference::redact_url(request.url),
-            source,
-        })?;
+        .map_err(|source| BuildError::fetch(request.url, source))?;
     if bytes.len() > max {
         return Ok(Err(too_large("git response exceeds the remaining budget")));
     }

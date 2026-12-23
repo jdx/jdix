@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchPnpmDeps` realized natively from synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
@@ -25,6 +28,9 @@ const DEFAULT_BUILDER: &str = "22222222222222222222222222222222-default-builder.
 const SOURCE_STDENV: &str = "77777777777777777777777777777777-source-stdenv.sh";
 const PNPM_9: &str = "/nix/store/33333333333333333333333333333333-pnpm-9.15.9";
 const PNPM_10: &str = "/nix/store/33333333333333333333333333333333-pnpm-10.26.1";
+const PNPM_11: &str = "/nix/store/33333333333333333333333333333333-pnpm-11.27.0";
+const PNPM_12: &str = "/nix/store/33333333333333333333333333333333-pnpm-12.9.0";
+const SQLITE: &str = "/nix/store/99999999999999999999999999999999-sqlite-3.53.3-bin";
 const SRC: &str = "44444444444444444444444444444444-source";
 const DEPS_DRV: &str = "55555555555555555555555555555555-app-pnpm-deps.drv";
 const NAME: &str = "app-pnpm-deps";
@@ -92,6 +98,20 @@ if [[ @v@ -ge 3 ]]; then
 fi
 
 runHook postFixup
+"#;
+
+/// What it has for pnpm 11 before the modes are set.
+const DUMP_PHASE: &str = r#"
+rm -rf $storePath/{v3,v10,v11}/projects
+
+if [ -f "$storePath/v11/index.db" ]; then
+  pnpm-fixup-state-db "$storePath/v11";
+  if [[ @v@ -ge 4 ]]; then
+    sqlite3 "$storePath/v11/index.db" .dump > "$storePath/v11/index.db.sql"
+    rm "$storePath/v11/index.db"
+    sed -i "s/,x'/,X'/g" "$storePath/v11/index.db.sql"
+  fi
+fi
 "#;
 
 const LEFT_URL: &str = "https://registry.npmjs.org/left/-/left-1.0.0.tgz";
@@ -279,6 +299,173 @@ fn store(pnpm: u8, packages: &[(&str, &[Entry])]) -> Files {
     files
 }
 
+/// A short string in `MessagePack`, and one of 32 to 255 bytes.
+fn text(text: &str) -> Vec<u8> {
+    let len = u8::try_from(text.len()).unwrap();
+    let mut bytes = match len {
+        0..32 => vec![0xa0 | len],
+        _ => vec![0xd9, len],
+    };
+    bytes.extend(text.as_bytes());
+    bytes
+}
+
+/// The definition of the record `name` with these keys.
+fn record(name: u8, keys: &[&str]) -> Vec<u8> {
+    let mut bytes = vec![0xd4, 0x72, name, 0x90 | keys.len() as u8];
+    bytes.extend(keys.iter().flat_map(|key| text(key)));
+    bytes
+}
+
+/// The store of pnpm 11 for all packages, with a dump of its database, in which
+/// `tool_id` stands for the package without a name.
+fn store_db(pnpm: u8, tool_id: &str) -> Files {
+    // pnpm 12 has the same fields in another order.
+    let rust = pnpm == 12;
+    let algo = text("sha512");
+    let root = match rust {
+        true => [
+            record(0x40, &["algo", "requiresBuild", "manifest", "files"]),
+            algo.clone(),
+        ]
+        .concat(),
+        false => record(0x40, &["requiresBuild", "manifest", "algo", "files"]),
+    };
+    let left = [
+        vec![0xc2],
+        record(0x41, &["version", "name"]),
+        text("1.0.0"),
+        text("left"),
+    ];
+    let right = [
+        vec![0xc3],
+        record(0x41, &["version", "name", "scripts"]),
+        text("2.0.0-rc.1"),
+        text("@scope/right"),
+        record(0x42, &["postinstall"]),
+        text("make"),
+    ];
+    // Without a package.json the manifest is undefined, and pnpm adds the file.
+    let tool = [vec![0xc3, 0xd4, 0, 0]];
+    let tool_root = match rust {
+        true => [
+            record(0x40, &["algo", "requiresBuild", "files"]),
+            algo.clone(),
+        ]
+        .concat(),
+        false => root.clone(),
+    };
+    let mut tool_files = TOOL.to_vec();
+    tool_files.push(("package/package.json", PLACEHOLDER, 0o644));
+
+    let mut files = Files::new();
+    let mut rows = BTreeMap::new();
+    for (id, sri, root, start, entries, last_record) in [
+        (
+            "left@1.0.0",
+            sha512(&tarball(LEFT)),
+            &root,
+            left.concat(),
+            LEFT,
+            0x42,
+        ),
+        (
+            "@scope/right@2.0.0-rc.1",
+            sha512(&tarball(RIGHT)),
+            &root,
+            right.concat(),
+            // The replaced file is not in the store.
+            &[RIGHT[0], RIGHT[2]],
+            0x43,
+        ),
+        (
+            tool_id,
+            sha1(&tarball(TOOL)),
+            &tool_root,
+            match rust {
+                true => vec![0xc3],
+                false => tool.concat(),
+            },
+            &tool_files,
+            0x41,
+        ),
+    ] {
+        let mut index = [root.clone(), start].concat();
+        let mut entries = entries.to_vec();
+        let mut keys = ["checkedAt", "digest", "mode", "size"];
+        if rust {
+            entries.sort();
+            keys.rotate_left(1);
+        } else {
+            index.extend(&algo);
+        }
+        index.push(0x80 | entries.len() as u8);
+        for (at, (name, contents, mode)) in entries.iter().enumerate() {
+            let hex = hex::encode(Sha512::digest(contents));
+            index.extend(text(name.split_once('/').unwrap().1));
+            if at == 0 {
+                index.extend(record(last_record, &keys));
+            } else {
+                index.push(last_record);
+            }
+            if !rust {
+                index.push(0);
+            }
+            index.extend(text(&hex));
+            index.push(0xcd);
+            index.extend(u16::try_from(*mode).unwrap().to_be_bytes());
+            match contents.len() {
+                size @ 0..64 => index.push(size as u8),
+                size => index.extend([0xcc, size as u8]),
+            }
+            if rust {
+                index.push(0);
+            }
+            let executable = mode & 0o111 != 0;
+            let suffix = if executable { "-exec" } else { "" };
+            files.insert(
+                format!("v11/files/{}/{}{suffix}", &hex[..2], &hex[2..]),
+                ((*contents).into(), executable),
+            );
+        }
+        let row = format!(
+            "INSERT INTO package_index VALUES(unistr('{sri}\\u0009{id}'),X'{}');\n",
+            hex::encode(index)
+        );
+        rows.insert(sri, row);
+    }
+    let table = match rust {
+        true => {
+            "
+              key TEXT PRIMARY KEY,
+              data BLOB NOT NULL
+            ) WITHOUT ROWID"
+        }
+        false => {
+            "
+          key TEXT PRIMARY KEY,
+          data BLOB NOT NULL
+        ) WITHOUT ROWID
+      "
+        }
+    };
+    let dump = format!(
+        "PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE package_index ({table};
+{}ANALYZE sqlite_schema;
+INSERT INTO sqlite_stat1 VALUES('package_index','package_index','3 1');
+COMMIT;
+",
+        rows.into_values().collect::<String>()
+    );
+    files.insert("v11/index.db.sql".into(), (dump.into(), false));
+    files
+}
+
+/// What pnpm 11 and later add to a package without a `package.json`.
+const PLACEHOLDER: &str = "{\"_pnpmPlaceholder\":\"This file was generated by pnpm. The original package did not contain a package.json.\"}";
+
 const ALL: &[(&str, &[Entry])] = &[
     ("left@1.0.0", LEFT),
     ("@scope/right@2.0.0-rc.1", RIGHT),
@@ -303,15 +490,23 @@ fn block(name: &str, mode: &str, size: usize, kind: u8) -> Vec<u8> {
     block
 }
 
-/// The compressed archive of a pnpm 10 store with its empty directories.
-fn archive(files: &Files) -> Vec<u8> {
+/// The compressed archive of a store of pnpm 10 or 11 with its empty directories.
+fn archive(pnpm: u8, files: &Files) -> Vec<u8> {
+    // The version of the store, which pnpm 12 shares with 11.
+    let pnpm = pnpm.min(11);
     let mut entries: BTreeMap<String, Option<&(Vec<u8>, bool)>> = BTreeMap::new();
-    for dir in ["", "v10/", "v10/files/", "v10/index/"] {
-        entries.insert(format!("./{dir}"), None);
-    }
-    for byte in 0..=255 {
-        entries.insert(format!("./v10/files/{byte:02x}/"), None);
-        entries.insert(format!("./v10/index/{byte:02x}/"), None);
+    entries.insert("./".into(), None);
+    entries.insert(format!("./v{pnpm}/"), None);
+    let kinds: &[&str] = if pnpm == 10 {
+        &["files", "index"]
+    } else {
+        &["files"]
+    };
+    for kind in kinds {
+        entries.insert(format!("./v{pnpm}/{kind}/"), None);
+        for byte in 0..=255 {
+            entries.insert(format!("./v{pnpm}/{kind}/{byte:02x}/"), None);
+        }
     }
     for (path, file) in files {
         entries.insert(format!("./{path}"), Some(file));
@@ -345,9 +540,17 @@ fn archive(files: &Files) -> Vec<u8> {
 
 /// The output of a fetcher version.
 fn expected(version: u8, pnpm: u8, packages: &[(&str, &[Entry])]) -> Files {
-    let mut files = store(pnpm, packages);
+    let files = match pnpm {
+        11 | 12 => store_db(pnpm, packages.last().unwrap().0),
+        _ => store(pnpm, packages),
+    };
+    finished(version, pnpm, files)
+}
+
+/// The output with this store.
+fn finished(version: u8, pnpm: u8, mut files: Files) -> Files {
     if version > 2 {
-        files = Files::from([("pnpm-store.tar.zst".into(), (archive(&files), false))]);
+        files = Files::from([("pnpm-store.tar.zst".into(), (archive(pnpm, &files), false))]);
     }
     if version > 1 {
         files.insert(
@@ -372,6 +575,17 @@ fn deps(files: &Files, version: u8, pnpm: &str, filter: &str) -> Value {
             .replace("@m@", major.unwrap())
             .replace("@filter@", filter)
     };
+    let fixup = match major {
+        Some("11" | "12") => FIXUP_PHASE.replacen("\ndone\n", &format!("\ndone\n{DUMP_PHASE}"), 1),
+        _ => FIXUP_PHASE.to_owned(),
+    };
+    let install = match major {
+        Some("12") => INSTALL_PHASE.replace(
+            "pushd ..",
+            "export pnpm_config_force_ignores_platform=true\npushd ..",
+        ),
+        _ => INSTALL_PHASE.to_owned(),
+    };
     let hash = hash(files);
     json!({
         "version": 4,
@@ -384,10 +598,10 @@ fn deps(files: &Files, version: u8, pnpm: &str, filter: &str) -> Value {
             "dontBuild": "1",
             "dontConfigure": "1",
             "fetcherVersion": version.to_string(),
-            "fixupPhase": render(FIXUP_PHASE),
-            "installPhase": render(INSTALL_PHASE),
+            "fixupPhase": render(&fixup),
+            "installPhase": render(&install),
             "name": NAME,
-            "nativeBuildInputs": format!("{STORE}88888888888888888888888888888888-jq-1.8 {pnpm}"),
+            "nativeBuildInputs": format!("{STORE}88888888888888888888888888888888-jq-1.8 {pnpm} {SQLITE}"),
             "out": FixedOutput::from_hash(NAME, hash).unwrap().path,
             "outputHash": hash.sri(),
             "outputHashMode": "recursive",
@@ -515,6 +729,10 @@ fn realizes_the_store_of_each_fetcher_version() {
         (2, PNPM_9, 9),
         (3, PNPM_10, 10),
         (5, PNPM_10, 10),
+        (4, PNPM_11, 11),
+        (5, PNPM_11, 11),
+        (4, PNPM_12, 12),
+        (5, PNPM_12, 12),
     ] {
         let files = expected(version, major, ALL);
         let drv = deps(&files, version, pnpm, "");
@@ -535,6 +753,212 @@ fn realizes_the_store_of_each_fetcher_version() {
             assert_eq!(fs::read_dir(out.path.parent().unwrap()).unwrap().count(), 1);
         }
     }
+}
+
+#[test]
+fn installs_from_a_directory_of_the_source() {
+    let realize = |root: &str, files: &[(&str, &str)]| {
+        let dirs = Dirs::new();
+        let lock = lock();
+        let mut all = vec![
+            ("app/ui/package.json", "{}"),
+            ("app/ui/pnpm-lock.yaml", &lock),
+        ];
+        all.extend(files);
+        all.sort_unstable();
+        let inputs = dirs.source(&all);
+        let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+        let mut words = root.split(' ');
+        drv["env"]["sourceRoot"] = json!(words.next());
+        if let Some(dir) = words.next() {
+            drv["env"]["preInstall"] = json!(format!("cd {dir}\n"));
+        }
+        if let Some(dir) = words.next() {
+            let install = drv["env"]["installPhase"].as_str().unwrap();
+            let install = install.replace("pnpm install", &format!("cd {dir}\npnpm install"));
+            drv["env"]["installPhase"] = json!(install);
+        }
+        dirs.realize(&drv, &inputs, get).map_err(|e| e.to_string())
+    };
+    // The hooks can change the directory too.
+    for root in [
+        "source/app/ui",
+        "source/app ui",
+        "source app/ui",
+        "source app ui",
+    ] {
+        realize(root, &[("pnpm-lock.yaml", "other")]).unwrap();
+    }
+    // Only one before the install counts for it.
+    for (from, to) in [
+        ("\npopd\n", "\ncd app/ui\npopd\n"),
+        (
+            "\npnpm install",
+            "\nif [[ 3 -ge 3 ]]; then\ncd app/ui\nfi\npnpm install",
+        ),
+        ("\nrunHook postInstall", "\ncd app/ui\nrunHook postInstall"),
+        ("runHook preInstall\n", "cd app/ui\nrunHook preInstall\n"),
+        ("runHook preInstall\n", "cd app/ui\n"),
+    ] {
+        let dirs = Dirs::new();
+        let lock = lock();
+        let inputs = dirs.source(&[
+            ("app/ui/package.json", "{}"),
+            ("app/ui/pnpm-lock.yaml", &lock),
+        ]);
+        let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+        let install = drv["env"]["installPhase"].as_str().unwrap();
+        assert_eq!(install.matches(from).count(), 1, "{from}");
+        drv["env"]["installPhase"] = json!(install.replace(from, to));
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = "installPhase: cd app/ui";
+        assert!(error.to_string().contains(reason), "{to}: {error}");
+    }
+    for (root, files, reason) in [
+        ("source", vec![], "pnpm-lock.yaml"),
+        ("other/app/ui", vec![], "sourceRoot other/app/ui"),
+        ("source/app/web", vec![], "no directory app/web"),
+        ("source/app web", vec![], "no directory app/web"),
+        ("source/app/ui ..", vec![], "preInstall is unsupported"),
+        // pnpm would install the workspace above.
+        (
+            "source/app/ui",
+            vec![("app/pnpm-workspace.yaml", "packages: []\n")],
+            "is in another workspace",
+        ),
+        (
+            "source/app/ui",
+            vec![("app/ui/.npmrc", "production=true")],
+            "production in .npmrc",
+        ),
+    ] {
+        let error = realize(root, &files).unwrap_err();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
+fn accepts_options_that_change_nothing_in_the_store() {
+    let with = |filter: &str, setting: &str| {
+        let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, filter);
+        let install = drv["env"]["installPhase"].as_str().unwrap();
+        let install = install.replace("pnpm install", &format!("{setting}\npnpm install"));
+        drv["env"]["installPhase"] = json!(install);
+        let dirs = Dirs::new();
+        let inputs = dirs.workspace();
+        dirs.realize(&drv, &inputs, get).map_err(|e| e.to_string())
+    };
+    with(
+        "--shamefully-hoist '--network-concurrency=2'",
+        "pnpm config set fetch-timeout 300000",
+    )
+    .unwrap();
+    for (flags, setting) in [
+        ("--prod", ""),
+        ("--shamefully-hoist --prod", ""),
+        ("'--network-concurrency=2 --prod'", ""),
+        ("", "pnpm config set fetch-timeout $(id)"),
+        ("", "pnpm config set registry 1"),
+    ] {
+        let error = with(flags, setting).unwrap_err();
+        assert!(error.contains("installPhase"), "{flags} {setting}: {error}");
+    }
+}
+
+/// What pnpm 11 and later write before a lockfile, for a project that pins its
+/// pnpm.
+const ENVIRONMENT: &str = "---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.0.0
+        version: 12.0.0
+
+packages:
+
+  pnpm@12.0.0:
+    resolution: {integrity: sha512-AA==}
+
+snapshots:
+
+  pnpm@12.0.0: {}
+
+---
+";
+
+#[test]
+fn skips_the_document_before_the_lockfile() {
+    let realize = |pnpm: &str, lock: &str| {
+        // pnpm since 10.27 needs a fixup that removes its links.
+        let mut drv = deps(&expected(3, 10, ALL), 3, pnpm, "");
+        let fixup = drv["env"]["fixupPhase"].as_str().unwrap();
+        let links = "rm -rf $storePath/{v3,v10}/projects\n\nrunHook postFixup";
+        drv["env"]["fixupPhase"] = json!(fixup.replace("runHook postFixup", links));
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("package.json", "{}"), ("pnpm-lock.yaml", lock)]);
+        let mut requested = BTreeSet::new();
+        dirs.realize(&drv, &inputs, |url| {
+            requested.insert(url.to_owned());
+            get(url)
+        })
+        .map(|_| requested)
+    };
+    let new = PNPM_10.replace("10.26.1", "10.33.0");
+    let old = PNPM_10.replace("10.26.1", "10.32.1");
+    let lock = lock();
+    let both = format!("{ENVIRONMENT}{lock}");
+    // Nothing of the first document is downloaded, and nothing in it is read.
+    let urls = BTreeSet::from([LEFT_URL, RIGHT_URL, TOOL_URL].map(str::to_owned));
+    for lock in [&lock, &both, &format!("---\n&a [\n---\n{lock}")] {
+        assert_eq!(realize(&new, lock).unwrap(), urls);
+    }
+    assert_eq!(realize(&old, &lock).unwrap(), urls);
+    for (pnpm, lock, reason) in [
+        // pnpm before 10.33 takes only one document.
+        (&old, both.clone(), "invalid pnpm-lock.yaml: line 1"),
+        // Later ones look for no more than two.
+        (
+            &new,
+            format!("{ENVIRONMENT}{both}"),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        (&new, format!("{both}---\n"), "invalid pnpm-lock.yaml: line"),
+        // No pnpm writes a marker without a first document, or another one.
+        (
+            &new,
+            format!("---\n{lock}"),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        (
+            &new,
+            both.replacen("---", "--- #", 1),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        // pnpm 10 does not find these either.
+        (
+            &new,
+            both.replace('\n', "\r\n"),
+            "invalid pnpm-lock.yaml: line 1",
+        ),
+        // The first document alone is no lockfile.
+        (&new, ENVIRONMENT.to_owned(), "lockfileVersion"),
+    ] {
+        let error = realize(pnpm, &lock).unwrap_err().to_string();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
+fn accepts_a_slash_after_the_src_directory() {
+    let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
+    drv["env"]["src"] = json!(format!("{STORE}{SRC}/"));
+    let dirs = Dirs::new();
+    dirs.realize(&drv, &dirs.workspace(), get).unwrap();
 }
 
 /// The lockfile of a workspace whose root project does not link to another one,
@@ -558,10 +982,17 @@ fn installs_only_the_filtered_workspaces() {
     type Cases<'a> = &'a [(&'a str, &'a [(&'a str, &'a [Entry])])];
     let filters = |pnpm: &str, settings: [&str; 2], lock: String, cases: Cases| {
         for (filter, packages) in cases {
+            // pnpm looks for what `...` adds in the manifest.
+            let specifier = match lock.contains("specifier: link:../web") {
+                true => "link:../web",
+                false => "workspace:*",
+            };
+            let other = json!({"name": "other", "dependencies": {"@app/web": specifier}});
+            let other = other.to_string();
             let dirs = Dirs::new();
             let inputs = dirs.source(&[
                 ("package.json", "{\"name\":\"app\"}"),
-                ("packages/other/package.json", "{\"name\":\"other\"}"),
+                ("packages/other/package.json", &other),
                 ("packages/web/package.json", "{\"name\":\"@app/web\"}"),
                 ("pnpm-lock.yaml", &lock),
                 (".npmrc", settings[0]),
@@ -570,6 +1001,8 @@ fn installs_only_the_filtered_workspaces() {
             // The other versions have the empty directories of pnpm 10 too.
             let (version, major) = if pnpm.contains("-pnpm-10.") {
                 (3, 10)
+            } else if pnpm == PNPM_11 {
+                (4, 11)
             } else {
                 (2, 9)
             };
@@ -591,7 +1024,64 @@ fn installs_only_the_filtered_workspaces() {
             ("'--filter=.' '--filter=@app/web'", ALL),
             // pnpm does not follow a link between two other projects.
             ("--filter=other", &ALL[..2]),
+            // It does if asked for the dependencies.
+            ("--filter=other...", ALL),
+            ("'--filter=@app/web...'", ALL),
+            ("--filter=app...", &ALL[..2]),
         ],
+    );
+    // A project can depend on a copy of another one, with its peers.
+    let copied = unlinked()
+        .replace("link:../web", "file:packages/web(left@1.0.0)")
+        .replace(
+            "packages:\n\n",
+            "packages:\n\n  '@app/web@file:packages/web':\n    resolution: {directory: packages/web, type: directory}\n\n",
+        )
+        .replace(
+            "snapshots:\n\n",
+            "snapshots:\n\n  '@app/web@file:packages/web(left@1.0.0)': {}\n\n",
+        )
+        .replacen("      web:\n", "      '@app/web':\n", 1);
+    assert_eq!(copied.matches("file:packages/web").count(), 3);
+    filters(
+        PNPM_9,
+        ["", ""],
+        copied,
+        &[("--filter=other", &ALL[..2]), ("--filter=other...", ALL)],
+    );
+    // The copy also leads to what it links to, whatever the filter is.
+    let leads = |to: &str| {
+        lock()
+            .replace("version: link:packages/web", "version: link:elsewhere")
+            .replacen(
+                "\npackages:\n",
+                "\n  packages/other:\n    dependencies:\n      copy:\n        specifier: file:../copy\n        version: file:packages/copy\n\npackages:\n\n  copy@file:packages/copy:\n    resolution: {directory: packages/copy, type: directory}\n",
+                1,
+            )
+            .replacen(
+                "snapshots:\n",
+                &format!("snapshots:\n\n  copy@file:packages/copy:\n    dependencies:\n      '@app/web': {to}\n"),
+                1,
+            )
+    };
+    filters(
+        PNPM_9,
+        ["", ""],
+        leads("link:packages/web"),
+        &[("--filter=other", ALL), ("--filter=app", &ALL[..2])],
+    );
+    filters(
+        PNPM_9,
+        ["", ""],
+        leads("link:../web"),
+        &[("--filter=other", &ALL[..2])],
+    );
+    // A filter does not follow a plain link.
+    filters(
+        PNPM_9,
+        ["", ""],
+        unlinked().replace("specifier: workspace:*", "specifier: link:../web"),
+        &[("--filter=other...", &ALL[..2])],
     );
     // So is a project it links to.
     filters(
@@ -648,6 +1138,51 @@ fn installs_only_the_filtered_workspaces() {
         (pnpm_10_5, ["", "nodeLinker: hoisted"], &ALL[..2]),
     ] {
         filters(pnpm, settings, unlinked(), &[("--filter=app", packages)]);
+    }
+    // An excluded project is installed then too.
+    for (pnpm, linker, packages) in [
+        (PNPM_10, "hoisted", ALL),
+        (PNPM_10, "isolated", &ALL[..2]),
+        (PNPM_11, "hoisted", ALL),
+    ] {
+        let setting = format!("nodeLinker: {linker}");
+        let cases: Cases = &[("'--filter=!@app/web'", packages)];
+        filters(pnpm, ["", &setting], unlinked(), cases);
+    }
+}
+
+#[test]
+fn filters_find_projects_that_the_lockfile_does_not_link() {
+    for (specifier, settings, packages) in [
+        ("workspace:*", "", ALL),
+        ("^1.0.0", "link-workspace-packages=true", ALL),
+        ("^1.0.0", "link-workspace-packages = deep", ALL),
+        ("^1.0.0", "link-workspace-packages=false", &ALL[..2]),
+        ("^1.0.0", "", &ALL[..2]),
+        // Only this spelling is a setting there.
+        ("^1.0.0", "linkWorkspacePackages=true", &ALL[..2]),
+    ] {
+        let other = json!({"name": "other", "peerDependencies": {"@app/web": specifier}});
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[
+            (".npmrc", settings),
+            ("package.json", "{\"name\":\"app\"}"),
+            ("packages/other/package.json", &other.to_string()),
+            (
+                "packages/web/package.json",
+                "{\"name\":\"@app/web\",\"version\":\"1.0.0\"}",
+            ),
+            (
+                "pnpm-lock.yaml",
+                &lock()
+                    .replace("version: link:packages/web", "version: link:elsewhere")
+                    .replace("\npackages:\n", "\n  packages/other: {}\n\npackages:\n"),
+            ),
+        ]);
+        let drv = deps(&expected(2, 9, packages), 2, PNPM_9, "--filter=other...");
+        if let Err(error) = dirs.realize(&drv, &inputs, get) {
+            panic!("{specifier} {settings}: {error}");
+        }
     }
 }
 
@@ -735,16 +1270,16 @@ fn fails_closed_on_unsupported_derivations() {
         ),
         (
             "sourceRoot",
-            "source/web".into(),
-            "sourceRoot is unsupported",
+            "source/../web".into(),
+            "fetchPnpmDeps sourceRoot source/../web",
         ),
         ("dontUnpack", "1".into(), "dontUnpack is unsupported"),
         ("dontBuild", String::new(), "requires dontBuild"),
         ("fetcherVersion", "6".into(), "fetcherVersion 6"),
         (
             "nativeBuildInputs",
-            PNPM_10.replace("10.26.1", "11.0.0"),
-            "fetchPnpmDeps with pnpm 11.0.0",
+            PNPM_10.replace("10.26.1", "12.0.0"),
+            "fetchPnpmDeps with pnpm 12.0.0",
         ),
         (
             // It links the store to the projects, which nothing here removes.
@@ -792,6 +1327,410 @@ fn fails_closed_on_unsupported_derivations() {
             matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
             "{key}: {error}"
         );
+    }
+}
+
+#[test]
+fn refuses_databases_of_pnpm_11_without_a_known_text() {
+    let dirs = Dirs::new();
+    let inputs = dirs.workspace();
+    let files = expected(4, 11, ALL);
+    let raw = "is not reproducible";
+    let edit = |version, key: &str, from: &str, to: &str| {
+        let mut drv = deps(&files, version, PNPM_11, "");
+        let value = drv["env"][key].as_str().unwrap();
+        assert!(value.contains(from), "{from}");
+        drv["env"][key] = json!(value.replace(from, to));
+        drv
+    };
+    let sqlite = |name: &str| edit(4, "nativeBuildInputs", "sqlite-3.53.3-bin", name);
+    let sed = "sed -i \"s/,x'/,X'/g\" \"$storePath/v11/index.db.sql\"";
+    for (drv, reason) in [
+        // Without a dump the store has the database itself.
+        (deps(&files, 3, PNPM_11, ""), raw),
+        (
+            edit(
+                4,
+                "fixupPhase",
+                "pnpm-fixup-state-db \"$storePath/v11\";",
+                "",
+            ),
+            raw,
+        ),
+        (
+            edit(4, "fixupPhase", "rm \"$storePath/v11/index.db\"", ""),
+            raw,
+        ),
+        // SQLite since 3.53 spells blobs with a lowercase x.
+        (
+            edit(4, "fixupPhase", sed, ""),
+            "a dump by sqlite 3.53.3-bin",
+        ),
+        (
+            edit(4, "nativeBuildInputs", SQLITE, ""),
+            "a dump by sqlite of an unknown version",
+        ),
+        (sqlite("sqlite-3"), "a dump by sqlite 3"),
+        (sqlite("sqlite-abc"), "a dump by sqlite abc"),
+        (sqlite("sqlite-2.8.17"), "a dump by sqlite 2.8.17"),
+        (sqlite("sqlite-3.x.1"), "a dump by sqlite 3.x.1"),
+        (sqlite("sqlite-3.49.2"), "a dump by sqlite 3.49.2"),
+        (sqlite("sqlite-4.60.0"), "a dump by sqlite 4.60.0"),
+        (
+            edit(
+                4,
+                "fixupPhase",
+                "rm -rf $storePath/{v3,v10,v11}/projects",
+                "",
+            ),
+            "keeps links to its projects",
+        ),
+        (
+            edit(4, "nativeBuildInputs", "11.27.0", "11.28.0"),
+            "fetchPnpmDeps with pnpm 11.28.0",
+        ),
+        (
+            edit(4, "nativeBuildInputs", "11.27.0", "11.0.0-rc.1"),
+            "fetchPnpmDeps with pnpm 11.0.0-rc.1",
+        ),
+    ] {
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+            "{reason}: {error}"
+        );
+    }
+    // Older versions of SQLite have no other spelling to undo, but those before
+    // 3.50 also have no `unistr`.
+    for removed in ["", sed] {
+        let with = |version: &str| {
+            let mut drv = edit(4, "fixupPhase", removed, "");
+            let tools = drv["env"]["nativeBuildInputs"].as_str().unwrap();
+            drv["env"]["nativeBuildInputs"] = json!(tools.replace("3.53.3", version));
+            drv
+        };
+        for version in ["3.50.0", "3.51.2"] {
+            let dirs = Dirs::new();
+            let inputs = dirs.workspace();
+            dirs.realize(&with(version), &inputs, get).unwrap();
+        }
+        let drv = with("3.49.2");
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        let reason = "a dump by sqlite 3.49.2-bin";
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn reads_the_lockfile_and_settings_of_pnpm_11() {
+    let own = "---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies:
+      settings:
+        specifier: 1.0.0
+        version: 1.0.0
+    packageManagerDependencies:
+      pnpm:
+        specifier: 11.27.0
+        version: 11.27.0
+
+packages:
+
+  pnpm@11.27.0:
+    resolution: {integrity: sha512-AAAA}
+
+---
+"
+    .to_owned();
+    let twice = lock().replace(
+        &sha1(&tarball(TOOL)),
+        &format!("{0} {0}", sha1(&tarball(TOOL))),
+    );
+    for (lock, npmrc, workspace, reason) in [
+        (lock(), "", "", None),
+        // The document before the last one is for pnpm itself, which does not
+        // install from it: nixpkgs sets `pm_on_fail=ignore`, and settings with
+        // `configDependencies` are refused.
+        (format!("{own}{}", lock()), "", "", None),
+        (
+            format!("\u{feff}{own}{}", lock()).replace('\n', "\r\n"),
+            "",
+            "",
+            None,
+        ),
+        (format!("{own}{own}{}", lock()), "", "", Some("line 1")),
+        // Only pnpm-workspace.yaml has settings.
+        (lock(), "node-linker=hoisted", "", None),
+        (lock(), "", "nodeLinker: hoisted\n", None),
+        (format!("---\n{}", lock()), "", "", Some("line 1")),
+        (
+            twice,
+            "",
+            "",
+            Some("an integrity of tool@3.0.0 that is not one hash"),
+        ),
+        (
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\n".into(),
+            "",
+            "",
+            Some("without packages is unsupported"),
+        ),
+        (
+            lock(),
+            "",
+            "pnprServer: https://pnpr.example.invalid\n",
+            Some("pnprServer in pnpm-workspace.yaml"),
+        ),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[
+            (".npmrc", npmrc),
+            ("package.json", "{\"name\":\"app\"}"),
+            ("packages/web/package.json", "{\"name\":\"@app/web\"}"),
+            ("pnpm-lock.yaml", &lock),
+            (
+                "pnpm-workspace.yaml",
+                &format!("packages:\n  - packages/*\n{workspace}"),
+            ),
+        ]);
+        let drv = deps(&expected(4, 11, ALL), 4, PNPM_11, "");
+        match reason {
+            None => {
+                dirs.realize(&drv, &inputs, get).unwrap();
+            }
+            Some(reason) => {
+                let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+                assert!(error.to_string().contains(reason), "{reason}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn installs_the_projects_that_pnpm_12_does() {
+    // Here the root project does not lead to the one it links to, which has the
+    // last package.
+    let root_only = |files: &mut Files| {
+        let dump = &mut files.get_mut("v11/index.db.sql").unwrap().0;
+        let mut text = String::from_utf8(std::mem::take(dump)).unwrap();
+        let start = text
+            .find(&format!(
+                "INSERT INTO package_index VALUES(unistr('{}",
+                sha1(&tarball(TOOL))
+            ))
+            .unwrap();
+        let end = start + text[start..].find('\n').unwrap() + 1;
+        text.replace_range(start..end, "");
+        *dump = text.replace("'3 1'", "'2 1'").into();
+        for (_, contents, mode) in TOOL {
+            let hex = hex::encode(Sha512::digest(contents));
+            let suffix = if mode & 0o111 != 0 { "-exec" } else { "" };
+            files.remove(&format!("v11/files/{}/{}{suffix}", &hex[..2], &hex[2..]));
+        }
+        let hex = hex::encode(Sha512::digest(PLACEHOLDER));
+        files.remove(&format!("v11/files/{}/{}", &hex[..2], &hex[2..]));
+    };
+    for (filter, settings, all) in [
+        ("", "", true),
+        ("--filter=app", "", false),
+        ("--filter=app...", "", true),
+        ("--filter=@app/web", "", true),
+        ("'--filter=!@app/web'", "", false),
+        ("'--filter=!app'", "", true),
+        // This one does not install the whole workspace any more.
+        ("--filter=app", "nodeLinker: hoisted\n", false),
+        ("", "recursiveInstall: true\n", true),
+        ("", "recursiveInstall: false\n", true),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[
+            (
+                "package.json",
+                "{\"name\":\"app\",\"dependencies\":{\"@app/web\":\"workspace:*\"}}",
+            ),
+            ("packages/web/package.json", "{\"name\":\"@app/web\"}"),
+            ("pnpm-lock.yaml", &lock()),
+            (
+                "pnpm-workspace.yaml",
+                &format!("packages:\n  - packages/*\n{settings}"),
+            ),
+        ]);
+        let mut store = store_db(12, "tool@3.0.0");
+        if !all {
+            root_only(&mut store);
+        }
+        let drv = deps(&finished(4, 12, store), 4, PNPM_12, filter);
+        if let Err(error) = dirs.realize(&drv, &inputs, get) {
+            panic!("{filter} {settings}: {error}");
+        }
+    }
+}
+
+#[test]
+fn refuses_what_is_not_known_of_pnpm_12() {
+    let files = expected(4, 12, ALL);
+    let drv = |key: &str, from: &str, to: &str| {
+        let mut drv = deps(&files, 4, PNPM_12, "");
+        let value = drv["env"][key].as_str().unwrap();
+        assert!(value.contains(from), "{from}");
+        drv["env"][key] = json!(value.replace(from, to));
+        drv
+    };
+    let version = |version: &str| drv("nativeBuildInputs", "12.9.0", version);
+    let filter = |filter: &str| deps(&files, 4, PNPM_12, filter);
+    let platforms = "export pnpm_config_force_ignores_platform=true";
+    for (drv, lock, reason) in [
+        (version("12.3.4"), lock(), "with pnpm 12.3.4"),
+        (version("12.10.0"), lock(), "with pnpm 12.10.0"),
+        (version("12.9.0-rc.1"), lock(), "with pnpm 12.9.0-rc.1"),
+        (
+            drv("installPhase", platforms, ""),
+            lock(),
+            "without packages for other platforms",
+        ),
+        (deps(&files, 3, PNPM_12, ""), lock(), "is not reproducible"),
+        (
+            filter("--filter=app '--filter=!@app/web'"),
+            lock(),
+            "with names and exclusions",
+        ),
+        (
+            filter("'--filter=!nothing'"),
+            lock(),
+            "workspace nothing is not in the lockfile",
+        ),
+        // One marker starts a document for pnpm itself, with no lockfile after it.
+        (filter(""), format!("---\n{}", lock()), "lockfileVersion"),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[
+            ("package.json", "{\"name\":\"app\"}"),
+            ("packages/web/package.json", "{\"name\":\"@app/web\"}"),
+            ("pnpm-lock.yaml", &lock),
+        ]);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}
+
+/// The lockfile when the project gets `tool` from `url`.
+fn lock_with_url(url: &str) -> String {
+    lock()
+        .replace("version: tool@3.0.0", &format!("version: tool@{url}"))
+        .replace("  tool@3.0.0:", &format!("  tool@{url}:"))
+        .replace(TOOL_URL, url)
+}
+
+/// The lockfile when the project also gets it by the name `second`, with peers.
+fn lock_with_two_names(url: &str) -> String {
+    let sha1 = sha1(&tarball(TOOL));
+    let peer = "(@scope/right@2.0.0-rc.1)";
+    let alias = "      alias:\n";
+    let second =
+        format!("      second:\n        specifier: {url}\n        version: {url}{peer}\n{alias}");
+    let package =
+        format!("\n  second@{url}:\n    resolution: {{integrity: {sha1}, tarball: {url}}}\n");
+    lock_with_url(url).replace(alias, &second).replace(
+        "\nsnapshots:\n",
+        &format!("{package}\nsnapshots:\n\n  second@{url}{peer}: {{}}\n"),
+    )
+}
+
+#[test]
+fn stores_a_tarball_from_no_registry_once() {
+    for name in ["tool.tgz", "x(1)/a.tgz", "a(b).tgz", "a.tgz(c)"] {
+        let url = format!("https://mirror.example.invalid/{name}");
+        let by_url: Vec<_> = [&ALL[..2], &[(url.as_str(), TOOL)]].concat();
+        let drv = deps(&expected(4, 11, &by_url), 4, PNPM_11, "");
+        let dirs = Dirs::new();
+        let lock = lock_with_two_names(&url);
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock)]);
+        let get = |from: &str| get(if from == url { TOOL_URL } else { from });
+        dirs.realize(&drv, &inputs, get).unwrap();
+
+        let second = |sha1| format!("second@{url}:\n    resolution: {{integrity: {sha1}");
+        let pinned = second(sha1(&tarball(TOOL)));
+        assert!(lock.contains(&pinned));
+        let lock = lock.replace(&pinned, &second(sha1(b"other")));
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock)]);
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains("has two integrities"), "{error}");
+    }
+}
+
+#[test]
+fn stores_tarballs_from_no_registry_with_pnpm_11() {
+    let by_url: Vec<_> = [&ALL[..2], &[(TOOL_URL, TOOL)]].concat();
+    let drv = deps(&expected(4, 11, &by_url), 4, PNPM_11, "");
+    let dirs = Dirs::new();
+    let lock = lock_with_url(TOOL_URL);
+    let inputs = dirs.source(&[("pnpm-lock.yaml", &lock)]);
+    dirs.realize(&drv, &inputs, get).unwrap();
+
+    let other = lock.replace(
+        &format!("tarball: {TOOL_URL}"),
+        "tarball: https://other.example.invalid/tool.tgz",
+    );
+    let git = "https://codeload.github.com/owner/tool/tar.gz/0123";
+    let named = |url| self::lock().replace(TOOL_URL, url);
+    for (lock, pnpm, reason) in [
+        (lock.clone(), PNPM_10, "from no registry"),
+        (other, PNPM_11, "has another URL for tool@https://mirror"),
+        (lock_with_url(git), PNPM_11, "from no registry"),
+        // pnpm looks at the URL, not at how the package is named.
+        (named(git), PNPM_11, "tarball of a Git host for tool@3.0.0"),
+        (named(git), PNPM_10, "tarball of a Git host for tool@3.0.0"),
+        (
+            named("https://gitlab.com/api/v4/tool.tgz"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
+        (
+            named("https://bitbucket.org/owner/tool/get/0123.tgz"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
+        (
+            named("https://gitlab.com:8443/api/v4/tool.tgz"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
+        (
+            named("https://codeload.github.com./owner/tool/tar.gz/0123"),
+            PNPM_11,
+            "tarball of a Git host for tool@3.0.0",
+        ),
+        (
+            lock_with_url("https://mirror.example.invalid/it's.tgz"),
+            PNPM_11,
+            "from no registry",
+        ),
+        (
+            lock_with_url("http://mirror.example.invalid/tool.tgz"),
+            PNPM_11,
+            "from no registry",
+        ),
+        (
+            lock.replace(&format!(", tarball: {TOOL_URL}"), ""),
+            PNPM_11,
+            "no tarball",
+        ),
+    ] {
+        let dirs = Dirs::new();
+        let inputs = dirs.source(&[("pnpm-lock.yaml", &lock)]);
+        let version = if pnpm == PNPM_11 { 4 } else { 3 };
+        let major = if pnpm == PNPM_11 { 11 } else { 10 };
+        let drv = deps(&expected(version, major, ALL), version, pnpm, "");
+        let error = dirs.realize(&drv, &inputs, no_download).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
     }
 }
 
@@ -1080,4 +2019,38 @@ fn nested_env_replaces_a_structured_attribute() {
         error.to_string().contains("with NODE_ENV production"),
         "{error}"
     );
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_package() {
+    let files = expected(3, 10, ALL);
+    let good = deps(&files, 3, PNPM_10, "");
+    for url in secrets::urls("npm.example.invalid/tool.tgz") {
+        for lock in [
+            lock().replace(TOOL_URL, &format!("'{url}'")),
+            lock().replace("tool@3.0.0", &format!("tool@{url}")),
+            lock()
+                .replace(TOOL_URL, &format!("'{url}'"))
+                .replace("tool@3.0.0", &format!("tool@{url}")),
+        ] {
+            let dirs = Dirs::new();
+            let inputs = dirs.source(&[("pnpm-lock.yaml", lock.as_str())]);
+            let error = dirs.realize(&good, &inputs, secrets::refuse).unwrap_err();
+            secrets::check(&error, &url);
+        }
+        let mut drv = good.clone();
+        drv["env"]["NIX_NPM_REGISTRY"] = json!(url);
+        let dirs = Dirs::new();
+        let error = dirs
+            .realize(&drv, &dirs.workspace(), secrets::refuse)
+            .unwrap_err();
+        // The host of a malformed URL is not certain.
+        let text = error.to_string();
+        let malformed = ["https://user:***/***", "https://***"];
+        assert!(
+            text.contains("npm.example.invalid") || malformed.iter().any(|end| text.ends_with(end)),
+            "{error}"
+        );
+        secrets::check(&error, &url);
+    }
 }

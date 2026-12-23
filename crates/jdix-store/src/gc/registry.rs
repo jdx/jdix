@@ -50,7 +50,7 @@ fn sync_directory(dir: &File) -> io::Result<()> {
 // A cache key can identify only one name in a complete inventory. Compare
 // directory entries byte-for-byte even on case-insensitive filesystems.
 // Return absent names so callers can recognize later publication races.
-fn missing_names<'a>(
+pub(crate) fn missing_names<'a>(
     store: &Path,
     names: impl IntoIterator<Item = &'a str>,
 ) -> io::Result<HashSet<&'a str>> {
@@ -126,6 +126,12 @@ pub(crate) fn check_reuse(store: &Path, name: &str) -> io::Result<()> {
 /// published already and records it: it waits for a publishing import of
 /// the same name to finish its record.
 pub(crate) fn lock_reuse(store: &Path) -> io::Result<Option<StoreLock>> {
+    lock_registry(store)
+}
+
+/// The same lock, for a caller that checks its names with [missing_names]
+/// while it holds it.
+pub(crate) fn lock_registry(store: &Path) -> io::Result<Option<StoreLock>> {
     let Some(directory) = open_registry(store)? else {
         return Ok(None);
     };
@@ -133,12 +139,11 @@ pub(crate) fn lock_reuse(store: &Path) -> io::Result<Option<StoreLock>> {
 }
 
 pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<StoreLock>> {
-    let Some(directory) = open_registry(store)? else {
-        return Ok(None);
-    };
-    let guard = StoreLock::exclusive(directory)?;
-    missing_names(store, [name])?;
-    Ok(Some(guard))
+    let guard = lock_registry(store)?;
+    if guard.is_some() {
+        missing_names(store, [name])?;
+    }
+    Ok(guard)
 }
 
 /// Persistent roots in a dedicated private [crate::Client::install] store.

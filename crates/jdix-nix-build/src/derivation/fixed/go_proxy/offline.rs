@@ -5,15 +5,15 @@ use base64::prelude::*;
 use jdix_store::source::{TarballLimits, nar_from_files};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, Cursor, Read};
-use zip::CompressionMethod;
+use std::io::{self, Cursor, Read, Seek};
+use zip::{CompressionMethod, ZipArchive};
 
 #[cfg(test)]
 mod tests;
 
 const MAX_SUM_BYTES: usize = 1 << 20;
 const MAX_ZIP_CONTENTS: usize = 256 << 20;
-const MAX_MOD_BYTES: usize = 16 << 20;
+pub(in crate::derivation::fixed) const MAX_MOD_BYTES: usize = 16 << 20;
 
 /// Resource bounds for preparing an offline public Go module proxy.
 #[derive(Clone, Copy, Debug)]
@@ -47,10 +47,11 @@ impl GoProxyInput {
     }
 }
 
+/// The checksums of one module version in a `go.sum`.
 #[derive(Default)]
-struct Pins {
-    module: Option<[u8; 32]>,
-    zip: Option<[u8; 32]>,
+pub(in crate::derivation::fixed) struct Pins {
+    pub(in crate::derivation::fixed) module: Option<[u8; 32]>,
+    pub(in crate::derivation::fixed) zip: Option<[u8; 32]>,
 }
 
 impl PublicGoProxy {
@@ -105,9 +106,7 @@ impl PublicGoProxy {
 
             let mod_path = format!("{path}.mod");
             let contents = download(&mut fetch, &mod_path, remaining.min(MAX_MOD_BYTES))?;
-            let mut hash = Sha256::new();
-            summary_line(&mut hash, "go.mod", &Sha256::digest(&contents));
-            if hash.finalize()[..] != pins.module.expect("validated module pin") {
+            if GoModule::file_hash(&contents) != pins.module.expect("validated module pin") {
                 return Err(checksum_error(&mod_path));
             }
             remaining = charge(remaining, contents.len().next_multiple_of(8))?;
@@ -116,7 +115,8 @@ impl PublicGoProxy {
             if let Some(pin) = pins.zip {
                 let zip_path = format!("{path}.zip");
                 let bytes = download(&mut fetch, &zip_path, remaining)?;
-                let actual = zip_hash(&module, &bytes, archive_limits, &mut expanded)?;
+                let mut zip = unzip::open(Cursor::new(&bytes), archive_limits.entries, false)?;
+                let actual = module.zip_hash(&mut zip, &mut expanded)?;
                 if actual != pin {
                     return Err(checksum_error(&zip_path));
                 }
@@ -146,6 +146,22 @@ impl PublicGoProxy {
         go_sum: &str,
         approved: impl Fn(&GoModule) -> bool,
     ) -> Result<BTreeMap<GoModule, Pins>, BuildError> {
+        let pins = GoModule::pins(go_sum, approved)?;
+        if pins.values().any(|entry| entry.module.is_none()) {
+            return Err(BuildError::Invalid(
+                "go.sum is missing a go.mod checksum".into(),
+            ));
+        }
+        Ok(pins)
+    }
+}
+
+impl GoModule {
+    /// The checksums in a `go.sum`, which may lack some of those it needs.
+    pub(in crate::derivation::fixed) fn pins(
+        go_sum: &str,
+        approved: impl Fn(&Self) -> bool,
+    ) -> Result<BTreeMap<Self, Pins>, BuildError> {
         if go_sum.len() > MAX_SUM_BYTES {
             return Err(BuildError::Invalid("go.sum exceeds size limit".into()));
         }
@@ -185,12 +201,81 @@ impl PublicGoProxy {
                 return Err(invalid_line());
             }
         }
-        if pins.values().any(|entry| entry.module.is_none()) {
-            return Err(BuildError::Invalid(
-                "go.sum is missing a go.mod checksum".into(),
-            ));
-        }
         Ok(pins)
+    }
+
+    /// A hash as `go.sum` has it.
+    pub(in crate::derivation::fixed) fn sum(hash: &[u8; 32]) -> String {
+        format!("h1:{}", BASE64_STANDARD.encode(hash))
+    }
+
+    /// Go's h1 of a `go.mod` file.
+    pub(in crate::derivation::fixed) fn file_hash(contents: &[u8]) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        summary_line(&mut hash, "go.mod", &Sha256::digest(contents));
+        hash.finalize().into()
+    }
+
+    /// Go's h1 sorts full ZIP names and hashes each name beside its content digest.
+    /// <https://pkg.go.dev/golang.org/x/mod/sumdb/dirhash#Hash1>
+    pub(in crate::derivation::fixed) fn zip_hash<R: Read + Seek>(
+        &self,
+        archive: &mut ZipArchive<R>,
+        remaining: &mut usize,
+    ) -> io::Result<[u8; 32]> {
+        let prefix = format!("{self}/");
+        let mut hashes = BTreeMap::new();
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index)?;
+            let name = std::str::from_utf8(entry.name_raw())
+                .map_err(|_| invalid("invalid Go module ZIP path"))?;
+            let path = name
+                .strip_prefix(&prefix)
+                .ok_or_else(|| invalid("incorrect Go module ZIP prefix"))?;
+            let directory = entry.is_dir();
+            let path = path.strip_suffix('/').unwrap_or(path);
+            if !(directory && path.is_empty())
+                && path.split('/').any(|part| {
+                    matches!(part, "" | "." | "..")
+                        || part.contains('\\')
+                        || part.chars().any(char::is_control)
+                })
+            {
+                return Err(invalid("invalid Go module ZIP path"));
+            }
+            let kind = entry.unix_mode().unwrap_or(0) & 0o170000;
+            if (directory && !matches!(kind, 0 | 0o040000))
+                || (!directory && !matches!(kind, 0 | 0o100000))
+                || !matches!(
+                    entry.compression(),
+                    CompressionMethod::Stored | CompressionMethod::Deflated
+                )
+            {
+                return Err(invalid("unsupported Go module ZIP entry"));
+            }
+            let size = usize::try_from(entry.size())
+                .map_err(|_| invalid("Go module ZIP exceeds size limit"))?;
+            *remaining = remaining
+                .checked_sub(size)
+                .ok_or_else(|| invalid("Go module ZIPs exceed aggregate checksum byte limit"))?;
+            let name = name.to_owned();
+            let mut hash = Sha256::new();
+            let read = io::copy(
+                &mut entry.take(size as u64 + 1),
+                &mut DigestWriter(&mut hash),
+            )?;
+            if read != size as u64 || (directory && size != 0) {
+                return Err(invalid("incorrect Go module ZIP entry size"));
+            }
+            if hashes.insert(name, hash.finalize()).is_some() {
+                return Err(invalid("duplicate Go module ZIP entry"));
+            }
+        }
+        let mut summary = Sha256::new();
+        for (name, hash) in hashes {
+            summary_line(&mut summary, &name, &hash);
+        }
+        Ok(summary.finalize().into())
     }
 }
 
@@ -222,10 +307,7 @@ impl crate::LocalFlake {
         let text = std::str::from_utf8(contents)
             .map_err(|_| BuildError::Invalid("expected UTF-8 go.sum".into()))?;
         let pins = PublicGoProxy::parse_pins(text, |_| true)?;
-        Ok(pins
-            .into_keys()
-            .map(|m| format!("{}@{}", m.path, m.version))
-            .collect())
+        Ok(pins.into_keys().map(|module| module.to_string()).collect())
     }
 }
 
@@ -244,77 +326,13 @@ fn download<R: Read>(
     let mut bytes = Vec::new();
     fetch(&url)
         .and_then(|body| body.take(limit as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|source| BuildError::Fetch { url, source })?;
+        .map_err(|source| BuildError::fetch(&url, source))?;
     charge(limit, bytes.len())?;
     Ok(bytes)
 }
 
 fn checksum_error(path: &str) -> BuildError {
     BuildError::Invalid(format!("Go module checksum mismatch for {path}"))
-}
-
-// Go's h1 sorts full ZIP names and hashes each name beside its content digest.
-// https://pkg.go.dev/golang.org/x/mod/sumdb/dirhash#Hash1
-fn zip_hash(
-    module: &GoModule,
-    bytes: &[u8],
-    limits: TarballLimits,
-    remaining: &mut usize,
-) -> io::Result<[u8; 32]> {
-    let mut archive = unzip::open(Cursor::new(bytes), limits.entries, false)?;
-    let prefix = format!("{}@{}/", module.path, module.version);
-    let mut hashes = BTreeMap::new();
-    for index in 0..archive.len() {
-        let entry = archive.by_index(index)?;
-        let name = std::str::from_utf8(entry.name_raw())
-            .map_err(|_| invalid("invalid Go module ZIP path"))?;
-        let path = name
-            .strip_prefix(&prefix)
-            .ok_or_else(|| invalid("incorrect Go module ZIP prefix"))?;
-        let directory = entry.is_dir();
-        let path = path.strip_suffix('/').unwrap_or(path);
-        if !(directory && path.is_empty())
-            && path.split('/').any(|part| {
-                matches!(part, "" | "." | "..")
-                    || part.contains('\\')
-                    || part.chars().any(char::is_control)
-            })
-        {
-            return Err(invalid("invalid Go module ZIP path"));
-        }
-        let kind = entry.unix_mode().unwrap_or(0) & 0o170000;
-        if (directory && !matches!(kind, 0 | 0o040000))
-            || (!directory && !matches!(kind, 0 | 0o100000))
-            || !matches!(
-                entry.compression(),
-                CompressionMethod::Stored | CompressionMethod::Deflated
-            )
-        {
-            return Err(invalid("unsupported Go module ZIP entry"));
-        }
-        let size = usize::try_from(entry.size())
-            .map_err(|_| invalid("Go module ZIP exceeds size limit"))?;
-        *remaining = remaining
-            .checked_sub(size)
-            .ok_or_else(|| invalid("Go module ZIPs exceed aggregate checksum byte limit"))?;
-        let name = name.to_owned();
-        let mut hash = Sha256::new();
-        let read = io::copy(
-            &mut entry.take(size as u64 + 1),
-            &mut DigestWriter(&mut hash),
-        )?;
-        if read != size as u64 || (directory && size != 0) {
-            return Err(invalid("incorrect Go module ZIP entry size"));
-        }
-        if hashes.insert(name, hash.finalize()).is_some() {
-            return Err(invalid("duplicate Go module ZIP entry"));
-        }
-    }
-    let mut summary = Sha256::new();
-    for (name, hash) in hashes {
-        summary_line(&mut summary, &name, &hash);
-    }
-    Ok(summary.finalize().into())
 }
 
 fn summary_line(summary: &mut Sha256, name: &str, hash: &[u8]) {

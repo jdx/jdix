@@ -319,7 +319,12 @@ impl Graph {
 /// Check a lock's text against the size [Graph::parse] accepts, so a lock
 /// that is written can be read again.
 pub(super) fn check_size(text: &str) -> Result<(), BuildError> {
-    if text.len() > MAX_LOCK_BYTES {
+    check_length(text.len())
+}
+
+/// Check the length of a part of a lock, to stop before the rest is made.
+pub(super) fn check_length(bytes: usize) -> Result<(), BuildError> {
+    if bytes > MAX_LOCK_BYTES {
         return Err(invalid("lock file exceeds 4 MiB"));
     }
     Ok(())

@@ -839,7 +839,7 @@ impl StorePlan {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn write_etc(etc: &Path) -> io::Result<()> {
+    pub(crate) fn write_etc(etc: &Path) -> io::Result<()> {
         fs::write(
             etc.join("passwd"),
             "root:x:0:0:Nix build user:/build:/noshell\n\
@@ -880,15 +880,29 @@ impl StorePlan {
         if !status.success() {
             return Err(BuildError::Failed(status));
         }
-        remove_tree(&build)?;
-        remove_tree(&etc)?;
+        // The sandbox is gone and nothing below reads these directories.
+        // Outputs share no files with them: they were separate mounts, which
+        // hard links can't cross. Unpacked sources can take as long to delete
+        // as the outputs take to check.
+        clean_beside(
+            || {
+                remove_tree(&build)?;
+                remove_tree(&etc)
+            },
+            || self.collect(&store),
+        )
+    }
+
+    /// Move the outputs out of the private `store`, normalize and audit them.
+    #[cfg(not(target_os = "macos"))]
+    fn collect(&self, store: &Path) -> Result<Built, BuildError> {
         // Bubblewrap leaves an empty mount point for every bind-mounted object
         // and a symlink for every symlink-root input. Discard any stray entries
         // the builder wrote into `/nix/store` (such as `/nix/store/.links` from
         // nested Nix tools), matching Nix's ephemeral chroot `/nix/store`.
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
         let mut seen_inputs = 0;
-        for entry in fs::read_dir(&store)? {
+        for entry in fs::read_dir(store)? {
             let entry = entry?;
             let name = entry.file_name();
             if name.to_str().is_some_and(|n| outputs.contains(n)) {
@@ -918,7 +932,7 @@ impl StorePlan {
             }
         }
         if seen_inputs != self.closure.len() {
-            return Err(BuildError::Output(store.clone()));
+            return Err(BuildError::Output(store.to_owned()));
         }
         for output in &outputs {
             let path = self.directory.join(output);
@@ -932,9 +946,34 @@ impl StorePlan {
             fs::rename(&built, &path)?;
             crate::output::canonicalize(&path, 0)?;
         }
-        fs::remove_dir(&store)?;
+        fs::remove_dir(store)?;
         self.audit()
     }
+}
+
+/// Run `work` while `clean` runs on another thread, and return only once both
+/// have finished. A failed cleanup is the error, even if `work` failed too.
+#[cfg(not(target_os = "macos"))]
+fn clean_beside<T>(
+    clean: impl Fn() -> io::Result<()> + Sync,
+    work: impl FnOnce() -> Result<T, BuildError>,
+) -> Result<T, BuildError> {
+    std::thread::scope(|scope| {
+        let cleaning = std::thread::Builder::new()
+            .name("jdix-clean".into())
+            .spawn_scoped(scope, &clean);
+        let Ok(cleaning) = cleaning else {
+            // Without another thread, one after the other still works.
+            clean()?;
+            return work();
+        };
+        let result = work();
+        match cleaning.join() {
+            Ok(cleaned) => cleaned?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        result
+    })
 }
 
 #[cfg(unix)]
@@ -1075,6 +1114,69 @@ mod tests {
         fs::set_permissions(&top, fs::Permissions::from_mode(0o555)).unwrap();
         remove_tree(&top).unwrap();
         assert!(!top.exists());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn scratch_cleanup_overlaps_the_work_and_ends_first() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let build = tmp.path().join("build");
+        fs::create_dir(&build).unwrap();
+        fs::write(build.join("f"), "").unwrap();
+        // Each side waits for the other, so neither can run first alone.
+        let (cleaning, started) = mpsc::channel();
+        let (working, work_started) = mpsc::channel();
+        let work_started = std::sync::Mutex::new(work_started);
+        let wait = Duration::from_secs(20);
+        let clean = || {
+            cleaning.send(()).unwrap();
+            work_started
+                .lock()
+                .unwrap()
+                .recv_timeout(wait)
+                .map_err(io::Error::other)?;
+            // Still deleting when the work is done.
+            std::thread::sleep(Duration::from_millis(50));
+            remove_tree(&build)
+        };
+        let result = clean_beside(clean, || {
+            started.recv_timeout(wait).map_err(io::Error::other)?;
+            assert!(build.exists());
+            working.send(()).unwrap();
+            Ok(42)
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert!(!build.exists());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_failed_scratch_cleanup_fails_the_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Fails for every user, root included: its parent is a file.
+        let file = tmp.path().join("file");
+        fs::write(&file, "").unwrap();
+        let stuck = file.join("build");
+        let expected = remove_tree(&stuck).unwrap_err().kind();
+        let fails = |result: Result<(), BuildError>| matches!(result, Err(BuildError::Io(e)) if e.kind() == expected);
+        assert!(fails(clean_beside(|| remove_tree(&stuck), || Ok(()))));
+        // The cleanup's error comes first, as when it ran first.
+        let output = || Err(BuildError::Output(file.clone()));
+        assert!(fails(clean_beside(|| remove_tree(&stuck), output)));
+        // Work that fails still waits for the cleanup and keeps its own error.
+        let build = tmp.path().join("build");
+        fs::create_dir(&build).unwrap();
+        let clean = || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            remove_tree(&build)
+        };
+        assert!(matches!(
+            clean_beside(clean, output),
+            Err(BuildError::Output(path)) if path == file
+        ));
+        assert!(!build.exists());
     }
 
     #[test]

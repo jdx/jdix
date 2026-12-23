@@ -445,7 +445,10 @@ impl Session {
         match err {
             jdix_nix_build::BuildError::Eval(err) => {
                 if matches!(err, jdix_nix_eval::Error::MissingAttribute(_)) {
-                    Error::msg(format!("flake '{}' {err}", flake.url()))
+                    Error::msg(format!(
+                        "flake '{}' {err}",
+                        jdix_core::redact::url(&flake.url())
+                    ))
                 } else {
                     Error::msg(err.to_string())
                 }
@@ -1527,7 +1530,8 @@ fn substitute_from(
             if let Err(err) = &result
                 && !is_missing(err)
             {
-                on_debug(format!("{base}/{key}: {err}"));
+                let url = jdix_core::redact::url(&format!("{base}/{key}"));
+                on_debug(format!("{url}: {err}"));
             }
             result
         },
@@ -2627,5 +2631,62 @@ mod tests {
         let err = update(&flake).unwrap_err().to_string();
         assert!(err.contains("input 'sub/a/b'"), "{err}");
         assert!(err.contains("the downloaded flake itself"), "{err}");
+    }
+
+    #[test]
+    fn no_text_shows_the_secret_of_a_cache() {
+        let bases = [
+            "http://user:SECRET@cache.example".to_owned(),
+            "http://cache.example/?token=SECRET".to_owned(),
+        ];
+        let proxy = jdix_http::Proxy {
+            url: "http://user:SECRET@proxy.example:1".into(),
+            no_proxy: Vec::new(),
+        };
+        let http = Http {
+            offline: false,
+            connect_timeout: 1,
+            proxy: Some(proxy.clone()),
+        };
+        let mut shown = Vec::new();
+        let result = substitute_from(&bases, &http, "nix-cache-info", |msg| shown.push(msg));
+        shown.push(result.err().unwrap().to_string());
+        assert!(shown[0].starts_with("http://***@cache.example/nix-cache-info: "));
+        assert!(shown[1].starts_with("http://cache.example/?token=***: "));
+        let settings = Settings {
+            root: "/r".into(),
+            cache_dir: "/c".into(),
+            substituters: bases.into(),
+            trusted_public_keys: Vec::new(),
+            offline: false,
+            connect_timeout: 1,
+            system: None,
+            warn_dirty: false,
+            proxy: Some(proxy),
+            home: None,
+            cores: None,
+            access_tokens: vec!["h.example=SECRET".into()],
+            auto_gc: crate::store::AutoGcPolicy::default(),
+        };
+        shown.push(format!("{settings:?}"));
+        for reference in [
+            "https://user:SECRET@h.example/a.tar.gz",
+            "ftp://user:SECRET@h.example/a.tar.gz",
+            "x:user:SECRET@h.example",
+            "github:?token=SECRET",
+            "a/b?token=SECRET",
+            "a b?token=SECRET",
+        ] {
+            let error = match crate::flakeref::parse_flake(reference, None) {
+                Ok(parsed) => crate::source::open(&crate::Quiet, false, &parsed)
+                    .err()
+                    .map(|error| error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            shown.push(error.unwrap());
+        }
+        for text in shown {
+            assert!(!text.contains("SECRET"), "{text}");
+        }
     }
 }

@@ -91,16 +91,23 @@ fn signed_dependency_cannot_shadow_a_shell_tool() {
     let mut cmd = Command::new("never-executed");
     let mut fds = Vec::new();
     let (bad, bad_headers) = libraries(&mut conflicting, b"another signed tool");
-    assert!(bad.mounts.attach(&existing, &mut cmd, &mut fds).is_err());
+    assert!(bad.mounts.attach(&existing, &mut cmd, &mut fds, 3).is_err());
     assert!(fds.is_empty());
     assert_eq!(cmd.get_args().count(), 0);
     let (good, good_headers) = libraries(&mut matching, b"tool");
-    good.mounts.attach(&existing, &mut cmd, &mut fds).unwrap();
+    good.mounts
+        .attach(&existing, &mut cmd, &mut fds, 3)
+        .unwrap();
     assert_eq!(fds.len(), 1);
     assert_eq!(
         cmd.get_args().collect::<Vec<_>>(),
         ["--ro-bind-fd", "4", LIBRARY]
     );
+    // Descriptors reserved for a view are never reused.
+    good.mounts
+        .attach(&existing, &mut cmd, &mut Vec::new(), 9)
+        .unwrap();
+    assert!(cmd.get_args().skip(3).eq(["--ro-bind-fd", "10", LIBRARY]));
     drop((fds, bad, good));
     // Fixture cleans single directories. Allow removal of the nested headers too.
     for path in [good_headers, bad_headers] {

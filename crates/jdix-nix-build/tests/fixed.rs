@@ -5,6 +5,9 @@
 //! rewrite their URLs and hashes and serve made-up bytes.
 #![cfg(target_os = "linux")]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use jdix_nix_build::{
     BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Input,
@@ -928,6 +931,41 @@ fn older_fetchzip_scripts_unpack_their_archives() {
             );
         }
     }
+}
+
+/// The script takes a root called `-n` for an option, which is only known once
+/// the archive is there. Then the other URL of the same output is not tried.
+#[test]
+fn a_refusal_after_a_download_is_final() {
+    const SECOND_DRV: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-hello.drv";
+    let script = old_fetchzip("a.tar", false, OLD_FETCHZIP_END);
+    let [first, second] = ["https://one.invalid/a", "https://two.invalid/a"].map(|url| {
+        let env = [
+            ("urls", url),
+            ("downloadToTemp", "1"),
+            ("outputHashMode", "recursive"),
+            ("postFetch", &script),
+        ];
+        unstructured(&env, tree_of("f")).0["derivations"][HELLO_DRV].clone()
+    });
+    let doc = json!({ "version": 4, "derivations": { HELLO_DRV: first, SECOND_DRV: second } });
+    let server = Server::new(&[
+        ("https://one.invalid/a", &tar_of(&["-n/f"])),
+        ("https://two.invalid/a", &tar_of(&["root/f"])),
+    ]);
+    let s = scratch();
+    let error = plan(&doc, SECOND_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("option of echo")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), ["https://one.invalid/a"]);
 }
 
 #[test]
@@ -2653,8 +2691,17 @@ fi
         )
     };
 
+    let patch = |urls: &[&str], hash| {
+        let (mut doc, path) = hello(urls, hash);
+        doc["derivations"][HELLO_DRV]["structuredAttrs"]["nativeBuildInputs"] = json!([
+            "/nix/store/11111111111111111111111111111111-curl-8.23.0-dev",
+            "/nix/store/00000000000000000000000000000000-patchutils-0.3.3",
+        ]);
+        (doc, path)
+    };
+
     // 1. Plain fetchpatch normalizes and sorts the unified diff.
-    let (mut doc, path) = hello(
+    let (mut doc, path) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_all)),
     );
@@ -2674,7 +2721,7 @@ fi
     assert_eq!(fs::read(&output.object.path).unwrap(), normalized_all);
 
     // 2. fetchpatch with `includes` filters by -p1 path.
-    let (mut doc, path) = hello(
+    let (mut doc, path) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_only_z)),
     );
@@ -2695,7 +2742,7 @@ fi
     assert_eq!(fs::read(&output.object.path).unwrap(), normalized_only_z);
 
     // 3. Mismatched hash fails closed and cleans up the build directory.
-    let (mut doc, _) = hello(
+    let (mut doc, _) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(b"wrong")),
     );
@@ -2716,7 +2763,7 @@ fi
     assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
 
     // 4. Trailing custom postFetch commands remain unsupported.
-    let (mut doc, _) = hello(
+    let (mut doc, _) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_all)),
     );
@@ -2749,7 +2796,7 @@ fi
         ("-i src/z.txt", normalized_only_z.as_slice()),
         ("-i 'src/z.txt'", normalized_only_z.as_slice()),
     ] {
-        let (mut doc, path) = hello(
+        let (mut doc, path) = patch(
             &["https://example.invalid/fix.patch"],
             FixedHash::Flat(sha256(expected)),
         );
@@ -2771,7 +2818,7 @@ fi
     }
 
     // Trailing commands on the nixpkgs variant remain rejected.
-    let (mut doc, _) = hello(
+    let (mut doc, _) = patch(
         &["https://example.invalid/fix.patch"],
         FixedHash::Flat(sha256(normalized_all)),
     );
@@ -2790,6 +2837,74 @@ fi
         matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
         "{error}"
     );
+
+    // 6. fetchpatch2 has the same script but another patchutils, which keeps
+    // Git headers. Without a known patchutils nothing is downloaded.
+    let with_headers = b"\
+diff --git a/src/z.txt b/src/z.txt
+index 1111111..2222222 100644
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@
+ keep
+-old_z
++new_z
+";
+    let run = |tools: Value, env: bool| {
+        const URL: &str = "https://example.invalid/fix.patch";
+        let hash = sha256(with_headers);
+        let script = post_fetch("-i 'src/z.txt'", "");
+        let (doc, path) = if env {
+            let tools = tools.as_array().unwrap();
+            let tools: Vec<_> = tools.iter().map(|tool| tool.as_str().unwrap()).collect();
+            unstructured(
+                &[
+                    ("urls", URL),
+                    ("nativeBuildInputs", &tools.join(" ")),
+                    ("postFetch", &script),
+                ],
+                FixedHash::Flat(hash),
+            )
+        } else {
+            let (mut doc, path) = hello(&[URL], FixedHash::Flat(hash));
+            let attrs = &mut doc["derivations"][HELLO_DRV]["structuredAttrs"];
+            attrs["postFetch"] = json!(script);
+            attrs["nativeBuildInputs"] = tools;
+            (doc, path)
+        };
+        let s = scratch();
+        let server = Server::new(&[(URL, raw_patch)]);
+        let result = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+            .map(|mut outputs| {
+                let output = outputs.remove("out").unwrap();
+                assert_eq!(output.object.store_path, path);
+                fs::read(&output.object.path).unwrap()
+            });
+        (result, server.requests().len())
+    };
+    let patchutils = |version: &str| {
+        json!([
+            "/nix/store/11111111111111111111111111111111-curl-8.23.0-dev",
+            format!("/nix/store/00000000000000000000000000000000-patchutils-{version}"),
+        ])
+    };
+    for env in [false, true] {
+        let (result, requests) = run(patchutils("0.4.2"), env);
+        assert_eq!((result.unwrap(), requests), (with_headers.to_vec(), 1));
+        for tools in [json!([]), patchutils("0.4.3")] {
+            let (result, requests) = run(tools, env);
+            assert!(
+                matches!(&result, Err(BuildError::Unsupported(m)) if m.contains("postFetch")),
+                "{result:?}"
+            );
+            assert_eq!(requests, 0);
+        }
+    }
 }
 
 /// How the writer of a ZIP archive stores the checksum and sizes of an entry.
@@ -3338,5 +3453,35 @@ fn legacy_sha1_and_md5_substitute_from_cache_but_refuse_local_download() {
             .unwrap_err();
         assert!(matches!(error, BuildError::Unsupported(_)), "{error}");
         assert!(upstream.requests().is_empty());
+    }
+}
+
+#[test]
+fn no_error_shows_the_secret_in_a_url_of_fetchurl() {
+    let mut urls = secrets::urls("files.example.invalid/a");
+    urls.extend([
+        "mirror://user:SECRET@x".into(),
+        "mirror://x?token=SECRET".into(),
+    ]);
+    for url in urls {
+        let s = scratch();
+        let (doc, _) = hello(&[&url], FixedHash::Flat(sha256(b"x")));
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .and_then(|graph| {
+                graph.execute_trusted_with_fetcher(
+                    &mut BuildCache::default(),
+                    &mut Fetcher::new(secrets::refuse),
+                )
+            })
+            .err()
+            .unwrap();
+        secrets::check(&error, &url);
+        if let BuildError::Fetch { url, source } = &error {
+            assert!(url.starts_with("https://files.example.invalid/a?"), "{url}");
+            assert!(
+                source.to_string().ends_with(": HTTP status 403"),
+                "{source}"
+            );
+        }
     }
 }
