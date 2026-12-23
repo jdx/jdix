@@ -153,7 +153,10 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
     if let Some(path) = base.strip_prefix("path:") {
         let path = decode(reference, path)?;
         if !path.starts_with('/') {
-            return Err(unsupported(reference, "relative path inputs"));
+            return Err(unsupported(
+                reference,
+                "a relative path can only be an input of a flake, without options",
+            ));
         }
         attrs.insert("type".into(), "path".into());
         attrs.insert("path".into(), path.into());

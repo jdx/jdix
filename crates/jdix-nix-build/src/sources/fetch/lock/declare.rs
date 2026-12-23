@@ -29,10 +29,22 @@ fn invalid(reason: impl std::fmt::Display) -> BuildError {
     BuildError::Invalid(format!("flake.nix: {reason}"))
 }
 
-/// Evaluate `inputs` of a flake. A flake without inputs has none.
-pub(super) fn inputs(flake_nix: &str) -> Result<BTreeMap<String, Declaration>, BuildError> {
+impl Declaration {
+    /// Whether this or an override below it has a relative path.
+    pub(super) fn names_relative(&self) -> bool {
+        self.reference.as_ref().is_some_and(own::is_relative)
+            || self.inputs.values().any(Self::names_relative)
+    }
+}
+
+/// Evaluate `inputs` of a flake in `dir` of its source. A flake without inputs has
+/// none.
+pub(super) fn inputs(
+    flake_nix: &str,
+    dir: &str,
+) -> Result<BTreeMap<String, Declaration>, BuildError> {
     let mut out = BTreeMap::new();
-    for (name, value) in evaluate(flake_nix)? {
+    for (name, value) in evaluate(flake_nix, dir)? {
         // `inputs.self` sets options of the flake itself.
         if name == "self" {
             continue;
@@ -42,13 +54,6 @@ pub(super) fn inputs(flake_nix: &str) -> Result<BTreeMap<String, Declaration>, B
     Ok(out)
 }
 
-/// How a flake names an input.
-pub(super) enum Named {
-    Reference(Attrs),
-    /// By a path literal, whose text is not known. See [names_literal].
-    Literal,
-}
-
 /// The references that a flake names, by input path from that flake: for its
 /// inputs and as overrides below them. The flake is in `dir` of its source. One
 /// that this module cannot read is left out, so a caller must not take its absence
@@ -56,9 +61,9 @@ pub(super) enum Named {
 pub(super) fn references(
     flake_nix: &str,
     dir: &str,
-) -> Result<Vec<(Vec<String>, Named)>, BuildError> {
+) -> Result<Vec<(Vec<String>, Attrs)>, BuildError> {
     let mut out = Vec::new();
-    for (name, value) in evaluate_marked(flake_nix, dir)? {
+    for (name, value) in evaluate(flake_nix, dir)? {
         if name != "self" {
             collect_references(vec![name], value, &mut out);
         }
@@ -73,7 +78,7 @@ type NamedOverride = (Vec<String>, Result<Declaration, String>);
 /// comes with the reason, which matters only to a caller that needs it.
 pub(super) fn overrides(flake_nix: &str, dir: &str) -> Result<Vec<NamedOverride>, BuildError> {
     let mut out = Vec::new();
-    for (name, value) in evaluate_marked(flake_nix, dir)? {
+    for (name, value) in evaluate(flake_nix, dir)? {
         if name != "self" {
             collect_overrides(vec![name], value, &mut out);
         }
@@ -110,59 +115,86 @@ fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverrid
         _ => {}
     }
     if is_override {
-        let declaration = if fields.get("url") == Some(&Value::Bool(true)) {
-            Err("relative path inputs".to_owned())
-        } else {
-            declaration(&path.join("/"), &Value::Attrs(fields), 0).map_err(|err| err.to_string())
-        };
+        let declaration =
+            declaration(&path.join("/"), &Value::Attrs(fields), 0).map_err(|err| err.to_string());
         out.push((path, declaration));
     }
 }
 
-// Evaluate `inputs`. A path literal as a URL stops that. Put `true` in its place,
-// which is no valid URL.
-fn evaluate_marked(flake_nix: &str, dir: &str) -> Result<BTreeMap<String, Value>, BuildError> {
-    evaluate(flake_nix).or_else(|err| {
-        let question = format!("let {MARK_LITERALS} in mark (flake.inputs or {{ }})");
-        match evaluate_in(flake_nix, dir, &question) {
-            Some(Value::Attrs(inputs)) => Ok(inputs),
-            _ => Err(err),
-        }
-    })
+// Evaluate `inputs`. A path literal as a URL stops that. Put the relative path in its
+// place that Nix locks for it: in normal form, from the directory of the flake.
+fn evaluate(flake_nix: &str, dir: &str) -> Result<BTreeMap<String, Value>, BuildError> {
+    let value = jdix_nix_eval::evaluate_flake_inputs(flake_nix)
+        .map_err(invalid)
+        .or_else(|err| {
+            let question = format!("let {MARK_LITERALS} in mark (flake.inputs or {{ }})");
+            let mut inputs = evaluate_in(flake_nix, dir, &question).ok_or(err)?;
+            read_literals(&mut inputs, dir);
+            Ok::<_, BuildError>(inputs)
+        })?;
+    let Value::Attrs(inputs) = value else {
+        return Err(invalid("'inputs' is not an attribute set"));
+    };
+    Ok(inputs)
 }
 
 const MARK_LITERALS: &str = "
   mark = inputs: if !builtins.isAttrs inputs then inputs else
     builtins.mapAttrs (name: input: if !builtins.isAttrs input then input else input
-      // (if builtins.isPath (input.url or null) then { url = true; } else { })
+      // (if builtins.isPath (input.url or null)
+          then { url = { path = toString input.url; root = toString ./.; }; } else { })
       // (if input ? inputs then { inputs = mark input.inputs; } else { })) inputs;";
 
-/// Whether the URL that a flake in `dir` of its source has for the input at `path`
-/// is a path literal that leads to the same place as `relative`, a path from that
-/// directory. Neither can leave the source.
-pub(super) fn names_literal(flake_nix: &str, dir: &str, path: &[String], relative: &str) -> bool {
-    let Some(target) = own::join(dir, relative) else {
-        return false;
+// One that leads out of the source stays as MARK_LITERALS made it.
+fn read_literals(inputs: &mut Value, dir: &str) {
+    let Value::Attrs(inputs) = inputs else {
+        return;
     };
-    let select: String = path
-        .iter()
-        .map(|name| format!(".inputs.{}", string(name)))
-        .collect();
-    let question = format!("flake{select}.url == {}", source_path(&target));
-    evaluate_in(flake_nix, dir, &question) == Some(Value::Bool(true))
+    for input in inputs.values_mut() {
+        let Value::Attrs(fields) = input else {
+            continue;
+        };
+        if let Some(Value::Attrs(literal)) = fields.get("url")
+            && let (Some(Value::String(path)), Some(Value::String(root))) =
+                (literal.get("path"), literal.get("root"))
+        {
+            let below = path
+                .strip_prefix(root.as_str())
+                .filter(|path| path.is_empty() || path.starts_with('/'));
+            if let Some(path) = below {
+                let url = format!("path:{}", path_from(dir, path));
+                fields.insert("url".into(), Value::String(url));
+            }
+        }
+        if let Some(nested) = fields.get_mut("inputs") {
+            read_literals(nested, dir);
+        }
+    }
 }
 
-// A Nix string, and the path of an entry in the source of [evaluate_in].
+// The way from one directory of a source to another place in it.
+fn path_from(dir: &str, target: &str) -> String {
+    let split = |path: &str| -> Vec<String> {
+        let parts = path.split('/').filter(|part| !part.is_empty());
+        parts.map(str::to_owned).collect()
+    };
+    let (from, to) = (split(dir), split(target));
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut path = vec!["..".to_owned(); from.len() - shared];
+    path.extend_from_slice(&to[shared..]);
+    if path.is_empty() {
+        return ".".into();
+    }
+    path.join("/")
+}
+
+// A Nix string.
 fn string(text: &str) -> String {
     let text = text
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace("${", "\\${");
     format!("\"{text}\"")
-}
-
-fn source_path(path: &str) -> String {
-    format!("(./. + {})", string(&format!("/{path}")))
 }
 
 // Evaluate an expression that has the flake as `flake`. The flake is the only file
@@ -174,13 +206,16 @@ fn evaluate_in(flake_nix: &str, dir: &str, expression: &str) -> Option<Value> {
     let source = LargeSource::verify(&nar, &nar_hash(&nar)).ok()?;
     CompatibilityTarget::Nix2_36
         .evaluate_archive(
-            &format!("let flake = import {}; in {expression}", source_path(&file)),
+            &format!(
+                "let flake = import (./. + {}); in {expression}",
+                string(&format!("/{file}"))
+            ),
             &source,
         )
         .ok()
 }
 
-fn collect_references(path: Vec<String>, value: Value, out: &mut Vec<(Vec<String>, Named)>) {
+fn collect_references(path: Vec<String>, value: Value, out: &mut Vec<(Vec<String>, Attrs)>) {
     let Value::Attrs(mut fields) = value else {
         return;
     };
@@ -192,26 +227,17 @@ fn collect_references(path: Vec<String>, value: Value, out: &mut Vec<(Vec<String
             collect_references([path.as_slice(), &[name]].concat(), value, out);
         }
     }
-    let reference = match fields.get("url") {
-        Some(Value::Bool(true)) => {
-            out.push((path, Named::Literal));
-            return;
-        }
-        Some(Value::String(url)) if fields.keys().all(|key| key == "url" || key == "flake") => {
-            relative_url(url)
-        }
+    let Ok(declared) = declaration(&path.join("/"), &Value::Attrs(fields), 0) else {
+        return;
+    };
+    // An input without a reference has its name looked up in a registry.
+    let named = || match path.as_slice() {
+        [name] if declared.follows.is_none() => Some(indirect(name)),
         _ => None,
     };
-    let reference = reference.or_else(|| {
-        let declared = declaration(&path.join("/"), &Value::Attrs(fields), 0).ok()?;
-        // An input without one has its name looked up in a registry.
-        let named = || match path.as_slice() {
-            [name] if declared.follows.is_none() => Some(indirect(name)),
-            _ => None,
-        };
-        declared.reference.or_else(named)
-    });
-    out.extend(reference.map(|reference| (path, Named::Reference(reference))));
+    if let Some(reference) = declared.reference.clone().or_else(named) {
+        out.push((path, reference));
+    }
 }
 
 // A relative path as a URL, as Nix locks it. Any other first component without a
@@ -236,8 +262,8 @@ fn relative_url(url: &str) -> Option<Attrs> {
 
 /// The `inputs.self` option that makes a flake's Git tree need more files than
 /// its own commit has, if one is set.
-pub(super) fn self_request(flake_nix: &str) -> Result<Option<&'static str>, BuildError> {
-    let Some(Value::Attrs(mut options)) = evaluate(flake_nix)?.remove("self") else {
+pub(super) fn self_request(flake_nix: &str, dir: &str) -> Result<Option<&'static str>, BuildError> {
+    let Some(Value::Attrs(mut options)) = evaluate(flake_nix, dir)?.remove("self") else {
         return Ok(None);
     };
     Ok(["submodules", "lfs"].into_iter().find(|name| {
@@ -245,14 +271,6 @@ pub(super) fn self_request(flake_nix: &str) -> Result<Option<&'static str>, Buil
             .remove(*name)
             .is_some_and(|value| value != Value::Bool(false))
     }))
-}
-
-fn evaluate(flake_nix: &str) -> Result<BTreeMap<String, Value>, BuildError> {
-    let value = jdix_nix_eval::evaluate_flake_inputs(flake_nix).map_err(invalid)?;
-    let Value::Attrs(inputs) = value else {
-        return Err(invalid("'inputs' is not an attribute set"));
-    };
-    Ok(inputs)
 }
 
 fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, BuildError> {
@@ -268,6 +286,11 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
     for (key, value) in fields {
         match (key.as_str(), value) {
             ("url", Value::String(text)) => url = Some(text.as_str()),
+            ("url", Value::Attrs(literal)) if literal.contains_key("root") => {
+                return Err(invalid(format!(
+                    "input '{name}': the path in 'url' leads out of the source of the flake"
+                )));
+            }
             ("flake", Value::Bool(flag)) => declaration.flake = Some(*flag),
             ("follows", Value::String(path)) => {
                 declaration.follows = Some(if path.is_empty() {
@@ -304,7 +327,14 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
             }
         }
     }
-    if let Some(url) = url {
+    if let Some(relative) = url.and_then(relative_url) {
+        if let Some(key) = attrs.keys().next() {
+            return Err(invalid(format!(
+                "input '{name}': '{key}' beside a relative path"
+            )));
+        }
+        declaration.reference = Some(relative);
+    } else if let Some(url) = url {
         let mut parsed =
             reference::parse(url).map_err(|err| super::in_input(&[name.to_owned()], err))?;
         declaration.unread_options = !reference::plain_git_options(url);
@@ -319,12 +349,35 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         reference::check_attrs(name, &attrs)?;
         declaration.reference = Some(attrs);
     }
+    if let Some(reference) = &declaration.reference {
+        check_relative(name, reference)?;
+    }
     if declaration.reference.is_some() && declaration.follows.is_some() {
         return Err(invalid(format!(
             "input '{name}' has both a reference and 'follows'"
         )));
     }
     Ok(declaration)
+}
+
+/// Evaluation reads no other relative path from a lock.
+pub(super) fn check_relative(name: &str, reference: &Attrs) -> Result<(), BuildError> {
+    if !own::is_relative(reference) {
+        return Ok(());
+    }
+    let plain = reference["path"].as_str().is_some_and(|path| {
+        !path.is_empty()
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-._/".contains(&b))
+    });
+    if reference.len() != 2 || !plain {
+        return Err(BuildError::Unsupported(format!(
+            "input '{name}': a relative path with options or with characters other than \
+             letters, digits and '+-._/'"
+        )));
+    }
+    Ok(())
 }
 
 fn declaration_at(
@@ -341,44 +394,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_literal_names_the_place_that_it_leads_to() {
+    fn a_literal_becomes_the_path_that_nix_locks() {
         let path = ["a", "b"].map(str::to_owned);
-        for (dir, literal, relative, same) in [
-            ("", "./b", "b", true),
-            ("", "./b", "./b", true),
-            ("", "./b", "c", false),
-            ("", "../b", "../b", false),
-            ("a", "../b", "../b", true),
-            ("a", "../b", "../x/../b", true),
-            ("a", "../b", "b", false),
-            ("a", "../a/b", "b", true),
-            ("a", "../a/b", "../b", false),
-            // Out of the source, also to come back.
-            ("a", "../../b", "../../b", false),
-            ("a", "../../b", "../b", false),
-            ("a", "../../a/b", "b", false),
-            ("a", "../b", "../../b", false),
-            ("a/c", "../../b", "../../b", true),
+        for (dir, literal, relative) in [
+            ("", "./b", Some("b")),
+            ("", "./.", Some(".")),
+            ("", "./b/../c/.", Some("c")),
+            ("a", "../b", Some("../b")),
+            ("a", "../a/b", Some("b")),
+            ("a", "../.", Some("..")),
+            ("a/c", "../../b", Some("../../b")),
             // Any directory name.
-            ("a b", "../b", "../b", true),
-            ("ü", "../b", "../b", true),
-            ("a\"", "../b", "../b", true),
-            ("a${x}", "../b", "../b", true),
+            ("a b", "../b", Some("../b")),
+            ("\u{fc}", "../b", Some("../b")),
+            ("a\"", "../b", Some("../b")),
+            ("a${x}", "../b", Some("../b")),
             // Not a literal path.
-            ("a", "\"path:../b\"", "../b", false),
+            ("a", "\"path:../b\"", Some("../b")),
+            // Out of the source, also to come back.
+            ("", "../b", None),
+            ("a", "../../b", None),
+            ("a", "../../a/b", None),
         ] {
             let flake = format!("{{ inputs.a.inputs.b.url = {literal}; outputs = _: {{ }}; }}");
-            let label = format!("{dir:?} {literal} {relative}");
-            assert_eq!(names_literal(&flake, dir, &path, relative), same, "{label}");
-            if same {
-                let named = references(&flake, dir).unwrap();
-                assert!(
-                    named
-                        .iter()
-                        .any(|(input, named)| *input == path && matches!(named, Named::Literal)),
-                    "{label}"
-                );
-            }
+            let named = references(&flake, dir).unwrap_or_default();
+            let named = named
+                .iter()
+                .find(|(input, _)| *input == path)
+                .map(|(_, attrs)| attrs["path"].as_str().unwrap())
+                .filter(|named| own::join(dir, named).is_some());
+            assert_eq!(named, relative, "{dir:?} {literal}");
         }
     }
 }

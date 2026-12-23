@@ -116,7 +116,14 @@ jdix eval --expr '1 + 2' --json
 
 Your own flakes can name a Git repository (`git+file:///work/lib`) or a directory (`path:/work/lib`) on your machine as an input. So can a flake that one of your flakes names this way. Any flake in a local directory counts as yours, including a repository that you cloned, so read the inputs of a clone before you lock it. `jdix` can lock an absolute `path:` input, but cannot evaluate it yet.
 
-A flake that `jdix` downloaded cannot. When `jdix lock`, `jdix update` or `--override-input` creates or updates a lock, an absolute local path that comes from a downloaded flake or its `flake.lock` is refused before `jdix` opens it. This is stricter than Nix 2.36.0, which accepts such an input. This does not change relative inputs inside a flake's source: an entry that `flake.lock` already has is kept until something resolves it again, for example `jdix update sub`. That still fails (`relative path inputs`), and so does locking an entry that `flake.lock` lacks. A flake at a relative path belongs to the flake that names it: `./sub` in your own flake is yours too, and `./sub` in a downloaded flake is not.
+A flake that `jdix` downloaded cannot. When `jdix lock`, `jdix update` or `--override-input` creates or updates a lock, an absolute local path that comes from a downloaded flake or its `flake.lock` is refused before `jdix` opens it. This is stricter than Nix 2.36.0, which accepts such an input. A flake at a relative path belongs to the flake that names it: `./sub` in your own flake is yours too, and `./sub` in a downloaded flake is not.
+
+An input can also be a relative path, such as `inputs.sub.url = "path:./sub"`, `"../lib"`, `./sub` or `{ type = "path"; path = "./sub"; }`. It starts at the directory of the `flake.nix` that names it, and `jdix lock` records it as Nix does:
+
+- The path cannot leave the source of that flake, also not through a symbolic link. A flake's directory cannot be a link or below one. With `flake = false`, Nix 2.36.0 also locks a path that leaves the source, and `jdix` refuses it.
+- In a Git repository, the source has only the files that Git tracks, with your uncommitted changes to them. Outside of one, it has every file.
+- The path can have only letters, digits and `+-._/`, and no options. Instead of `path:./sub?dir=x`, which Nix accepts, write `path:./sub/x`.
+- `jdix lock` keeps the inputs of `./sub` that `flake.lock` has. After you change them in `sub/flake.nix`, run `jdix update sub`, or `jdix update sub/NAME` for one of them.
 
 The same holds for a flake that you name by URL, such as `jdix build github:OWNER/REPO`. If its own `flake.lock` has an input with an absolute local path, `jdix` refuses the flake before it opens the path, even if the entry is complete and pinned. Replace each such input with `--override-input`, or clone the flake and open your checkout. A lock can still pin nixpkgs to the exact `/nix/store` path that its hash gives, because `jdix` takes those contents from its cache or a signed binary cache and never opens the path.
 
