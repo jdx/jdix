@@ -60,7 +60,7 @@ impl Work {
 
     /// Whether `path` is the root of another module.
     fn is_module(&mut self, tree: &Tree, path: &str) -> Result<bool, Stop> {
-        Ok(has_go_mod(&self.list(tree, path)?))
+        has_go_mod(tree, path, &self.list(tree, path)?)
     }
 }
 
@@ -156,7 +156,7 @@ pub(super) fn resolve(
                 continue;
             }
             let entries = listed.get(tree, dir, &path, depth, work)?;
-            if !path.is_empty() && has_go_mod(&entries) {
+            if !path.is_empty() && has_go_mod(tree, &join(dir, &path), &entries)? {
                 continue;
             }
             if let Some(name) = &literal {
@@ -253,9 +253,13 @@ pub(super) fn join(dir: &str, name: &str) -> String {
     }
 }
 
-fn has_go_mod(entries: &Entries) -> bool {
-    let kind = entries.get("go.mod");
-    kind.is_some_and(|kind| *kind != Kind::Directory)
+/// Whether the directory `path` with these entries has a `go.mod`. Here a
+/// directory of this name counts too, but not a link to nothing.
+fn has_go_mod(tree: &Tree, path: &str, entries: &Entries) -> Result<bool, Stop> {
+    Ok(match entries.get("go.mod") {
+        Some(Kind::Link) => tree.target(&join(path, "go.mod"))?.is_some(),
+        kind => kind.is_some(),
+    })
 }
 
 /// Whether a module may have a file of this name, and it is not of a version
@@ -626,12 +630,23 @@ mod tests {
             "p/d/other/x.txt",
             "p/empty/.x",
             "p/mod/go.mod",
+            "p/dir/go.mod/x.txt",
+            "p/links/broken/x.txt",
+            "p/links/file/x.txt",
+            "p/links/dir/x.txt",
         ] {
             let path = dir.path().join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, file).unwrap();
         }
-        std::os::unix::fs::symlink("a.txt", dir.path().join("p/link.txt")).unwrap();
+        for (target, link) in [
+            ("a.txt", "link.txt"),
+            ("nothing", "links/broken/go.mod"),
+            ("x.txt", "links/file/go.mod"),
+            ("../../d", "links/dir/go.mod"),
+        ] {
+            std::os::unix::fs::symlink(target, dir.path().join("p").join(link)).unwrap();
+        }
         let tree = directory(dir.path());
         let files = |pattern| {
             let files = resolve(
@@ -649,7 +664,12 @@ mod tests {
         assert_eq!(files("all:d").unwrap(), "d/.hidden d/_e/c.txt d/b.txt");
         assert_eq!(files("d/_*").unwrap(), "d/_e/c.txt");
         assert_eq!(files("d/.hidden").unwrap(), "d/.hidden");
+        assert_eq!(files("links").unwrap(), "links/broken/x.txt");
+        assert_eq!(files("links/broken").unwrap(), "links/broken/x.txt");
         for bad in [
+            "dir",
+            "links/file",
+            "links/dir",
             "*.txt",
             "link.txt",
             "none",

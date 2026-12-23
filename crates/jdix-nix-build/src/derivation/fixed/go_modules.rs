@@ -45,22 +45,104 @@ mod walk;
 
 const HOOK: &str = "buildGoModule";
 
-// The phases of nixpkgs since 24.05, with one space for all blanks.
+// The phases of nixpkgs since October 2020, as `one_line` writes them.
 const CONFIGURE: &str = "runHook preConfigure export GOCACHE=$TMPDIR/go-cache \
     export GOPATH=\"$TMPDIR/go\" cd \"";
 const DELETE_VENDOR: &str = "if [ ! -d vendor ]; then \
     echo \"vendor folder does not exist, 'deleteVendor' is not needed\" exit 10 \
     else rm -rf vendor fi ";
-const NO_VENDOR: &str = "if [ -d vendor ]; then \
-    echo \"vendor folder exists, please set 'vendorHash = null;' in your expression\" \
-    exit 10 fi ";
 const CERTIFICATES: &str = "export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE ";
 const VENDOR: &str = "if (( \"${NIX_DEBUG:-0}\" >= 1 )); then goModVendorFlags+=(-v) fi \
     go mod vendor \"${goModVendorFlags[@]}\" mkdir -p vendor runHook postBuild";
-const INSTALL: &str = "runHook preInstall cp -r --reflink=auto vendor $out \
-    if ! [ \"$(ls -A $out)\" ]; then \
-    echo \"vendor folder is empty, please set 'vendorHash = null;' in your expression\" \
-    exit 10 fi runHook postInstall";
+const PLAIN_VENDOR: &str = "go mod vendor mkdir -p vendor runHook postBuild";
+
+/// The parts of the phases that changed. All stop if the source has a `vendor`
+/// directory. Only the later ones stop if there is nothing to vendor, but that
+/// is always refused here.
+struct Phases {
+    no_vendor: &'static str,
+    vendor: &'static str,
+    install: &'static str,
+    /// Whether this is what nixpkgs has now.
+    current: bool,
+}
+
+macro_rules! no_vendor {
+    ($set:literal) => {
+        concat!(
+            "if [ -d vendor ]; then echo \"vendor folder exists, please set ",
+            $set,
+            " in your expression\" exit 10 fi "
+        )
+    };
+}
+
+macro_rules! install {
+    ($set:literal) => {
+        concat!(
+            "runHook preInstall cp -r --reflink=auto vendor $out ",
+            "if ! [ \"$(ls -A $out)\" ]; then echo \"vendor folder is empty, please set ",
+            $set,
+            " in your expression\" exit 10 fi runHook postInstall"
+        )
+    };
+}
+
+const PLAIN_INSTALL: &str = "runHook preInstall cp -r --reflink=auto vendor $out \
+    runHook postInstall";
+
+const COMMENTED_INSTALL: &str = "runHook preInstall \
+    # remove cached lookup results and tiles\n cp -r --reflink=auto vendor $out \
+    runHook postInstall";
+
+const PHASES: [Phases; 6] = [
+    // 0ba51a51f8 (2023-05-26), 23.11 and later.
+    Phases {
+        no_vendor: no_vendor!("'vendorHash = null;'"),
+        vendor: VENDOR,
+        install: install!("'vendorHash = null;'"),
+        current: true,
+    },
+    // 3feeedb5e2 (2023-02-06), 23.05.
+    Phases {
+        no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
+        vendor: VENDOR,
+        install: install!("'vendorHash = null;' or 'vendorSha256 = null;'"),
+        current: false,
+    },
+    // 0d5c464ad6 (2022-08-01), 22.11.
+    Phases {
+        no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
+        vendor: VENDOR,
+        install: PLAIN_INSTALL,
+        current: false,
+    },
+    // 06e270fd51 (2022-07-31).
+    Phases {
+        no_vendor: no_vendor!("'vendorSha256 = null;'"),
+        vendor: VENDOR,
+        install: PLAIN_INSTALL,
+        current: false,
+    },
+    // a4461b97c6 (2021-08-05), 21.11 and 22.05.
+    Phases {
+        no_vendor: no_vendor!("'vendorSha256 = null;'"),
+        vendor: PLAIN_VENDOR,
+        install: PLAIN_INSTALL,
+        current: false,
+    },
+    // 092aa94ca7 (2020-10-27), 21.05.
+    Phases {
+        no_vendor: no_vendor!("'vendorSha256 = null;'"),
+        vendor: PLAIN_VENDOR,
+        install: COMMENTED_INSTALL,
+        current: false,
+    },
+];
+
+/// Before Go 1.16 packages could not embed files, and `go mod vendor` was not
+/// compared with what is written here.
+const OLDEST_GO: u32 = 16;
 
 #[derive(Debug)]
 pub(super) struct GoModules {
@@ -129,10 +211,7 @@ fn parse(
     if method != Method::Nar {
         return Err(format!("{HOOK} requires a recursive output"));
     }
-    let phase = |key: &str| {
-        let text = attrs.get(key)?;
-        Ok::<_, String>(text.split_whitespace().collect::<Vec<_>>().join(" "))
-    };
+    let phase = |key: &str| Ok::<_, String>(one_line(&attrs.get(key)?));
     let build = phase("buildPhase")?;
     if build.contains("go mod download") {
         return Err(format!("{HOOK} proxyVendor is unsupported"));
@@ -146,13 +225,20 @@ fn parse(
         Some(rest) => (true, rest),
         None => (false, build),
     };
-    let build = build.strip_prefix(NO_VENDOR).ok_or_else(bad_build)?;
-    if build.strip_prefix(CERTIFICATES).unwrap_or(build) != VENDOR {
+    let is_build = |phases: &&Phases| {
+        build.strip_prefix(phases.no_vendor).is_some_and(|build| {
+            let certificates = build.strip_prefix(CERTIFICATES);
+            build == phases.vendor || (phases.current && certificates == Some(phases.vendor))
+        })
+    };
+    if !PHASES.iter().any(|phases| is_build(&phases)) {
         return Err(bad_build());
     }
-    if phase("installPhase")? != INSTALL {
-        return Err(unsupported("installPhase"));
-    }
+    let install = phase("installPhase")?;
+    let phases = PHASES
+        .iter()
+        .find(|phases| is_build(phases) && phases.install == install)
+        .ok_or_else(|| unsupported("installPhase"))?;
     if !attrs.flag("dontFixup")? {
         return Err(format!("{HOOK} requires dontFixup"));
     }
@@ -199,6 +285,14 @@ fn parse(
         "off" => true,
         _ => return Err(format!("{HOOK} GOWORK is unsupported")),
     };
+    let go = go_version(&attrs.get("nativeBuildInputs")?);
+    if let Some(minor @ ..OLDEST_GO) = go {
+        return Err(format!("{HOOK} with Go 1.{minor} is unsupported"));
+    }
+    // An unknown Go is taken for a recent one, which an older nixpkgs lacks.
+    if go.is_none() && !phases.current {
+        return Err(format!("{HOOK} with an unknown version of Go"));
+    }
     let mut hooks = Vec::new();
     for key in STDENV_HOOKS {
         if !matches!(key, "configurePhase" | "installPhase" | "sourceRoot")
@@ -212,9 +306,27 @@ fn parse(
         dir: dir.join("/"),
         delete_vendor,
         ignore_workspace,
-        go: go_version(&attrs.get("nativeBuildInputs")?),
+        go,
         hooks,
     })
+}
+
+/// A phase with one space for all blanks, except that a comment keeps the end of
+/// its line.
+fn one_line(phase: &str) -> String {
+    let mut text = String::new();
+    for line in phase.lines() {
+        for word in line.split_whitespace() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
+        if line.trim_start().starts_with('#') {
+            text.push('\n');
+        }
+    }
+    text
 }
 
 /// The minor version of the first `go-1.N.P` among store paths.
