@@ -14,6 +14,14 @@ const MAX_DEPTH: usize = 32;
 /// in the largest file that is read.
 const MAX_VALUES: usize = 1 << 20;
 
+/// Most opening brackets and braces in a document. The first value of a flow
+/// collection follows one, and a collection takes more memory than a scalar. The
+/// densest lockfile of a large project would have half of this in the largest file
+/// that is read.
+const MAX_FLOWS: usize = 1 << 18;
+/// The error for a document with more of them. It may be valid all the same.
+pub(super) const TOO_MANY_FLOWS: &str = "has too many flow collections";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Yaml {
     /// A scalar as written, without its quotes. Null, booleans and numbers are
@@ -30,6 +38,10 @@ impl Yaml {
         let values = text.bytes().filter(|byte| matches!(byte, b'\n' | b','));
         if values.count() > MAX_VALUES {
             return Err("too many values".into());
+        }
+        let flows = text.bytes().filter(|byte| matches!(byte, b'{' | b'['));
+        if flows.count() > MAX_FLOWS {
+            return Err(TOO_MANY_FLOWS.into());
         }
         let mut lines = Vec::new();
         for (number, line) in text.lines().enumerate() {
@@ -398,6 +410,24 @@ mod tests {
             assert!(Yaml::parse(&document(MAX_VALUES)).is_ok(), "{first}");
             let error = Yaml::parse(&document(MAX_VALUES + 1)).unwrap_err();
             assert_eq!(error, "too many values");
+        }
+    }
+
+    #[test]
+    fn bounds_the_flow_collections_of_a_document() {
+        for (open, close) in [("{a: ", "}"), ("[", "]")] {
+            let document = |others: usize| {
+                let line = format!(": {}b{}\n", open.repeat(16), close.repeat(16));
+                let lines = (0..others / 16).map(|key| format!("k{key}{line}"));
+                format!(
+                    "{}last: {}",
+                    lines.collect::<String>(),
+                    &"[]"[..others % 16 * 2]
+                )
+            };
+            assert!(Yaml::parse(&document(MAX_FLOWS)).is_ok(), "{open}");
+            let error = Yaml::parse(&document(MAX_FLOWS + 1)).unwrap_err();
+            assert_eq!(error, TOO_MANY_FLOWS);
         }
     }
 
