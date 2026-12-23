@@ -4883,14 +4883,21 @@ fn values_stay_text_in_the_shell_that_evaluates_env() {
     let has = |program: &str| Path::new("/usr/bin").join(program).exists();
     let evaluate = |what: &str| {
         for (program, flags, script) in &scripts {
+            // One of Bash and zsh is enough for the types that aren't exported.
+            let every = ["exported", "allowed"].contains(&what);
+            if !every && !flags.ends_with("uc") {
+                continue;
+            }
             // Not every host has zsh and fish.
             if *program != "bash" && !has(program) {
                 continue;
             }
+            // An interactive shell stops when it has a terminal but isn't in the
+            // foreground, as under a test runner. A session of its own has none.
             let out = fx
-                .command(program)
+                .command("setsid")
                 .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
-                .args([*flags, script])
+                .args(["-w", program, flags, script])
                 .output()
                 .unwrap();
             assert!(!mark.exists(), "{what} {program} {flags}: {}", stderr(&out));

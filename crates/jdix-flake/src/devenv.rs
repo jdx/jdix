@@ -1434,6 +1434,11 @@ eval \"${shellHook:-}\"
             "declare -ir FIXED=8\n",
             "set -eu\n",
         ] {
+            // Bash 3.2 leaves a function that sets a read-only variable, as
+            // with a plain assignment.
+            if cfg!(target_os = "macos") && before.contains("FIXED") {
+                continue;
+            }
             let check = format!(
                 "{before}declare -i COUNT=5 LIST=6 SHADOWED=7\nexport KEPT=old\n\
                  apply() {{\n{script}\n}}\n\
