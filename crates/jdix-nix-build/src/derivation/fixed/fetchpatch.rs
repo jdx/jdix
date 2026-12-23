@@ -392,6 +392,9 @@ const CATS: &[&str] = &["'cat'", "cat"];
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct FetchPatch {
     patchutils: Version,
+    /// Whether `xargs` runs without `--delimiter`, as before May 2025. It then
+    /// removes one layer of quotes and backslashes from the file names.
+    unquotes: bool,
     relative: Option<String>,
     strip_len: usize,
     extra_prefix: Option<String>,
@@ -419,7 +422,11 @@ impl FetchPatch {
         declared_hash: &str,
         tools: &[&str],
     ) -> Option<Self> {
-        let mut patch = Self::default();
+        let delimiter = |part: &Part| matches!(part, Text(text) if text.contains("--delimiter"));
+        let mut patch = Self {
+            unquotes: !parts.iter().copied().flatten().any(delimiter),
+            ..Self::default()
+        };
         let mut patchutils = None;
         let mut rest = script;
         for part in parts.iter().copied().flatten() {
@@ -555,29 +562,11 @@ impl FetchPatch {
             )));
         }
         let lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
-        let mut sections = parse_unified_sections(&lines).map_err(io::Error::other)?;
-
-        // `lsdiff -p1 -i '<relative>/*'` filters before stripping and sorting.
-        if let Some(rel) = &self.relative {
-            let glob = Glob::new(format!("{rel}/*").as_bytes());
-            let mut below = Vec::new();
-            for sec in sections {
-                if glob.matches(strip_components(sec.lsdiff_name(), 1), steps)? {
-                    below.push(sec);
-                }
-            }
-            sections = below;
-        }
-
-        if sections.is_empty() {
+        let sections = parse_unified_sections(&lines).map_err(io::Error::other)?;
+        let selected = self.select_by_name(&sections, steps)?;
+        if selected.is_empty() {
             return Err(io::Error::other("normalized patch is empty"));
         }
-
-        // `lsdiff | sort -u | xargs -I{} filterdiff --include={}` orders file
-        // sections by their `lsdiff` filename in byte (LC_ALL=C) order while
-        // preserving the relative order of sections for the same file.
-        sections.sort_by(|a, b| a.lsdiff_name().cmp(b.lsdiff_name()));
-        let selected = select_by_name(&sections, steps)?;
 
         let globs = |patterns: &[String]| -> Vec<Glob> {
             patterns.iter().map(|p| Glob::new(p.as_bytes())).collect()
@@ -659,37 +648,107 @@ impl FetchPatch {
         Ok(out)
     }
 
-    /// The line of a `diff` command with its one or two file names changed like
-    /// those after `---` and `+++`.
+    /// The line of a `diff` command with its file names changed like those after
+    /// `---` and `+++`. For patchutils every word that does not start with `-` is
+    /// a file name, also the `3` in `-U 3`, but only the first two get a prefix.
     fn diff_command(&self, line: &[u8]) -> io::Result<Vec<u8>> {
         if self.strip_len == 0 && self.extra_prefix.is_none() {
             return Ok(line.to_vec());
         }
         let text = line.strip_suffix(b"\n").unwrap_or(line);
-        let words: Vec<_> = text.split(|&b| b == b' ').collect();
-        let options = words[1..]
-            .iter()
-            .take_while(|word| word.starts_with(b"-") && !word.contains(&b'/'))
-            .count();
-        let (command, names) = words.split_at(1 + options);
-        // patchutils guesses where names with blanks or quotes start.
-        let plain = |name: &&[u8]| {
-            !name.is_empty()
-                && !name.starts_with(b"-")
-                && !name.iter().any(|b| b"'\"\t".contains(b))
-        };
-        if names.is_empty() || names.len() > 2 || !names.iter().all(plain) {
-            let reason = "fetched patch has a diff command whose file names are not plain";
-            return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
-        }
-        let mut out = command.join(&b' ');
-        for (name, side) in names.iter().zip([b"a/", b"b/"]) {
+        let mut words = text.split(|&b| b == b' ');
+        let mut out = words.next().unwrap_or_default().to_vec();
+        let mut sides = [b"a/", b"b/"].into_iter();
+        for word in words {
             out.push(b' ');
-            let prefix = self.extra_prefix.as_deref();
-            out.extend_from_slice(&transform_path(name, self.strip_len, prefix, side));
+            if word == b"-" || word.contains(&b'\t') {
+                return Err(unsupported("an unusual diff command"));
+            }
+            if word.starts_with(b"-") {
+                out.extend_from_slice(word);
+                continue;
+            }
+            if let Some(prefix) = &self.extra_prefix
+                && let Some(side) = sides.next()
+            {
+                out.extend_from_slice(side);
+                out.extend_from_slice(prefix.as_bytes());
+            }
+            out.extend_from_slice(strip_word(word, self.strip_len));
+        }
+        // patchutils then adds the second prefix after the carriage return.
+        if self.extra_prefix.is_some() && sides.len() > 0 && text.ends_with(b"\r") {
+            return Err(unsupported("an unusual diff command"));
         }
         out.extend_from_slice(&line[text.len()..]);
         Ok(out)
+    }
+
+    /// The sections that `lsdiff | sort -u | xargs filterdiff --include` prints.
+    /// Each different name, of those that `relative` leaves, is a pattern for all
+    /// sections, which keep their order. The script escapes only `*` and `?` in
+    /// it, so a name with a bracket or backslash can match other files instead of
+    /// its own, or none.
+    fn select_by_name<'s, 'a>(
+        &self,
+        sections: &'s [Section<'a>],
+        steps: &mut Steps,
+    ) -> io::Result<Vec<&'s Section<'a>>> {
+        if sections.iter().any(Section::has_unclear_name) {
+            return Err(unsupported("file names that end in a blank or slash"));
+        }
+        let all: Vec<&[u8]> = sections.iter().map(Section::lsdiff_name).collect();
+        let mut names: Vec<(&[u8], usize)> = Vec::with_capacity(all.len());
+        // `lsdiff -p1 -i '<relative>/*'`.
+        let below = self.relative.as_ref();
+        let below = below.map(|relative| Glob::new(format!("{relative}/*").as_bytes()));
+        for (index, &name) in all.iter().enumerate() {
+            if match &below {
+                Some(glob) => glob.matches(strip_components(name, 1), steps)?,
+                None => true,
+            } {
+                names.push((name, index));
+            }
+        }
+        names.sort_unstable();
+        let mut selected = Vec::with_capacity(names.len());
+        for same in names.chunk_by(|a, b| a.0 == b.0) {
+            let name = same[0].0;
+            let special: &[u8] = if self.unquotes { b"[\\*?'\" " } else { b"[\\" };
+            if !name.iter().any(|b| special.contains(b)) {
+                selected.extend(same.iter().map(|&(_, index)| &sections[index]));
+                continue;
+            }
+            let glob = Glob::new(&self.name_pattern(name)?);
+            for (section, name) in sections.iter().zip(&all) {
+                // Counted again, because the list can be longer than the patch.
+                if glob.matches(name, steps)? {
+                    steps.take(64)?;
+                    selected.push(section);
+                }
+            }
+        }
+        Ok(selected)
+    }
+
+    /// What `sed -e 's/[*?]/\\&/g' | xargs` makes of a file name.
+    fn name_pattern(&self, name: &[u8]) -> io::Result<Vec<u8>> {
+        if self.unquotes {
+            if name.starts_with(b" ") || name.iter().any(|b| b"\\'\"".contains(b)) {
+                let what = "file names with quotes, backslashes or a leading blank before May 2025";
+                return Err(unsupported(what));
+            }
+            // `xargs` removes the backslashes that `sed` added.
+            return Ok(name.to_vec());
+        }
+        let mut pattern = Vec::with_capacity(name.len());
+        for &byte in name {
+            if b"*?".contains(&byte) {
+                pattern.push(b'\\');
+            }
+            pattern.push(byte);
+        }
+        Ok(pattern)
     }
 }
 
@@ -791,6 +850,21 @@ impl<'a> Section<'a> {
     fn lsdiff_name(&self) -> &'a [u8] {
         lsdiff_name(self.old_path, self.new_path)
     }
+
+    /// Whether a name ends in a slash or blank. No tool writes such a name, and
+    /// patchutils reads some of them differently in each step.
+    fn has_unclear_name(&self) -> bool {
+        [
+            (self.old_path, self.old_time),
+            (self.new_path, self.new_time),
+        ]
+        .iter()
+        .any(|(path, time)| {
+            path.ends_with(b"/")
+                || path.ends_with(b" ")
+                || time.starts_with(b" ") && time.trim_ascii().is_empty()
+        })
+    }
 }
 
 struct Hunk<'a> {
@@ -815,53 +889,25 @@ fn lsdiff_name<'a>(old_path: &'a [u8], new_path: &'a [u8]) -> &'a [u8] {
     }
 }
 
+fn unsupported(what: &str) -> io::Error {
+    let reason = format!("fetched patch has {what}, which is unsupported");
+    io::Error::new(io::ErrorKind::Unsupported, reason)
+}
+
 /// The path in a `---` or `+++` line, and all that follows it, such as a tab and
-/// a timestamp.
+/// a timestamp. A path has blanks only if a tab follows it.
 fn parse_header_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
     let rest = line.strip_prefix(prefix)?;
     let split = rest
         .iter()
-        .position(|&b| b == b'\t' || b == b'\n')
+        .position(|&b| b == b'\t')
+        .or_else(|| rest.iter().position(|&b| b == b' ' || b == b'\n'))
         .unwrap_or(rest.len());
     let (path, time) = rest.split_at(split);
     if path.is_empty() {
         return None;
     }
     Some((path, time.strip_suffix(b"\n").unwrap_or(time)))
-}
-
-/// The sections that `filterdiff --include` prints for each different name, in
-/// order. The names are patterns there, and the script escapes only `*` and `?`
-/// in them. So a name with a bracket or backslash, as Git writes unusual
-/// characters, can match other files instead of its own, or none.
-fn select_by_name<'s, 'a>(
-    sections: &'s [Section<'a>],
-    steps: &mut Steps,
-) -> io::Result<Vec<&'s Section<'a>>> {
-    let mut selected = Vec::with_capacity(sections.len());
-    for same in sections.chunk_by(|a, b| a.lsdiff_name() == b.lsdiff_name()) {
-        let name = same[0].lsdiff_name();
-        if !name.iter().any(|b| b"[\\".contains(b)) {
-            selected.extend(same);
-            continue;
-        }
-        let mut pattern = Vec::with_capacity(name.len());
-        for &byte in name {
-            if b"*?".contains(&byte) {
-                pattern.push(b'\\');
-            }
-            pattern.push(byte);
-        }
-        let glob = Glob::new(&pattern);
-        for section in sections {
-            // Counted again, because the list can be longer than the patch.
-            if glob.matches(section.lsdiff_name(), steps)? {
-                steps.take(64)?;
-                selected.push(section);
-            }
-        }
-    }
-    Ok(selected)
 }
 
 /// The lines at the end of `before`, the text between two sections, that
@@ -1033,6 +1079,23 @@ fn strip_components(mut path: &[u8], count: usize) -> &[u8] {
         path = &path[next..];
     }
     path
+}
+
+/// [strip_components] for a word of a `diff` command, where a directory's name
+/// can become empty.
+fn strip_word(mut word: &[u8], count: usize) -> &[u8] {
+    if word.strip_suffix(b"\r").unwrap_or(word) == b"/dev/null" {
+        return word;
+    }
+    for _ in 0..count {
+        let Some(slash) = word.iter().position(|&b| b == b'/') else {
+            break;
+        };
+        let rest = &word[slash..];
+        let slashes = rest.iter().take_while(|&&b| b == b'/').count();
+        word = &rest[slashes..];
+    }
+    word
 }
 
 fn transform_path(
@@ -1525,7 +1588,10 @@ mod tests {
                 for (patch, hash) in variants(index) {
                     let script = render(parts, &patch, hash, quote);
                     // The shell could not write below a missing directory.
-                    let expected = (index > 0 || hash != SRI).then_some(patch);
+                    let expected = (index > 0 || hash != SRI).then_some(FetchPatch {
+                        unquotes: index < 8,
+                        ..patch
+                    });
                     assert_eq!(
                         FetchPatch::parse(&script, hash, &[TOOLS]),
                         expected,
@@ -1652,6 +1718,7 @@ mod tests {
     fn too_many_lines_are_refused_before_they_are_indexed() {
         let patch = FetchPatch {
             patchutils: Version::default(),
+            unquotes: false,
             relative: None,
             strip_len: 0,
             extra_prefix: None,
@@ -1683,6 +1750,7 @@ mod tests {
         let normalize = |prefix: usize| {
             FetchPatch {
                 patchutils: Version::default(),
+                unquotes: false,
                 relative: None,
                 strip_len: 1,
                 extra_prefix: Some("p".repeat(prefix)),
@@ -1729,6 +1797,7 @@ index 3333333..4444444 100644
 ";
         let patch = FetchPatch {
             patchutils: Version::default(),
+            unquotes: false,
             relative: None,
             strip_len: 0,
             extra_prefix: None,
@@ -1777,6 +1846,7 @@ index 3333333..4444444 100644
     fn keeps_what_follows_a_path_like_filterdiff_clean() {
         let patch = FetchPatch {
             patchutils: Version::default(),
+            unquotes: false,
             relative: None,
             strip_len: 1,
             extra_prefix: Some("src/".into()),
@@ -1952,6 +2022,7 @@ index 3333333..4444444 100644
 ";
         let patch = FetchPatch {
             patchutils: Version::default(),
+            unquotes: false,
             relative: None,
             strip_len: 0,
             extra_prefix: None,
@@ -2229,24 +2300,41 @@ index 1111111..2222222 100644
     }
 
     #[test]
-    fn diff_commands_with_unclear_names_are_unsupported_if_they_must_change() {
-        for command in [
-            "--git a/x y b/x y",
-            "-u 'a/f' 'b/f'",
-            "-u a/f  b/f",
-            "-I/x a b",
-        ] {
-            let raw = format!("diff {command}\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n");
-            assert_eq!(normalized(&version(Version::V0_4_2), &raw), raw);
-            let strip = |patchutils| {
-                let patch = FetchPatch {
-                    strip_len: 1,
-                    ..version(patchutils)
-                };
-                patch.normalize(raw.as_bytes())
+    fn every_word_of_a_diff_command_is_an_option_or_a_name() {
+        let hunk = "@@ -1 +1 @@\n-old\n+new\n";
+        let run = |command: &str, eol: &str, extra_prefix: Option<&str>| {
+            let raw = format!("diff {command}\n--- a/f\n+++ b/f\n{hunk}").replace('\n', eol);
+            // Without changed names the command stays as it is.
+            let same = normalized(&version(Version::V0_4_2), &raw);
+            assert!(same.starts_with(&format!("diff {command}{eol}")));
+            let patch = FetchPatch {
+                strip_len: 1,
+                extra_prefix: extra_prefix.map(str::to_owned),
+                ..version(Version::V0_4_2)
             };
-            assert!(strip(Version::V0_3_3).is_ok());
-            let error = strip(Version::V0_4_2).unwrap_err();
+            let text = String::from_utf8(patch.normalize(raw.as_bytes())?).unwrap();
+            let line = text.split(eol).next().unwrap();
+            Ok::<_, io::Error>(line.strip_prefix("diff ").unwrap().to_owned())
+        };
+        for (command, stripped, prefixed) in [
+            ("-U 3 a/f b/f", "-U 3 f f", "-U a/p/3 b/p/f f"),
+            ("-I/x/y a/f b/f", "-I/x/y f f", "-I/x/y a/p/f b/p/f"),
+            (
+                "--git a/x y b/x y",
+                "--git x y x y",
+                "--git a/p/x b/p/y x y",
+            ),
+            ("-u 'a/f' 'b/f'", "-u f' f'", "-u a/p/f' b/p/f'"),
+            ("-u a/f  b/", "-u f  ", "-u a/p/f b/p/ "),
+            ("a/f /dev/null", "f /dev/null", "a/p/f b/p//dev/null"),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                assert_eq!(run(command, eol, None).unwrap(), stripped);
+                assert_eq!(run(command, eol, Some("p/")).unwrap(), prefixed);
+            }
+        }
+        for (command, eol) in [("- a/f", "\n"), ("a/x\ty b/f", "\n"), ("-u a/f", "\r\n")] {
+            let error = run(command, eol, Some("p/")).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{command}");
         }
     }
@@ -2312,14 +2400,82 @@ index 1111111..2222222 100644
 
     #[test]
     fn names_with_brackets_and_backslashes_are_patterns() {
-        let plain = FetchPatch::default();
-        let same = |names: &[&'static str]| {
+        let same = |names: &[&'static str], unquotes: bool| {
             let names: Vec<_> = names.iter().map(|name| (*name, *name)).collect();
-            order(&names, &plain)
+            let patch = FetchPatch {
+                unquotes,
+                ..FetchPatch::default()
+            };
+            order(&names, &patch)
         };
-        assert_eq!(same(&["a/[id].x", "a/f"]), ["a/f"]);
-        assert_eq!(same(&["a/[id].x", "a/i.x"]), ["a/i.x", "a/i.x"]);
-        assert_eq!(same(&["\"a/\\303\"", "a/f"]), ["a/f"]);
-        assert_eq!(same(&["a/*.x", "a/b.x"]), ["a/*.x", "a/b.x"]);
+        for unquotes in [false, true] {
+            assert_eq!(same(&["a/[id].x", "a/f"], unquotes), ["a/f"]);
+            assert_eq!(same(&["a/[id].x", "a/i.x"], unquotes), ["a/i.x", "a/i.x"]);
+            // A pattern prints its files in the order of the patch.
+            assert_eq!(
+                same(&["a/b", "a/a", "a/[ab]"], unquotes),
+                ["a/b", "a/a", "a/a", "a/b"]
+            );
+        }
+        assert_eq!(same(&["\"a/\\303\"", "a/f"], false), ["a/f"]);
+        assert_eq!(same(&["a/*.x", "a/b.x"], false), ["a/*.x", "a/b.x"]);
+        // Without `--delimiter` xargs removes the backslash before the star.
+        assert_eq!(same(&["a/*.x", "a/b.x"], true), ["a/*.x", "a/b.x", "a/b.x"]);
+        assert_eq!(same(&["a/a?", "a/ab"], true), ["a/a?", "a/ab", "a/ab"]);
+    }
+
+    #[test]
+    fn names_that_xargs_would_unquote_are_unsupported() {
+        for name in ["\"a/\\303\"", "a/b\\c", "a/it's"] {
+            let raw = format!(
+                "--- {name}\n+++ {name}\n@@ -1 +1 @@\n-old\n+new\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n"
+            );
+            let patch = |unquotes| FetchPatch {
+                unquotes,
+                ..FetchPatch::default()
+            };
+            assert!(patch(false).normalize(raw.as_bytes()).is_ok());
+            let error = patch(true).normalize(raw.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{name}");
+        }
+        for name in ["a/x ", "a/x \t", "a/x/"] {
+            let raw = format!("--- {name}\n+++ {name}\n@@ -1 +1 @@\n-old\n+new\n");
+            let error = FetchPatch::default().normalize(raw.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{name}");
+        }
+    }
+
+    #[test]
+    fn names_below_relative_select_files_of_the_whole_patch() {
+        let patch = FetchPatch {
+            relative: Some("sub/[[]ab]".into()),
+            ..FetchPatch::default()
+        };
+        let names = [("a/sub/[ab]/f", "b/sub/[ab]/f"), ("a/sub/a/f", "b/sub/a/f")];
+        assert_eq!(order(&names, &patch), ["a/sub/a/f"]);
+    }
+
+    #[test]
+    fn a_name_ends_at_a_tab_or_else_a_blank() {
+        let excludes = |glob: &str| FetchPatch {
+            excludes: vec![glob.into()],
+            ..FetchPatch::default()
+        };
+        let date = [("a/x 2020-01-01", "b/x 2020-01-01"), ("a/y", "b/y")];
+        assert_eq!(order(&date, &excludes("x")), ["a/y"]);
+        let blank = [("a/x y\t", "b/x y\t"), ("a/y", "b/y")];
+        assert_eq!(order(&blank, &excludes("x y")), ["a/y"]);
+        // A carriage return belongs to the name.
+        let crlf = [("a/x\r", "b/x\r"), ("a/y", "b/y")];
+        assert_eq!(
+            order(&crlf, &excludes("x")),
+            ["a/x\r", "a/y"].map(|n| n.trim_end())
+        );
+        assert_eq!(order(&crlf, &excludes("x\r")), ["a/y"]);
+        let patch = FetchPatch {
+            strip_len: 1,
+            ..FetchPatch::default()
+        };
+        assert_eq!(order(&[("/dev/null\r", "b/x\r")], &patch), ["dev/null"]);
     }
 }
