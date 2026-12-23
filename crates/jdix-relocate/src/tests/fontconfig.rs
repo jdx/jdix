@@ -300,6 +300,41 @@ fn what_a_short_name_leads_to_keeps_the_current_time() {
 }
 
 #[test]
+fn a_link_that_could_lead_anywhere_keeps_the_current_time_everywhere() {
+    // Relocation refuses such links except below `/etc` and `/run`, so the
+    // copy is made by hand.
+    let parent = private();
+    let prefix = parent.path().join("prefix12");
+    let objects = ["short", "fonts"].map(Chain::object);
+    let paths = crate::paths::Paths::new(&prefix, &objects).unwrap();
+    let [short, fonts] = objects.map(|object| paths.by_source[&object.store_path].clone());
+    fs::create_dir_all(&short).unwrap();
+    fs::create_dir_all(&fonts).unwrap();
+    let locked = parent.path().join("locked");
+    fs::create_dir_all(locked.join("fonts")).unwrap();
+    let link = short.join("link");
+    let stored = || {
+        let times = crate::tree::DirectoryTimes::new(&prefix, &paths).unwrap();
+        let one = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        assert_ne!(times.of(short.file_name().unwrap()), one);
+        times.of(fonts.file_name().unwrap()) == one
+    };
+    symlink(locked.join("fonts"), &link).unwrap();
+    assert!(stored());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can read it all the same.
+    let readable = locked.read_dir().is_ok();
+    let unreadable = stored();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(unreadable, readable);
+    for target in [prefix.as_path(), parent.path(), Path::new("/")] {
+        fs::remove_file(&link).unwrap();
+        symlink(target, &link).unwrap();
+        assert!(!stored(), "{}", target.display());
+    }
+}
+
+#[test]
 fn another_prefix_at_the_same_path_has_other_times() {
     let links = [
         ("short", "share/fonts", "{long}/share/fonts"),
