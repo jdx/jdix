@@ -2266,8 +2266,13 @@ fn an_input_that_follows_its_own_flake_is_lazy_as_in_nix_2_36() {
         // Only an alias can lead back, never a second copy of the node.
         assert!(run(child, nested, json!("child")).is_err());
     }
-    // The declaration names the flake itself, not the one around it.
-    assert!(run(child, true, json!(["dep"])).is_err());
+    // The declaration names the flake itself, not the one around it. Nix 2.36
+    // uses such an edited lock as written, but jdix checks it against flake.nix.
+    let error = run(child, true, json!(["dep"])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "checking flake inputs: flake node \"child\": input \"stub\" does not match its lock declaration"
+    );
 }
 
 #[test]
