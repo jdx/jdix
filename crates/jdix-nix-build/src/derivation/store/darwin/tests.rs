@@ -1464,6 +1464,55 @@ fn outputs_may_be_unwritable_or_unreadable() {
     assert_eq!(outputs["dev"].object.path.read_dir().unwrap().count(), 0);
 }
 
+/// NixOS disables a systemd unit with such a link.
+#[test]
+fn links_to_the_null_device_are_kept_and_relocated() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, inputs) = fixture(&root);
+    let build = |target: &str| {
+        let mut doc = document("");
+        doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+        let script = r#"
+        run="$probe/bin/probe"
+        "$run" -mkdir "$out"
+        "$run" -ln TARGET "$out/getty.service"
+        "$run" -mkdir "$dev"
+        "$run" -ln TARGET "$dev/getty.service"
+        "#;
+        doc["derivations"][MULTI]["args"][2] = json!(script.replace("TARGET", target));
+        let json = serde_json::to_vec(&doc).unwrap();
+        BuildGraph::from_json(&json, MULTI, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+    };
+    assert!(matches!(build("/dev//null"), Err(BuildError::Output(_))));
+    let outputs = build("/dev/null").unwrap();
+    // Short enough for the output's name.
+    let prefix = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+        .unwrap();
+    let report = outputs["out"]
+        .relocate(prefix.path(), prefix.path())
+        .unwrap();
+    report.verify_at(prefix.path()).unwrap();
+    for path in [
+        &outputs["out"].object.path,
+        &outputs["dev"].object.path,
+        &report.objects[0].path,
+    ] {
+        assert_eq!(
+            fs::read_link(path.join("getty.service")).unwrap(),
+            Path::new("/dev/null")
+        );
+    }
+    assert!(outputs["out"].object.references.is_empty());
+    let _ = jdix_relocate::remove_tree(prefix.path());
+}
+
 #[test]
 fn builds_and_stages_symlink_root_outputs() {
     let _serial = serial();

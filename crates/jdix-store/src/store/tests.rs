@@ -813,6 +813,61 @@ fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
 }
 
 #[test]
+fn only_the_exact_null_device_may_be_linked_outside_the_store() {
+    let install = |bytes: &[u8], store: &Path| Cache::new(bytes, bytes).install(store);
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("bin", "/dev/null");
+    let installed = install(&bytes, &store).unwrap();
+    let link = installed[0].path.join("link");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("/dev/null"));
+    assert_eq!(link.symlink_metadata().unwrap().mtime(), 1);
+    // Verified again from the disk, with the same NAR hash.
+    assert_eq!(install(&bytes, &store).unwrap(), installed);
+    // A link changed to another spelling is damage.
+    let root = &installed[0].path;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink("/dev//null", &link).unwrap();
+    nar::normalize_mtime(&link).unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(install(&bytes, &store).is_err());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for bad in [
+        "/dev//null",
+        "/dev/./null",
+        "/dev/null/",
+        "/dev/null/x",
+        "//dev/null",
+        "../../dev/null",
+        "../../../../dev/null",
+        "/dev/zero",
+        "/etc/passwd",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        assert!(install(&tree("bin", bad), &store).is_err(), "{bad}");
+        assert!(!store.join(NAME).exists());
+    }
+
+    // Never as the object itself, in either layout.
+    let bytes = nar(&["(", "type", "symlink", "target", "/dev/null", ")"]);
+    let cache = Cache::new(&bytes, &bytes);
+    for verbatim in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let fetch = |key: &str| Ok(cache.fetch(key));
+        let result = match verbatim {
+            true => cache.client.install_verbatim(ROOT, &store, fetch),
+            false => cache.client.install(ROOT, &store, fetch),
+        };
+        assert!(result.is_err());
+        assert!(store.join(NAME).symlink_metadata().is_err());
+    }
+}
+
+#[test]
 fn verbatim_installs_keep_every_signed_link_target() {
     let dep_name = &DEP[PREFIX.len()..];
     let bytes = tree("file", ".");
