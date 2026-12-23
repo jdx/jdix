@@ -3,6 +3,7 @@
 # updates and new tools both change catalog/review.json, so neither opens
 # while a proposal of either kind is open. PROPOSAL_PREFIX, PROPOSAL_TITLE
 # and PROPOSAL_BODY (a Markdown file) select a new-tool proposal.
+# PROPOSAL_ROUTINE=true says nix-index.yml will merge the proposal itself.
 # With --open it only prints the number of an open proposal, if any.
 set -euo pipefail
 repository=jdx/jdix
@@ -63,8 +64,13 @@ if [[ -n ${PROPOSAL_BODY:-} ]]; then
 else
   # The changed tools come from `python3 -m catalog.rows changes`, if run.
   body="$RUNNER_TEMP/proposal-body.md"
+  if [[ ${PROPOSAL_ROUTINE:-} == true ]]; then
+    review="This only bumps versions of approved tools. The same run verifies the changed Apple Silicon outputs, then sets this PR to merge once Buildkite verifies the Linux ones. If either check fails, it stays open for review."
+  else
+    review="This needs a manual review and merge. Buildkite verifies the changed Linux outputs. Apple Silicon outputs are verified before publishing."
+  fi
   cat >"$body" <<BODY
-Review the changes between the [current rows](https://nix.jdx.dev/rows/roots/$before.json) and [proposed rows](https://nix.jdx.dev/rows/roots/$after.json) in the [discovery run](https://github.com/$repository/actions/runs/$GITHUB_RUN_ID). Both native Buildkite jobs must verify and install the changed outputs before approval. The daily publisher uses only the reviewed digest on main.
+Review the changes between the [current rows](https://nix.jdx.dev/rows/roots/$before.json) and [proposed rows](https://nix.jdx.dev/rows/roots/$after.json) in the [discovery run](https://github.com/$repository/actions/runs/$GITHUB_RUN_ID). $review The daily publisher uses only the digest on main.
 
 BODY
   if [[ -s $RUNNER_TEMP/changes.md ]]; then
@@ -85,4 +91,6 @@ first=$(proposals | sort -n | head -n 1)
 if [[ -n $first && $first != "$number" ]]; then
   gh pr close "$number" --repo "$repository" --comment "Closed: catalog proposal #$first opened first. The next run proposes again against the updated catalog."
   echo "Closed #$number in favor of #$first."
+elif [[ -n ${GITHUB_OUTPUT:-} ]]; then
+  printf 'number=%s\nhead=%s\n' "$number" "$head" >>"$GITHUB_OUTPUT"
 fi

@@ -83,8 +83,18 @@ checks the added/changed rows plus a fixed sample) or touches the code that
 fetches, verifies, relocates or selects packages (which installs every Linux
 row). Approved Apple Silicon outputs are verified in the `verify-macos` job of
 `nix-index.yml` before every publish (and new tools on both platforms in
-`nix-native.yml`). Review the source revision, version, output and store path
-before merging.
+`nix-native.yml`).
+
+A daily PR that only bumps versions merges itself. Every changed tool must
+keep its systems and all its pins, and gain one new preferred version of the same
+nixpkgs attribute and output. The run that opened the PR then verifies its
+Apple Silicon rows, waits for publishing to end, since a new commit on main
+aborts it, and turns on auto-merge, which waits for Buildkite. The next
+publish signs the new pins. To stop a bump, close its PR or turn off its
+auto-merge. If a check fails, the PR stays open and blocks later proposals
+until someone merges or closes it. All other proposals, including new
+tools, wait for a person: review the source revision, version, output and
+store path before merging.
 The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
 
