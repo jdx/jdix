@@ -15,6 +15,8 @@ Keep changes focused and testable. No external PRs.
 - Each provider handles its own version semantics and solves an entire explicit group.
   Honor explicit selections and compatible locks. An unsupported package can be
   skipped. A failed verification, network request or locked install must fail closed.
+  A failed download of a locked flake input stops evaluation only if that input is
+  needed. A hash mismatch always stops it.
 - Keep upstream identities separate from local transformed outputs. Use full hashes
   and immutable source identities. No credentials or machine-local paths in locks.
   Never collect system packages or modify a user's profiles during private installs.
@@ -41,6 +43,27 @@ Keep changes focused and testable. No external PRs.
   that holds the session transcripts. It picks transcripts that name the branch, so
   check that its list has the sessions behind the change, or pass their files. It adds
   their subagents either way. If it reports content, hold the merge and tell the maintainer.
+
+## Breaking changes
+
+- Since 1.0, minor and patch releases must not break users. That covers the public API
+  of the published crates, CLI commands, flags and machine-readable output, and the
+  lock files, stores and other state that an earlier 1.x release wrote. Caches that
+  jdix rebuilds by itself can change format. mise depends on jdix = "1", so a break
+  also stops released versions of mise from compiling.
+- Add the new API beside the old one, deprecate the old one and keep it working. Put
+  the removal, and any other change that has to wait, in V2.md with the reason and the
+  migration. Remove the entry once it lands.
+- These also break callers: a new variant on a public enum or a new public field on a
+  struct, unless it is #[non_exhaustive]; a new field on an enum's struct variant; and
+  losing Send or Sync. Mark new public types that may grow #[non_exhaustive] from the
+  start. Adding the attribute later is itself a break.
+- mise run semver compares the published libraries with the last release, and lint
+  runs it. Don't bypass it or lower its release type. It sees only the Rust API that
+  builds on the host, so review macOS-only API, the CLI, file formats and behavior by
+  hand.
+- Don't use ! or a BREAKING CHANGE footer in a commit or PR title for a 1.x change.
+  release-plz would propose 2.0.0. Only the maintainer decides to start a major release.
 
 ## Development
 

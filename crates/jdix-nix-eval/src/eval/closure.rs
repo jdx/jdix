@@ -27,6 +27,8 @@ pub(crate) enum Meta {
     Bool(bool),
     Int(i64),
     Text(String),
+    /// A field jdix cannot establish. Reading it fails.
+    Unknown(&'static str),
 }
 
 /// One lock node bound to an archive tree.
@@ -61,9 +63,15 @@ pub(crate) struct Evaluated {
 
 pub(crate) struct Inputs<'s, 'a> {
     pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
-    /// Archives of the root and the pinned inputs. Relative inputs share one.
-    pub archives: usize,
     pub root: &'s str,
+    /// Lock labels without an archive, each with the reason.
+    pub unavailable: &'s BTreeMap<String, String>,
+    /// The hashes the lock gives for `unavailable` sources. A request for
+    /// such a source must still match them.
+    pub kept: &'s [crate::locked_inputs::KeptHash],
+    /// The number of archives mounted for the root and `nodes`. A relative
+    /// input shares one.
+    pub archives: usize,
     pub extras: &'s [crate::verified::FetchTree<'s>],
     pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
     pub realize: Option<crate::verified::Realize<'a>>,
@@ -87,7 +95,7 @@ pub(crate) fn evaluate<'a>(
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher, inputs.kept);
     eval.realize = inputs.realize;
     eval.environment = inputs.environment;
     // Extras follow the graph archives in the bundle. Register only their
@@ -96,7 +104,7 @@ pub(crate) fn evaluate<'a>(
         let tree = TreeId::archive(inputs.archives + offset);
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
-    match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
+    match eval.locked_package(&inputs, system, installable) {
         Ok(found) => Ok(Selection::Ready(found)),
         Err(error) => {
             let reason = eval.located(error);
@@ -135,7 +143,7 @@ pub(crate) fn print<'a>(
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher, inputs.kept);
     eval.realize = inputs.realize;
     eval.environment = request.environment;
     for (offset, extra) in inputs.extras.iter().enumerate() {
@@ -143,8 +151,7 @@ pub(crate) fn print<'a>(
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     eval.print_locked(
-        inputs.nodes,
-        inputs.root,
+        &inputs,
         system,
         request.attribute,
         request.apply,
@@ -169,12 +176,11 @@ where
 impl<'a> Eval<'a> {
     fn locked_package(
         &mut self,
-        nodes: &BTreeMap<String, LockedNode<'_>>,
-        root: &str,
+        inputs: &Inputs<'_, 'a>,
         system: &str,
         installable: Installable<'_>,
     ) -> Result<Evaluated> {
-        let flake = self.locked_root(nodes, root)?;
+        let flake = self.locked_root(inputs)?;
         let (attribute, value) = self.installable(flake, system, installable)?;
         if matches!(installable, Installable::App(_)) {
             let (drv_path, program, output) = self.app(&attribute, value)?;
@@ -190,11 +196,19 @@ impl<'a> Eval<'a> {
     }
 
     // The root flake, with every lock node bound to its archive.
-    fn locked_root(
+    fn locked_root(&mut self, inputs: &Inputs<'_, 'a>) -> Result<Head<'a>> {
+        let id = self.locked_graph(inputs.nodes, inputs.unavailable, inputs.root)?;
+        self.force(id, 0)
+    }
+
+    /// Link a lock graph's nodes and return its root flake, unevaluated. An
+    /// unavailable input fails only when forced.
+    pub(super) fn locked_graph(
         &mut self,
         nodes: &BTreeMap<String, LockedNode<'_>>,
+        unavailable: &BTreeMap<String, String>,
         root: &str,
-    ) -> Result<Head<'a>> {
+    ) -> Result<Id> {
         // Reserve one thunk per label before linking any edges, so an
         // input shared through follows is a single value.
         let mut ids = BTreeMap::new();
@@ -202,25 +216,29 @@ impl<'a> Eval<'a> {
             self.charge(128 + label.len())?;
             ids.insert(label.as_str(), self.push(Thunk::Busy));
         }
+        for (label, reason) in unavailable {
+            self.charge(128 + 2 * label.len() + reason.len())?;
+            let missing = Thunk::Unavailable(Rc::new((label.clone(), reason.clone())));
+            ids.insert(label.as_str(), self.push(missing));
+        }
         for (label, node) in nodes {
             let thunk = self.locked_node(node, &ids)?;
             self.heap[ids[label.as_str()]] = thunk;
         }
-        self.force(ids[root], 0)
+        Ok(ids[root])
     }
 
     // Select as `nix eval` does, then print the value or the result of
     // applying a function to it. Only the demanded fields are forced.
     fn print_locked(
         &mut self,
-        nodes: &BTreeMap<String, LockedNode<'_>>,
-        root: &str,
+        inputs: &Inputs<'_, 'a>,
         system: &str,
         attribute: Attribute<'_>,
         apply: Option<&'a crate::parse::Expr>,
         output: crate::Output,
     ) -> Result<(Option<String>, Printed)> {
-        let flake = self.locked_root(nodes, root)?;
+        let flake = self.locked_root(inputs)?;
         // Search the actual outputs, excluding the call-flake metadata.
         let outputs = self.select(flake, "outputs", 0)?;
         let (attribute, value) = match attribute {
@@ -320,6 +338,12 @@ impl<'a> Eval<'a> {
         let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
         for (key, value) in metadata {
             let value = match value {
+                Meta::Unknown(feature) => {
+                    self.optional_fields |= *feature == super::MAYBE_ABSENT;
+                    let id = self.push(Thunk::Unsupported(feature));
+                    info.insert(FieldName::from(*key), id);
+                    continue;
+                }
                 Meta::Bool(b) => Head::Bool(*b),
                 Meta::Int(n) => Head::Int(*n),
                 Meta::Text(text) => {

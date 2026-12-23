@@ -414,7 +414,7 @@ impl Show {
 pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
     let session = ctx.session()?;
     let flake = flakeref::parse_flake(cmd.flake.as_deref().unwrap_or("."), home().as_deref())?;
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let classifier = CLASSIFIER
         .replace("@SYSTEM@", &format!("\"{}\"", session.system()))
@@ -427,6 +427,7 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
         .snapshot
         .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
         .map_err(|err| session.flake_error(&flake, err))?;
+    session.warn_skipped(&flake, &inputs);
     let tree: Value = serde_json::from_str(
         &evaluated
             .value
@@ -476,7 +477,7 @@ fn relock(
     // of this flake waits and then starts from this one's result.
     let guard = lock_dir(&dir)?;
     // Opening the source warns about a dirty Git tree, as upstream does.
-    source::open(
+    let flake = source::open(
         &ctx.report(),
         ctx.config.warn_dirty,
         &flakeref::FlakeRef::Local {
@@ -498,7 +499,7 @@ fn relock(
         locker = locker.override_input(input, reference);
     }
     let mut send = session.sender();
-    let outcome = locker.resolve(|request| send(request))?;
+    let outcome = locker.resolve_with_source(&flake.snapshot, |request| send(request))?;
     for warning in outcome.warnings() {
         ctx.warn(warning);
     }

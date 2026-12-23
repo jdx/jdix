@@ -645,6 +645,89 @@ fn rejects_other_archives_and_sources_of_composer() {
     }
 }
 
+/// Links that lead back to a directory give each of its files 41 paths of up to
+/// 20 KB, 400 MB in all. The directory's own path is short enough for macOS.
+#[test]
+fn bounds_the_paths_that_links_make() {
+    let deep = [["d"; 250].concat().as_str(); 2].join("/");
+    let link = format!("one/{deep}/l");
+    let mut entries = vec![(&*link, 0o120_777, "../..")];
+    let files: Vec<_> = (0..1000).map(|n| format!("one/{n}.php")).collect();
+    entries.extend(files.iter().map(|file| (&**file, 0o644, "")));
+    let archive = zip(&entries);
+    let rules = r#""autoload": { "psr-4": { "Acme\\One\\": "src/", "": [] }, "files": [] }"#;
+    assert!(VENDOR_LOCK.contains(rules));
+    let lock = VENDOR_LOCK.replace(rules, r#""autoload": { "classmap": [""] }"#);
+    let dirs = Dirs::new();
+    let files = [("composer.json", PROJECT), ("composer.lock", &*lock)];
+    let inputs = dirs.source(&files, None);
+    let drv = vendor(vendor_hash(false));
+    let error = dirs.realize(&drv, &inputs, |url| match url {
+        ONE_URL => Ok(Cursor::new(archive.clone())),
+        _ => vendor_get(url),
+    });
+    let error = error.unwrap_err();
+    let reason = "the paths of the files for the autoloader exceed 256 MiB";
+    assert!(
+        matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+        "{error}"
+    );
+}
+
+/// A namespace with many directories was copied for each of them.
+#[test]
+fn bounds_what_a_lockfile_repeats() {
+    let rules = r#""autoload": { "psr-4": { "Acme\\One\\": "src/", "": [] }, "files": [] }"#;
+    assert!(VENDOR_LOCK.contains(rules));
+    let autoload = json!({ format!("{}\\", "N".repeat(100_000)): vec!["a"; 1000] });
+    let autoload = format!(r#""autoload": {{ "psr-4": {autoload} }}"#);
+    let lock = VENDOR_LOCK.replace(rules, &autoload);
+    let dirs = Dirs::new();
+    let files = [("composer.json", PROJECT), ("composer.lock", &*lock)];
+    let inputs = dirs.source(&files, None);
+    let error = dirs.realize(&vendor(vendor_hash(false)), &inputs, vendor_get);
+    let error = error.unwrap_err();
+    let reason = "needs over 64 MiB for links, binaries and autoload rules";
+    assert!(
+        matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+        "{error}"
+    );
+}
+
+/// The path in a proxy, without the link before the `..`, is of another file
+/// than the one that the kernel finds. That one must not be opened, whatever it is.
+#[test]
+fn reads_no_binary_through_another_path() {
+    let outside = tempfile::tempdir().unwrap();
+    let fifo = outside.path().join("fifo");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(status.unwrap().success());
+    let bin = r#"["/bin/run", "bin/missing"]"#;
+    assert!(VENDOR_LOCK.contains(bin));
+    let lock = VENDOR_LOCK.replace(bin, r#"["l/../x"]"#);
+    let drv = vendor(vendor_hash(false));
+    for target in ["/etc", "../../../composer.json", fifo.to_str().unwrap()] {
+        let dirs = Dirs::new();
+        let files = [("composer.json", PROJECT), ("composer.lock", &*lock)];
+        let inputs = dirs.source(&files, None);
+        let error = dirs.realize(&drv, &inputs, |url| match url {
+            ONE_URL => Ok(Cursor::new(zip(&[
+                ("one/d/e/file", 0o644, ""),
+                ("one/d/x", 0o644, "run"),
+                ("one/l", 0o120_777, "d/e"),
+                ("one/x", 0o120_777, target),
+            ]))),
+            _ => vendor_get(url),
+        });
+        let error = error.unwrap_err();
+        let reason = "has a binary that is not the file at \"acme/One/x\"";
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(reason)),
+            "{target}: {error}"
+        );
+    }
+}
+
 #[test]
 fn fails_closed_on_unsupported_vendor_derivations() {
     let dirs = Dirs::new();
@@ -657,6 +740,11 @@ fn fails_closed_on_unsupported_vendor_derivations() {
         ("buildPhase", "composer install", "buildPhase"),
         ("nativeBuildInputs", &composer1, "requires a release of"),
         ("version", "dev-main", "has version \"dev-main\""),
+        (
+            "COMPOSER_DISABLE_NETWORK",
+            "1",
+            "composerVendorHook COMPOSER_DISABLE_NETWORK",
+        ),
     ] {
         let mut drv = drv.clone();
         drv["env"][key] = json!(value);
@@ -676,12 +764,19 @@ fn fails_closed_on_projects_that_composer_installs_otherwise() {
     let mut scripts = drv.clone();
     scripts["env"]["composerNoScripts"] = json!("");
     let kind = r#""type": "metapackage""#;
+    let long = format!(r#""version": "1.0+{}""#, "b".repeat(252));
     for (drv, from, to, reason) in [
         (
             &drv,
             r#""type": "project""#,
             r#""config": {"vendor-dir": "lib"}"#,
             "another vendor-dir",
+        ),
+        (
+            &drv,
+            r#""type": "project""#,
+            &long,
+            "has a version with more than 255 bytes",
         ),
         (
             &drv,

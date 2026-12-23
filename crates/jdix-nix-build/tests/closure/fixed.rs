@@ -741,6 +741,110 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
+/// A mirrors list whose bases end before their hosts do, so that a recipe with
+/// many files is over the limit on the URLs that it may make.
+#[test]
+fn a_recipe_with_too_many_mirror_urls_leaves_the_choice_to_a_sibling() {
+    let list = format!(
+        "declare -a _mirror_demo=({})\n",
+        ["https:"; 1_000].join(" ")
+    );
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    cache.add(MIRRORS, Node::File(list.into_bytes(), false), &[]);
+    let over_limit = |closure: &mut FlakeClosure, drv: &str| {
+        let json = &mut closure.derivations.get_mut(drv).unwrap().json;
+        json["inputs"]["srcs"] = json!([base(MIRRORS)]);
+        json["structuredAttrs"]["urls"] = json!(vec!["mirror://demo/src.txt"; 1_000]);
+        json["structuredAttrs"]["mirrorsListFile"] = json!(MIRRORS);
+    };
+    let execute = |plan: ClosurePlan, dirs: &Dirs, upstream: &Upstream| {
+        plan.execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+    };
+
+    // The sibling is chosen in either order. Nothing else is requested, and its
+    // download is checked against the pinned hash that both share.
+    for (over, usable, url) in [(SRC_DRV, SRC2_DRV, SRC2_URL), (SRC2_DRV, SRC_DRV, SRC_URL)] {
+        let mut closure = with_second_source();
+        over_limit(&mut closure, over);
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        assert_eq!(plan.fetches(), [usable]);
+        // The list is only read if the recipe that needs it comes first.
+        let objects: Vec<_> = plan
+            .objects()
+            .filter(|object| object.store_path == MIRRORS)
+            .cloned()
+            .collect();
+        assert_eq!(objects.len(), usize::from(over == SRC_DRV));
+        let bindings = objects.iter().map(|_| {
+            let input = jdix_nix_build::Input::Source(base(MIRRORS).into());
+            (input, MIRRORS.to_owned())
+        });
+        // BuildGraph makes the same choice, with the list bound or not.
+        let inputs = StoreInputs {
+            bindings: bindings.collect(),
+            objects,
+            sandbox_paths: Default::default(),
+            cores: None,
+        };
+        let document = json!({
+            "version": 4,
+            "derivations": {
+                base(SRC_DRV): closure.derivations[SRC_DRV].json,
+                base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+            },
+        });
+        let graph = BuildGraph::from_json(
+            &serde_json::to_vec(&document).unwrap(),
+            base(over),
+            &dirs.builds,
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(graph.order().collect::<Vec<_>>(), [base(usable)]);
+        let upstream = Upstream::new(url, b"tampered source\n");
+        let error = execute(plan, &dirs, &upstream).unwrap();
+        assert!(
+            matches!(&error, BuildError::Fixed { drv, .. } if drv == base(usable)),
+            "{error}"
+        );
+        assert_eq!(upstream.requested(), [url]);
+    }
+
+    // A sibling that pins another hash cannot claim the same output.
+    let mut closure = with_second_source();
+    over_limit(&mut closure, SRC_DRV);
+    let second = &mut closure.derivations.get_mut(SRC2_DRV).unwrap().json;
+    let other = json!(format!(
+        "sha256-{}",
+        BASE64_STANDARD.encode(Sha256::digest(b"other\n"))
+    ));
+    second["outputs"]["out"]["hash"] = other.clone();
+    second["structuredAttrs"]["outputHash"] = other;
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(matches!(&error, BuildError::Invalid(_)), "{error}");
+
+    // With no usable sibling, planning fails with the reason of the first.
+    let mut closure = with_second_source();
+    over_limit(&mut closure, SRC_DRV);
+    over_limit(&mut closure, SRC2_DRV);
+    let dirs = Dirs::new();
+    let error = dirs.plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m)
+            if m.contains(base(SRC_DRV)) && m.contains("too many mirror:// URLs")),
+        "{error}"
+    );
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
 #[test]
 fn a_nuget_package_is_fetched_without_its_signature() {
     // Only the script with nixpkgs' own `zip` call is known.
@@ -1144,7 +1248,12 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
 
     let zig_file = "src.txt";
     let mirrors_text = "https://mirror1.invalid/zig\nhttps://mirror2.invalid\n";
-    let make_zig_closure = |structured: bool| {
+    // As older nixpkgs write it, and as NixOS 24.05 to 25.11 do, which put an
+    // empty destination into the command instead of an attribute.
+    let echo_cmd = WRITE_TEXT_CMD.replace("printf \"%s\"", "echo -n");
+    let inline_cmd = echo_cmd.replace("$out$destination", "$out''");
+    assert!(inline_cmd.starts_with("target=$out''\nmkdir") && inline_cmd.contains("echo -n"));
+    let make_zig_closure = |structured: bool, command: &str| {
         let mut closure = with_source(|drv| {
             drv.as_object_mut().unwrap().remove("structuredAttrs");
             drv["builder"] = json!(BASH);
@@ -1163,7 +1272,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "urlQuery": "?source=zig2nix",
             });
         });
-        let mirror_json = if structured {
+        let mut mirror_json = if structured {
             json!({
                 "version": 4,
                 "name": "community-mirrors.txt",
@@ -1174,7 +1283,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "inputs": { "drvs": {}, "srcs": [base(WRAPPER), base(DEFAULT_BUILDER)] },
                 "outputs": { "out": { "path": MIRRORS } },
                 "structuredAttrs": {
-                    "buildCommand": WRITE_TEXT_CMD,
+                    "buildCommand": command,
                     "checkPhase": "",
                     "destination": "",
                     "executable": false,
@@ -1189,7 +1298,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "builder": BASH,
                 "args": ["-e", DEFAULT_BUILDER],
                 "env": {
-                    "buildCommand": WRITE_TEXT_CMD,
+                    "buildCommand": command,
                     "checkPhase": "",
                     "destination": "",
                     "executable": "",
@@ -1201,6 +1310,11 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "outputs": { "out": { "path": MIRRORS } },
             })
         };
+        if command.contains("$out''") {
+            let attrs = if structured { "structuredAttrs" } else { "env" };
+            let attrs = mirror_json[attrs].as_object_mut().unwrap();
+            attrs.remove("destination").unwrap();
+        }
         closure.derivations.insert(
             MIRRORS_DRV.to_owned(),
             ClosureDerivation {
@@ -1214,8 +1328,12 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
 
     // Both structuredAttrs and unstructured writeText mirrors lists work without
     // being in the binary cache and without scheduling a local build for MIRRORS_DRV.
-    for structured in [true, false] {
-        let closure = make_zig_closure(structured);
+    let commands = [WRITE_TEXT_CMD, &echo_cmd, &inline_cmd];
+    for (structured, command) in [true, false]
+        .into_iter()
+        .flat_map(|structured| commands.map(|command| (structured, command)))
+    {
+        let closure = make_zig_closure(structured, command);
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&closure, &FakeCache::new()).unwrap();
         assert_eq!(plan.fetches(), [SRC_DRV]);
@@ -1251,7 +1369,7 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
         |drv| drv["structuredAttrs"]["destination"] = json!("/share/mirrors.txt"),
         |drv| drv["structuredAttrs"]["buildCommand"] = json!("echo hi > $out"),
     ] {
-        let mut closure = make_zig_closure(true);
+        let mut closure = make_zig_closure(true, WRITE_TEXT_CMD);
         edit(&mut closure.derivations.get_mut(MIRRORS_DRV).unwrap().json);
         let error = Dirs::new()
             .plan_closure(&closure, &FakeCache::new())
@@ -1259,6 +1377,44 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
             .unwrap();
         assert!(
             matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+            "{error}"
+        );
+    }
+
+    // So do other destinations and commands in the inline form.
+    for command in [
+        inline_cmd.replace("$out''", "$out/share/mirrors.txt"),
+        inline_cmd.replace("$out''", "$out'/share/a b.txt'"),
+        inline_cmd.replace("$out''", "$out"),
+        format!("{inline_cmd}echo more >> \"$target\"\n"),
+        format!("text=other\n{inline_cmd}"),
+    ] {
+        for structured in [true, false] {
+            let error = Dirs::new()
+                .plan_closure(&make_zig_closure(structured, &command), &FakeCache::new())
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+                "{command}: {error}"
+            );
+        }
+    }
+
+    // The list is read only from the derivation whose output is `mirrorFile`.
+    for command in commands {
+        let mut closure = make_zig_closure(false, command);
+        let other = MIRRORS.replace('d', "f");
+        let drv = closure.derivations.get_mut(MIRRORS_DRV).unwrap();
+        drv.json["env"]["out"] = json!(other);
+        drv.json["outputs"]["out"]["path"] = json!(other);
+        drv.outputs.insert("out".to_owned(), other);
+        let error = Dirs::new()
+            .plan_closure(&closure, &FakeCache::new())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("mirrorFile among the inputs")),
             "{error}"
         );
     }

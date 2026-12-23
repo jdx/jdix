@@ -4,7 +4,7 @@ use super::flakeref::{self, Installable};
 
 use super::{Context, Error, Result};
 use jdix_nix_eval::verified::{Attribute, AttributeRequest};
-use jdix_nix_eval::{CompatibilityTarget, Expression, Output, Printed};
+use jdix_nix_eval::{ArchiveProfile, CompatibilityTarget, Expression, Output, Printed};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
@@ -63,6 +63,8 @@ fn expression(cmd: &Eval, environment: Option<&BTreeMap<String, String>>) -> Res
     expression.apply = cmd.apply.as_deref();
     expression.environment = environment;
     expression.output = output(cmd);
+    // The larger limits, as for a flake's attributes.
+    expression.profile = ArchiveProfile::Nixpkgs;
     Ok(CompatibilityTarget::Nix2_36.evaluate_printed(&expression)?)
 }
 
@@ -80,7 +82,7 @@ fn attribute(
         ));
     };
     let session = ctx.session()?;
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let mut request = AttributeRequest::new(Attribute::Fragment(&attr));
     request.apply = cmd.apply.as_deref();
@@ -90,6 +92,7 @@ fn attribute(
         .snapshot
         .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
         .map_err(|err| session.flake_error(&flake, err))?;
+    session.warn_skipped(&flake, &inputs);
     Ok(evaluated.value)
 }
 

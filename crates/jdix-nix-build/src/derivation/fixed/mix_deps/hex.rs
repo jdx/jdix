@@ -17,6 +17,8 @@ const MAX_CONTENTS: u64 = 128 << 20;
 const MAX_METADATA: u64 = 1 << 20;
 /// The names of a package's files.
 const MAX_NAMES: usize = super::super::tar::MAX_NAMES;
+/// Names in the path of one of them, the same limit as for every output.
+const MAX_DEPTH: usize = 256;
 const METADATA: &str = "hex_metadata.config";
 const MANIFEST: &str = ".hex";
 
@@ -30,6 +32,8 @@ const RULES: TarRules<'_> = TarRules {
 pub(super) struct Budget {
     pub(super) bytes: u64,
     pub(super) entries: usize,
+    /// The bytes of archives, also of what is not written.
+    pub(super) archives: u64,
 }
 
 impl Budget {
@@ -54,14 +58,14 @@ enum Entry {
 }
 
 /// Unpack `tarball` as the new directory `path`. `scratch` is a file for
-/// temporary data. Returns Hex's manifest as Erlang/OTP 25 and older write it.
+/// temporary data.
 pub(super) fn unpack(
     tarball: &Path,
     lock: &HexLock,
     scratch: &Path,
     path: &Path,
     budget: &mut Budget,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<()> {
     let mut file = fs::File::open(tarball)?;
     if let Some(outer) = &lock.outer
         && file_digest::<Sha256>(&mut file)?[..] != outer[..]
@@ -71,10 +75,18 @@ pub(super) fn unpack(
     let Package { metadata, contents } = package(&mut file, lock)?;
     let compressed = scratch.with_extension("gz");
     fs::write(&compressed, contents)?;
-    let size = decompress(&compressed, scratch, MAX_CONTENTS)?;
+    let limit = MAX_CONTENTS.min(budget.archives);
+    let size = decompress(&compressed, scratch, limit).map_err(|err| {
+        if limit < MAX_CONTENTS && err.kind() == io::ErrorKind::InvalidData {
+            // Only this package's part of the limit for all of them was left.
+            return io::Error::new(io::ErrorKind::Unsupported, err);
+        }
+        err
+    })?;
+    budget.archives -= size;
     fs::remove_file(&compressed)?;
     let mut tar = fs::File::open(scratch)?;
-    let mut entries = entries(&mut tar, size)?;
+    let mut entries = entries(&mut tar, size, budget.entries)?;
     // Hex writes these two last.
     for name in [METADATA, MANIFEST] {
         if matches!(
@@ -120,15 +132,17 @@ pub(super) fn unpack(
     write_file(&path.join(METADATA), &metadata)?;
     write_file(&path.join(MANIFEST), &new)?;
     drop(tar);
-    fs::remove_file(scratch)?;
-    Ok(old)
+    fs::remove_file(scratch)
 }
 
-/// Replace the manifest of the package at `path`.
-pub(super) fn set_manifest(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replace the manifest of the unpacked package at `path` with the one that
+/// Erlang/OTP 25 and older write. It can be as large as the metadata, so nothing
+/// keeps those of all packages.
+pub(super) fn set_old_manifest(path: &Path, lock: &HexLock) -> io::Result<()> {
+    let tools = build_tools(&fs::read(path.join(METADATA))?)?;
     let path = path.join(MANIFEST);
     fs::remove_file(&path)?;
-    write_file(&path, bytes)
+    write_file(&path, &manifest(lock, &tools, true)?)
 }
 
 pub(super) fn symlink(target: &str, path: &Path) -> io::Result<()> {
@@ -203,9 +217,10 @@ fn package(tarball: &mut fs::File, lock: &HexLock) -> io::Result<Package> {
     Ok(Package { metadata, contents })
 }
 
-/// The files, links and directories of a package by path, parents first.
-fn entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, Entry>> {
-    let mut entries = BTreeMap::new();
+/// At most `limit` files, links and directories of a package by path, parents
+/// first.
+fn entries(tar: &mut fs::File, len: u64, limit: usize) -> io::Result<BTreeMap<String, Entry>> {
+    let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut names = 0;
     walk_tar(
         tar,
@@ -232,6 +247,7 @@ fn entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, Entry>> 
                     if !contained(target, parts.len()) {
                         return Err(invalid(format!("has the link target {target:?}")));
                     }
+                    names += target.len();
                     Entry::Symlink(target.to_owned())
                 }
             };
@@ -241,28 +257,42 @@ fn entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, Entry>> 
                     _ => Err(invalid(format!("has the path {name:?}"))),
                 };
             }
-            for depth in 1..=parts.len() {
-                let path = parts[..depth].join("/");
-                let last = depth == parts.len();
-                match (entries.get(&path), last.then_some(&entry)) {
-                    (None, _) => {}
-                    (Some(Entry::Directory), None | Some(Entry::Directory))
-                    | (Some(Entry::File(..)), Some(Entry::File(..))) => {
-                        if !last {
-                            continue;
-                        }
+            if parts.len() > MAX_DEPTH {
+                return Err(invalid(format!(
+                    "has files or directories more than {MAX_DEPTH} deep"
+                )));
+            }
+            let path = parts.join("/");
+            // The parents that are new. All parents of a known one are known.
+            let mut parents = Vec::new();
+            let mut parent = path.as_str();
+            while let Some((next, _)) = parent.rsplit_once('/') {
+                parent = next;
+                match entries.get(parent) {
+                    None => parents.push(parent),
+                    Some(Entry::Directory) => break,
+                    Some(_) => {
+                        return Err(invalid(format!("has conflicting entries for {parent:?}")));
                     }
-                    _ => return Err(invalid(format!("has conflicting entries for {path:?}"))),
-                }
-                names += path.len();
-                if names > MAX_NAMES {
-                    return Err(invalid("has too long names"));
-                }
-                if !last {
-                    entries.insert(path, Entry::Directory);
                 }
             }
-            entries.insert(parts.join("/"), entry);
+            match (entries.get(&path), &entry) {
+                (None, _)
+                | (Some(Entry::Directory), Entry::Directory)
+                | (Some(Entry::File(..)), Entry::File(..)) => {}
+                _ => return Err(invalid(format!("has conflicting entries for {path:?}"))),
+            }
+            names += path.len() + parents.iter().map(|parent| parent.len()).sum::<usize>();
+            if names > MAX_NAMES {
+                return Err(invalid("has too long names"));
+            }
+            if entries.len() + parents.len() >= limit {
+                return Err(invalid("exceeds the limit of unpacked files"));
+            }
+            for parent in parents {
+                entries.insert(parent.to_owned(), Entry::Directory);
+            }
+            entries.insert(path, entry);
             Ok(())
         },
     )?;
@@ -395,7 +425,7 @@ mod erlang {
         Binary(Vec<u8>),
         List(Vec<Term>),
         Tuple(Vec<Term>),
-        /// An atom or a number.
+        /// An atom, a number or a map.
         Other,
     }
 
@@ -452,6 +482,9 @@ mod erlang {
             if self.eat(b"<<").is_some() {
                 return self.binary().map(Term::Binary);
             }
+            if self.eat(b"#").is_some() {
+                return self.map(depth);
+            }
             match self.text.first()? {
                 b'[' => self.items(b"]", depth).map(Term::List),
                 b'{' => self.items(b"}", depth).map(Term::Tuple),
@@ -462,6 +495,24 @@ mod erlang {
                     Some(Term::Other)
                 }
                 _ => None,
+            }
+        }
+
+        /// The rest of a map, `{key => value, ...}`. Only the requirements of
+        /// packages are one, which `mix.lock` has too, so nothing needs it.
+        fn map(&mut self, depth: usize) -> Option<Term> {
+            self.eat(b"{")?;
+            if self.eat(b"}").is_some() {
+                return Some(Term::Other);
+            }
+            loop {
+                self.term(depth + 1)?;
+                self.eat(b"=>")?;
+                self.term(depth + 1)?;
+                if self.eat(b"}").is_some() {
+                    return Some(Term::Other);
+                }
+                self.eat(b",")?;
             }
         }
 
@@ -596,7 +647,11 @@ pub(super) mod tests {
         let directory = tempfile::tempdir()?;
         let path = |name: &str| directory.path().join(name);
         fs::write(path("tar"), tar)?;
-        let mut budget = Budget { bytes, entries };
+        let mut budget = Budget {
+            bytes,
+            entries,
+            archives: MAX_CONTENTS,
+        };
         unpack(
             &path("tar"),
             lock,
@@ -682,21 +737,122 @@ pub(super) mod tests {
         }
     }
 
+    fn listed(members: &[Raw<'_>], limit: usize) -> io::Result<Vec<String>> {
+        let tar = archive(members);
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&tar)?;
+        Ok(entries(&mut file, tar.len() as u64, limit)?
+            .into_keys()
+            .collect())
+    }
+
+    #[test]
+    fn parents_are_added_once() {
+        let members = [
+            file("a/b/c", b""),
+            file("a/b/d", b""),
+            (b"a/e/", b"", b"", b'5', b""),
+            file("a/e/f/g", b""),
+            file("a/b/c", b""),
+        ];
+        let expected = ["a", "a/b", "a/b/c", "a/b/d", "a/e", "a/e/f", "a/e/f/g"];
+        assert_eq!(listed(&members, 100).unwrap(), expected);
+        for (last, path) in [("a/b/c/d/e", "a/b/c"), ("a/b", "a/b"), ("a", "a")] {
+            let members = [file("a/b/c", b""), file(last, b"")];
+            let error = listed(&members, 100).unwrap_err().to_string();
+            assert_eq!(error, format!("has conflicting entries for {path:?}"));
+        }
+    }
+
+    #[test]
+    fn entries_and_link_targets_count_before_they_are_kept() {
+        let name = pax("path", &vec!["d"; 100].join("/"));
+        let members = [
+            (&b"x"[..], &b""[..], &b""[..], b'x', &name[..]),
+            file("f", b""),
+            // Never reached.
+            file("..", b""),
+        ];
+        let error = listed(&members, 99).unwrap_err().to_string();
+        assert_eq!(error, "exceeds the limit of unpacked files");
+
+        let target = pax("linkpath", &"a/".repeat(MAX_NAMES / 8));
+        let names: Vec<_> = (0..5).map(|n| n.to_string()).collect();
+        let links = |count: usize| {
+            let members: Vec<Raw<'_>> = names[..count]
+                .iter()
+                .flat_map(|name| {
+                    [
+                        (&b"x"[..], &b""[..], &b""[..], b'x', &target[..]),
+                        (name.as_bytes(), b"", b"", b'2', b""),
+                    ]
+                })
+                .collect();
+            listed(&members, 100)
+        };
+        assert_eq!(links(3).unwrap().len(), 3);
+        assert_eq!(links(4).unwrap_err().to_string(), "has too long names");
+    }
+
+    /// Also what is left out of the output.
+    #[test]
+    fn all_contents_of_archives_count() {
+        let hard = (&b"h"[..], &b""[..], &b"x"[..], b'1', &[0; 10_000][..]);
+        let (tar, lock) = tarball("a", TOOLS, &[hard]);
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        fs::write(path("tar"), tar).unwrap();
+        let mut budget = Budget {
+            bytes: 1000,
+            entries: 100,
+            archives: 30_000,
+        };
+        let mut unpack = |out: &str| {
+            let out = path(out);
+            unpack(&path("tar"), &lock, &path("scratch"), &out, &mut budget)
+        };
+        unpack("one").unwrap();
+        unpack("two").unwrap();
+        let error = unpack("three").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+        assert!(!path("three").exists());
+    }
+
+    #[test]
+    fn deep_paths_are_refused() {
+        let entries = |depth: usize| {
+            let path = vec!["d"; depth].join("/");
+            let name = pax("path", &path);
+            let members = [
+                (&b"x"[..], &b""[..], &b""[..], b'x', &name[..]),
+                file("f", b""),
+            ];
+            let tar = archive(&members);
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&tar).unwrap();
+            super::entries(&mut file, tar.len() as u64, 1000).map(|entries| entries.len())
+        };
+        assert_eq!(entries(MAX_DEPTH).unwrap(), MAX_DEPTH);
+        let error = entries(MAX_DEPTH + 1).unwrap_err().to_string();
+        assert!(error.contains("more than 256 deep"), "{error}");
+    }
+
     #[test]
     fn a_package_must_match_both_checksums() {
-        let (tar, lock) = tarball("a", TOOLS, &[file("a", b"a")]);
+        let lock = || tarball("a", TOOLS, &[file("a", b"a")]).1;
+        let (tar, _) = tarball("a", TOOLS, &[file("a", b"a")]);
         let without = HexLock {
             outer: None,
-            ..lock.clone()
+            ..lock()
         };
         run(&tar, &without).unwrap();
         let inner = HexLock {
             inner: [0; 32],
-            ..lock.clone()
+            ..lock()
         };
         let outer = HexLock {
             outer: Some([0; 32]),
-            ..lock
+            ..lock()
         };
         for (lock, reason) in [(inner, "inner checksum"), (outer, "its checksum")] {
             let error = run(&tar, &lock).unwrap_err().to_string();
@@ -733,6 +889,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn maps_have_the_same_depth_limit_as_lists() {
+        for (open, close) in [("#{a => ", "}"), ("#{", " => 1}"), ("[", "]")] {
+            let tools = |depth: usize| {
+                let (open, close) = (open.repeat(depth), close.repeat(depth));
+                build_tools(format!("{{<<\"r\">>,{open}1{close}}}.").as_bytes())
+            };
+            // The pair around them is the first level.
+            assert!(tools(63).is_ok());
+            assert!(tools(64).is_err());
+        }
+    }
+
+    #[test]
     fn build_tools_of_metadata() {
         for (text, expected) in [
             (TOOLS, Some(vec!["mix"])),
@@ -753,6 +922,23 @@ pub(super) mod tests {
                 "{<<\"d\">>,<<73, 206,\n 180>>}.{<<98,\"uild_\"\n \"tools\">>,[<<\"mi\" \"x\">>,<<>>]}.",
                 Some(vec!["", "mix"]),
             ),
+            // Requirements as older versions of Rebar's plugin wrote them.
+            (
+                "{<<\"requirements\">>,#{}}.{<<\"build_tools\">>,[<<\"rebar3\">>]}.",
+                Some(vec!["rebar3"]),
+            ),
+            (
+                "{<<\"requirements\">>,\n #{<<\"a\">> => #{<<\"app\">> => <<\"a\">>,<<\"optional\">>=>false},\n\
+                 % x\n <<\"b\">> => # { }}}.{<<\"files\">>,[<<\"rebar.config\">>]}.",
+                Some(vec!["rebar"]),
+            ),
+            ("{<<\"build_tools\">>,#{}}.", None),
+            ("{<<\"files\">>,#{<<\"mix.exs\">> => 1}}.", None),
+            ("{<<\"r\">>,#{a}}.", None),
+            ("{<<\"r\">>,#{a => 1,}}.", None),
+            ("{<<\"r\">>,#{a := 1}}.", None),
+            ("{<<\"r\">>,#{a => 1}.", None),
+            ("{<<\"r\">>,#[]}.", None),
             ("{<<\"build_tools\">>,[<<256>>]}.", None),
             ("{<<\"build_tools\">>,[<<1,>>]}.", None),
             ("{<<\"build_tools\">>,x}.", None),

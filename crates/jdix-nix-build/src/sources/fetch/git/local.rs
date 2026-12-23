@@ -5,9 +5,9 @@
 
 use super::pack::{Kind, Objects, Oid, object_id};
 use super::tree::{self, Node};
-use super::{MAX_HISTORY_OBJECTS, failure, invalid, unsupported};
+use super::{Failure, MAX_HISTORY_OBJECTS, failure, invalid, too_large};
 use crate::BuildError;
-use jdix_store::source::{PinnedArchive, TarballLimits};
+use jdix_store::source::{LimitExceeded, PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::Path;
@@ -48,14 +48,12 @@ pub(in crate::sources::fetch) fn read(
     history: bool,
     limits: TarballLimits,
     label: &str,
-) -> Result<LocalCommit, BuildError> {
+) -> Result<LocalCommit, Failure> {
     let fail = |e| failure(label, e);
     let repo = gix::open_opts(path, gix::open::Options::isolated())
         .map_err(|err| git_error(label, err))?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
-        return Err(BuildError::Unsupported(format!(
-            "{label}: SHA-256 Git repositories"
-        )));
+        return Err(BuildError::Unsupported(format!("{label}: SHA-256 Git repositories")).into());
     }
     let (id, reference) = match selector {
         Selector::Rev(rev) => {
@@ -104,7 +102,7 @@ pub(in crate::sources::fetch) fn read(
     };
 
     let mut objects = Objects::default();
-    let find = |id: &Oid| -> Result<(Kind, Vec<u8>), BuildError> {
+    let find = |id: &Oid| -> Result<(Kind, Vec<u8>), Failure> {
         let object = repo
             .find_object(gix::ObjectId::from_bytes_or_panic(id))
             .map_err(|err| git_error(label, err))?;
@@ -157,7 +155,8 @@ pub(in crate::sources::fetch) fn read(
             return Err(BuildError::Invalid(format!(
                 "cannot lock the dirty Git tree '{}'; commit the changes first",
                 path.display()
-            )));
+            ))
+            .into());
         }
     }
     drop(objects);
@@ -170,7 +169,7 @@ pub(in crate::sources::fetch) fn read(
     let nar_hash = jdix_store::source::nar_hash(&nar);
     let archive = limits
         .verify_nar(nar, &nar_hash)
-        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?;
+        .map_err(|err| Failure::archive(&err, format!("{label}: {err}")))?;
     Ok(LocalCommit {
         archive,
         entries,
@@ -196,12 +195,12 @@ struct Budget {
 fn load_tree(
     objects: &mut Objects,
     id: &Oid,
-    find: &impl Fn(&Oid) -> Result<(Kind, Vec<u8>), BuildError>,
+    find: &impl Fn(&Oid) -> Result<(Kind, Vec<u8>), Failure>,
     budget: &Budget,
     used: &mut Budget,
     depth: usize,
     label: &str,
-) -> Result<(), BuildError> {
+) -> Result<(), Failure> {
     let fail = |e| failure(label, e);
     if depth > 256 {
         return Err(fail(invalid("git tree is too deep")));
@@ -210,7 +209,7 @@ fn load_tree(
         used.objects += 1;
         used.bytes = used.bytes.saturating_add(data.len());
         if used.objects > budget.objects || used.bytes > budget.bytes {
-            return Err(fail(invalid("source archive exceeds size limit")));
+            return Err(fail(too_large("source archive exceeds size limit")));
         }
         Ok(())
     };
@@ -250,9 +249,9 @@ fn load_tree(
 // Commits reachable from `rev`, including itself, as Nix counts revCount.
 fn count_history(
     rev: Oid,
-    find: &impl Fn(&Oid) -> Result<(Kind, Vec<u8>), BuildError>,
+    find: &impl Fn(&Oid) -> Result<(Kind, Vec<u8>), Failure>,
     label: &str,
-) -> Result<u64, BuildError> {
+) -> Result<u64, Failure> {
     let fail = |e| failure(label, e);
     let mut seen = HashSet::from([rev]);
     let mut queue = vec![rev];
@@ -264,7 +263,10 @@ fn count_history(
         for parent in commit.parents {
             if seen.insert(parent) {
                 if seen.len() > MAX_HISTORY_OBJECTS {
-                    return Err(fail(unsupported("git history exceeds the commit limit")));
+                    return Err(fail(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        LimitExceeded::new("git history exceeds the commit limit"),
+                    )));
                 }
                 queue.push(parent);
             }
@@ -343,9 +345,22 @@ fn dirty(
     if staged != committed {
         return Ok(true);
     }
+    let mut directories = HashSet::new();
     for (path, tracked) in &staged {
-        let file = workdir
-            .join(std::str::from_utf8(path).map_err(|_| invalid("Git index path is not UTF-8"))?);
+        let path = std::str::from_utf8(path).map_err(|_| invalid("Git index path is not UTF-8"))?;
+        // Git takes everything below a linked directory for deleted, so never
+        // look there.
+        for (end, _) in path.match_indices('/') {
+            if directories.insert(&path[..end])
+                && !workdir
+                    .join(&path[..end])
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
+            {
+                return Ok(true);
+            }
+        }
+        let file = workdir.join(path);
         let Ok(meta) = file.symlink_metadata() else {
             return Ok(true);
         };

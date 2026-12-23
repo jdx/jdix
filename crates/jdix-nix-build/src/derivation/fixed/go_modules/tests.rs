@@ -1,3 +1,4 @@
+use super::budget::{Budget, ITEM, MAX_PATH, OPEN, STEP};
 use super::*;
 use crate::derivation::fixed::Upstream;
 use crate::derivation::fixed::go_proxy::GoModule;
@@ -5,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 /// The files of every module, each after a line with its version and path.
@@ -267,35 +269,10 @@ fn files(text: &str) -> Vec<(String, String)> {
     files
 }
 
-/// What the files say for a Go that does not know `//go:build` lines or
-/// patterns with `all:`.
-fn for_go(minor: u32, text: &str) -> String {
-    if minor >= 18 {
-        return text.to_owned();
-    }
-    let mut text = text.replace("//go:embed all:tree", "//go:embed tree");
-    for (build, plus) in [
-        ("ignore", "// +build ignore\n"),
-        ("linux && !linux", "// +build linux\n// +build !linux\n"),
-        (
-            "cgo && (darwin || !go1.5)",
-            "// +build cgo\n// +build darwin !go1.5\n",
-        ),
-    ] {
-        let line = format!("//go:build {build}\n");
-        text = text.replace(&line, &format!("{line}{plus}"));
-    }
-    text
-}
-
 /// The proxy's files by their path in it, and a `go.sum` for all of them.
 fn proxy() -> (BTreeMap<String, Vec<u8>>, String) {
-    proxy_for(25)
-}
-
-fn proxy_for(minor: u32) -> (BTreeMap<String, Vec<u8>>, String) {
     let mut modules = BTreeMap::<(String, String), Vec<(String, String)>>::new();
-    for (name, text) in files(&for_go(minor, MODULES)) {
+    for (name, text) in files(MODULES) {
         let (path, rest) = name.split_once('@').unwrap();
         let (version, _) = rest.split_once('/').unwrap();
         let module = (path.to_owned(), version.to_owned());
@@ -363,10 +340,6 @@ struct Case {
 
 impl Case {
     fn new(go_mod: &str) -> Self {
-        Self::with_go(25, go_mod)
-    }
-
-    fn with_go(minor: u32, go_mod: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let case = Self {
             dir,
@@ -378,17 +351,17 @@ impl Case {
                 dir: String::new(),
                 delete_vendor: false,
                 ignore_workspace: false,
-                go: Some(minor),
+                go: Some(25),
                 hooks: Vec::new(),
             },
             policy: approved(),
             requests: Vec::new(),
         };
-        for (name, text) in files(&for_go(minor, MAIN)) {
+        for (name, text) in files(MAIN) {
             case.write(&name, &text);
         }
         case.write("go.mod", &format!("module example.org/app\n{go_mod}"));
-        case.write("go.sum", &proxy_for(minor).1);
+        case.write("go.sum", &proxy().1);
         case
     }
 
@@ -403,7 +376,11 @@ impl Case {
     }
 
     fn vendor(&mut self) -> Result<BTreeMap<String, String>, String> {
-        let (proxy, _) = proxy_for(self.modules.go.unwrap_or(25));
+        self.vendor_within(&Rc::new(Budget::new()))
+    }
+
+    fn vendor_within(&mut self, budget: &Rc<Budget>) -> Result<BTreeMap<String, String>, String> {
+        let (proxy, _) = proxy();
         let out = self.dir.path().join("out");
         let _ = fs::remove_dir_all(&out);
         let requests = &mut self.requests;
@@ -415,9 +392,16 @@ impl Case {
             Ok(Box::new(Cursor::new(body)) as Box<dyn io::Read>)
         }));
         let source = self.dir.path().join("src");
-        let result = vendor::vendor(&self.modules, &source, &out, &self.policy, &mut upstream);
+        let result = vendor::vendor_within(
+            &self.modules,
+            &source,
+            &out,
+            &self.policy,
+            &mut upstream,
+            budget.clone(),
+        );
         result.map(|()| tree(&out)).map_err(|stop| match stop {
-            Stop::Reason(reason) => reason,
+            Stop::Reason(reason) | Stop::Limit(reason) => reason,
             Stop::Unapproved(module) => format!("unapproved {module}"),
             Stop::Error(error) => error.to_string(),
         })
@@ -470,18 +454,12 @@ fn cases() -> Vec<(&'static str, String)> {
 
 /// Compare with a real Go, which reads the same modules from files.
 #[test]
-#[ignore = "requires MISE_PKG_TEST_GO with the path of Go 1.16 or newer"]
+#[ignore = "requires MISE_PKG_TEST_GO with the path of Go 1.21 or newer"]
 fn vendors_what_go_vendors() {
     let go = std::env::var_os("MISE_PKG_TEST_GO").unwrap();
-    let version = std::process::Command::new(&go)
-        .args(["env", "GOVERSION"])
-        .env("GOTOOLCHAIN", "local")
-        .output();
-    let version = String::from_utf8(version.unwrap().stdout).unwrap();
-    let minor: u32 = version.split('.').nth(1).unwrap().trim().parse().unwrap();
     let shared = tempfile::tempdir().unwrap();
     let mut versions = BTreeMap::<String, String>::new();
-    for (path, bytes) in proxy_for(minor).0 {
+    for (path, bytes) in proxy().0 {
         let file = shared.path().join("proxy").join(&path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, bytes).unwrap();
@@ -496,26 +474,24 @@ fn vendors_what_go_vendors() {
         fs::write(file, list).unwrap();
     }
     let mut different = Vec::new();
+    let version = std::process::Command::new(&go)
+        .args(["env", "GOVERSION"])
+        .env("GOTOOLCHAIN", "local")
+        .output();
+    let version = String::from_utf8(version.unwrap().stdout).unwrap();
+    let minor: u32 = version.split('.').nth(1).unwrap().trim().parse().unwrap();
     for (name, go_mod) in cases() {
         let needs = match name {
             "tool" => 24,
             "ignore" => 25,
             _ => 22,
         };
-        // Older ones have no newer language version to vendor for.
+        // Go 1.21 has no newer language version to vendor for.
         if minor < needs && !matches!(name, "1.21" | "1.17" | "1.16" | "1.13" | "none") {
             continue;
         }
-        // Refused, see below.
-        let refused = match minor {
-            16 => matches!(name, "1.21" | "1.17" | "none"),
-            17..=20 => name == "none",
-            _ => false,
-        };
-        if refused {
-            continue;
-        }
-        let mut case = Case::with_go(minor, &go_mod);
+        let mut case = Case::new(&go_mod);
+        case.modules.go = Some(minor);
         let ours = case.vendor();
         let output = std::process::Command::new(&go)
             .args(["mod", "vendor"])
@@ -628,6 +604,13 @@ example.org/win/deep/er
     requests.dedup();
     assert_eq!(requests.len(), case.requests.len());
     assert!(!requests.iter().any(|path| path.contains("v1.3.0")));
+
+    // No package can be in this module, so only its `go.mod` is needed.
+    let mut case = Case::new(&format!("{}require example.org/cmd v1.0.0\n", go_1_22()));
+    case.vendor().unwrap();
+    let requests = case.requests.iter();
+    let of_cmd: Vec<_> = requests.filter(|path| path.contains("/cmd/")).collect();
+    assert_eq!(of_cmd, ["example.org/cmd/@v/v1.0.0.mod"]);
 }
 
 #[test]
@@ -722,6 +705,19 @@ fn stops_where_go_or_the_builder_would() {
         assert!(stop.starts_with(reason), "{name}: {stop}");
     }
 
+    // Both a main module's file and that of a replacement have a limit, and so
+    // does every Go file.
+    for (name, limit) in [("go.mod", 16), ("local/go.mod", 16), ("main.go", 64)] {
+        let mut case = Case::new(&go_1_22());
+        let mut file = fs::OpenOptions::new();
+        let file = file.write(true).open(case.source().join(name)).unwrap();
+        file.set_len((limit << 20) + 1).unwrap();
+        let stop = case.vendor().unwrap_err();
+        let (_, file) = name.rsplit_once('/').unwrap_or(("", name));
+        let reason = format!("{file} exceeds {limit} MiB");
+        assert!(stop.ends_with(&reason), "{name}: {stop}");
+    }
+
     let mut case = Case::new(&go_1_22());
     let expected = case.vendor().unwrap();
     case.modules.delete_vendor = true;
@@ -743,24 +739,6 @@ fn stops_where_go_or_the_builder_would() {
     assert!(case.requests.is_empty());
     case.modules.hooks.push("postPatch");
     assert!(case.vendor().is_ok());
-
-    let mut case = Case::with_go(16, &go_1_22().replace("go 1.22", "go 1.17"));
-    let stop = case.vendor().unwrap_err();
-    assert!(stop.starts_with("go.mod is for Go 1.17 or later"), "{stop}");
-    assert!(case.requests.is_empty());
-
-    let mut case = Case::with_go(20, REQUIRED);
-    let stop = case.vendor().unwrap_err();
-    assert_eq!(stop, "go.mod has no go directive");
-    assert!(case.requests.is_empty());
-    let old = go_1_22().replace("go 1.22", "go 1.16");
-    assert!(Case::with_go(16, &old).vendor().is_ok());
-    for (minor, stops) in [(16, true), (17, false)] {
-        let mut case = Case::with_go(minor, &old);
-        case.write("local/pkg/only.go", "//go:build ignore\n\npackage pkg\n");
-        let stop = "Go 1.16 needs a // +build line in example.org/local/pkg/only.go";
-        assert_eq!(case.vendor().err().as_deref(), stops.then_some(stop));
-    }
 
     let mut case = Case::new("go 1.22\n");
     for (name, _) in files(MAIN) {
@@ -840,6 +818,31 @@ fn vendors_unusual_files_like_go() {
     let stop = project(&files, &links[2..3]).unwrap_err();
     assert!(stop.contains("cannot embed irregular file"), "{stop}");
 
+    // Names need Unicode letters: U+093E is alphabetic, but a mark. Go 1.25 and
+    // 1.27 leave such a directory or hidden file out, and refuse others.
+    let embeds = format!("{EMBED} all:data\nvar B string\n");
+    let files = [
+        ("dep/pkg/b.go", &*embeds),
+        ("dep/pkg/data/\u{e01}.txt", "letter"),
+        ("dep/pkg/data/x\u{93e}/a.txt", "mark"),
+        ("dep/pkg/data/_\u{93e}.txt", "mark"),
+        ("dep/pkg/data/\u{93e}.txt", "mark"),
+    ];
+    assert_eq!(
+        project(&files[..4], &[]).unwrap(),
+        [
+            "pkg/a.go",
+            "pkg/b.go",
+            "pkg/data/a.txt",
+            "pkg/data/\u{e01}.txt"
+        ]
+    );
+    let stop = project(&files[1..], &[]).unwrap_err();
+    assert!(
+        stop.contains("cannot embed data/\u{93e}.txt: invalid name"),
+        "{stop}"
+    );
+
     // A nested `vendor` directory is a package, but those below it are not.
     let files = [
         (
@@ -875,6 +878,292 @@ fn reads_only_files_in_the_source() {
     assert_eq!(stop, "../local leads out of src");
 }
 
+/// Go 1.25 and 1.27 take `..` for the name before it, also after a link.
+#[test]
+fn a_replacement_is_the_directory_go_takes() {
+    let mut case = Case::new(&go_1_22().replace("=> ./local", "=> ./link/.././local"));
+    case.write("other/local/go.mod", "module example.org/local\n");
+    case.write("other/local/pkg/wrong.go", "package pkg\n");
+    fs::create_dir(case.source().join("other/dir")).unwrap();
+    std::os::unix::fs::symlink("other/dir", case.source().join("link")).unwrap();
+    let vendored = case.vendor().unwrap();
+    assert!(vendored.contains_key("example.org/local/pkg/pkg.go"));
+    assert!(!vendored.contains_key("example.org/local/pkg/wrong.go"));
+    let line = "# example.org/local v0.0.0 => ./link/.././local\n";
+    assert!(vendored["modules.txt"].contains(line));
+
+    // Whether it is inside `vendor` depends on that directory too.
+    let to = |path: &str| Case::new(&go_1_22().replace("=> ./local", &format!("=> {path}")));
+    let vendored = to("./vendor/../local").vendor().unwrap();
+    assert!(vendored.contains_key("example.org/local/pkg/pkg.go"));
+    let line = "# example.org/local v0.0.0 => ./vendor/../local\n";
+    assert!(vendored["modules.txt"].contains(line));
+    for path in ["./vendor/local", "./local/../vendor/local"] {
+        let mut case = to(path);
+        case.write("vendor/local/go.mod", "module example.org/local\n");
+        case.write("vendor/local/pkg/pkg.go", "package pkg\n");
+        case.modules.delete_vendor = true;
+        let stop = case.vendor().unwrap_err();
+        assert_eq!(stop, format!("the replacement {path} is inside vendor"));
+    }
+
+    // More of them than names still leave the source.
+    let mut case = Case::new(&go_1_22().replace("=> ./local", "=> ./local/../../local"));
+    case.write("../local/go.mod", "module example.org/local\n");
+    let stop = case.vendor().unwrap_err();
+    assert_eq!(stop, "../local leads out of src");
+}
+
+/// A project with nothing but these files.
+fn only(files: &[(&str, String)]) -> Case {
+    let mut case = Case::new("");
+    fs::remove_dir_all(case.source()).unwrap();
+    for (name, text) in files {
+        case.write(name, text);
+    }
+    case.modules.go = None;
+    case
+}
+
+/// What a project costs. It is refused if there is any less.
+fn cost(case: &mut Case) -> (usize, u64) {
+    const ALL: (usize, u64) = (1 << 30, 1 << 40);
+    let budget = Rc::new(Budget::with(ALL.0, ALL.1));
+    let vendored = case.vendor_within(&budget).unwrap();
+    let left = budget.left();
+    let (kept, steps) = (ALL.0 - left.0, ALL.1 - left.1);
+    let mut with = |kept, steps| case.vendor_within(&Rc::new(Budget::with(kept, steps)));
+    assert_eq!(with(kept, steps).as_ref(), Ok(&vendored));
+    let stop = with(kept - 1, steps).unwrap_err();
+    assert!(stop.contains("needs over 256 MiB for the names"), "{stop}");
+    let stop = with(kept, steps - 1).unwrap_err();
+    assert!(stop.contains("takes too much work"), "{stop}");
+    (kept, steps)
+}
+
+const DEP: &str = "module example.org/app\ngo 1.25\n\
+                   require a.b/a v0.0.0\nreplace a.b/a => ./dep\n";
+
+/// Everything that a few bytes can repeat counts each time.
+#[test]
+fn counts_what_a_source_can_repeat() {
+    let numbers = |form: &str, count: usize| {
+        let lines = (0..count).map(|i| form.replace('#', &format!("{i:03}")));
+        lines.collect::<String>()
+    };
+    let import = |more: &str| format!("package a\nimport (\n\"embed\"\n\"a.b/a\"\n{more})\n");
+    let base = |go_mod: &str, main: &str, dep: &str| {
+        only(&[
+            ("go.mod", format!("{DEP}{go_mod}")),
+            ("main.go", import(main)),
+            ("dep/go.mod", "module a.b/a\n".to_owned()),
+            ("dep/a.go", dep.to_owned()),
+        ])
+    };
+    let plain = "package a\n";
+    let (kept, steps) = cost(&mut base("", "", plain));
+    let check = |name: &str, case: &mut Case, more: usize, work: u64| {
+        let (now_kept, now_steps) = cost(case);
+        let (now_kept, now_steps) = (now_kept - kept, now_steps - steps);
+        assert!(
+            now_kept >= more && now_steps >= work,
+            "{name}: {now_kept} {now_steps}"
+        );
+        (now_kept, now_steps)
+    };
+
+    // Imports: what is kept is for different ones, in all files.
+    let hundred = numbers("\"x#\"\n", 100);
+    let mut case = base("", &hundred, plain);
+    let (all, _) = check("imports", &mut case, 100 * 2 * ITEM, 100 * STEP);
+    case.write("dep/b.go", &format!("package a\nimport ({hundred})\n"));
+    let (same, twice) = check("same imports", &mut case, all, 300 * STEP);
+    // As many bytes without an import. Each counts for the choice of packages,
+    // and again when the file is copied.
+    let comment = hundred.replace(['"', '\n'], "/");
+    case.write("dep/b.go", &format!("package a\nimport () //{comment}\n"));
+    let (_, none) = check("a comment", &mut case, all, 0);
+    assert!(twice - none > 199 * STEP, "{twice} {none}");
+    // Only the file is new.
+    assert!(same < all + 2 * ITEM);
+    let mut case = base("", &"\"embed\"\n".repeat(100), plain);
+    check("repeated import", &mut case, 0, 100 * STEP);
+
+    // Patterns: one name, very often.
+    let embed = format!(
+        "package a\nimport _ \"embed\"\n//go:embed{}\n",
+        " a.go".repeat(100)
+    );
+    let mut case = base("", "", &embed);
+    check(
+        "patterns",
+        &mut case,
+        0,
+        2 * embed.len() as u64 + 100 * STEP,
+    );
+
+    // Each parent of an import can be a module.
+    let deep = vec!["x"; 100].join("/");
+    let mut case = base("", &format!("\"{deep}\"\n"), plain);
+    let work = 100 * (STEP + deep.len() as u64);
+    check("parents of an import", &mut case, 0, work);
+
+    // A listing has every file.
+    let mut case = base("", "", plain);
+    for i in 0..100 {
+        case.write(&format!("f{i}"), "");
+    }
+    check("entries", &mut case, 0, 2 * 100 * STEP);
+
+    // Every file that a pattern names.
+    let embed = "package a\nimport _ \"embed\"\n//go:embed d\n";
+    let mut case = base("", "", embed);
+    for i in 0..100 {
+        case.write(&format!("dep/d/{i}"), "");
+    }
+    check("embedded", &mut case, 100 * 2 * ITEM, 100 * STEP);
+
+    // Directives, with all copies that are made of them.
+    let mut case = base(&numbers("exclude a.b/x v0.0.1#\n", 100), "", plain);
+    check("exclude", &mut case, 100 * ITEM, 100 * STEP);
+    let mut case = base(&numbers("replace a.b/x# => ./dep\n", 100), "", plain);
+    check("replace", &mut case, 100 * 3 * ITEM, 100 * STEP);
+    let modules = numbers("require a.b/b# v0.0.0\nreplace a.b/b# => ./dep\n", 20);
+    let mut case = base(&modules, "", plain);
+    check("require", &mut case, 20 * (9 * ITEM + 100), 40 * STEP);
+
+    // One directory for many modules. Its `go.mod` file is read once.
+    let text = format!("package a\n//{}\n", "x".repeat(10_000));
+    let mut case = base(&modules, &numbers("\"a.b/b#\"\n", 20), &text);
+    check("modules", &mut case, 20 * 2 * MAX_PATH, 40 * 10_000);
+    let mut case = base(&modules, "", plain);
+    let require = numbers("require a.b/c# v0.0.0\n", 1000);
+    case.write("dep/go.mod", &format!("module a.b/a\n{require}"));
+    let (kept_once, steps_once) = check("requirements", &mut case, 20 * ITEM, require.len() as u64);
+    assert!(kept_once < 1000 * ITEM && steps_once < 10 * 1000 * STEP);
+
+    // Before Go 1.17 what other modules require counts, but also just once.
+    let old = |versions| {
+        let case = base(&numbers("require a.b/a v0.0.1#\n", versions), "", plain);
+        let go_mod = fs::read_to_string(case.source().join("go.mod")).unwrap();
+        case.write("go.mod", &go_mod.replace("go 1.25", "go 1.16"));
+        let require = numbers("require a.b/a v0.0.0 // #\n", 1000);
+        case.write("dep/go.mod", &format!("module a.b/a\n{require}"));
+        case
+    };
+    let (one, _) = check("old", &mut old(1), 1000 * ITEM, 1000 * STEP);
+    let (nine, _) = check("old versions", &mut old(9), 1000 * ITEM, 1000 * STEP);
+    assert!(nine < one + 1000 * ITEM);
+
+    // Directories, and `ignore` for each of them.
+    let mut case = base("", "", plain);
+    for i in 0..50 {
+        fs::create_dir_all(case.source().join(format!("d/{i}"))).unwrap();
+    }
+    let (_, dirs) = check("directories", &mut case, 50 * ITEM, 50 * STEP);
+    case.write("go.mod", &format!("{DEP}{}", numbers("ignore x#\n", 100)));
+    check("ignore", &mut case, 150 * ITEM, dirs + 50 * 100 * STEP);
+
+    // Packages of the main module start with its path.
+    let long = "m".repeat(1000);
+    let mut case = base("", "", plain);
+    case.write("go.mod", &DEP.replace("example.org/app", &long));
+    for i in 0..10 {
+        case.write(&format!("d{i}/a.go"), plain);
+    }
+    check("main path", &mut case, 10 * 5 * long.len(), 0);
+
+    // The licenses above a package, each place with its path.
+    let deep = vec!["p"; 100].join("/");
+    let mut case = base("", &format!("\"a.b/a/{deep}\"\n"), plain);
+    case.write(&format!("dep/{deep}/a.go"), plain);
+    let work = 100 * 100 / 2 * 8 * STEP;
+    check("parents", &mut case, 100 * (ITEM + deep.len() / 2), work);
+
+    // The file of a link can be deeper than the link.
+    let mut case = base("", "", plain);
+    case.write(&format!("_x/{deep}/a.go"), plain);
+    let target = format!("_x/{deep}/a.go");
+    for i in 0..20 {
+        let link = case.source().join(format!("l{i}.go"));
+        std::os::unix::fs::symlink(&target, link).unwrap();
+    }
+    check("links", &mut case, 0, 2 * 20 * 100 * 8 * STEP);
+}
+
+/// `modules.txt` has the path of the replacement for each version.
+#[test]
+fn refuses_a_list_of_modules_that_is_too_long() {
+    let count = (64 << 20) / 4000 + 1;
+    let versions = (0..count).map(|i| format!("a.b/a v0.1.{i}\n"));
+    let path = format!("./dep{}", "/.".repeat(1990));
+    let go_mod = format!("{DEP}require (\n{})\n", versions.collect::<String>());
+    let mut case = only(&[
+        ("go.mod", go_mod.replace("./dep", &path)),
+        ("main.go", "package a\nimport \"a.b/a\"\n".to_owned()),
+        ("dep/go.mod", "module a.b/a\n".to_owned()),
+        ("dep/a.go", "package a\n".to_owned()),
+    ]);
+    assert_eq!(case.vendor().unwrap_err(), "modules.txt exceeds 64 MiB");
+    assert!(!case.dir.path().join("out").exists());
+}
+
+#[test]
+fn refuses_long_paths_and_versions() {
+    let long = "a".repeat(MAX_PATH);
+    let files = |go_mod: &str, main: &str, dep: &str| {
+        only(&[
+            ("go.mod", go_mod.to_owned()),
+            (
+                "main.go",
+                format!("package a\nimport (\n\"a.b/a\"\n{main})\n"),
+            ),
+            ("dep/go.mod", format!("module a.b/a\n{dep}")),
+            ("dep/a.go", "package a\n".to_owned()),
+        ])
+    };
+    files(
+        &format!("{DEP}ignore {long}\n"),
+        &format!("\"{long}\"\n"),
+        "",
+    )
+    .vendor()
+    .unwrap();
+    for (go_mod, main, dep) in [
+        (
+            format!("{DEP}ignore b{long}\n"),
+            String::new(),
+            String::new(),
+        ),
+        (
+            format!("{DEP}tool \"b{long}\"\n"),
+            String::new(),
+            String::new(),
+        ),
+        (DEP.replace("app", &long), String::new(), String::new()),
+        (
+            DEP.replace("=> .", &format!("=> ./{long}/..")),
+            String::new(),
+            String::new(),
+        ),
+        (
+            DEP.replace("0.0.0", &format!("0.0.0-{long}")),
+            String::new(),
+            String::new(),
+        ),
+        (DEP.to_owned(), format!("\"b{long}\"\n"), String::new()),
+        (
+            DEP.to_owned(),
+            String::new(),
+            format!("go 1.{}\n", "1".repeat(MAX_PATH)),
+        ),
+    ] {
+        let stop = files(&go_mod, &main, &dep).vendor().unwrap_err();
+        assert!(stop.contains("has a name of over 4096 bytes: "), "{stop}");
+        assert!(stop.len() < 200, "{stop}");
+    }
+}
+
 const SRC: &str = "/nix/store/55555555555555555555555555555555-source";
 const PACKAGE: &str = "
 runHook preBuild
@@ -895,7 +1184,8 @@ mkdir -p vendor
 runHook postBuild
 ";
 
-const INSTALL: &str = "
+fn parse_with(changes: &[(&str, &str)]) -> Result<GoModules, String> {
+    let install = "
 runHook preInstall
 
 cp -r --reflink=auto vendor $out
@@ -907,8 +1197,6 @@ fi
 
 runHook postInstall
 ";
-
-fn parse_with(changes: &[(&str, &str)]) -> Result<GoModules, String> {
     let configure = "
 runHook preConfigure
 export GOCACHE=$TMPDIR/go-cache
@@ -920,7 +1208,7 @@ runHook postConfigure
     let mut env: BTreeMap<String, String> = [
         ("buildPhase", PACKAGE),
         ("configurePhase", configure),
-        ("installPhase", INSTALL),
+        ("installPhase", install),
         ("dontFixup", "1"),
         ("GO111MODULE", "on"),
         ("modRoot", "./"),
@@ -938,91 +1226,6 @@ runHook postConfigure
     };
     let inputs = BTreeSet::from([Input::Source(SRC["/nix/store/".len()..].into())]);
     parse(&attrs, Method::Nar, &inputs, &BTreeMap::new())
-}
-
-#[test]
-fn go_1_16_ignores_go_build_lines() {
-    let only = "//go:build ignore\n\npackage a";
-    let both = "//go:build ignore\n// +build ignore\n\npackage a";
-    let plus = "//go:build linux\n// +build ignore\n\npackage a";
-    for (text, before, since) in [
-        (only, true, false),
-        (both, false, false),
-        (plus, false, true),
-    ] {
-        let can = |go| source::can_build(text.as_bytes(), go);
-        assert_eq!(
-            (can(Some(16)), can(Some(17)), can(None)),
-            (before, since, since)
-        );
-    }
-}
-
-/// The phases of each time, and none that mix two of them.
-#[test]
-fn recognizes_the_phases_of_older_nixpkgs() {
-    let both = |text: &str| {
-        text.replace(
-            "'vendorHash = null;'",
-            "'vendorHash = null;' or 'vendorSha256 = null;'",
-        )
-    };
-    let sha256 = |text: &str| text.replace("vendorHash", "vendorSha256");
-    let certificates = "export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE\n";
-    let build = PACKAGE.replace(certificates, "");
-    let start = build.find("if ((").unwrap();
-    let end = build.find("go mod vendor").unwrap();
-    let plain = format!("{}{}", &build[..start], &build[end..]);
-    let plain = plain.replace(" \"${goModVendorFlags[@]}\"", "");
-    let install = "
-runHook preInstall
-cp -r --reflink=auto vendor $out
-runHook postInstall
-";
-    let configure = "
-runHook preConfigure
-export GOCACHE=$TMPDIR/go-cache
-export GOPATH=\"$TMPDIR/go\"
-cd \"./\"
-runHook postConfigure
-";
-    let go = "/nix/store/33333333333333333333333333333333-go-1.16.13";
-    let builds = [&build, &both(&build), &sha256(&build), &sha256(&plain)];
-    let installs = [INSTALL, &both(INSTALL), install];
-    for (i, build) in builds.into_iter().enumerate() {
-        for (j, install) in installs.into_iter().enumerate() {
-            let result = parse_with(&[
-                ("buildPhase", build),
-                ("installPhase", install),
-                ("configurePhase", configure),
-                ("nativeBuildInputs", go),
-            ]);
-            match (i, j) {
-                (0, 0) | (1, 1) | (1..=3, 2) => {
-                    let modules = result.unwrap();
-                    assert_eq!((modules.dir.as_str(), modules.go), ("", Some(16)));
-                }
-                _ => assert!(result.unwrap_err().contains("installPhase"), "{i} {j}"),
-            }
-        }
-    }
-
-    let old = "/nix/store/33333333333333333333333333333333-go-1.15.15";
-    for (key, value, reason) in [
-        ("buildPhase", plain.as_str(), "buildPhase"),
-        ("buildPhase", &both(&plain), "buildPhase"),
-        ("nativeBuildInputs", old, "Go 1.15 is unsupported"),
-    ] {
-        let error = parse_with(&[(key, value)]).unwrap_err();
-        assert!(error.contains(reason), "{key}: {error}");
-    }
-    let older = |build: &str, go| {
-        let phases = [("buildPhase", build), ("installPhase", install)];
-        let error = parse_with(&[phases[0], phases[1], ("nativeBuildInputs", go)]);
-        error.unwrap_err()
-    };
-    assert!(older(&sha256(PACKAGE), go).contains("buildPhase"));
-    assert!(older(&sha256(&plain), "").contains("unknown version of Go"));
 }
 
 #[test]
@@ -1081,4 +1284,25 @@ if [ -d vendor ]",
         let error = parse_with(&[(key, value)]).unwrap_err();
         assert!(error.contains(reason), "{key}: {error}");
     }
+}
+
+/// To find out that a package is not in another module takes as long with any
+/// number of packages next to it, and a small file more than its bytes.
+#[test]
+fn siblings_do_not_count_for_each_package() {
+    let steps = |count: usize| {
+        let mut case = only(&[
+            ("go.mod", DEP.to_owned()),
+            ("main.go", "package a\nimport _ \"a.b/a\"\n".to_owned()),
+            ("dep/go.mod", "module a.b/a\n".to_owned()),
+            ("dep/a.go", "package a\n".to_owned()),
+        ]);
+        for i in 0..count {
+            case.write(&format!("d/s{i:03}/a.go"), "package a\n");
+        }
+        cost(&mut case).1
+    };
+    let (none, some, more) = (steps(0), steps(50), steps(200));
+    let (first, next) = ((some - none) / 50, (more - some) / 150);
+    assert!(next <= first && next > 2 * OPEN, "{first} {next}");
 }

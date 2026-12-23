@@ -171,7 +171,9 @@ Files:
 `prepare.sh` writes `git/<id>` (a shallow clone of exactly the recorded
 commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z --recurse-submodules`),
 `git/<id>.meta` (commit and committer time) and `nars/` (every locked
-input, verified against its `narHash`). It installs no Git hooks, sends no
+input it could have, verified against its `narHash`). It names each project
+that lacks an input. `run.py` does not compare such a project: its rows say
+`not-ready` and which input is missing, and why. It installs no Git hooks, sends no
 credentials and makes HTTPS requests only. It checks out submodules only for
 a flake that sets `inputs.self.submodules = true`. Those come over HTTPS from any
 host that the project's `.gitmodules` files name, so run it only where such
@@ -214,7 +216,9 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    building in the outer sandbox (`imports_built`). So a source the native
    side cannot fetch no longer fails both sides. Inputs the native side
    could not verify while preparing (`fetch/<id>.json`) are left for Nix to
-   fetch, and that preparation error is the native row's error. A row
+   fetch, and that preparation error is the native row's error. Inputs it
+   could not have are listed there as `unavailable`, and matter only to a
+   row whose evaluation needs one. A row
    records `.drv` identity (the verdict) and output path identity
    (`outputs_match`).
 3. **native**: each matching selection that is realized, with
@@ -272,9 +276,9 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    failure buckets in Markdown, plus `selections.tsv` and `buckets.json`
    (every failure with its exact error) beside the results.
 
-Both sides build with the same parallelism: the library sets
-`NIX_BUILD_CORES=1` and builds one derivation at a time, so Nix gets
-`cores = 1` and `max-jobs = 1`. Native cold and warm times add the
+Both sides build with the same parallelism, not with their defaults: one
+derivation at a time with `NIX_BUILD_CORES=1`. The tool asks the library for
+that, and Nix gets `cores = 1` and `max-jobs = 1`. Native cold and warm times add the
 selection's evaluation time to the realization runs, which the tool times
 after evaluating; Nix's include its evaluation. A shell's times include
 its smoke command on both sides, as `nix develop --command` times it;
@@ -520,7 +524,7 @@ python3 -I $tool/nixpkgs.py "$data" "$bin" report --results wide --baseline base
 ```
 
 `prepare` needs the network once, to download nixpkgs unless its NAR is
-already in `nars/`. Everything after it is offline. Rows are appended to
+already in `nars/`. It fails if the NAR is not there afterwards. Everything after it is offline. Rows are appended to
 `nixpkgs/<results>/rows.jsonl` as attributes finish, so an interrupted run
 resumes. A results directory belongs to the binary and sample that started
 it and to one run at a time: `run` refuses another binary or sample, so

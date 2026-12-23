@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/jdx/jdix/compare/jdix-store-v1.2.0...jdix-store-v1.3.0) - 2026-12-23
+
+### Other
+
+- *(store)* verify staged objects on the workers and keep staging during a flush ([#905](https://github.com/jdx/jdix/pull/905))
+
+## [1.2.0](https://github.com/jdx/jdix/compare/jdix-store-v1.1.0...jdix-store-v1.2.0) - 2026-12-23
+
+### Added
+
+- *(nix-build)* recognize fetchzip scripts of older nixpkgs ([#873](https://github.com/jdx/jdix/pull/873))
+- *(nix-build)* support .zip files in fetchzip ([#836](https://github.com/jdx/jdix/pull/836))
+- *(nix-eval)* read files in the closure of a built output ([#844](https://github.com/jdx/jdix/pull/844))
+- *(nix)* substitute locked nixpkgs store paths from a binary cache ([#766](https://github.com/jdx/jdix/pull/766))
+- *(nix-build)* support exportReferencesGraph ([#821](https://github.com/jdx/jdix/pull/821))
+- *(store)* support bzip2-compressed binary caches ([#837](https://github.com/jdx/jdix/pull/837))
+- *(store)* unpack bzip2-compressed source tarballs ([#834](https://github.com/jdx/jdix/pull/834))
+- *(store,eval)* support sha1 and md5 fixed-output hashes ([#722](https://github.com/jdx/jdix/pull/722))
+- *(store)* opportunistic automatic GC for unreferenced jdix-store objects ([#710](https://github.com/jdx/jdix/pull/710))
+
+### Fixed
+
+- *(store)* refuse overlapping ZIP entries before unpacking ([#898](https://github.com/jdx/jdix/pull/898))
+- *(nix)* publish sealed store directories on macOS 15 ([#893](https://github.com/jdx/jdix/pull/893))
+- *(nix-eval)* read a Base64 outputHash as loosely as Nix does ([#887](https://github.com/jdx/jdix/pull/887))
+- *(store)* let captured outputs hold more link text ([#874](https://github.com/jdx/jdix/pull/874))
+- *(nix-build)* reimplement derivation fields from documented behavior ([#813](https://github.com/jdx/jdix/pull/813))
+- *(nix-eval)* reimplement source filtering from documented behavior ([#805](https://github.com/jdx/jdix/pull/805))
+- *(nix-eval)* reimplement readFile references from documented behavior ([#804](https://github.com/jdx/jdix/pull/804))
+- *(nix-eval)* attach verified store references as Opaque context in IFD readFile ([#734](https://github.com/jdx/jdix/pull/734))
+- *(store)* accept lowercase hex NarHash in narinfo files ([#735](https://github.com/jdx/jdix/pull/735))
+- *(store)* allow relative symlink targets with trailing or repeated slashes ([#724](https://github.com/jdx/jdix/pull/724))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-store-v0.0.4...jdix-store-v1.0.0) - 2026-12-20
 
 ### Added

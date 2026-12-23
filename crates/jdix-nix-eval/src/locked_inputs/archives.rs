@@ -89,13 +89,15 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .filter(|v| i64::try_from(*v).is_ok())
             .ok_or_else(unsupported)
     };
+    // Some locks omit it, and Nix then leaves it out of the input's metadata.
+    let modified = || {
+        let present = attrs.contains_key("lastModified");
+        present.then(|| number("lastModified")).transpose()
+    };
     let url = text("url")?;
     let (forge, owner, repo, rev, last_modified, rev_count) =
         if let Some((owner, repo, rev)) = url.strip_prefix(GH).and_then(github) {
-            let last_modified = match attrs.get("lastModified") {
-                Some(_) => Some(number("lastModified")?),
-                None => None,
-            };
+            let last_modified = modified()?;
             if attrs.len() != 3 + usize::from(last_modified.is_some()) {
                 return Err(unsupported());
             }
@@ -103,7 +105,9 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         } else if let Some(path) = url.strip_prefix(HUB) {
             let count = number("revCount")?;
             let rev = text("rev")?;
-            if attrs.len() != 6 || count == 0 || !revision(rev) {
+            let last_modified = modified()?;
+            let fields = 5 + usize::from(last_modified.is_some());
+            if attrs.len() != fields || count == 0 || !revision(rev) {
                 return Err(unsupported());
             }
             let (org, project) = hub(path, count, rev).ok_or_else(unsupported)?;
@@ -120,7 +124,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
                 org,
                 release,
                 rev,
-                Some(number("lastModified")?),
+                last_modified,
                 Some(count),
             )
         } else if url.starts_with(RELEASES) {
@@ -149,7 +153,20 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
 /// A plain HTTPS archive URL on a host without rules of its own. Nix records
 /// such a path as it is declared, but re-encodes other characters.
 fn plain_archive(url: &str) -> bool {
-    !OWN_RULES.iter().any(|host| on_host(url, host)) && plain_https(url)
+    // Nix writes these three escapes in upper case, as in a Base64 hash, and
+    // sends them unchanged. A server can read `%2F` as a separator, so check
+    // the path as if it were one. Any other escape stays and is refused. The
+    // host is taken from the URL as it is.
+    let decoded = |url: &str| {
+        let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+        let path = path
+            .replace("%2F", "/")
+            .replace("%2B", "-")
+            .replace("%3D", "-");
+        Some(format!("https://{host}/{path}"))
+    };
+    !OWN_RULES.iter().any(|host| on_host(url, host))
+        && decoded(url).is_some_and(|url| plain_https(&url))
 }
 
 /// An archive whose lock repeats its declared URL. GitHub offers no immutable

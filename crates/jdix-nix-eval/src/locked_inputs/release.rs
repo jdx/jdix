@@ -147,6 +147,14 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     })
 }
 
+/// The channels whose names can also be registry IDs.
+pub(super) fn unstable_channel(name: &str) -> bool {
+    matches!(
+        name,
+        "nixpkgs-unstable" | "nixos-unstable" | "nixos-unstable-small"
+    )
+}
+
 pub(super) fn declaration(
     id: &str,
     source: &Source,
@@ -181,6 +189,15 @@ pub(super) fn declaration(
                 && text("ref") == Some(channel) =>
         {
             Ok(format!("nixpkgs/{channel}"))
+        }
+        // A registry entry named after its channel. The public registry has
+        // none, so a user registry decided what the name meant. The locked URL
+        // shows that it was this channel. An ID has no dots, so it cannot be
+        // the name of a stable channel.
+        Some("indirect")
+            if original.len() == 2 && text("id") == Some(channel) && unstable_channel(channel) =>
+        {
+            Ok(channel.into())
         }
         _ => Err(Error::UnsupportedSource(id.into())),
     }

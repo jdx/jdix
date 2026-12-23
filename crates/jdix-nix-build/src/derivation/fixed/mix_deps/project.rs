@@ -1,8 +1,9 @@
 //! The dependencies that a `mix.exs` declares, and the ones that a `mix.lock`
 //! pins.
 
-use super::elixir::{Source, Term};
+use super::elixir::{Budget, ITEM, Source, Term};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// What an error calls the lockfile, which has the same syntax.
 pub(super) const MIX_EXS: &str = "mix.exs";
@@ -21,29 +22,50 @@ const IGNORED: &[&str] = &[
 /// Options that `mix.lock` repeats for a Git repository.
 const GIT_OPTIONS: &[&str] = &["branch", "ref", "tag", "sparse", "subdir"];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Characters in an atom of Elixir, such as the name of an application.
+const MAX_ATOM: usize = 255;
+/// Environments or targets that one option lists.
+const MAX_NAMES: usize = 1000;
+/// Dependencies of one package in `mix.lock`.
+const MAX_DEPS: usize = 1000;
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct GitSource {
     pub(super) url: String,
     /// Those of [`GIT_OPTIONS`].
     pub(super) options: BTreeMap<String, String>,
 }
 
+/// Many declarations share one of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum From {
     /// A package of hex.pm.
-    Hex(String),
-    Git(GitSource),
+    Hex(Rc<str>),
+    Git(Rc<GitSource>),
     /// Relative to the project.
-    Path(String),
+    Path(Rc<str>),
 }
 
-/// Those that an option lists, or all without the option.
-pub(super) type Names = Option<BTreeSet<String>>;
+impl From {
+    /// The bytes of its texts.
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Hex(text) | Self::Path(text) => text.len(),
+            Self::Git(source) => {
+                source.url.len() + source.options.values().map(String::len).sum::<usize>()
+            }
+        }
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Those that an option lists, or all without the option. Dependencies without
+/// an option of their own share their parent's.
+pub(super) type Names = Option<Rc<BTreeSet<Rc<str>>>>;
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Dep {
     /// Also the name of its directory.
-    pub(super) app: String,
+    pub(super) app: Rc<str>,
     pub(super) from: From,
     /// The environments that need it.
     pub(super) only: Names,
@@ -54,10 +76,10 @@ pub(super) struct Dep {
     /// It counts instead of what others declare.
     pub(super) overrides: bool,
     /// The environment for its own dependencies.
-    pub(super) env: String,
+    pub(super) env: Rc<str>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Project {
     pub(super) deps: Vec<Dep>,
     /// The directory with the projects of an umbrella.
@@ -70,18 +92,18 @@ pub(super) struct Project {
 
 impl Project {
     /// Errors complete a sentence that starts with the name of the file.
-    pub(super) fn parse(text: &str) -> Result<Self, String> {
-        let source = Source::new(text)?;
+    pub(super) fn parse(text: &str, budget: &Budget) -> Result<Self, String> {
+        let source = Source::new(text, budget)?;
         if source.mentions("deps.get") {
             return Err("has an alias of deps.get".into());
         }
         let project = source.keywords("project")?;
-        let apps_path = match project.get("apps_path") {
+        let apps_path = match project.get("apps_path")? {
             None => None,
-            Some(Term::Str(path)) => Some(path),
+            Some(Term::Str(path)) => Some(path.to_owned()),
             Some(_) => return Err("computes apps_path".into()),
         };
-        let apps = match project.get("apps") {
+        let apps = match project.get("apps")? {
             None => None,
             Some(apps) if apps.atom() == Some("nil") => None,
             Some(apps) => {
@@ -93,38 +115,42 @@ impl Project {
             }
         };
         let deps = project.list("deps")?;
+        let deps = deps.iter().map(|dep| Dep::parse(dep, budget));
         Ok(Self {
-            deps: deps.iter().map(Dep::parse).collect::<Result<_, _>>()?,
+            deps: deps.collect::<Result<_, _>>()?,
             apps_path,
             apps,
             other_lockfile: project
-                .get("lockfile")
+                .get("lockfile")?
                 .is_some_and(|name| name.str() != Some(MIX_LOCK)),
         })
     }
 }
 
 /// A name that is one component of a path.
-fn app_name(term: &Term) -> Result<String, String> {
+fn app_name<'a>(term: &Term<'a>) -> Result<&'a str, String> {
     let name = term.atom().ok_or("computes the name of a dependency")?;
     let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     if !valid || matches!(name, "nil" | "true" | "false") {
         return Err(format!("has a dependency named {name:?}"));
     }
-    Ok(name.to_owned())
+    if name.len() > MAX_ATOM {
+        return Err("has a dependency with a too long name".into());
+    }
+    Ok(name)
 }
 
-fn package_name(term: &Term) -> Option<String> {
+fn package_name<'a>(term: &Term<'a>) -> Option<&'a str> {
     let name = term.atom().or(term.str())?;
     let valid = name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    valid.then(|| name.to_owned())
+    valid.then_some(name)
 }
 
 impl Dep {
     /// `{:app, "1.0"}`, `{:app, options}` or `{:app, "1.0", options}`.
-    fn parse(term: &Term) -> Result<Self, String> {
+    fn parse(term: &Term<'_>, budget: &Budget) -> Result<Self, String> {
         let Term::Tuple(parts) = term else {
             return Err("computes a dependency".into());
         };
@@ -140,10 +166,22 @@ impl Dep {
             }
             _ => return Err("computes a dependency".into()),
         };
-        Self::new(app, &options)
+        Self::new(app, &options, budget)
     }
 
-    fn new(app: String, options: &[(&str, &Term)]) -> Result<Self, String> {
+    fn new(app: &str, options: &[(&str, &Term<'_>)], budget: &Budget) -> Result<Self, String> {
+        // A function's list is one source text, but it can be read many times.
+        let size = |term: &Term<'_>| match term {
+            Term::Atom(text) | Term::Str(text) => text.len(),
+            Term::List(names) => {
+                let text = |name: &Term<'_>| ITEM + name.atom().map_or(0, str::len);
+                names.iter().map(text).sum()
+            }
+            _ => 0,
+        };
+        let texts: usize = options.iter().map(|(_, value)| size(value)).sum();
+        budget.spend(2 * ITEM + app.len() + texts)?;
+
         let computed = |key: &str| format!("computes {key} of {app}");
         let get = |key: &str| {
             let mut options = options.iter();
@@ -153,7 +191,7 @@ impl Dep {
         };
         let text = |key: &str| match get(key) {
             None => Ok(None),
-            Some(Term::Str(text)) => Ok(Some(text.clone())),
+            Some(Term::Str(text)) => Ok(Some(*text)),
             Some(_) => Err(computed(key)),
         };
         let flag = |key: &str| match get(key).map(Term::atom) {
@@ -183,12 +221,13 @@ impl Dep {
         }
         let git = match text("github")? {
             Some(github) => Some(format!("https://github.com/{github}.git")),
-            None => text("git")?,
+            None => text("git")?.map(String::from),
         };
         let path = match text("path")? {
             None if flag("in_umbrella")? => Some(format!("../{app}")),
-            path => path,
+            path => path.map(String::from),
         };
+        let app: Rc<str> = app.into();
         let from = if let Some(url) = git {
             if flag("submodules")? {
                 return Err(format!("has submodules of {app}"));
@@ -196,19 +235,19 @@ impl Dep {
             let mut options = BTreeMap::new();
             for key in GIT_OPTIONS {
                 if let Some(value) = text(key)? {
-                    options.insert((*key).to_owned(), value);
+                    options.insert((*key).to_owned(), value.to_owned());
                 }
             }
-            From::Git(GitSource { url, options })
+            From::Git(Rc::new(GitSource { url, options }))
         } else if let Some(path) = path {
-            From::Path(path)
+            From::Path(path.into())
         } else {
             if get("repo").is_some_and(|repo| repo.str() != Some("hexpm")) {
                 return Err(format!("has another repository than hex.pm for {app}"));
             }
             From::Hex(match get("hex") {
                 None => app.clone(),
-                Some(name) => package_name(name).ok_or_else(|| computed("hex"))?,
+                Some(name) => package_name(name).ok_or_else(|| computed("hex"))?.into(),
             })
         };
         // A package's own metadata has its build tool.
@@ -217,17 +256,25 @@ impl Dep {
         {
             return Err(format!("has another build tool than Mix for {app}"));
         }
-        let names = |key: &str| -> Option<Names> {
+        let names = |key: &str| -> Result<Option<Names>, String> {
             let Some(value) = get(key) else {
-                return Some(None);
+                return Ok(Some(None));
             };
             let one = std::slice::from_ref(value);
-            let names = value.list().unwrap_or(one).iter();
-            let names = names.map(|name| match name.atom() {
+            let names = value.list().unwrap_or(one);
+            if names.len() > MAX_NAMES {
+                return Err(format!("has more than {MAX_NAMES} names in {key} of {app}"));
+            }
+            let names = names.iter().map(|name| match name.atom() {
                 None | Some("nil" | "true" | "false") => None,
-                Some(name) => Some(name.to_owned()),
+                Some(name) => Some(Rc::from(name)),
             });
-            names.collect::<Option<_>>().map(Some)
+            let names = names.collect::<Option<BTreeSet<Rc<str>>>>();
+            let long = |name: &Rc<str>| name.chars().nth(MAX_ATOM).is_some();
+            if names.iter().flatten().any(long) {
+                return Err(format!("has a too long name in {key} of {app}"));
+            }
+            Ok(names.map(|names| Some(Rc::new(names))))
         };
         let env = match get("env") {
             None => "prod",
@@ -235,18 +282,18 @@ impl Dep {
         };
         Ok(Self {
             from,
-            only: names("only").ok_or_else(|| computed("only"))?,
-            targets: names("targets"),
+            only: names("only")?.ok_or_else(|| computed("only"))?,
+            targets: names("targets")?,
             optional: flag("optional")?,
             overrides: flag("override")?,
-            env: env.to_owned(),
+            env: env.into(),
             app,
         })
     }
 }
 
 /// A package's entry in `mix.lock`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct HexLock {
     pub(super) package: String,
     pub(super) version: String,
@@ -258,7 +305,7 @@ pub(super) struct HexLock {
     pub(super) deps: Vec<Dep>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Locked {
     Hex(HexLock),
     Git {
@@ -271,28 +318,31 @@ pub(super) enum Locked {
 }
 
 /// The entries of a `mix.lock` by application.
-pub(super) fn lock(text: &str) -> Result<BTreeMap<String, Locked>, String> {
-    let Term::Map(entries) = Source::new(text)?.term() else {
+pub(super) fn lock(text: &str, budget: &Budget) -> Result<BTreeMap<String, Locked>, String> {
+    let source = Source::new(text, budget)?;
+    let Term::Map(entries) = source.term()? else {
         return Err("is not a map".into());
     };
     let mut lock = BTreeMap::new();
     for (app, entry) in entries {
-        let app = Term::Atom(app.atom().or(app.str()).unwrap_or_default().into());
+        let app = Term::Atom(app.atom().or(app.str()).unwrap_or_default());
         let app = app_name(&app)?;
-        let entry = locked(&app, &entry).unwrap_or_else(Locked::Unsupported);
-        if lock.insert(app.clone(), entry).is_some() {
+        let entry = locked(app, &entry, budget).unwrap_or_else(Locked::Unsupported);
+        // Then the entry may have failed only because of that.
+        budget.spend(0)?;
+        if lock.insert(app.to_owned(), entry).is_some() {
             return Err(format!("has {app} twice"));
         }
     }
     Ok(lock)
 }
 
-fn locked(app: &str, entry: &Term) -> Result<Locked, String> {
+fn locked(app: &str, entry: &Term<'_>, budget: &Budget) -> Result<Locked, String> {
     let Term::Tuple(fields) = entry else {
         return Err(format!("has an unknown entry for {app}"));
     };
     let unknown = |what: &str| format!("has an unknown {what} for {app}");
-    let digest = |term: &Term| {
+    let digest = |term: &Term<'_>| {
         let mut digest = [0; 32];
         let text = term.str().filter(|text| text.len() == 64)?;
         let lower = !text.bytes().any(|b| b.is_ascii_uppercase());
@@ -308,8 +358,8 @@ fn locked(app: &str, entry: &Term) -> Result<Locked, String> {
             Term::List(deps),
             Term::Str(repo),
             outer @ ..,
-        ] if scm == "hex" => {
-            if repo != "hexpm" {
+        ] if *scm == "hex" => {
+            if *repo != "hexpm" {
                 return Err(format!("has another repository than hex.pm for {app}"));
             }
             let valid = version.starts_with(|c: char| c.is_ascii_digit())
@@ -319,21 +369,27 @@ fn locked(app: &str, entry: &Term) -> Result<Locked, String> {
             if !valid {
                 return Err(unknown("version"));
             }
+            if deps.len() > MAX_DEPS {
+                return Err(format!("has more than {MAX_DEPS} dependencies of {app}"));
+            }
             let outer = match outer {
                 [] => None,
                 [outer, ..] => Some(digest(outer).ok_or_else(|| unknown("checksum"))?),
             };
-            let mix = |tool: &Term| matches!(tool.atom(), Some("mix" | "rebar" | "rebar3"));
+            let mix = |tool: &Term<'_>| matches!(tool.atom(), Some("mix" | "rebar" | "rebar3"));
+            let deps = deps.iter().map(|dep| Dep::parse(dep, budget));
             Ok(Locked::Hex(HexLock {
-                package: package_name(package).ok_or_else(|| unknown("package"))?,
-                version: version.clone(),
+                package: package_name(package)
+                    .ok_or_else(|| unknown("package"))?
+                    .to_owned(),
+                version: (*version).to_owned(),
                 inner: digest(inner).ok_or_else(|| unknown("checksum"))?,
                 outer,
                 managed: managers.iter().any(mix),
-                deps: deps.iter().map(Dep::parse).collect::<Result<_, _>>()?,
+                deps: deps.collect::<Result<_, _>>()?,
             }))
         }
-        [Term::Atom(scm), Term::Str(url), Term::Str(rev), options] if scm == "git" => {
+        [Term::Atom(scm), Term::Str(url), Term::Str(rev), options] if *scm == "git" => {
             if rev.len() != 40 || !rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return Err(unknown("commit"));
             }
@@ -348,10 +404,10 @@ fn locked(app: &str, entry: &Term) -> Result<Locked, String> {
             }
             Ok(Locked::Git {
                 source: GitSource {
-                    url: url.clone(),
+                    url: (*url).to_owned(),
                     options: known,
                 },
-                rev: rev.clone(),
+                rev: (*rev).to_owned(),
             })
         }
         _ => Err(unknown("entry")),
@@ -361,6 +417,14 @@ fn locked(app: &str, entry: &Term) -> Result<Locked, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn budget() -> Budget {
+        Budget::new(1 << 30, "is too large")
+    }
+
+    fn lock(text: &str) -> Result<BTreeMap<String, Locked>, String> {
+        super::lock(text, &budget())
+    }
 
     fn hex(app: &str) -> Dep {
         Dep {
@@ -376,19 +440,19 @@ mod tests {
 
     fn deps(list: &str) -> Result<Vec<Dep>, String> {
         let text = format!("def project do [deps: deps()] end defp deps do {list} end");
-        Project::parse(&text).map(|project| project.deps)
+        Project::parse(&text, &budget()).map(|project| project.deps)
     }
 
     #[test]
     fn dependencies_of_every_kind() {
         let git = |url: &str, options: &[(&str, &str)]| {
             let pairs = options.iter().map(|(k, v)| ((*k).into(), (*v).into()));
-            From::Git(GitSource {
+            From::Git(Rc::new(GitSource {
                 url: url.into(),
                 options: pairs.collect(),
-            })
+            }))
         };
-        let only = |names: &[&str]| Some(names.iter().map(|&name| name.into()).collect());
+        let only = |names: &[&str]| Some(Rc::new(names.iter().map(|&name| name.into()).collect()));
         let with = |app: &str, from: From| Dep { from, ..hex(app) };
         for (text, expected) in [
             (r#"{:a, "~> 1.0"}"#, hex("a")),
@@ -489,8 +553,84 @@ mod tests {
     }
 
     #[test]
+    fn long_lists_are_refused() {
+        for key in ["only", "targets"] {
+            let names = |count: usize| {
+                let names = "e ".repeat(count);
+                deps(&format!("[{{:a, \"1\", {key}: ~w({names})a}}]"))
+            };
+            assert!(names(MAX_NAMES).is_ok());
+            let reason = format!("has more than 1000 names in {key} of a");
+            assert_eq!(names(MAX_NAMES + 1), Err(reason));
+        }
+        let sum = "ab".repeat(32);
+        let entry = |count: usize| {
+            let deps = "{:b, \"1\"},".repeat(count);
+            let text = format!(
+                "%{{\"a\": {{:hex, :a, \"1.0.0\", \"{sum}\", [:mix], [{deps}], \"hexpm\", \"{sum}\"}}}}"
+            );
+            lock(&text).unwrap().remove("a").unwrap()
+        };
+        assert!(matches!(entry(MAX_DEPS), Locked::Hex(_)));
+        let reason = "has more than 1000 dependencies of a".into();
+        assert_eq!(entry(MAX_DEPS + 1), Locked::Unsupported(reason));
+    }
+
+    #[test]
+    fn long_names_are_refused() {
+        for (count, valid) in [(MAX_ATOM, true), (MAX_ATOM + 1, false)] {
+            let name = "a".repeat(count);
+            assert_eq!(deps(&format!("[{{:{name}, \"1\"}}]")).is_ok(), valid);
+            // Characters, not bytes.
+            let name = "\u{e9}".repeat(count);
+            let only = deps(&format!("[{{:a, \"1\", only: :{name}}}]"));
+            assert_eq!(only.is_ok(), valid);
+        }
+    }
+
+    /// Each call of a function copies the texts of its dependencies.
+    #[test]
+    fn repeated_texts_count() {
+        let parse = |calls: usize| {
+            let budget = Budget::new(100_000, "is too large");
+            let (calls, url) = (vec!["d()"; calls].join(" ++ "), "u".repeat(10_000));
+            let text =
+                format!("def project, do: [deps: {calls}] defp d, do: [{{:a, git: \"{url}\"}}]");
+            Project::parse(&text, &budget).map(|project| project.deps.len())
+        };
+        assert_eq!(parse(5), Ok(5));
+        assert_eq!(parse(10), Err("is too large".into()));
+    }
+
+    /// Too little is left for an entry, which then is not just unsupported.
+    #[test]
+    fn a_large_lockfile_is_refused_as_a_whole() {
+        let sum = "ab".repeat(32);
+        let text = format!(
+            "%{{\"a\": {{:hex, :a, \"1.0.0\", \"{sum}\", [:mix], [{{:b, \"1\"}}], \"hexpm\", \"{sum}\"}}}}"
+        );
+        let mut refused = 0;
+        for limit in 0.. {
+            let budget = Budget::new(limit * ITEM, "is too large");
+            match super::lock(&text, &budget) {
+                Ok(lock) => {
+                    assert!(matches!(lock["a"], Locked::Hex(_)));
+                    break;
+                }
+                Err(reason) => assert_eq!(reason, "is too large"),
+            }
+            assert!(budget.exceeded());
+            refused += 1;
+        }
+        assert!(refused > 20);
+    }
+
+    #[test]
     fn umbrellas_and_other_settings() {
-        let parse = |fields: &str| Project::parse(&format!("def project, do: [{fields}]"));
+        let parse = |fields: &str| {
+            let text = format!("def project, do: [{fields}]");
+            Project::parse(&text, &budget())
+        };
         assert_eq!(parse("app: :a"), Ok(Project::default()));
         assert_eq!(parse("lockfile: \"mix.lock\""), Ok(Project::default()));
         let umbrella = parse("apps_path: \"apps\", apps: [:a], lockfile: \"x\"").unwrap();
@@ -546,7 +686,7 @@ mod tests {
             "%{\"a\": {}, \"a\": {}}",
             "%{\"..\": {}}",
         ] {
-            assert!(super::lock(text).is_err(), "{text}");
+            assert!(super::lock(text, &budget()).is_err(), "{text}");
         }
     }
 }

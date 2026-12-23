@@ -143,7 +143,7 @@ On Linux, setup creates `/nix`, the user marker, `/nix/store`, and its state dir
 CI runs on Buildkite through `mise` tasks. Run the full suite locally:
 
 ```sh
-mise run ci          # fmt, clippy (-D warnings), cargo-deny, workspace & bats tests, packaging check
+mise run ci          # fmt, clippy (-D warnings), cargo-deny, workspace & bats tests, packaging and API compatibility checks
 mise run advisories  # RustSec audit across workspace and fuzz/
 mise run render      # regenerate CLI usage specs (jdix.usage.kdl, mise-pkg.usage.kdl) and docs/cli
 ```

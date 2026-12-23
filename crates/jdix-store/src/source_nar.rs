@@ -12,6 +12,8 @@ impl Client {
     ///
     /// The narinfo must be signed by a trusted key, name that path and
     /// digest and list no references, and the NAR may not exceed `max_nar`.
+    /// A signed size over `max_nar` gives [Error::Limit], and so does a narinfo
+    /// over [MAX_NARINFO_SIZE](crate::MAX_NARINFO_SIZE).
     /// The digest of the returned bytes is not checked yet: read them with
     /// [crate::source::TarballLimits::read_nar] before using any. The reader
     /// fails with [io::ErrorKind::InvalidData] unless the NAR ends at exactly

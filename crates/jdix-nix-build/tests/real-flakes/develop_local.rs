@@ -7,10 +7,11 @@
 use super::realize::{CACHE, Mirror, plan_json, private_dir};
 use super::{DirCache, git_snapshot, installable, offline, smoke_command, tail};
 use jdix_nix_build::{
-    BuildDirs, BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches, PlanOptions,
+    BuildDirs, BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches, MaxJobs, PlanOptions,
 };
 use jdix_store::Client;
 use serde_json::{Value, json};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Instant;
 
@@ -106,7 +107,7 @@ pub fn develop(args: &[String]) -> Value {
         Ok(proxy) => proxy,
         Err(err) => return super::error_json("go-proxy", &err),
     };
-    let inputs = match root.fetch_with(&nars, offline) {
+    let inputs = match root.fetch_available(&nars, offline) {
         Ok(inputs) => inputs,
         Err(err) => return super::error_json("inputs", &err),
     };
@@ -164,7 +165,12 @@ pub fn develop(args: &[String]) -> Value {
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
     let dirs = BuildDirs::new(&store, &builds);
-    let mut options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
+    // As much parallelism as scoreboard.py gives Nix.
+    let mut options = PlanOptions::new()
+        .with_inputs(&inputs)
+        .with_fetches(&fetches)
+        .with_cores(1)
+        .with_max_jobs(MaxJobs::Limit(NonZeroU32::MIN));
     if let Some(proxy) = &go_proxy {
         options = options.with_public_go_proxy(proxy);
     }

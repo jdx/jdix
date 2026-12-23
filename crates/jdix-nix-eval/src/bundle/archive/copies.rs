@@ -359,3 +359,54 @@ fn filtered_views_keep_their_tag_and_cannot_be_named_by_text() {
     assert!(bundle.copy_tree(view, alias, false).is_none());
     assert!(bundle.archive_tree(alias).is_none());
 }
+
+#[test]
+fn only_inputs_and_fetched_trees_are_held_sources() {
+    use crate::archive::Limits;
+    use crate::verified::ImportedOutput;
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let nar = |text: &str| nar_from_files([("sub/file", text.as_bytes(), false)]).unwrap();
+    let nars = ["input", "extra", "output", "fetched"].map(nar);
+    let [input, extra, output, fetched] = nars
+        .each_ref()
+        .map(|n| LargeSource::verify(n, &nar_hash(n)).unwrap());
+    let path = |source: &LargeSource<'_>| source.source_path().unwrap();
+    let output_path = path(&output);
+    let imported = ImportedOutput {
+        drv: "/nix/store/00000000000000000000000000000000-x.drv",
+        name: "out",
+        path: &output_path,
+        archive: &output,
+        references: Default::default(),
+        closure: None,
+    };
+    let (bundle, _) = Bundle::from_archives_with_extras(
+        "1",
+        &[&input],
+        [&extra].into_iter(),
+        &[imported],
+        &Limits::verified_closure(),
+        (true, 0),
+    )
+    .unwrap();
+    let fetched_path = path(&fetched);
+    assert!(bundle.held_source(&fetched_path).is_none());
+    let tree = bundle.mount_fetched(Rc::new(fetched), "source").unwrap();
+    assert!(bundle.held_source(&fetched_path) == Some(tree));
+    assert!(bundle.held_source(&path(&input)) == Some(TreeId(0)));
+    assert!(bundle.held_source(&path(&extra)).is_none());
+    assert!(bundle.held_source(&output_path).is_none());
+
+    // Neither a directory's copy nor the whole tree's under another name.
+    let copy = input.copied_path("sub").unwrap();
+    bundle
+        .register_directory_copy(TreeId(0), "sub", "sub", &copy, |_| Ok(()))
+        .unwrap();
+    let alias = input.named_source_path("other").unwrap();
+    bundle.register_root_copy(TreeId(0), &alias).unwrap();
+    for copy in [copy, alias] {
+        assert!(bundle.copy_tree(TreeId(0), &copy, false).is_some());
+        assert!(bundle.held_source(&copy).is_none());
+    }
+}

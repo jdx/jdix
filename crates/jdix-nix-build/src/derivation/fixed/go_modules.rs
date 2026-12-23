@@ -16,7 +16,7 @@ use super::go_proxy::PublicGoProxy;
 use super::npm_deps::Attributes;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
-    source_root, stdenv_script,
+    stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -24,6 +24,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod budget;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod embed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -38,96 +40,27 @@ mod tests;
 mod tree;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod vendor;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod walk;
 
 const HOOK: &str = "buildGoModule";
 
-// The phases of nixpkgs since October 2020, with one space for all blanks.
+// The phases of nixpkgs since 24.05, with one space for all blanks.
 const CONFIGURE: &str = "runHook preConfigure export GOCACHE=$TMPDIR/go-cache \
     export GOPATH=\"$TMPDIR/go\" cd \"";
 const DELETE_VENDOR: &str = "if [ ! -d vendor ]; then \
     echo \"vendor folder does not exist, 'deleteVendor' is not needed\" exit 10 \
     else rm -rf vendor fi ";
+const NO_VENDOR: &str = "if [ -d vendor ]; then \
+    echo \"vendor folder exists, please set 'vendorHash = null;' in your expression\" \
+    exit 10 fi ";
 const CERTIFICATES: &str = "export GIT_SSL_CAINFO=$NIX_SSL_CERT_FILE ";
 const VENDOR: &str = "if (( \"${NIX_DEBUG:-0}\" >= 1 )); then goModVendorFlags+=(-v) fi \
     go mod vendor \"${goModVendorFlags[@]}\" mkdir -p vendor runHook postBuild";
-const PLAIN_VENDOR: &str = "go mod vendor mkdir -p vendor runHook postBuild";
-
-/// The parts of the phases that changed. All stop if the source has a `vendor`
-/// directory. Only the later ones stop if there is nothing to vendor, but that
-/// is always refused here.
-struct Phases {
-    no_vendor: &'static str,
-    vendor: &'static str,
-    install: &'static str,
-    /// Whether this is what nixpkgs has now.
-    current: bool,
-}
-
-macro_rules! no_vendor {
-    ($set:literal) => {
-        concat!(
-            "if [ -d vendor ]; then echo \"vendor folder exists, please set ",
-            $set,
-            " in your expression\" exit 10 fi "
-        )
-    };
-}
-
-macro_rules! install {
-    ($set:literal) => {
-        concat!(
-            "runHook preInstall cp -r --reflink=auto vendor $out ",
-            "if ! [ \"$(ls -A $out)\" ]; then echo \"vendor folder is empty, please set ",
-            $set,
-            " in your expression\" exit 10 fi runHook postInstall"
-        )
-    };
-}
-
-const PLAIN_INSTALL: &str = "runHook preInstall cp -r --reflink=auto vendor $out \
-    runHook postInstall";
-
-const PHASES: [Phases; 5] = [
-    // 0ba51a51f8 (2023-05-26), 23.11 and later.
-    Phases {
-        no_vendor: no_vendor!("'vendorHash = null;'"),
-        vendor: VENDOR,
-        install: install!("'vendorHash = null;'"),
-        current: true,
-    },
-    // 3feeedb5e2 (2023-02-06), 23.05.
-    Phases {
-        no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
-        vendor: VENDOR,
-        install: install!("'vendorHash = null;' or 'vendorSha256 = null;'"),
-        current: false,
-    },
-    // 0d5c464ad6 (2022-08-01), 22.11.
-    Phases {
-        no_vendor: no_vendor!("'vendorHash = null;' or 'vendorSha256 = null;'"),
-        vendor: VENDOR,
-        install: PLAIN_INSTALL,
-        current: false,
-    },
-    // 06e270fd51 (2022-07-31).
-    Phases {
-        no_vendor: no_vendor!("'vendorSha256 = null;'"),
-        vendor: VENDOR,
-        install: PLAIN_INSTALL,
-        current: false,
-    },
-    // 092aa94ca7 (2020-10-27), 21.05 to 22.05.
-    Phases {
-        no_vendor: no_vendor!("'vendorSha256 = null;'"),
-        vendor: PLAIN_VENDOR,
-        install: PLAIN_INSTALL,
-        current: false,
-    },
-];
-
-/// Before Go 1.16 packages could not embed files, and `go mod vendor` was not
-/// compared with what is written here.
-const OLDEST_GO: u32 = 16;
+const INSTALL: &str = "runHook preInstall cp -r --reflink=auto vendor $out \
+    if ! [ \"$(ls -A $out)\" ]; then \
+    echo \"vendor folder is empty, please set 'vendorHash = null;' in your expression\" \
+    exit 10 fi runHook postInstall";
 
 #[derive(Debug)]
 pub(super) struct GoModules {
@@ -180,7 +113,9 @@ pub(super) fn recipe(
                 urls: Vec::new(),
                 mirrors: None,
                 kind: Kind::GoModules(Box::new(parse(&attrs, method, inputs, input_outputs)?)),
-                fallback: false,
+                // What is refused, such as a module without an approval, is only
+                // known once the source is read, and then no sibling is asked.
+                fallback: true,
             })
         })
 }
@@ -211,20 +146,13 @@ fn parse(
         Some(rest) => (true, rest),
         None => (false, build),
     };
-    let is_build = |phases: &&Phases| {
-        build.strip_prefix(phases.no_vendor).is_some_and(|build| {
-            let certificates = build.strip_prefix(CERTIFICATES);
-            build == phases.vendor || (phases.current && certificates == Some(phases.vendor))
-        })
-    };
-    if !PHASES.iter().any(|phases| is_build(&phases)) {
+    let build = build.strip_prefix(NO_VENDOR).ok_or_else(bad_build)?;
+    if build.strip_prefix(CERTIFICATES).unwrap_or(build) != VENDOR {
         return Err(bad_build());
     }
-    let install = phase("installPhase")?;
-    let phases = PHASES
-        .iter()
-        .find(|phases| is_build(phases) && phases.install == install)
-        .ok_or_else(|| unsupported("installPhase"))?;
+    if phase("installPhase")? != INSTALL {
+        return Err(unsupported("installPhase"));
+    }
     if !attrs.flag("dontFixup")? {
         return Err(format!("{HOOK} requires dontFixup"));
     }
@@ -244,8 +172,16 @@ fn parse(
     let src = attrs.get("src")?;
     let src = source_input(&src, inputs, input_outputs)
         .ok_or_else(|| format!("{HOOK} requires src among the inputs"))?;
-    let root = attrs.get("sourceRoot")?;
-    let source_root = source_root(&root, &src).ok_or_else(|| unsupported("sourceRoot"))?;
+    let source_root = attrs.get("sourceRoot")?;
+    let source_root = if source_root.is_empty() {
+        ""
+    } else {
+        // stdenv unpacks to the store name without its hash.
+        let (_, name) = src.name.split_once('-').unwrap_or_default();
+        let rest = source_root.strip_prefix(name);
+        rest.filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .ok_or_else(|| unsupported("sourceRoot"))?
+    };
     let mut dir = Vec::new();
     for part in source_root.split('/').chain(mod_root.split('/')) {
         match part {
@@ -263,14 +199,6 @@ fn parse(
         "off" => true,
         _ => return Err(format!("{HOOK} GOWORK is unsupported")),
     };
-    let go = go_version(&attrs.get("nativeBuildInputs")?);
-    if let Some(minor @ ..OLDEST_GO) = go {
-        return Err(format!("{HOOK} with Go 1.{minor} is unsupported"));
-    }
-    // An unknown Go is taken for a recent one, which an older nixpkgs lacks.
-    if go.is_none() && !phases.current {
-        return Err(format!("{HOOK} with an unknown version of Go"));
-    }
     let mut hooks = Vec::new();
     for key in STDENV_HOOKS {
         if !matches!(key, "configurePhase" | "installPhase" | "sourceRoot")
@@ -284,7 +212,7 @@ fn parse(
         dir: dir.join("/"),
         delete_vendor,
         ignore_workspace,
-        go,
+        go: go_version(&attrs.get("nativeBuildInputs")?),
         hooks,
     })
 }
@@ -308,9 +236,23 @@ fn go_version(tools: &str) -> Option<u32> {
 enum Stop {
     /// Go would fail too, or it is not supported here.
     Reason(String),
+    /// The source or a module goes over a limit.
+    Limit(String),
     /// The host does not let the proxy know of this module.
     Unapproved(String),
     Error(BuildError),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Stop {
+    /// Put `place` in front of the reason.
+    fn in_file(self, place: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Reason(reason) => Self::Reason(format!("{place} {reason}")),
+            Self::Limit(reason) => Self::Limit(format!("{place} {reason}")),
+            other => other,
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -354,6 +296,7 @@ pub(super) fn realize(
     }
     vendor::vendor(modules, &src.path, out_path, policy, upstream).map_err(|stop| match stop {
         Stop::Reason(reason) => context.failed(format!("{HOOK}: {reason}")),
+        Stop::Limit(reason) => context.unsupported(&reason),
         Stop::Unapproved(module) => context.unsupported(&format!(
             "requires host approval to get {module} from the public Go proxy"
         )),

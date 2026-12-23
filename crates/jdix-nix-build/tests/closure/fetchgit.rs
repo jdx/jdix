@@ -21,7 +21,7 @@ pub(super) struct SyntheticGit {
 }
 
 impl SyntheticGit {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             objects: Vec::new(),
             refs: BTreeMap::new(),
@@ -40,11 +40,11 @@ impl SyntheticGit {
         id
     }
 
-    pub(super) fn blob(&mut self, bytes: &[u8]) -> Oid {
+    fn blob(&mut self, bytes: &[u8]) -> Oid {
         self.add("blob", 3, bytes.to_vec())
     }
 
-    pub(super) fn tree(&mut self, entries: &[(&str, &str, Oid)]) -> Oid {
+    fn tree(&mut self, entries: &[(&str, &str, Oid)]) -> Oid {
         let mut sorted = entries.to_vec();
         sorted.sort_by_key(|(mode, name, _)| {
             let mut key = name.as_bytes().to_vec();
@@ -61,7 +61,7 @@ impl SyntheticGit {
         self.add("tree", 2, data)
     }
 
-    pub(super) fn commit(&mut self, tree: Oid) -> Oid {
+    fn commit(&mut self, tree: Oid) -> Oid {
         let text = format!(
             "tree {}\n\
              author A U Thor <a@example.invalid> 1700000000 +0000\n\
@@ -111,11 +111,7 @@ impl SyntheticGit {
         self.respond_at(REPO_URL, request)
     }
 
-    pub(super) fn respond_at(
-        &self,
-        base_url: &str,
-        request: &Request<'_>,
-    ) -> io::Result<Cursor<Vec<u8>>> {
+    fn respond_at(&self, base_url: &str, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         let write_line = |buf: &mut Vec<u8>, line: &str| {
             let len = line.len() + 5;
             buf.extend_from_slice(format!("{len:04x}{line}\n").as_bytes());

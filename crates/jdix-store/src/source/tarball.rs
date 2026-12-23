@@ -2,7 +2,7 @@
 //! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
 //! No host path is created, read or followed.
 
-use super::{Limited, MAX_PATH, invalid};
+use super::{Limited, MAX_PATH, invalid, too_large};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use bzip2::bufread::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
@@ -72,13 +72,35 @@ pub fn nar_from_tarball(
     nar_hash: &str,
     limits: TarballLimits,
 ) -> io::Result<TarballNar> {
-    let (nar, top_level, last_modified) = unpack(archive, limits)?;
-    // Authenticate the exact bytes and re-check them with the shared decoder.
-    Ok(TarballNar {
-        archive: limits.verify_nar(nar, nar_hash)?,
-        top_level,
-        last_modified,
-    })
+    limits.unpack_tarball(archive, nar_hash, &mut TarballWork::default())
+}
+
+/// What an archive unpacked to, even if it was refused in the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TarballWork {
+    /// Decompressed bytes that were read.
+    pub bytes: usize,
+    pub entries: usize,
+}
+
+impl TarballLimits {
+    /// Like [nar_from_tarball], and also add to `work` what was unpacked,
+    /// so that a caller can charge a refused archive to a shared limit.
+    pub fn unpack_tarball(
+        self,
+        archive: &[u8],
+        nar_hash: &str,
+        work: &mut TarballWork,
+    ) -> io::Result<TarballNar> {
+        let (nar, top_level, last_modified) = read_counted(archive, self, work)?.finish()?;
+        // Authenticate the exact bytes and re-check them with the shared decoder.
+        Ok(TarballNar {
+            archive: self.verify_nar(nar, nar_hash)?,
+            top_level,
+            last_modified,
+        })
+    }
 }
 
 /// Like [nar_from_tarball] for an archive with no pinned hash, such as a
@@ -162,10 +184,23 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
 }
 
 fn read(archive: &[u8], limits: TarballLimits) -> io::Result<Tree> {
+    read_counted(archive, limits, &mut TarballWork::default())
+}
+
+fn read_counted(archive: &[u8], limits: TarballLimits, work: &mut TarballWork) -> io::Result<Tree> {
     let mut tree = Tree::new(limits);
+    let result = fill(&mut tree, archive, &mut work.bytes);
+    work.entries = work.entries.saturating_add(tree.entries);
+    result.map(|()| tree)
+}
+
+fn fill(tree: &mut Tree, archive: &[u8], bytes: &mut usize) -> io::Result<()> {
     let limits = tree.limits;
     let decoded = Bounded {
-        inner: decompress(archive)?,
+        inner: Counted {
+            inner: decompress(archive)?,
+            bytes,
+        },
         // Content is charged against the NAR budget. Headers, extension
         // records and padding take at most a few blocks per entry.
         remaining: limits
@@ -194,8 +229,7 @@ fn read(archive: &[u8], limits: TarballLimits) -> io::Result<Tree> {
         rest.remaining = MAX_PADDING;
         io::copy(&mut rest, &mut io::sink())?;
     }
-    drop(rest);
-    Ok(tree)
+    Ok(())
 }
 
 /// Serialize regular files as the canonical NAR of a source directory, as
@@ -422,12 +456,32 @@ impl Extensions {
 // Retained contents, names and link targets, checked while reading. The
 // encoded NAR has its own check with a different reason.
 fn content_limit() -> io::Error {
-    invalid("source archive content exceeds size limit")
+    too_large("source archive content exceeds size limit")
 }
 
 // Fail, rather than truncate, once the decompressed stream exceeds its bound.
 // More padding than any usual tar record size leaves after the end blocks.
 const MAX_PADDING: usize = 4 << 20;
+
+// Adds up what a decoder gave. A read that fails later in the stream may have
+// decoded as much as was asked for, so it counts in full.
+struct Counted<'a, R> {
+    inner: R,
+    bytes: &'a mut usize,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        let read = match &result {
+            Ok(read) => *read,
+            Err(_) if *self.bytes > 0 => buf.len(),
+            Err(_) => 0,
+        };
+        *self.bytes = self.bytes.saturating_add(read);
+        result
+    }
+}
 
 struct Bounded<R> {
     inner: R,
@@ -439,7 +493,7 @@ impl<R: Read> Read for Bounded<R> {
         if self.remaining == 0 {
             return match self.inner.read(&mut [0])? {
                 0 => Ok(0),
-                _ => Err(invalid("decompressed source archive exceeds limit")),
+                _ => Err(too_large("decompressed source archive exceeds limit")),
             };
         }
         let len = buf.len().min(self.remaining);
@@ -629,7 +683,7 @@ impl Tree {
                 }
                 // The archive root is an additional node.
                 if self.entries >= self.limits.entries {
-                    return Err(invalid("source archive exceeds entry limit"));
+                    return Err(too_large("source archive exceeds entry limit"));
                 }
                 top
             }
@@ -767,7 +821,7 @@ impl Tree {
         let mut count = |name: &[u8], depth: usize| {
             *entries += 1;
             if *entries > limits.entries {
-                return Err(invalid("source archive exceeds entry limit"));
+                return Err(too_large("source archive exceeds entry limit"));
             }
             let charge = match (depth, *top) {
                 (0, None) => {

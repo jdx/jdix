@@ -284,6 +284,10 @@ impl<'a> Eval<'a> {
                     };
                     bindings.push((name, id));
                 }
+                // A closed pattern also tests that no other field exists.
+                if !open {
+                    self.all_certain(&fields)?;
+                }
                 if !open && fields.len() != names.len() - defaults.len() {
                     for (name, _) in fields.iter() {
                         if !self.field_index(&bindings, name)?.1 {

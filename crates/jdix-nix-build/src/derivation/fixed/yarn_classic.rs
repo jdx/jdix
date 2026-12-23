@@ -13,7 +13,7 @@ use super::npm_deps::{
 };
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, set_mode,
-    source_input, stdenv_script,
+    source_directory, source_input, stdenv_script,
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
@@ -131,7 +131,10 @@ fn parse(
         if attrs.flag("dontUnpack")? {
             return Err("fetchYarnDeps requires yarnLock or src".into());
         }
-        (attrs.get("src")?, vec![YARN_LOCK.to_owned()])
+        (
+            source_directory(&attrs.get("src")?).to_owned(),
+            vec![YARN_LOCK.to_owned()],
+        )
     } else {
         split(&named).ok_or_else(|| format!("unsupported fetchYarnDeps yarnLock {named:?}"))?
     };
@@ -251,36 +254,46 @@ struct Entry {
 
 /// The tarballs a lockfile pins, by their file name in the output.
 fn tarballs(lock: &str) -> Result<BTreeMap<String, Tarball>, LockError> {
-    let mut found: BTreeMap<String, Tarball> = BTreeMap::new();
-    for entry in entries(lock)? {
-        let Some((name, tarball)) = tarball(&entry)? else {
-            continue;
-        };
-        match found.entry(name) {
-            Slot::Vacant(slot) => {
-                slot.insert(tarball);
-            }
-            Slot::Occupied(mut slot) => {
-                let known = slot.get_mut();
-                if known.url == tarball.url {
-                    known.integrity = known
-                        .integrity
-                        .clone()
-                        .stronger(tarball.integrity)
-                        .map_err(|reason| BadLock(format!("{reason} for {}", known.url)))?;
-                } else if known.integrity != tarball.integrity {
-                    // The tool downloads both at once into one file.
-                    return Err(UnsupportedLock(format!(
-                        "has two different files named {}: {} and {}",
-                        slot.key(),
-                        slot.get().url,
-                        tarball.url
-                    )));
-                }
+    let mut found = BTreeMap::new();
+    // What is wrong with the format comes before what is wrong with a package.
+    let mut result = Ok(());
+    entries(lock, |entry| {
+        if result.is_ok() {
+            result = add(&mut found, &entry);
+        }
+    })?;
+    result.map(|()| found)
+}
+
+/// Add the tarball of `entry`, if it has one.
+fn add(found: &mut BTreeMap<String, Tarball>, entry: &Entry) -> Result<(), LockError> {
+    let Some((name, tarball)) = tarball(entry)? else {
+        return Ok(());
+    };
+    match found.entry(name) {
+        Slot::Vacant(slot) => {
+            slot.insert(tarball);
+        }
+        Slot::Occupied(mut slot) => {
+            let known = slot.get_mut();
+            if known.url == tarball.url {
+                known.integrity = known
+                    .integrity
+                    .clone()
+                    .stronger(tarball.integrity)
+                    .map_err(|reason| BadLock(format!("{reason} for {}", known.url)))?;
+            } else if known.integrity != tarball.integrity {
+                // The tool downloads both at once into one file.
+                return Err(UnsupportedLock(format!(
+                    "has two different files named {}: {} and {}",
+                    slot.key(),
+                    slot.get().url,
+                    tarball.url
+                )));
             }
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// The tarball of `entry` with its file name, or nothing for a local package.
@@ -376,9 +389,11 @@ fn file_name(url: &str) -> String {
     url[start..].replace(['@', '/', '%', ':', '-'], "_")
 }
 
-/// Read the blocks of a Yarn 1 lockfile, in the form Yarn writes them.
-fn entries(lock: &str) -> Result<Vec<Entry>, LockError> {
-    let mut entries: Vec<Entry> = Vec::new();
+/// Read the blocks of a Yarn 1 lockfile, in the form Yarn writes them. Each one is
+/// passed to `each` as soon as it is complete, so that they are never in memory
+/// together.
+fn entries(lock: &str, mut each: impl FnMut(Entry)) -> Result<(), LockError> {
+    let mut last: Option<Entry> = None;
     let mut keys = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut nested = false;
@@ -403,12 +418,14 @@ fn entries(lock: &str) -> Result<Vec<Entry>, LockError> {
                     }
                     rest = after.strip_prefix(", ").ok_or_else(bad)?;
                 }
-                entries.push(entry);
+                if let Some(complete) = last.replace(entry) {
+                    each(complete);
+                }
                 names.clear();
                 nested = false;
             }
             2 => {
-                let entry = entries.last_mut().ok_or_else(bad)?;
+                let entry = last.as_mut().ok_or_else(bad)?;
                 let (name, rest) = token(text).ok_or_else(bad)?;
                 if !names.insert(name.clone()) {
                     return Err(BadLock(format!("line {} repeats {name}", number + 1)));
@@ -425,7 +442,10 @@ fn entries(lock: &str) -> Result<Vec<Entry>, LockError> {
             _ => return Err(bad()),
         }
     }
-    Ok(entries)
+    if let Some(complete) = last {
+        each(complete);
+    }
+    Ok(())
 }
 
 /// The value after a field's name, up to the end of the line.
@@ -462,6 +482,17 @@ mod tests {
 
     fn resolved(url: &str) -> String {
         block("a@^1.0.0", &format!("  resolved \"{url}\""))
+    }
+
+    #[test]
+    fn keeps_one_block_at_a_time() {
+        let lock = [block("a@1", ""), block("b@1", ""), "not a lockfile".into()];
+        let mut keys = Vec::new();
+        assert!(entries(&lock.concat(), |entry| keys.extend(entry.keys)).is_err());
+        assert_eq!(keys, ["a@1"]);
+        let mut keys = Vec::new();
+        entries(&lock[..2].concat(), |entry| keys.extend(entry.keys)).unwrap();
+        assert_eq!(keys, ["a@1", "b@1"]);
     }
 
     #[test]

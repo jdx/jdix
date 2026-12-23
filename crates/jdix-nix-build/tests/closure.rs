@@ -40,6 +40,7 @@ mod linked;
 #[cfg(target_os = "linux")]
 #[path = "closure/mix_deps.rs"]
 mod mix_deps;
+#[cfg(target_os = "linux")]
 #[path = "closure/multi.rs"]
 mod multi;
 #[cfg(target_os = "linux")]
@@ -56,9 +57,6 @@ mod replay;
 #[cfg(target_os = "linux")]
 #[path = "closure/shallow.rs"]
 mod shallow;
-#[cfg(target_os = "linux")]
-#[path = "closure/swiftpm_deps.rs"]
-mod swiftpm_deps;
 #[cfg(target_os = "linux")]
 #[path = "closure/yarn_classic.rs"]
 mod yarn_classic;

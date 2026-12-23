@@ -33,7 +33,7 @@ pub(crate) use fixed::{
 pub use fixed::{Fetcher, PublicGoProxy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fixed::{GoProxyInput, GoProxyLimits};
-pub use graph::{BuildCache, BuildGraph};
+pub use graph::{BuildCache, BuildGraph, MaxJobs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
@@ -43,11 +43,30 @@ pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 const STORE: &str = "/nix/store/";
 
-/// Attributes that start with `__` but that only nixpkgs' own builder scripts
-/// read, here TeX Live's `build-tex-env.sh`. Nix gives them no meaning and
-/// passes them on like any other. Nix's special attributes start the same
-/// way, so every other such name stays refused.
-const NIXPKGS_ATTRS: [&str; 2] = ["__combine", "__formatsOf"];
+/// Attributes that start with `__` but that Nix gives no meaning and passes on
+/// like any other. Nix's special attributes start the same way, so every other
+/// such name stays refused. Each was checked with a Nix 2.36 probe.
+const PLAIN_ATTRS: [&str; 6] = [
+    // TeX Live's `build-tex-env.sh` in nixpkgs reads these two.
+    "__combine",
+    "__formatsOf",
+    // The EGL loader of libglvnd reads this one.
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    // Misspelled in nixpkgs 26.05, so they set nothing: gnome-2048, ray and
+    // aioopenssl.
+    "__structuredArgs",
+    "__structuredAttres",
+    "__darwinAlowLocalNetworking",
+];
+
+/// Crane's setup hook exports `NAME` for each variable `__CRANE_EXPORT_NAME`,
+/// which it sets when cross-compiling. The names contain the target platform.
+const CRANE_PREFIX: &str = "__CRANE_EXPORT_";
+
+/// Whether `key` starts with `__` but is known to be an ordinary attribute.
+fn plain_attr(key: &str) -> bool {
+    PLAIN_ATTRS.contains(&key) || key.starts_with(CRANE_PREFIX)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -317,7 +336,7 @@ impl Derivation {
                 | "TMP"
                 | "TEMP"
                 | "TEMPDIR" => return Err(Unsupported(key.clone())),
-                key if NIXPKGS_ATTRS.contains(&key) => (),
+                key if plain_attr(key) => (),
                 _ if key.starts_with("__") => return Err(Unsupported(key.clone())),
                 _ => (),
             }
