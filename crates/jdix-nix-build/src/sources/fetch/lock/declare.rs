@@ -17,7 +17,8 @@ pub(super) struct Declaration {
     pub reference: Option<Attrs>,
     /// The reference is a Git URL whose options the evaluator does not read.
     pub unread_options: bool,
-    /// The parameters in the URL of a download that the lock leaves out.
+    /// The parameters in the URL of a download that the lock leaves out, as a
+    /// message names them.
     pub ignored: Vec<String>,
     /// An input path relative to the declaring flake. Empty for the flake
     /// itself.
@@ -353,8 +354,9 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         reference::check_null_device(name, url, &parsed, &attrs)?;
         // Attributes beside a URL refine it, as in `{ url = …; dir = …; }`.
         for (key, value) in attrs {
-            // Neither of two pins may be dropped.
-            if (key == "narHash" || key == "rev")
+            // Nix refuses each attribute there. Of two different ones, neither may
+            // be dropped.
+            if key != "type"
                 && parsed.get(&key).is_some_and(|given| {
                     *given != value
                         && !given

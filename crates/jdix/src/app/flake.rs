@@ -543,8 +543,16 @@ fn warn_untracked(ctx: &Context, flake: &source::Flake, lock: &Path) {
     let shown = |path: &Path| jdix_nix_build::printable_text(&source::shown_path(path));
     let name = shown(lock);
     match tracked_name(&flake.root, file) {
+        // `-f` also adds a file that `.gitignore` names, and makes no difference
+        // for another one.
         Ok(None) => ctx.warn(&format!(
-            "Git does not track '{name}', so evaluation and Nix ignore it; run: git add '{name}'"
+            "Git does not track '{name}', so evaluation and Nix ignore it; {}",
+            match lock.to_str() {
+                Some(path) if path == name =>
+                    format!("run: git add -f {}", jdix_flake::devenv::quote(path)),
+                // Escaped or redacted, so no command can name it.
+                _ => "add it with git add -f".into(),
+            }
         )),
         Ok(Some(other)) if other != file => ctx.warn(&format!(
             "Git tracks '{name}' as '{}', so evaluation and Nix ignore it; rename it with git mv",

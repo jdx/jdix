@@ -327,7 +327,7 @@ pub(super) fn declaration(
                     None => (&*source.repo, None),
                 };
                 if let Some(url) = text("url")
-                    && if url == source.repo {
+                    && if download::same_download_url(url, &source.repo) {
                         static_archive(locked)
                             && query.is_none_or(|q| download::sent_query(q, &source.nar_hash))
                     } else {

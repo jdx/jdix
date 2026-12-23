@@ -87,26 +87,26 @@ fn download_matches(
         return Ok(false);
     };
     for (key, value) in beside {
-        // Neither of two pins may be dropped.
-        if matches!(key.as_str(), "narHash" | "rev")
-            && let Some(text) = attrs.get(&key).and_then(|v| v.as_str())
-            && !value
+        // Neither of two pins may be dropped, nor one of two directories.
+        if let Some(named) = attrs.get(&key)
+            && *named != value
+            && !named
                 .as_str()
-                .is_some_and(|value| value == text || download::same_hash(value, text))
+                .zip(value.as_str())
+                .is_some_and(|(named, value)| download::same_hash(named, value))
         {
             return Ok(false);
         }
         attrs.insert(key, value);
     }
+    download::drop_empty_dir(&mut attrs);
     // Read an equal FlakeHub range in the lock's own spelling.
-    Ok(
-        (address == url || super::super::archives::same_range(&address, url))
-            && download::attributes_match(&attrs, original),
-    )
+    Ok((download::same_download_url(&address, url)
+        || super::super::archives::same_range(&address, url))
+        && download::attributes_match(&attrs, original))
 }
 
-// The pins and the directory that a declaration has beside its URL. Nix leaves
-// an empty directory out.
+// The pins and the directory that a declaration has beside its URL.
 fn attributes(declaration: &Fields, others: &[&str]) -> Result<wire::Attrs, Error> {
     let mut attrs = wire::Attrs::new();
     for (key, binding) in declaration {
@@ -114,7 +114,6 @@ fn attributes(declaration: &Fields, others: &[&str]) -> Result<wire::Attrs, Erro
             continue;
         }
         let attribute = match (key.as_str(), value(binding)?) {
-            ("dir", Expr::String(text)) if text.is_empty() => continue,
             ("narHash" | "rev" | "dir", Expr::String(text)) => text.to_string().into(),
             ("revCount" | "lastModified", Expr::Int(number)) => (*number).into(),
             _ => return Err(unsupported("unsupported direct input option")),
@@ -231,12 +230,13 @@ fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<boo
         return Err(unsupported("unsupported direct input option"));
     }
     let mut attrs = attributes(declaration, &["type", "url", "flake", "inputs"])?;
+    download::drop_empty_dir(&mut attrs);
     let declared = literal(declaration, "url")?;
     let recorded = |key: &str| original.get(key).and_then(|v| v.as_str());
     if recorded("type") != Some(kind) {
         return Ok(false);
     }
-    if recorded("url") == Some(declared) {
+    if recorded("url").is_some_and(|url| download::same_download_url(url, declared)) {
         return Ok(download::attributes_match(&attrs, original));
     }
     // An older jdix recorded a hash in the URL as an attribute here too.

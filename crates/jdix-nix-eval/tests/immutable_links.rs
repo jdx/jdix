@@ -450,15 +450,34 @@ fn declared_attributes_repeat_the_lock() {
                     );
                 }
             }
-            // The declaration lacks it, names it twice or has another one.
+            // Nix reads the first one of two. Of two different pins, neither may be
+            // dropped.
+            let bad = wrong.to_string().replace('"', "");
+            for (query, fine) in [
+                (format!("{key}={text}&{key}={text}"), true),
+                (
+                    format!(
+                        "{key}={text}&%{:02x}{}={text}",
+                        key.as_bytes()[0],
+                        &key[1..]
+                    ),
+                    true,
+                ),
+                (
+                    format!("{key}={text}&{key}={bad}"),
+                    !matches!(key, "narHash" | "rev"),
+                ),
+                (format!("{key}={bad}&{key}={text}"), false),
+            ] {
+                let declared = format!(r#"url = "{url}?{query}";"#);
+                let result = try_lock(&declared, &original, &locked);
+                assert_eq!(result.is_ok(), fine, "{declared}");
+            }
+            // The declaration lacks it or has another one.
             for declared in [
                 format!(r#"url = "{url}";"#),
                 format!(r#"type = "{kind}"; url = "{url}";"#),
-                format!(r#"url = "{url}?{key}={text}&{key}={text}";"#),
-                format!(
-                    r#"url = "{url}?{key}={}";"#,
-                    wrong.to_string().replace('"', "")
-                ),
+                format!(r#"url = "{url}?{key}={bad}";"#),
                 format!(r#"type = "{kind}"; url = "{url}"; {key} = {wrong};"#),
             ] {
                 assert!(

@@ -28,9 +28,17 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     if node.flake
         || original.len() != 2 + usize::from(pin.is_some()) + named
         || locked.len() != 3 + named
-        || original
-            .iter()
-            .any(|(key, value)| key != "narHash" && locked.get(key) != Some(value))
+        || original.iter().any(|(key, value)| {
+            key != "narHash" && locked.get(key) != Some(value) && {
+                // Beside a type, only the locked query is as Nix writes it.
+                let query = |url: &&str| url.contains('?');
+                !(key == "url"
+                    && value.as_str().filter(query).is_some_and(|value| {
+                        let locked = locked.get(key).and_then(|url| url.as_str());
+                        locked.is_some_and(|url| download::same_download_url(url, value))
+                    }))
+            }
+        })
     {
         return Err(unsupported());
     }
@@ -117,7 +125,7 @@ pub(super) fn declaration(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::InvalidSource(id.into()))?;
     if matches!(source.forge, Forge::EmptyFile | Forge::File) {
-        return if url == source.repo {
+        return if download::same_download_url(url, &source.repo) {
             Ok(url.into())
         } else {
             Err(Error::InvalidSource(id.into()))

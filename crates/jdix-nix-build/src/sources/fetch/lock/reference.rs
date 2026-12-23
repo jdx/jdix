@@ -3,6 +3,7 @@
 
 use super::super::notice::printable_text;
 use crate::BuildError;
+use jdix_nix_eval::locked_inputs::canonical_download_url;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -90,6 +91,18 @@ pub(super) enum NamedBy {
 /// The parameters of a download that Nix reads from the URL of an input, besides
 /// `narHash` and `dir`. On the command line, jdix refuses them.
 const UNREAD: [&str; 6] = ["rev", "revCount", "lastModified", "name", "unpack", "url"];
+
+/// All that Nix reads there.
+const DOWNLOAD_PARAMETERS: [&str; 8] = [
+    "narHash",
+    "dir",
+    "rev",
+    "revCount",
+    "lastModified",
+    "name",
+    "unpack",
+    "url",
+];
 
 /// Those of [UNREAD] in the URL of a tarball or file input, among them a `rev`
 /// that is no commit. They are in the lock and sent to the server, and
@@ -301,7 +314,7 @@ fn forge_path<'a>(path: &'a str, own_host: &str) -> Option<&'a str> {
 /// Store a tarball or file URL. `dir`, the pins `narHash` and `rev`, `revCount`
 /// and `lastModified` are attributes, as in Nix. So Nix also ignores a count or a
 /// time that is no number, and the parameters `name`, `unpack` and `url`. The rest
-/// stay in the URL as written, for the server. So does a `rev` that is no commit,
+/// stay in the URL, in the order and the encoding of Nix, for the server. So does a `rev` that is no commit,
 /// which Nix refuses: a flake can work without that input, so it is locked with a
 /// warning. Beside a `type`, the whole URL stays, as in Nix.
 fn pinned_url(
@@ -347,8 +360,30 @@ fn pinned_url(
     } else {
         format!("{base}?{}", kept.join("&"))
     };
+    // Nix writes and sends the query in its own form. It refuses one without it. Of a
+    // repeated parameter, it takes the first. [ignored_parameters] names one of an
+    // input. Nothing would name another one, so such a URL stays.
+    let as_nix = match named_by {
+        NamedBy::Input => true,
+        NamedBy::Command => repeated_parameters(&url).is_empty(),
+        NamedBy::TypedInput { .. } => false,
+    };
+    let url = match canonical_download_url(&url) {
+        Some(canonical) if as_nix => canonical,
+        _ => url,
+    };
     attrs.insert("url".into(), url.into());
     Ok(())
+}
+
+/// The commit in the query of a server's immutable link.
+pub(super) fn link_commit(url: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    query
+        .split('&')
+        .filter_map(|part| part.split_once('='))
+        .find(|(name, _)| decode(url, name).is_ok_and(|name| name == "rev"))
+        .and_then(|(_, rev)| decode(url, rev).ok())
 }
 
 /// Whether Nix reads this parameter of a download and then ignores it: a count or
@@ -375,7 +410,31 @@ pub(super) fn ignored_parameters(url: &str) -> Vec<String> {
         .collect();
     names.sort();
     names.dedup();
+    let names = names.into_iter().map(|name| format!("'{name}'"));
+    let repeated = repeated_parameters(url).into_iter();
     names
+        .chain(repeated.map(|name| format!("a repeated '{name}'")))
+        .collect()
+}
+
+/// The parameters for the server that a URL has more than once. Nix sends only the
+/// first.
+pub(super) fn repeated_parameters(url: &str) -> Vec<String> {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    let mut names: Vec<_> = parameters(url, query)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|param| param.name)
+        .filter(|name| !DOWNLOAD_PARAMETERS.contains(&name.as_str()))
+        .collect();
+    names.sort();
+    let mut repeated: Vec<_> = names
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0].clone())
+        .collect();
+    repeated.dedup();
+    repeated
 }
 
 /// The hashes that a reference pins: its attribute, and for a download also
@@ -903,13 +962,16 @@ mod tests {
         }
     }
 
-    // Any other parameter of a download is the server's.
+    // Any other parameter of a download is the server's, in the form that Nix sends.
     #[test]
     fn a_download_keeps_only_the_parameters_of_the_server() {
         for base in ["https://example.com/a.tar.gz", "https://example.com/a"] {
-            let kept = parse(&format!("{base}?b=1&dir=sub&a=%2F&b=2")).unwrap();
-            assert_eq!(kept["url"], format!("{base}?b=1&a=%2F&b=2"));
+            let kept = parse(&format!("{base}?b=1&dir=sub&a=%2F")).unwrap();
+            assert_eq!(kept["url"], format!("{base}?a=/&b=1"));
             assert_eq!(kept["dir"], "sub");
+            // No warning says that one is ignored on the command line.
+            let twice = format!("{base}?b=1&a=%2F&b=2");
+            assert_eq!(parse(&twice).unwrap()["url"], twice);
             for name in ["rev", "revCount", "lastModified", "name", "unpack", "url"] {
                 let err = parse(&format!("{base}?{name}=1")).unwrap_err().to_string();
                 assert!(err.contains(&format!("parameter '{name}'")), "{err}");

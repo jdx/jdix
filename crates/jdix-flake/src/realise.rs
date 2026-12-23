@@ -255,6 +255,9 @@ impl Session {
                 if let Some(slot) = request.final_url {
                     let _ = slot.set(body.url().to_owned());
                 }
+                if let (Some(slot), Some(link)) = (request.link, body.link()) {
+                    let _ = slot.set(link.to_owned());
+                }
                 body
             };
             if let Some(token) = matching_access_token(&tokens, request.url)

@@ -2593,7 +2593,7 @@ fn a_lock_with_a_hash_can_be_repeated_before_the_first_commit() {
 #[test]
 fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
     let fx = Fixture::new();
-    for sub in ["", "sub"] {
+    for sub in ["", "sub", "it's"] {
         let root = fx.base.join(format!("untracked-{sub}"));
         let dir = root.join(sub);
         fs::create_dir_all(&dir).unwrap();
@@ -2612,12 +2612,16 @@ fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
             assert!(out.status.success(), "{args:?}");
         };
         let lock = dir.canonicalize().unwrap().join("flake.lock");
-        let warning = format!("run: git add '{}'", lock.display());
-        let warns = |args: &[&str]| {
+        // The command that a warning prints, if there is one.
+        let command = |args: &[&str]| {
             let out = fx.jdix().current_dir(&dir).args(args).output().unwrap();
             assert_success(&out);
-            String::from_utf8(out.stderr).unwrap().contains(&warning)
+            let text = String::from_utf8(out.stderr).unwrap();
+            let line = text.lines().find(|line| line.contains("does not track"))?;
+            assert!(line.contains(&lock.display().to_string()), "{line}");
+            Some(line.split_once("; run: ").unwrap().1.to_owned())
         };
+        let warns = |args: &[&str]| command(args).is_some();
         // Outside a repository, every file is part of the source.
         assert!(!warns(&["lock"]));
         fs::remove_file(&lock).unwrap();
@@ -2629,8 +2633,21 @@ fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
         assert!(warns(&["lock"]) && warns(&["update"]));
         assert!(!warns(&["-q", "lock"]));
         fs::write(dir.join(".gitignore"), "flake.lock\n").unwrap();
-        assert!(warns(&["lock"]));
+        let printed = command(&["lock"]).unwrap();
         assert_eq!(fs::read_to_string(&lock).unwrap(), text);
+        // The command works as it is, for an ignored file too.
+        let status = std::process::Command::new("sh")
+            .args(["-c", &printed])
+            .current_dir(&dir)
+            .env("HOME", &fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{printed}");
+        assert!(!warns(&["lock"]));
+        git(&["rm", "-q", "--cached", "flake.lock"]);
+        assert!(warns(&["lock"]));
         // The index has it, with or without its contents.
         git(&["add", "-f", "-N", "flake.lock"]);
         assert!(!warns(&["lock"]));

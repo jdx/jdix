@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io::{self, Read};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 // Inputs nested deeper than this are rejected rather than followed.
 const MAX_INPUT_DEPTH: usize = 32;
@@ -363,7 +364,7 @@ impl FlakeLocker {
             }
         }
         let lock = new.serialize();
-        crate::sources::check_lock_size(lock.len())?;
+        check_lock_limits(&lock)?;
         let empty = Graph::empty();
         let before = old.as_ref().unwrap_or(&empty);
         let write = match &old {
@@ -730,7 +731,7 @@ where
         if let Some(reference) = &declaration.reference
             && !declaration.ignored.is_empty()
         {
-            let names = declaration.ignored.join("', '");
+            let names = declaration.ignored.join(", ");
             self.ignored.push((reference.clone(), names));
         }
     }
@@ -894,7 +895,7 @@ where
         let fetched = self.fetch(path, &original, flake)?;
         if let Some((_, names)) = self.ignored.iter().find(|(from, _)| *from == original) {
             self.warnings.push(format!(
-                "input '{}': like Nix, jdix ignores '{}' in its URL",
+                "input '{}': like Nix, jdix ignores {} in its URL",
                 printable_text(&path.join("/")),
                 printable_text(names)
             ));
@@ -1831,6 +1832,17 @@ fn same_declaration(recorded: &Attrs, declared: &Attrs) -> bool {
     if recorded == declared {
         return true;
     }
+    if let kind @ Some("tarball" | "file") = optional(recorded, "type") {
+        // Nix and older jdix releases write the same URL in different ways.
+        let (Some(old), Some(new)) = (optional(recorded, "url"), optional(declared, "url")) else {
+            return false;
+        };
+        let mut recorded = recorded.clone();
+        recorded.insert("url".into(), new.into());
+        return kind == optional(declared, "type")
+            && recorded == *declared
+            && jdix_nix_eval::locked_inputs::same_download_url(old, new);
+    }
     if optional(recorded, "type") != Some("git") {
         return false;
     }
@@ -2116,6 +2128,34 @@ const DOWNLOAD: [&str; 7] = [
 ];
 const DOWNLOAD_NAMED: [&str; 4] = ["dir", "rev", "revCount", "lastModified"];
 
+// Evaluation reads no larger lock, so do not write one.
+fn check_lock_limits(lock: &str) -> Result<(), BuildError> {
+    use jdix_nix_eval::locked_inputs::{Error, MAX_INPUTS, MAX_NODES, resolve};
+    crate::sources::check_lock_size(lock.len())?;
+    // What evaluation does not support in an input is no reason to stop here.
+    if !matches!(resolve(lock), Err(Error::Limit)) {
+        return Ok(());
+    }
+    let value: Value = serde_json::from_str(lock).map_err(|err| {
+        BuildError::Invalid(format!("the new flake.lock is not valid JSON: {err}"))
+    })?;
+    let nodes = value["nodes"].as_object();
+    let count = nodes.map_or(0, Attrs::len);
+    let inputs: usize = nodes
+        .into_iter()
+        .flat_map(Attrs::values)
+        .filter_map(|node| node["inputs"].as_object())
+        .map(Attrs::len)
+        .sum();
+    Err(BuildError::Invalid(if count > MAX_NODES {
+        format!("the new flake.lock has {count} nodes, but jdix evaluates at most {MAX_NODES}")
+    } else if inputs > MAX_INPUTS {
+        format!("the new flake.lock has {inputs} inputs, but jdix evaluates at most {MAX_INPUTS}")
+    } else {
+        format!("the new flake.lock cannot be evaluated: {}", Error::Limit)
+    }))
+}
+
 // Resolve an unlocked reference to a locked source.
 fn resolve_source<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
@@ -2130,7 +2170,9 @@ fn resolve_source<R: Read>(
         "tarball" => {
             only(original, &DOWNLOAD, label)?;
             let url = text(original, "url", label)?;
-            let bytes = download(send, url, limits, false, label)?;
+            let link = OnceLock::new();
+            let bytes = download(send, url, Some(&link), limits, false, label)?;
+            check_link(optional(original, "rev"), link.get(), label)?;
             let (archive, nar_hash, last_modified) =
                 unpack(&bytes, optional(original, "narHash"), limits, label)?;
             let mut locked = Attrs::new();
@@ -2154,7 +2196,7 @@ fn resolve_source<R: Read>(
             let bytes = if reference::is_null_device(url) {
                 Vec::new()
             } else {
-                download(send, url, limits, true, label)?
+                download(send, url, None, limits, true, label)?
             };
             let nar_hash = jdix_store::source::nar_hash(&file_nar(&bytes));
             check_pin(original, &nar_hash, label)?;
@@ -2217,7 +2259,7 @@ fn github<R: Read>(
         }
     };
     let url = forge_archive(Forge::Github, host, owner, repo, &rev);
-    let bytes = download(send, &url, limits, false, label)?;
+    let bytes = download(send, &url, None, limits, false, label)?;
     let (archive, nar_hash, last_modified) =
         unpack(&bytes, optional(original, "narHash"), limits, label)?;
     let mut locked = Attrs::new();
@@ -2447,7 +2489,7 @@ fn fetch_locked_source<R: Read>(
             let url = url.flatten().ok_or_else(|| {
                 BuildError::Invalid(format!("input '{label}': no archive to download"))
             })?;
-            let bytes = download(send, &url, limits, false, label)?;
+            let bytes = download(send, &url, None, limits, false, label)?;
             unpack(&bytes, Some(nar_hash), limits, label)?.0
         }
         "git" => {
@@ -2525,6 +2567,7 @@ fn fetch_locked_source<R: Read>(
 fn download<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
+    link: Option<&OnceLock<String>>,
     limits: TarballLimits,
     file: bool,
     label: &str,
@@ -2542,6 +2585,7 @@ fn download<R: Read>(
         headers: &[],
         body: None,
         final_url: None,
+        link,
         hosts: None,
     })
     .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
@@ -2555,6 +2599,37 @@ fn download<R: Read>(
         )));
     }
     Ok(bytes)
+}
+
+// If the server names an immutable link of an archive, Nix takes the commit from
+// that link and refuses it if the flake declares another one. Without such a link
+// it records the declared commit. Nix compares no other parameter.
+fn check_link(
+    declared: Option<&str>,
+    links: Option<&String>,
+    label: &str,
+) -> Result<(), BuildError> {
+    let (Some(declared), Some(links)) = (declared, links) else {
+        return Ok(());
+    };
+    // Nix reads no other form of the header, and the last one of several.
+    let immutable = links.lines().rev().find_map(|link| {
+        let (url, relation) = link.trim().strip_prefix('<')?.split_once('>')?;
+        let relation = relation.trim_end();
+        (relation.eq_ignore_ascii_case("; rel=\"immutable\"")).then_some(url)
+    });
+    let Some(url) = immutable else {
+        return Ok(());
+    };
+    let named = reference::link_commit(url);
+    if named.as_deref() == Some(declared) {
+        return Ok(());
+    }
+    let named = named.map_or("no commit".to_owned(), |rev| printable_text(&rev));
+    Err(BuildError::Invalid(format!(
+        "input '{label}': the flake declares the commit {declared}, but the server's immutable \
+         link names {named}"
+    )))
 }
 
 // Unpack an archive. With a pinned hash the NAR must match it.
