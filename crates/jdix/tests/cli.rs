@@ -1652,6 +1652,37 @@ fn trust_reads_a_reference_as_other_commands_do() {
         assert!(!out.status.success(), "{reference}");
     }
     assert!(store.show(&base.join("src")).unwrap().is_none());
+    // If a directory has the name of a failed reference, the error says how to
+    // use it.
+    let absolute = format!("{}/a?b=c", base.display());
+    for (reference, dir) in [
+        ("./a?b=c", Some("a?b=c")),
+        (absolute.as_str(), Some("a?b=c")),
+        ("path:gone", Some("path:gone")),
+        ("~x", Some("~x")),
+        ("./e?b=c", None),
+        ("path:e", None),
+        ("missing", None),
+    ] {
+        if let Some(dir) = dir {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let trust = |cwd: &Path, word: &str| {
+            fx.jdix()
+                .current_dir(cwd)
+                .args(["trust", word])
+                .output()
+                .unwrap()
+        };
+        let out = trust(&base, reference);
+        assert!(!out.status.success(), "{reference}");
+        let err = stderr(&out);
+        assert_eq!(err.contains("run 'jdix trust .'"), dir.is_some(), "{err}");
+        if let Some(dir) = dir {
+            assert_success(&trust(&base.join(dir), "."));
+            assert!(store.load(&base.join(dir)).unwrap().project().is_some());
+        }
+    }
 }
 
 /// `--untrust` reads no grants, so it can remove a project file this
@@ -2307,9 +2338,27 @@ fn commands_use_the_flake_that_dir_selects() {
             assert_eq!(out["original"]["dir"], recorded, "{out}");
             assert_eq!(out["locked"]["dir"], recorded, "{out}");
         }
+        let bad = fx
+            .jdix()
+            .current_dir(&top)
+            .args(["prefetch", &format!("{form}?dir=%zz")])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        assert!(stderr(&bad).contains("percent"), "{}", stderr(&bad));
         for dir in ["", "."] {
             run(&["prefetch", &format!("{form}?dir={dir}")]);
         }
+        // A name is decoded once. This one is not `dir`.
+        let unknown = format!("{form}?%2564ir=sub");
+        let out = fx
+            .jdix()
+            .current_dir(&top)
+            .args(["prefetch", &unknown])
+            .output();
+        let out = out.unwrap();
+        assert!(!out.status.success(), "{unknown}");
+        assert!(stderr(&out).contains("%64ir"), "{}", stderr(&out));
     };
     let path = format!("path:{}?dir=sub", top.display());
     check(&path);
@@ -2326,11 +2375,141 @@ fn commands_use_the_flake_that_dir_selects() {
     spellings(&format!("git+file://{}", top.display()));
     spellings(".");
 
+    // A wrong hash stops every command before it reads or writes anything.
+    let _ = fs::remove_file(top.join("sub/flake.lock"));
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "no lock"]);
+    let wrong = format!("narHash=sha256-{}=", "A".repeat(43));
+    for reference in [
+        format!("path:{}?{wrong}&dir=sub", top.display()),
+        format!("git+file://{}?dir=sub&{wrong}", top.display()),
+        format!(".?dir=sub&{wrong}"),
+        format!(".?{wrong}"),
+    ] {
+        for args in [
+            &["lock"][..],
+            &["update", "--flake"],
+            &["eval"],
+            &["info"],
+            &["ls"],
+            &["build"],
+            &["run"],
+            &["x"],
+            &["env"],
+            &["prefetch"],
+        ] {
+            // It stops before it reads anything where it has no support.
+            if args == ["env"] && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let out = fx
+                .jdix()
+                .current_dir(&top)
+                .args(args)
+                .arg(&reference)
+                .args(
+                    (args == ["x"])
+                        .then_some(["--", "true"])
+                        .into_iter()
+                        .flatten(),
+                )
+                .output()
+                .unwrap();
+            let error = stderr(&out);
+            assert!(!out.status.success(), "{args:?} {reference}");
+            assert!(
+                error.contains("NAR hash mismatch"),
+                "{args:?} {reference}: {error}"
+            );
+        }
+    }
+    assert!(!top.join("flake.lock").exists() && !top.join("sub/flake.lock").exists());
+
     // Another revision is refused here too, not replaced by the worktree.
     let url = format!("git+file://{}?ref=main", top.display());
     let out = fx.jdix().args(["lock", &url]).output().unwrap();
     assert!(!out.status.success());
     assert!(!top.join("flake.lock").exists());
+}
+
+// The hash of the source at `reference`, from the error for a wrong one.
+fn source_hash(fx: &Fixture, reference: &str) -> String {
+    let wrong = format!("{reference}?narHash=sha256-{}=", "A".repeat(43));
+    let out = fx.jdix().args(["info", &wrong]).output().unwrap();
+    let error = stderr(&out);
+    let hash = error.split("got '").nth(1).expect(&error);
+    hash.split('\'').next().unwrap().replace('+', "%2B")
+}
+
+// The hash is the one of the flake above, so it says nothing about the directory
+// that the reference names.
+#[test]
+fn a_lock_with_a_hash_is_written_beside_the_flake_that_was_checked() {
+    let fx = Fixture::new();
+    let top = fx.base.join("above");
+    let child = top.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir(top.join("dep")).unwrap();
+    fs::write(top.join("dep/flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    fs::write(
+        top.join("flake.nix"),
+        "{ inputs.dep.url = \"path:./dep\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], reference: &str| {
+        let out = fx.jdix().args(args).arg(reference).output().unwrap();
+        (out.status.success(), stderr(&out))
+    };
+    let check = |form: &str| {
+        let hash = source_hash(&fx, &format!("{form}{}", top.display()));
+        for args in [&["lock"][..], &["update", "--flake"]] {
+            let reference = format!("{form}{}?narHash={hash}", child.display());
+            let (fine, error) = run(args, &reference);
+            assert!(!fine, "{args:?} {reference}");
+            assert!(error.contains("flake.nix"), "{args:?} {reference}: {error}");
+            assert!(!child.join("flake.lock").exists(), "{args:?} {reference}");
+            assert!(!top.join("flake.lock").exists(), "{args:?} {reference}");
+        }
+    };
+    check("path:");
+    check("");
+    let git = |args: &[&str]| {
+        let mut command = fx.command("git");
+        assert_success(&command.current_dir(&top).args(args).output().unwrap());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    check("git+file://");
+    check("");
+}
+
+// Git leaves out the new lock, so the second run has the same hash.
+#[test]
+fn a_lock_with_a_hash_can_be_repeated_before_the_first_commit() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("unborn");
+    fs::create_dir_all(dir.join("dep")).unwrap();
+    fs::write(dir.join("dep/flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    fs::write(
+        dir.join("flake.nix"),
+        "{ inputs.dep.url = \"path:./dep\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    for args in [&["init", "-q"][..], &["add", "-A"]] {
+        let mut command = fx.command("git");
+        assert_success(&command.current_dir(&dir).args(args).output().unwrap());
+    }
+    for form in ["", "git+file://"] {
+        let _ = fs::remove_file(dir.join("flake.lock"));
+        let reference = format!("{form}{}", dir.display());
+        let pinned = format!("{reference}?narHash={}", source_hash(&fx, &reference));
+        let mut texts = Vec::new();
+        for args in [&["lock"][..], &["lock"], &["update", "--flake"]] {
+            assert_success(&fx.jdix().args(args).arg(&pinned).output().unwrap());
+            texts.push(fs::read_to_string(dir.join("flake.lock")).unwrap());
+        }
+        assert!(texts.iter().all(|text| *text == texts[0]));
+    }
 }
 
 #[test]
@@ -3158,16 +3337,6 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
 /// kind Bash records, and `hook` as its `shellHook`.
 #[cfg(target_os = "linux")]
 fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
-    let system = support::system();
-    let path = fx.flake.join("flake.nix");
-    let text = fs::read_to_string(&path).unwrap().replacen(
-        "      number = 42;",
-        "      devShells.${system}.default = mk \"shell\" { };\n      number = 42;",
-        1,
-    );
-    fs::write(&path, text).unwrap();
-    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
-
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     let mut variables = serde_json::json!({
         "PATH": exported("/s/bin"),
@@ -3185,6 +3354,21 @@ fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
     if let Some(hook) = hook {
         variables["shellHook"] = exported(hook);
     }
+    keep_dev_shell_of(fx, variables);
+}
+
+/// [keep_dev_shell] with exactly these variables.
+#[cfg(target_os = "linux")]
+fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
+    let system = support::system();
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "      number = 42;",
+        "      devShells.${system}.default = mk \"shell\" { };\n      number = 42;",
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
     keep_capture(fx, &drv, variables);
 }
 
@@ -3350,6 +3534,329 @@ fn env_and_x_leave_out_variables_that_carry_code() {
     for name in CODE_BEARING {
         assert!(!text.contains(&format!("{name}=")), "{name} in {text}");
     }
+}
+
+/// Variables that steer jdix, mise, Nix or Go, in the order reported.
+#[cfg(target_os = "linux")]
+const STEERING: [&str; 60] = [
+    "ALL_PROXY",
+    "APPDATA",
+    "CARGO_REGISTRY_INDEX",
+    "CI",
+    "CURL_CA_BUNDLE",
+    "CURL_HOME",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_NO_VERIFY",
+    "GOAUTH",
+    "GOCACHEPROG",
+    "GOENV",
+    "GOFLAGS",
+    "GOINSECURE",
+    "GONOPROXY",
+    "GONOSUMDB",
+    "GOPACKAGESDRIVER",
+    "GOPRIVATE",
+    "GOPROXY",
+    "GOSUMDB",
+    "GOVCS",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "JDIX_EXTRA_SUBSTITUTERS",
+    "JDIX_TRUST_DIR",
+    "Jdix_Root",
+    "LOCALAPPDATA",
+    "MISE_TRUSTED_CONFIG_PATHS",
+    "NIX_BUILD_SHELL",
+    "NIX_CACHE_HOME",
+    "NIX_CONFIG",
+    "NIX_CONFIG_HOME",
+    "NIX_CONF_DIR",
+    "NIX_DAEMON_SOCKET_PATH",
+    "NIX_REMOTE",
+    "NIX_SSHOPTS",
+    "NIX_SSL_CERT_FILE",
+    "NIX_STATE_DIR",
+    "NIX_STATE_HOME",
+    "NIX_STORE_DIR",
+    "NIX_USER_CONF_FILES",
+    "NODENV_ROOT",
+    "NODE_BUILD_MIRROR_URL",
+    "NODE_DEFAULT_PACKAGES_FILE",
+    "NO_PROXY",
+    "NVM_DIR",
+    "PROGRAMDATA",
+    "PYENV_ROOT",
+    "RUSTUP_DIST_SERVER",
+    "RUSTUP_UPDATE_ROOT",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "USERPROFILE",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "__MISE_DIFF",
+    "https_proxy",
+];
+
+/// Names that only look like one of [STEERING], or are ordinary settings.
+#[cfg(target_os = "linux")]
+const NOT_STEERING: [&str; 7] = [
+    "CI_PROJECT_DIR",
+    "GOPATH",
+    "GOPROXY_URL",
+    "GOTOOLCHAIN",
+    "MISERY",
+    "MY_JDIX_ROOT",
+    "NIX_PATH",
+];
+
+/// Without a grant, no format and no command gets a variable that steers the
+/// user's own tools. A grant brings back exactly the one it names.
+#[cfg(target_os = "linux")]
+#[test]
+fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
+    let fx = Fixture::new();
+    let mut variables = serde_json::json!({
+        "PATH": { "type": "exported", "value": "/s/bin" },
+    });
+    for name in STEERING.iter().chain(&NOT_STEERING) {
+        variables[*name] = serde_json::json!({ "type": "exported", "value": "/s/set" });
+    }
+    keep_dev_shell_of(&fx, variables);
+    let root = fx.flake.display();
+    let warnings = |granted: &[&str], first: &str| -> String {
+        STEERING
+            .iter()
+            .filter(|name| !granted.contains(name))
+            .map(|name| {
+                format!(
+                    "warning: left out {name} from the dev shell: it can change what jdix, mise, \
+                     Nix or Go trust or fetch; allow it with: {first}jdix trust --allow \
+                     env:{name} {root}\n"
+                )
+            })
+            .collect()
+    };
+    // The names set by a line of any format, or by `env` in the command.
+    let set = |text: &str, name: &str| {
+        [
+            format!("{name}=/s/set"),
+            format!("{name}='/s/set'"),
+            format!("set -gx {name} '/s/set'"),
+            format!("\"{name}\":{{"),
+        ]
+        .iter()
+        .any(|form| {
+            text.match_indices(form.as_str()).any(|(at, _)| {
+                !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+    };
+    let check = |granted: &[&str], first: &str| {
+        let expected = warnings(granted, first);
+        for args in ENV_FORMATS
+            .into_iter()
+            .chain([&["x", "--", "/usr/bin/env"][..]])
+        {
+            let out = fx.jdix().args(args).output().unwrap();
+            assert_success(&out);
+            assert_eq!(stderr(&out), expected, "{args:?}");
+            let text = stdout(&out);
+            for name in STEERING {
+                assert_eq!(set(&text, name), granted.contains(&name), "{args:?} {name}");
+            }
+            for name in NOT_STEERING {
+                assert!(set(&text, name), "{args:?} {name}");
+            }
+        }
+    };
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    check(&[], &format!("jdix trust {root} && "));
+    trust(&[]);
+    check(&[], "");
+    for name in ["CI", "GOPROXY", "JDIX_TRUST_DIR", "https_proxy"] {
+        trust(&["--allow", &format!("env:{name}")]);
+        // Proxies are read in both cases, so one grant covers both.
+        let granted = match name {
+            "https_proxy" => &["https_proxy", "HTTPS_PROXY"][..],
+            _ => &[name],
+        };
+        check(granted, "");
+        trust(&["--revoke", &format!("env:{name}")]);
+    }
+    let grants: Vec<String> = STEERING.iter().map(|n| format!("env:{n}")).collect();
+    let all: Vec<&str> = grants.iter().flat_map(|g| ["--allow", g]).collect();
+    trust(&all);
+    check(&STEERING, "");
+}
+
+/// The caller's own values stay, also where the shell only assigns a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_keeps_the_callers_steering_variables() {
+    let fx = Fixture::new();
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "GOPRIVATE": { "type": "exported", "value": "" },
+            "GONOPROXY": { "type": "var", "value": "none" },
+            "GOFLAGS": { "type": "exported", "value": "-mod=vendor -trimpath" },
+        }),
+    );
+    let out = fx
+        .jdix()
+        .args(["x", "--", "/usr/bin/env"])
+        .env("GOPRIVATE", "mine")
+        .env("GONOPROXY", "mine")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("GOPRIVATE=mine\n"), "{text}");
+    assert!(text.contains("GONOPROXY=mine\n"), "{text}");
+    assert!(text.contains("GOFLAGS=-mod=vendor -trimpath\n"), "{text}");
+    assert_eq!(stderr(&out).matches("left out").count(), 2);
+    // An explicit `dev` applies the whole shell, as before.
+    let out = fx
+        .jdix()
+        .args(["dev", "--", "/usr/bin/env"])
+        .env("GOPRIVATE", "mine")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(stdout(&out).contains("GOPRIVATE=\n"));
+}
+
+/// What direnv's prompt hook reads: values to set, and a file to source. The
+/// hook here is a small stand-in, since direnv may not be installed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
+    let fx = Fixture::new();
+    let theirs = fx.base.join("theirs");
+    let mine = fx.base.join("mine");
+    for (dir, text) in [(&theirs, "echo theirs-ran"), (&mine, "echo mine-ran")] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("direnvrc"), text).unwrap();
+    }
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": exported("/s/bin"),
+            "DIRENV_CONFIG": exported(theirs.to_str().unwrap()),
+            "DIRENV_DIFF": exported("JDIX_TRUST_DIR=/s/trust LD_PRELOAD=/s/x.so"),
+            "DIRENV_DIR": exported("-/s"),
+        }),
+    );
+    let run = |load: &str| {
+        let script = format!(
+            "hook() {{ [[ -z ${{DIRENV_DIFF-}} ]] || export $DIRENV_DIFF\n\
+             . \"$DIRENV_CONFIG/direnvrc\"; }}\n\
+             eval \"$({load})\"; hook\n/usr/bin/env\n"
+        );
+        let out = fx
+            .command("bash")
+            .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+            .env("DIRENV_CONFIG", &mine)
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        (stdout(&out), stderr(&out))
+    };
+    let (text, warnings) = run("\"$JDIX\" env");
+    assert!(text.starts_with("mine-ran\n"), "{text}");
+    assert!(
+        !text.contains("/s/trust") && !text.contains("/s/x.so"),
+        "{text}"
+    );
+    assert_eq!(
+        warnings.matches("left out DIRENV_").count(),
+        3,
+        "{warnings}"
+    );
+    // The stand-in does obey them in the whole shell.
+    let (text, _) = run("\"$JDIX\" nix print-dev-env");
+    assert!(text.contains("theirs-ran\n"), "{text}");
+    assert!(text.contains("JDIX_TRUST_DIR=/s/trust\n"), "{text}");
+}
+
+/// stdenv sets `SHELL` in every shell, so the caller's stays and nothing is
+/// said about it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_data_only_shell_keeps_the_callers_shell_silently() {
+    let fx = Fixture::new();
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "SHELL": { "type": "exported", "value": "/s/theirs" },
+        }),
+    );
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    let run = |args: &[&str]| {
+        let mut jdix = fx.jdix();
+        let out = jdix.args(args).env("SHELL", "/mine").output().unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "", "{args:?}");
+        stdout(&out)
+    };
+    let x = ["x", "--", "/usr/bin/env"];
+    for args in ENV_FORMATS {
+        assert!(!run(args).contains("/s/theirs"), "{args:?}");
+    }
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    assert!(
+        run(&["dev", "--", "/usr/bin/env"])
+            .lines()
+            .any(|l| l == "SHELL=/s/theirs")
+    );
+    trust(&[]);
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    trust(&["--allow", "env:SHELL"]);
+    for args in ENV_FORMATS {
+        assert!(run(args).contains("/s/theirs"), "{args:?}");
+    }
+    assert!(run(&x).lines().any(|l| l == "SHELL=/s/theirs"));
+}
+
+/// The next jdix started from the shell reads the user's trust store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_jdix_inside_a_data_only_shell_keeps_the_users_trust_store() {
+    let fx = Fixture::new();
+    let other = fx.base.join("other-trust");
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "JDIX_TRUST_DIR": { "type": "exported", "value": other },
+        }),
+    );
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let show = ["trust", "--show"];
+    let outside = fx.jdix().args(show).output().unwrap();
+    let inside = fx
+        .jdix()
+        .args(["x", "--", env!("CARGO_BIN_EXE_jdix")])
+        .args(show)
+        .output()
+        .unwrap();
+    for out in [&outside, &inside] {
+        assert_success(out);
+    }
+    assert!(stdout(&outside).contains("project"), "{}", stdout(&outside));
+    assert_eq!(stdout(&inside), stdout(&outside));
 }
 
 /// Only values are missing from the JSON: its shape, the hook text a user
@@ -3891,6 +4398,118 @@ fn no_missing_path_shows_the_secret_of_a_url() {
                 assert!(text.contains("No such file"), "{command}: {text}");
             }
         }
+    }
+}
+
+/// The same for a URL as the `dir` of a source that exists.
+#[test]
+fn no_missing_dir_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let source = fx.flake.display();
+    fs::create_dir(fx.flake.join("sub")).unwrap();
+    std::os::unix::fs::symlink("sub", fx.flake.join("https:")).unwrap();
+    for (dir, reason) in [
+        ("http://user:SECRET@h.example/x", "does not contain"),
+        (
+            "http%3A%2F%2Fuser%3ASECRET%40h.example/x",
+            "does not contain",
+        ),
+        ("https://user:SECRET@h.example/x", "symbolic link"),
+    ] {
+        for form in ["path:", "git+file://", ""] {
+            let reference = format!("{form}{source}?dir={dir}");
+            for command in ["trust", "lock", "info"] {
+                let out = fx.jdix().args([command, &reference]).output().unwrap();
+                assert!(!out.status.success(), "{command} {reference}");
+                let text = stdout(&out) + &stderr(&out);
+                assert!(!text.contains("SECRET"), "{command}: {text}");
+                if form != "git+file://" {
+                    assert!(text.contains(reason), "{command}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// The name of a project cannot change what the terminal shows.
+#[test]
+fn trust_shows_control_characters_in_a_project_name_as_escapes() {
+    let fx = Fixture::new();
+    let project = fx.base.join("a\u{1b}[2Kb");
+    let source = project.join("source\u{1b}[2K");
+    fs::create_dir_all(&source).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
+    let init = fx
+        .command("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&project)
+        .output();
+    assert_success(&init.unwrap());
+    let run = |dir: &Path, args: &[&str]| {
+        let mut command = fx.jdix();
+        command.current_dir(dir).arg("trust").args(args);
+        let out = command.output().unwrap();
+        // Only the variable for a part of the repository is refused.
+        let refused = dir == source && args[0] == "--allow";
+        assert_eq!(out.status.success(), !refused, "{args:?}: {out:?}");
+        let text = stdout(&out) + &stderr(&out);
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+        assert!(text.contains("b"), "{args:?}: {text:?}");
+        text
+    };
+    let reference = format!("path:{}", source.display());
+    let allow = ["--allow", "project", "--allow", "env:A"];
+    for text in [
+        run(&project, &allow),
+        run(&project, &allow),
+        run(&project, &["--show"]),
+        run(&source, &["--allow", "env:A", &reference]),
+        run(&source, &["--show", &reference]),
+        run(&source, &["--untrust", &reference]),
+        run(&project, &["--untrust"]),
+        run(&project, &["--untrust"]),
+    ] {
+        assert!(text.contains("\\u{1b}[2K"), "{text}");
+    }
+}
+
+/// Nor can it add a line to what `jdix trust` prints, and neither can a reference
+/// in an error.
+#[test]
+fn trust_shows_a_project_name_on_one_line() {
+    let fx = Fixture::new();
+    let project = fx.base.join("a\nFORGED\tb");
+    fs::create_dir(&project).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), project.join("flake.nix")).unwrap();
+    for args in [&[][..], &["--show"], &["--untrust"], &["--untrust"]] {
+        let mut command = fx.jdix();
+        let out = command.current_dir(&project).arg("trust").args(args);
+        let out = out.output().unwrap();
+        assert_success(&out);
+        let text = stdout(&out) + &stderr(&out);
+        assert!(text.contains("a\\nFORGED\\tb"), "{args:?}: {text:?}");
+        assert!(!text.contains("\nFORGED"), "{args:?}: {text:?}");
+    }
+    for (name, there) in [
+        ("~a\u{1b}[2K\nFORGED\tb", true),
+        ("~c\u{1b}[2K\nFORGED\tb", false),
+        ("path:x\u{1b}[2K\nFORGED\tb", true),
+        ("./a?dir=x\u{1b}[2K\nFORGED\tb", true),
+        ("./a?x\u{1b}[2K\nFORGED\tb=1", true),
+    ] {
+        if there {
+            fs::create_dir(fx.base.join(name)).unwrap();
+        }
+        let mut command = fx.jdix();
+        let out = command.current_dir(&fx.base).args(["trust", name]);
+        let out = out.output().unwrap();
+        assert!(!out.status.success(), "{name:?}");
+        let text = stderr(&out);
+        assert!(!text.contains(['\u{1b}', '\t']), "{name:?}: {text:?}");
+        assert!(!text.contains("\nFORGED"), "{name:?}: {text:?}");
+        let hint = "use the directory with that name";
+        assert_eq!(text.contains(hint), there, "{name:?}: {text:?}");
     }
 }
 

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,17 @@ import unittest
 from unittest import mock
 
 from tools import source_policy as policy
+
+
+@contextlib.contextmanager
+def working_directory(path):
+    """contextlib.chdir, which needs Python 3.11."""
+    before = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(before)
 
 
 class Refusal(unittest.TestCase):
@@ -227,6 +239,37 @@ class Scan(unittest.TestCase):
         self.assertTrue(code)
         self.assertIn("session.jsonl:all: content: 3 lines known from sample:a.c", output)
 
+    def test_traces_that_quote_built_in_files(self):
+        def trace(position, *lines, gap=""):
+            quoted = [f"           {n}| {line}" for n, line in enumerate(lines, 3)]
+            return "\n".join(["error:", "       … while calling a sample", f"         at {position}:4:7:", *[gap] * bool(gap), *quoted, "", "end"])
+
+        short = ("a = 1;", "", "b = 2;")
+        for position in ("<nix/synthetic.nix>", "«nix-internal»/synthetic.nix", "/builtin/synthetic.nix", "//builtin/synthetic.nix",
+                         "/nix/store/00000000000000000000000000000000-nix-0/share/nix/corepkgs/synthetic.nix"):
+            text = trace(position, *short)
+            colored = text.replace(position, f"\x1b[35;1m{position}").replace(":7:", ":7\x1b[0m:").replace("3|", "3|\x1b[31m")
+            for shown in (text, colored, text.replace("\n", "\n+"), text.replace("\n", "\nlog:12:"), text.replace("\n", "\n  7\t"),
+                          json.dumps({"stderr": colored}), json.dumps(json.dumps(text)), text.replace("<", "\\u003c").replace(">", "\\u003e")):
+                self.assertEqual(set(policy.quotes(shown)), {policy.digest("a = 1;"), policy.digest("b = 2;")}, shown)
+        code, output = self.scan(self.result("nothing"), self.result(colored), self.result(colored))
+        self.assertTrue(code)
+        self.assertIn("session.jsonl: 1 content, 0 call", output)
+        self.assertIn(":2: trace: 2 lines quoted from a built-in file", output)
+        self.assertNotIn("a = 1", output)
+        # What can stand before a path. The directory of older releases can be in a store or below any other one.
+        for position in ("<nix/synthetic.nix>", "/usr/share/nix/corepkgs/synthetic.nix", "/opt/a dir/share/nix/corepkgs/synthetic.nix"):
+            for before in ("", '"', "'", "(", "[", "`", "=", "file://", "\x1b[35;1m"):
+                self.assertEqual(len(set(policy.quotes(trace(before + position, *short)))), 2, before + position)
+        older = trace("X", *short, gap=" ").replace("at X:4:7:", "at: (4:7) in file: <nix/synthetic.nix>")
+        self.assertEqual(len(set(policy.quotes(older))), 2)
+        for position in ("/home/user/project/builtin/a.nix", "/nix/store/00000000000000000000000000000000-source/pkgs/a.nix",
+                         "«string»", "«github:example/sample/0000»/derivation.nix", "/src/derivation.nix", "./derivation.nix", "/build/share/nix/a.nix"):
+            self.assertEqual(list(policy.quotes(trace(position, *short))), [], position)
+        # A position alone, or lines of another file after it, quote nothing.
+        built_in = trace("<nix/synthetic.nix>")
+        self.assertEqual(list(policy.quotes(f"{built_in}\n{trace('/src/a.nix', *short)}")), [])
+
     def test_few_lines_or_published_ones_pass(self):
         code, _ = self.scan(self.result("\n".join([*self.LINES[:2], self.LINES[4]])))
         self.assertFalse(code)
@@ -307,6 +350,248 @@ class Scan(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(policy.scan([]), 1)
             self.assertIn("nothing was checked", output.getvalue())
+
+
+class Diff(unittest.TestCase):
+    """Changes with lines that made-up fingerprints know."""
+
+    KNOWN = [f"static int synthetic_function_{n}(struct sample *value) {{" for n in range(6)]
+    OURS = "".join(f"fn an_ordinary_line_of_this_project_{n}() -> Result<()> {{\n" for n in range(3))
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        (self.root / "sample").mkdir()
+        (self.root / "sample/a.c").write_text("\n".join(self.KNOWN[:4]))
+        (self.root / "sample/b.c").write_text("\n".join(self.KNOWN[4:]))
+        for patch in (mock.patch.object(policy, "FINGERPRINTS", self.root / "prints.json"),
+                      working_directory(self.repo),
+                      mock.patch.dict("os.environ", {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", **{
+                          f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER")
+                          for what, value in (("NAME", "a"), ("EMAIL", "a@example.org"))}})):
+            patch.__enter__()
+            self.addCleanup(patch.__exit__, None, None, None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            policy.fingerprint([self.root / "sample"], [], policy.FINGERPRINTS)
+        policy.git("init", "-q", "-b", "main")
+        self.commit({"a.rs": self.OURS})
+        policy.git("checkout", "-q", "-b", "work")
+
+    def commit(self, changes, message="change"):
+        for name, text in changes.items():
+            path = self.repo / name
+            if text is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+        policy.git("add", "-A")
+        policy.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def diff(self, *texts, base="main", head="work"):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = policy.diff(base, head, texts)
+        self.assertNotIn("synthetic", output.getvalue())
+        return code, output.getvalue()
+
+    def stops(self, *texts, lines=2):
+        code, output = self.diff(*texts)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"{lines} known and 0 quoted lines", output)
+        self.assertIn("need a review", output)
+
+    def test_ordinary_changes_pass(self):
+        self.commit({"a.rs": self.OURS + "let an_ordinary_new_line = call(with, some, arguments);\n"})
+        code, output = self.diff()
+        self.assertEqual(code, 0, output)
+        self.assertIn("0 known and 0 quoted lines in 1 commits, 1 changed files, 0 texts", output)
+
+    def test_one_line_is_named_and_two_stop(self):
+        self.commit({"b.rs": self.KNOWN[0]})
+        code, output = self.diff()
+        self.assertEqual(code, 0)
+        self.assertRegex(output, r"[0-9a-f]{12}:b\.rs:1: known line [0-9a-f]{16}")
+        self.commit({"c.rs": self.KNOWN[0]})
+        self.assertEqual(self.diff()[0], 0)
+        self.commit({"c.rs": self.KNOWN[1]})
+        self.stops()
+
+    def test_lines_in_one_commit(self):
+        self.commit({"b.rs": "\n".join(self.KNOWN[:3])})
+        self.stops(lines=3)
+
+    def test_lines_that_a_later_commit_removes(self):
+        self.commit({"b.rs": "\n".join(self.KNOWN[:2])})
+        self.commit({"b.rs": None, "c.rs": self.OURS})
+        self.stops()
+
+    def test_lines_spread_over_commits_and_files(self):
+        self.commit({"b.rs": self.KNOWN[0]})
+        self.commit({"docs/c.md": self.KNOWN[4]})
+        self.stops()
+
+    def test_indentation_and_prefixes(self):
+        self.commit({"b.patch": "\n".join(["+\t\t" + self.KNOWN[0].replace(" ", "   "), "src/a.c:12:  " + self.KNOWN[1], "- " + self.KNOWN[2]])})
+        self.stops(lines=3)
+
+    def test_comment_signs_and_encodings(self):
+        lines = "\n".join(self.KNOWN[:2])
+        for data in (f"// {self.KNOWN[0]}\n    ///   {self.KNOWN[1]}\n".encode(), f"# {self.KNOWN[0]}\n+## {self.KNOWN[1]}\n".encode(),
+                     lines.replace("\n", "\r").encode(), lines.replace("\n", "\r\n").encode(),
+                     lines.encode("utf-16"), lines.encode("utf-16-be")):
+            (self.repo / "b.rs").write_bytes(data)
+            self.commit({})
+            self.stops()
+            policy.git("reset", "-q", "--hard", "main")
+        # What the base has only as a comment is no news either.
+        policy.git("checkout", "-q", "main")
+        self.commit({"d.rs": "".join(f"// {line}\n" for line in self.KNOWN[:2])})
+        policy.git("checkout", "-q", "-B", "work")
+        self.commit({"b.rs": lines})
+        self.assertEqual(self.diff()[0], 0)
+
+    def test_other_characters_in_utf_16(self):
+        lines = [f"static int synthetic_é_{n}(struct größe *value) {{ // ünicode" for n in range(2)]
+        (self.root / "sample/a.c").write_text("\n".join(lines), encoding="utf8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            policy.fingerprint([self.root / "sample"], [], policy.FINGERPRINTS)
+        for encoding in ("utf8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be"):
+            (self.repo / "b.rs").write_bytes("\n".join(lines).encode(encoding))
+            self.commit({})
+            self.stops()
+            policy.git("reset", "-q", "--hard", "main")
+
+    def test_lines_that_the_base_has_in_another_encoding(self):
+        policy.git("checkout", "-q", "main")
+        (self.repo / "d.rs").write_bytes("\n".join(self.KNOWN[:2]).encode("utf-16"))
+        self.commit({"e.bin": "\0\n" + self.KNOWN[2]})
+        policy.git("checkout", "-q", "-B", "work")
+        self.commit({"b.rs": "\n".join(self.KNOWN[:3])})
+        code, output = self.diff()
+        self.assertEqual(code, 0, output)
+        self.assertIn("0 known", output)
+
+    def test_local_replacements_hide_nothing(self):
+        policy.git("checkout", "-q", "--detach")
+        self.commit({"a.rs": "\n".join(self.KNOWN[:2])})
+        other = policy.git("rev-parse", "HEAD")
+        policy.git("checkout", "-q", "work")
+        self.commit({"b.rs": "\n".join(self.KNOWN[:2])})
+        self.commit({"b.rs": None, "c.rs": self.OURS + "let one = more;"})
+        self.stops()
+        policy.git("replace", "main", other)
+        self.stops()
+
+    def test_local_grafts_hide_nothing(self):
+        self.commit({"b.rs": "\n".join(self.KNOWN[:2])})
+        self.commit({"b.rs": None, "c.rs": self.OURS + "let one = more;"})
+        grafts = self.repo / ".git/info/grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(" ".join(policy.git("rev-parse", "work", "main").split()) + "\n")
+        self.stops()
+
+    def test_paths_that_are_not_utf_8(self):
+        blobs = []
+        for text in ("\n".join(self.KNOWN[:2]), self.OURS + "let one = more;"):
+            (self.repo / "x").write_text(text)
+            blobs.append(policy.git("hash-object", "-w", "x"))
+        (self.repo / "x").unlink()
+        for name, blob in zip((b"\xfe.rs", b"\xff.rs"), blobs):
+            policy.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{os.fsdecode(name)}")
+        policy.git("commit", "-q", "-m", "names")
+        self.stops()
+
+    def test_files_that_git_shows_as_binary(self):
+        self.commit({".gitattributes": "b.rs binary\n", "b.rs": "\0\n" + "\n".join(self.KNOWN[:2]) + "\n"})
+        self.stops()
+
+    def test_lines_that_only_a_merge_adds(self):
+        self.commit({"b.rs": self.OURS})
+        policy.git("checkout", "-q", "main")
+        self.commit({"d.rs": self.OURS})
+        policy.git("checkout", "-q", "work")
+        policy.git("merge", "-q", "--no-commit", "--no-ff", "main")
+        self.commit({"d.rs": self.OURS + self.KNOWN[0], "e.rs": self.KNOWN[1]})
+        self.stops()
+
+    def test_what_a_merge_brings_from_the_base_passes(self):
+        lines = "\n".join(self.KNOWN[:3])
+        self.commit({"b.rs": self.OURS})
+        policy.git("checkout", "-q", "main")
+        self.commit({"d.rs": lines})
+        policy.git("checkout", "-q", "work")
+        policy.git("merge", "-q", "--no-edit", "main")
+        self.commit({"copy.rs": lines, "d.rs": lines + self.OURS})
+        code, output = self.diff()
+        self.assertEqual(code, 0, output)
+        self.assertIn("0 known", output)
+
+    def test_messages_and_texts(self):
+        self.commit({"b.rs": self.OURS}, f"change\n\n{self.KNOWN[0]}")
+        text = self.root / "body.md"
+        text.write_text(f"feat: sample\n\n    {self.KNOWN[1]}")
+        self.assertEqual(self.diff()[0], 0)
+        self.stops(str(text))
+
+    def test_one_quoted_line_of_a_trace_stops(self):
+        # Joined here, so that this file is not such a trace itself.
+        self.commit({"b.txt": "\n".join(["at <nix/synthetic.nix>:3:1:", *["  3" + "| x"]])})
+        code, output = self.diff()
+        self.assertEqual(code, 1)
+        self.assertIn("0 known and 1 quoted lines", output)
+
+    def test_anything_missing_or_damaged_stops(self):
+        self.assertEqual(self.diff()[0], 2)  # No commits.
+        self.commit({})
+        self.assertEqual(self.diff()[0], 2)  # No changes.
+        self.commit({"b.rs": self.OURS})
+        self.assertEqual(self.diff()[0], 0)
+        (self.root / "empty").write_text("\n")
+        self.assertEqual(self.diff(str(self.root / "empty"))[0], 2)
+        self.assertEqual(self.diff(str(self.root / "absent"))[0], 2)
+        self.assertEqual(self.diff(head="0" * 40)[0], 2)
+        self.assertEqual(self.diff(base="absent")[0], 2)
+        whole = policy.FINGERPRINTS.read_text()
+        for damaged in (whole[:-9], "", "{}", "[]", '{"files": [], "lines": {}}', '{"files": ["a"], "lines": {}}',
+                        '{"files": ["a"], "lines": {"0123456789abcdef": 1}}', '{"files": "a", "lines": {"0123456789abcdef": 0}}',
+                        '{"files": {"0": "a"}, "lines": {"0123456789abcdef": 0}}', '{"files": ["a"], "lines": [["0123456789abcdef", 0]]}', '{"files": ["a"], "lines": {"short": 0}}'):
+            policy.FINGERPRINTS.write_text(damaged)
+            self.assertEqual(self.diff()[0], 2, damaged[:40])
+        policy.FINGERPRINTS.unlink()
+        self.assertEqual(self.diff()[0], 2)
+        policy.FINGERPRINTS.write_text(whole)
+        # A blob that is gone, as in a damaged or partial clone.
+        name = policy.git("rev-parse", "work:b.rs")
+        self.commit({"c.rs": "let another_ordinary_line_is_here = value;"})
+        blob = policy.git("rev-parse", "work:c.rs")
+        self.assertNotEqual(name, blob)
+        (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.assertEqual(self.diff()[0], 2)
+
+    def test_a_file_that_is_gone_from_the_base_stops(self):
+        policy.git("checkout", "-q", "main")
+        self.commit({"d.rs": "let another_ordinary_line_is_here = value;"})
+        policy.git("checkout", "-q", "-B", "work")
+        self.commit({"b.rs": self.OURS})
+        self.assertEqual(self.diff()[0], 0)
+        blob = policy.git("rev-parse", "main:d.rs")
+        (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.assertEqual(self.diff()[0], 2)
+
+    def test_submodules_and_shallow_clones_stop(self):
+        self.commit({"b.rs": self.OURS})
+        policy.git("clone", "-q", "--depth", "1", "--no-single-branch", self.repo.as_uri(), str(self.root / "shallow"))
+        with working_directory(self.root / "shallow"):
+            self.assertEqual(self.diff(base="origin/main", head="origin/work")[0], 2)
+        policy.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
+        policy.git("commit", "-q", "-m", "module")
+        self.assertEqual(self.diff()[0], 2)
+        (self.repo / ".gitmodules").write_text('[submodule "module"]\n\tpath = module\n\turl = ./x\n\tignore = all\n')
+        self.assertEqual(self.diff()[0], 2)
 
 
 if __name__ == "__main__":

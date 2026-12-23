@@ -351,7 +351,9 @@ impl Report {
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with
 /// leading `..` components, as systemd's `lib/environment.d/99-environment.conf`
-/// does) are kept as absolute links; other external targets are refused.
+/// does) are kept as absolute links, and so is a link to exactly
+/// `/proc/mounts`, as NixOS writes for `/etc/mtab`; other external targets are
+/// refused.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,
 /// signing failures and I/O errors must stop the install.

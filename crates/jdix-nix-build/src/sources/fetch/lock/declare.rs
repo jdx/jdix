@@ -335,17 +335,38 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         }
         declaration.reference = Some(relative);
     } else if let Some(url) = url {
-        let mut parsed =
-            reference::parse(url).map_err(|err| super::in_input(&[name.to_owned()], err))?;
+        let named_by = if attrs.contains_key("type") {
+            reference::NamedBy::TypedInput
+        } else {
+            reference::NamedBy::Input
+        };
+        let mut parsed = reference::parse_named(url, named_by)
+            .map_err(|err| super::in_input(&[name.to_owned()], err))?;
         declaration.unread_options = !reference::plain_git_options(url);
         reference::check_null_device(name, url, &parsed, &attrs)?;
         // Attributes beside a URL refine it, as in `{ url = …; dir = …; }`.
         for (key, value) in attrs {
+            // Neither of two pins may be dropped.
+            if key == "narHash"
+                && parsed.get(&key).is_some_and(|given| {
+                    *given != value
+                        && !given
+                            .as_str()
+                            .zip(value.as_str())
+                            .is_some_and(|(given, value)| super::same_nar_hash(given, value))
+                })
+            {
+                return Err(invalid(format!(
+                    "input '{name}': 'narHash' differs from the one in 'url'"
+                )));
+            }
             parsed.insert(key, value);
         }
+        reference::drop_empty_dir(&mut parsed);
         reference::check_attrs(name, &parsed)?;
         declaration.reference = Some(parsed);
     } else if !attrs.is_empty() {
+        reference::drop_empty_dir(&mut attrs);
         reference::check_attrs(name, &attrs)?;
         declaration.reference = Some(attrs);
     }
