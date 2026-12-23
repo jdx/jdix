@@ -16,6 +16,8 @@
 //!
 //! - [trust_dir] and [trust_dir_from_env] resolve the directory.
 //! - [TrustStore] loads, allows, revokes, untrusts and shows a project.
+//! - [TrustStore::answer] and [TrustStore::set_answer] read and record the one
+//!   answer to whether the project is trusted (see below).
 //! - [ProjectGrants] matches requests against a project's grants.
 //! - [AllowRequest] and [Revoke] parse the `trust --allow` and `--revoke`
 //!   arguments.
@@ -25,9 +27,63 @@
 //! at `%LOCALAPPDATA%\jdix\state\trust` (overridable with `JDIX_TRUST_DIR`),
 //! checks owner-SID ownership instead of Unix modes, and refuses reparse
 //! points where Unix refuses symlinks.
+//!
+//! # The shared answer
+//!
+//! Beside the grants, the store holds one answer per project, which every tool
+//! that uses this crate shares. This is its format. Read and write it through
+//! this crate only: the rules below are part of it.
+//!
+//! | Answer | File under the trust directory | Content |
+//! |---|---|---|
+//! | [Answer::Trusted] | `v1/projects/<id>.json` | two entries with the same `granted` and `via`: `{"kind":"project"}` and `{"kind":"trust","answer":"trusted"}` |
+//! | [Answer::Contents] | `v1/projects/<id>.json` | an entry `{"kind":"contents","flake","attribute","sha256"}` with `granted` and `via` for each approved digest |
+//! | [Answer::Declined], [Answer::Revoked] | `v1/refusals/<id>.json` | `{"format":1,"root","answer","granted","via"}`, where `answer` is `declined` or `revoked` |
+//!
+//! The files are JSON with a trailing newline. `granted` is an RFC 3339 time in
+//! UTC and `via` the tool and version, such as `jdix 1.4.0`.
+//!
+//! - **The exact directory.** An answer covers the project whose canonical root
+//!   is `root`. [TrustStore] looks at no parent or child directory.
+//! - **A no wins** over every yes, whichever tool holds it and whatever the
+//!   times say. Beside a refusal, nothing in the project file counts. Only an
+//!   explicit yes ends it.
+//! - **A `project` entry alone is not a yes.** Releases up to 1.3.0 write it
+//!   for a narrower permission.
+//! - **A `trust` entry needs its partner.** Those releases keep the entry but
+//!   don't know it, and can remove only the `project` entry. Without a partner
+//!   with the same `granted` and `via`, the project is [Answer::Revoked]. What
+//!   they add later has the `via` `jdix trust`, so no yes may have that.
+//! - **What isn't understood is never a yes.** A refusal file that is damaged,
+//!   too large or in an unknown format, or has an unknown field or answer, is
+//!   [Answer::Revoked]. So is a `trust` entry with an unknown field or answer,
+//!   more than one of them, or one in a file with an unknown top-level field.
+//!   A damaged project file is an error.
+//! - **Two files, one order.** Both change under `v1/lock`. A no writes the
+//!   refusal and then deletes the project file. A yes writes the project file
+//!   and then deletes the refusal. Readers look at the refusal last. A crash or
+//!   a race between the two therefore never ends in a yes.
+//! - **Grants stay separate.** [Answer::Trusted] leaves a `nix-config` grant
+//!   alone and never stands for one: caches and keys are a question of their
+//!   own. The functions that read grants, such as [TrustStore::load], don't
+//!   look at the refusal. Ask [TrustStore::answer] first.
+//! - **An entry only one tool needs** has the kind `mise:<name>` or
+//!   `jdix:<name>`. Don't store settings, environment values, tokens or cache
+//!   keys.
+//!
+//! [TrustStore::refusal] reads only the refusal file and skips the owner and
+//! mode checks, so it opens paths that another account may control. On Linux
+//! and macOS it opens each component from the trust directory down relative to
+//! its parent with `O_NOFOLLOW`, without blocking, and reads at most 64 KiB of
+//! what `fstat` says is a regular file. On Windows it refuses reparse points on
+//! the open handles, which are held so that no directory can be replaced
+//! meanwhile. It opens them by path there, not relative to the parent, and
+//! nothing keeps a file on a network drive from being slow. On every system,
+//! links in the directories above the trust directory are followed.
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
+mod answer;
 mod file;
 mod grant;
 mod spec;
@@ -35,6 +91,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub use answer::{Answer, Answered};
 pub use file::{Entry, ProjectGrants};
 pub use grant::{Grant, NixConfig, grants_digest};
 pub use spec::{AllowRequest, BareKind, Revoke};
@@ -73,6 +130,22 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether this project's own record exists but can't be read or
+    /// understood. The project is not trusted then, whatever else the caller
+    /// knows.
+    ///
+    /// False for every other error, such as a store that belongs to another
+    /// account. No yes comes from such a store either, but a caller with
+    /// records of its own may use those once [TrustStore::refusal] says, without
+    /// an error, that there is no refusal.
+    pub fn is_unreadable_record(&self) -> bool {
+        match self {
+            Self::UnknownFormat { .. } | Self::Malformed { .. } => true,
+            Self::Io { path, .. } | Self::Insecure { path, .. } => store::is_record_path(path),
+            Self::Invalid(_) | Self::PinMismatch { .. } => false,
+        }
+    }
+
     fn io(path: impl Into<PathBuf>, source: impl Into<io::Error>) -> Self {
         Self::Io {
             path: path.into(),

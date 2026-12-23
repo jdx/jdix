@@ -1,0 +1,917 @@
+//! The shared answer: the pair of entries, the refusal file and their order.
+use super::super::answer::STEP;
+use super::super::store::sys;
+use super::*;
+use Answer::{Contents, Declined, Revoked, Trusted};
+use serde_json::{Value, json};
+
+const VIA: &str = "jdix 1.4.0";
+const ATTR: &str = "devShells.x86_64-linux.default";
+
+/// Fixtures by release: `(grants, yes-allow-env, yes-revoke-project,
+/// yes-revoke-project-trust, no-trust)`.
+macro_rules! release {
+    ($version:literal) => {
+        [
+            include_str!(concat!("../../tests/fixtures/", $version, "/grants.json")),
+            include_str!(concat!(
+                "../../tests/fixtures/",
+                $version,
+                "/yes-allow-env.json"
+            )),
+            include_str!(concat!(
+                "../../tests/fixtures/",
+                $version,
+                "/yes-revoke-project.json"
+            )),
+            include_str!(concat!(
+                "../../tests/fixtures/",
+                $version,
+                "/yes-revoke-project-trust.json"
+            )),
+            include_str!(concat!("../../tests/fixtures/", $version, "/no-trust.json")),
+        ]
+    };
+}
+const RELEASES: [[&str; 5]; 4] = [
+    release!("1.0.0"),
+    release!("1.1.0"),
+    release!("1.2.0"),
+    release!("1.3.0"),
+];
+
+impl Fixture {
+    fn answer(&self) -> Option<Answer> {
+        self.store.answer(&self.root).unwrap()
+    }
+
+    fn set(&self, answer: Answer) -> bool {
+        self.store.set_answer(&self.root, answer, VIA).unwrap()
+    }
+
+    fn contents(&self, sha256: &str) -> bool {
+        self.store
+            .contents_trusted(&self.root, ".", ATTR, sha256)
+            .unwrap()
+    }
+
+    fn trust_contents(&self, sha256: &str) -> bool {
+        self.store
+            .trust_contents(&self.root, ".", ATTR, sha256, VIA)
+            .unwrap()
+    }
+
+    fn refusal_file(&self) -> PathBuf {
+        let name = self.file().file_name().unwrap().to_owned();
+        self.store.dir().join("v1/refusals").join(name)
+    }
+
+    /// Put `bytes` in the project file's place, as an older release would.
+    fn put_project(&self, bytes: &[u8]) {
+        if !self.file().exists() {
+            self.allow(Grant::Project);
+        }
+        fs::write(self.file(), bytes).unwrap();
+    }
+
+    fn put_refusal(&self, bytes: &[u8]) {
+        if !self.refusal_file().exists() {
+            self.set(Revoked);
+        }
+        fs::write(self.refusal_file(), bytes).unwrap();
+    }
+
+    /// A project file with these entries.
+    fn put_entries(&self, entries: &[Value]) {
+        let file = json!({ "format": 1, "root": ROOT, "grants": entries });
+        self.put_project(&serde_json::to_vec(&file).unwrap());
+    }
+
+    /// Both files as a crash between the two writes of a no leaves them.
+    fn crash_in_a_no(&self) {
+        self.set(Trusted);
+        self.trust_contents(A);
+        crash_next();
+        self.store.set_answer(&self.root, Revoked, VIA).unwrap_err();
+        assert!(self.file().exists() && self.refusal_file().exists());
+    }
+}
+
+/// Run `step` between the two files of the next call on this thread.
+fn at_step(step: impl FnOnce() + 'static) {
+    STEP.set(Some(Box::new(move || {
+        step();
+        Ok(())
+    })));
+}
+
+fn crash_next() {
+    STEP.set(Some(Box::new(|| Err(Error::invalid("crash")))));
+}
+
+fn project(granted: &str, via: &str) -> Value {
+    json!({ "kind": "project", "granted": granted, "via": via })
+}
+
+fn trust(granted: &str, via: &str) -> Value {
+    json!({ "kind": "trust", "answer": "trusted", "granted": granted, "via": via })
+}
+
+const T1: &str = "2026-12-23T10:00:00Z";
+const T2: &str = "2026-12-23T10:00:01Z";
+
+#[test]
+fn each_answer_replaces_the_one_before() {
+    let f = fixture();
+    // Reading creates nothing.
+    assert_eq!(f.answer(), None);
+    assert_eq!(f.store.refusal(&f.root).unwrap(), None);
+    assert!(!f.contents(A));
+    assert!(!f.store.clear_revoked(&f.root).unwrap());
+    assert!(!f.store.dir().exists());
+
+    for from in [Trusted, Declined, Revoked] {
+        for to in [Trusted, Declined, Revoked] {
+            f.set(from);
+            assert_eq!(f.set(to), from != to, "{from:?} {to:?}");
+            assert_eq!(f.answer(), Some(to));
+            assert_eq!(f.file().exists(), to == Trusted);
+            assert_eq!(f.refusal_file().exists(), to != Trusted);
+            let refusal = f.store.refusal(&f.root).unwrap();
+            assert_eq!(refusal, (to != Trusted).then_some(to));
+            let answered = f.store.answered(&f.root).unwrap().unwrap();
+            assert_eq!(answered.answer(), to);
+            assert_eq!(answered.via(), Some(VIA));
+            assert_eq!(answered.granted().unwrap().len(), 20);
+        }
+    }
+    assert!(matches!(
+        f.store.set_answer(&f.root, Contents, VIA),
+        Err(Error::Invalid(_))
+    ));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(mode(&f.refusal_file()), 0o600);
+        assert_eq!(mode(f.refusal_file().parent().unwrap()), 0o700);
+    }
+    let refusals = f.refusal_file().parent().unwrap().to_path_buf();
+    assert_eq!(fs::read_dir(refusals).unwrap().count(), 1);
+}
+
+#[test]
+fn the_files_are_as_documented() {
+    let f = fixture();
+    f.set(Trusted);
+    let raw = f.raw();
+    let entries = raw["grants"].as_array().unwrap();
+    let granted = entries[0]["granted"].as_str().unwrap();
+    assert_eq!(entries, &[project(granted, VIA), trust(granted, VIA)]);
+    assert!(f.load().entries()[1].grant().is_none());
+
+    f.trust_contents(A);
+    assert_eq!(f.raw()["grants"][2]["sha256"], A);
+    assert_eq!(f.raw()["grants"][2]["kind"], "contents");
+    assert_eq!(f.raw()["grants"][2]["flake"], ".");
+    assert_eq!(f.raw()["grants"][2]["attribute"], ATTR);
+
+    f.set(Declined);
+    let bytes = fs::read(f.refusal_file()).unwrap();
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    let raw: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        raw,
+        json!({ "format": 1, "root": ROOT, "answer": "declined",
+                "granted": raw["granted"], "via": VIA })
+    );
+}
+
+#[test]
+fn an_answer_is_for_one_exact_directory() {
+    let f = fixture();
+    let (parent, child) = (f.root.parent().unwrap(), f.root.join("sub"));
+    for answer in [Trusted, Declined] {
+        f.set(answer);
+        for other in [parent, &child] {
+            assert_eq!(f.store.answer(other).unwrap(), None);
+            assert_eq!(f.store.refusal(other).unwrap(), None);
+        }
+    }
+    assert!(f.store.answer(Path::new("relative")).is_err());
+    assert!(f.store.refusal(Path::new("relative")).is_err());
+}
+
+/// What each release wrote alone, and after an answer from this crate.
+#[test]
+fn files_written_by_released_versions() {
+    for [grants, allow_env, revoked, revoked_then_trust, after_no] in RELEASES {
+        let f = fixture();
+        let put = |text: &str| {
+            let mut file: Value = serde_json::from_str(text).unwrap();
+            file["root"] = ROOT.into();
+            f.put_project(&serde_json::to_vec(&file).unwrap());
+        };
+
+        // Old grants keep their meaning and are not the new answer.
+        put(grants);
+        assert_eq!(f.answer(), None);
+        assert!(!f.contents(A));
+        let caches = nix_config(
+            &["https://cache.example.org"],
+            &["cache.example.org-1:AAAA"],
+        );
+        let old = f.load();
+        assert!(old.project().is_some() && old.env("PYTHONPATH").is_some());
+        assert!(
+            old.go_proxy(None, &["github.com/acme-public/x@v1.0.0"])
+                .is_some()
+        );
+        assert!(old.nix_config(&caches).is_some());
+        // A yes leaves them alone, and a no takes them.
+        f.set(Trusted);
+        assert_eq!(f.answer(), Some(Trusted));
+        assert_eq!(f.load().entries().len(), old.entries().len() + 1);
+        assert!(f.load().nix_config(&caches).is_some());
+        assert!(f.load().env("PYTHONPATH").is_some());
+        f.set(Revoked);
+        assert!(f.load().entries().is_empty());
+
+        f.store.clear_revoked(&f.root).unwrap();
+        put(allow_env);
+        assert_eq!(f.answer(), Some(Trusted));
+
+        // Its `--revoke project` takes the yes back; a later `trust` of the
+        // same release doesn't bring it back, but a new yes does.
+        for text in [revoked, revoked_then_trust] {
+            put(text);
+            let answered = f.store.answered(&f.root).unwrap().unwrap();
+            assert_eq!(answered.answer(), Revoked);
+            assert_eq!((answered.via(), answered.granted()), (None, None));
+            // It is no refusal file.
+            assert_eq!(f.store.refusal(&f.root).unwrap(), None);
+            assert!(f.set(Trusted));
+            assert_eq!(f.answer(), Some(Trusted));
+        }
+
+        // Its `trust` doesn't end a no, and leaves nothing behind for the end.
+        f.set(Declined);
+        put(after_no);
+        assert_eq!(f.answer(), Some(Declined));
+        assert!(!f.contents(A));
+        assert!(f.trust_contents(A));
+        assert!(f.load().project().is_none());
+    }
+}
+
+#[test]
+fn a_yes_counts_only_with_its_partner() {
+    let f = fixture();
+    let cases: &[(&[Value], Option<Answer>)] = &[
+        (&[project(T1, VIA), trust(T1, VIA)], Some(Trusted)),
+        (&[trust(T1, VIA), project(T1, VIA)], Some(Trusted)),
+        (&[project(T1, VIA)], None),
+        (&[trust(T1, VIA)], Some(Revoked)),
+        (&[project(T2, VIA), trust(T1, VIA)], Some(Revoked)),
+        (&[project(T1, "mise 1"), trust(T1, VIA)], Some(Revoked)),
+        // What an older release writes can't complete a pair, not even one
+        // that a faulty tool recorded under its name.
+        (
+            &[project(T1, "jdix trust"), trust(T1, "jdix trust")],
+            Some(Revoked),
+        ),
+        // One of two may mean something else.
+        (
+            &[project(T1, VIA), trust(T1, VIA), trust(T2, VIA)],
+            Some(Revoked),
+        ),
+        // Values that are missing are not the same values.
+        (
+            &[
+                json!({ "kind": "project" }),
+                json!({ "kind": "trust", "answer": "trusted" }),
+            ],
+            Some(Revoked),
+        ),
+        // A partner that is narrower in a way this version doesn't know.
+        (
+            &[
+                json!({ "kind": "project", "granted": T1, "via": VIA, "only": "x" }),
+                trust(T1, VIA),
+            ],
+            Some(Revoked),
+        ),
+    ];
+    for (entries, expected) in cases {
+        f.put_entries(entries);
+        assert_eq!(f.answer(), *expected, "{entries:?}");
+        // Forgetting a revocation never makes a yes of it.
+        let cleared = f.store.clear_revoked(&f.root).unwrap();
+        // One that isn't understood stays.
+        let understood = entries.iter().all(|e| e.get("granted").is_some());
+        let clears = *expected == Some(Revoked) && understood;
+        assert_eq!(cleared, clears, "{entries:?}");
+        let left = if cleared { None } else { *expected };
+        assert_eq!(f.answer(), left, "{entries:?}");
+    }
+}
+
+#[test]
+fn what_is_not_understood_is_never_a_yes() {
+    let f = fixture();
+    for trust in [
+        json!({ "kind": "trust", "answer": "trusted", "granted": T1, "via": VIA, "until": "x" }),
+        json!({ "kind": "trust", "answer": "maybe", "granted": T1, "via": VIA }),
+        json!({ "kind": "trust", "answer": "Trusted", "granted": T1, "via": VIA }),
+        json!({ "kind": "trust", "answer": true, "granted": T1, "via": VIA }),
+        json!({ "kind": "trust", "granted": T1, "via": VIA }),
+    ] {
+        f.put_entries(&[project(T1, VIA), trust.clone()]);
+        assert_eq!(f.answer(), Some(Revoked), "{trust}");
+        // It may be a no of a later version.
+        assert!(!f.store.clear_revoked(&f.root).unwrap());
+        assert_eq!(f.answer(), Some(Revoked));
+        // An explicit yes replaces it.
+        assert!(f.set(Trusted));
+        assert_eq!(f.answer(), Some(Trusted));
+    }
+
+    // A top-level field may narrow everything below it. It isn't dropped by a
+    // yes, which would then say more than is recorded.
+    let contents = json!({ "kind": "contents", "flake": ".", "attribute": ATTR, "sha256": A,
+                           "granted": T1, "via": VIA });
+    f.put_project(
+        &serde_json::to_vec(&json!({ "format": 1, "root": ROOT, "paused": true,
+            "grants": [project(T1, VIA), trust(T1, VIA), contents] }))
+        .unwrap(),
+    );
+    assert_eq!(f.answer(), Some(Revoked));
+    assert!(!f.contents(A));
+    assert!(!f.store.clear_revoked(&f.root).unwrap());
+    let before = fs::read(f.file()).unwrap();
+    assert!(
+        f.store
+            .set_answer(&f.root, Trusted, VIA)
+            .unwrap_err()
+            .is_unreadable_record()
+    );
+    assert!(f.store.trust_contents(&f.root, ".", ATTR, A, VIA).is_err());
+    assert_eq!(fs::read(f.file()).unwrap(), before);
+    f.put_project(
+        &serde_json::to_vec(&json!({ "format": 1, "root": ROOT, "paused": true,
+            "grants": [contents] }))
+        .unwrap(),
+    );
+    assert_eq!(f.answer(), None);
+    assert!(!f.contents(A));
+
+    // A project file that isn't understood is an error, and one that the
+    // caller can tell from an unusable store.
+    for bytes in [
+        &b"{"[..],
+        b"",
+        br#"{"format":2}"#,
+        br#"{"format":1,"root":"/elsewhere","grants":[]}"#,
+    ] {
+        f.put_project(bytes);
+        assert!(f.store.answer(&f.root).unwrap_err().is_unreadable_record());
+        assert!(f.store.contents_trusted(&f.root, ".", ATTR, A).is_err());
+        assert!(f.store.set_answer(&f.root, Trusted, VIA).is_err());
+        assert_eq!(f.store.refusal(&f.root).unwrap(), None);
+    }
+    // A no can still be recorded, and then counts instead of the error.
+    assert!(f.set(Declined));
+    f.put_project(b"{");
+    assert_eq!(f.answer(), Some(Declined));
+}
+
+#[test]
+fn a_refusal_file_is_a_no_whatever_is_in_it() {
+    let good = json!({ "format": 1, "root": ROOT, "answer": "declined",
+                       "granted": T1, "via": VIA });
+    let with = |key: &str, value: Value| {
+        let mut file = good.clone();
+        file[key] = value;
+        serde_json::to_vec(&file).unwrap()
+    };
+    let mut without_via = good.clone();
+    without_via.as_object_mut().unwrap().remove("via");
+    let padded = |len: usize| {
+        let mut bytes = serde_json::to_vec(&good).unwrap();
+        bytes.resize(len, b' ');
+        bytes
+    };
+
+    let f = fixture();
+    for (bytes, expected) in [
+        (serde_json::to_vec(&good).unwrap(), Declined),
+        (padded(64 << 10), Declined),
+        (padded((64 << 10) + 1), Revoked),
+        (with("answer", "trusted".into()), Revoked),
+        (with("answer", "contents".into()), Revoked),
+        (with("answer", "later".into()), Revoked),
+        (with("answer", Value::Null), Revoked),
+        (with("until", T2.into()), Revoked),
+        (with("format", 2.into()), Revoked),
+        (with("format", "1".into()), Revoked),
+        (with("root", "/elsewhere".into()), Revoked),
+        (serde_json::to_vec(&without_via).unwrap(), Revoked),
+        (b"[]".to_vec(), Revoked),
+        (b"{".to_vec(), Revoked),
+        (Vec::new(), Revoked),
+        (b"[".repeat(60_000), Revoked),
+    ] {
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned();
+        // Beside a yes, which it overrules.
+        f.set(Trusted);
+        f.trust_contents(A);
+        let yes = fs::read(f.file()).unwrap();
+        f.put_refusal(&bytes);
+        f.put_project(&yes);
+        assert_eq!(f.answer(), Some(expected), "{text}");
+        assert_eq!(f.store.refusal(&f.root).unwrap(), Some(expected), "{text}");
+        assert!(!f.contents(A), "{text}");
+        // It may be a no of a later version, so only a yes ends it.
+        assert!(!f.store.clear_revoked(&f.root).unwrap(), "{text}");
+        assert_eq!(f.answer(), Some(expected), "{text}");
+        assert!(f.set(Trusted));
+        assert_eq!(f.answer(), Some(Trusted));
+        assert!(!f.contents(A), "{text}");
+    }
+
+    // An unclear one becomes the no that is asked for.
+    f.put_refusal(b"{");
+    assert!(f.set(Revoked));
+    assert_eq!(f.store.answered(&f.root).unwrap().unwrap().via(), Some(VIA));
+    // Too long to be read again: refused rather than written.
+    let long = "x".repeat(64 << 10);
+    assert!(f.store.set_answer(&f.root, Declined, &long).is_err());
+    assert_eq!(f.answer(), Some(Revoked));
+}
+
+/// A huge file costs its owner nothing and must not fill our memory.
+#[test]
+fn no_more_of_a_refusal_is_read_than_counts() {
+    let f = fixture();
+    f.put_refusal(&vec![b' '; 1 << 20]);
+    let name = f.file().file_name().unwrap().to_str().unwrap().to_owned();
+    let bytes = sys::read_unowned(&f.store, &name, 100).unwrap().unwrap();
+    assert_eq!(bytes.len(), 101);
+}
+
+#[test]
+fn clear_revoked_forgets_only_a_revocation() {
+    let f = fixture();
+    f.set(Declined);
+    assert!(!f.store.clear_revoked(&f.root).unwrap());
+    assert_eq!(f.answer(), Some(Declined));
+    f.set(Trusted);
+    assert!(!f.store.clear_revoked(&f.root).unwrap());
+    assert_eq!(f.answer(), Some(Trusted));
+    f.set(Revoked);
+    assert!(f.store.clear_revoked(&f.root).unwrap());
+    assert_eq!(f.answer(), None);
+    assert!(!f.store.clear_revoked(&f.root).unwrap());
+
+    // Also in a store whose projects directory is gone.
+    f.set(Revoked);
+    fs::remove_dir(f.store.dir().join("v1/projects")).unwrap();
+    assert!(f.store.clear_revoked(&f.root).unwrap());
+    assert_eq!(f.answer(), None);
+
+    // A yes taken back in the project file: other entries stay.
+    f.put_entries(&[trust(T1, VIA), json!({ "kind": "mise:x" })]);
+    assert!(f.store.clear_revoked(&f.root).unwrap());
+    assert_eq!(f.answer(), None);
+    assert_eq!(f.load().entries().len(), 1);
+}
+
+#[test]
+fn contents_are_trusted_exactly() {
+    let f = fixture();
+    assert!(f.trust_contents(A));
+    assert!(!f.trust_contents(&A.to_uppercase()));
+    assert_eq!(f.answer(), Some(Contents));
+    let answered = f.store.answered(&f.root).unwrap().unwrap();
+    assert_eq!(answered.via(), Some(VIA));
+    assert!(f.contents(A));
+    assert!(!f.contents(B));
+    let trusted = |flake, attribute| {
+        f.store
+            .contents_trusted(&f.root, flake, attribute, A)
+            .unwrap()
+    };
+    assert!(trusted("./", ATTR));
+    assert!(!trusted("sub", ATTR));
+    assert!(!trusted(".", "devShells.x86_64-linux.ci"));
+    // It is no grant, and older releases see none.
+    assert!(f.load().project().is_none());
+
+    // A new digest replaces the old one of the same attribute only.
+    let other = f.store.trust_contents(&f.root, "sub", ATTR, A, VIA);
+    assert!(other.unwrap());
+    assert!(f.trust_contents(B));
+    assert!(f.contents(B) && !f.contents(A));
+    assert!(trusted("sub", ATTR));
+
+    // A plain yes is not one to these contents, and doesn't replace them.
+    f.set(Trusted);
+    assert_eq!(f.answer(), Some(Trusted));
+    assert!(f.contents(B) && !f.contents(A));
+    f.set(Declined);
+    assert!(!f.contents(B));
+
+    // A yes to contents ends a no, and brings no plain yes back.
+    f.crash_in_a_no();
+    assert!(f.trust_contents(B));
+    assert_eq!(f.answer(), Some(Contents));
+    assert!(f.contents(B) && !f.contents(A));
+    f.put_entries(&[trust(T1, VIA)]);
+    assert!(f.trust_contents(B));
+    assert_eq!(f.answer(), Some(Contents));
+
+    for (flake, attribute, sha256) in [("..", ATTR, A), (".", "", A), (".", ATTR, "abc")] {
+        let set = f
+            .store
+            .trust_contents(&f.root, flake, attribute, sha256, VIA);
+        assert!(matches!(set, Err(Error::Invalid(_))));
+        let get = f.store.contents_trusted(&f.root, flake, attribute, sha256);
+        assert!(matches!(get, Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
+fn a_contents_entry_that_is_not_understood_counts_for_nothing() {
+    let f = fixture();
+    let good = json!({ "kind": "contents", "flake": ".", "attribute": ATTR, "sha256": A,
+                       "granted": T1, "via": VIA });
+    f.put_entries(std::slice::from_ref(&good));
+    assert!(f.contents(A));
+    for (key, value) in [
+        ("system", json!("x")),
+        ("flake", json!("./")),
+        ("sha256", json!(A.to_uppercase())),
+        ("sha256", Value::Null),
+        ("via", Value::Null),
+    ] {
+        let mut bad = good.clone();
+        bad[key] = value;
+        f.put_entries(std::slice::from_ref(&bad));
+        assert!(!f.contents(A), "{bad}");
+        assert_eq!(f.answer(), None, "{bad}");
+    }
+    // Nor does any beside a yes that was taken back.
+    f.put_entries(&[good, trust(T1, VIA)]);
+    assert!(!f.contents(A));
+    assert_eq!(f.answer(), Some(Revoked));
+}
+
+#[test]
+fn no_yes_is_recorded_as_an_older_release_would() {
+    let f = fixture();
+    let old = "jdix trust";
+    assert!(f.store.set_answer(&f.root, Trusted, old).is_err());
+    assert!(f.store.trust_contents(&f.root, ".", ATTR, A, old).is_err());
+    assert_eq!(f.answer(), None);
+}
+
+/// `allow` with this version can use the same `via` in the same second.
+#[test]
+fn a_project_grant_never_completes_a_pair() {
+    let f = fixture();
+    for _ in 0..20 {
+        f.set(Trusted);
+        assert_eq!(
+            f.store
+                .revoke(&f.root, &Revoke::parse("project").unwrap())
+                .unwrap(),
+            1
+        );
+        assert_eq!(f.answer(), Some(Revoked));
+        assert!(f.store.allow(&f.root, Grant::Project, VIA).unwrap());
+        assert_eq!(f.answer(), Some(Revoked));
+    }
+}
+
+#[test]
+fn caches_need_their_own_yes() {
+    let f = fixture();
+    let caches = nix_config(&["https://cache.example.org"], &[]);
+    let more = nix_config(&["https://other.example.org"], &[]);
+    f.set(Trusted);
+    assert!(f.load().nix_config(&caches).is_none());
+    assert!(f.load().nix_config_for_trusted(&caches).is_none());
+    f.allow(Grant::NixConfig(caches.clone()));
+    assert!(f.load().nix_config(&caches).is_some());
+    assert!(f.load().nix_config_for_trusted(&caches).is_some());
+    assert!(f.load().nix_config_for_trusted(&more).is_none());
+
+    // A yes taken back takes them along for both.
+    f.store
+        .revoke(&f.root, &Revoke::parse("project").unwrap())
+        .unwrap();
+    assert!(f.load().nix_config(&caches).is_none());
+    assert!(f.load().nix_config_for_trusted(&caches).is_none());
+
+    // Without any yes here, only a caller with its own reason may use them.
+    f.set(Revoked);
+    f.store.clear_revoked(&f.root).unwrap();
+    f.allow(Grant::NixConfig(caches.clone()));
+    assert!(f.load().nix_config(&caches).is_none());
+    assert!(f.load().nix_config_for_trusted(&caches).is_some());
+}
+
+#[test]
+fn a_crash_between_two_writes_ends_in_a_no() {
+    let f = fixture();
+    // A no: the yes is still in its file.
+    f.crash_in_a_no();
+    assert_eq!(f.answer(), Some(Revoked));
+    assert_eq!(f.store.refusal(&f.root).unwrap(), Some(Revoked));
+    assert!(!f.contents(A));
+    // Giving it again finishes it.
+    assert!(f.set(Revoked));
+    assert!(!f.file().exists());
+
+    // Forgetting the revocation doesn't bring the yes back, not even when it
+    // crashes in between as well.
+    f.crash_in_a_no();
+    crash_next();
+    f.store.clear_revoked(&f.root).unwrap_err();
+    assert_eq!(f.answer(), Some(Revoked));
+    f.crash_in_a_no();
+    assert!(f.store.clear_revoked(&f.root).unwrap());
+    assert_eq!(f.answer(), None);
+    assert!(!f.contents(A));
+
+    // A yes: the refusal is still there.
+    for no in [Declined, Revoked] {
+        f.set(no);
+        crash_next();
+        f.store.set_answer(&f.root, Trusted, VIA).unwrap_err();
+        assert!(f.file().exists());
+        assert_eq!(f.answer(), Some(no));
+        assert!(f.set(Trusted));
+        assert_eq!(f.answer(), Some(Trusted));
+    }
+}
+
+#[test]
+fn a_reader_never_sees_a_yes_between_two_writes() {
+    let f = fixture();
+    let read = |f: &Fixture, expected: &'static [Option<Answer>]| {
+        let (store, root) = (f.store.clone(), f.root.clone());
+        at_step(move || {
+            let answer = store.answer(&root).unwrap();
+            assert!(expected.contains(&answer), "{answer:?}");
+        });
+    };
+    f.set(Trusted);
+    read(&f, &[Some(Declined)]);
+    f.set(Declined);
+    read(&f, &[Some(Declined)]);
+    f.set(Trusted);
+    f.set(Revoked);
+    read(&f, &[Some(Revoked)]);
+    assert!(f.store.clear_revoked(&f.root).unwrap());
+
+    // A no that comes while a reader is between the two files.
+    let (store, root) = (f.store.clone(), f.root.clone());
+    f.set(Trusted);
+    at_step(move || assert!(store.set_answer(&root, Declined, VIA).unwrap()));
+    assert_eq!(f.answer(), Some(Declined));
+
+    // A yes that a crash left is not read as one while the refusal goes.
+    f.crash_in_a_no();
+    let (store, root) = (f.store.clone(), f.root.clone());
+    at_step(move || assert!(store.clear_revoked(&root).unwrap()));
+    assert_ne!(f.answer(), Some(Trusted));
+    STEP.take();
+}
+
+#[test]
+fn writers_take_turns() {
+    let f = fixture();
+    f.set(Revoked);
+    std::thread::scope(|s| {
+        for thread in 0..8 {
+            let f = &f;
+            s.spawn(move || {
+                for turn in 0..25 {
+                    match (thread + turn) % 4 {
+                        0 | 1 => f.set(Trusted),
+                        2 => f.set(Declined),
+                        _ => f.set(Revoked),
+                    };
+                }
+            });
+        }
+        for _ in 0..200 {
+            f.answer();
+        }
+    });
+    // Never both, and never half a yes.
+    assert_ne!(f.file().exists(), f.refusal_file().exists());
+    let expected = f.file().exists();
+    assert_eq!(f.answer() == Some(Trusted), expected);
+}
+
+#[test]
+fn errors_tell_a_bad_record_from_an_unusable_store() {
+    let dir = fixture().store.dir().to_path_buf();
+    let id = project_id(Path::new(ROOT)).unwrap();
+    let insecure = |path: PathBuf| Error::insecure(path, "x").is_unreadable_record();
+    for sub in ["projects", "refusals"] {
+        let sub = dir.join("v1").join(sub);
+        assert!(insecure(sub.join(format!("{id}.json"))));
+        assert!(!insecure(sub.join(format!(".{id}.json.tmp"))));
+        assert!(!insecure(sub));
+    }
+    assert!(!insecure(dir.join("v1/lock")));
+    assert!(!insecure(dir));
+    assert!(!Error::invalid("x").is_unreadable_record());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The error of `refusal`, which must come at once.
+    fn refusal_error(f: &Fixture) -> Error {
+        let (send, receive) = mpsc::channel();
+        let (store, root) = (f.store.clone(), f.root.clone());
+        std::thread::spawn(move || send.send(store.refusal(&root)));
+        receive
+            .recv_timeout(Duration::from_secs(20))
+            .expect("refusal() blocks")
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_refusal_counts_whoever_can_write_it() {
+        let f = fixture();
+        f.set(Declined);
+        let v1 = f.store.dir().join("v1");
+        for path in [f.store.dir(), &v1, &v1.join("refusals"), &f.refusal_file()] {
+            let private = mode(path);
+            chmod(path, private | 0o055);
+            assert_eq!(f.store.refusal(&f.root).unwrap(), Some(Declined));
+            // Every other reader refuses such a store.
+            let error = f.store.answer(&f.root).unwrap_err();
+            assert_eq!(error.is_unreadable_record(), path == f.refusal_file());
+            chmod(path, private);
+        }
+
+        // A yes in such a store is no answer, and not a no either.
+        f.set(Trusted);
+        chmod(f.store.dir(), 0o755);
+        assert_eq!(f.store.refusal(&f.root).unwrap(), None);
+        let error = f.store.answer(&f.root).unwrap_err();
+        assert!(!error.is_unreadable_record());
+        chmod(f.store.dir(), 0o700);
+        chmod(&f.file(), 0o644);
+        let error = f.store.answer(&f.root).unwrap_err();
+        assert!(error.is_unreadable_record());
+    }
+
+    /// Only root can give a file away, so this checks nothing for others.
+    #[test]
+    fn a_refusal_counts_in_another_accounts_store() {
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        let f = fixture();
+        f.set(Revoked);
+        for path in [&f.refusal_file(), f.store.dir()] {
+            std::os::unix::fs::chown(path, Some(1), Some(1)).unwrap();
+            assert_eq!(f.store.refusal(&f.root).unwrap(), Some(Revoked));
+            assert!(insecure(f.store.answer(&f.root)).contains("owned by uid 1"));
+        }
+        assert!(f.store.set_answer(&f.root, Trusted, VIA).is_err());
+    }
+
+    #[test]
+    fn a_refusal_is_never_read_through_a_link() {
+        for depth in 0..4 {
+            let f = fixture();
+            f.set(Declined);
+            let v1 = f.store.dir().join("v1");
+            let path = [
+                f.store.dir().to_path_buf(),
+                v1.clone(),
+                v1.join("refusals"),
+                f.refusal_file(),
+            ][depth]
+                .clone();
+            let moved = f._tmp.path().join("moved");
+            fs::rename(&path, &moved).unwrap();
+            symlink(&moved, &path).unwrap();
+            assert_eq!(insecure(f.store.refusal(&f.root)), "is a symlink");
+            assert_eq!(insecure(f.store.answer(&f.root)), "is a symlink");
+            // A dangling one is no missing file.
+            fs::remove_file(&path).unwrap();
+            symlink(f._tmp.path().join("nowhere"), &path).unwrap();
+            assert_eq!(insecure(f.store.refusal(&f.root)), "is a symlink");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_read_only_from_a_regular_file() {
+        let f = fixture();
+        f.set(Declined);
+        let path = f.refusal_file();
+        fs::remove_file(&path).unwrap();
+
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        // With a writer, a reader that got past the check would wait for it.
+        let _writer = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert_eq!(
+            refusal_error(&f).to_string(),
+            format!(
+                "refusing trust store at {}: not a regular file",
+                path.display()
+            )
+        );
+        assert!(insecure(f.store.answer(&f.root)).contains("not a regular file"));
+        drop(_writer);
+        refusal_error(&f);
+        fs::remove_file(&path).unwrap();
+
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(refusal_error(&f), Error::Insecure { .. }));
+        // A no can't be recorded over it, and says so.
+        assert!(f.store.set_answer(&f.root, Declined, VIA).is_err());
+        assert!(f.store.set_answer(&f.root, Trusted, VIA).is_err());
+        assert!(f.store.answer(&f.root).is_err());
+        fs::remove_dir(&path).unwrap();
+
+        // Something else than a directory on the way.
+        let refusals = path.parent().unwrap();
+        fs::remove_dir(refusals).unwrap();
+        fs::write(refusals, "secret").unwrap();
+        let text = refusal_error(&f).to_string();
+        assert!(text.contains("not a directory"), "{text}");
+        assert!(!text.contains("secret"));
+    }
+
+    /// A trust directory chosen so that a component is a device.
+    #[test]
+    fn a_device_is_not_a_trust_directory() {
+        let store = TrustStore::new("/dev/null").unwrap();
+        assert_eq!(insecure(store.refusal(Path::new(ROOT))), "not a directory");
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_looked_at_is_an_error() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let f = fixture();
+        f.set(Declined);
+        let refusals = f.refusal_file().parent().unwrap().to_path_buf();
+        chmod(&refusals, 0);
+        assert!(f.store.refusal(&f.root).is_err());
+        assert!(f.store.answer(&f.root).is_err());
+        chmod(&refusals, 0o700);
+        chmod(&f.refusal_file(), 0);
+        assert!(f.store.refusal(&f.root).is_err());
+        assert!(f.store.answer(&f.root).is_err());
+        // The owner can still change the answer.
+        assert!(f.set(Trusted));
+        assert_eq!(f.answer(), Some(Trusted));
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_refusal_is_never_read_through_a_junction() {
+    for depth in 0..3 {
+        let f = fixture();
+        f.set(Declined);
+        let v1 = f.store.dir().join("v1");
+        let path = [f.store.dir().to_path_buf(), v1.clone(), v1.join("refusals")][depth].clone();
+        let moved = f._tmp.path().join("moved");
+        fs::rename(&path, &moved).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&path, &moved])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        for error in [
+            f.store.refusal(&f.root).unwrap_err(),
+            f.store.answer(&f.root).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("is a reparse point"), "{error}");
+        }
+    }
+}
