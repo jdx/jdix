@@ -2627,7 +2627,12 @@ fn check_link(
     if named.as_deref() == Some(declared) {
         return Ok(());
     }
-    let named = named.map_or("no commit".to_owned(), |rev| printable_text(&rev));
+    // Any other text in the link can be a secret.
+    let named = match named {
+        Some(rev) if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => rev,
+        Some(_) => "no valid commit".to_owned(),
+        None => "no commit".to_owned(),
+    };
     Err(BuildError::Invalid(format!(
         "input '{label}': the flake declares the commit {declared}, but the server's immutable \
          link names {named}"

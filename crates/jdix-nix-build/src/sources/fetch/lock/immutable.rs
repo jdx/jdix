@@ -5,9 +5,10 @@
 //! attributes.
 
 use super::super::notice::printable_text;
-use super::reference::{Attrs, Parameter, decode, parameters, redact_url};
+use super::reference::{Attrs, Parameter, decode, parameters};
 use super::{link, optional, same_nar_hash};
 use crate::BuildError;
+use jdix_core::redact;
 use jdix_nix_eval::locked_inputs::{canonical_download_url, reconcile};
 use jdix_store::source::canonical_nar_hash;
 use serde_json::{Value, json};
@@ -50,11 +51,23 @@ pub(super) fn apply(
             return Ok(None);
         }
     }
+    let named = shown(link).map_or(String::new(), |link| {
+        format!(" '{}'", printable_text(&link))
+    });
     Ok(Some(format!(
         "input '{label}': the lock has the declared URL, because jdix cannot evaluate this \
-         input with the immutable link '{}' that the server sent",
-        printable_text(&redact_url(link))
+         input with the immutable link{named} that the server sent"
     )))
+}
+
+// A link for a message, without its query and fragment. `None` if it can have user
+// info, which can end anywhere in a malformed link.
+fn shown(link: &str) -> Option<String> {
+    if ["@", "%40", "%2540"].iter().any(|at| link.contains(at)) {
+        return None;
+    }
+    let base = link.split(['?', '#']).next().unwrap_or(link);
+    Some(redact::url(base))
 }
 
 // The attributes that a link sets. `None` if one of them is malformed. The

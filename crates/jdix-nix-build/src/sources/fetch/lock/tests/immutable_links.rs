@@ -230,6 +230,76 @@ fn a_link_is_recorded_in_the_encoding_of_nix() {
 }
 
 #[test]
+fn no_text_for_the_library_has_a_secret_of_a_link() {
+    let host = "forge.example.org";
+    for link in [
+        format!("https://{host}/a.tar.gz?token=SECRET"),
+        format!("https://{host}/a.tar.gz?rev={REV_A}&token=SECRET"),
+        format!("https://{host}/a.tar.gz?dir=SECRET"),
+        format!("https://{host}/a.tar.gz?SECRET"),
+        format!("https://{host}/a.tar.gz#SECRET"),
+        format!("https://{host}/a.tar.gz?narHash=SECRET"),
+        format!("https://{host}/a.tar.gz%3Ftoken=SECRET%zz"),
+        format!("https://user:SECRET@{host}/a.tar.gz"),
+        format!("https://user:12/SECRET@{host}/a.tar.gz"),
+        format!("https://user%3ASECRET%40{host}/a.tar.gz"),
+        format!("https://{host}/u%2540SECRET/a%zz.tar.gz"),
+        format!("https://{host}:8443/user@SECRET/a.tar.gz"),
+        format!("https://{host}:8443/user%40SECRET/a.tar.gz"),
+        format!("https://{host}:8443/x?u=user@SECRET"),
+        "/a.tar.gz?token=SECRET".into(),
+        "//user:SECRET@h/a.tar.gz".into(),
+    ] {
+        let mut server = Linked::default();
+        server.serve(FORGE, b"x", &[&immutable(&link)]);
+        let outcome = FlakeLocker::new(&flake(FORGE), None)
+            .resolve(|request| {
+                let body = server.send(request);
+                let shown = format!("{request:?}");
+                assert!(!shown.contains("SECRET"), "{shown}");
+                body
+            })
+            .unwrap();
+        assert_eq!(outcome.warnings().len(), 1, "{link}");
+        let shown = format!("{outcome:?} {:?}", outcome.message(Path::new("flake.lock")));
+        assert!(!shown.contains("SECRET"), "{shown}");
+        // With a declared commit, the link is an error.
+        let pinned = flake(&format!("{FORGE}?rev={REV_B}"));
+        let err = FlakeLocker::new(&pinned, None)
+            .resolve(|request| server.send(request))
+            .unwrap_err();
+        assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+    }
+    let (_, warnings) = lock(FORGE, &[&immutable(&format!("{FIXED}?token=x"))]);
+    assert!(
+        warnings[0].contains(&format!("link '{FIXED}' that")),
+        "{warnings:?}"
+    );
+    // The commit that a link claims can be any text.
+    let mut server = Linked::default();
+    server.serve(FORGE, b"x", &[&immutable(&format!("{FIXED}?rev=SECRET"))]);
+    let err = FlakeLocker::new(&flake(&format!("{FORGE}?rev={REV_B}")), None)
+        .resolve(|request| server.send(request))
+        .unwrap_err();
+    assert!(err.to_string().ends_with("names no valid commit"), "{err}");
+}
+
+#[test]
+fn a_request_shows_no_credential() {
+    let request = Request {
+        url: "https://user:SECRET@h.example/a?token=SECRET",
+        headers: &[("Authorization", "SECRET")],
+        body: Some(b"SECRET"),
+        final_url: None,
+        link: None,
+        hosts: None,
+    };
+    let shown = format!("{request:?}");
+    assert!(shown.contains("h.example/a") && shown.contains("Authorization"));
+    assert!(!shown.contains("SECRET"), "{shown}");
+}
+
+#[test]
 fn a_link_with_a_user_reaches_neither_the_lock_nor_a_message() {
     for user in ["user:SECRET@", "SECRET@", "user:SECRET/x@"] {
         for path in ["a.tar.gz", "a%7Eb%2c.tar.gz"] {
