@@ -204,6 +204,71 @@ fn a_secret_of_a_proxy_is_not_shown() {
     }
 }
 
+/// Odd values, with a secret in any place but that of the host.
+#[test]
+fn no_value_of_a_proxy_panics_or_shows_a_secret() {
+    const SCHEMES: [&str; 14] = [
+        "",
+        "https://",
+        "HTTPS://",
+        "http://",
+        "https?long://",
+        "https#://",
+        "ftp://",
+        "file://",
+        "https:",
+        "://",
+        "é://",
+        " https://",
+        "s3cret://",
+        "***://",
+    ];
+    const HOSTS: [&str; 5] = [
+        "proxy.golang.org",
+        "PROXY.GOLANG.ORG",
+        "corp.example",
+        "[::1]",
+        "é",
+    ];
+    const NOISE: [&str; 14] = [
+        "", ",", "|", " ", "/", "?", "#", ":", "\\", "%2", "é", "12", "://", "@",
+    ];
+    const ENDS: [&str; 6] = ["/", "?", "#", ":", "\\", ":8080/"];
+    let mut state = 7_u64;
+    let mut pick = |from: &[&'static str]| {
+        // xorshift64
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        from[(state % from.len() as u64) as usize]
+    };
+    for _ in 0..200_000 {
+        let mut proxy = pick(&SCHEMES).to_owned();
+        if pick(&["user", ""]) == "user" {
+            for from in [&NOISE[..], &["s3cret"], &NOISE, &NOISE, &["@"]] {
+                proxy += pick(from);
+            }
+        }
+        proxy += pick(&HOSTS);
+        if pick(&["path", ""]) == "path" {
+            // After an `@`, it would be the host.
+            for from in [&ENDS[..], &NOISE[..13], &["s3cret"], &NOISE[..13]] {
+                proxy += pick(from);
+            }
+        }
+        let settings = GoSettings::new(&proxy, "", "");
+        assert_eq!(settings.check_proxy(0), Ok(()));
+        let texts = format!("{settings:?} {:?}", settings.check([LIB]));
+        assert!(!texts.contains("s3cret"), "{proxy}: {texts}");
+    }
+    let settings = GoSettings::new("https?longscheme://corp.example", "", "");
+    let shown = settings.check([LIB]).unwrap_err().to_string();
+    assert!(
+        shown.starts_with("GOPROXY names another proxy first"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn a_refusal_says_what_to_do() {
     assert_eq!(

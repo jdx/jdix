@@ -72,6 +72,7 @@ type Request<'a> = (Option<&'a [u8]>, BTreeSet<Module>, BTreeSet<Module>);
 
 /// Modules that a yes covers though the user keeps them private. A build that
 /// needs one is refused, so these seem to be unused lines of a `go.sum`.
+#[derive(Default)]
 struct Private {
     /// The variable that says so.
     setting: &'static str,
@@ -424,6 +425,11 @@ fn pairs<'a>(modules: impl IntoIterator<Item = &'a Module>) -> Vec<(&'a str, &'a
 /// has no grant, from the public proxy. Nobody is asked then. A private one
 /// that is only listed is no reason to stop, and has to be named to who decides.
 fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<Private> {
+    let ungranted = needs.ungranted();
+    if ungranted.is_empty() {
+        // A yes allows no new name, so no setting can matter.
+        return Ok(Private::default());
+    }
     let settings = settings()?;
     let refused = |refusal: GoRefusal, more: &str| {
         Error::msg(visible(&format!(
@@ -433,7 +439,6 @@ fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<Private> 
             refusal.advice()
         )))
     };
-    let ungranted = needs.ungranted();
     let private = settings
         .private_modules(pairs(ungranted.iter().copied()))
         .map_err(|refusal| refused(refusal, ""))?;
@@ -448,11 +453,7 @@ fn respect(settings: Settings, needs: &Needs, earlier: bool) -> Result<Private> 
         modules: listed.into_iter().map(owned_module).collect(),
     };
     // As many as the question after this counts, for a yes covers them all.
-    let count = match ungranted.is_empty() {
-        true => 0,
-        false => needs.all().len(),
-    };
-    settings.check_proxy(count).map_err(|refusal| {
+    settings.check_proxy(needs.all().len()).map_err(|refusal| {
         let more = match private.modules.is_empty() {
             true => String::new(),
             false => format!("\nThese include:\n{}", private.names()),
@@ -1031,6 +1032,36 @@ mod tests {
             "{error}"
         );
         assert!(error.starts_with("GOPROXY names 'off' first"), "{error}");
+
+        // All names of this one are allowed by the pin of the other, so the
+        // settings do not matter. It still needs a yes of its own.
+        let part = go_sum(&["corp.example/x"]);
+        let of_two = |second: &[u8], settings: Settings| {
+            // The build needs none of the second for more than an entry.
+            let requests = [
+                (Some(&*text), listed(&text).unwrap(), listed(&text).unwrap()),
+                (Some(second), listed(second).unwrap(), BTreeSet::new()),
+            ];
+            let needs = Needs::new(requests.into_iter(), &[]);
+            let project = (&*root, &Named::path(&root));
+            let allowed = project_allowed(&store, &cache, project, needs, settings, None, false);
+            allowed.unwrap_err().to_string()
+        };
+        for settings in [&unreadable as Settings, &off] {
+            let error = of_two(&part, settings);
+            assert!(
+                error.contains("jdix trust --allow go-proxy=sha256:"),
+                "{error}"
+            );
+        }
+        // A new private name that is only listed is no such case.
+        let more = go_sum(&["corp.example/x", "corp.example/new"]);
+        assert_eq!(of_two(&more, &unreadable), "unreadable");
+        let error = of_two(&more, &private);
+        assert!(
+            error.contains("keeps private:\n    corp.example/new@v1.0.0\n"),
+            "{error}"
+        );
 
         store
             .revoke(&root, &jdix_trust::Revoke::AllGoProxy)

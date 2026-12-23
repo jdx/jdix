@@ -171,10 +171,10 @@ impl GoSettings {
             return Some("a local directory".into());
         }
         // A password with an unescaped comma ends only in a later entry.
-        let next = rest.split("://").next().unwrap_or(rest);
+        let may_be_cut = rest.contains('@');
         // Go takes no other word than those two.
         let is_address = first.contains(['.', ':', '/']);
-        let shown = match next.contains('@') || !is_address {
+        let shown = match may_be_cut || !is_address {
             true => None,
             false => shown_host(scheme, place),
         };
@@ -189,14 +189,15 @@ fn shown_host(scheme: &str, place: &str) -> Option<String> {
     if !["http", "https"].contains(&scheme.as_str()) {
         return None;
     }
+    // This may be a password with an unescaped `/`.
+    let tail = place.find(['/', '?', '#']).map_or("", |end| &place[end..]);
+    if tail.contains('@') {
+        return None;
+    }
     let shown = redact::url(&format!("{scheme}://{place}"));
     let rest = shown.strip_prefix(&scheme)?.strip_prefix("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
-    if place.contains('@') && !authority.contains('@') {
-        // This may be a password with an unescaped `/`.
-        return None;
-    }
     let address = authority.rsplit('@').next().unwrap_or(authority);
     let (host, port) = match address.rsplit_once(':') {
         Some((host, port)) if !port.ends_with(']') => (host, Some(port)),
