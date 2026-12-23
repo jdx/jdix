@@ -11,8 +11,9 @@ use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::progress::Task;
 use jdix_http::Retry;
 use jdix_nix_build::{
-    AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
-    LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+    AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, Installable,
+    LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, Request,
+    ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
 };
 use jdix_relocate::Report;
 use jdix_store::Client;
@@ -37,7 +38,7 @@ const ID_LEN: usize = 2;
 pub struct Session {
     pub settings: Settings,
     pub report: Box<dyn Reporter>,
-    trust: Box<dyn TrustPolicy>,
+    pub(crate) trust: Box<dyn TrustPolicy>,
     pub http: Http,
     pub client: RefCell<Client>,
     pub substituters: RefCell<Vec<String>>,
@@ -57,6 +58,10 @@ pub struct Session {
     /// In-memory `--override-input <name> <ref>` overrides applied during
     /// `Session::open` without modifying `flake.lock` on disk.
     pub overrides: Vec<(String, String)>,
+    /// Resource limits for evaluating every flake this session opens. The
+    /// default is [ClosureProfile::Standard]. A NixOS system needs
+    /// [ClosureProfile::Nixpkgs], which can use over 2 GiB of memory.
+    pub profile: ClosureProfile,
     // Flake URL and input of each skipped input already reported.
     skipped: RefCell<BTreeSet<(String, String)>>,
 }
@@ -115,6 +120,7 @@ impl Session {
             no_build: false,
             max_jobs: None,
             overrides: Vec::new(),
+            profile: ClosureProfile::default(),
             skipped: RefCell::default(),
             settings,
             report,
@@ -164,44 +170,72 @@ impl Session {
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     /// Fails if one of them cannot be had.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.fetch_inputs(self.snapshot(flake)?)
+        let mut flake = self.read(&*self.report, flake)?;
+        self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
+        let inputs = self.inputs(&*self.report, &mut flake)?;
+        Ok((flake, inputs))
     }
 
     /// Like [Self::open], but only record an input that cannot be had.
     /// Evaluation fails once it needs that input. A downloaded flake whose lock
     /// has a local path is still an error, whether or not that path exists.
     pub fn open_available(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.fetch_available_inputs(self.snapshot(flake)?)
-    }
-
-    fn snapshot(&self, flake: &FlakeRef) -> Result<Flake> {
-        let mut send = self.sender();
-        source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
-            send(request)
-        })
-    }
-
-    fn fetch_inputs(&self, flake: Flake) -> Result<(Flake, FetchedSources)> {
-        let flake = self.prepare(flake)?;
-        flake
-            .snapshot
-            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
-                self.substitute(key)
-            })?;
-        let mut send = self.sender();
-        let inputs = flake
-            .snapshot
-            .fetch_with(&self.cache, |request| send(request))?;
+        let mut flake = self.read(&*self.report, flake)?;
+        self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
+        let inputs = self.available_inputs(&*self.report, &mut flake)?;
         Ok((flake, inputs))
     }
 
-    fn fetch_available_inputs(&self, flake: Flake) -> Result<(Flake, FetchedSources)> {
-        let flake = self.prepare(flake)?;
+    /// The part of [Self::open] before the trust decision: the flake's own
+    /// source. Changes nothing in this session.
+    pub(crate) fn read(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
+        let flake = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
+        self.admit(flake)
+    }
+
+    /// Refuse a downloaded flake that names local inputs, before anything
+    /// opens them. Every flake comes through here.
+    fn admit(&self, mut flake: Flake) -> Result<Flake> {
+        // With overrides, the locker makes this check for the inputs that they
+        // do not replace.
+        if flake.is_remote() && self.overrides.is_empty() {
+            flake.snapshot.refuse_local_inputs()?;
+        }
+        flake.snapshot = flake.snapshot.with_closure_profile(self.profile);
+        Ok(flake)
+    }
+
+    /// The part of [Self::open] after the trust decision: apply the
+    /// overrides and fetch the locked inputs.
+    fn inputs(
+        &self,
+        report: &dyn Reporter,
+        flake: &mut Flake,
+    ) -> std::result::Result<FetchedSources, InputError> {
+        self.override_inputs(report, flake)?;
+        flake
+            .snapshot
+            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
+                self.substitute_reporting(report, key)
+            })?;
+        let mut send = self.sender();
+        Ok(flake
+            .snapshot
+            .fetch_with(&self.cache, |request| send(request))?)
+    }
+
+    /// [Self::inputs] for [Self::open_available].
+    pub(crate) fn available_inputs(
+        &self,
+        report: &dyn Reporter,
+        flake: &mut Flake,
+    ) -> std::result::Result<FetchedSources, InputError> {
+        self.override_inputs(report, flake)?;
         let missing =
             flake
                 .snapshot
                 .substitute_available(&self.cache, &self.client.borrow(), |key| {
-                    self.substitute(key)
+                    self.substitute_reporting(report, key)
                 })?;
         let mut send = self.sender();
         let mut inputs = flake
@@ -214,27 +248,22 @@ impl Session {
             if warned.contains_key(input.as_str()) {
                 continue;
             }
-            self.report
-                .debug(&format!("flake input '{input}' is unavailable: {reason}"));
+            report.debug(&format!("flake input '{input}' is unavailable: {reason}"));
         }
-        Ok((flake, inputs))
+        Ok(inputs)
     }
 
-    // Apply the flake's settings and the input overrides. Call this before any
-    // fetch of its inputs: it refuses local paths that a downloaded flake names.
-    fn prepare(&self, mut flake: Flake) -> Result<Flake> {
+    fn override_inputs(
+        &self,
+        report: &dyn Reporter,
+        flake: &mut Flake,
+    ) -> std::result::Result<(), InputError> {
         let mut send = self.sender();
-        // With overrides, the locker makes this check for the inputs that they
-        // do not replace.
-        if flake.is_remote() && self.overrides.is_empty() {
-            flake.snapshot.refuse_local_inputs()?;
-        }
-        self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
         if !self.overrides.is_empty() {
-            let locker = override_locker(&flake, &self.overrides)?;
+            let locker = override_locker(flake, &self.overrides)?;
             let outcome = locker.resolve(|request| send(request))?;
             for warning in outcome.warnings() {
-                self.report.warn(warning);
+                report.warn(warning);
             }
             let overridden_inputs: Vec<String> = self
                 .overrides
@@ -245,11 +274,11 @@ impl Session {
                 .snapshot
                 .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
         }
-        Ok(flake)
+        Ok(())
     }
 
     /// Use the trusted cache settings of a flake for this command.
-    fn apply(&self, applied: nix_config::Applied) -> Result<()> {
+    pub(crate) fn apply(&self, applied: nix_config::Applied) -> Result<()> {
         let mut substituters = applied
             .substituters
             .clone()
@@ -286,12 +315,16 @@ impl Session {
     /// error. Offline, a network substituter has nothing, so only local
     /// caches can hit. Callers verify what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
+        self.substitute_reporting(&*self.report, key)
+    }
+
+    fn substitute_reporting(&self, report: &dyn Reporter, key: &str) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
         let result = substitute_from(&self.substituters.borrow(), &self.http, key, |msg| {
             debug.push(msg)
         });
         for msg in debug {
-            self.report.debug(&msg);
+            report.debug(&msg);
         }
         result
     }
@@ -325,16 +358,15 @@ impl Session {
         installable: Installable<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<ResolvedInstallable> {
-        let resolved = flake
-            .snapshot
-            .resolve_installable_with_env(
-                inputs,
-                &self.system(),
-                installable,
-                fetches,
-                self.environment.as_ref(),
-            )
-            .map_err(|err| self.flake_error(flake, err))?;
+        let resolved = evaluate(
+            flake,
+            inputs,
+            &self.system(),
+            installable,
+            fetches,
+            self.environment.as_ref(),
+        )
+        .map_err(|err| self.flake_error(flake, err))?;
         self.warn_skipped(flake, inputs);
         Ok(resolved)
     }
@@ -350,6 +382,61 @@ impl Session {
             }
         }
     }
+}
+
+/// Why the locked inputs of a flake did not open.
+pub(crate) struct InputError {
+    pub error: Error,
+    /// Nothing was refused: a source could not be had, and may be later.
+    pub unavailable: bool,
+}
+
+impl From<Error> for InputError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            unavailable: false,
+        }
+    }
+}
+
+impl From<jdix_nix_build::BuildError> for InputError {
+    fn from(err: jdix_nix_build::BuildError) -> Self {
+        use jdix_nix_build::BuildError;
+        // Bytes that do not verify are reported as invalid data.
+        let unavailable = match &err {
+            BuildError::Fetch { source, .. }
+            | BuildError::Io(source)
+            | BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => {
+                source.kind() != io::ErrorKind::InvalidData
+            }
+            _ => false,
+        };
+        Self {
+            error: err.into(),
+            unavailable,
+        }
+    }
+}
+
+impl From<InputError> for Error {
+    fn from(err: InputError) -> Self {
+        err.error
+    }
+}
+
+/// Evaluate an installable of an open flake. Any thread can.
+pub(crate) fn evaluate(
+    flake: &Flake,
+    inputs: &FetchedSources,
+    system: &str,
+    installable: Installable<'_>,
+    fetcher: &dyn LockedFetcher,
+    environment: Option<&BTreeMap<String, String>>,
+) -> std::result::Result<ResolvedInstallable, BuildError> {
+    flake
+        .snapshot
+        .resolve_installable_with_env(inputs, system, installable, fetcher, environment)
 }
 
 fn is_missing(err: &io::Error) -> bool {
@@ -2114,11 +2201,13 @@ mod tests {
                     locked: serde_json::json!({}),
                 }),
             };
+            let mut flake = session.admit(flake)?;
             if available {
-                session.fetch_available_inputs(flake).map(|_| ())
+                session.available_inputs(&crate::Quiet, &mut flake)?;
             } else {
-                session.fetch_inputs(flake).map(|_| ())
+                session.inputs(&crate::Quiet, &mut flake)?;
             }
+            Ok::<(), Error>(())
         };
         let refuses = |(inputs, refused): (&[&str], &str)| {
             for available in [false, true] {
