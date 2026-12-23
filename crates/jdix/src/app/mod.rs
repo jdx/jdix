@@ -172,14 +172,17 @@ impl Context {
     }
 
     /// Like [Self::session], for a command that opens the same flake for each
-    /// of its outputs: it warns once, and asks once whether to trust it.
+    /// of its outputs: it reads the flake once, warns once, and asks once
+    /// whether to trust it.
     pub fn session_once(&self) -> Result<realise::Session> {
         let (settings, report, trust) = self.parts()?;
-        self.evaluating(self.open(
+        let mut session = self.open(
             settings,
             Box::new(once::Report::new(report)),
             Box::new(once::Trust::new(trust)),
-        )?)
+        )?;
+        session.keep_sources();
+        self.evaluating(session)
     }
 
     fn evaluating(&self, mut session: realise::Session) -> Result<realise::Session> {

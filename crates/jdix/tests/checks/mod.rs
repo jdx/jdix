@@ -235,6 +235,28 @@ fn a_check_with_a_name_that_no_fragment_can_express_fails() {
     );
 }
 
+/// The flake chooses the names, and must not add lines to the report with them.
+#[test]
+fn a_name_with_control_characters_stays_on_its_line() {
+    let fx = Fixture::cached();
+    let name = r#""a\npassed b\r""#;
+    add(&fx, &format!("checks.${{system}}.{name} = 5;"));
+    let out = run(&fx, &["check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "failed a\\npassed b\\r\n");
+    let text = stderr(&out);
+    assert!(text.contains(r"error: check 'a\npassed b\r': "), "{text}");
+    assert!(
+        text.ends_with("1 of 1 check failed: a\\npassed b\\r\n"),
+        "{text}"
+    );
+    let out = run(&fx, &["check", "--json"]);
+    assert_eq!(json(&out)["checks"][0]["name"], "a\npassed b\r");
+    let out = run(&fx, &["check", "x"]);
+    let text = stderr(&out);
+    assert!(text.contains(r"it has a\npassed b\r"), "{text}");
+}
+
 /// Packages as nixpkgs marks them. Only `legacyPackages` has `never`.
 const PACKAGES: &str = r#"
         inherit hello;

@@ -5,11 +5,14 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Immutable bytes from a local source tree or generated output. The
 /// SHA-256 identity describes these bytes and is not an external trust pin.
+/// Clones share the bytes.
+#[derive(Clone)]
 pub struct SourceSnapshot {
-    nar: Vec<u8>,
+    nar: Arc<Vec<u8>>,
     digest: [u8; 32],
     hash: String,
     references: Option<BTreeSet<String>>,
@@ -49,7 +52,7 @@ impl SourceSnapshot {
         let hash = archive.nar_hash();
         let nar = archive.into_nar()?;
         Ok(Self {
-            nar,
+            nar: Arc::new(nar),
             digest,
             hash,
             references: None,
@@ -61,7 +64,7 @@ impl SourceSnapshot {
         let digest = Sha256::digest(&nar).into();
         let hash = format!("sha256-{}", BASE64_STANDARD.encode(digest));
         Self {
-            nar,
+            nar: Arc::new(nar),
             digest,
             hash,
             references: None,

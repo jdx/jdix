@@ -70,6 +70,8 @@ pub struct Session {
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
+    // The source of each flake read so far, with [Session::keep_sources].
+    kept: Option<RefCell<Vec<(FlakeRef, Flake)>>>,
 }
 
 /// An installable of an open flake, evaluated or reused from an earlier
@@ -224,10 +226,19 @@ impl Session {
             profile: ClosureProfile::default(),
             skipped: RefCell::default(),
             evaluations: OnceCell::new(),
+            kept: None,
             settings,
             report,
             trust,
         })
+    }
+
+    /// From now on, read the source of each flake only once, and keep it in
+    /// memory. What [Session::outputs] lists is then what
+    /// [Session::evaluate_packages] evaluates, even if somebody edits the flake
+    /// or its branch moves in between.
+    pub fn keep_sources(&mut self) {
+        self.kept.get_or_insert_default();
     }
 
     pub fn system(&self) -> String {
@@ -305,8 +316,19 @@ impl Session {
     /// The part of [Self::open] before the trust decision: the flake's own
     /// source. Changes nothing in this session.
     pub(crate) fn read(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
-        let flake = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
-        self.admit(flake)
+        let kept = self.kept.as_ref().and_then(|kept| {
+            let kept = kept.borrow();
+            let (_, source) = kept.iter().find(|(reference, _)| reference == flake)?;
+            Some(source.clone())
+        });
+        if let Some(source) = kept {
+            return self.admit(source);
+        }
+        let source = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
+        if let Some(kept) = &self.kept {
+            kept.borrow_mut().push((flake.clone(), source.clone()));
+        }
+        self.admit(source)
     }
 
     /// Refuse a downloaded flake that names local inputs, before anything
@@ -1995,6 +2017,35 @@ mod tests {
                 ("evaluating hello".to_owned(), Outcome::Done),
             ]
         );
+    }
+
+    #[test]
+    fn a_kept_source_does_not_change_while_a_session_uses_it() {
+        for keep in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let flake = base.join("flake");
+            fs::create_dir(&flake).unwrap();
+            let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+            let mut session = offline_session(&base);
+            if keep {
+                session.keep_sources();
+            }
+            let names = || {
+                let checks = session.outputs(&reference, crate::outputs::Category::Checks);
+                let names = checks.unwrap().into_iter().map(|check| check.name);
+                names.collect::<Vec<_>>()
+            };
+            let write = |checks: &str| {
+                let system = session.system();
+                let text = format!("{{ outputs = _: {{ checks.{system} = {{ {checks} }}; }}; }}");
+                fs::write(flake.join("flake.nix"), text).unwrap();
+            };
+            write("a = 1;");
+            assert_eq!(names(), ["a"]);
+            write("a = 1; b = 2;");
+            assert_eq!(names(), if keep { vec!["a"] } else { vec!["a", "b"] });
+        }
     }
 
     #[test]

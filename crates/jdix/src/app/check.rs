@@ -3,6 +3,7 @@ use super::build::{announce_builds, plan};
 use super::flakeref::{self, Outputs};
 use super::native::Check;
 use super::realise::{Purpose, Session, select_outputs};
+use super::trust::one_line;
 use super::{Context, Error, Result, error_text, redact_text};
 use jdix_flake::batch::{Evaluated, Package};
 use jdix_flake::outputs::{Category, Output};
@@ -73,15 +74,17 @@ pub fn check(ctx: &Context, cmd: &Check) -> Result<()> {
     let mut to_build = Vec::new();
     let mut failed = Vec::new();
     let mut finish = |name: &str, outcome: &Outcome| -> Result<()> {
+        // The flake chooses the names, and must not add lines with them.
+        let shown = one_line(name);
         if let Some(err) = &outcome.error {
-            let text = error_text(&redact_text(&format!("check '{name}': {err}")));
+            let text = error_text(&redact_text(&format!("check '{shown}': {err}")));
             jdix_ui::progress::eprintln(&text);
-            failed.push(name.to_owned());
+            failed.push(shown.clone());
         }
         if cmd.json {
             results.push(entry(name, outcome));
         } else {
-            jdix_ui::progress::println(&format!("{} {name}", outcome.status.name()))?;
+            jdix_ui::progress::println(&format!("{} {shown}", outcome.status.name()))?;
         }
         Ok(())
     };
@@ -152,14 +155,14 @@ fn select(all: Vec<Output>, names: &[String], system: &str) -> Result<Vec<Output
         "the flake has no {} for {system}",
         missing
             .iter()
-            .map(|name| format!("check '{name}'"))
+            .map(|name| format!("check '{}'", one_line(name)))
             .collect::<Vec<_>>()
             .join(" or ")
     );
     if all.is_empty() {
         text += ", and no other checks";
     } else {
-        let names: Vec<&str> = all.iter().map(|check| check.name.as_str()).collect();
+        let names: Vec<_> = all.iter().map(|check| one_line(&check.name)).collect();
         text += &format!("; it has {}", names.join(", "));
     }
     // It looks like the reference that other commands take there.

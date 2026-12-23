@@ -202,7 +202,8 @@ jdix build --all [flake-ref...]   # with build's other flags, except -o
 - stdout has one line per check, in name order: `passed <name>`, `failed <name>`,
   `planned <name>` with `--dry-run`, and `skipped <name>` for the checks that
   `--fail-fast` did not reach. Errors and logs go to stderr, which ends with a summary
-  such as `2 of 14 checks failed: clippy, fmt`.
+  such as `2 of 14 checks failed: clippy, fmt`. Control characters in a name are shown
+  as escapes such as `\n`, so a name cannot add a line. The JSON has the name itself.
 - `--json` prints one object instead of those lines:
   `{"checks":[{"drvPath":"/nix/store/...","error":"...","name":"fmt","status":"failed"}],"system":"x86_64-linux"}`.
   `status` is `passed`, `failed`, `skipped` or `planned`. `drvPath` is absent if the
@@ -246,7 +247,13 @@ leaves out `legacyPackages`, which can be all of nixpkgs.
 Both evaluate the names first (`Session::outputs`), then each output on its own as
 `build` does for several installables, so an output that does not evaluate cannot hide
 the others. Outputs are built one after another; the derivations of one output build in
-parallel. A warning is printed once, and a flake's `nixConfig` is decided on once.
+parallel. A warning is printed once, and a flake's `nixConfig` is decided on once. Each
+flake's source is read once (`Session::keep_sources`), so an edit during a run cannot
+add an output that is neither built nor reported.
+
+`build --all` that a person types trusts the project, as every `jdix build` does. `check`
+does not: checking somebody's branch should not record a yes to run its code. Neither
+runs anything of the project outside of the sandbox.
 
 **`nix flake check` in the shim** is a separate decision. The shim refuses it for now.
 Nix 2.36.1, run as a black box, also evaluates packages, apps, dev shells, overlays and
