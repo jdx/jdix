@@ -141,7 +141,7 @@ jdix update dep/lib --override-input dep/lib git+file:///work/lib
 
 ## When a flake is evaluated again
 
-`jdix dev`, `env`, `x`, `build`, `run` and `nix path-info` save the evaluation of a local flake in `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
+`jdix dev`, `env`, `x`, `build`, `run` and `nix path-info` save the evaluation of a local flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
 
 - every project file and directory listing that the evaluation read, including `flake.nix` and `flake.lock`
 - whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`)
@@ -151,7 +151,7 @@ jdix update dep/lib --override-input dep/lib git+file:///work/lib
 
 Anything else, such as an unreadable entry, also means a new evaluation. Each run still reads the project's files and Git state and still checks trust, so a reused evaluation never hides a question or a warning.
 
-A reused evaluation does not fetch the locked inputs or check them again. They were checked when it was saved, and they are checked before a local build uses them. If you want every input checked now, for example in CI, run `jdix ls` or `jdix eval`. Both fail if an input does not match its hash in `flake.lock`.
+A reused evaluation does not fetch the locked inputs or check them again. They were checked when it was saved, and they are checked before a local build uses them. To check them now, for example in CI, run `jdix ls` or `jdix eval`. Both fail if an input does not match its hash in `flake.lock`. They cannot check an input that is unavailable, and they fail then only if the evaluation needs it.
 
 These are evaluated every time:
 

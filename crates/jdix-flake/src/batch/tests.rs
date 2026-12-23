@@ -576,6 +576,33 @@ fn a_saved_evaluation_holds_no_place_in_the_queue() {
 }
 
 #[test]
+fn only_so_many_saved_evaluations_are_held_at_once() {
+    let setup = Setup::new();
+    let one = setup.flake("one", "", false);
+    let packages = vec![Setup::package(&one, "a"); MAX_SAVED + 2];
+    setup.run(&packages[..1], true);
+    // The flake changes when the first package is finished, so each package
+    // says whether it was looked up before that.
+    let mut names = Vec::new();
+    setup
+        .session
+        .evaluate_packages(&packages, |i, evaluated| {
+            let drv = evaluated.unwrap()?.resolved.closure.drv_path;
+            names.push(crate::realise::short_name(&drv).to_owned());
+            if i == 0 {
+                let file = one.join("flake.nix");
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, text.replace("one-a", "changed")).unwrap();
+            }
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    let mut expected = vec!["one-a.drv"; MAX_SAVED];
+    expected.extend(["changed.drv"; 2]);
+    assert_eq!(names, expected);
+}
+
+#[test]
 fn a_remote_flake_that_fails_early_is_not_tried_again() {
     let setup = Setup::new();
     let remote = crate::flakeref::parse_flake("github:o/r", None).unwrap();

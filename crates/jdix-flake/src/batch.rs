@@ -33,6 +33,10 @@ const EVALUATION_MEMORY: u64 = 2 << 30;
 /// The most distinct flakes to hold open at once. Each keeps its sources.
 const MAX_FLAKES: usize = 8;
 
+/// The most saved evaluations to hold at once. Each is a whole derivation
+/// graph, and none waits for memory in the queue.
+const MAX_SAVED: usize = 8;
+
 /// Whether to open another flake before its turn. A flake keeps up to a quarter
 /// of the files this process may open, and the package before it may build.
 fn files_to_spare() -> bool {
@@ -125,8 +129,12 @@ impl Session {
     ) -> std::result::Result<usize, E> {
         let mut opened: Vec<(&FlakeRef, Opened)> = Vec::new();
         let mut slots = Vec::new();
+        let mut saved = 0;
         let mut failed = None;
         for package in packages {
+            if saved == MAX_SAVED {
+                break;
+            }
             let known = opened
                 .iter()
                 .position(|(flake, _)| **flake == package.flake);
@@ -182,6 +190,7 @@ impl Session {
                     }
                 }
             }
+            saved += usize::from(matches!(found, Found::Saved(_)));
             slots.push((index, package.attr.as_str(), found));
         }
 
