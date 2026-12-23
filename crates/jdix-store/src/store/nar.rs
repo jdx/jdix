@@ -364,6 +364,7 @@ fn sync_file(file: &File) -> io::Result<()> {
 // Check only the root node as [encode] would: owner, sealed mode, store
 // timestamp and type.
 pub(super) fn check_root(path: &Path, shared: bool) -> io::Result<()> {
+    jdix_core::sealed::wait_until_sealed(path);
     let meta = path.symlink_metadata()?;
     check_owner(path, &meta)?;
     let mode = meta.mode() & 0o7777;
@@ -388,6 +389,7 @@ pub(super) fn encode(
     links: &Links,
     shared: bool,
 ) -> io::Result<()> {
+    jdix_core::sealed::wait_until_sealed(path);
     string(out, MAGIC)?;
     let mut remaining = MAX_NODES - 1;
     encode_node(path, out, 0, &mut remaining, links, shared)

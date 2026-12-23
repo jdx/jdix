@@ -103,6 +103,9 @@ impl Journal {
                     Err(rustix::io::Errno::NOENT) => None,
                     Err(e) => return Err(e.into()),
                 };
+                // A detach that stopped before its rename can have left
+                // the live entry opened up.
+                jdix_core::sealed::reseal(store, Path::new(name))?;
                 let signed = live.is_some() && inventory::has_record(registry, &path)?;
                 if signed {
                     sync_directory(store)?;

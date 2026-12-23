@@ -45,7 +45,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// and the lock records it again or the server's immutable link for it.
 /// The bare `nixpkgs` shorthand can also use a pinned
 /// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
-/// whose logical store path matches its SHA-256 NAR identity.
+/// whose logical store path matches its SHA-256 NAR identity. The three
+/// unstable channel names above can use such a source too.
 /// A FlakeHub release URL must match the original organization, project and
 /// version range, with range operators literal or percent-encoded.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
@@ -53,8 +54,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Every forge URL accepts a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
 /// Names can be dotted or hyphenated numbers such as `24.05` or `2026-09-23`,
-/// or start with a lowercase ASCII letter followed by ASCII letters, digits,
-/// dots, underscores or hyphens.
+/// or start with an ASCII letter followed by ASCII letters, digits, dots,
+/// underscores or hyphens. A name of only capitals, underscores and hyphens,
+/// such as `HEAD`, is not accepted.
 /// `file:///dev/null` and `file:/dev/null` must be locked as a non-flake with the hash
 /// of an empty file. They are always empty and never opened.
 /// GitHub raw JSON files require `flake = false`, an identical original and
@@ -1009,7 +1011,8 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::GithubFile | Forge::EmptyFile | Forge::File => {
             return super::file::declaration(id, source, original);
         }
-        Forge::CachedPath => return Ok("nixpkgs".into()),
+        // The registry ID of the original, checked when the lock was read.
+        Forge::CachedPath => return Ok(source.owner.clone()),
         Forge::GithubTarball | Forge::FlakeHub | Forge::Tarball => {
             return super::archives::declaration(id, source, original);
         }
@@ -1117,10 +1120,11 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
 
 // Dotted numbers and dates are literal refs, never compared as versions, and
 // so are maintenance branches such as `2.36-maintenance`. Keep symbolic names
-// like HEAD and even abbreviated hexadecimal IDs out.
+// like HEAD and FETCH_HEAD, which have no small letter or digit, and even
+// abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
-        && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && (name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             || name
                 .split(['.', '-'])
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
@@ -1129,6 +1133,9 @@ pub(super) fn github_ref(name: &str) -> bool {
                     .bytes()
                     .any(|b| b.is_ascii_lowercase() && !b.is_ascii_hexdigit()))
         && component(name)
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || matches!(b, b'-' | b'_'))
         && !name.contains("..")
         && !name.ends_with('.')
         && !name.ends_with(".lock")
