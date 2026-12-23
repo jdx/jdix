@@ -825,17 +825,18 @@ fn a_complete_lock_is_kept_without_opening_its_local_paths() {
             .resolve(offline)
             .unwrap();
         assert_eq!(json(kept.lock()), json(&lock));
-        // The same with a new input beside it, and for a downloaded flake.
+        // The same with a new input beside it, but not for a downloaded flake.
         let more = flake.replace(
             "outputs",
             r#"inputs.n = { url = "file:///dev/null"; flake = false; }; outputs"#,
         );
-        for locker in [
-            FlakeLocker::new(&more, Some(&lock)),
-            FlakeLocker::new(&more, Some(&lock)).downloaded_root(),
-        ] {
-            let kept = locker.resolve(offline).unwrap();
-            assert_eq!(json(kept.lock())["nodes"]["x"], json(&lock)["nodes"]["x"]);
+        let kept = FlakeLocker::new(&more, Some(&lock))
+            .resolve(offline)
+            .unwrap();
+        assert_eq!(json(kept.lock())["nodes"]["x"], json(&lock)["nodes"]["x"]);
+        for flake in [&flake, &more] {
+            let locker = FlakeLocker::new(flake, Some(&lock)).downloaded_root();
+            assert_lock_refused(&refusal(&Fake::default(), &locker), "mid/x");
         }
         // Resolving the input again is refused.
         for update in ["mid/x", "mid"] {
@@ -856,6 +857,447 @@ fn a_complete_lock_is_kept_without_opening_its_local_paths() {
                 );
             }
         }
+    }
+}
+
+fn assert_lock_refused(err: &str, input: &str) {
+    for part in [
+        format!("input '{input}': the local path"),
+        "from the flake.lock of the downloaded flake itself".to_owned(),
+        format!("pass --override-input {input} REFERENCE or open the flake from a local checkout"),
+    ] {
+        assert!(err.contains(&part), "{err}");
+    }
+}
+
+const FORGE: &str = "github:o/x/cccccccccccccccccccccccccccccccccccccccc";
+
+// Entries with a local path for the input `x`, each with its declaration. The
+// first one of each pair exists.
+fn local_entries(local: &Local) -> Vec<(Value, String)> {
+    let forge = serde_json::json!({ "type": "github", "owner": "o", "repo": "x", "rev": REV_C });
+    let mut entries = Vec::new();
+    for (dir, repo) in [
+        (local.dir(), local.repo()),
+        ("/work/missing".to_owned(), "/work/missing".to_owned()),
+    ] {
+        let path = serde_json::json!({ "type": "path", "path": dir });
+        let git = serde_json::json!({ "type": "git", "url": format!("file://{repo}") });
+        let odd = serde_json::json!({ "type": "git", "url": format!("FILE://{repo}") });
+        for (original, locked, url) in [
+            (&path, &path, format!("path:{dir}")),
+            (&git, &git, format!("git+file://{repo}")),
+            (&forge, &path, FORGE.to_owned()),
+            (&forge, &git, FORGE.to_owned()),
+            (&forge, &odd, FORGE.to_owned()),
+            (&git, &forge, format!("git+file://{repo}")),
+        ] {
+            let mut locked = locked.clone();
+            locked["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
+            locked["lastModified"] = 1.into();
+            locked["rev"] = REV_C.into();
+            let node = serde_json::json!({ "original": original, "locked": locked });
+            entries.push((node, url));
+        }
+    }
+    entries
+}
+
+#[test]
+fn the_lock_of_a_downloaded_root_cannot_name_a_local_path() {
+    let local = Local::new();
+    for (node, url) in local_entries(&local) {
+        // With a `follows` that leaves the input too.
+        for follows in [false, true] {
+            let mut lock = json(&lock_with(node.clone(), false));
+            lock["nodes"]["root"]["inputs"]["n"] = "n".into();
+            lock["nodes"]["n"] = serde_json::json!({
+                "flake": false,
+                "original": { "type": "file", "url": "file:///dev/null" },
+                "locked": { "type": "file", "url": "file:///dev/null", "narHash": "sha256-x" },
+            });
+            if follows {
+                lock["nodes"]["x"]["inputs"] = serde_json::json!({ "z": ["n"] });
+            }
+            let lock = lock.to_string();
+            let flake = format!(
+                r#"{{ inputs.x.url = "{url}"; outputs = _: {{ }};
+                  inputs.n = {{ url = "file:///dev/null"; flake = false; }}; }}"#
+            );
+            let root = || FlakeLocker::new(&flake, Some(&lock)).downloaded_root();
+            for locker in [
+                root(),
+                root().override_input("n", "file:///dev/null"),
+                root().override_input("x/z", &format!("path:{}", local.dir())),
+                root().update_inputs(["x"]),
+                root().update_inputs(["x/z"]),
+            ] {
+                let fake = Fake::default();
+                let err = refusal(&fake, &locker);
+                if !locker.update.contains(&["x".to_owned()]) {
+                    assert_lock_refused(&err, "x");
+                    assert_eq!(fake.take_log(), [""; 0]);
+                } else if url == FORGE {
+                    // Resolved again from its declaration.
+                    assert!(!err.contains("local path"), "{err}");
+                } else {
+                    assert_refused(&err, "x", "");
+                }
+            }
+            let err = downloaded::check_lock(&lock).unwrap_err().to_string();
+            assert_lock_refused(&err, "x");
+        }
+    }
+}
+
+// Whatever the lock has for an input, the user's override decides what it is.
+#[test]
+fn an_override_replaces_a_local_entry_of_a_downloaded_root() {
+    let local = Local::new();
+    let lib = format!("git+file://{}", local.repo());
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_C, &[("flake.nix", LEAF)]);
+    for (node, url) in local_entries(&local) {
+        for follows in [false, true] {
+            let mut lock = json(&lock_with(node.clone(), false));
+            lock["nodes"]["root"]["inputs"]["y"] = "y".into();
+            lock["nodes"]["y"] = node.clone();
+            if follows {
+                lock["nodes"]["x"]["inputs"] = serde_json::json!({ "z": ["y"] });
+            }
+            let lock = lock.to_string();
+            let flake = format!(
+                r#"{{ inputs.x.url = "{url}"; inputs.y.url = "{url}"; outputs = _: {{ }}; }}"#
+            );
+            for reference in [FORGE, &lib] {
+                let root = FlakeLocker::new(&flake, Some(&lock))
+                    .downloaded_root()
+                    .override_input("x", reference);
+                // Only for that input.
+                assert_lock_refused(&refusal(&fake, &root), "y");
+                let new = root
+                    .override_input("y", &lib)
+                    .resolve(|request| fake.send(request))
+                    .unwrap();
+                let alone =
+                    FlakeLocker::new(&declare(&format!("{{ url = \"{reference}\"; }}")), None)
+                        .resolve(|request| fake.send(request))
+                        .unwrap();
+                assert_eq!(
+                    json(new.lock())["nodes"]["x"],
+                    json(alone.lock())["nodes"]["x"]
+                );
+            }
+        }
+    }
+}
+
+// An input of a kept entry can be replaced, and stays the only local one. A flake
+// that the user puts there can name local paths itself.
+#[test]
+fn a_flake_that_the_user_puts_in_a_downloaded_root_is_their_own() {
+    let (mine, lib) = (GitRepo::new(), GitRepo::new());
+    lib.commit(&[("flake.nix", LEAF)], TIME);
+    mine.commit(
+        &[("flake.nix", with_input("lib", &lib, "").as_bytes())],
+        TIME,
+    );
+    let missing = serde_json::json!({ "type": "path", "path": "/work/missing" });
+    let lock = lock_with(
+        serde_json::json!({ "original": missing, "locked": missing }),
+        true,
+    );
+    let flake = format!(
+        r#"{{ inputs.mid.url = "{}"; outputs = _: {{ }}; }}"#,
+        github("mid", REV_B)
+    );
+    let new = FlakeLocker::new(&flake, Some(&lock))
+        .downloaded_root()
+        .override_input("mid/x", &format!("git+file://{}", mine.path().display()))
+        .resolve(offline)
+        .unwrap();
+    let nodes = &json(new.lock())["nodes"];
+    assert_eq!(nodes["mid"]["locked"]["narHash"], "sha256-m");
+    assert_eq!(
+        nodes["lib"]["locked"]["url"],
+        format!("file://{}", lib.path().display())
+    );
+}
+
+#[test]
+fn a_downloaded_lock_is_refused_for_any_local_entry() {
+    let node = serde_json::json!({
+        "original": { "type": "path", "path": "/work/missing" },
+        "locked": { "type": "path", "path": "/work/missing" },
+    });
+    // The input is named by its path, or by its label if nothing leads to it.
+    let mut lock = json(&lock_with(node.clone(), true));
+    let err = downloaded::check_lock(&lock.to_string()).unwrap_err();
+    assert_lock_refused(&err.to_string(), "mid/x");
+    lock["nodes"]["mid"]["inputs"] = serde_json::json!({});
+    let err = downloaded::check_lock(&lock.to_string()).unwrap_err();
+    assert_lock_refused(&err.to_string(), "x");
+    // Relative paths and the null device are no local paths.
+    for attrs in [
+        serde_json::json!({ "type": "path", "path": "./sub" }),
+        serde_json::json!({ "type": "file", "url": "file:///dev/null" }),
+        serde_json::json!({ "type": "git", "url": "https://example.org/r" }),
+    ] {
+        let lock = lock_with(
+            serde_json::json!({ "original": attrs, "locked": attrs }),
+            false,
+        );
+        downloaded::check_lock(&lock).unwrap();
+    }
+}
+
+// An entry for nixpkgs as a store path, and that path.
+fn store_entry() -> (Value, String) {
+    let nar = file_nar(b"no such source");
+    let nar_hash = jdix_store::source::nar_hash(&nar);
+    let path = jdix_store::identity::nar("source", Sha256::digest(&nar).into(), &[]).unwrap();
+    assert!(!Path::new(&path).exists());
+    let node = serde_json::json!({
+        "original": { "type": "indirect", "id": "nixpkgs" },
+        "locked": { "type": "path", "path": path, "narHash": nar_hash, "lastModified": 1 },
+    });
+    (node, path)
+}
+
+// Such an entry names contents, not a place, so nothing opens the path. The path
+// does not exist here, and no error says so.
+#[test]
+fn a_downloaded_lock_can_name_nixpkgs_as_a_store_path() {
+    let (node, _) = store_entry();
+    let lock = lock_with(node, false);
+    let flake = r#"{ inputs.x.url = "nixpkgs"; outputs = _: { }; }"#;
+    downloaded::check_lock(&lock).unwrap();
+    let root = FlakeLocker::new(flake, Some(&lock)).downloaded_root();
+    for locker in [
+        root.clone(),
+        root.clone().override_input("x", "nixpkgs"),
+        root.clone().override_input("x/y", "github:o/y"),
+    ] {
+        let kept = locker.resolve(offline).unwrap();
+        assert_eq!(json(kept.lock()), json(&lock));
+    }
+    // The same in the lock of a downloaded input.
+    let fake = serve(&[
+        ("flake.nix", flake.as_bytes()),
+        ("flake.lock", lock.as_bytes()),
+    ]);
+    let kept = FlakeLocker::new(&user(""), None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(json(kept.lock())["nodes"]["x"], json(&lock)["nodes"]["x"]);
+    // Resolving it again never uses the path.
+    let err = refusal(&Fake::default(), &root.update_inputs(["x"]));
+    assert!(err.contains("registry"), "{err}");
+
+    // Without the contents in the cache, evaluation has nothing to read.
+    let err = crate::FetchedSources::fetch_with(
+        &lock,
+        Sha256::digest(&lock).into(),
+        &crate::sources::fetch::cache::Disabled,
+        offline,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("missing from cache"), "{err}");
+}
+
+// If the flake there has to be read, the entry is refused instead.
+#[test]
+fn a_store_path_of_a_downloaded_lock_is_never_opened() {
+    let (mut node, path) = store_entry();
+    node["inputs"] = serde_json::json!({ "z": ["n"] });
+    let mut lock = json(&lock_with(node, false));
+    lock["nodes"]["root"]["inputs"]["n"] = "n".into();
+    lock["nodes"]["n"] = serde_json::json!({
+        "flake": false,
+        "original": { "type": "file", "url": "file:///dev/null" },
+        "locked": { "type": "file", "url": "file:///dev/null", "narHash": "sha256-x" },
+    });
+    let lock = lock.to_string();
+    let flake = r#"{ inputs.x.url = "nixpkgs"; outputs = _: { };
+        inputs.n = { url = "file:///dev/null"; flake = false; }; }"#;
+    let root = FlakeLocker::new(flake, Some(&lock)).downloaded_root();
+    for locker in [root.clone(), root.override_input("x", "nixpkgs")] {
+        let err = refusal(&Fake::default(), &locker);
+        assert_lock_refused(&err, "x");
+        assert!(err.contains(&path), "{err}");
+    }
+    let fake = serve(&[
+        ("flake.nix", flake.as_bytes()),
+        ("flake.lock", lock.as_bytes()),
+    ]);
+    for locker in [
+        FlakeLocker::new(&user(""), None),
+        FlakeLocker::new(&user(""), None).override_input("dep/x", "nixpkgs"),
+    ] {
+        assert_refused(&refusal(&fake, &locker), "dep/x", "dep");
+    }
+}
+
+#[test]
+fn only_the_exact_store_path_of_nixpkgs_is_accepted() {
+    let (node, path) = store_entry();
+    let name = path.strip_prefix("/nix/store/").unwrap();
+    let mut cases = Vec::new();
+    for other in [
+        format!("{path}/"),
+        format!("{path}/lib"),
+        format!("{path}/.."),
+        format!("{path}/../{name}"),
+        format!("/nix/store/./{name}"),
+        format!("/nix/store/../store/{name}"),
+        format!("//nix/store/{name}"),
+        format!("/other/store/{name}"),
+        format!("/home/nix/store/{name}"),
+        path.replace("-source", "-other"),
+        format!("/nix/store/{}-source", "0".repeat(32)),
+        "/nix/store".to_owned(),
+    ] {
+        let mut node = node.clone();
+        node["locked"]["path"] = other.into();
+        cases.push(node);
+    }
+    for (part, key, value) in [
+        (
+            "locked",
+            "narHash",
+            format!("sha256-{}=", "A".repeat(43)).into(),
+        ),
+        ("locked", "narHash", Value::Null),
+        ("locked", "narHash", "".into()),
+        ("locked", "dir", "lib".into()),
+        ("locked", "url", "file:///work/lib".into()),
+        ("locked", "lastModified", Value::Null),
+        ("original", "id", "lib".into()),
+        ("original", "ref", "main".into()),
+        ("original", "dir", "lib".into()),
+    ] {
+        let mut node = node.clone();
+        let attrs = node[part].as_object_mut().unwrap();
+        match value {
+            Value::Null => drop(attrs.remove(key)),
+            value => drop(attrs.insert(key.to_owned(), value)),
+        }
+        cases.push(node);
+    }
+    let mut declared = node.clone();
+    declared["original"] = serde_json::json!({ "type": "path", "path": path });
+    cases.push(declared);
+    let mut file = node.clone();
+    file["flake"] = false.into();
+    cases.push(file);
+    let mut relative = node.clone();
+    relative["parent"] = serde_json::json!([]);
+    cases.push(relative);
+    let mut extra = node.clone();
+    extra["other"] = 1.into();
+    cases.push(extra);
+    for node in cases {
+        let lock = lock_with(node.clone(), true);
+        let err = downloaded::check_lock(&lock)
+            .expect_err(&node.to_string())
+            .to_string();
+        assert_lock_refused(&err, "mid/x");
+        let flake = format!(
+            r#"{{ inputs.mid.url = "{}"; outputs = _: {{ }}; }}"#,
+            github("mid", REV_B)
+        );
+        let locker = FlakeLocker::new(&flake, Some(&lock)).downloaded_root();
+        assert_lock_refused(&refusal(&Fake::default(), &locker), "mid/x");
+    }
+}
+
+// `mine` is the user's and has no reference for `lib`, which a registry resolved
+// to the user's `lib`. An older lock has that entry, below the downloaded `dep`.
+#[test]
+fn an_update_accepts_a_local_path_that_a_registry_gave_the_users_flake() {
+    let (mine, lib, y) = (GitRepo::new(), GitRepo::new(), GitRepo::new());
+    let url = |repo: &GitRepo| format!("git+file://{}", repo.path().display());
+    y.commit(&[("flake.nix", LEAF)], TIME);
+    lib.commit(&[("flake.nix", with_input("y", &y, "").as_bytes())], TIME);
+    let plain = declare(&format!(r#"{{ url = "{}"; }}"#, github("none", REV_C)));
+    let locked = |repo: &GitRepo| {
+        let flake = declare(&format!(r#"{{ url = "{}"; flake = false; }}"#, url(repo)));
+        let lock = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+        let mut node = json(lock.lock())["nodes"]["x"].clone();
+        node.as_object_mut().unwrap().remove("flake");
+        node
+    };
+    let mut old = Vec::new();
+    for (declaration, by_mine, updates) in [
+        ("inputs.lib = { };", true, true),
+        (r#"inputs.lib.url = "flake:lib";"#, true, true),
+        ("inputs.lib.inputs.y.follows = \"\";", true, true),
+        // Another input, a reference or a `follows`.
+        ("inputs.other = { };", true, false),
+        (r#"inputs.lib.url = "github:o/lib";"#, true, false),
+        (r#"inputs.lib.follows = "other";"#, true, false),
+        ("", true, false),
+        // The downloaded flake has the input, not the user's.
+        ("inputs.lib = { };", false, false),
+    ] {
+        let own = format!("{{ {declaration} outputs = _: {{ }}; }}");
+        mine.commit(&[("flake.nix", own.as_bytes())], TIME);
+        let dep = if by_mine { &plain } else { &own };
+        let fake = serve(&[("flake.nix", dep.as_bytes())]);
+        let mut lib_node = locked(&lib);
+        lib_node["original"] = serde_json::json!({ "type": "indirect", "id": "lib" });
+        lib_node["inputs"] = serde_json::json!({ "y": "y" });
+        let more = if by_mine {
+            format!(r#"inputs.dep.inputs.x.url = "{}";"#, url(&mine))
+        } else {
+            String::new()
+        };
+        let top = user(&more);
+        let mut dep_node = serde_json::json!({
+            "original": { "type": "github", "owner": "o", "repo": "dep", "rev": REV_A },
+            "locked": { "type": "github", "owner": "o", "repo": "dep", "rev": REV_A,
+                "narHash": "sha256-m", "lastModified": 1 },
+        });
+        let mut nodes = serde_json::json!({
+            "root": { "inputs": { "dep": "dep" } }, "lib": lib_node, "y": locked(&y),
+        });
+        let input = if by_mine {
+            dep_node["inputs"] = serde_json::json!({ "x": "x" });
+            nodes["x"] = locked(&mine);
+            nodes["x"]["inputs"] = serde_json::json!({ "lib": "lib" });
+            "dep/x/lib/y"
+        } else {
+            dep_node["inputs"] = serde_json::json!({ "lib": "lib" });
+            "dep/lib/y"
+        };
+        nodes["dep"] = dep_node;
+        let lock = serde_json::json!({ "nodes": nodes, "root": "root", "version": 7 });
+        old.push((lock.clone(), top.clone(), input, updates));
+        // In the store, `lib` is a copy of some other flake.
+        if updates {
+            let mut lock = lock;
+            lock["nodes"]["lib"]["locked"] = serde_json::json!({ "type": "path",
+                "path": "/nix/store/00000000000000000000000000000000-source",
+                "narHash": "sha256-x", "lastModified": 1 });
+            old.push((lock, top, input, false));
+        }
+        let next = y.commit(&[("flake.nix", LEAF), ("n", b"")], TIME + 1);
+        for (lock, top, input, updates) in old.drain(..) {
+            let locker = FlakeLocker::new(&top, Some(&lock.to_string())).update_inputs([input]);
+            if updates {
+                let new = locker.resolve(|request| fake.send(request)).unwrap();
+                assert_eq!(locked_rev(new.lock(), input), next, "{declaration}");
+            } else {
+                let err = refusal(&fake, &locker);
+                assert!(
+                    err.contains(&format!("input '{input}': cannot update the local path")),
+                    "{declaration}: {err}"
+                );
+            }
+        }
+        y.commit(&[("flake.nix", LEAF)], TIME);
     }
 }
 

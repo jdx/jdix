@@ -157,10 +157,19 @@ impl Session {
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
         let mut send = self.sender();
-        let mut flake =
-            source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
-                send(request)
-            })?;
+        let flake = source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
+            send(request)
+        })?;
+        self.fetch_inputs(flake)
+    }
+
+    fn fetch_inputs(&self, mut flake: Flake) -> Result<(Flake, FetchedSources)> {
+        let mut send = self.sender();
+        // With overrides, the locker makes this check for the inputs that they
+        // do not replace.
+        if flake.is_remote() && self.overrides.is_empty() {
+            flake.snapshot.refuse_local_inputs()?;
+        }
         self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
         if !self.overrides.is_empty() {
             let locker = override_locker(&flake, &self.overrides)?;
@@ -1926,6 +1935,103 @@ mod tests {
         lock(&flake, &["a", "b"]).unwrap();
     }
 
+    // Every command that takes a flake opens it here.
+    #[test]
+    fn a_downloaded_flake_is_not_opened_with_local_inputs_in_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (app, lib, root) = (base.join("app"), base.join("lib"), base.join("root"));
+        for path in [&app, &lib, &root] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(lib.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "flake.nix"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(&lib)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let url = format!("git+file://{}", lib.display());
+        let flake_nix =
+            format!(r#"{{ inputs.a.url = "{url}"; inputs.b.url = "{url}"; outputs = _: {{ }}; }}"#);
+        fs::write(app.join("flake.nix"), &flake_nix).unwrap();
+        let lock = jdix_nix_build::FlakeLocker::new(&flake_nix, None)
+            .resolve(|request| -> io::Result<io::Empty> { panic!("{}", request.url) })
+            .unwrap();
+        fs::write(app.join("flake.lock"), lock.lock()).unwrap();
+        let open = |downloaded: bool, inputs: &[&str]| {
+            let mut session = Session::new(
+                Settings {
+                    root: root.clone(),
+                    cache_dir: base.join("cache"),
+                    substituters: Vec::new(),
+                    trusted_public_keys: Vec::new(),
+                    offline: true,
+                    connect_timeout: 0,
+                    system: None,
+                    warn_dirty: false,
+                    proxy: None,
+                    home: None,
+                    cores: None,
+                    access_tokens: Vec::new(),
+                    auto_gc: crate::store::AutoGcPolicy::default(),
+                },
+                Box::new(crate::Quiet),
+                Box::new(crate::TrustNothing),
+            )
+            .unwrap();
+            for input in inputs {
+                session.overrides.push(((*input).to_owned(), url.clone()));
+            }
+            let flake = Flake {
+                snapshot: jdix_nix_build::LocalFlake::snapshot(&app, |_| true).unwrap(),
+                root: app.clone(),
+                flake_dir: String::new(),
+                git: None,
+                last_modified: 0,
+                remote: downloaded.then(|| crate::source::RemoteInfo {
+                    original: serde_json::json!({}),
+                    resolved: serde_json::json!({}),
+                    locked: serde_json::json!({}),
+                }),
+            };
+            session.fetch_inputs(flake).map(|_| ())
+        };
+        // The user's own flake, with the same complete lock.
+        open(false, &[]).unwrap();
+        open(false, &["a"]).unwrap();
+        open(true, &["a", "b"]).unwrap();
+        // The entries are right and their contents are cached by now.
+        for (inputs, refused) in [(&[][..], "a"), (&["a"], "b"), (&["b"], "a")] {
+            let err = open(true, inputs).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("input '{refused}': the local path")),
+                "{err}"
+            );
+            assert!(
+                err.contains(&format!("pass --override-input {refused} REFERENCE")),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn a_relative_flake_of_a_downloaded_flake_is_not_the_users() {
         let dir = tempfile::tempdir().unwrap();
@@ -1981,6 +2087,6 @@ mod tests {
         });
         let err = update(&flake).unwrap_err().to_string();
         assert!(err.contains("input 'sub/a/b'"), "{err}");
-        assert!(err.contains("cannot update the local path"), "{err}");
+        assert!(err.contains("the downloaded flake itself"), "{err}");
     }
 }

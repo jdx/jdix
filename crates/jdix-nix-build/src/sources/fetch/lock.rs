@@ -4,6 +4,7 @@
 //! black-box output of Nix 2.36.1.
 
 mod declare;
+pub(crate) mod downloaded;
 mod graph;
 mod own;
 pub(super) mod reference;
@@ -69,8 +70,10 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// that one names for an input of a downloaded flake, the locker has to read it,
 /// so [Self::resolve] refuses that below the root and
 /// [Self::resolve_with_source] does not. An input with a local path that a downloaded flake or its `flake.lock` names
-/// is refused before the path is opened. An entry that the root's lock already
-/// has is kept.
+/// is refused before the path is opened. That includes the lock of a
+/// [Self::downloaded_root]. An entry that the lock of the user's own root already
+/// has is kept. So is nixpkgs as the exact store path that its `narHash` gives, in
+/// any lock, since nothing opens that path.
 ///
 /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit, 512 MiB
 /// on 32-bit) of NAR and 400,000 entries, and a
@@ -179,8 +182,10 @@ impl FlakeLocker {
         }
     }
 
-    /// The flake itself was downloaded, so its inputs cannot name local
-    /// paths. Those given to [Self::override_input] still can.
+    /// The flake itself was downloaded, so neither its inputs nor its lock can
+    /// name local paths. Those given to [Self::override_input] still can, each
+    /// for its own input. Without this, the root and its lock count as the
+    /// user's own.
     pub fn downloaded_root(mut self) -> Self {
         self.downloaded_root = true;
         self
@@ -299,7 +304,7 @@ impl FlakeLocker {
                 resolver.olds.push(OldLock {
                     graph: old.clone(),
                     prefix: Vec::new(),
-                    downloaded: false,
+                    downloaded: self.downloaded_root,
                 });
                 Some((0, ROOT))
             }
@@ -486,7 +491,8 @@ fn diff(
 struct OldLock {
     graph: Graph,
     prefix: Vec<String>,
-    /// The lock came with a downloaded input flake.
+    /// The lock came with a downloaded flake: an input, or the root if `prefix`
+    /// is empty.
     downloaded: bool,
 }
 
@@ -717,12 +723,16 @@ where
         {
             let old = &self.olds[lock].graph.nodes[node];
             if same_declaration(&old.original, &original) && old.flake == flake {
-                let local = [&old.original, &old.locked]
-                    .into_iter()
-                    .find(|attrs| self.olds[lock].downloaded && names_local_path(attrs));
+                let local = if self.olds[lock].downloaded {
+                    downloaded::local_path(old)
+                } else {
+                    None
+                };
                 match (local, &declared_by) {
                     (None, _) => return self.reuse(path, lock, node, declared_by, parent_real),
-                    (Some(attrs), Some(flake)) => return Err(refuse_local(path, attrs, flake)),
+                    (Some(attrs), Some(flake)) => {
+                        return Err(self.refuse_entry(path, attrs, lock, flake));
+                    }
                     // The user's own reference is resolved here, whatever a
                     // downloaded lock says about it.
                     (Some(_), None) => {}
@@ -733,15 +743,16 @@ where
             && names_local_path(&original)
         {
             // An update that takes the reference from the current lock.
-            let recorded = !parent_real
-                && previous.is_some_and(|(lock, node)| {
-                    let old = &self.olds[lock];
-                    !old.downloaded && same_declaration(&old.graph.nodes[node].original, &original)
-                });
-            return Err(if recorded {
-                refuse_recorded(path, &original)
-            } else {
-                refuse_local(path, &original, flake)
+            let recorded = previous.filter(|&(lock, node)| {
+                !parent_real
+                    && same_declaration(&self.olds[lock].graph.nodes[node].original, &original)
+            });
+            return Err(match recorded {
+                Some((lock, _)) if self.olds[lock].downloaded => {
+                    self.refuse_entry(path, &original, lock, flake)
+                }
+                Some(_) => refuse_recorded(path, &original),
+                None => self.refuse_local(path, &original, flake),
             });
         }
         if declared_by.is_some() || !is_local(&original) {
@@ -799,8 +810,12 @@ where
         if shared {
             self.copied.insert((lock, node), id);
         }
-        // A user's registry can resolve a name to a local path.
-        if declared_by.is_some() || !(is_local(&old.original) || is_local(&old.locked)) {
+        // A user's registry can resolve a name to a local path. In the store that
+        // is a copy of some other flake.
+        let copied = optional(&old.original, "type") == Some("indirect")
+            && optional(&old.locked, "path").is_some_and(|path| path.starts_with("/nix/store/"));
+        let local = is_local(&old.original) || is_local(&old.locked);
+        if declared_by.is_some() || !local || copied {
             self.downloaded.insert(path.to_vec());
         }
         self.read_own_flake(path, lock, node)?;
@@ -838,10 +853,15 @@ where
             wants.insert(name.clone(), want);
         }
         if stale {
-            if let Some(flake) = &declared_by
-                && names_local_path(&old.locked)
-            {
-                return Err(refuse_local(path, &old.locked, flake));
+            // Of a downloaded lock, only a store path gets here.
+            if names_local_path(&old.locked) {
+                if let Some(flake) = &declared_by {
+                    return Err(self.refuse_entry(path, &old.locked, lock, flake));
+                }
+                if self.olds[lock].downloaded {
+                    let flake = self.olds[lock].prefix.clone();
+                    return Err(self.refuse_entry(path, &old.locked, lock, &flake));
+                }
             }
             // Inputs the old lock lacks come from the input's own lock.
             let fetched = self.fetch_locked(path, &old.locked, old.flake)?;
@@ -855,6 +875,48 @@ where
             self.compute(id, wants, path, &[(lock, node)], false)?;
         }
         Ok(id)
+    }
+
+    // Refuse a local path that an old lock has for the input at `path`, which the
+    // downloaded `flake` names.
+    fn refuse_entry(
+        &self,
+        path: &[String],
+        attrs: &Attrs,
+        lock: usize,
+        flake: &[String],
+    ) -> BuildError {
+        let lock = &self.olds[lock];
+        if lock.downloaded && lock.prefix.is_empty() {
+            downloaded::refuse(path, attrs)
+        } else {
+            self.refuse_local(path, attrs, flake)
+        }
+    }
+
+    fn refuse_local(&self, path: &[String], attrs: &Attrs, flake: &[String]) -> BuildError {
+        let input = path.join("/");
+        let named_by = match flake {
+            [] => "the downloaded flake itself".to_owned(),
+            path => format!("the downloaded flake of input '{}'", path.join("/")),
+        };
+        let option = format!("pass --override-input {input} REFERENCE");
+        // The user cannot edit a flake.nix that was downloaded.
+        let instead = if flake.is_empty() {
+            format!("{option} or open the flake from a local checkout")
+        } else if self.downloaded.contains(&[][..]) {
+            option
+        } else {
+            format!(
+                "set {} in your flake.nix or {option}",
+                override_option(&input)
+            )
+        };
+        BuildError::Invalid(format!(
+            "input '{input}': the local path '{}' comes from {named_by}, and only your own \
+             flakes can name local paths; to use it anyway, {instead}",
+            reference::to_url(attrs)
+        ))
     }
 
     // The closest downloaded flake among the one at `path` and those above it.
@@ -1062,23 +1124,6 @@ fn names_local_path(attrs: &Attrs) -> bool {
 /// relative path, which is part of the flake that names it.
 fn is_local(attrs: &Attrs) -> bool {
     optional(attrs, "type") == Some("path") || names_local_path(attrs)
-}
-
-fn refuse_local(path: &[String], attrs: &Attrs, flake: &[String]) -> BuildError {
-    let input = path.join("/");
-    // The user cannot edit a flake.nix that was downloaded.
-    let (flake, instead) = match flake {
-        [] => ("the downloaded flake itself".to_owned(), String::new()),
-        path => (
-            format!("the downloaded flake of input '{}'", path.join("/")),
-            format!("set {} in your flake.nix or ", override_option(&input)),
-        ),
-    };
-    BuildError::Invalid(format!(
-        "input '{input}': the local path '{}' comes from {flake}, and only your own flakes can \
-         name local paths; to use it anyway, {instead}pass --override-input {input} REFERENCE",
-        reference::to_url(attrs)
-    ))
 }
 
 // The user may have named this path with an override on the command line.

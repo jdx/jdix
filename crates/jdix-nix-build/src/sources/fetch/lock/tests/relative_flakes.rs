@@ -228,6 +228,69 @@ fn an_update_reads_relative_flakes_in_relative_flakes() {
     }
 }
 
+// A literal that starts above the flake that has it.
+#[test]
+fn an_update_reads_a_relative_flake_that_a_climbing_literal_names() {
+    let setup = Setup::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("b", dir.path().join("link")).unwrap();
+    for (literal, recorded, parent, updates) in [
+        ("../b", "../b", &["a"][..], true),
+        ("../a/../b", "../b", &["a"], true),
+        // Another flake in the lock, or another place in the declaration.
+        ("../b", "../b", &[], false),
+        ("../b", "../b", &["b"], false),
+        ("../b", "../c", &["a"], false),
+        ("../c", "../b", &["a"], false),
+        // No such directory, a link and out of the source.
+        ("../none", "../none", &["a"], false),
+        ("../link", "../link", &["a"], false),
+        ("../../b", "../../b", &["a"], false),
+    ] {
+        write(
+            dir.path(),
+            &[
+                ("flake.nix", &flake(&relative("a", "./a"))),
+                ("a/flake.nix", &flake(&format!("inputs.b.url = {literal};"))),
+                ("b/flake.nix", &setup.naming()),
+                ("c/flake.nix", &setup.naming()),
+            ],
+        );
+        let lock = setup.lock(
+            json!({ "a": relative_node("./a", &[]), "b": relative_node(recorded, parent) }),
+            &[("root", "a", "a"), ("a", "b", "b"), ("b", "dep", "dep")],
+        );
+        let root = snapshot(dir.path());
+        if updates {
+            setup.assert_updates(&root, &lock, "a/b/dep/lib");
+        } else {
+            setup.assert_refused(&root, &lock, "a/b/dep/lib");
+        }
+    }
+    // The same in a downloaded flake.
+    let mut dep = setup.nodes["dep"].clone();
+    dep["inputs"] = json!({ "a": "a" });
+    for parent in [&["dep"][..], &[]] {
+        let below: Vec<_> = parent.iter().copied().chain(["a"]).collect();
+        let lock = setup.lock(
+            json!({
+                "mid": dep,
+                "a": relative_node("./a", parent),
+                "b": relative_node("../b", &below),
+            }),
+            &[("root", "dep", "mid"), ("a", "b", "b"), ("b", "dep", "dep")],
+        );
+        write(
+            dir.path(),
+            &[
+                ("flake.nix", &setup.plain("")),
+                ("a/flake.nix", &flake("inputs.b.url = ../b;")),
+            ],
+        );
+        setup.assert_refused(&snapshot(dir.path()), &lock, "dep/a/b/dep/lib");
+    }
+}
+
 // A downloaded flake overrides an input of the user's relative flake `s`, so only
 // what `s` names tells whose the input is.
 #[test]
@@ -264,8 +327,9 @@ fn a_path_literal_names_only_its_own_path() {
             "b",
             false,
         ),
-        // Not compared.
-        ("inputs.b.url = ../s/b;", "../s/b", false),
+        ("inputs.b.url = ../s/b;", "../s/b", true),
+        ("inputs.b.url = ../s/b;", "../s/c", false),
+        ("inputs.b.url = ../../s/b;", "../../s/b", false),
     ] {
         write(dir.path(), &[("s/flake.nix", &flake(declared))]);
         let root = snapshot(dir.path());
@@ -564,7 +628,11 @@ fn a_relative_flake_in_a_downloaded_flake_is_downloaded() {
         locker.resolve_with_source(&root, offline),
     ] {
         let err = result.unwrap_err().to_string();
-        assert!(err.contains(REFUSED), "{err}");
+        assert!(
+            err.contains("input 'sub/dep/lib': the local path")
+                && err.contains("from the flake.lock of the downloaded flake itself"),
+            "{err}"
+        );
     }
 
     // `dep` is below the user's `sub` and has `r`, which has `r2`, which names

@@ -26,9 +26,10 @@ pub(super) struct OwnFlakes<'a> {
 
 struct Reference {
     named: Named,
-    // The input path of the flake that names it, and its text.
+    // The input path of the flake that names it, its text and its directory.
     named_by: Vec<String>,
     flake_nix: Rc<str>,
+    dir: Rc<str>,
 }
 
 impl Reference {
@@ -39,7 +40,7 @@ impl Reference {
                 optional(recorded, "type") == Some("path")
                     && optional(recorded, "path").is_some_and(|relative| {
                         let path = &path[self.named_by.len()..];
-                        declare::names_literal(&self.flake_nix, path, relative)
+                        declare::names_literal(&self.flake_nix, &self.dir, path, relative)
                     })
             }
         }
@@ -90,10 +91,13 @@ impl<'a> OwnFlakes<'a> {
         let mut own = Self::default();
         let tree = Tree::Root(source);
         if tree.flake_nix(dir).as_deref() == Some(flake_nix)
-            && let Ok(references) = declare::references(flake_nix)
+            && let Ok(references) = declare::references(flake_nix, dir)
         {
-            let dir = dir.to_owned();
-            own.add(&[], flake_nix, references, Some(Place { tree, dir }));
+            let place = Place {
+                tree,
+                dir: dir.to_owned(),
+            };
+            own.add(&[], flake_nix, dir, references, Some(place));
         }
         own
     }
@@ -119,9 +123,10 @@ impl<'a> OwnFlakes<'a> {
         source: Source,
         flake_nix: &str,
     ) -> Result<(), BuildError> {
-        let references = declare::references(flake_nix)?;
-        self.absolute.insert(path.to_vec());
         let dir = optional(&source.locked, "dir").map_or(Some(String::new()), flake_directory);
+        let in_dir = dir.clone().unwrap_or_default();
+        let references = declare::references(flake_nix, &in_dir)?;
+        self.absolute.insert(path.to_vec());
         // Do not hold a source that no relative path needs.
         let relative = |(_, named): &(_, Named)| match named {
             Named::Reference(attrs) => is_local(attrs) && !names_local_path(attrs),
@@ -133,7 +138,7 @@ impl<'a> OwnFlakes<'a> {
                 tree: Tree::Input(Rc::new(source.archive)),
                 dir,
             });
-        self.add(path, flake_nix, references, place);
+        self.add(path, flake_nix, &in_dir, references, place);
         Ok(())
     }
 
@@ -142,9 +147,10 @@ impl<'a> OwnFlakes<'a> {
     pub(super) fn read_relative(&mut self, path: &[String], node: &Node) {
         if let Some(place) = self.locate(path, node)
             && let Some(flake_nix) = place.tree.flake_nix(&place.dir)
-            && let Ok(references) = declare::references(&flake_nix)
+            && let Ok(references) = declare::references(&flake_nix, &place.dir)
         {
-            self.add(path, &flake_nix, references, Some(place));
+            let dir = place.dir.clone();
+            self.add(path, &flake_nix, &dir, references, Some(place));
         }
     }
 
@@ -152,10 +158,11 @@ impl<'a> OwnFlakes<'a> {
         &mut self,
         path: &[String],
         flake_nix: &str,
+        dir: &str,
         references: Vec<(Vec<String>, Named)>,
         place: Option<Place<'a>>,
     ) {
-        let flake_nix: Rc<str> = flake_nix.into();
+        let (flake_nix, dir): (Rc<str>, Rc<str>) = (flake_nix.into(), dir.into());
         for (names, named) in references {
             self.references
                 .entry([path, &names].concat())
@@ -164,6 +171,7 @@ impl<'a> OwnFlakes<'a> {
                     named,
                     named_by: path.to_vec(),
                     flake_nix: flake_nix.clone(),
+                    dir: dir.clone(),
                 });
         }
         if let Some(place) = place {
@@ -207,7 +215,7 @@ impl<'a> OwnFlakes<'a> {
 
 // Follow a relative path from a directory of a source without leaving it, not
 // even to come back.
-fn join(dir: &str, path: &str) -> Option<String> {
+pub(super) fn join(dir: &str, path: &str) -> Option<String> {
     if path.starts_with('/') {
         return None;
     }
