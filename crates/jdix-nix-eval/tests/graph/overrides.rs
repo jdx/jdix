@@ -106,6 +106,16 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github://github.com/sample/original/release-26.05",
         "gitlab://gitlab.com/sample/original?ref=main",
         "sourcehut://git.sr.ht/~sample/original?ref=main",
+        "github:/sample/original",
+        "github:///sample/original/release-26.05",
+        "github:sample//original",
+        "github:sample/original//main",
+        "github:sample/original/ref//extra",
+        "github://github.com//sample/original",
+        "gitlab:/sample/original?ref=main",
+        "gitlab:/sample//original/main?host=gitlab.example.org",
+        "sourcehut:/~sample/original/main/",
+        "sourcehut://git.sr.ht//~sample/original",
         "github:sample/original/",
         "github:sample/original//",
         "github:sample/original/?dir=flakes/library",
@@ -556,10 +566,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "github:sample/original",
             "gitlab://github.com/sample/original",
         ),
-        consumer.replace(
-            "github:sample/original",
-            "sourcehut://git.sr.ht//~sample/original",
-        ),
+        consumer.replace("github:sample/original", "github://sample/original"),
+        consumer.replace("github:sample/original", "github://sample/original/main"),
         consumer.replace(
             "github:sample/original",
             "github:sample/original?dir=../library",
@@ -574,8 +582,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "github:sample/original?rev=0123456789abcdef",
         ),
         consumer.replace("github:sample/original", "github:sample/"),
-        consumer.replace("github:sample/original", "github:sample//original"),
-        consumer.replace("github:sample/original", "github:sample/original//main"),
+        consumer.replace("github:sample/original", "github:/sample//"),
         consumer.replace("github:sample/original", "github:sample/original/../"),
         consumer.replace("github:sample/original", "github:sample/original/?dir=../"),
         consumer.replace(
@@ -617,10 +624,6 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         consumer.replace(
             "github:sample/original",
             "gitlab:sample/original/pull/1/head",
-        ),
-        consumer.replace(
-            "github:sample/original",
-            "github:sample/original/ref//extra",
         ),
         consumer.replace(
             "github:sample/original",
