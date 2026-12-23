@@ -846,8 +846,8 @@ impl DevShellPlan {
             None => (None, PathBuf::from("/build"), None),
         };
         // Keep the private lower tree alive until the child has exited.
-        // The script, its name, the library paths and both directories.
-        let more = argv.len() + 6;
+        // The script, its name, both directories and the library paths.
+        let more = argv.len() + 4 + if libraries.is_some() { 2 } else { 0 };
         let (mut command, lower) =
             self.plan
                 .dev_command(etc.path(), root, text, libraries, more)?;
