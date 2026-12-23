@@ -309,8 +309,8 @@ pub(super) fn recipe(
                 urls: Vec::new(),
                 mirrors: None,
                 kind: Kind::GoModules(Box::new(parse(&attrs, method, inputs, input_outputs)?)),
-                // What is refused, such as a module without an approval, is only
-                // known once the source is read, and then no sibling is asked.
+                // A module without an approval can be refused after others were
+                // downloaded, and then no sibling is asked.
                 fallback: true,
             })
         })

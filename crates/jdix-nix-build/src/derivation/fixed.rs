@@ -15,6 +15,7 @@ use jdix_store::source::{Fetchzip, LargeSource, TarballLimits};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -93,6 +94,20 @@ impl<'a> Upstream<'a> {
                 body: None,
                 final_url: None,
             }),
+        }
+    }
+
+    /// The same transport, which sets `requested` once it is used.
+    fn watched<'b>(&'b mut self, requested: &'b Cell<bool>) -> Upstream<'b> {
+        match self {
+            Self::Get(fetch) => Upstream::Get(Box::new(move |url| {
+                requested.set(true);
+                fetch(url)
+            })),
+            Self::Send(send) => Upstream::Send(Box::new(move |request| {
+                requested.set(true);
+                send(request)
+            })),
         }
     }
 }
@@ -289,7 +304,7 @@ struct Recipe {
     mirrors: Option<MirrorList>,
     kind: Kind,
     /// Realize the output this way only when no sibling with the same
-    /// output has another ready recipe, see [Fixed::fallback].
+    /// output has another ready recipe, see [Fixed::rank].
     fallback: bool,
 }
 
@@ -474,7 +489,7 @@ impl Download {
         self.recipe.has_url(&self.drv, list)
     }
 
-    /// See [Fixed::fallback].
+    /// See [Fixed::rank].
     pub(crate) fn fallback(&self) -> bool {
         self.recipe.fallback
     }
@@ -755,11 +770,13 @@ impl Fixed {
         }
     }
 
-    /// Whether another ready recipe for the same output should be used
-    /// instead: this one tries a single URL that a script only predicts, or can
-    /// still refuse its source.
-    pub(super) fn fallback(&self) -> bool {
-        self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
+    /// The order among recipes for the same output, lowest first: one that
+    /// needs no input before one that reads a lockfile from a `src`, and a
+    /// fallback, which tries a single URL that a script only predicts or can
+    /// refuse its source after its first download, last.
+    pub(super) fn rank(&self) -> (bool, bool) {
+        let fallback = self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback);
+        (fallback, self.reads_src())
     }
 
     /// Whether it reads a lockfile from a `src` before it can download.
@@ -872,10 +889,31 @@ impl Fixed {
         ))
     }
 
+    /// Whether it can take the place of a recipe with the same output that
+    /// refuses its input. Only one that reads nothing except `inputs`, the
+    /// store base names of what the refusing one has, as nothing else was
+    /// planned for.
+    pub(super) fn can_replace(&self, inputs: &BTreeSet<&str>) -> bool {
+        let Ok(recipe) = &self.recipe else {
+            return false;
+        };
+        let list = match recipe.mirrors.as_ref().map(|list| &list.source) {
+            None => None,
+            Some(MirrorSource::Inline(text)) => Some(text.as_slice()),
+            Some(MirrorSource::Input(_)) => return false,
+        };
+        self.required_inputs()
+            .iter()
+            .all(|(_, name)| inputs.contains(name))
+            && recipe.has_url(&self.drv, list).unwrap_or(false)
+    }
+
     /// Reuse a receipt, or reserve a directory under `builds` and fill it
-    /// from the binary cache or by a native download.
+    /// from the binary cache or by a native download, with the first of this
+    /// recipe and `alternatives` that supports its input.
     pub(super) fn realize(
         &self,
+        alternatives: &[Fixed],
         builds: &Path,
         pool: &Pool,
         fetcher: Option<&mut Fetcher<'_>>,
@@ -896,15 +934,17 @@ impl Fixed {
                 ))
             })?;
             reserve(&directory)?;
-            let filled = self.fill(&directory, pool, fetcher).inspect_err(|_| {
-                // Only clean a reservation this invocation created, with the
-                // private state a substitution into it records beside it.
-                let _ = remove_tree(&directory);
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Ok(state) = jdix_store::state_directory(&directory) {
-                    let _ = remove_tree(&state);
-                }
-            })?;
+            let filled = self
+                .fill(alternatives, &directory, pool, fetcher)
+                .inspect_err(|_| {
+                    // Only clean a reservation this invocation created, with the
+                    // private state a substitution into it records beside it.
+                    let _ = remove_tree(&directory);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Ok(state) = jdix_store::state_directory(&directory) {
+                        let _ = remove_tree(&state);
+                    }
+                })?;
             receipts.insert(directory, filled.clone());
             filled
         };
@@ -920,6 +960,7 @@ impl Fixed {
 
     fn fill(
         &self,
+        alternatives: &[Fixed],
         directory: &Path,
         pool: &Pool,
         fetcher: &mut Fetcher<'_>,
@@ -929,6 +970,37 @@ impl Fixed {
         {
             return Ok((object, FixedSource::Cache));
         }
+        let mut refusal = None;
+        for fixed in std::iter::once(self).chain(alternatives) {
+            // A recipe can refuse an input that it has only now read. That is
+            // the one failure that leaves the output to another recipe, and
+            // only before the first request: a failed download, a mismatch or
+            // anything else about received data is final.
+            let requested = Cell::new(false);
+            let mut watched = Fetcher {
+                upstream: fetcher.upstream.watched(&requested),
+                cache: None,
+                public_go_proxy: fetcher.public_go_proxy,
+            };
+            match fixed.fetch(directory, pool, &mut watched) {
+                Err(error @ Unsupported(_)) if !requested.get() => {
+                    refusal.get_or_insert(error);
+                    remove_tree(directory)?;
+                    reserve(directory)?;
+                }
+                result => return result,
+            }
+        }
+        Err(refusal.expect("at least one recipe was tried"))
+    }
+
+    /// Realize the output natively with this recipe.
+    fn fetch(
+        &self,
+        directory: &Path,
+        pool: &Pool,
+        fetcher: &mut Fetcher<'_>,
+    ) -> Result<(LocalObject, FixedSource), BuildError> {
         let recipe = self.recipe.as_ref().map_err(|reason| {
             Unsupported(format!("fixed-output derivation {}: {reason}", self.drv))
         })?;
