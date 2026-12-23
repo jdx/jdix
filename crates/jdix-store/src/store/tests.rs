@@ -447,8 +447,8 @@ fn unsigned_transfer_fields_may_be_stale() {
 #[test]
 fn transferred_bytes_count_against_the_closure_budget() {
     // FileSize no longer bounds a transfer, so the closure limit counts
-    // the bytes actually read, and an uncompressed NAR keeps the 1 GiB
-    // per-object transfer cap.
+    // the bytes actually read, and an object over the NAR limit is never
+    // transferred, whoever made it.
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path();
     let cache = Cache::new(&tree("bin", "bin"), &tree("bin", "bin"));
@@ -479,7 +479,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
 
     let uncompressed = Object {
         compression: Compression::None,
-        nar_size: MAX_FILE_SIZE + 1,
+        nar_size: MAX_NAR_SIZE + 1,
         ..object.clone()
     };
     let mut never = |_: &str| -> io::Result<&[u8]> { unreachable!("no transfer") };

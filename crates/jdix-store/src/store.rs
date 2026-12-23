@@ -4,7 +4,7 @@ use crate::{
 };
 use crate::{
     derivation::FixedHash,
-    metadata::{MAX_CLOSURE_SIZE, MAX_FILE_SIZE, PREFIX},
+    metadata::{MAX_CLOSURE_SIZE, MAX_NAR_SIZE, PREFIX, transfer_limit},
 };
 use jdix_core::progress::Task;
 use rustix::fs::fsync;
@@ -1705,29 +1705,30 @@ fn open_verified<R: Read>(
     // within the per-object bound, before anything decodes it, and its
     // actual bytes count against the closure's transfer budget.
     let (size, hash) = (object.nar_size, &object.nar_hash);
-    if object.compression == Compression::None && size > MAX_FILE_SIZE {
+    if size > MAX_NAR_SIZE {
         return Err(invalid("size exceeded"));
     }
+    let limit = transfer_limit(size);
     let transfer = Metered {
         inner: fetch(&object.url)?,
         budget,
     };
     let archive = match object.compression {
         Compression::Zstd => {
-            let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
+            let transfer = spooled_file(store, transfer, limit)?;
             let mut decoder = zstd::Decoder::new(transfer)?;
             decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
             verified_file(store, decoder, size, hash)?
         }
         Compression::Xz => {
-            let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
+            let transfer = spooled_file(store, transfer, limit)?;
             let decoder = lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
             verified_file(store, decoder, size, hash)?
         }
         Compression::Bzip2 => {
             // Parallel compressors write several streams one after another.
             // The decoder needs at most a few MiB.
-            let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
+            let transfer = spooled_file(store, transfer, limit)?;
             let decoder = bzip2::read::MultiBzDecoder::new(transfer);
             verified_file(store, decoder, size, hash)?
         }
