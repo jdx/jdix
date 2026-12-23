@@ -1,7 +1,7 @@
 //! [Registry::install_concurrent] keeps every guarantee of
 //! [Registry::install] while objects arrive in any order and share one flush.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 const PROOFS: &str = ".mise-pkg-roots-v1/narinfo-v1";
@@ -349,7 +349,8 @@ fn a_root_claimed_during_the_downloads_stops_publication() {
     let claimed = Mutex::new(None);
     let error = registry
         .install_concurrent(chain.client(), &path(0), 8, |key| {
-            if chain.archive(key) == Some(0) {
+            // The first to be published, so nothing is yet.
+            if chain.archive(key) == Some(3) {
                 *claimed.lock().unwrap() = Some(registry.lease(&wrong).unwrap());
             }
             chain.fetch(key)
@@ -360,12 +361,10 @@ fn a_root_claimed_during_the_downloads_stops_publication() {
         error.to_string().contains("registered root disagrees"),
         "{error}"
     );
-    assert!(store.join(name(1)).symlink_metadata().is_err());
-    assert!(store.join(name(0)).symlink_metadata().is_err());
+    // What precedes the conflict is installed with its proof.
+    assert_eq!(chain.installed(&store), [2, 3]);
+    assert_eq!(proofs(&store).len(), 2);
     assert_eq!(stages(&store), 0);
-    // Every object that was published has its proof.
-    let recorded = registry.signed(&path(3)).unwrap().is_some();
-    assert_eq!(recorded, store.join(name(3)).exists());
     drop(claimed.into_inner().unwrap());
     chain
         .install(&registry)
@@ -496,13 +495,17 @@ fn interrupted_install_process() {
     }
     let registry = Registry::open(Path::new("store")).unwrap();
     let chain = Chain::new(6);
-    let staged = AtomicBool::new(false);
     let _ = registry.install_concurrent(chain.client(), &path(0), 8, |key| {
-        if chain.archive(key) == Some(0) {
-            // Let the others reach staging, then lose the process.
-            std::thread::sleep(Duration::from_millis(200));
-            staged.store(stages(Path::new("store")) > 0, Ordering::SeqCst);
-            std::process::exit(if staged.load(Ordering::SeqCst) { 17 } else { 1 });
+        // Later objects cannot be published before this one, whether or not
+        // the filesystem batches, so they stay staged.
+        if chain.archive(key) == Some(3) {
+            for _ in 0..500 {
+                if stages(Path::new("store")) >= 3 {
+                    std::process::exit(17);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::process::exit(1);
         }
         chain.fetch(key)
     });

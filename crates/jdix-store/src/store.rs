@@ -1318,7 +1318,8 @@ fn shared(ctx: &InstallContext<'_>, object: &Object) -> io::Result<bool> {
 /// Publish objects from a flushed `batch` under one hold of the registry's
 /// publication lock, with one sync for all their renames before any is
 /// reported. Stops before an object that another installer published first,
-/// and returns it to be verified without the lock.
+/// and returns it to be verified without the lock. An object the registry
+/// refuses fails the install, but not the ones before it.
 ///
 /// Also returns the objects that were renamed and reported, which a later
 /// failure in the batch leaves in the store.
@@ -1334,13 +1335,23 @@ fn publish_locked<'a, 'l>(
         source,
     };
     // The lock keeps every other claim on these names out until it is
-    // released, so one check covers the batch.
+    // released, so one check covers the batch. Only after a failure look for
+    // the first object it concerns.
+    let mut admitted = objects.len();
+    let mut stopped = Ok(None);
     if let Err(source) = check(InstallEvent::Publishing(objects)) {
-        return (Vec::new(), Err(store_error(source)));
+        let refused = objects.iter().enumerate().find_map(|(index, object)| {
+            let refusal = check(InstallEvent::Publishing(&[object])).err()?;
+            Some((index, object.store_path.clone(), refusal))
+        });
+        // Trust none of them if each passes by itself.
+        let (index, path, source) =
+            refused.unwrap_or_else(|| (0, ctx.store.display().to_string(), source));
+        admitted = index;
+        stopped = Err(Error::Store { path, source });
     }
     let mut published = Vec::new();
-    let mut stopped = Ok(None);
-    for (object, path, links, mut staged) in batch.by_ref() {
+    for (object, path, links, mut staged) in batch.by_ref().take(admitted) {
         match rename_staged(&mut staged, &path, &links) {
             Ok(true) => published.push(object),
             Ok(false) => {
