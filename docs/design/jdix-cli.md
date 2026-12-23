@@ -959,7 +959,7 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
 | `accept-flake-config` | The nixConfig trust decision. |
 | `experimental-features`, `extra-experimental-features` | Ignored. |
-| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does: a flake's package that no binary cache has is refused, even if it was built locally before. Reuse that never gets as far as a build still works: a store path named directly, and a development environment that jdix kept from an earlier run. |
+| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does. A flake's package that only a local build can provide is refused, even if an earlier run built it. Anything that needs no build still works, such as a download from a cache or by pinned hash, a store path named directly, or a development environment that jdix kept. |
 | `warn-dirty` | `false` suppresses the dirty warning. |
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
@@ -971,8 +971,9 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 
 `max-jobs` limits how many derivations build at once, and `cores` is what each builder
 gets as `NIX_BUILD_CORES`. A derivation starts once everything it depends on is built.
-Fixed-output downloads are not builds: they run one at a time, beside the builds. After a
-failure no other build starts, and those already running finish.
+Fixed-output downloads are not builds: they run one at a time, and beside the builds when
+several of those can run at once. With one job, or a single build, everything runs in
+graph order. After a failure no other build starts, and those already running finish.
 
 Upstream defaults to `max-jobs = 1` and `cores = 0`, one build with every CPU. jdix
 shares the same CPUs between several builds. Without either setting, jobs times cores is
