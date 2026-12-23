@@ -5,6 +5,7 @@
 
 mod declare;
 mod graph;
+mod own;
 pub(super) mod reference;
 
 use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, git};
@@ -16,6 +17,7 @@ use jdix_store::source::{
     LargeSource, PinnedArchive, TarballLimits, nar_from_directory, nar_from_tarball,
     nar_from_unpinned_tarball,
 };
+use own::OwnFlakes;
 use reference::{Attrs, redact_url};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
@@ -33,8 +35,8 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 
 /// Resolves a flake's inputs into a v7 `flake.lock`.
 ///
-/// Only the root `flake.nix` text and the current lock text are needed:
-/// the flake's own source is never read. Inputs are fetched through the
+/// Only the root `flake.nix` text and the current lock text are needed. The
+/// flake's own source is read only if [Self::resolve_with_source] gets it. Inputs are fetched through the
 /// same transport as [crate::FetchedSources::fetch_with], plus the local
 /// filesystem for `path:` and `git+file:` inputs.
 ///
@@ -62,8 +64,11 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 ///
 /// Only the user's own flakes can name an absolute local path or repository:
 /// the root (unless [Self::downloaded_root] says it was downloaded), a flake
-/// that such a flake names by a local path, and [Self::override_input]. An
-/// input with a local path that a downloaded flake or its `flake.lock` names
+/// that such a flake names by a local path, and [Self::override_input]. A flake
+/// at a relative path is part of the flake that names it. To update a local path
+/// that one names for an input of a downloaded flake, the locker has to read it,
+/// so [Self::resolve] refuses that below the root and
+/// [Self::resolve_with_source] does not. An input with a local path that a downloaded flake or its `flake.lock` names
 /// is refused before the path is opened. An entry that the root's lock already
 /// has is kept.
 ///
@@ -224,6 +229,35 @@ impl FlakeLocker {
         &self,
         send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<LockOutcome, BuildError> {
+        self.resolve_in(None, send)
+    }
+
+    /// As [Self::resolve], with the source that the root's `flake.nix` comes
+    /// from. An update can then read the user's flakes at relative paths in it,
+    /// to see which local paths they name. The result is otherwise the same.
+    /// The source of a [Self::downloaded_root] is not used, nor is one whose
+    /// `flake.nix` is not the text given to [Self::new].
+    pub fn resolve_with_source<R: Read>(
+        &self,
+        source: &crate::LocalFlake,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<LockOutcome, BuildError> {
+        // Only an update of single inputs reads it.
+        if self.downloaded_root || !matches!(self.update, Update::Inputs(_)) {
+            return self.resolve(send);
+        }
+        self.resolve_in(Some((source.source()?, source.flake_dir())), send)
+    }
+
+    fn resolve_in<R: Read>(
+        &self,
+        source: Option<(LargeSource<'_>, &str)>,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<LockOutcome, BuildError> {
+        let own = match &source {
+            Some((source, dir)) => OwnFlakes::of_root(source, dir, &self.flake_nix),
+            None => OwnFlakes::default(),
+        };
         let old = self.lock.as_deref().map(Graph::parse).transpose()?;
         let mut resolver = Resolver {
             send,
@@ -233,7 +267,7 @@ impl FlakeLocker {
             update: &self.update,
             copied: HashMap::new(),
             downloaded: self.downloaded_root.then(Vec::new).into_iter().collect(),
-            own_references: BTreeMap::new(),
+            own,
             fetched: HashMap::new(),
             remaining: TarballLimits {
                 nar_bytes: MAX_NAR_BYTES,
@@ -547,9 +581,8 @@ struct Resolver<'a, S> {
     copied: HashMap<(usize, usize), usize>,
     // The paths of the flakes that are not the user's own.
     downloaded: BTreeSet<Vec<String>>,
-    // The references, by input path, that reused flakes of the user name.
-    // See [Resolver::read_own_references].
-    own_references: BTreeMap<Vec<String>, Vec<Attrs>>,
+    // What flakes of the user name. See [Resolver::read_own_flake].
+    own: OwnFlakes<'a>,
     fetched: HashMap<String, Rc<Fetched>>,
     remaining: TarballLimits,
 }
@@ -770,7 +803,7 @@ where
         if declared_by.is_some() || !(is_local(&old.original) || is_local(&old.locked)) {
             self.downloaded.insert(path.to_vec());
         }
-        self.read_own_references(path, lock, node)?;
+        self.read_own_flake(path, lock, node)?;
         let above = self.nearest_download(path);
         let prefix = self.olds[lock].prefix.clone();
         let mut wants = BTreeMap::new();
@@ -780,9 +813,7 @@ where
             let want = match edge {
                 Edge::Node(child) => {
                     let child = &self.olds[lock].graph.nodes[*child];
-                    let own = self.own_references.get(&child_path).is_some_and(|own| {
-                        own.iter().any(|own| same_declaration(&child.original, own))
-                    });
+                    let own = self.own.names(&child_path, &child.original);
                     Want::Input {
                         original: child.original.clone(),
                         unread_options: false,
@@ -838,7 +869,7 @@ where
     // Record the references that the user's own flake at `path` names, for its
     // inputs and as overrides below them. Read the flake only when an update
     // needs that, and in the revision that the lock keeps.
-    fn read_own_references(
+    fn read_own_flake(
         &mut self,
         path: &[String],
         lock: usize,
@@ -848,37 +879,30 @@ where
             return Ok(());
         }
         let old = self.olds[lock].graph.nodes[node].clone();
-        let fetched =
-            if optional(&old.original, "type") == Some("path") && names_local_path(&old.original) {
-                // A directory has no older revision to read.
-                self.fetch(path, &old.original, old.flake)?
-            } else if names_local_path(&old.locked) {
-                self.fetch_locked(path, &old.locked, old.flake)?
-            } else {
-                // The source of a relative path is not known here.
-                return Ok(());
-            };
-        let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
-        let declarations = declare::inputs(flake_nix).map_err(|err| in_input(path, err))?;
-        self.collect_own_references(path, declarations);
-        Ok(())
-    }
-
-    fn collect_own_references(
-        &mut self,
-        path: &[String],
-        declarations: BTreeMap<String, Declaration>,
-    ) {
-        for (name, declaration) in declarations {
-            let path = [path, &[name]].concat();
-            if let Some(reference) = declaration.reference {
-                self.own_references
-                    .entry(path.clone())
-                    .or_default()
-                    .push(reference);
-            }
-            self.collect_own_references(&path, declaration.inputs);
+        // A directory has no older revision to read.
+        let live =
+            optional(&old.original, "type") == Some("path") && names_local_path(&old.original);
+        let label = path.join("/");
+        let limits = self.limits();
+        let source = if live {
+            resolve_source(&mut self.send, &old.original, limits, &label)?
+        } else if names_local_path(&old.locked) {
+            fetch_locked_source(&mut self.send, &old.locked, limits, &label)?
+        } else {
+            // It has a relative path, in a source that was read before. If it
+            // was not, the update is refused.
+            self.own.read_relative(path, &old);
+            return Ok(());
+        };
+        let fetched = self.finish(&source, old.flake, &label)?;
+        if live {
+            self.fetched
+                .insert(fetch_key(&old.original, old.flake), fetched.clone());
         }
+        let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
+        self.own
+            .read_absolute(path, source, flake_nix)
+            .map_err(|err| in_input(path, err))
     }
 
     // Whether an update resolves a local path below the old node at `path`
@@ -902,6 +926,18 @@ where
                         return false;
                     };
                     current = &nodes[*child];
+                    // An override decides without the flakes above it, for the
+                    // updated input and for one that it replaces above that.
+                    let last = depth + 1 == names.len();
+                    let input = [path, &names[..=depth]].concat();
+                    if self.overrides.get(&input).is_some_and(|rule| {
+                        rule.follows.is_some()
+                            || rule.reference.as_ref().is_some_and(|reference| {
+                                last || !same_declaration(&current.original, reference)
+                            })
+                    }) {
+                        return false;
+                    }
                 }
                 unclear && !names.is_empty() && names_local_path(&current.original)
             })
@@ -953,14 +989,14 @@ where
         original: &Attrs,
         flake: bool,
     ) -> Result<Rc<Fetched>, BuildError> {
-        let key = format!("{flake}{}", Value::Object(original.clone()));
+        let key = fetch_key(original, flake);
         if let Some(fetched) = self.fetched.get(&key) {
             return Ok(fetched.clone());
         }
         let label = path.join("/");
         let limits = self.limits();
         let source = resolve_source(&mut self.send, original, limits, &label)?;
-        let fetched = self.finish(source, flake, &label)?;
+        let fetched = self.finish(&source, flake, &label)?;
         self.fetched.insert(key, fetched.clone());
         Ok(fetched)
     }
@@ -974,23 +1010,27 @@ where
         let label = path.join("/");
         let limits = self.limits();
         let source = fetch_locked_source(&mut self.send, locked, limits, &label)?;
-        self.finish(source, flake, &label)
+        self.finish(&source, flake, &label)
     }
 
     fn finish(
         &mut self,
-        source: Source,
+        source: &Source,
         flake: bool,
         label: &str,
     ) -> Result<Rc<Fetched>, BuildError> {
         self.charge(&source.archive);
-        let files = read_flake(&source, flake, label)?;
+        let files = read_flake(source, flake, label)?;
         Ok(Rc::new(Fetched {
-            locked: source.locked,
+            locked: source.locked.clone(),
             flake_nix: files.flake_nix,
             flake_lock: files.flake_lock,
         }))
     }
+}
+
+fn fetch_key(original: &Attrs, flake: bool) -> String {
+    format!("{flake}{}", Value::Object(original.clone()))
 }
 
 /// Whether a reference reads an absolute path of this machine. The null device

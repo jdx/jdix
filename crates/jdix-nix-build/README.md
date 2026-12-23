@@ -572,7 +572,7 @@ An input whose URL a parent flake overrides can use the same forms. Its path is 
 
 ### Local inputs of downloaded flakes
 
-`FlakeLocker` resolves an absolute `path:` or `git+file:` input only if the user names it: in the root flake, in a flake that this one names by a local path, or with `override_input`. An input with a local path that a downloaded flake or its `flake.lock` names is refused before the path is opened, although Nix 2.36.0 accepts it. An entry that the root's lock already has is kept until it is updated. Call `downloaded_root()` if the root flake itself was downloaded, for example with `fetch_flake`: `FlakeLocker` only gets its text and cannot tell.
+`FlakeLocker` resolves an absolute `path:` or `git+file:` input only if the user names it: in the root flake, in a flake that this one names by a local path, or with `override_input`. An input with a local path that a downloaded flake or its `flake.lock` names is refused before the path is opened, although Nix 2.36.0 accepts it. An entry that the root's lock already has is kept until it is updated. Call `downloaded_root()` if the root flake itself was downloaded, for example with `fetch_flake`: `FlakeLocker` only gets its text and cannot tell. A flake at a relative path belongs to the flake that names it. If your root has one that names a local path for an input of a downloaded flake, updating that single input needs the root's source: use `resolve_with_source` with the root's `LocalFlake`. `resolve` refuses that update, and otherwise gives the same result.
 
 ### Bind a nested flake or a Git root with submodules
 

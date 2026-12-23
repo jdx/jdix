@@ -831,7 +831,8 @@ jdix flake update [input...] [--flake <flake-ref>]
   the input's own.
 - An absolute `path:` or `git+file:` input is resolved only if the user names it: in the
   top-level local flake, in a flake that this one names by a local path, or with
-  `--override-input`. One that a downloaded flake or its `flake.lock` names is refused
+  `--override-input`. A flake at a relative path belongs to the flake that names it.
+  One that a downloaded flake or its `flake.lock` names is refused
   before the path is opened. Nix 2.36.0 accepts it. An entry that the current lock already
   has is kept.
 - jdix never fetches the global registry (see [Flake references](#flake-references)).

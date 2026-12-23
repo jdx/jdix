@@ -115,7 +115,7 @@ jdix eval --expr '1 + 2' --json
 
 Your own flakes can name a Git repository (`git+file:///work/lib`) or a directory (`path:/work/lib`) on your machine as an input. So can a flake that one of your flakes names this way. Any flake in a local directory counts as yours, including a repository that you cloned, so read the inputs of a clone before you lock it. `jdix` can lock an absolute `path:` input, but cannot evaluate it yet.
 
-A flake that `jdix` downloaded cannot. When `jdix lock`, `jdix update` or `--override-input` creates or updates a lock, an absolute local path that comes from a downloaded flake or its `flake.lock` is refused before `jdix` opens it. This is stricter than Nix 2.36.0, which accepts such an input. Relative inputs inside the downloaded source are not affected.
+A flake that `jdix` downloaded cannot. When `jdix lock`, `jdix update` or `--override-input` creates or updates a lock, an absolute local path that comes from a downloaded flake or its `flake.lock` is refused before `jdix` opens it. This is stricter than Nix 2.36.0, which accepts such an input. Relative inputs inside the downloaded source are not affected. A flake at a relative path belongs to the flake that names it: `./sub` in your own flake is yours too, and `./sub` in a downloaded flake is not.
 
 The error names the input and the flake that declares it. To supply a local path yourself, set it in your `flake.nix`, for example with `inputs.dep.inputs.lib.url = "git+file:///work/lib"`. To use it for one command only, pass it on the command line:
 

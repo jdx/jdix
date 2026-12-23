@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 mod local_inputs;
+mod relative_flakes;
 
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

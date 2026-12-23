@@ -40,6 +40,112 @@ pub(super) fn inputs(flake_nix: &str) -> Result<BTreeMap<String, Declaration>, B
     Ok(out)
 }
 
+/// How a flake names an input.
+pub(super) enum Named {
+    Reference(Attrs),
+    /// By a path literal, whose text is not known. See [names_literal].
+    Literal,
+}
+
+/// The references that a flake names, by input path from that flake: for its
+/// inputs and as overrides below them. One that this module cannot read is left
+/// out, so a caller must not take its absence for an answer.
+pub(super) fn references(flake_nix: &str) -> Result<Vec<(Vec<String>, Named)>, BuildError> {
+    let inputs = match evaluate(flake_nix) {
+        Ok(inputs) => inputs,
+        // A path literal as a URL stops the evaluation. Put `true` in its place,
+        // which is no valid URL. The flake is an expression of its own here.
+        Err(err) => evaluate(&format!(
+            "{{ inputs = let flake = (\n{flake_nix}\n); {MARK_LITERALS} in mark (flake.inputs or {{ }}); }}"
+        ))
+        .map_err(|_| err)?,
+    };
+    let mut out = Vec::new();
+    for (name, value) in inputs {
+        if name != "self" {
+            collect_references(vec![name], value, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+const MARK_LITERALS: &str = "
+  mark = inputs: if !builtins.isAttrs inputs then inputs else
+    builtins.mapAttrs (name: input: if !builtins.isAttrs input then input else input
+      // (if builtins.isPath (input.url or null) then { url = true; } else { })
+      // (if input ? inputs then { inputs = mark input.inputs; } else { })) inputs;";
+
+/// Whether the URL that a flake has for the input at `path` is a path literal
+/// for `relative`, a path from the flake's own directory. A literal that starts
+/// above that directory is not compared.
+pub(super) fn names_literal(flake_nix: &str, path: &[String], relative: &str) -> bool {
+    let plain = |text: &str, more: &[u8]| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || more.contains(&byte))
+    };
+    if !path.iter().all(|name| plain(name, b"_-")) || !plain(relative, b"+-._/") {
+        return false;
+    }
+    let select: String = path
+        .iter()
+        .map(|name| format!(".inputs.\"{name}\""))
+        .collect();
+    let question = format!("{{ inputs.same = (\n{flake_nix}\n){select}.url == ./{relative}; }}");
+    evaluate(&question).is_ok_and(|answer| answer.get("same") == Some(&Value::Bool(true)))
+}
+
+fn collect_references(path: Vec<String>, value: Value, out: &mut Vec<(Vec<String>, Named)>) {
+    let Value::Attrs(mut fields) = value else {
+        return;
+    };
+    if path.len() > MAX_DEPTH {
+        return;
+    }
+    if let Some(Value::Attrs(children)) = fields.remove("inputs") {
+        for (name, value) in children {
+            collect_references([path.as_slice(), &[name]].concat(), value, out);
+        }
+    }
+    let reference = match fields.get("url") {
+        Some(Value::Bool(true)) => {
+            out.push((path, Named::Literal));
+            return;
+        }
+        Some(Value::String(url)) if fields.keys().all(|key| key == "url" || key == "flake") => {
+            relative_url(url)
+        }
+        _ => None,
+    };
+    let reference = reference.or_else(|| {
+        declaration(&path.join("/"), &Value::Attrs(fields), 0)
+            .ok()?
+            .reference
+    });
+    out.extend(reference.map(|reference| (path, Named::Reference(reference))));
+}
+
+// A relative path as a URL, as Nix locks it. Any other first component without a
+// scheme is a registry name. Nix locks a run of slashes as one.
+fn relative_url(url: &str) -> Option<Attrs> {
+    let bare = matches!(url.split('/').next(), Some("." | ".."));
+    let mut path = url
+        .strip_prefix("path:")
+        .or(bare.then_some(url))?
+        .to_owned();
+    while path.contains("//") {
+        path = path.replace("//", "/");
+    }
+    if path.is_empty() || path.starts_with('/') || path.contains(['?', '#', '%']) {
+        return None;
+    }
+    let mut attrs = Attrs::new();
+    attrs.insert("type".into(), "path".into());
+    attrs.insert("path".into(), path.into());
+    Some(attrs)
+}
+
 /// The `inputs.self` option that makes a flake's Git tree need more files than
 /// its own commit has, if one is set.
 pub(super) fn self_request(flake_nix: &str) -> Result<Option<&'static str>, BuildError> {

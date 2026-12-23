@@ -1925,4 +1925,62 @@ mod tests {
         assert!(err.contains("the downloaded flake itself"), "{err}");
         lock(&flake, &["a", "b"]).unwrap();
     }
+
+    #[test]
+    fn a_relative_flake_of_a_downloaded_flake_is_not_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, dep) = (dir.path().join("app"), dir.path().join("dep"));
+        fs::create_dir_all(app.join("sub")).unwrap();
+        fs::create_dir(&dep).unwrap();
+        fs::write(dep.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        let local = dep.canonicalize().unwrap();
+        fs::write(
+            app.join("flake.nix"),
+            r#"{ inputs.sub = { type = "path"; path = "./sub"; }; outputs = _: { }; }"#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("sub/flake.nix"),
+            format!(
+                r#"{{ inputs.a.url = "github:o/a"; inputs.a.inputs.b.url = "path:{}"; outputs = _: {{ }}; }}"#,
+                local.display()
+            ),
+        )
+        .unwrap();
+        let sub = serde_json::json!({ "type": "path", "path": "./sub" });
+        let a = serde_json::json!({ "type": "github", "owner": "o", "repo": "a" });
+        let b = serde_json::json!({ "type": "path", "path": local });
+        let lock = serde_json::json!({ "version": 7, "root": "root", "nodes": {
+            "root": { "inputs": { "sub": "sub" } },
+            "sub": { "inputs": { "a": "a" }, "original": sub, "locked": sub, "parent": [] },
+            "a": { "inputs": { "b": "b" }, "original": a, "locked": a },
+            "b": { "original": b, "locked": b },
+        }});
+        fs::write(app.join("flake.lock"), lock.to_string()).unwrap();
+        let mut flake = Flake {
+            snapshot: jdix_nix_build::LocalFlake::snapshot(&app, |_| true).unwrap(),
+            root: app,
+            flake_dir: String::new(),
+            git: None,
+            last_modified: 0,
+            remote: None,
+        };
+        let update = |flake: &Flake| {
+            override_locker(flake, &[])
+                .unwrap()
+                .update_inputs(["sub/a/b"])
+                .resolve_with_source(&flake.snapshot, |request| -> io::Result<io::Empty> {
+                    panic!("{}", request.url)
+                })
+        };
+        assert_eq!(update(&flake).unwrap().changes().len(), 1);
+        flake.remote = Some(crate::source::RemoteInfo {
+            original: serde_json::json!({}),
+            resolved: serde_json::json!({}),
+            locked: serde_json::json!({}),
+        });
+        let err = update(&flake).unwrap_err().to_string();
+        assert!(err.contains("input 'sub/a/b'"), "{err}");
+        assert!(err.contains("cannot update the local path"), "{err}");
+    }
 }
