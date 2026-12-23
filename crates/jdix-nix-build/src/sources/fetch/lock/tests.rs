@@ -10,8 +10,10 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 
+mod kept_overrides;
 mod local_inputs;
 mod relative_flakes;
+mod relative_parents;
 
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

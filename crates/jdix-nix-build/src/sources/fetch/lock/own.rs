@@ -47,11 +47,59 @@ impl Reference {
     }
 }
 
+/// Where the files of a flake are.
 #[derive(Clone)]
-struct Place<'a> {
+pub(super) struct Place<'a> {
     tree: Tree<'a>,
-    // The directory of the flake in it, or empty.
-    dir: String,
+    /// The directory of the flake in it, or empty.
+    pub(super) dir: String,
+}
+
+impl<'a> Place<'a> {
+    /// The flake of an input, unless evaluation refuses its directory.
+    pub(super) fn of_input(source: Source) -> Option<Self> {
+        Some(Self {
+            dir: directory(&source)?,
+            tree: Tree::Input(Rc::new(source.archive)),
+        })
+    }
+
+    /// A flake at a relative path from this one, in the same source.
+    pub(super) fn join(&self, relative: &str) -> Option<Self> {
+        Some(Self {
+            tree: self.tree.clone(),
+            dir: join(&self.dir, relative)?,
+        })
+    }
+
+    pub(super) fn flake_nix(&self) -> Option<String> {
+        self.tree.flake_nix(&self.dir)
+    }
+}
+
+fn directory(source: &Source) -> Option<String> {
+    optional(&source.locked, "dir").map_or(Some(String::new()), flake_directory)
+}
+
+/// For an entry with a relative path, the input path of the flake that names it
+/// and the path from there. Evaluation accepts nothing else in such an entry.
+pub(super) fn relative_place(node: &Node) -> Option<(Vec<String>, String)> {
+    if node.locked != node.original
+        || node.original.len() != 2
+        || optional(&node.original, "type") != Some("path")
+        || names_local_path(&node.original)
+    {
+        return None;
+    }
+    let relative = optional(&node.original, "path")?.to_owned();
+    let Value::Array(names) = node.extra.get("parent")? else {
+        return None;
+    };
+    let parent = names
+        .iter()
+        .map(|name| name.as_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    Some((parent, relative))
 }
 
 #[derive(Clone)]
@@ -102,6 +150,10 @@ impl<'a> OwnFlakes<'a> {
         own
     }
 
+    pub(super) fn place(&self, path: &[String]) -> Option<Place<'a>> {
+        self.places.get(path).cloned()
+    }
+
     /// Whether one of these flakes names `reference` for the input at `path`.
     pub(super) fn names(&self, path: &[String], reference: &Attrs) -> bool {
         self.named(path, reference).next().is_some()
@@ -123,7 +175,7 @@ impl<'a> OwnFlakes<'a> {
         source: Source,
         flake_nix: &str,
     ) -> Result<(), BuildError> {
-        let dir = optional(&source.locked, "dir").map_or(Some(String::new()), flake_directory);
+        let dir = directory(&source);
         let in_dir = dir.clone().unwrap_or_default();
         let references = declare::references(flake_nix, &in_dir)?;
         self.absolute.insert(path.to_vec());
@@ -146,7 +198,7 @@ impl<'a> OwnFlakes<'a> {
     /// names it and has it in its source.
     pub(super) fn read_relative(&mut self, path: &[String], node: &Node) {
         if let Some(place) = self.locate(path, node)
-            && let Some(flake_nix) = place.tree.flake_nix(&place.dir)
+            && let Some(flake_nix) = place.flake_nix()
             && let Ok(references) = declare::references(&flake_nix, &place.dir)
         {
             let dir = place.dir.clone();
@@ -180,33 +232,18 @@ impl<'a> OwnFlakes<'a> {
     }
 
     fn locate(&self, path: &[String], node: &Node) -> Option<Place<'a>> {
-        // Evaluation accepts nothing else in such an entry.
-        if node.locked != node.original
-            || node.original.len() != 2
-            || optional(&node.original, "type") != Some("path")
-        {
-            return None;
-        }
-        let relative = optional(&node.original, "path")?;
-        let parent: Vec<&str> = match node.extra.get("parent")? {
-            Value::Array(names) => names.iter().map(Value::as_str).collect::<Option<_>>()?,
-            _ => return None,
-        };
+        let (parent, relative) = relative_place(node)?;
         // The flake that names the path must be the one that the lock records.
         let named_by = self
             .named(path, &node.original)
             .find(|flake| self.is_parent(flake, &parent))?;
-        let place = self.places.get(named_by)?;
-        Some(Place {
-            tree: place.tree.clone(),
-            dir: join(&place.dir, relative)?,
-        })
+        self.places.get(named_by)?.join(&relative)
     }
 
-    // The locker copies `parent` as it is from the lock of an input, where it
-    // starts at that input. So the path can also start at a flake above this one
-    // that has its own source.
-    fn is_parent(&self, flake: &[String], parent: &[&str]) -> bool {
+    // Earlier releases copied `parent` as it was from the lock of an input, where
+    // it starts at that input. So in their locks the path can also start at a flake
+    // above this one that has its own source.
+    fn is_parent(&self, flake: &[String], parent: &[String]) -> bool {
         (0..=flake.len())
             .filter(|&start| start == 0 || self.absolute.contains(&flake[..start]))
             .any(|start| flake[start..] == *parent)

@@ -769,12 +769,19 @@ fn a_relative_flake_does_not_vouch_for_a_downloaded_one() {
             }
             let lock = lock.to_string();
             setup.assert_refused(&root, &lock, input);
-            // An update of `dep` itself uses its own declarations.
+            // An update of `dep` itself uses its own declarations and what `sub`
+            // overrides.
             let result = setup
                 .locker(&root, &lock, "sub/dep")
                 .resolve_with_source(&root, |request| fake.send(request));
             let err = result.unwrap_err().to_string();
-            assert!(err.contains("downloaded flake of input 'sub/dep'"), "{err}");
+            // `sub` replaces `q`, but with a path that cannot be locked.
+            let expected = if input == "sub/dep/q/x" {
+                "input 'sub/dep/q': the override in the flake of input 'sub' cannot be locked"
+            } else {
+                "downloaded flake of input 'sub/dep'"
+            };
+            assert!(err.contains(expected), "{err}");
         }
     }
 }
@@ -859,14 +866,14 @@ fn a_source_with_another_flake_is_not_used() {
     assert!(err.contains(REFUSED), "{err}");
 }
 
-// Whether or not the locker has the source, everything else is as before.
+// Whether or not the locker has the source, everything else is as before. Only an
+// update of a flake below a relative one also needs it, for the overrides.
 #[test]
 fn a_source_changes_no_other_result() {
     let setup = Setup::new();
     let (dir, lock) = sub_layout(&setup);
     let root = snapshot(dir.path());
     let locker = |lock| FlakeLocker::new(&flake(&relative("sub", "./sub")), lock);
-    let dep = locker(Some(&lock)).update_inputs(["sub/dep"]);
     let mut fake = setup.fake;
     fake.github("o", "lib", REV_C, &[("flake.nix", LEAF)]);
     for locker in [
@@ -875,7 +882,6 @@ fn a_source_changes_no_other_result() {
         locker(None),
         locker(Some(&lock)).override_input("sub/dep/lib", &setup_url(&setup.lib)),
         locker(Some(&lock)).update_inputs(["sub"]),
-        dep,
     ] {
         let without = locker.resolve(|request| fake.send(request));
         let with = locker.resolve_with_source(&root, |request| fake.send(request));

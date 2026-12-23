@@ -57,26 +57,67 @@ pub(super) fn references(
     flake_nix: &str,
     dir: &str,
 ) -> Result<Vec<(Vec<String>, Named)>, BuildError> {
-    let inputs = match evaluate(flake_nix) {
-        Ok(inputs) => inputs,
-        // A path literal as a URL stops the evaluation. Put `true` in its place,
-        // which is no valid URL.
-        Err(err) => match evaluate_in(
-            flake_nix,
-            dir,
-            &format!("let {MARK_LITERALS} in mark (flake.inputs or {{ }})"),
-        ) {
-            Some(Value::Attrs(inputs)) => inputs,
-            _ => return Err(err),
-        },
-    };
     let mut out = Vec::new();
-    for (name, value) in inputs {
+    for (name, value) in evaluate_marked(flake_nix, dir)? {
         if name != "self" {
             collect_references(vec![name], value, &mut out);
         }
     }
     Ok(out)
+}
+
+type NamedOverride = (Vec<String>, Result<Declaration, String>);
+
+/// The overrides that a flake declares below its inputs, by input path from that
+/// flake. The flake is in `dir` of its source. An override that cannot be locked
+/// comes with the reason, which matters only to a caller that needs it.
+pub(super) fn overrides(flake_nix: &str, dir: &str) -> Result<Vec<NamedOverride>, BuildError> {
+    let mut out = Vec::new();
+    for (name, value) in evaluate_marked(flake_nix, dir)? {
+        if name != "self" {
+            collect_overrides(vec![name], value, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverride>) {
+    let Value::Attrs(mut fields) = value else {
+        return;
+    };
+    if path.len() > MAX_DEPTH {
+        out.push((
+            path,
+            Err("input overrides are nested too deeply".to_owned()),
+        ));
+        return;
+    }
+    if let Some(Value::Attrs(children)) = fields.remove("inputs") {
+        for (name, value) in children {
+            collect_overrides([path.as_slice(), &[name]].concat(), value, out);
+        }
+    }
+    // The first name is an input of the flake itself.
+    if path.len() > 1 {
+        let declaration = if fields.get("url") == Some(&Value::Bool(true)) {
+            Err("relative path inputs".to_owned())
+        } else {
+            declaration(&path.join("/"), &Value::Attrs(fields), 0).map_err(|err| err.to_string())
+        };
+        out.push((path, declaration));
+    }
+}
+
+// Evaluate `inputs`. A path literal as a URL stops that. Put `true` in its place,
+// which is no valid URL.
+fn evaluate_marked(flake_nix: &str, dir: &str) -> Result<BTreeMap<String, Value>, BuildError> {
+    evaluate(flake_nix).or_else(|err| {
+        let question = format!("let {MARK_LITERALS} in mark (flake.inputs or {{ }})");
+        match evaluate_in(flake_nix, dir, &question) {
+            Some(Value::Attrs(inputs)) => Ok(inputs),
+            _ => Err(err),
+        }
+    })
 }
 
 const MARK_LITERALS: &str = "
