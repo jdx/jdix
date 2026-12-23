@@ -37,7 +37,7 @@
 //! | Answer | File under the trust directory | Content |
 //! |---|---|---|
 //! | [Answer::Trusted] | `v1/projects/<id>.json` | two entries with the same `granted` and `via`: `{"kind":"project"}` and `{"kind":"trust","answer":"trusted"}` |
-//! | [Answer::Contents] | `v1/projects/<id>.json` | an entry `{"kind":"contents","flake","attribute","sha256"}` with `granted` and `via` for each approved digest |
+//! | [Answer::Contents] | `v1/projects/<id>.json` | an entry `{"kind":"contents","flake","attribute","sha256"}` with `granted` and `via` for each approved digest, and one `project` entry for all of them |
 //! | [Answer::Declined], [Answer::Revoked] | `v1/refusals/<id>.json` | `{"format":1,"root","answer","granted","via"}`, where `answer` is `declined` or `revoked` |
 //!
 //! The files are JSON with a trailing newline. `granted` is an RFC 3339 time in
@@ -54,6 +54,15 @@
 //!   don't know it, and can remove only the `project` entry. Without a partner
 //!   with the same `granted` and `via`, the project is [Answer::Revoked]. What
 //!   they add later has the `via` `jdix trust`, so no yes may have that.
+//! - **`contents` entries need a partner too:** one `project` entry whose `via`
+//!   isn't `jdix trust`, shared by all of them. Without it none counts, and the
+//!   project is [Answer::Revoked]. Whoever records a yes or a `project` grant
+//!   that would become their partner removes them first, so an approval that was
+//!   taken back never returns.
+//! - **What was taken back stays so.** Grants without a `project` entry count
+//!   for nothing. A yes that finds none removes them, except entries of kinds
+//!   it doesn't know, instead of bringing them back. So does
+//!   [TrustStore::clear_revoked].
 //! - **What isn't understood is never a yes.** A refusal file that is damaged,
 //!   too large or in an unknown format, or has an unknown field or answer, is
 //!   [Answer::Revoked]. So is a `trust` entry with an unknown field or answer,
@@ -63,8 +72,9 @@
 //!   refusal and then deletes the project file. A yes writes the project file
 //!   and then deletes the refusal. Readers look at the refusal last. A crash or
 //!   a race between the two therefore never ends in a yes.
-//! - **Grants stay separate.** [Answer::Trusted] leaves a `nix-config` grant
-//!   alone and never stands for one: caches and keys are a question of their
+//! - **Grants stay separate.** Beside a standing `project` entry,
+//!   [Answer::Trusted] leaves a `nix-config` grant alone. It never stands for
+//!   one: caches and keys are a question of their
 //!   own. The functions that read grants, such as [TrustStore::load], don't
 //!   look at the refusal. Ask [TrustStore::answer] first.
 //! - **An entry only one tool needs** has the kind `mise:<name>` or

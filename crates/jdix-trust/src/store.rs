@@ -198,7 +198,8 @@ impl TrustStore {
     ///
     /// Returns false, writing nothing, when a grant with the same pin is
     /// already recorded. A hook grant replaces the pin for the same flake and
-    /// attribute, and a `nix-config` grant replaces the old set. Checking a
+    /// attribute, and a `nix-config` grant replaces the old set. A `project`
+    /// grant never brings back a shared yes that was taken back. Checking a
     /// pin against the current artifact, and asking, are the caller's job.
     pub fn allow(&self, root: &Path, grant: Grant, via: &str) -> Result<bool> {
         let root = canonical_root(root)?;
@@ -757,6 +758,7 @@ pub(super) mod sys {
     use std::io::{self, Read, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
     use windows_permissions::constants::{SeObjectType, SecurityInformation};
     use windows_permissions::utilities::current_process_sid;
     use windows_permissions::wrappers::{GetSecurityDescriptorOwner, GetSecurityInfo};
@@ -1069,11 +1071,23 @@ pub(super) mod sys {
     /// Open, check and read a file.
     fn read_file(dir: &Dir, name: &str, max: u64, checks: Checks) -> Result<Option<Vec<u8>>> {
         let path = dir.path.join(name);
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-        {
+        let mut tries = 0;
+        let opened = loop {
+            let opened = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path);
+            match opened {
+                // Also while another writer replaces or deletes the file.
+                // One that stays closed to us is still an error.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                opened => break opened,
+            }
+        };
+        let file = match opened {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::io(path, e)),

@@ -8,32 +8,18 @@ use serde_json::{Value, json};
 const VIA: &str = "jdix 1.4.0";
 const ATTR: &str = "devShells.x86_64-linux.default";
 
-/// Fixtures by release: `(grants, yes-allow-env, yes-revoke-project,
-/// yes-revoke-project-trust, no-trust)`.
+/// The fixtures of one release, in the order of [files_written_by_released_versions].
 macro_rules! release {
     ($version:literal) => {
-        [
-            include_str!(concat!("../../tests/fixtures/", $version, "/grants.json")),
-            include_str!(concat!(
-                "../../tests/fixtures/",
-                $version,
-                "/yes-allow-env.json"
-            )),
-            include_str!(concat!(
-                "../../tests/fixtures/",
-                $version,
-                "/yes-revoke-project.json"
-            )),
-            include_str!(concat!(
-                "../../tests/fixtures/",
-                $version,
-                "/yes-revoke-project-trust.json"
-            )),
-            include_str!(concat!("../../tests/fixtures/", $version, "/no-trust.json")),
-        ]
+        release!($version: "grants", "hook", "yes-allow-env", "yes-revoke-project",
+            "yes-revoke-project-trust", "contents-revoke-project",
+            "contents-revoke-project-trust", "no-trust")
+    };
+    ($version:literal: $($name:literal),*) => {
+        [$(include_str!(concat!("../../tests/fixtures/", $version, "/", $name, ".json"))),*]
     };
 }
-const RELEASES: [[&str; 5]; 4] = [
+const RELEASES: [[&str; 8]; 4] = [
     release!("1.0.0"),
     release!("1.1.0"),
     release!("1.2.0"),
@@ -204,7 +190,17 @@ fn an_answer_is_for_one_exact_directory() {
 /// What each release wrote alone, and after an answer from this crate.
 #[test]
 fn files_written_by_released_versions() {
-    for [grants, allow_env, revoked, revoked_then_trust, after_no] in RELEASES {
+    for [
+        grants,
+        hook,
+        allow_env,
+        revoked,
+        revoked_then_trust,
+        contents,
+        contents_then_trust,
+        after_no,
+    ] in RELEASES
+    {
         let f = fixture();
         let put = |text: &str| {
             let mut file: Value = serde_json::from_str(text).unwrap();
@@ -253,13 +249,44 @@ fn files_written_by_released_versions() {
             assert_eq!(f.answer(), Some(Trusted));
         }
 
+        // The same for a yes to exact contents. One attribute approved again
+        // doesn't bring the other back.
+        for text in [contents, contents_then_trust] {
+            for again in [false, true] {
+                put(text);
+                assert_eq!(f.load().entries()[0].kind(), "contents");
+                assert_eq!(f.load().entries()[1].kind(), "contents");
+                assert_eq!(f.answer(), Some(Revoked));
+                assert!(!f.contents(A));
+                if again {
+                    assert!(
+                        f.store
+                            .trust_contents(&f.root, "sub", ATTR, A, VIA)
+                            .unwrap()
+                    );
+                    assert_eq!(f.answer(), Some(Contents));
+                } else {
+                    f.set(Trusted);
+                }
+                assert!(!f.contents(A));
+            }
+        }
+
+        put(hook);
+        assert_eq!(f.answer(), None);
+        let pin = sha256_hex(b"echo hi");
+        assert!(f.load().hook(".", ATTR, &pin).is_some());
+        assert!(!f.store.contents_trusted(&f.root, ".", ATTR, &pin).unwrap());
+        f.set(Trusted);
+        assert!(f.load().hook(".", ATTR, &pin).is_some());
+
         // Its `trust` doesn't end a no, and leaves nothing behind for the end.
         f.set(Declined);
         put(after_no);
         assert_eq!(f.answer(), Some(Declined));
         assert!(!f.contents(A));
         assert!(f.trust_contents(A));
-        assert!(f.load().project().is_none());
+        assert_eq!(f.load().entries().len(), 2);
     }
 }
 
@@ -358,7 +385,7 @@ fn what_is_not_understood_is_never_a_yes() {
     assert_eq!(fs::read(f.file()).unwrap(), before);
     f.put_project(
         &serde_json::to_vec(&json!({ "format": 1, "root": ROOT, "paused": true,
-            "grants": [contents] }))
+            "grants": [project(T1, VIA), contents] }))
         .unwrap(),
     );
     assert_eq!(f.answer(), None);
@@ -503,8 +530,9 @@ fn contents_are_trusted_exactly() {
     assert!(trusted("./", ATTR));
     assert!(!trusted("sub", ATTR));
     assert!(!trusted(".", "devShells.x86_64-linux.ci"));
-    // It is no grant, and older releases see none.
-    assert!(f.load().project().is_none());
+    // Its partner is the narrow grant that older releases know.
+    assert!(f.load().project().is_some());
+    assert_eq!(f.load().grants().count(), 1);
 
     // A new digest replaces the old one of the same attribute only.
     let other = f.store.trust_contents(&f.root, "sub", ATTR, A, VIA);
@@ -544,7 +572,7 @@ fn a_contents_entry_that_is_not_understood_counts_for_nothing() {
     let f = fixture();
     let good = json!({ "kind": "contents", "flake": ".", "attribute": ATTR, "sha256": A,
                        "granted": T1, "via": VIA });
-    f.put_entries(std::slice::from_ref(&good));
+    f.put_entries(&[project(T1, VIA), good.clone()]);
     assert!(f.contents(A));
     for (key, value) in [
         ("system", json!("x")),
@@ -555,12 +583,24 @@ fn a_contents_entry_that_is_not_understood_counts_for_nothing() {
     ] {
         let mut bad = good.clone();
         bad[key] = value;
-        f.put_entries(std::slice::from_ref(&bad));
+        f.put_entries(&[project(T1, VIA), bad.clone()]);
         assert!(!f.contents(A), "{bad}");
         assert_eq!(f.answer(), None, "{bad}");
     }
+    // Its partner may be neither missing nor narrower nor an older release's.
+    for partner in [
+        json!({ "kind": "mise:x" }),
+        project(T1, "jdix trust"),
+        json!({ "kind": "project", "granted": T1 }),
+        json!({ "kind": "project", "via": VIA }),
+        json!({ "kind": "project", "granted": T1, "via": VIA, "only": "x" }),
+    ] {
+        f.put_entries(&[partner.clone(), good.clone()]);
+        assert!(!f.contents(A), "{partner}");
+        assert_eq!(f.answer(), Some(Revoked), "{partner}");
+    }
     // Nor does any beside a yes that was taken back.
-    f.put_entries(&[good, trust(T1, VIA)]);
+    f.put_entries(&[project(T2, VIA), good, trust(T1, VIA)]);
     assert!(!f.contents(A));
     assert_eq!(f.answer(), Some(Revoked));
 }
@@ -572,6 +612,127 @@ fn no_yes_is_recorded_as_an_older_release_would() {
     assert!(f.store.set_answer(&f.root, Trusted, old).is_err());
     assert!(f.store.trust_contents(&f.root, ".", ATTR, A, old).is_err());
     assert_eq!(f.answer(), None);
+}
+
+fn revoke_project(f: &Fixture) {
+    let project = Revoke::parse("project").unwrap();
+    assert_eq!(f.store.revoke(&f.root, &project).unwrap(), 1);
+}
+
+/// `--revoke project`, whose effect on the file is the same in each release.
+#[test]
+fn contents_that_were_taken_back_never_return() {
+    let other = |f: &Fixture| f.store.contents_trusted(&f.root, "sub", ATTR, A).unwrap();
+    let trust_other = |f: &Fixture| {
+        f.store
+            .trust_contents(&f.root, "sub", ATTR, A, VIA)
+            .unwrap()
+    };
+    let taken_back = || {
+        let f = fixture();
+        f.trust_contents(A);
+        trust_other(&f);
+        assert!(f.contents(A) && other(&f));
+        // Several approvals are still not a yes to the project.
+        assert_eq!(f.answer(), Some(Contents));
+        revoke_project(&f);
+        assert!(!f.contents(A) && !other(&f));
+        assert_eq!(f.answer(), Some(Revoked));
+        f
+    };
+
+    let f = taken_back();
+    f.store
+        .allow(&f.root, Grant::Project, "jdix trust")
+        .unwrap();
+    assert!(!f.contents(A));
+    assert_eq!(f.answer(), Some(Revoked));
+    // Beside that older grant as well as without one.
+    for f in [f, taken_back()] {
+        assert!(trust_other(&f));
+        assert!(!f.contents(A) && other(&f));
+        assert_eq!(f.answer(), Some(Contents));
+    }
+
+    let f = taken_back();
+    f.set(Trusted);
+    assert!(!f.contents(A) && !other(&f));
+
+    let f = taken_back();
+    f.allow(Grant::Project);
+    assert!(!f.contents(A) && !other(&f));
+
+    let f = taken_back();
+    assert!(f.store.clear_revoked(&f.root).unwrap());
+    assert_eq!(f.answer(), None);
+    f.allow(Grant::Project);
+    assert!(!f.contents(A));
+
+    // Beside a plain yes that is taken back along with them.
+    let f = fixture();
+    f.set(Trusted);
+    f.trust_contents(A);
+    revoke_project(&f);
+    assert!(trust_other(&f));
+    assert!(!f.contents(A) && other(&f));
+    assert_eq!(f.answer(), Some(Contents));
+
+    // A pair broken in another way, with a partner for the contents.
+    let old = json!({ "kind": "contents", "flake": ".", "attribute": ATTR, "sha256": A,
+                      "granted": T1, "via": VIA });
+    let broken = [project(T2, VIA), trust(T1, VIA), old];
+    f.put_entries(&broken);
+    assert!(trust_other(&f));
+    assert!(!f.contents(A) && other(&f));
+    f.put_entries(&broken);
+    assert!(f.store.clear_revoked(&f.root).unwrap());
+    assert!(!f.contents(A));
+}
+
+#[test]
+fn grants_that_were_taken_back_never_return() {
+    let caches = nix_config(&["https://cache.example.org"], &[]);
+    let grants = [
+        Grant::NixConfig(caches.clone()),
+        Grant::hook(".", ATTR, A).unwrap(),
+        Grant::env("X").unwrap(),
+        Grant::go_proxy_sum(B).unwrap(),
+    ];
+    type Write = fn(&Fixture) -> bool;
+    let writes: [Write; 3] = [
+        |f| f.set(Trusted),
+        |f| f.trust_contents(A),
+        |f| f.store.clear_revoked(&f.root).unwrap(),
+    ];
+    for (clears, write) in [(false, writes[0]), (false, writes[1]), (true, writes[2])] {
+        for standing in [true, false] {
+            let f = fixture();
+            f.set(Trusted);
+            for grant in &grants {
+                f.allow(grant.clone());
+            }
+            let mut raw = f.raw();
+            let entries = raw["grants"].as_array_mut().unwrap();
+            entries.push(json!({ "kind": "mise:x" }));
+            if standing {
+                // Only the `trust` entry is missing.
+                entries.retain(|e| e["kind"] != "trust");
+            }
+            f.write_raw(&raw);
+            if !standing {
+                revoke_project(&f);
+            }
+            assert_eq!(write(&f), !(clears && standing));
+            let now = f.load();
+            let kept: Vec<_> = grants
+                .iter()
+                .filter(|g| now.grants().any(|n| n == *g))
+                .collect();
+            assert_eq!(kept.len(), if standing { grants.len() } else { 0 });
+            assert_eq!(now.nix_config_for_trusted(&caches).is_some(), standing);
+            assert!(now.entries().iter().any(|e| e.kind() == "mise:x"));
+        }
+    }
 }
 
 /// `allow` with this version can use the same `via` in the same second.
@@ -861,6 +1022,24 @@ mod unix {
         let text = refusal_error(&f).to_string();
         assert!(text.contains("not a directory"), "{text}");
         assert!(!text.contains("secret"));
+    }
+
+    /// Only root can make one, so this checks nothing for others.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refusal_is_not_read_from_a_device() {
+        use rustix::fs::{CWD, FileType, Mode, makedev, mknodat};
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        let f = fixture();
+        f.set(Declined);
+        fs::remove_file(f.refusal_file()).unwrap();
+        // /dev/zero, which never ends.
+        let (kind, mode) = (FileType::CharacterDevice, Mode::RUSR | Mode::WUSR);
+        mknodat(CWD, f.refusal_file(), kind, mode, makedev(1, 5)).unwrap();
+        let error = refusal_error(&f).to_string();
+        assert!(error.ends_with("not a regular file"), "{error}");
     }
 
     /// A trust directory chosen so that a component is a device.

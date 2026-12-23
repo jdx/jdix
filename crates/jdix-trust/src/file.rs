@@ -23,8 +23,9 @@ pub(super) enum Yes<'a> {
     Trusted(&'a Entry),
     /// Only to exact contents; this is the entry recorded last.
     Contents(&'a Entry),
-    /// A `trust` entry that lost its partner or isn't understood: the yes was
-    /// taken back, or can't be told from that.
+    /// A `trust` or `contents` entry that lost its partner, or a `trust` entry
+    /// that isn't understood: the yes was taken back, or can't be told from
+    /// that.
     Broken,
 }
 
@@ -282,6 +283,10 @@ impl ProjectGrants {
         }
         self.entries
             .retain(|e| e.grant.as_ref().is_none_or(|old| !grant.replaces(old)));
+        // This would become the partner of `contents` entries that lost theirs.
+        if grant == Grant::Project && via != OLD_VIA {
+            self.entries.retain(|e| e.kind != CONTENTS);
+        }
         self.entries.push(Entry::new(grant, granted, via));
         true
     }
@@ -298,6 +303,9 @@ impl ProjectGrants {
             } else {
                 Yes::Broken
             };
+        }
+        if !self.has_new_project() && self.entries.iter().any(|e| e.kind == CONTENTS) {
+            return Yes::Broken;
         }
         if !self.extra.is_empty() {
             return Yes::Nothing;
@@ -321,6 +329,31 @@ impl ProjectGrants {
             })
     }
 
+    /// Whether there is a `project` entry that isn't from an older release: the
+    /// partner that every `contents` entry needs. They share one, so that a
+    /// new approval doesn't end the others. Any will do, because whoever
+    /// writes one without finding one removes the `contents` entries left.
+    fn has_new_project(&self) -> bool {
+        self.entries.iter().any(|e| {
+            e.grant == Some(Grant::Project)
+                && e.granted().is_some()
+                && e.via().is_some_and(|via| via != OLD_VIA)
+        })
+    }
+
+    /// Remove what a new yes would bring back to life: a yes that was taken
+    /// back, and grants that count for nothing because the `project` grant was
+    /// taken back. Entries of unknown kinds stay.
+    fn drop_taken_back(&mut self) {
+        if matches!(self.yes(), Yes::Broken) {
+            self.entries
+                .retain(|e| e.kind != TRUST && e.kind != CONTENTS);
+        }
+        if self.project().is_none() {
+            self.entries.retain(|e| e.grant.is_none());
+        }
+    }
+
     /// Whether a `project` entry with these values would be the partner of a
     /// `trust` entry.
     pub(super) fn would_pair(&self, granted: &str, via: &str) -> bool {
@@ -341,8 +374,8 @@ impl ProjectGrants {
         if matches!(self.yes(), Yes::Trusted(_)) {
             return false;
         }
-        self.entries
-            .retain(|e| e.kind != TRUST && e.grant != Some(Grant::Project));
+        self.drop_taken_back();
+        self.entries.retain(|e| e.grant != Some(Grant::Project));
         self.entries
             .push(Entry::new(Grant::Project, granted.to_owned(), via));
         self.entries.push(Entry::of_kind(
@@ -363,18 +396,22 @@ impl ProjectGrants {
     }
 
     /// Record a yes to exact contents, in place of an older one for the same
-    /// flake and attribute. A `trust` entry that no longer counts goes, since
-    /// it would overrule this. Returns false when nothing changed.
+    /// flake and attribute, and the `project` entry it needs unless there is
+    /// one. Returns false when nothing changed.
     pub(super) fn trust_contents(&mut self, new: &Contents, granted: &str, via: &str) -> bool {
         if self.has_contents(new) {
             return false;
         }
-        let broken = matches!(self.yes(), Yes::Broken);
+        self.drop_taken_back();
         self.entries.retain(|e| {
-            !(broken && e.kind == TRUST)
-                && e.contents()
-                    .is_none_or(|old| old.flake != new.flake || old.attribute != new.attribute)
+            e.contents()
+                .is_none_or(|old| old.flake != new.flake || old.attribute != new.attribute)
         });
+        if !self.has_new_project() {
+            self.entries.retain(|e| e.grant != Some(Grant::Project));
+            self.entries
+                .push(Entry::new(Grant::Project, granted.to_owned(), via));
+        }
         self.entries.push(Entry::of_kind(
             CONTENTS,
             &[
@@ -388,16 +425,21 @@ impl ProjectGrants {
         true
     }
 
-    /// Remove `trust` entries that no longer count. When one of them does not
-    /// count, none does, so none may be left to count alone. One this version
-    /// doesn't understand stays. Returns whether there was one.
+    /// Forget a yes that was taken back, with the grants taken back along with
+    /// it. When one `trust` entry does not count, none does, so none may be
+    /// left to count alone, nor a `contents` entry beside it. A `trust` entry
+    /// this version doesn't understand stays, and then everything does.
+    /// Returns whether there was one to forget.
     pub(super) fn clear_broken(&mut self) -> bool {
-        if !matches!(self.yes(), Yes::Broken) || !self.extra.is_empty() {
+        let unclear = |e: &Entry| e.kind == TRUST && !e.is_plain_yes();
+        if !matches!(self.yes(), Yes::Broken)
+            || !self.extra.is_empty()
+            || self.entries.iter().any(unclear)
+        {
             return false;
         }
-        let before = self.entries.len();
-        self.entries.retain(|e| !e.is_plain_yes());
-        before != self.entries.len()
+        self.drop_taken_back();
+        true
     }
 
     /// Remove the known grants `revoke` matches. Returns how many.

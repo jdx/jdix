@@ -60,15 +60,17 @@ impl Answered {
     }
 
     /// The tool and version that recorded the answer. For
-    /// [Answer::Contents], the entry recorded last. `None` for an
-    /// [Answer::Revoked] that follows from a record that is broken or not
-    /// understood, since nobody recorded that as such.
+    /// [Answer::Contents], the entry recorded last.
+    ///
+    /// `None` only for an [Answer::Revoked] that nobody recorded as such: it
+    /// follows from a yes that lost its partner, or from a record that is
+    /// damaged or not understood.
     pub fn via(&self) -> Option<&str> {
         self.via.as_deref()
     }
 
-    /// When it was recorded (RFC 3339, UTC), as [Answered::via]. Never compare
-    /// it to decide which answer wins.
+    /// When it was recorded (RFC 3339, UTC). `None` exactly when
+    /// [Answered::via] is. Never compare it to decide which answer wins.
     pub fn granted(&self) -> Option<&str> {
         self.granted.as_deref()
     }
@@ -128,10 +130,11 @@ impl TrustStore {
     /// `jdix 1.4.0`). Creates the store as needed. Returns false, writing
     /// nothing, when it was recorded already.
     ///
-    /// - [Answer::Trusted] also records the `project` grant and leaves other
-    ///   grants as they are. It ends a refusal, and then grants from before it
-    ///   don't come back. `via` must not be `jdix trust`, which older releases
-    ///   write.
+    /// - [Answer::Trusted] also records the `project` grant. Beside a standing
+    ///   `project` grant it leaves other grants as they are. Without one they
+    ///   counted for nothing, and are removed rather than brought back. It ends
+    ///   a refusal, and grants from before that don't come back either. `via`
+    ///   must not be `jdix trust`, which older releases write.
     /// - [Answer::Declined] and [Answer::Revoked] delete the project file, and
     ///   with it every grant, unknown kinds included. On an error the refusal
     ///   may be recorded already, but no yes was.
@@ -157,8 +160,8 @@ impl TrustStore {
     /// revocation. Returns whether there was something to forget.
     ///
     /// Never clears [Answer::Declined], nor a record this version doesn't
-    /// understand: that might be one. The answer afterwards is never
-    /// [Answer::Trusted].
+    /// understand: that might be one. Grants that the revocation took along go
+    /// as well, and there is no answer afterwards.
     pub fn clear_revoked(&self, root: &Path) -> Result<bool> {
         let root = canonical_root(root)?;
         let name = file_name(&project_id(&root)?);
@@ -211,7 +214,9 @@ impl TrustStore {
     /// Record a yes to exact contents: `flake` is its directory relative to
     /// the root (`.` for the root) and `sha256` the digest of what would run,
     /// as the caller defines it. It replaces the digest recorded for the same
-    /// flake and attribute, and ends a refusal as [Answer::Trusted] does.
+    /// flake and attribute and leaves those of others. Like
+    /// [Answer::Trusted], it records the `project` grant if needed, ends a
+    /// refusal and brings nothing back that was taken back before.
     /// Returns false, writing nothing, when it was recorded already. The rules
     /// for `via` and for whose yes counts are those of
     /// [TrustStore::set_answer].
