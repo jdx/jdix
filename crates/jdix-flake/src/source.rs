@@ -33,7 +33,8 @@ pub struct RemoteInfo {
     pub locked: serde_json::Value,
 }
 
-/// A local or remote flake, snapshotted.
+/// A local or remote flake, snapshotted. Clones share the snapshot.
+#[derive(Clone)]
 pub struct Flake {
     pub snapshot: LocalFlake,
     /// The snapshot root: the Git worktree or the flake directory. Empty for

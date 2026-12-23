@@ -131,9 +131,11 @@ pub struct Request<'a> {
     /// one repository path to another refuses them. A transport that leaves
     /// it empty has not been redirected.
     pub final_url: Option<&'a OnceLock<String>>,
-    /// Where a transport stores the `Link` headers of the response, one per
-    /// line. A server can name an immutable link of an archive there.
-    /// A transport that leaves it empty got none.
+    /// Where a transport stores the `Link` headers of the response and of each
+    /// redirect before it, one per line, in the order they came. [FlakeLocker]
+    /// reads the immutable link of a movable archive there. The NixOS channels
+    /// send theirs with a redirect. If a transport leaves this empty, the lock
+    /// records the declared URL.
     pub link: Option<&'a OnceLock<String>>,
     /// The only hosts that may get this request, if there is such a limit, as
     /// for a Go module, whose name can be private. A transport that follows

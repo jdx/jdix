@@ -3,6 +3,7 @@
 //! any builder: every package is substituted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod checks;
 mod evaluations;
 mod go_proxy;
 #[cfg(target_os = "linux")]
@@ -3167,6 +3168,7 @@ fn native_commands_read_the_environment_only_with_impure() {
 in {{
   packages.{sys}.default = package;
   devShells.{sys}.default = package;
+  checks.{sys}.default = package;
 }}; }}"#
         ),
     )
@@ -3181,6 +3183,8 @@ in {{
     };
     let mut commands = vec![
         vec!["build", "--dry-run", "--json"],
+        vec!["build", "--all", "--dry-run", "--json"],
+        vec!["check", "--dry-run", "--json"],
         vec!["ls", "--json"],
         vec!["eval", "--raw", ".#packages.@.default.name"],
         // These go on to need the output, which no cache has.
@@ -3221,9 +3225,52 @@ in {{
         );
         assert_eq!(
             out.status.success(),
-            matches!(pure[0], "build" | "ls" | "eval"),
+            matches!(pure[0], "build" | "check" | "ls" | "eval"),
             "{impure:?}: {said}"
         );
+    }
+}
+
+/// Which outputs there are can depend on the environment too, so that list must
+/// not be saved either.
+#[test]
+fn an_impure_list_of_outputs_is_never_saved() {
+    let fx = Fixture::new();
+    let sys = system();
+    let dir = fx.base.join("names");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("flake.nix"),
+        format!(
+            r#"{{ outputs = {{ self }}: let
+  named = {{ ${{"p" + builtins.getEnv "JDIX_TEST_NAME"}} = derivation {{
+    name = "a"; system = "{sys}"; builder = "/never";
+  }}; }};
+in {{ packages.{sys} = named; checks.{sys} = named; }}; }}"#
+        ),
+    )
+    .unwrap();
+    for command in [&["build", "--all"][..], &["check"]] {
+        for (value, flags, name) in [
+            ("1", &["--impure"][..], "p1"),
+            ("2", &["--impure"], "p2"),
+            ("2", &[], "p"),
+            ("3", &["--impure"], "p3"),
+        ] {
+            let out = fx
+                .jdix()
+                .current_dir(&dir)
+                .env("JDIX_TEST_NAME", value)
+                .args([command, &["--dry-run", "--json"], flags].concat())
+                .output()
+                .unwrap();
+            assert_success(&out);
+            let text = stdout(&out);
+            assert!(
+                text.contains(&format!(r#""name":"{name}""#)),
+                "{command:?} {value}: {text}"
+            );
+        }
     }
 }
 

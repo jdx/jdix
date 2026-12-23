@@ -22,6 +22,7 @@
 - [`jdix run [FLAGS] [FLAKE] [-- ARGS]…`](/cli/run)
 - [`jdix env [FLAGS] [FLAKE]`](/cli/env)
 - [`jdix build [FLAGS] [REFS]…`](/cli/build)
+- [`jdix check [FLAGS] [NAMES]…`](/cli/check)
 - [`jdix eval [FLAGS] [TARGET]`](/cli/eval)
 - [`jdix info [--json] [FLAKE]`](/cli/info)
 - [`jdix ls [FLAGS] [FLAKE]`](/cli/ls)

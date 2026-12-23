@@ -14,6 +14,8 @@ const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs"
 
 /// A local path flake. The snapshot owns the contents of selected files,
 /// including the lock. It does not grant network or build permissions.
+/// Clones share the contents.
+#[derive(Clone)]
 pub struct LocalFlake {
     snapshot: SourceSnapshot,
     lock: String,

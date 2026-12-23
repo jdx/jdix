@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 
+mod immutable_links;
 mod kept_overrides;
 mod local_inputs;
 mod origins;
@@ -3070,10 +3071,10 @@ fn fetches_a_locked_git_url_without_the_repeated_directory() {
     );
 }
 
-// The locker does not read a server's immutable link, so an update replaces
-// one with the declared URL. The evaluator must read that lock too.
+// A server that no longer sends a link: an update replaces the locked one with
+// the declared URL. The evaluator must read that lock too.
 #[test]
-fn updating_an_immutable_link_writes_a_lock_that_evaluates() {
+fn updating_without_a_link_writes_a_lock_that_evaluates() {
     use crate::LocalFlake;
     use crate::sources::fetch::{FetchedSources, cache::Disabled};
     use jdix_nix_eval::verified::{Attribute, AttributeRequest};

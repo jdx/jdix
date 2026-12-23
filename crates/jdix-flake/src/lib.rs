@@ -20,6 +20,7 @@ mod memory;
 pub use jdix_nix_build::MaxJobs;
 pub mod metadata;
 pub mod nix_config;
+pub mod outputs;
 pub mod realise;
 pub mod source;
 pub mod store;

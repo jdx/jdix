@@ -52,6 +52,7 @@ pub enum Verb {
     Run(Run),
     Env(Env),
     Build(Build),
+    Check(Check),
     Eval(Eval),
     Info(Info),
     Ls(Ls),
@@ -108,7 +109,7 @@ impl Deny {
     }
 }
 
-/// Build and evaluation flags shared by `build`, `x`, and `run`
+/// Build and evaluation flags shared by `build`, `check`, `x`, and `run`
 #[derive(Args, Default)]
 pub struct BuildFlags {
     /// Stream builder logs to stderr
@@ -273,11 +274,46 @@ pub struct Build {
     /// Continue after a failed build
     #[usage(short = 'k', long)]
     pub keep_going: bool,
+    /// Build every package of each flake for this system, except those that
+    /// nixpkgs marks as broken or unsupported
+    #[usage(long)]
+    pub all: bool,
     #[usage(flatten)]
     pub build: BuildFlags,
     /// Flake references with optional attribute paths and ^outputs
     #[usage(arg)]
     pub refs: Vec<String>,
+}
+
+/// Build a flake's checks and report which ones failed
+///
+/// Runs every check in checks.<system>, or only the named ones, and continues
+/// after a failure. Exits 1 if any check failed. Other outputs, such as packages
+/// and NixOS configurations, are not evaluated.
+///
+/// To evaluate the checks without building them, as `nix flake check --no-build`
+/// does, use --dry-run. As in the other commands, --no-build allows downloads
+/// from binary caches and fails a check that has to be built here.
+#[derive(Args)]
+#[usage(effect = "write")]
+pub struct Check {
+    /// The flake (default: the one here)
+    #[usage(long)]
+    pub flake: Option<String>,
+    /// Stop at the first failed check
+    #[usage(long)]
+    pub fail_fast: bool,
+    /// Print JSON
+    #[usage(long)]
+    pub json: bool,
+    /// Evaluate the checks and show what would be built
+    #[usage(long)]
+    pub dry_run: bool,
+    #[usage(flatten)]
+    pub build: BuildFlags,
+    /// Names of checks to run; all when none
+    #[usage(arg)]
+    pub names: Vec<String>,
 }
 
 /// Evaluate a flake attribute or an expression
@@ -795,6 +831,13 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             ctx.typed = Some("jdix build");
             ctx.globals.keep_going = cmd.keep_going;
             cmd.build.apply(&mut ctx)?;
+            if cmd.all && cmd.out_link.is_some() {
+                return Err(Error::Usage(
+                    "--all does not take --out-link: numbered links would name other packages \
+                     when one is added"
+                        .into(),
+                ));
+            }
             let build = args::Build {
                 no_link: cmd.out_link.is_none(),
                 out_link: cmd.out_link,
@@ -803,7 +846,15 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 dry_run: cmd.dry_run,
                 installables: cmd.refs,
             };
-            super::build::build(&ctx, build)
+            if cmd.all {
+                super::build::build_all(&ctx, build)
+            } else {
+                super::build::build(&ctx, build)
+            }
+        }
+        Verb::Check(cmd) => {
+            cmd.build.apply(&mut ctx)?;
+            super::check::check(&ctx, &cmd)
         }
         Verb::Eval(cmd) => {
             ctx.globals.impure = cmd.impure;
@@ -1117,6 +1168,7 @@ mod tests {
         }
         for path in [
             &["build"][..],
+            &["check"],
             &["lock"],
             &["update"],
             &["prefetch"],
