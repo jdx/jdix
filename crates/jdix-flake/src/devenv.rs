@@ -605,6 +605,18 @@ pub fn capture_dir_available(session: &Session, dir: &Path, attr: &str) -> Resul
     capture_flake(session, &flake, attr, Missing::Record)
 }
 
+/// [capture_available] for a parsed reference.
+pub fn capture_flake_available(
+    session: &Session,
+    flake: &FlakeRef,
+    attr: &str,
+) -> Result<Captured> {
+    if cfg!(not(target_os = "linux")) {
+        return Err(unsupported());
+    }
+    capture_flake(session, flake, attr, Missing::Record)
+}
+
 // The flake and attribute that `text` selects.
 fn shell(session: &Session, text: Option<&str>) -> Result<(FlakeRef, String)> {
     // Before anything is fetched or built for it.

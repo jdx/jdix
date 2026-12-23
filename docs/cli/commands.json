@@ -1811,8 +1811,8 @@
           {
             "name": "PATH",
             "usage": "[PATH]",
-            "help": "The project (default: the one here)",
-            "help_first_line": "The project (default: the one here)",
+            "help": "The project (default: the one here), or a local flake reference, such as `path:<dir>`",
+            "help_first_line": "The project (default: the one here), or a local flake reference, such as `path:<dir>`",
             "required": false,
             "double_dash": "Optional",
             "hide": false

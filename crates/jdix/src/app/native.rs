@@ -480,7 +480,7 @@ pub struct Trust {
     /// Remove every grant for the project
     #[usage(long, effect = "destructive")]
     pub untrust: bool,
-    /// The project (default: the one here)
+    /// The project (default: the one here), or a local flake reference, such as `path:<dir>`
     #[usage(arg)]
     pub path: Option<PathBuf>,
 }
@@ -849,7 +849,12 @@ fn project_caches(
         };
         let root = jdix_flake::source::project_root(&project.dir)?;
         let allowed = if allow_prompt {
-            super::trust::caches_allowed(&root, &format!("{}", project.file.display()), &requested)?
+            super::trust::caches_allowed(
+                &root,
+                ".",
+                &format!("{}", project.file.display()),
+                &requested,
+            )?
         } else {
             super::trust::caches_granted(&root, &requested)?
         };

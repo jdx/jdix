@@ -7,7 +7,7 @@
 Show, grant or revoke trust for a project
 
 ## Arguments
-- **`[PATH]`** — The project (default: the one here)
+- **`[PATH]`** — The project (default: the one here), or a local flake reference, such as `path:<dir>`
 
 ## Flags
 - **`--show [KIND]`** — List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin

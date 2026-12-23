@@ -183,7 +183,7 @@ cmd trust help="Show, grant or revoke trust for a project" effect=write {
     }
     flag --untrust help="Remove every grant for the project" effect=destructive
     flag "-h --help" help="Print help" action=help builtin=#true
-    arg "[PATH]" help="The project (default: the one here)"
+    arg "[PATH]" help="The project (default: the one here), or a local flake reference, such as `path:<dir>`"
 }
 cmd config help="Inspect, explain, and modify jdix configuration" effect=read args_conflicts_with_subcommands=#true {
     alias settings

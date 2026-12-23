@@ -411,3 +411,149 @@ fn an_unusable_cache_directory_only_costs_the_evaluation() {
     assert!(stdout(&out).contains("-dep-one.drv"));
     assert!(stderr(&out).contains("not saving evaluations in "));
 }
+
+/// Two flakes of one repository, and one of them read as a plain directory
+/// and as a Git tree, never answer for each other.
+#[test]
+fn every_flake_and_kind_of_source_has_its_own_evaluation() {
+    let project = Project::new();
+    let flake = |tag: &str| {
+        format!(
+            r#"{{ outputs = {{ self }}: {{ packages.{}.default = derivation {{
+  name = "{tag}-${{builtins.readFile ./name}}-${{if self ? rev then "git" else "path"}}";
+  system = "x"; builder = "/never";
+}}; }}; }}"#,
+            system()
+        )
+    };
+    for dir in ["a", "b"] {
+        fs::create_dir(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/flake.nix"), &flake(dir));
+        project.write(&format!("{dir}/name"), "one");
+    }
+    project.commit();
+    let root = project.dir.display();
+    let of = |scheme: &str, dir: &str| format!("{scheme}{root}?dir={dir}");
+    let cases = [
+        (of("", "a"), "a-one-git"),
+        (of("", "b"), "b-one-git"),
+        (of("path:", "a"), "a-one-path"),
+        (of("path:", "b"), "b-one-path"),
+        (of("git+file://", "a"), "a-one-git"),
+        (of("git+file://", "b"), "b-one-git"),
+        (".".to_owned(), "dep-one"),
+    ];
+    for (reference, name) in &cases {
+        assert_eq!(project.dry_run(&[reference]).0, *name, "{reference}");
+    }
+    // Again, now that all of them are saved. `path:` and Git share an entry,
+    // so the last one that ran holds it.
+    for (reference, name) in &cases {
+        assert_eq!(project.dry_run(&[reference]).0, *name, "{reference}");
+        let expected = ((*name).to_owned(), true);
+        assert_eq!(project.dry_run(&[reference]), expected, "{reference}");
+    }
+
+    // The lock of the root is not the one of `a`, whose own lock counts from
+    // the moment it exists.
+    let lock = fs::read_to_string(project.dir.join("flake.lock")).unwrap();
+    project.write("flake.lock", &format!("{lock}\n"));
+    project.commit();
+    let a = of("", "a");
+    assert_eq!(project.dry_run(&[&a]), ("a-one-git".into(), true));
+    assert_eq!(project.dry_run(&[]), ("dep-one".into(), false));
+    for text in [r#"{"nodes":{"root":{}},"root":"root","version":7}"#, "{"] {
+        project.write("a/flake.lock", text);
+        project.commit();
+        let out = project.jdix(&["-v", "build", "--dry-run", "--json", &a]);
+        if text == "{" {
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        } else {
+            assert_eq!(built(&out), ("a-one-git".into(), false));
+        }
+    }
+}
+
+/// A grant for the flake that `dir` selects ends when it is revoked, whatever
+/// was saved while it applied.
+#[test]
+fn a_revoked_cache_grant_does_not_live_on_in_a_saved_evaluation() {
+    let fx = Fixture::new();
+    let sub = fx.flake.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    let config = "{ nixConfig.extra-substituters = [ \"https://flake.example.invalid\" ];";
+    fs::write(sub.join("flake.nix"), flake.replacen('{', config, 1)).unwrap();
+    let reference = format!("path:{}?dir=sub", fx.flake.display());
+    let trust = |change: &str, grant: &str| {
+        let args = ["trust", change, grant, &reference];
+        fx.jdix().args(args).output().unwrap()
+    };
+    let run = || {
+        let args = ["-v", "build", "--dry-run", "--json", "--offline"];
+        let out = fx.jdix().args(args).arg(&reference).output().unwrap();
+        let refused = stderr(&out).contains("extra-substituters'");
+        (refused, built(&out).1)
+    };
+    assert_eq!([run(), run()], [(true, false), (true, true)]);
+    let wrong = format!("nix-config=sha256:{}", "0".repeat(64));
+    let refusal = stderr(&trust("--allow", &wrong));
+    let current = refusal
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("current: "))
+        .unwrap_or_else(|| panic!("{refusal}"));
+    assert_success(&trust("--allow", "project"));
+    assert_success(&trust("--allow", current));
+    assert_eq!([run(), run()], [(false, false), (false, true)]);
+    assert_success(&trust("--revoke", "nix-config"));
+    assert_eq!(run(), (true, true));
+}
+
+/// A flake that another one of its source names by a relative path is part of
+/// what the evaluation read, wherever it is.
+#[test]
+fn a_relative_input_that_changes_evaluates_again() {
+    let project = Project::new();
+    fs::create_dir_all(project.dir.join("app")).unwrap();
+    fs::create_dir_all(project.dir.join("lib/deep")).unwrap();
+    project.write(
+        "lib/flake.nix",
+        "{ outputs = { self }: { tag = builtins.readFile ./deep/tag; }; }",
+    );
+    project.write("lib/deep/tag", "one");
+    let flake = format!(
+        r#"{{
+  inputs.lib.url = "path:../lib";
+  outputs = {{ self, lib }}: {{ packages.{}.default = derivation {{
+    name = "app-${{lib.tag}}"; system = "x"; builder = "/never";
+  }}; }};
+}}"#,
+        system()
+    );
+    project.write("app/flake.nix", &flake);
+    let lock = serde_json::json!({
+        "nodes": {
+            "lib": {
+                "locked": { "path": "../lib", "type": "path" },
+                "original": { "path": "../lib", "type": "path" },
+                "parent": [],
+            },
+            "root": { "inputs": { "lib": "lib" } },
+        },
+        "root": "root",
+        "version": 7,
+    });
+    project.write("app/flake.lock", &lock.to_string());
+    project.commit();
+    let root = project.dir.display();
+    for scheme in ["path:", "git+file://"] {
+        project.write("lib/deep/tag", "one");
+        project.commit();
+        let reference = format!("{scheme}{root}?dir=app");
+        assert_eq!(project.dry_run(&[&reference]).0, "app-one");
+        assert_eq!(project.dry_run(&[&reference]), ("app-one".into(), true));
+        project.write("lib/deep/tag", "two");
+        assert_eq!(project.dry_run(&[&reference]), ("app-two".into(), false));
+        assert_eq!(project.dry_run(&[&reference]), ("app-two".into(), true));
+    }
+}
