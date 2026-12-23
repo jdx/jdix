@@ -499,6 +499,79 @@ fn json(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
+// Path syntax that nixpkgs and other flakes use in their outputs.
+const PATHS: &str = r#"
+    lib = import ./lib;
+    here = import ./. { };
+    parent = ../sibling;
+    named = name: ./pkgs/${name}/default.nix;
+    absolute = /etc/hosts;
+    lookup = <nixpkgs/lib>;
+    position = __curPos;
+"#;
+
+#[test]
+fn paths_in_outputs_do_not_affect_locking() {
+    let mut fake = Fake::default();
+    let child = format!(
+        r#"{{
+          inputs.leaf.url = "github:o/leaf/{REV_B}";
+          outputs = {{ self, leaf }}: {{ {PATHS} }};
+        }} # no newline after this comment"#
+    );
+    fake.github("o", "child", REV_A, &[("flake.nix", child.as_bytes())]);
+    fake.head("o", "child", REV_A);
+    fake.github("o", "leaf", REV_B, &[("flake.nix", LEAF)]);
+    let flake = format!(
+        r#"{{
+          inputs.child.url = "github:o/child";
+          outputs = {{ self, child }}: {{ {PATHS} }};
+        }}"#
+    );
+    let created = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(created.lock()).unwrap();
+    assert_eq!(lock["nodes"]["child"]["locked"]["rev"], REV_A);
+    assert_eq!(
+        lock["nodes"]["child"]["inputs"],
+        json(r#"{"leaf": "leaf"}"#)
+    );
+    assert_eq!(lock["nodes"]["leaf"]["locked"]["rev"], REV_B);
+
+    // Updating reads both declarations again.
+    fake.take_log();
+    for locker in [
+        FlakeLocker::new(&flake, Some(created.lock())).update_all(),
+        FlakeLocker::new(&flake, Some(created.lock())).update_inputs(["child"]),
+    ] {
+        let updated = locker.resolve(|request| fake.send(request)).unwrap();
+        assert!(!fake.take_log().is_empty());
+        assert_eq!(updated.lock(), created.lock());
+    }
+}
+
+#[test]
+fn a_path_in_an_input_declaration_is_still_refused() {
+    for inputs in [
+        "inputs.a.url = ./sub;",
+        "inputs.a.url = /etc;",
+        "inputs.a.url = ./sub/${\"x\"};",
+        "inputs.a.url = <nixpkgs>;",
+        "inputs = import ./inputs.nix;",
+        "inputs.a.url = builtins.readFile ./url;",
+        "inputs.a = { type = \"path\"; path = ./sub; };",
+    ] {
+        let flake = format!("{{ {inputs} outputs = _: {{ }}; }}");
+        let error = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+        assert!(matches!(error, BuildError::Invalid(_)), "{inputs}: {error}");
+        assert!(
+            error.to_string().contains("flake.nix: "),
+            "{inputs}: {error}"
+        );
+    }
+}
+
 #[test]
 fn updates_only_named_inputs_and_warns_about_unknown_ones() {
     let mut fake = Fake::default();
