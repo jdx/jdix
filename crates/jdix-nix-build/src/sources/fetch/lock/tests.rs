@@ -15,6 +15,7 @@ mod local_inputs;
 mod origins;
 mod relative_flakes;
 mod relative_parents;
+mod relative_paths;
 
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -560,9 +561,7 @@ fn paths_in_outputs_do_not_affect_locking() {
 #[test]
 fn a_path_in_an_input_declaration_is_still_refused() {
     for inputs in [
-        "inputs.a.url = ./sub;",
         "inputs.a.url = /etc;",
-        "inputs.a.url = ./sub/${\"x\"};",
         "inputs.a.url = <nixpkgs>;",
         "inputs = import ./inputs.nix;",
         "inputs.a.url = builtins.readFile ./url;",

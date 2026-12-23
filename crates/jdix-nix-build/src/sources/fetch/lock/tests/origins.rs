@@ -116,14 +116,14 @@ impl Case {
 
         let mut fake = Fake::default();
         let mut serve = |repo: &str, inputs: &str| {
-            let files = [("flake.nix", flake(inputs))];
-            let files = files
-                .each_ref()
-                .map(|(name, text)| (*name, text.as_bytes()));
-            fake.github("o", repo, REV_A, &files);
+            let text = flake(inputs);
+            let files = [("flake.nix", text.as_str()), ("s/flake.nix", &s)];
+            let (tarball, hash) = relative_parents::nested_tarball(&files);
+            let url = format!("https://github.com/o/{repo}/archive/{REV_A}.tar.gz");
+            fake.bodies.insert(url, tarball);
             let pin = json!({ "type": "github", "owner": "o", "repo": repo, "rev": REV_A });
             let mut locked = pin.clone();
-            locked["narHash"] = sri(&flat_nar(&files)).into();
+            locked["narHash"] = hash.into();
             json!({ "original": pin, "locked": locked })
         };
         let declaration = match kind {
@@ -142,13 +142,14 @@ impl Case {
             }
             User => {
                 nodes["far"] = serve("far", r#"inputs.s.url = "github:o/none";"#);
-                let mine = json!({ "type": "path", "path": top.join("mine") });
-                let mut locked = mine.clone();
-                locked["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
-                nodes["mine"] = json!({ "original": mine, "locked": locked });
-                chain.push("mine");
                 let mine = flake(&format!("{far} {rule}"));
                 std::fs::write(top.join("mine/flake.nix"), mine).unwrap();
+                let source = LocalFlake::snapshot(&top.join("mine"), |_| true).unwrap();
+                let mine = json!({ "type": "path", "path": top.join("mine") });
+                let mut locked = mine.clone();
+                locked["narHash"] = source.nar_hash().into();
+                nodes["mine"] = json!({ "original": mine, "locked": locked });
+                chain.push("mine");
                 format!(
                     r#"inputs.mine.url = "path:{}";"#,
                     top.join("mine").display()
@@ -251,17 +252,11 @@ fn expected(declarer: Declarer, kind: Kind, route: Route) -> Expected {
     use Expected::*;
     let user = matches!(declarer, Root | User);
     let local = kind != Registry;
-    let unsupported = match kind {
-        Relative => Some(Unsupported("relative path inputs")),
-        Registry => Some(Unsupported("registry")),
-        Path | Git => None,
-    };
     match route {
-        FirstLock | Follows | Update => match unsupported {
-            Some(unsupported) => unsupported,
-            None if user => Locked(false, false),
-            None => Refused,
-        },
+        FirstLock | Follows | Update if kind == Registry => Unsupported("registry"),
+        FirstLock | Follows | Update if user => Locked(false, false),
+        // The relative `s` of a download is part of it, but names the local `leaf`.
+        FirstLock | Follows | Update => Refused,
         // Nothing reads the user's flake, so the lock alone doesn't show that it has the
         // reference.
         Kept => {
@@ -271,7 +266,7 @@ fn expected(declarer: Declarer, kind: Kind, route: Route) -> Expected {
         // `s` names `leaf`.
         UpdateBelow if user && local => Locked(false, false),
         UpdateBelow => Refused,
-        CommandLine if kind == Relative => unsupported.unwrap(),
+        CommandLine if kind == Relative => Unsupported("can only be an input of a flake"),
         CommandLine => Locked(false, !local),
     }
 }
@@ -289,7 +284,9 @@ fn every_entry_has_the_origin_of_its_reference() {
                     Err(err) => {
                         let err = err.to_string();
                         let reason = match expected {
-                            Expected::Refused if matches!(route, Update | UpdateBelow) => {
+                            Expected::Refused
+                                if route == UpdateBelow || route == Update && kind != Relative =>
+                            {
                                 "cannot update the local path"
                             }
                             Expected::Refused => "only your own flakes can name local paths",
@@ -386,36 +383,36 @@ fn the_same_relative_path_is_part_of_the_flake_that_names_it() {
         let dep = flake(&format!(r#"inputs.x.url = "github:o/x/{REV_C}";"#));
         fake.github("o", "dep", REV_B, &[("flake.nix", dep.as_bytes())]);
         fake.head("o", "dep", REV_B);
-        let old = first.lock.to_string();
-        let locker = FlakeLocker::new(&root, Some(&old)).update_inputs(["far/sub/dep"]);
-        let new = resolve(&locker, Some(&source), &fake);
-        match x {
-            Some(x) => {
-                let new = new.unwrap().lock;
-                assert_eq!(new["nodes"]["sub"]["parent"], parent);
-                assert_eq!(new["nodes"]["x"]["original"]["repo"], x);
+        // With its source, the root's own `sub` gives the inputs, and not the lock of
+        // `far`.
+        let full = resolve(&FlakeLocker::new(&root, None), Some(&source), &fake).unwrap();
+        assert_eq!(full.lock["nodes"]["sub"]["parent"], parent);
+        let rev = if user { REV_B } else { REV_A };
+        assert_eq!(full.lock["nodes"]["dep"]["locked"]["rev"], rev);
+        assert_eq!(full.entries["far/sub/dep"].origin.downloaded, !user);
+
+        let check = |new: &Result<Resolved, BuildError>| match (x, new) {
+            (Some(x), Ok(new)) => {
+                assert_eq!(new.lock["nodes"]["sub"]["parent"], parent);
+                assert_eq!(new.lock["nodes"]["x"]["original"]["repo"], x);
             }
-            None => {
-                let err = new.err().unwrap().to_string();
+            (None, Err(err)) => {
+                let err = err.to_string();
                 assert!(
                     err.contains("only your own flakes can name local paths"),
                     "{err}"
                 );
             }
-        }
-        // An entry that is part of the other flake is not used.
+            (_, Ok(new)) => panic!("{}", new.lock),
+            (_, Err(err)) => panic!("{err}"),
+        };
+        let old = first.lock.to_string();
+        let locker = FlakeLocker::new(&root, Some(&old)).update_inputs(["far/sub/dep"]);
+        check(&resolve(&locker, Some(&source), &fake));
+        // An entry that is part of the other flake is not used, but resolved again.
         let mut old = first.lock.clone();
         old["nodes"]["sub"]["parent"] = if user { json!(["far"]) } else { json!([]) };
         let locker = FlakeLocker::new(&root, Some(&old.to_string())).update_inputs(["far/sub/dep"]);
-        let err = resolve(&locker, Some(&source), &fake)
-            .err()
-            .unwrap()
-            .to_string();
-        let expected = if user {
-            "relative path inputs"
-        } else {
-            "only your own flakes"
-        };
-        assert!(err.contains(expected), "{err}");
+        check(&resolve(&locker, Some(&source), &fake));
     }
 }

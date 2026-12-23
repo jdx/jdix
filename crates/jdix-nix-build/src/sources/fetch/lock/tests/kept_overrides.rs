@@ -6,14 +6,14 @@ use crate::LocalFlake;
 use serde_json::json;
 
 // Local repositories by name, each with one flake. All are the user's own.
-struct Repos {
+pub(super) struct Repos {
     repos: BTreeMap<String, GitRepo>,
     time: u64,
 }
 
 impl Repos {
     // `x`, `y` and `z` have no inputs, and `dep` has `x`.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut repos = Self {
             repos: BTreeMap::new(),
             time: TIME,
@@ -27,7 +27,7 @@ impl Repos {
     }
 
     // Commit a flake with these inputs, always as a new revision.
-    fn commit(&mut self, name: &str, inputs: &str) -> String {
+    pub(super) fn commit(&mut self, name: &str, inputs: &str) -> String {
         self.time += 1;
         let time = self.time.to_string();
         self.repos
@@ -46,7 +46,7 @@ impl Repos {
         format!("git+file://{}", self.repos[name].path().display())
     }
 
-    fn input(&self, path: &str, repo: &str) -> String {
+    pub(super) fn input(&self, path: &str, repo: &str) -> String {
         let path = path.replace('/', ".inputs.");
         format!(r#"inputs.{path}.url = "{}"; "#, self.url(repo))
     }
@@ -205,13 +205,13 @@ fn an_option_wins_over_the_flake_above() {
     assert!(view.contains(&"mine/dep/x = z".to_owned()), "{view:?}");
 }
 
-// Nix would lock the relative path. This locker cannot, so it must not fall back to
-// the input's own declaration. That matters only if the input still exists.
+// Nix ignores the option. This locker does not read such a path, so it must not fall
+// back to the input's own declaration. That matters only if the input still exists.
 #[test]
 fn an_override_that_cannot_be_locked_stops_the_update() {
     for (rule, reason) in [
-        (r#".url = "path:./x""#, "relative path"),
-        (".url = ./x", "relative path"),
+        (r#".url = "path:./x?dir=a""#, "relative path"),
+        (r#".url = "path:./x%2fa""#, "relative path"),
         (r#" = "y""#, "it is not an attribute set"),
         (".inputs = 1", "its 'inputs' is not an attribute set"),
     ] {

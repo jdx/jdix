@@ -103,7 +103,7 @@ impl Setup {
         input: &str,
     ) -> Result<LockOutcome, BuildError> {
         self.locker(root, lock, input)
-            .resolve_with_source(root, offline)
+            .resolve_with_source(root, |request| self.fake.send(request))
     }
 
     fn locker(&self, root: &LocalFlake, lock: &str, input: &str) -> FlakeLocker {
@@ -133,10 +133,9 @@ impl Setup {
         assert!(new.lock().contains(&self.next), "{}", new.lock());
     }
 
-    fn assert_unsupported(&self, root: &LocalFlake, lock: &str, input: &str, relative: &str) {
+    fn assert_fails(&self, root: &LocalFlake, lock: &str, input: &str, reason: &str) {
         let err = self.update(root, lock, input).unwrap_err().to_string();
-        let expected = format!("input '{relative}': relative path inputs");
-        assert!(err.contains(&expected), "{err}");
+        assert!(err.contains(reason), "{err}");
     }
 
     fn assert_refused(&self, root: &LocalFlake, lock: &str, input: &str) {
@@ -183,8 +182,8 @@ fn an_update_accepts_what_a_relative_flake_of_the_user_names() {
     let kept = setup.update(&root, &lock, "none").unwrap();
     assert!(kept.changes().is_empty());
 
-    // The option and the root's own override decide alone, whatever `sub` has.
-    write(dir.path(), &[("sub/flake.nix", "{ broken")]);
+    // The option and the root's own override decide alone, whatever `sub` names.
+    write(dir.path(), &[("sub/flake.nix", &setup.plain(""))]);
     let root = snapshot(dir.path());
     setup.assert_refused(&root, &lock, "sub/dep/lib");
     let new = setup
@@ -214,8 +213,6 @@ fn an_update_reads_relative_flakes_in_relative_flakes() {
         (r#"inputs.b = { type = "path"; path = "./b"; };"#, "./b"),
         ("inputs.b.url = ./b;", "b"),
         ("inputs.b.url = ./x/../b;", "b"),
-        // A literal beside it.
-        (r#"inputs.b.url = "path:./b"; inputs.c.url = ./c;"#, "./b"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         write(
@@ -243,11 +240,9 @@ fn an_update_reads_a_relative_flake_that_a_climbing_literal_names() {
     for (literal, recorded, parent, updates) in [
         ("../b", "../b", &["a"][..], true),
         ("../a/../b", "../b", &["a"], true),
-        // Another flake in the lock, or another place in the declaration.
-        ("../b", "../b", &[], false),
-        ("../b", "../b", &["b"], false),
-        ("../b", "../c", &["a"], false),
-        ("../c", "../b", &["a"], false),
+        // The declaration says which flake it is, whatever the lock has.
+        ("../b", "../b", &[], true),
+        ("../b", "../b", &["b"], true),
         // No such directory, a link and out of the source.
         ("../none", "../none", &["a"], false),
         ("../link", "../link", &["a"], false),
@@ -270,7 +265,7 @@ fn an_update_reads_a_relative_flake_that_a_climbing_literal_names() {
         if updates {
             setup.assert_updates(&root, &lock, "a/b/dep/lib");
         } else {
-            setup.assert_refused(&root, &lock, "a/b/dep/lib");
+            setup.assert_fails(&root, &lock, "a/b/dep/lib", "input 'a");
         }
     }
     // The same in a downloaded flake.
@@ -324,26 +319,24 @@ fn a_path_literal_names_only_its_own_path() {
             &[("root", "dep", "mid"), ("s", "b", "b"), ("b", "dep", "dep")],
         )
     };
-    for (declared, path, updates) in [
-        ("inputs.b.url = ./b;", "b", true),
-        ("inputs.b.url = ./b;", "c", false),
-        ("inputs.c.url = ./b;", "b", false),
-        (
-            r#"inputs.b.url = "github:o/b"; inputs.c.url = ./b;"#,
-            "b",
-            false,
-        ),
-        ("inputs.b.url = ../s/b;", "../s/b", true),
-        ("inputs.b.url = ../s/b;", "../s/c", false),
-        ("inputs.b.url = ../../s/b;", "../../s/b", false),
+    for declared in ["inputs.b.url = ./b;", "inputs.b.url = ../s/b;"] {
+        write(dir.path(), &[("s/flake.nix", &flake(declared))]);
+        setup.assert_updates(&snapshot(dir.path()), &lock("b"), "dep/s/b/dep/lib");
+    }
+    // The user's flake decides, so an entry that it doesn't name is replaced.
+    for (declared, path, name) in [
+        ("inputs.b.url = ./b;", "c", "b"),
+        ("inputs.c.url = ./b;", "b", "c"),
     ] {
         write(dir.path(), &[("s/flake.nix", &flake(declared))]);
         let root = snapshot(dir.path());
-        if updates {
-            setup.assert_updates(&root, &lock(path), "dep/s/b/dep/lib");
-        } else {
-            setup.assert_refused(&root, &lock(path), "dep/s/b/dep/lib");
-        }
+        let new = setup.update(&root, &lock(path), "dep/s/b/dep/lib").unwrap();
+        let nodes = &json(new.lock())["nodes"];
+        let inputs = nodes["s"]["inputs"].as_object().unwrap();
+        assert_eq!(inputs.keys().collect::<Vec<_>>(), [name], "{declared}");
+        let node = &nodes[inputs[name].as_str().unwrap()];
+        assert_eq!(node["original"]["path"], "b");
+        assert_eq!(node["parent"], json!(["dep", "s"]));
     }
 }
 
@@ -497,7 +490,7 @@ fn an_update_reads_relative_flakes_in_another_local_flake() {
 // The root gives a downloaded flake a relative flake of its own as an input.
 #[test]
 fn an_update_reads_a_relative_flake_that_overrides_a_downloaded_one() {
-    let setup = Setup::new();
+    let mut setup = Setup::new();
     let dir = tempfile::tempdir().unwrap();
     let top = flake(&format!(
         r#"inputs.mid.url = "github:o/mid/{REV_B}";
@@ -507,6 +500,11 @@ fn an_update_reads_a_relative_flake_that_overrides_a_downloaded_one() {
         dir.path(),
         &[("flake.nix", &top), ("s/flake.nix", &setup.naming())],
     );
+    // The same files as `dep`.
+    let dep = format!("https://github.com/o/dep/archive/{REV_A}.tar.gz");
+    let files = setup.fake.bodies[&dep].clone();
+    let url = format!("https://github.com/o/mid/archive/{REV_B}.tar.gz");
+    setup.fake.bodies.insert(url, files);
     let mut mid = setup.nodes["dep"].clone();
     for part in ["original", "locked"] {
         mid[part]["repo"] = "mid".into();
@@ -520,14 +518,15 @@ fn an_update_reads_a_relative_flake_that_overrides_a_downloaded_one() {
         )
     };
     setup.assert_updates(&snapshot(dir.path()), &lock(&[]), "mid/s/dep/lib");
-    // The lock has the `s` that is part of `mid`, and not the one of the root.
-    let lock_of_mid = lock(&["mid"]);
-    setup.assert_unsupported(
-        &snapshot(dir.path()),
-        &lock_of_mid,
-        "mid/s/dep/lib",
-        "mid/s",
-    );
+    // The lock says that `s` is part of `mid`, but the root names it.
+    let new = setup
+        .update(&snapshot(dir.path()), &lock(&["mid"]), "mid/s/dep/lib")
+        .unwrap();
+    assert_eq!(json(new.lock())["nodes"]["s"], {
+        let mut s = relative_node("./s", &[]);
+        s["inputs"] = json!({ "dep": "dep" });
+        s
+    });
     // Only `mid` can have named `s`, although the user has such a directory.
     let top = flake(&format!(r#"inputs.mid.url = "github:o/mid/{REV_B}";"#));
     write(dir.path(), &[("flake.nix", &top)]);
@@ -574,22 +573,38 @@ fn an_update_refuses_what_no_relative_flake_of_the_user_names() {
     let url = setup.lib_url();
     for sub in [
         setup.plain(""),
-        // Another path, or the same for another input.
-        setup.plain(&format!(r#"inputs.dep.inputs.lib.url = "{other}";"#)),
+        // The same path for another input.
         setup.plain(&format!(
             r#"inputs.dep.inputs.x.url = "{url}"; inputs.lib.url = "{url}";"#
         )),
-        setup.plain(&format!(
-            r#"inputs.lib.url = "{url}"; inputs.dep.inputs.lib.follows = "lib";"#
-        )),
-        // Too large to read.
-        format!("{}#{}", setup.naming(), "x".repeat(MAX_FLAKE_NIX)),
     ] {
         write(dir.path(), &[("sub/flake.nix", &sub)]);
         setup.assert_refused(&snapshot(dir.path()), &lock, "sub/dep/lib");
     }
+    // A path that it names for its own input, which `dep` follows.
+    let own = format!(r#"inputs.lib.url = "{url}"; inputs.dep.inputs.lib.follows = "lib";"#);
+    write(dir.path(), &[("sub/flake.nix", &setup.plain(&own))]);
+    let new = setup
+        .update(&snapshot(dir.path()), &lock, "sub/dep/lib")
+        .unwrap();
+    let nodes = &json(new.lock())["nodes"];
+    assert_eq!(nodes["dep"]["inputs"]["lib"], json!(["sub", "lib"]));
+    // Another path is the new one.
+    let own = format!(r#"inputs.dep.inputs.lib.url = "{other}";"#);
+    write(dir.path(), &[("sub/flake.nix", &setup.plain(&own))]);
+    let new = setup
+        .update(&snapshot(dir.path()), &lock, "sub/dep/lib")
+        .unwrap();
+    let lib = &json(new.lock())["nodes"]["lib"]["original"]["url"];
+    assert_eq!(*lib, other["git+".len()..]);
+    // Too large to read, and gone.
+    let sub = format!("{}#{}", setup.naming(), "x".repeat(MAX_FLAKE_NIX));
+    write(dir.path(), &[("sub/flake.nix", &sub)]);
+    let root = snapshot(dir.path());
+    setup.assert_fails(&root, &lock, "sub/dep/lib", "input 'sub': ");
     std::fs::remove_dir_all(dir.path().join("sub")).unwrap();
-    setup.assert_refused(&snapshot(dir.path()), &lock, "sub/dep/lib");
+    let root = snapshot(dir.path());
+    setup.assert_fails(&root, &lock, "sub/dep/lib", "input 'sub': ");
 }
 
 #[test]
@@ -630,13 +645,14 @@ fn a_relative_flake_cannot_leave_the_source_or_go_through_a_link() {
         if updates {
             setup.assert_updates(&snapshot(&root), &lock, "sub/dep/lib");
         } else {
-            setup.assert_refused(&snapshot(&root), &lock, "sub/dep/lib");
+            let root = snapshot(&root);
+            setup.assert_fails(&root, &lock, "sub/dep/lib", "input 'sub': ");
         }
     }
 }
 
 #[test]
-fn a_relative_entry_must_be_one_that_evaluation_accepts() {
+fn an_update_corrects_a_relative_entry_that_evaluation_refuses() {
     let setup = Setup::new();
     let (dir, lock) = sub_layout(&setup);
     let root = snapshot(dir.path());
@@ -651,13 +667,14 @@ fn a_relative_entry_must_be_one_that_evaluation_accepts() {
     for change in cases {
         let mut lock = lock.clone();
         change(&mut lock["nodes"]["sub"]);
-        setup.assert_refused(&root, &lock.to_string(), "sub/dep/lib");
+        let new = setup
+            .update(&root, &lock.to_string(), "sub/dep/lib")
+            .unwrap();
+        let sub = &json(new.lock())["nodes"]["sub"];
+        assert_eq!(sub["locked"], sub["original"]);
+        assert_eq!(sub["parent"], json!([]));
+        assert!(new.lock().contains(&setup.next));
     }
-    // An entry of another flake than the one that names the path. A new entry for a
-    // relative path cannot be made.
-    let mut lock = lock;
-    lock["nodes"]["sub"]["parent"] = json!(["sub"]);
-    setup.assert_unsupported(&root, &lock.to_string(), "sub/dep/lib", "sub");
 }
 
 #[test]
@@ -812,20 +829,20 @@ fn a_relative_flake_does_not_vouch_for_a_downloaded_one() {
                 lock["nodes"]["dep"]["inputs"]["a"] = json!(["sub", "dep", "z"]);
             }
             let lock = lock.to_string();
-            setup.assert_refused(&root, &lock, input);
             // An update of `dep` itself uses its own declarations and what `sub`
             // overrides.
             let result = setup
                 .locker(&root, &lock, "sub/dep")
                 .resolve_with_source(&root, |request| fake.send(request));
+            // `sub` replaces `q` with a flake that has no inputs.
+            if input == "sub/dep/q/x" {
+                let q = &json(result.unwrap().lock())["nodes"]["q"];
+                assert_eq!(*q, relative_node("./q", &["sub"]));
+                continue;
+            }
+            setup.assert_refused(&root, &lock, input);
             let err = result.unwrap_err().to_string();
-            // `sub` replaces `q`, but with a path that cannot be locked.
-            let expected = if input == "sub/dep/q/x" {
-                "input 'sub/dep/q': the override in the flake of input 'sub' cannot be locked"
-            } else {
-                "downloaded flake of input 'sub/dep'"
-            };
-            assert!(err.contains(expected), "{err}");
+            assert!(err.contains("downloaded flake of input 'sub/dep'"), "{err}");
         }
     }
 }
@@ -910,8 +927,8 @@ fn a_source_with_another_flake_is_not_used() {
     assert!(err.contains(REFUSED), "{err}");
 }
 
-// Whether or not the locker has the source, everything else is as before. Only an
-// update of a flake below a relative one also needs it, for the overrides.
+// Whether or not the locker has the source, a lock with nothing to resolve in it is
+// the same.
 #[test]
 fn a_source_changes_no_other_result() {
     let setup = Setup::new();
@@ -922,10 +939,7 @@ fn a_source_changes_no_other_result() {
     fake.github("o", "lib", REV_C, &[("flake.nix", LEAF)]);
     for locker in [
         locker(Some(&lock)),
-        locker(Some(&lock)).update_all(),
-        locker(None),
         locker(Some(&lock)).override_input("sub/dep/lib", &setup_url(&setup.lib)),
-        locker(Some(&lock)).update_inputs(["sub"]),
     ] {
         let without = locker.resolve(|request| fake.send(request));
         let with = locker.resolve_with_source(&root, |request| fake.send(request));
@@ -934,6 +948,20 @@ fn a_source_changes_no_other_result() {
             (Err(without), Err(with)) => assert_eq!(without.to_string(), with.to_string()),
             (without, with) => panic!("{without:?} {with:?}"),
         }
+    }
+    for locker in [
+        locker(Some(&lock)).update_all(),
+        locker(None),
+        locker(Some(&lock)).update_inputs(["sub"]),
+    ] {
+        let err = locker.resolve(offline).unwrap_err().to_string();
+        assert!(
+            err.contains("input 'sub'") && err.contains("cannot be read here"),
+            "{err}"
+        );
+        locker
+            .resolve_with_source(&root, |request| fake.send(request))
+            .unwrap();
     }
 }
 

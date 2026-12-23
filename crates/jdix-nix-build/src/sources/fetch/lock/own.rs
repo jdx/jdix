@@ -5,12 +5,12 @@
 
 use super::graph::Node;
 use super::reference::Attrs;
-use super::{MAX_FLAKE_NIX, Source, declare, is_local, names_local_path, optional};
-use super::{flake_directory, same_declaration};
+use super::{FlakeFiles, MAX_FLAKE_NIX, Source, declare, names_local_path, optional};
+use super::{flake_directory, read_flake_in, same_declaration};
 use crate::BuildError;
-use declare::Named;
 use jdix_store::source::{Entry, LargeSource, PinnedArchive};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::rc::Rc;
 
 #[derive(Default)]
@@ -24,31 +24,9 @@ pub(super) struct OwnFlakes<'a> {
 }
 
 struct Reference {
-    named: Named,
-    // The input path of the flake that names it, its text and its directory.
+    named: Attrs,
+    // The input path of the flake that names it.
     named_by: Vec<String>,
-    flake_nix: Rc<str>,
-    dir: Rc<str>,
-}
-
-impl Reference {
-    fn matches(&self, path: &[String], recorded: &Attrs) -> bool {
-        let path = &path[self.named_by.len()..];
-        matches(&self.named, &self.flake_nix, &self.dir, path, recorded)
-    }
-}
-
-// Whether what a flake in `dir` of its source names for its input at `path` is the
-// reference that a lock has.
-fn matches(named: &Named, flake_nix: &str, dir: &str, path: &[String], recorded: &Attrs) -> bool {
-    match named {
-        Named::Reference(attrs) => same_declaration(recorded, attrs),
-        Named::Literal => {
-            optional(recorded, "type") == Some("path")
-                && optional(recorded, "path")
-                    .is_some_and(|relative| declare::names_literal(flake_nix, dir, path, relative))
-        }
-    }
 }
 
 /// Whether the flake in `dir` of its source names the reference `recorded` for its
@@ -62,7 +40,7 @@ pub(super) fn names_input(
     let references = declare::references(flake_nix, dir)?;
     Ok(references
         .iter()
-        .any(|(input, named)| input == path && matches(named, flake_nix, dir, path, recorded)))
+        .any(|(input, named)| input == path && same_declaration(recorded, named)))
 }
 
 /// Where the files of a flake are.
@@ -74,6 +52,16 @@ pub(super) struct Place<'a> {
 }
 
 impl<'a> Place<'a> {
+    /// The root flake in `dir` of `source`, unless its `flake.nix` is not
+    /// `flake_nix`.
+    pub(super) fn of_root(source: &'a LargeSource<'a>, dir: &str, flake_nix: &str) -> Option<Self> {
+        let place = Self {
+            tree: Tree::Root(source),
+            dir: dir.to_owned(),
+        };
+        (place.flake_nix().as_deref() == Some(flake_nix)).then_some(place)
+    }
+
     /// The flake of an input, unless evaluation refuses its directory.
     pub(super) fn of_input(source: Source) -> Option<Self> {
         Some(Self {
@@ -90,8 +78,58 @@ impl<'a> Place<'a> {
         })
     }
 
+    /// The hash of the whole source of an input.
+    pub(super) fn nar_hash(&self) -> Option<String> {
+        match &self.tree {
+            Tree::Root(_) => None,
+            Tree::Input(archive) => Some(archive.nar_hash()),
+        }
+    }
+
     pub(super) fn flake_nix(&self) -> Option<String> {
-        self.tree.flake_nix(&self.dir)
+        self.tree.with(|source| {
+            check_directory(source, &self.dir).ok()?;
+            let bytes = source.file(&join(&self.dir, "flake.nix")?).ok()?;
+            if bytes.len() > MAX_FLAKE_NIX {
+                return None;
+            }
+            String::from_utf8(bytes.to_vec()).ok()
+        })?
+    }
+
+    /// The files of the flake of the input `label`.
+    pub(super) fn read(&self, label: &str) -> Result<FlakeFiles, BuildError> {
+        let read = |source: &LargeSource<'_>| {
+            check_directory(source, &self.dir).map_err(|reason| {
+                BuildError::Invalid(format!("input '{label}': '{}' {reason}", self.dir))
+            })?;
+            read_flake_in(source, &self.dir, label)
+        };
+        self.tree.with(read).unwrap_or_else(|| {
+            Err(BuildError::Invalid(format!(
+                "input '{label}': cannot read its source"
+            )))
+        })
+    }
+
+    /// Refuse a path without a flake if a link there leads out of the source. As in
+    /// Nix, a missing file fails only when something reads it.
+    pub(super) fn check_link(&self, label: &str) -> Result<(), BuildError> {
+        let found = self
+            .tree
+            .with(|source| source.resolve(&self.dir).map(|_| ()));
+        match found {
+            Some(Ok(())) => Ok(()),
+            Some(Err(err))
+                if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                Ok(())
+            }
+            _ => Err(BuildError::Invalid(format!(
+                "input '{label}': a link at '{}' leads out of the source or nowhere",
+                self.dir
+            ))),
+        }
     }
 }
 
@@ -99,9 +137,10 @@ fn directory(source: &Source) -> Option<String> {
     optional(&source.locked, "dir").map_or(Some(String::new()), flake_directory)
 }
 
-/// Whether an entry has a relative path, so that its source is that of a flake above.
-pub(super) fn is_relative(node: &Node) -> bool {
-    optional(&node.locked, "type") == Some("path") && !names_local_path(&node.locked)
+/// Whether an entry or a declaration has a relative path, so that its source is that
+/// of a flake above.
+pub(super) fn is_relative(attrs: &Attrs) -> bool {
+    optional(attrs, "type") == Some("path") && !names_local_path(attrs)
 }
 
 /// For an entry with a relative path, the input path of the flake that names it
@@ -131,43 +170,33 @@ enum Tree<'a> {
 }
 
 impl Tree<'_> {
-    // The `flake.nix` in a directory of the tree. As in evaluation, the directory
-    // cannot be a link or below one.
-    fn flake_nix(&self, dir: &str) -> Option<String> {
-        let index;
-        let source = match self {
-            Tree::Root(source) => *source,
-            Tree::Input(archive) => {
-                index = archive.index().ok()?;
-                &index
-            }
-        };
-        match source.resolve(dir).ok()? {
-            (resolved, Entry::Directory) if resolved == dir => {}
-            _ => return None,
+    fn with<T>(&self, read: impl FnOnce(&LargeSource<'_>) -> T) -> Option<T> {
+        match self {
+            Tree::Root(source) => Some(read(source)),
+            Tree::Input(archive) => archive.index().ok().map(|source| read(&source)),
         }
-        let bytes = source.file(&join(dir, "flake.nix")?).ok()?;
-        if bytes.len() > MAX_FLAKE_NIX {
-            return None;
+    }
+}
+
+// As in evaluation, the directory of a flake cannot be a link or below one.
+fn check_directory(source: &LargeSource<'_>, dir: &str) -> Result<(), &'static str> {
+    match source.resolve(dir) {
+        Ok((resolved, _)) if resolved != dir => Err("is a link or below one"),
+        Ok((_, Entry::Directory)) => Ok(()),
+        Ok(_) => Err("is not a directory"),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err("does not exist in its source (a Git repository has only files that Git tracks)")
         }
-        String::from_utf8(bytes.to_vec()).ok()
+        Err(_) => Err("cannot be read, or a link there leads out of the source"),
     }
 }
 
 impl<'a> OwnFlakes<'a> {
-    /// Start with the user's root flake in `dir` of `source`, unless its
-    /// `flake.nix` is not `flake_nix`.
-    pub(super) fn of_root(source: &'a LargeSource<'a>, dir: &str, flake_nix: &str) -> Self {
+    /// Start with the user's root flake.
+    pub(super) fn of_root(root: &Place<'a>, flake_nix: &str) -> Self {
         let mut own = Self::default();
-        let tree = Tree::Root(source);
-        if tree.flake_nix(dir).as_deref() == Some(flake_nix)
-            && let Ok(references) = declare::references(flake_nix, dir)
-        {
-            let place = Place {
-                tree,
-                dir: dir.to_owned(),
-            };
-            own.add(&[], flake_nix, dir, references, Some(place));
+        if let Ok(references) = declare::references(flake_nix, &root.dir) {
+            own.add(&[], references, Some(root.clone()));
         }
         own
     }
@@ -187,7 +216,7 @@ impl<'a> OwnFlakes<'a> {
         self.references
             .get(path)?
             .iter()
-            .filter(|own| own.matches(path, reference))
+            .filter(|own| same_declaration(reference, &own.named))
             .map(|own| own.named_by.as_slice())
             .find(|flake| parent.is_none_or(|parent| self.is_parent(flake, parent)))
     }
@@ -204,17 +233,14 @@ impl<'a> OwnFlakes<'a> {
         let references = declare::references(flake_nix, &in_dir)?;
         self.absolute.insert(path.to_vec());
         // Do not hold a source that no relative path needs.
-        let relative = |(_, named): &(_, Named)| match named {
-            Named::Reference(attrs) => is_local(attrs) && !names_local_path(attrs),
-            Named::Literal => true,
-        };
+        let relative = |(_, named): &(_, Attrs)| is_relative(named);
         let place = dir
             .filter(|_| references.iter().any(relative))
             .map(|dir| Place {
                 tree: Tree::Input(Rc::new(source.archive)),
                 dir,
             });
-        self.add(path, flake_nix, &in_dir, references, place);
+        self.add(path, references, place);
         Ok(())
     }
 
@@ -227,20 +253,16 @@ impl<'a> OwnFlakes<'a> {
             && let Some(flake_nix) = place.flake_nix()
             && let Ok(references) = declare::references(&flake_nix, &place.dir)
         {
-            let dir = place.dir.clone();
-            self.add(path, &flake_nix, &dir, references, Some(place));
+            self.add(path, references, Some(place));
         }
     }
 
     fn add(
         &mut self,
         path: &[String],
-        flake_nix: &str,
-        dir: &str,
-        references: Vec<(Vec<String>, Named)>,
+        references: Vec<(Vec<String>, Attrs)>,
         place: Option<Place<'a>>,
     ) {
-        let (flake_nix, dir): (Rc<str>, Rc<str>) = (flake_nix.into(), dir.into());
         for (names, named) in references {
             self.references
                 .entry([path, &names].concat())
@@ -248,8 +270,6 @@ impl<'a> OwnFlakes<'a> {
                 .push(Reference {
                     named,
                     named_by: path.to_vec(),
-                    flake_nix: flake_nix.clone(),
-                    dir: dir.clone(),
                 });
         }
         if let Some(place) = place {
