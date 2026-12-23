@@ -142,13 +142,14 @@ impl Case {
             }
             User => {
                 nodes["far"] = serve("far", r#"inputs.s.url = "github:o/none";"#);
-                let mine = json!({ "type": "path", "path": top.join("mine") });
-                let mut locked = mine.clone();
-                locked["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
-                nodes["mine"] = json!({ "original": mine, "locked": locked });
-                chain.push("mine");
                 let mine = flake(&format!("{far} {rule}"));
                 std::fs::write(top.join("mine/flake.nix"), mine).unwrap();
+                let source = LocalFlake::snapshot(&top.join("mine"), |_| true).unwrap();
+                let mine = json!({ "type": "path", "path": top.join("mine") });
+                let mut locked = mine.clone();
+                locked["narHash"] = source.nar_hash().into();
+                nodes["mine"] = json!({ "original": mine, "locked": locked });
+                chain.push("mine");
                 format!(
                     r#"inputs.mine.url = "path:{}";"#,
                     top.join("mine").display()

@@ -1444,12 +1444,27 @@ where
         {
             return Ok(None);
         }
-        if let Some(place) = self.own.place(path) {
-            return Ok(Some(place));
+        let place = match self.own.place(path) {
+            Some(place) => Some(place),
+            None => {
+                let source = self.locked_source(&original, &locked, &path.join("/"))?;
+                self.charge(&source.archive);
+                own::Place::of_input(source)
+            }
+        };
+        // A directory is read as it is now. What it says is only for this entry if
+        // it is still what the entry has.
+        if let (Some(place), Some(pinned)) = (&place, optional(&locked, "narHash"))
+            && place.nar_hash().is_some_and(|hash| hash != pinned)
+        {
+            let input = path.join("/");
+            return Err(BuildError::Invalid(format!(
+                "input '{input}': '{}' is not what flake.lock has for it (NAR hash mismatch), so \
+                 the inputs below it cannot be locked; update '{input}' itself",
+                reference::to_url(&original)
+            )));
         }
-        let source = self.locked_source(&original, &locked, &path.join("/"))?;
-        self.charge(&source.archive);
-        Ok(own::Place::of_input(source))
+        Ok(place)
     }
 
     // The length of the input path of the flake that names the relative path at

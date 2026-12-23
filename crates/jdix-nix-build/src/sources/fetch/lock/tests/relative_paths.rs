@@ -366,6 +366,64 @@ fn an_update_below_a_relative_flake_reads_it_again() {
     assert_ne!(entry(&new, "sub/x")["locked"], pin);
 }
 
+/// A flake at an absolute path keeps its hash until it is updated itself, so nothing
+/// below it may come from files that changed since. Nix 2.36.0 reads the copy in its
+/// store, and refuses as well if it has none.
+#[test]
+fn a_changed_local_flake_is_updated_before_what_is_below_it() {
+    let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let at = |name: &str| {
+        let path = local.path().canonicalize().unwrap().join(name);
+        format!("path:{}", path.display())
+    };
+    let input = |name: &str, to: &str| flake(&format!(r#"inputs.{name}.url = "{}";"#, at(to)));
+    let files = [
+        ("l/flake.nix", flake(SUB)),
+        ("l/sub/flake.nix", input("x", "x")),
+        ("x/flake.nix", flake("")),
+        ("z/flake.nix", flake("")),
+    ];
+    write(local.path(), &files.each_ref().map(|(a, b)| (*a, &**b)));
+    write(dir.path(), &[("flake.nix", &input("l", "l"))]);
+    let update = |old: Option<&Value>, name: &str| {
+        let old = old.map(Value::to_string);
+        let source = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+        let mut locker = FlakeLocker::new(&input("l", "l"), old.as_deref());
+        if !name.is_empty() {
+            locker = locker.update_inputs([name]);
+        }
+        let new = locker.resolve_with_source(&source, |request| Fake::default().send(request))?;
+        Ok::<_, BuildError>(json(new.lock()))
+    };
+    let old = update(None, "").unwrap();
+    for name in ["l", "l/sub", "l/sub/x"] {
+        assert_eq!(update(Some(&old), name).unwrap(), old, "{name}");
+    }
+
+    let changes = [
+        input("x", "z"),
+        flake(""),
+        flake(&format!(
+            r#"inputs.x.url = "{}"; inputs.y.url = "{}";"#,
+            at("x"),
+            at("z")
+        )),
+    ];
+    for changed in changes {
+        write(local.path(), &[("l/sub/flake.nix", &changed)]);
+        // The recorded reference is enough to update the last one.
+        assert_eq!(update(Some(&old), "l/sub/x").unwrap(), old);
+        let error = update(Some(&old), "l/sub").unwrap_err().to_string();
+        assert!(error.contains("input 'l': 'path:/"), "{error}");
+        assert!(error.contains("NAR hash mismatch"), "{error}");
+        assert!(error.ends_with("update 'l' itself"), "{error}");
+        let new = update(Some(&old), "l").unwrap();
+        assert_ne!(entry(&new, "l")["locked"], entry(&old, "l")["locked"]);
+        assert_eq!(new, update(None, "").unwrap());
+        assert_eq!(new, update(Some(&new), "l/sub").unwrap());
+    }
+}
+
 #[test]
 fn a_missing_parent_is_added() {
     let mut repos = Repos::new();

@@ -379,7 +379,8 @@ fn an_update_corrects_the_parent_of_a_flake_that_it_has_read() {
     std::fs::write(mine.join("sub/flake.nix"), &sub).unwrap();
     let path = json!({ "type": "path", "path": mine });
     let mut locked = path.clone();
-    locked["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
+    let source = crate::LocalFlake::snapshot(&mine, |_| true).unwrap();
+    locked["narHash"] = source.nar_hash().into();
     nodes["mine"] = json!({ "original": path, "locked": locked, "inputs": { "sub": "sub" } });
     nodes["root"] = json!({ "inputs": { "mine": "mine" } });
     // Make `lib` a flake with inputs, so that the overrides above it are looked up.

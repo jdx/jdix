@@ -78,6 +78,14 @@ impl<'a> Place<'a> {
         })
     }
 
+    /// The hash of the whole source of an input.
+    pub(super) fn nar_hash(&self) -> Option<String> {
+        match &self.tree {
+            Tree::Root(_) => None,
+            Tree::Input(archive) => Some(archive.nar_hash()),
+        }
+    }
+
     pub(super) fn flake_nix(&self) -> Option<String> {
         self.tree.with(|source| {
             check_directory(source, &self.dir).ok()?;
