@@ -161,7 +161,7 @@ impl BuildCache {
 
 impl BuildGraph {
     /// How many of this graph's nodes are builds, not fixed outputs.
-    fn builds(&self) -> usize {
+    pub(super) fn builds(&self) -> usize {
         let build = |node: &&Node| matches!(node.recipe, Recipe::Build(_));
         self.nodes.iter().filter(build).count()
     }
@@ -176,7 +176,7 @@ impl BuildGraph {
     ) -> Result<Vec<NodeOutputs>, BuildError> {
         let limits = Limits::new(self.max_jobs, self.cores, self.builds());
         if limits.jobs > 1 {
-            self.run_concurrently(cache, fetcher, limits, execute)
+            self.run_concurrently(BUILDING, cache, fetcher, limits, execute)
         } else {
             self.run_each(BUILDING, cache, fetcher, true, execute)
         }
@@ -243,6 +243,7 @@ impl BuildGraph {
     /// as it does alone.
     pub(super) fn run_concurrently(
         &self,
+        label: &str,
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
         limits: Limits,
@@ -250,11 +251,11 @@ impl BuildGraph {
     ) -> Result<Vec<NodeOutputs>, BuildError> {
         self.check_shell(true)?;
         let recording = cache.is_recording();
-        let task = Task::counted(BUILDING, self.nodes.len() as u64);
+        let task = Task::counted(label, self.nodes.len() as u64);
         // Taken with the task running, so what the threads report nests
         // under it.
         let context = progress::context();
-        let queue = Queue::new(self, &task);
+        let queue = Queue::new(self, &task, label == BUILDING);
         let walk = RwLock::new(Walk::new(self));
         let receipts = Mutex::new(&mut cache.receipts);
         let fixed = &mut cache.fixed;
@@ -464,6 +465,8 @@ struct Queue<'g> {
     /// The nodes that use each node's outputs.
     dependents: Vec<Vec<usize>>,
     task: &'g Task,
+    /// The walk runs builders, whose failures the log names.
+    builds: bool,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -497,7 +500,7 @@ impl State {
 }
 
 impl<'g> Queue<'g> {
-    fn new(graph: &'g BuildGraph, task: &'g Task) -> Self {
+    fn new(graph: &'g BuildGraph, task: &'g Task, builds: bool) -> Self {
         let nodes = &graph.nodes;
         let mut index = BTreeMap::new();
         for (at, node) in nodes.iter().enumerate() {
@@ -540,6 +543,7 @@ impl<'g> Queue<'g> {
             nodes,
             dependents,
             task,
+            builds,
             state: Mutex::new(state),
             changed: Condvar::new(),
         }
@@ -612,7 +616,7 @@ impl<'g> Queue<'g> {
                 state.stop(Some((at, error)));
                 drop(state);
                 self.changed.notify_all();
-                if matches!(self.nodes[at].recipe, Recipe::Build(_)) {
+                if self.builds && matches!(self.nodes[at].recipe, Recipe::Build(_)) {
                     report_failure(self.task, &self.nodes[at]);
                 }
                 return;

@@ -1,6 +1,6 @@
 use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, declared_out, is_fixed};
+use super::store::{Built, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
-use super::store::{Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::{Derivation, STORE};
 use crate::output::nar_size;
 use crate::{BuildError, Input};
@@ -18,6 +18,9 @@ pub use limits::MaxJobs;
 
 /// The progress label of a graph walk that may build.
 const BUILDING: &str = "building derivations";
+/// The progress label of a graph walk that only checks earlier builds.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CHECKING: &str = "checking derivations";
 
 /// In-memory receipts for successful graph nodes. Sharing this across calls
 /// permits reuse in one process. Existing directories alone are never trusted.
@@ -615,6 +618,7 @@ impl BuildGraph {
     /// number follows from the available CPUs and [StoreInputs::cores], so
     /// that together the builds use no more than every CPU. Neither setting
     /// changes a recipe ID, a build directory or a receipt.
+    /// Restoring a receipt audits at most this many builds' outputs at once.
     #[must_use]
     pub fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
         self.max_jobs = Some(max_jobs);
@@ -722,28 +726,48 @@ impl BuildGraph {
     }
 
     /// Like [Self::replay], returning every node's outputs in [Self::order].
+    /// Audits outputs that don't depend on each other at the same time, as
+    /// many as [Self::with_max_jobs] allows builds. No builder runs, so
+    /// [StoreInputs::cores] does not limit them.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn replay_each(
         &self,
         records: &[crate::LocalBuild],
         downloads: &[crate::FetchedOutput],
     ) -> Result<(Vec<StoreOutputs>, Vec<crate::LocalBuild>), BuildError> {
+        let limits = Limits::new(self.max_jobs, None, self.builds());
+        self.replay_with(records, downloads, limits, StorePlan::audit)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn replay_with(
+        &self,
+        records: &[crate::LocalBuild],
+        downloads: &[crate::FetchedOutput],
+        limits: Limits,
+        audit: impl Fn(&StorePlan) -> Result<Built, BuildError> + Sync,
+    ) -> Result<(Vec<StoreOutputs>, Vec<crate::LocalBuild>), BuildError> {
         let mut cache = BuildCache::default();
         let mut fetched = downloads.iter();
-        let mut built = records.iter();
+        let mut remaining = records;
+        // Each build's records, by the store path of any of its outputs. No
+        // two nodes of a graph have an output in common.
+        let mut groups = BTreeMap::new();
         for node in &self.nodes {
             match &node.recipe {
                 Recipe::Build(drv) => {
-                    for (name, output) in &drv.outputs {
-                        let record = built
-                            .next()
-                            .ok_or_else(|| Invalid("missing local output".into()))?;
+                    let (group, rest) = remaining
+                        .split_at_checked(drv.outputs.len())
+                        .ok_or_else(|| Invalid("missing local output".into()))?;
+                    remaining = rest;
+                    for ((name, output), record) in drv.outputs.iter().zip(group) {
                         if record.drv.strip_prefix(STORE) != Some(node.name.as_str())
                             || record.output != *name
                             || record.store_path.strip_prefix(STORE) != Some(output.path.as_str())
                         {
                             return Err(Invalid("unexpected local build graph".into()));
                         }
+                        groups.insert(output.path.as_str(), group);
                     }
                 }
                 Recipe::Fixed(fixed) => {
@@ -757,18 +781,16 @@ impl BuildGraph {
                 }
             }
         }
-        if built.next().is_some() || fetched.next().is_some() {
+        if !remaining.is_empty() || fetched.next().is_some() {
             return Err(Invalid("unexpected extra local receipt entries".into()));
         }
-        let mut remaining = records;
-        // Only the effective outputs are reported as locally built. Every
-        // raw copy still participates in the audit, including a kept sibling.
-        let mut effective = Vec::new();
-        let outputs = self.run_each("checking derivations", &mut cache, None, true, |plan| {
-            let (group, rest) = remaining
-                .split_at_checked(plan.outputs.len())
+        let check = |plan: StorePlan| {
+            let group = plan
+                .outputs
+                .values()
+                .next()
+                .and_then(|path| groups.get(path.as_str()))
                 .ok_or_else(|| Invalid("missing local outputs".into()))?;
-            remaining = rest;
             if group
                 .iter()
                 .any(|record| plan.recipe_id() != record.recipe_id)
@@ -776,20 +798,34 @@ impl BuildGraph {
                 return Err(Invalid("changed local recipe".into()));
             }
             private_dir(&plan.directory)?;
-            let built = plan.audit()?;
-            for record in group {
+            let built = audit(&plan)?;
+            for record in *group {
                 if built.nar_hashes.get(&record.output) != Some(&record.nar_hash) {
                     return Err(BuildError::Output(
                         plan.output_paths()[&record.output].clone(),
                     ));
                 }
-                if built.outputs.contains_key(&record.output) {
-                    effective.push(record.clone());
-                }
             }
             Ok(built)
-        })?;
-        let outputs = outputs.into_iter().map(|(outputs, _)| outputs).collect();
+        };
+        let nodes = if limits.jobs > 1 {
+            self.run_concurrently(CHECKING, &mut cache, None, limits, check)?
+        } else {
+            self.run_each(CHECKING, &mut cache, None, true, check)?
+        };
+        // Only the effective outputs are reported as locally built. Every
+        // raw copy still participates in the audit, including a kept sibling.
+        let mut effective = Vec::new();
+        let mut outputs = Vec::with_capacity(nodes.len());
+        for (node, (built, _)) in self.nodes.iter().zip(nodes) {
+            if let Recipe::Build(drv) = &node.recipe
+                && let Some(output) = drv.outputs.values().next()
+            {
+                let group = groups[output.path.as_str()].iter();
+                effective.extend(group.filter(|r| built.contains_key(&r.output)).cloned());
+            }
+            outputs.push(built);
+        }
         Ok((outputs, effective))
     }
 }
