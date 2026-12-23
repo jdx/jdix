@@ -377,11 +377,21 @@ fn parse(
             return Err(format!("fetchPnpmDeps {key} is unsupported"));
         }
     }
+    // The directories that the scripts change to before pnpm runs.
+    let mut changed = Vec::new();
     for key in STDENV_HOOKS {
         let value = attrs.get(key)?;
         let known = match key {
             "installPhase" | "fixupPhase" | "sourceRoot" => true,
-            "postPatch" => value.is_empty() || value.trim() == DROP_PACKAGE_MANAGER,
+            "postPatch" => {
+                value.is_empty()
+                    || value.trim() == DROP_PACKAGE_MANAGER
+                    || only_harmless_substitutions(&value)
+            }
+            "preInstall" => {
+                let mut dirs = lines(&value).map(changed_directory);
+                dirs.all(|dir| dir.map(|dir| changed.push(dir.to_owned())).is_some())
+            }
             _ => value.is_empty(),
         };
         if !known {
@@ -427,6 +437,8 @@ fn parse(
                 .is_some_and(|(name, value)| is_transfer_setting(name, value))
         {
             continue;
+        } else if let Some(dir) = changed_directory(line) {
+            changed.push(dir.to_owned());
         } else if !INSTALL_LINES.iter().map(render).any(|known| known == line) {
             return Err(format!("unsupported fetchPnpmDeps installPhase: {line}"));
         }
@@ -491,12 +503,13 @@ fn parse(
     let source_root = attrs.get("sourceRoot")?;
     let directory = unpacked_directory(&source_root, &src.name)
         .ok_or_else(|| format!("fetchPnpmDeps sourceRoot {source_root}"))?;
+    changed.insert(0, directory);
     Ok(Recipe {
         urls: Vec::new(),
         mirrors: None,
         kind: Kind::PnpmDeps(PnpmDeps {
             src,
-            directory,
+            directory: changed.join("/"),
             fetcher_version,
             pnpm,
             tar_names: TarNames {
@@ -548,6 +561,98 @@ fn unpacked_directory(root: &str, name: &str) -> Option<String> {
             !matches!(part, "" | "." | "..") && !part.contains(['\\', '\0', ':', '$', '`'])
         });
     known.then(|| parts.collect::<Vec<_>>().join("/"))
+}
+
+/// The directory below the current one that a line changes to.
+fn changed_directory(line: &str) -> Option<&str> {
+    let dir = line.strip_prefix("cd ")?;
+    let is_name = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@+".contains(&byte))
+    };
+    dir.split('/').all(is_name).then_some(dir)
+}
+
+/// Whether a script only replaces text that pnpm does not look at for the store:
+/// in files of the project's own code, or the wanted version of Node.js or pnpm.
+fn only_harmless_substitutions(script: &str) -> bool {
+    let Some(commands) = simple_commands(script) else {
+        return false;
+    };
+    commands.iter().all(|words| {
+        let options = words.iter().position(|word| word.starts_with("--"));
+        let Some((files, replaced)) = options.map(|at| words.split_at(at)) else {
+            return false;
+        };
+        let (replaced, rest) = replaced.as_chunks::<3>();
+        let only_versions = ["\"node\": \"", "\"packageManager\": \""]
+            .iter()
+            .any(|key| {
+                replaced.iter().all(|[_, from, to]| {
+                    [from, to]
+                        .iter()
+                        .all(|t| t.starts_with(key) && !t.contains('\n'))
+                })
+            });
+        files.len() > 1
+            && files[0] == "substituteInPlace"
+            && rest.is_empty()
+            && replaced.iter().all(|[option, ..]| {
+                matches!(
+                    option.as_str(),
+                    "--replace" | "--replace-fail" | "--replace-warn" | "--replace-quiet"
+                )
+            })
+            && files[1..]
+                .iter()
+                .all(|file| match file.rsplit('/').next().unwrap_or_default() {
+                    "package.json" => only_versions,
+                    name => {
+                        ![PNPM_LOCK, WORKSPACE, NPMRC].contains(&name)
+                            && !name.starts_with(".pnpmfile")
+                            && !name.starts_with("package.")
+                    }
+                })
+    })
+}
+
+/// The words of each command of a script, or nothing if it has more than quotes
+/// and continued lines.
+fn simple_commands(script: &str) -> Option<Vec<Vec<String>>> {
+    let mut commands = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' => {
+                commands.last_mut()?.extend(word.take());
+                if c == '\n' {
+                    commands.push(Vec::new());
+                }
+            }
+            '\\' if chars.next_if_eq(&'\n').is_some() => {}
+            '#' if word.is_none() => while chars.next_if(|&c| c != '\n').is_some() {},
+            '\'' | '"' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        end if end == c => break,
+                        '$' | '`' | '\\' | '!' if c == '"' => return None,
+                        c => word.push(c),
+                    }
+                }
+            }
+            c if c.is_ascii_alphanumeric() || "-_./,:@%+=".contains(c) => {
+                word.get_or_insert_default().push(c);
+            }
+            _ => return None,
+        }
+    }
+    commands.last_mut()?.extend(word);
+    commands.retain(|words| !words.is_empty());
+    Some(commands)
 }
 
 /// Whether a setting only tells how pnpm downloads or how much it does at once.
@@ -2221,6 +2326,53 @@ mod tests {
 
     /// The expected names are those in the store of each of these pnpm releases
     /// after it added such a tarball.
+    #[test]
+    fn knows_hooks_that_leave_the_store_as_it_is() {
+        let node = "substituteInPlace package.json \\\n  --replace-fail '\"node\": \"26.1.x\"' '\"node\": \"26.x\"'\n";
+        let code = "# Why.\n\nsubstituteInPlace src/a.ts b.ts \\\n  --replace-fail \\\n    \"f(d, 'x')\" \\\n    \"f('/$x')\"\n".replace('$', "");
+        for script in [node, &code, &format!("{node}{code}"), ""] {
+            assert!(only_harmless_substitutions(script), "{script}");
+        }
+        for (from, to) in [
+            ("src/a.ts", "pnpm-lock.yaml"),
+            ("src/a.ts", "a/package.json"),
+            ("src/a.ts", "package.yaml"),
+            ("b.ts", ".npmrc"),
+            ("b.ts", "pnpm-workspace.yaml"),
+            ("b.ts", ".pnpmfile.cjs"),
+            ("b.ts", "$b"),
+            ("b.ts", "b.ts; rm x"),
+            ("substituteInPlace", "sed"),
+            ("--replace-fail", "--subst-var-by"),
+            ("/x", "$x"),
+            ("('/x')\"", "('/x')"),
+            ("\n    \"f('/x')\"", ""),
+        ] {
+            assert!(code.contains(from), "{from}");
+            let script = code.replacen(from, to, 1);
+            assert!(!only_harmless_substitutions(&script), "{script}");
+        }
+        let pnpm = node.replace("node", "packageManager");
+        assert!(only_harmless_substitutions(&pnpm));
+        for name in ["packageManager", "name"] {
+            let script = node.replacen("node", name, 1);
+            assert!(!only_harmless_substitutions(&script), "{script}");
+        }
+        assert_eq!(changed_directory("cd a/b-1"), Some("a/b-1"));
+        for line in [
+            "cd ..",
+            "cd a/../b",
+            "cd /a",
+            "cd $a",
+            "cd a b",
+            "cd ",
+            "cd -",
+            "a",
+        ] {
+            assert_eq!(changed_directory(line), None, "{line}");
+        }
+    }
+
     #[test]
     fn names_files_as_each_pnpm_does() {
         let dir = tempfile::tempdir().unwrap();

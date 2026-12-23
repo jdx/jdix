@@ -765,14 +765,33 @@ fn installs_from_a_directory_of_the_source() {
         all.sort_unstable();
         let inputs = dirs.source(&all);
         let mut drv = deps(&expected(3, 10, ALL), 3, PNPM_10, "");
-        drv["env"]["sourceRoot"] = json!(root);
+        let mut words = root.split(' ');
+        drv["env"]["sourceRoot"] = json!(words.next());
+        if let Some(dir) = words.next() {
+            drv["env"]["preInstall"] = json!(format!("cd {dir}\n"));
+        }
+        if let Some(dir) = words.next() {
+            let install = drv["env"]["installPhase"].as_str().unwrap();
+            let install = install.replace("pnpm install", &format!("cd {dir}\npnpm install"));
+            drv["env"]["installPhase"] = json!(install);
+        }
         dirs.realize(&drv, &inputs, get).map_err(|e| e.to_string())
     };
-    realize("source/app/ui", &[("pnpm-lock.yaml", "other")]).unwrap();
+    // The hooks can change the directory too.
+    for root in [
+        "source/app/ui",
+        "source/app ui",
+        "source app/ui",
+        "source app ui",
+    ] {
+        realize(root, &[("pnpm-lock.yaml", "other")]).unwrap();
+    }
     for (root, files, reason) in [
         ("source", vec![], "pnpm-lock.yaml"),
         ("other/app/ui", vec![], "sourceRoot other/app/ui"),
         ("source/app/web", vec![], "no directory app/web"),
+        ("source/app web", vec![], "no directory app/web"),
+        ("source/app/ui ..", vec![], "preInstall is unsupported"),
         // pnpm would install the workspace above.
         (
             "source/app/ui",
