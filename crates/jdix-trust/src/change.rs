@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 pub enum Change {
     /// Trust the project. Like [TrustStore::set_answer] with [Answer::Trusted],
     /// but grants that were recorded for a project without an answer count from
-    /// then on. After a no, nothing from before returns.
+    /// then on. After a no, nothing from before returns. It replaces a record that
+    /// is damaged or can't be opened, but not one in a newer format.
     Trust,
     /// The same for a yes that nobody gave by naming the project, such as the
     /// answer to a question or a command typed in it: it ends [Answer::Revoked]
@@ -20,7 +21,8 @@ pub enum Change {
     /// It never ends [Answer::Declined]. After an error, a no still stands.
     Allow(Grant),
     /// Trust exactly these contents, like [TrustStore::trust_contents]. This
-    /// ends any no, so it is for a user who names the project.
+    /// ends any no, so it is for a user who names the project, and replaces a
+    /// damaged record as [Change::Trust] does.
     Contents(Contents),
     /// The same for the answer to a question: it ends [Answer::Revoked] but
     /// never [Answer::Declined].
@@ -56,8 +58,8 @@ pub struct Changed {
 }
 
 impl Changed {
-    /// The answer that stood just before. `None` also when [Change::Untrust] or
-    /// [Change::Ignore] found a record that can't be read.
+    /// The answer that stood just before. `None` also when the change replaced a
+    /// record that can't be read.
     pub fn before(&self) -> Option<Answer> {
         self.before
     }
@@ -125,9 +127,20 @@ impl TrustStore {
         // Readers take no lock, so they can be used here. What they find stays
         // so, as every writer of every release takes it.
         let no = matches!(change, Change::Untrust | Change::Ignore);
+        let mut damaged = false;
         let before = match self.answer(&root) {
             // A no replaces whatever is there.
             Err(_) if no => None,
+            // So does a yes in so many words, unless a newer version wrote it.
+            // Nothing from before counts then.
+            Err(e)
+                if matches!(change, Change::Trust | Change::Contents(_))
+                    && e.is_unreadable_record()
+                    && !matches!(e, Error::UnknownFormat { .. }) =>
+            {
+                damaged = true;
+                None
+            }
             before => before?,
         };
         let yes_or_grant = matches!(
@@ -152,7 +165,7 @@ impl TrustStore {
         };
         let yes = matches!(before, Some(Answer::Trusted | Answer::ContentsOnly));
         done.changed = match change {
-            Change::Trust => self.trust_in(&locked, &name, &root, via)?,
+            Change::Trust => self.trust_in(&locked, &name, &root, via, damaged)?,
             Change::AllowAll => {
                 if before == Some(Answer::Declined) {
                     return Ok(Outcome::Declined(root.into_owned()));
@@ -160,7 +173,7 @@ impl TrustStore {
                 if before == Some(Answer::Revoked) && !self.clear_no_in(&locked, &name, &root)? {
                     return Ok(Outcome::Unclear);
                 }
-                self.trust_in(&locked, &name, &root, via)?
+                self.trust_in(&locked, &name, &root, via, damaged)?
             }
             Change::Allow(grant) => match before {
                 Some(Answer::Declined) => return Ok(Outcome::Declined(root.into_owned())),
@@ -172,7 +185,9 @@ impl TrustStore {
                 }
                 _ => self.allow_in(&locked, &name, &root, grant, via)?,
             },
-            Change::Contents(new) => self.trust_contents_in(&locked, &name, &root, &new, via)?,
+            Change::Contents(new) => {
+                self.trust_contents_in(&locked, &name, &root, &new, via, damaged)?
+            }
             Change::AllowContents(new) => {
                 if before == Some(Answer::Declined) {
                     return Ok(Outcome::Declined(root.into_owned()));
@@ -180,7 +195,7 @@ impl TrustStore {
                 if before == Some(Answer::Revoked) && !self.clear_no_in(&locked, &name, &root)? {
                     return Ok(Outcome::Unclear);
                 }
-                self.trust_contents_in(&locked, &name, &root, &new, via)?
+                self.trust_contents_in(&locked, &name, &root, &new, via, damaged)?
             }
             Change::Revoke(Revoke::Grant(Grant::Project)) if yes => {
                 done.removed = 1;

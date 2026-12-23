@@ -26,7 +26,7 @@ jdix dev -- cargo test
 
 Cache `~/.local/share/jdix/store` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
 
-### Non-interactive trust grants
+### Trust in CI
 
 With `CI` set, `jdix` trusts the project of a command for that run: its `shellHook` runs and its variables apply. It prints a line that says so and records nothing. This doesn't apply to
 
@@ -34,13 +34,27 @@ With `CI` set, `jdix` trusts the project of a command for that run: its `shellHo
 - a checkout that belongs to another account, as in some container jobs, or in the home directory itself: run `jdix trust <DIR>` in the job first, or make the checkout the job's own,
 - [`strict-trust`](../architecture/security.md#strict-trust).
 
-In other non-interactive shells, `jdix dev` fails until the project is trusted, and prints the `jdix trust <DIR>` command. `jdix env` and `jdix x` leave out variables that carry code, name them, and go on. In both, `jdix` never prompts, and fails closed if a `nix-config` grant is missing, printing the exact `jdix trust --allow <grant>` command needed.
+In other non-interactive shells, `jdix dev` fails until the project is trusted, and prints the `jdix trust <DIR>` command. `jdix env` and `jdix x` leave out variables that carry code, except those with an earlier `env:<VAR>` grant, name them, and go on. In both, `jdix` never prompts.
+
+### Caches in CI
+
+A yes to the project doesn't cover the binary caches that it asks for, and neither does `CI`. Without a grant, `jdix` goes on without them and prints a warning with the values to allow. Set them in the configuration of the job, so that a pull request can't change them:
+
+```yaml
+env:
+  JDIX_EXTRA_SUBSTITUTERS: https://my-team.cachix.org
+  JDIX_EXTRA_TRUSTED_PUBLIC_KEYS: my-team.cachix.org-1:BASE64_KEY=
+```
+
+`jdix` then uses these caches without a question or a warning, and still warns about any other that the project asks for. The keys count for every cache and every project of the job. Both are lists with commas. The commands under `jdix nix` don't read these variables, only `nix.conf` and `NIX_CONFIG`.
+
+### Go modules in CI
 
 Public Go modules need no grant: `jdix` gets them from `proxy.golang.org` and prints a line that says so. If the job sets `GOPRIVATE`, `GONOPROXY` or `GOPROXY`, the build stops before it sends a name if it needs a module that these keep from the public proxy ([details](../architecture/security.md#go-modules)). To let the proxy learn these names anyway, allow the module paths: `jdix trust --allow 'go-proxy:module=github.com/acme/*'`. A remote flake cannot get this grant: clone it and build the clone.
 
 With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers only the current code, so a job needs a new one after each change to its dev shell. For CI, leave it off, unless that is what you want.
 
-`jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. No variable answers a question about caches. In CI and for agents, progress is printed as plain lines instead of spinners.
+`jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. For caches, [name them beforehand](#caches-in-ci). In CI and for agents, progress is printed as plain lines instead of spinners.
 
 ### Linux containers & Bubblewrap
 

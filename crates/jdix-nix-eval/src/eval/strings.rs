@@ -334,7 +334,10 @@ impl<'a> Eval<'a> {
                 let flake_root = path.is_empty() && self.copy_keeps_root_name(tree);
                 let source_error = |err: std::io::Error| match err.kind() {
                     ErrorKind::QuotaExceeded => Error::Limit,
-                    ErrorKind::NotFound => Error::MissingSource(path.clone()),
+                    ErrorKind::NotFound => {
+                        source.record_missing(&path);
+                        Error::MissingSource(path.clone())
+                    }
                     _ => Error::InvalidSourcePath,
                 };
                 let basename = path.rsplit('/').next().unwrap_or_default();

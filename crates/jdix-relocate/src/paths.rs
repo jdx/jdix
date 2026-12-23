@@ -41,6 +41,12 @@ pub(crate) fn is_reserved(name: &[u8]) -> bool {
     name.first() == Some(&RESERVED)
 }
 
+/// Whether an object's name under the prefix comes from its store path and NAR
+/// hash, so that it can't stand for another object in any other prefix.
+pub(crate) fn is_hash_alias(name: &[u8]) -> bool {
+    name.len() >= MIN_HASH_LEN
+}
+
 /// Shared boundaries for validating a container before rewriting its bytes.
 pub(super) fn next_reference(bytes: &[u8], mut offset: usize) -> Option<std::ops::Range<usize>> {
     while let Some(pos) = memmem::find(&bytes[offset..], STORE.as_bytes()) {

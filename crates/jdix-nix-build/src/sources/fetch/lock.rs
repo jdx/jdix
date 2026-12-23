@@ -6,6 +6,7 @@
 mod declare;
 pub(crate) mod downloaded;
 mod graph;
+mod immutable;
 mod link;
 mod origin;
 mod own;
@@ -71,6 +72,9 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// root names, use [Self::resolve_with_source]. `file:///dev/null` and
 /// `file:/dev/null` lock as an empty file that is never opened. Registry references such as
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
+/// If the server of a `tarball` sends an immutable link, as the NixOS channels do,
+/// the lock records that link and its `rev`, `revCount` and `lastModified`. The
+/// transport has to pass it on in [Request]'s `link`.
 /// A reused lock entry is never fetched, whatever its type, with two exceptions.
 /// Its own entry does not change, but the update fails if the flake cannot be
 /// fetched:
@@ -1680,6 +1684,7 @@ where
         let label = path.join("/");
         let limits = self.limits();
         let source = resolve_source(&mut self.send, original, limits, &label)?;
+        self.warnings.extend(source.warning.clone());
         let fetched = self.finish(&source, flake, &label)?;
         fetched.set_place(source, flake);
         self.fetched.insert(key, fetched.clone());
@@ -1990,6 +1995,7 @@ struct Source {
     locked: Attrs,
     archive: PinnedArchive,
     nar_hash: String,
+    warning: Option<String>,
 }
 
 struct FlakeFiles {
@@ -2168,10 +2174,12 @@ fn resolve_source<R: Read>(
             locked.insert("narHash".into(), nar_hash.clone().into());
             locked.insert("type".into(), "tarball".into());
             locked.insert("url".into(), url.into());
+            let warning = immutable::apply(original, &mut locked, link.get(), label)?;
             Source {
                 locked,
                 archive,
                 nar_hash,
+                warning,
             }
         }
         "file" => {
@@ -2196,6 +2204,7 @@ fn resolve_source<R: Read>(
                 locked,
                 archive,
                 nar_hash,
+                warning: None,
             }
         }
         "indirect" => {
@@ -2256,6 +2265,7 @@ fn github<R: Read>(
         locked,
         archive,
         nar_hash,
+        warning: None,
     })
 }
 
@@ -2388,6 +2398,7 @@ fn git_source<R: Read>(
         locked,
         archive,
         nar_hash,
+        warning: None,
     })
 }
 
@@ -2423,6 +2434,7 @@ fn path_source(original: &Attrs, limits: TarballLimits, label: &str) -> Result<S
         locked,
         archive,
         nar_hash,
+        warning: None,
     })
 }
 
@@ -2545,6 +2557,7 @@ fn fetch_locked_source<R: Read>(
         locked: locked.clone(),
         archive,
         nar_hash: nar_hash.to_owned(),
+        warning: None,
     })
 }
 
@@ -2597,11 +2610,7 @@ fn check_link(
         return Ok(());
     };
     // Nix reads only this form of the header, and the last one of several.
-    let exact = links.lines().rev().find_map(|link| {
-        let (url, relation) = link.trim().strip_prefix('<')?.split_once('>')?;
-        let relation = relation.trim_end();
-        (relation.eq_ignore_ascii_case("; rel=\"immutable\"")).then_some(url)
-    });
+    let exact = link::recorded(links);
     // In another form, a different commit is still a reason to stop. That is a link
     // beside others in one header, or one with other parameters.
     let other = || {

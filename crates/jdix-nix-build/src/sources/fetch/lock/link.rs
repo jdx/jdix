@@ -1,6 +1,17 @@
 //! The `Link` header, by the grammar of RFC 8288 section 3, with the lists,
 //! white space and quoted strings of RFC 9110 section 5.6.
 
+/// The link that Nix records: the last header, one per line, in the exact form
+/// `<URL>; rel="immutable"`. Nix ignores one with other links or parameters.
+pub(super) fn recorded(headers: &str) -> Option<&str> {
+    headers.lines().rev().find_map(|header| {
+        let (url, relation) = header.trim().strip_prefix('<')?.split_once('>')?;
+        relation
+            .eq_ignore_ascii_case("; rel=\"immutable\"")
+            .then_some(url)
+    })
+}
+
 /// The targets of the links in one header that have the relation `immutable`. A
 /// header that does not follow the grammar has none.
 pub(super) fn immutable(header: &str) -> Vec<&str> {

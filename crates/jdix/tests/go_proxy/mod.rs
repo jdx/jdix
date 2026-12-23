@@ -600,7 +600,9 @@ fn the_command_for_private_modules_works() {
         for grant in &grants {
             let out = go.jdix(&["trust", "--allow", grant]);
             assert_success(&out);
-            let text = stdout(&out);
+            // Not where a script reads what was allowed.
+            assert!(!stdout(&out).contains("no grant any more"));
+            let text = stderr(&out);
             assert_eq!(
                 text.matches("public Go modules need no grant any more")
                     .count(),

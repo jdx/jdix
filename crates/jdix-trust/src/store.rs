@@ -418,6 +418,13 @@ pub(super) fn replace_or_restore(dir: &sys::Dir, name: &str, bytes: &[u8], max: 
             Ok(old) if sys::read_in(dir, name, max).is_ok_and(|now| now == old) => Ok(()),
             Ok(Some(old)) => sys::replace(dir, name, &old, max),
             Ok(None) => sys::remove(dir, name).map(drop),
+            // What can't be read may have been a lasting no, so something that
+            // can't be understood takes its place.
+            Err(_)
+                if sys::read_in(dir, name, max).is_ok_and(|now| now.as_deref() == Some(bytes)) =>
+            {
+                sys::replace(dir, name, b"{", max)
+            }
             Err(_) => Ok(()),
         };
     })

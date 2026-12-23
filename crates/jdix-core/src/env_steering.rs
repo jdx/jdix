@@ -27,9 +27,10 @@ pub const STEERING: &[&str] = &[
     // confirmations when it is set.
     "CI",
     // The same by the names of CI services: mise takes each of these for CI,
-    // whatever `CI` says. Two only count together with `BUILD_ID`, which is
-    // too general to list: `JENKINS_URL` and `JX_CHART_REPOSITORY`. See
-    // [steers] for `NODE` and `JOB_URL`, where the value decides.
+    // whatever `CI` says. Some only count in pairs, of which the user can have
+    // the other one: `BUILD_ID` with `JENKINS_URL` or `JX_CHART_REPOSITORY`,
+    // and `TASK_ID` with `RUN_ID`. See [steers] for `NODE` and `JOB_URL`, where
+    // the value decides.
     "AC_APPCIRCLE",
     "AGOLA_REPOSITORY_URL",
     "APPCENTER_BUILD_ID",
@@ -40,6 +41,7 @@ pub const STEERING: &[&str] = &[
     "BUDDY_WORKSPACE_ID",
     "BUILDER_OUTPUT",
     "BUILDKITE",
+    "BUILD_ID",
     "BUILD_NUMBER",
     "CF_BUILD_ID",
     "CIRCLECI",
@@ -76,6 +78,7 @@ pub const STEERING: &[&str] = &[
     "SCREWDRIVER",
     "SEMAPHORE",
     "STRIDER",
+    "TASK_ID",
     "TEAMCITY_VERSION",
     "TF_BUILD",
     "TRAVIS",
@@ -295,6 +298,7 @@ mod tests {
         "BUDDY_WORKSPACE_ID",
         "BUILDER_OUTPUT",
         "BUILDKITE",
+        "BUILD_ID",
         "BUILD_NUMBER",
         "CF_BUILD_ID",
         "CIRCLECI",
@@ -331,6 +335,7 @@ mod tests {
         "SCREWDRIVER",
         "SEMAPHORE",
         "STRIDER",
+        "TASK_ID",
         "TEAMCITY_VERSION",
         "TF_BUILD",
         "TRAVIS",
@@ -434,14 +439,14 @@ mod tests {
     #[test]
     fn similar_names_and_ordinary_settings_do_not_steer() {
         for name in [
-            "BUILD_ID",
             "BUILD_NUMBERS",
+            "MY_BUILD_ID",
             "CIRCLE",
             "CI_PROJECT_DIR",
             "GITHUB_TOKEN",
             "NODE_ENV",
             "RENDERER",
-            "TASK_ID",
+            "TASK_IDS",
             "MY_CI",
             "JDIX",
             "MISE",

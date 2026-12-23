@@ -73,9 +73,28 @@ cmd build help="Build outputs and print their paths" effect=write {
     flag --json help="Print JSON"
     flag --dry-run help="Show what would be built"
     flag "-k --keep-going" help="Continue after a failed build"
+    flag --all help="Build every package of each flake for this system, except those that nixpkgs marks as broken or unsupported"
     use build-flags
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[REFS]..." help="Flake references with optional attribute paths and ^outputs"
+}
+cmd check help="Build a flake's checks and report which ones failed" effect=write {
+    long_help #"""
+Build a flake's checks and report which ones failed
+
+Runs every check in checks.<system>, or only the named ones, and continues after a failure. Exits 1 if any check failed. Other outputs, such as packages and NixOS configurations, are not evaluated.
+
+To evaluate the checks without building them, as `nix flake check --no-build` does, use --dry-run. As in the other commands, --no-build allows downloads from binary caches and fails a check that has to be built here.
+"""#
+    flag --flake help="The flake (default: the one here)" {
+        arg <FLAKE>
+    }
+    flag --fail-fast help="Stop at the first failed check"
+    flag --json help="Print JSON"
+    flag --dry-run help="Evaluate the checks and show what would be built"
+    use build-flags
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[NAMES]..." help="Names of checks to run; all when none"
 }
 cmd eval help="Evaluate a flake attribute or an expression" effect=read {
     flag --raw help="Print a string without quotes"
@@ -178,7 +197,7 @@ cmd trust help="Trust a project, take trust back, ignore it, or show its answer 
     flag --show help="Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
         arg "[KIND]" var_min=0 var_max=1 required=#false
     }
-    flag --allow help="Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ..." var=#true {
+    flag --allow help="Allow only this: nix-config[=sha256:<hex>] (caches and keys), go-proxy[...] (private Go modules) or project (needed by both)" var=#true {
         arg <ALLOW>
     }
     flag --revoke help="Remove matching grants" var=#true {

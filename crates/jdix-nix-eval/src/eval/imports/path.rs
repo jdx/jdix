@@ -176,7 +176,10 @@ impl<'a> Eval<'a> {
             }
             match err.kind() {
                 ErrorKind::QuotaExceeded => Error::Limit,
-                ErrorKind::NotFound => Error::MissingSource(path.to_string()),
+                ErrorKind::NotFound => {
+                    source.record_missing(&path);
+                    Error::MissingSource(path.to_string())
+                }
                 _ => Error::InvalidSourcePath,
             }
         };

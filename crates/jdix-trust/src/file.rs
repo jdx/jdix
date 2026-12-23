@@ -422,16 +422,18 @@ impl ProjectGrants {
         true
     }
 
+    /// Whether this version knows every field that can limit a yes.
+    pub(super) fn is_understood(&self) -> bool {
+        let unclear = |e: &Entry| e.kind == TRUST && !e.is_plain_yes();
+        self.extra.is_empty() && !self.entries.iter().any(unclear)
+    }
+
     /// Forget a yes that was taken back, with every grant beside it. When one `trust` entry does not count, none does, so none may be
     /// left to count alone, nor a `contents` entry beside it. A `trust` entry
     /// this version doesn't understand stays, and then everything does.
     /// Returns whether there was one to forget.
     pub(super) fn clear_broken(&mut self) -> bool {
-        let unclear = |e: &Entry| e.kind == TRUST && !e.is_plain_yes();
-        if !matches!(self.yes(), Yes::Broken)
-            || !self.extra.is_empty()
-            || self.entries.iter().any(unclear)
-        {
+        if !matches!(self.yes(), Yes::Broken) || !self.is_understood() {
             return false;
         }
         self.drop_taken_back();

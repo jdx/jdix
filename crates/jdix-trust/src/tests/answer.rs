@@ -611,6 +611,94 @@ fn a_contents_entry_that_is_not_understood_counts_for_nothing() {
     assert_eq!(f.answer(), Some(Revoked));
 }
 
+/// Whoever reads a record that is damaged or from a newer version learns which
+/// file it is, and only an explicit yes or a no replaces it.
+#[cfg(unix)]
+#[test]
+fn a_damaged_record_is_told_from_a_revoked_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let yes = || Change::Trust;
+    let exact = || Change::Contents(Contents::new(".", "a", A).unwrap());
+    type Damage = fn(&Path);
+    let damages: [(&str, Damage); 6] = [
+        ("empty", |file| fs::write(file, "").unwrap()),
+        ("newer", |file| fs::write(file, r#"{"format":9}"#).unwrap()),
+        ("others", |file| {
+            fs::write(file, "{").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o666)).unwrap();
+        }),
+        ("closed", |file| {
+            fs::write(file, "{").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o0)).unwrap();
+        }),
+        ("link", |file| {
+            let _ = fs::remove_file(file);
+            std::os::unix::fs::symlink("/dev/null", file).unwrap();
+        }),
+        ("large", |file| {
+            fs::write(file, vec![b' '; 5 << 20]).unwrap()
+        }),
+    ];
+    for refusal in [true, false] {
+        for (kind, damage) in damages {
+            for change in [yes(), exact(), Change::Untrust, Change::Ignore] {
+                let f = fixture();
+                f.set(Declined);
+                f.set(if refusal { Declined } else { Trusted });
+                let file = if refusal { f.refusal_file() } else { f.file() };
+                damage(&file);
+                let case = format!("{kind} {refusal} {change:?}");
+                match f.store.answered(&f.root) {
+                    Ok(found) => {
+                        let found = found.unwrap();
+                        assert_eq!(found.answer(), Revoked, "{case}");
+                        assert_eq!(found.not_understood(), Some(&*file), "{case}");
+                    }
+                    Err(err) => assert!(err.is_unreadable_record(), "{case}: {err}"),
+                }
+                // None of these is a user who names the project.
+                for change in [
+                    Change::AllowAll,
+                    Change::AllowContents(Contents::new(".", "a", A).unwrap()),
+                    Change::Allow(Grant::Project),
+                ] {
+                    let done = f.store.change(&f.root, None, change, VIA);
+                    assert!(!matches!(done, Ok(Outcome::Done(_))), "{case}: {done:?}");
+                }
+                let expected = match &change {
+                    Change::Trust => Trusted,
+                    Change::Contents(_) => ContentsOnly,
+                    Change::Untrust => Revoked,
+                    _ => Declined,
+                };
+                let newer =
+                    !refusal && kind == "newer" && matches!(expected, Trusted | ContentsOnly);
+                let done = f.store.change(&f.root, None, change, VIA);
+                assert_eq!(done.is_err(), newer, "{case}: {done:?}");
+                if !newer {
+                    let now = f.store.answered(&f.root).unwrap().unwrap();
+                    assert_eq!(now.answer(), expected, "{case}");
+                    assert_eq!(now.not_understood(), None, "{case}");
+                    let Ok(Outcome::Done(done)) = done else {
+                        panic!("{case}: {done:?}");
+                    };
+                    assert_eq!(done.had_grants(), !refusal, "{case}");
+                }
+            }
+        }
+    }
+
+    // What an older release leaves of a yes is understood.
+    let f = fixture();
+    f.put_entries(&[trust(T1, VIA)]);
+    let found = f.store.answered(&f.root).unwrap().unwrap();
+    assert_eq!((found.answer(), found.not_understood()), (Revoked, None));
+    let maybe = json!({ "kind": "trust", "answer": "maybe", "granted": T1, "via": VIA });
+    f.put_entries(&[project(T1, VIA), maybe]);
+    let found = f.store.answered(&f.root).unwrap().unwrap();
+    assert_eq!(found.not_understood(), Some(&*f.file()));
+}
+
 #[test]
 fn no_yes_is_recorded_as_an_older_release_would() {
     let f = fixture();
@@ -1871,6 +1959,189 @@ fn a_change_that_fails_leaves_nothing_looser() {
     }
     // Fewer on Windows, which has no sync of a directory.
     assert!(failed > 300, "{failed}");
+}
+
+/// What stands for a project, for those who may trust it unasked.
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Stands {
+    /// Nobody can tell what the record says, so nothing trusts it unasked.
+    Unclear,
+    Answer(Option<Answer>),
+}
+
+#[cfg(unix)]
+fn stands(store: &TrustStore, root: &Path) -> Stands {
+    match store.answered(root) {
+        Err(err) if err.is_unreadable_record() => Stands::Unclear,
+        Ok(Some(found)) if found.not_understood().is_some() => Stands::Unclear,
+        found => Stands::Answer(found.unwrap().map(|found| found.answer())),
+    }
+}
+
+#[cfg(unix)]
+type Damage = fn(&Path);
+
+/// Ways to damage a project file or a refusal in one step, as readers may look.
+#[cfg(unix)]
+fn damages() -> [(&'static str, Damage); 5] {
+    use std::os::unix::fs::PermissionsExt;
+    fn put(file: &Path, bytes: &[u8], mode: u32) {
+        let new = file.with_extension("new");
+        fs::write(&new, bytes).unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(mode)).unwrap();
+        fs::rename(new, file).unwrap();
+    }
+    [
+        ("cut", |file| put(file, b"{", 0o600)),
+        ("others", |file| put(file, b"{", 0o666)),
+        ("closed", |file| put(file, b"{", 0)),
+        ("large", |file| put(file, &vec![b' '; 5 << 20], 0o600)),
+        ("link", |file| {
+            let new = file.with_extension("new");
+            std::os::unix::fs::symlink("/dev/null", &new).unwrap();
+            fs::rename(new, file).unwrap();
+        }),
+    ]
+}
+
+/// Wherever a change of a damaged record stops, either the record still can't be
+/// understood or the new answer stands. Nothing in between could be trusted
+/// unasked, as [Revoked] or no record can.
+#[cfg(unix)]
+#[test]
+fn a_change_of_a_damaged_record_can_stop_anywhere() {
+    use std::{cell::Cell, rc::Rc};
+    let changes = [
+        (Change::Trust, Trusted),
+        (Change::Contents(contents(B)), ContentsOnly),
+        (Change::Untrust, Revoked),
+        (Change::Ignore, Declined),
+    ];
+    let mut stopped = 0;
+    // One that can be read again and put back, and two that can't.
+    let kinds = ["cut", "closed", "link"];
+    for (kind, damage) in damages()
+        .into_iter()
+        .filter(|(kind, _)| kinds.contains(kind))
+    {
+        for (change, answer) in &changes {
+            // What is damaged: the project file, the refusal, or both.
+            for (project, refusal) in [(true, false), (false, true), (true, true)] {
+                for (at, after) in (0..).flat_map(|at| [(at, false), (at, true)]) {
+                    let f = fixture();
+                    f.set(Declined);
+                    if project {
+                        f.set(Trusted);
+                        damage(&f.file());
+                    }
+                    if refusal {
+                        f.put_refusal(b"{}");
+                        damage(&f.refusal_file());
+                    }
+                    let what = format!("{kind} {change:?} {project} {refusal} {at} {after}");
+                    assert_eq!(stands(&f.store, &f.root), Stands::Unclear, "{what}");
+                    let count = Rc::new(Cell::new(0));
+                    let seen = count.clone();
+                    // With `after`, nothing is written from then on, as when the
+                    // process is killed.
+                    let fails = move |_: &str, _: &Path| {
+                        let now = seen.replace(seen.get() + 1);
+                        now == at || after && now > at
+                    };
+                    let run = || f.store.change(&f.root, None, change.clone(), VIA);
+                    let done = with_faults(fails, run);
+                    let now = stands(&f.store, &f.root);
+                    if count.get() <= at {
+                        assert!(matches!(done, Ok(Outcome::Done(_))), "{what}: {done:?}");
+                        assert_eq!(now, Stands::Answer(Some(*answer)), "{what}");
+                        break;
+                    }
+                    stopped += 1;
+                    let new = now == Stands::Answer(Some(*answer));
+                    assert!(now == Stands::Unclear || new, "{what}: {now:?}");
+                    // Nobody was told that this yes was recorded.
+                    if done.is_err() && !after && matches!(answer, Trusted | ContentsOnly) {
+                        assert!(!new, "{what}");
+                    }
+                    // It works the next time.
+                    f.store.change(&f.root, None, change.clone(), VIA).unwrap();
+                    assert_eq!(f.answer(), Some(*answer), "{what}");
+                }
+            }
+        }
+    }
+    assert!(stopped > 100, "{stopped}");
+}
+
+/// A yes to a source leaves the damaged record of the repository around it, and
+/// both keep theirs.
+#[cfg(unix)]
+#[test]
+fn a_yes_beside_a_damaged_record_of_the_repository_changes_nothing() {
+    let around = Path::new("/srv");
+    for (kind, damage) in damages() {
+        for own in [false, true] {
+            let f = fixture();
+            f.store.set_answer(around, Trusted, VIA).unwrap();
+            damage(&f.store.project_file(around).unwrap());
+            f.set(Trusted);
+            if own {
+                damage(&f.file());
+            }
+            let before = stands(&f.store, &f.root);
+            let done = f.store.change(&f.root, Some(around), Change::Trust, VIA);
+            assert!(done.is_err(), "{kind} {own}: {done:?}");
+            assert_eq!(stands(&f.store, &f.root), before, "{kind} {own}");
+            assert_eq!(stands(&f.store, around), Stands::Unclear, "{kind} {own}");
+        }
+    }
+}
+
+/// While two processes replace a damaged record, nobody ever reads an answer
+/// that neither gave, and none that could be trusted unasked is left.
+#[cfg(unix)]
+#[test]
+fn two_changes_of_a_damaged_record_leave_one_of_their_answers() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let f = fixture();
+    let read = |stop: &AtomicBool| {
+        while !stop.load(Relaxed) {
+            let now = stands(&f.store, &f.root);
+            assert!(
+                matches!(
+                    now,
+                    Stands::Unclear | Stands::Answer(Some(Trusted | Declined))
+                ),
+                "{now:?}"
+            );
+        }
+    };
+    for round in 0..40 {
+        let (_, damage) = damages()[round % 5];
+        // Without a refusal, which would say no by itself.
+        f.set(Trusted);
+        damage(&f.file());
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let readers = [0; 2].map(|_| scope.spawn(|| read(&stop)));
+            let change = |new| f.store.change(&f.root, None, new, VIA).map(drop);
+            let writers = [
+                scope.spawn(move || change(Change::Trust)),
+                scope.spawn(move || change(Change::Ignore)),
+            ];
+            let done = writers.map(|writer| writer.join());
+            stop.store(true, Relaxed);
+            for reader in readers {
+                reader.join().unwrap();
+            }
+            for done in done {
+                done.unwrap().unwrap();
+            }
+        });
+        let now = f.answer();
+        assert!(matches!(now, Some(Trusted | Declined)), "{now:?}");
+    }
 }
 
 #[test]

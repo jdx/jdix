@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 mod args;
 mod build;
+mod check;
 mod config;
 mod decide;
 mod dirs;
@@ -20,6 +21,7 @@ mod hold;
 mod mcp;
 mod native;
 mod nix_config;
+mod once;
 mod path_info;
 mod profile;
 mod schema;
@@ -167,7 +169,24 @@ impl Context {
 
     /// A session over jdix's store, caches and settings.
     pub fn session(&self) -> Result<realise::Session> {
-        let mut session = self.session_for_lock()?;
+        self.evaluating(self.session_for_lock()?)
+    }
+
+    /// Like [Self::session], for a command that opens the same flake for each
+    /// of its outputs: it reads the flake once, warns once, and asks once
+    /// whether to trust it.
+    pub fn session_once(&self) -> Result<realise::Session> {
+        let (settings, report, trust) = self.parts()?;
+        let mut session = self.open(
+            settings,
+            Box::new(once::Report::new(report)),
+            Box::new(once::Trust::new(trust)),
+        )?;
+        session.keep_sources();
+        self.evaluating(session)
+    }
+
+    fn evaluating(&self, mut session: realise::Session) -> Result<realise::Session> {
         session.no_build |= self.globals.no_build;
         session.overrides = self.globals.overrides.clone();
         if self.globals.impure {
@@ -179,6 +198,12 @@ impl Context {
     /// A session for lock commands, which apply `--override-input`
     /// themselves.
     pub fn session_for_lock(&self) -> Result<realise::Session> {
+        let (settings, report, trust) = self.parts()?;
+        self.open(settings, Box::new(report), Box::new(trust))
+    }
+
+    /// What a session is made of.
+    fn parts(&self) -> Result<(jdix_flake::Settings, Report, nix_config::Trust)> {
         let cache_dir = dirs::cache_from(self.config.cache_dir.as_deref())?;
         let settings = jdix_flake::Settings {
             root: dirs::root_from(self.config.root.as_deref())?,
@@ -215,11 +240,21 @@ impl Context {
                 self.config.bash_prompt.is_some(),
                 self.config.bash_prompt_suffix.is_some(),
             ],
+            user: self.config.user_caches.clone(),
             cache_dir,
             go_said: std::cell::Cell::new(false),
             offline: self.globals.offline,
         };
-        let mut session = realise::Session::new(settings, Box::new(report), Box::new(trust))?;
+        Ok((settings, report, trust))
+    }
+
+    fn open(
+        &self,
+        settings: jdix_flake::Settings,
+        report: Box<dyn jdix_flake::Reporter>,
+        trust: Box<dyn jdix_flake::TrustPolicy>,
+    ) -> Result<realise::Session> {
+        let mut session = realise::Session::new(settings, report, trust)?;
         session.no_build = self.config.no_local_builds;
         session.max_jobs = self.config.max_jobs;
         // A NixOS system needs more than the standard limits. Limits are not
@@ -440,8 +475,8 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         Command::Flake(flake) => match flake.command {
             FlakeCommand::Metadata(cmd) => flake::metadata(&ctx, cmd),
             FlakeCommand::Show(cmd) => flake::show(&ctx, cmd),
-            FlakeCommand::Lock(cmd) => flake::lock(&ctx, cmd),
-            FlakeCommand::Update(cmd) => flake::update(&ctx, cmd),
+            FlakeCommand::Lock(cmd) => flake::lock(&ctx, cmd, flake::Untracked::Add),
+            FlakeCommand::Update(cmd) => flake::update(&ctx, cmd, flake::Untracked::Add),
             FlakeCommand::Prefetch(cmd) => flake::prefetch(&ctx, cmd),
         },
         Command::Store(store) => match store.command {
