@@ -53,7 +53,13 @@ impl GoProxyRequest {
 
     /// Those of [Self::modules] with a path that the `go.mod` of the project
     /// requires. The others can be old lines of the `go.sum`, or have only a
-    /// `go.mod` file that Go reads. All of them, if this cannot be told.
+    /// `go.mod` file that Go reads. All of them, if this cannot be told, as with
+    /// `proxyVendor`.
+    ///
+    /// This is only for telling people what is needed. An approval is always for
+    /// all of [Self::modules]: a policy that checks only the required ones and
+    /// returns true approves every listed one, and the proxy may learn its name.
+    /// So name the others to whoever decides.
     pub fn required(&self) -> impl Iterator<Item = (&str, &str)> {
         self.modules().filter(|(path, _)| {
             let required = self.required.as_ref();

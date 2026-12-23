@@ -243,7 +243,7 @@ impl Needs {
             }
             let _ = writeln!(
                 text,
-                "  A yes or a grant for the whole go.sum covers these names too."
+                "  If you say yes, the proxy may learn these names too."
             );
         }
         if !others.is_empty() {
@@ -1046,8 +1046,8 @@ mod tests {
             (Some(&*text), all.clone(), one("github.com/a/b")),
         ];
         let expected = "1 that the build does not seem to need, and that GOPRIVATE keeps \
-                        private:\n    github.com/corp/secret@v1.0.0\n  A yes or a grant for the \
-                        whole go.sum covers these names too.\n";
+                        private:\n    github.com/corp/secret@v1.0.0\n  If you say yes, the \
+                        proxy may learn these names too.\n";
         for request in requests {
             let allowed = |settings: Settings, ask: Option<Ask>| {
                 let needs = Needs::new([request.clone()].into_iter(), &own);

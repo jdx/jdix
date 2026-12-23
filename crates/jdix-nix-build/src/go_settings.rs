@@ -309,6 +309,10 @@ fn read(path: PathBuf) -> Result<Vec<u8>, BuildError> {
         // It could be a file of the project.
         return Err(failed(&"the path has to be absolute"));
     }
+    if path.as_os_str() == "/dev/null" {
+        // A usual way to say that there is no file, and empty for Go too.
+        return Ok(Vec::new());
+    }
     let regular = |metadata: std::fs::Metadata| match metadata.is_file() {
         true => Ok(()),
         false => Err(failed(&"not a regular file")),

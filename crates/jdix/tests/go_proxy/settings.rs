@@ -294,6 +294,40 @@ fn an_old_line_of_a_private_module_does_not_stop_the_build() {
     assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
 }
 
+/// `go mod download` can ask for modules that `go.mod` does not list, so there
+/// a line of the `go.sum` is enough to stop.
+#[test]
+fn a_private_module_that_is_only_listed_stops_a_download() {
+    let go = Go::new(&[LIB]);
+    fs::write(go.fx.flake.join("go.sum"), go_sum(&[PRIVATE, LIB])).unwrap();
+    let flake = go.fx.flake.join("flake.nix");
+    let mut text = fs::read_to_string(&flake).unwrap();
+    let mut replace = |from: &str, to: &str, new: &str| {
+        let start = text.find(from).unwrap();
+        let end = start + text[start..].find(to).unwrap();
+        text.replace_range(start..end, new);
+    };
+    replace(
+        "if (( ",
+        "mkdir -p vendor",
+        "mkdir -p \"$GOPATH/pkg/mod/cache/download\"\ngo mod download\n",
+    );
+    replace(
+        "cp -r --reflink=auto vendor $out",
+        "\n",
+        "rm -rf \"$GOPATH/pkg/mod/cache/download/sumdb\"\n\
+         cp -r --reflink=auto \"$GOPATH/pkg/mod/cache/download\" $out",
+    );
+    fs::write(&flake, text).unwrap();
+    let err = stderr(&go.with(&[("GOPRIVATE", "git.corp.example")], &["build", ".#one"]));
+    assert!(
+        err.contains("git.corp.example/secret/tool@v0.1.0 is private (GOPRIVATE)"),
+        "{err}"
+    );
+    assert!(err.contains(NOTHING_SENT), "{err}");
+    assert_eq!(go.sent(), [""; 0]);
+}
+
 /// A shell is planned on another path than a package.
 #[cfg(target_os = "linux")]
 #[test]

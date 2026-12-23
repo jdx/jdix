@@ -511,11 +511,13 @@ pub(super) fn go_sum(modules: &GoModules, pool: &Pool) -> Option<Vec<u8>> {
 }
 
 /// The paths of the modules that `go.mod` requires, after its `replace`
-/// directives. `None` if it can leave out one that has a package the build
-/// needs: that is so before Go 1.17, or if a hook can change it.
+/// directives. `None` if it can leave out one that the build asks for: that is
+/// so before Go 1.17, if a hook can change it, or with `go mod download`, which
+/// also reads the `go.mod` files that a dependency for an older Go requires.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn required(modules: &GoModules, pool: &Pool) -> Option<BTreeSet<String>> {
-    if !modules.hooks.is_empty() || modules.go.is_none_or(|minor| minor < 17) {
+    let old = modules.go.is_none_or(|minor| minor < 17);
+    if old || modules.is_download() || !modules.hooks.is_empty() {
         return None;
     }
     let source = &pool.get(&modules.src.name)?.path;

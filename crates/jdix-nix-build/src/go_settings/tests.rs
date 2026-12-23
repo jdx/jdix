@@ -311,8 +311,8 @@ fn a_file_that_cannot_be_read_is_an_error() {
         let link = home.path().join("link");
         let mut kinds = vec![
             home.path().to_owned(),
-            "/dev/null".into(),
             "/dev/zero".into(),
+            "/dev/../dev/null".into(),
         ];
         let pipe = home.path().join("pipe");
         let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
@@ -326,6 +326,9 @@ fn a_file_that_cannot_be_read_is_an_error() {
                 assert!(error.contains("not a regular file"), "{error}");
             }
         }
+        // Only this very path is empty, as for Go.
+        let found = set(home.path(), &[("GOENV", "/dev/null")]).unwrap();
+        assert_eq!(found, GoSettings::default());
         let good = home.path().join("good");
         std::fs::write(&good, "GOPRIVATE=b\n").unwrap();
         std::fs::remove_file(&link).unwrap();
