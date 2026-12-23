@@ -7,6 +7,7 @@ mod evaluations;
 mod go_proxy;
 mod inputs;
 mod support;
+mod trust;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1367,7 +1368,10 @@ fn flake_cache_grants_apply_without_the_flag() {
 
     let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
     assert_success(&out);
-    assert_eq!(stdout(&out), format!("removed every grant for {root}\n"));
+    assert_eq!(
+        stdout(&out),
+        format!("removed every grant for {root}\nrecorded that {root} is not trusted\n")
+    );
 }
 
 /// A cache grant for a flake that `dir` selects is pinned to that flake's
@@ -1700,10 +1704,8 @@ fn untrust_removes_an_unreadable_project_file() {
     assert_eq!(out.status.code(), Some(1));
     let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
     assert_success(&out);
-    assert_eq!(
-        stdout(&out),
-        format!("removed every grant for {}\n", fx.flake.display())
-    );
+    let first = format!("removed every grant for {}\n", fx.flake.display());
+    assert!(stdout(&out).starts_with(&first), "{}", stdout(&out));
     assert!(!file.exists());
 }
 
@@ -1716,23 +1718,38 @@ fn trust_records_and_revokes_grants() {
         assert_success(&out);
         stdout(&out)
     };
-    assert_eq!(trust(&["--show"]), format!("{root} has no grants\n"));
-    assert_eq!(trust(&[]), format!("allowed project for {root}\n"));
+    let shown = trust(&["--show"]);
+    let first = format!("{root} has no grants\n  answer: no answer for the whole project\n");
+    assert!(shown.starts_with(&first), "{shown}");
     assert_eq!(
-        trust(&[]),
+        trust(&["--allow", "project"]),
+        format!("allowed project for {root}\n")
+    );
+    assert_eq!(
+        trust(&["--allow", "project"]),
         format!("project was already allowed for {root}\n")
     );
+    let said = trust(&[]).starts_with(&format!("trusted {root}\n"));
+    assert!(said, "the first line names the project");
+    assert_eq!(trust(&[]), format!("{root} was already trusted\n"));
     assert_eq!(
         trust(&["--allow", "env:API_URL"]),
         format!("allowed env:API_URL for {root}\n")
     );
     assert_eq!(
         trust(&["--revoke", "env:api_url"]),
-        "revoked 1 grant(s) matching env:api_url\n"
+        format!(
+            "revoked 1 grant(s) matching env:api_url\n\
+             {root} is still trusted; to take that back, run:\n  jdix trust --untrust {root}\n"
+        )
     );
     assert_eq!(
         trust(&["--untrust"]),
-        format!("removed every grant for {root}\n")
+        format!("removed every grant for {root}\nrecorded that {root} is not trusted\n")
+    );
+    assert_eq!(
+        trust(&["--untrust"]),
+        format!("{root} had no grants\n{root} was recorded as not trusted already\n")
     );
 
     let out = fx
@@ -3682,13 +3699,39 @@ fn env_and_x_leave_out_variables_that_carry_code() {
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
 #[cfg(target_os = "linux")]
-const STEERING: [&str; 60] = [
+const STEERING: [&str; 112] = [
+    "AC_APPCIRCLE",
+    "AGOLA_REPOSITORY_URL",
     "ALL_PROXY",
+    "APPCENTER_BUILD_ID",
     "APPDATA",
+    "APPVEYOR",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "BUILD_NUMBER",
     "CARGO_REGISTRY_INDEX",
+    "CF_BUILD_ID",
     "CI",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CI_NAME",
+    "CI_XCODE_PROJECT",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "CONTINUOUS_INTEGRATION",
     "CURL_CA_BUNDLE",
     "CURL_HOME",
+    "DRONE",
+    "DSARI",
+    "EARTHLY_CI",
+    "FLOWCI_JOB_BUILD_NUM",
+    "GERRIT_PROJECT",
+    "GITEA_ACTIONS",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
     "GIT_ALLOW_PROTOCOL",
     "GIT_SSL_CAINFO",
     "GIT_SSL_CAPATH",
@@ -3705,13 +3748,23 @@ const STEERING: [&str; 60] = [
     "GOPROXY",
     "GOSUMDB",
     "GOVCS",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
     "HTTPS_PROXY",
     "HTTP_PROXY",
+    "HUDSON_URL",
     "JDIX_EXTRA_SUBSTITUTERS",
     "JDIX_TRUST_DIR",
+    "JENKINS_URL",
+    "JOB_URL",
+    "JX_CHART_REPOSITORY",
     "Jdix_Root",
+    "LAYERCI",
     "LOCALAPPDATA",
+    "MAGNUM",
     "MISE_TRUSTED_CONFIG_PATHS",
+    "NETLIFY",
+    "NEVERCODE",
     "NIX_BUILD_SHELL",
     "NIX_CACHE_HOME",
     "NIX_CONFIG",
@@ -3725,29 +3778,51 @@ const STEERING: [&str; 60] = [
     "NIX_STATE_HOME",
     "NIX_STORE_DIR",
     "NIX_USER_CONF_FILES",
+    "NODE",
     "NODENV_ROOT",
     "NODE_BUILD_MIRROR_URL",
     "NODE_DEFAULT_PACKAGES_FILE",
+    "NOW_BUILDER",
     "NO_PROXY",
     "NVM_DIR",
     "PROGRAMDATA",
+    "PROW_JOB_ID",
     "PYENV_ROOT",
+    "RENDER",
+    "RUN_ID",
     "RUSTUP_DIST_SERVER",
     "RUSTUP_UPDATE_ROOT",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
     "SSL_CERT_DIR",
     "SSL_CERT_FILE",
+    "STRIDER",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
     "USERPROFILE",
+    "VELA_BUILD_NUMBER",
+    "VERCEL",
+    "XCS",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_DIRS",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "__MISE_DIFF",
+    "bamboo_planKey",
     "https_proxy",
 ];
 
+/// A value with which every name counts: some do only with a value that names
+/// a CI service.
+#[cfg(target_os = "linux")]
+const STEERING_VALUE: &str = "/s/heroku/builds.sr.ht";
+
 /// Names that only look like one of [STEERING], or are ordinary settings.
 #[cfg(target_os = "linux")]
-const NOT_STEERING: [&str; 7] = [
+const NOT_STEERING: [&str; 9] = [
+    "BUILD_ID",
     "CI_PROJECT_DIR",
     "GOPATH",
     "GOPROXY_URL",
@@ -3755,6 +3830,7 @@ const NOT_STEERING: [&str; 7] = [
     "MISERY",
     "MY_JDIX_ROOT",
     "NIX_PATH",
+    "NODE_ENV",
 ];
 
 /// Without a grant, no format and no command gets a variable that steers the
@@ -3767,7 +3843,7 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
         "PATH": { "type": "exported", "value": "/s/bin" },
     });
     for name in STEERING.iter().chain(&NOT_STEERING) {
-        variables[*name] = serde_json::json!({ "type": "exported", "value": "/s/set" });
+        variables[*name] = serde_json::json!({ "type": "exported", "value": STEERING_VALUE });
     }
     keep_dev_shell_of(&fx, variables);
     let root = fx.flake.display();
@@ -3787,9 +3863,9 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     // The names set by a line of any format, or by `env` in the command.
     let set = |text: &str, name: &str| {
         [
-            format!("{name}=/s/set"),
-            format!("{name}='/s/set'"),
-            format!("set -gx {name} '/s/set'"),
+            format!("{name}={STEERING_VALUE}"),
+            format!("{name}='{STEERING_VALUE}'"),
+            format!("set -gx {name} '{STEERING_VALUE}'"),
             format!("\"{name}\":{{"),
         ]
         .iter()
@@ -3823,7 +3899,13 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     check(&[], &format!("jdix trust {root} && "));
     trust(&[]);
     check(&[], "");
-    for name in ["CI", "GOPROXY", "JDIX_TRUST_DIR", "https_proxy"] {
+    for name in [
+        "BUILDKITE",
+        "CI",
+        "GOPROXY",
+        "JDIX_TRUST_DIR",
+        "https_proxy",
+    ] {
         trust(&["--allow", &format!("env:{name}")]);
         // Proxies are read in both cases, so one grant covers both.
         let granted = match name {
@@ -3839,6 +3921,62 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     check(&STEERING, "");
 }
 
+/// A path of the shell's own output becomes one below the current directory,
+/// so an ordinary value with one can mean something else in the end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directorys_name_cannot_change_what_a_kept_variable_means() {
+    use jdix_flake::realise::Runtime;
+    let fx = Fixture::new();
+    let own = "/nix/store/aaaa-shell";
+    let exported = |value: String| serde_json::json!({ "type": "exported", "value": value });
+    let variables = serde_json::json!({
+        "PATH": exported("/s/bin".into()),
+        "GOFLAGS": exported(format!("-tags={own}")),
+        "JOB_URL": exported(format!("file://{own}/job")),
+        "NODE": exported(format!("{own}/bin/node")),
+        "GOROOT": exported(format!("{own}/go")),
+    });
+    keep_dev_shell_of(&fx, variables);
+    let system = support::system();
+    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    kept["outputs"] = serde_json::json!({ "out": own });
+    runtime.publish(&kept).unwrap();
+    drop(runtime);
+    let names = ["GOFLAGS", "JOB_URL", "NODE"];
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    for granted in [false, true] {
+        if granted {
+            trust(&[]);
+            for name in names {
+                trust(&["--allow", &format!("env:{name}")]);
+            }
+        }
+        for dir in ["heroku-app", "builds.sr.ht", "a -toolexec=x", "plain"] {
+            let cwd = fx.flake.join(dir);
+            fs::create_dir_all(&cwd).unwrap();
+            for args in ENV_FORMATS
+                .into_iter()
+                .chain([&["x", "--", "/usr/bin/env"][..]])
+            {
+                let out = fx.jdix().current_dir(&cwd).args(args).output().unwrap();
+                assert_success(&out);
+                let (text, warnings) = (stdout(&out), stderr(&out));
+                assert!(text.contains("GOROOT"), "{dir} {args:?}: {text}");
+                for name in names {
+                    assert_eq!(text.contains(name), granted, "{dir} {args:?}: {text}");
+                    let warning = format!("left out {name} from");
+                    assert_ne!(warnings.contains(&warning), granted, "{dir}: {warnings}");
+                }
+            }
+        }
+    }
+}
+
 /// The caller's own values stay, also where the shell only assigns a name.
 #[cfg(target_os = "linux")]
 #[test]
@@ -3851,6 +3989,7 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
             "GOPRIVATE": { "type": "exported", "value": "" },
             "GONOPROXY": { "type": "var", "value": "none" },
             "GOFLAGS": { "type": "exported", "value": "-mod=vendor -trimpath" },
+            "NODE": { "type": "exported", "value": "/s/bin/node" },
         }),
     );
     let out = fx
@@ -3864,6 +4003,8 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
     let text = stdout(&out);
     assert!(text.contains("GOPRIVATE=mine\n"), "{text}");
     assert!(text.contains("GONOPROXY=mine\n"), "{text}");
+    // An ordinary value of a name that can mean CI is the shell's own.
+    assert!(text.contains("NODE=/s/bin/node\n"), "{text}");
     assert!(text.contains("GOFLAGS=-mod=vendor -trimpath\n"), "{text}");
     assert_eq!(stderr(&out).matches("left out").count(), 2);
     // An explicit `dev` applies the whole shell, as before.
@@ -4314,13 +4455,7 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
     // Nothing that is removed from the source changes what the repository
     // allows, so the output says so, with the command that does.
     let mut line = String::new();
-    for args in [
-        &["--show"][..],
-        &["--revoke", "env:node_options"],
-        &["--revoke", "project"],
-        &["--untrust"],
-        &["--untrust"],
-    ] {
+    for args in [&["--show"][..], &["--revoke", "env:node_options"]] {
         let out = trust(args);
         assert_success(&out);
         let text = stdout(&out);
@@ -4331,6 +4466,20 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
         assert!(what.contains(&owner), "{args:?}: {text}");
         assert!(env().contains("NODE_OPTIONS="));
         line = command.to_owned();
+    }
+    // A no to the source also takes what the repository allows from it.
+    for (args, before, allowed) in [
+        (["--revoke", "project"], "--allow=project", true),
+        (["--untrust", "--"], "--allow=project", false),
+        (["--revoke", "project"], "--", false),
+    ] {
+        store.untrust(&source).unwrap();
+        store.clear_revoked(&source).unwrap();
+        assert_success(&trust(&[before]));
+        let out = trust(&args);
+        assert_success(&out);
+        assert_eq!(stdout(&out).contains("repository"), allowed, "{args:?}");
+        assert_eq!(env().contains("NODE_OPTIONS="), allowed, "{args:?}");
     }
     assert!(store.show(&source).unwrap().is_none());
     // Not for a variable or a kind that the repository does not allow.

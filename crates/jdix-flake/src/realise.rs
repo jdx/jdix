@@ -1335,8 +1335,8 @@ impl Session {
         Ok(Realised { path })
     }
 
-    /// Ask the [TrustPolicy] about Go modules during `run`, and prefer its own
-    /// error to the library's refusal.
+    /// Ask the [TrustPolicy] about Go modules during `run`, unless its Go
+    /// settings refuse one, and prefer its own error to the library's refusal.
     pub(crate) fn asking_for_go_modules<T>(
         &self,
         flake: &Flake,
@@ -1345,15 +1345,18 @@ impl Session {
         ) -> std::result::Result<T, BuildError>,
     ) -> Result<T> {
         let mut refused = None;
-        let result = run(
-            &mut |requests| match self.trust.go_modules(flake, requests) {
-                Ok(allowed) => Ok(allowed),
-                Err(err) => {
-                    refused = Some(err);
-                    Ok(false)
-                }
-            },
-        );
+        let ask = |requests: &[GoProxyRequest]| {
+            let modules = requests.iter().flat_map(GoProxyRequest::modules);
+            let checked = self.trust.go_settings()?.check(modules);
+            checked.map_err(|refusal| Error::msg(refusal.to_string()))?;
+            self.trust.go_modules(flake, requests)
+        };
+        let result = run(&mut |requests| {
+            Ok(ask(requests).unwrap_or_else(|err| {
+                refused = Some(err);
+                false
+            }))
+        });
         match refused {
             Some(err) => Err(err),
             None => Ok(result?),

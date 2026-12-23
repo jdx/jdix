@@ -1,5 +1,7 @@
 //! Grants for the public Go proxy, through the built `jdix`. A local server
 //! stands in for `proxy.golang.org` and logs every request.
+mod settings;
+
 use crate::inputs::{Requests, archive, serve_as, sri};
 use crate::support::*;
 use sha2::{Digest, Sha256};
@@ -389,6 +391,31 @@ fn modules_are_fetched_only_with_a_grant_for_this_go_sum() {
         sent == urls(&[LIB], &["zip"]) || sent == urls(&[LIB], &["zip", "mod"]),
         "{sent:?}"
     );
+
+    // A no counts more than the grants that an earlier release adds beside it.
+    let store = jdix_trust::TrustStore::new(go.fx.base.join("xdg-state/jdix/trust")).unwrap();
+    for flag in ["--ignore", "--untrust"] {
+        assert_success(&go.jdix(&["trust", flag]));
+        let pin = sum.trim_start_matches("go-proxy=sha256:");
+        for grant in [
+            jdix_trust::Grant::Project,
+            jdix_trust::Grant::go_proxy_sum(pin).unwrap(),
+        ] {
+            store.allow(&go.fx.flake, grant, "jdix trust").unwrap();
+        }
+        let out = go
+            .command(env!("CARGO_BIN_EXE_jdix"))
+            .env("JDIX_ROOT", go.fx.base.join("refused"))
+            .args(["build", ".#one"])
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("No module name was sent"), "{err}");
+        assert_eq!(err.contains("is ignored: you chose"), flag == "--ignore");
+        assert_eq!(go.sent(), [""; 0]);
+    }
+    assert_success(&go.jdix(&["trust"]));
 
     // Another go.sum is another list, and its old grant says nothing about it.
     go.write(&[NEXT]);

@@ -108,6 +108,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |
+| `GOPRIVATE`, `GONOPROXY`, `GOPROXY`, `GOENV` | Your Go settings. They can keep Go modules from the public proxy, see [Go modules](../architecture/security.md#go-modules) |
 | `CI` | Any value but empty, `0` or `false` turns questions off and prints progress as plain lines |
 | `MISE_FLAKE` | Attach a flake reference to `mise` commands for the current shell |
 | `MISE_NIX_ROOT` | Override the private Nix store root when invoked through `mise` |
@@ -119,7 +120,8 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 `jdix` and `mise` share one persistent per-project trust store outside your repositories. Manage grants anytime with `jdix trust` (or `mise trust`):
 
 ```sh
-jdix trust --show                  # inspect grants and pinned digests
+jdix trust                         # trust the project; a hook, variables and caches still need grants
+jdix trust --show                  # inspect the answer, grants and pinned digests
 jdix trust --allow project         # base trust (eval, realization, stdenv env capture)
 jdix trust --allow hook            # pin current shellHook SHA-256
 jdix trust --allow nix-config      # approve flake.nix or project TOML substituters & public keys
@@ -128,10 +130,13 @@ jdix trust --allow go-proxy        # review those and pin the SHA-256 of their g
 jdix trust --allow 'go-proxy:module=github.com/acme/*'  # allow Go modules by path, in any version (or one: path@version)
 jdix trust --allow env:PYTHONPATH  # allow a specific code-bearing env var on data-only paths
 jdix trust --revoke hook           # revoke one grant
-jdix trust --untrust               # revoke all grants for the project
+jdix trust --untrust               # take trust back, with all grants for the project
+jdix trust --ignore                # the same, and never ask about the project again
 ```
 
-Grants persist across online and offline runs and automatically re-prompt only if the pinned digest or value changes.
+A no from `--untrust` or `--ignore` beats every grant. See [one answer for each project](/architecture/security#one-answer-for-each-project).
+
+Grants persist across online and offline runs and, unless the project is ignored, automatically re-prompt only if the pinned digest or value changes.
 
 ## `mise.toml` configuration
 

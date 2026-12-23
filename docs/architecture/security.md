@@ -18,6 +18,26 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 
 Rather than scattering separate CLI approval flags across commands, `jdix trust` and `mise trust` share **one scoped, persistent per-project trust store**.
 
+### One answer for each project
+
+| Command | Answer | Effect |
+|---|---|---|
+| `jdix trust [DIR]` | trusted | The project's grants count. It ends an earlier `--untrust` or `--ignore`, and brings no grant from before that back |
+| `jdix trust --untrust [DIR]` | not trusted | Every grant is removed. `jdix` may ask again |
+| `jdix trust --ignore [DIR]` | ignored | Every grant is removed, and `jdix` doesn't ask about this project's grants again |
+| `jdix trust --show [DIR]` | | Shows the answer, when and by what it was recorded, the grants and the store |
+
+- **A yes is not enough for everything yet.** A trusted project's `shellHook`, code-bearing variables, Go modules and caches still need a grant each, from the table below.
+- **A no wins.** While a project is ignored or not trusted, no grant for it counts in any command, not even one that an earlier release of `jdix` adds later. `jdix dev` and `--hook` don't run its `shellHook` and fail, `jdix env` and `jdix x` leave out its code-bearing variables, its caches are not used, and its Go module names are not sent.
+- **A no does not stop everything yet.** `jdix run`, builds, and `jdix dev` without a hook or with `--no-hook` still work for an ignored project, and `--accept-flake-config` still uses its caches. The commands under `jdix nix` run hooks as Nix does, without asking for trust.
+- A Git repository's no also counts for a `path:` flake inside it.
+- `--allow` and `--revoke` record and remove single grants as before, and never make a project trusted as a whole. After `--untrust`, `--allow`, or a yes to a question, ends that no and starts anew with only that grant. `jdix` prints a line about it. The project is then no longer recorded as not trusted, but not trusted as a whole either. For an ignored project it fails: run `jdix trust` first. `--revoke project` on a trusted project takes the whole answer back, like `--untrust`.
+- `--untrust` and `--ignore` also work when the directory is gone, if you name it by the path that was trusted.
+- As root through `sudo`, `doas` or `pkexec`, `jdix` creates no trust store in the home of the account that became root, which could not read it. Run it as that account, or set `JDIX_TRUST_DIR` to a directory of root. A store that is there and belongs to root still works. `jdix` finds that account in `SUDO_UID`, `PKEXEC_UID`, or `DOAS_USER` with `/etc/passwd`, so without these, as in most containers, it creates the store.
+- The answer belongs to one exact directory. If that directory later becomes part of a Git repository, the answer of the repository counts instead.
+- If there is nothing to take back and the store can't be written, `--untrust` prints a warning that it recorded nothing, and succeeds. If there may be a yes, it fails.
+- `mise` and releases of `jdix` that don't know these answers yet find the grants removed, but not the no itself.
+
 ### Grant kinds
 
 | Grant | Scope & pinning |
@@ -40,17 +60,28 @@ A build that vendors Go modules gets them from the public Go proxy, `proxy.golan
 - A remote flake such as `github:owner/repo` has no project to hold a grant. On a terminal, `jdix` asks for that one run. In CI, clone it and grant the modules to the clone.
 - Whatever is granted, each module has to match its hash in `go.sum`, and the output has to match the hash that the flake pins.
 
+Your own Go settings come before the question. If they keep one of the modules from the public proxy, the build stops before it requests any of them:
+
+- **`GOPRIVATE` and `GONOPROXY`** name private modules, with the [patterns that Go uses](https://go.dev/ref/mod#private-modules). `GONOPROXY` replaces `GOPRIVATE` if both are set, so `GONOPROXY=none` makes no module private. `jdix` can't get a private module from its own host, so vendor it: run `go mod vendor`, add the `vendor` directory to Git, and set `vendorHash = null` in `buildGoModule` (`vendorSha256 = null` in old versions of nixpkgs). As long as a vendor hash is set, the build still fetches the modules. Other builders have a setting of their own for vendored sources, or need a grant.
+- **`GOPROXY`** must be unset or have `https://proxy.golang.org` as its first entry. With anything else there (a company's proxy, `direct` or `off`), Go would not have asked the public proxy first, so `jdix` doesn't either. It never uses another proxy.
+- They are read from the environment, then from the file that `go env -w` writes (`$GOENV`, or `go/env` in your user configuration directory). An empty variable counts as unset. No file of a project and no `nixConfig` can change them. `jdix` runs no Go, so it doesn't see defaults that a distribution puts in `go.env` of its Go installation: set them with `go env -w` if a build should respect them.
+- `jdix` is stricter than Go in a few cases. A malformed pattern, a settings file that can't be read or isn't a regular file, and a relative `$GOENV` are errors, and spaces around a pattern are ignored. Go goes on without the pattern or the file and sends the name, and it looks for a relative `$GOENV` in the current directory, which can be a project. `GOENV=/dev/null` counts as an empty file, as in Go, and `GOENV=off` works too.
+- A `go-proxy` grant for a module is an explicit yes to its name, so it applies whatever these settings say.
+- A `go.sum` can list a private module that the build doesn't seem to need, such as an old line that `go.mod` no longer requires. That doesn't stop the build. But a yes to the whole `go.sum` covers this name too, so the question, the error and `jdix trust --show go-proxy` list it by its full name. If your settings can't be read, there is only an error, and no question or list. With `proxyVendor`, a hook that can change `go.mod`, or a Go before 1.17, `jdix` can't tell what isn't needed, so any private module in the `go.sum` stops the build.
+- Only the modules that a build vendors are checked. A URL that a flake fetches explicitly, for example with `builtins.fetchurl`, is requested as written, also one on `proxy.golang.org` with a private name in it.
+
 ### Interactive vs. CI behavior
 
-- **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
+- **Interactive TTY:** Unless the project is ignored, prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
 - **Non-interactive / CI:** Fails closed with the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
 - **`env:<VAR>` never prompts:** a variable without a grant is left out, the command goes on, and stderr shows the command that allows it.
 - **Inspect & revoke anytime:**
   ```sh
-  jdix trust --show                # list active grants and pinned digests
+  jdix trust --show                # show the answer, grants and pinned digests
   jdix trust --allow env:PYTHONPATH
   jdix trust --revoke hook
-  jdix trust --untrust             # revoke all grants for the project
+  jdix trust --untrust             # take trust back, with all grants for the project
+  jdix trust --ignore              # the same, and never ask about the project again
   ```
 
 ### Code-bearing environment variables
@@ -71,6 +102,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 | Variables | What they decide |
 |---|---|
 | `CI` | Whether anybody can be asked |
+| `AC_APPCIRCLE`, `AGOLA_REPOSITORY_URL`, `APPCENTER_BUILD_ID`, `APPVEYOR`, `bamboo_planKey`, `BITBUCKET_COMMIT`, `BITRISE_IO`, `BUDDY_WORKSPACE_ID`, `BUILDER_OUTPUT`, `BUILDKITE`, `BUILD_NUMBER`, `CF_BUILD_ID`, `CIRCLECI`, `CIRRUS_CI`, `CI_NAME`, `CI_XCODE_PROJECT`, `CM_BUILD_ID`, `CODEBUILD_BUILD_ARN`, `CONTINUOUS_INTEGRATION`, `DRONE`, `DSARI`, `EARTHLY_CI`, `FLOWCI_JOB_BUILD_NUM`, `GERRIT_PROJECT`, `GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`, `GO_PIPELINE_LABEL`, `HARNESS_BUILD_ID`, `HUDSON_URL`, `JENKINS_URL`, `JX_CHART_REPOSITORY`, `LAYERCI`, `MAGNUM`, `NETLIFY`, `NEVERCODE`, `NOW_BUILDER`, `PROW_JOB_ID`, `RENDER`, `RUN_ID`, `SAILCI`, `SCREWDRIVER`, `SEMAPHORE`, `STRIDER`, `TEAMCITY_VERSION`, `TF_BUILD`, `TRAVIS`, `VELA_BUILD_NUMBER`, `VERCEL`, `XCS`; `NODE` if it contains `heroku`, `JOB_URL` if it contains `builds.sr.ht` | The same: mise takes these names of CI services for CI and then doesn't ask |
 | `JDIX_*`, `MISE_*`, `__MISE_*` | Every setting of jdix and mise, such as caches, keys and the trust store |
 | `XDG_CACHE_HOME`, `XDG_CONFIG_DIRS`, `XDG_DATA_HOME`, `XDG_STATE_HOME`; on Windows `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `USERPROFILE` | Where settings, trust records, caches and plugins are |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`, `CURL_HOME`, `CURL_CA_BUNDLE`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH` | Which server downloads go through, and which certificates count, also for the Git and curl that these tools run |
@@ -87,7 +119,7 @@ If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jd
 
 `SHELL` is left out without a warning, because nixpkgs sets it to its own Bash in every shell. Yours stays, and `jdix trust --allow env:SHELL` lets the project's through.
 
-Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. So do search paths and toolchain settings such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
+Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. `GOFLAGS`, `NODE` and `JOB_URL` are always left out when they contain the path of the dev shell's own output, because that path becomes one below the current directory. Search paths and toolchain settings stay too, such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
 
 ## Single-user store model
 

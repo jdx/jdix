@@ -4,16 +4,19 @@
 - **Usage:** `jdix trust [FLAGS] [PATH]`
 - **Effect:** modifies state
 
-Show, grant or revoke trust for a project
+Trust a project, take trust back, ignore it, or show its answer and grants
 
 ## Arguments
 - **`[PATH]`** — The project (default: the one here), or a local flake reference, such as `path:<dir>`
 
 ## Flags
-- **`--show [KIND]`** — List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
+- **`--show [KIND]`** — Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
 - **`--allow <ALLOW>`** — Grant: project, hook[:&lt;flake>#&lt;attr>=sha256:&lt;hex>], nix-config[=sha256:&lt;hex>], env:&lt;VAR>, ...
 - **`--revoke <REVOKE>`** — Remove matching grants
-- **`--untrust`** — Remove every grant for the project
+- **`--untrust`** — Take trust back, with every grant for the project
+
+  **Effect:** destructive — may delete or irreversibly overwrite
+- **`--ignore`** — Remove every grant for the project, let none count from now on, and never ask about it
 
   **Effect:** destructive — may delete or irreversibly overwrite
 - **`-h --help`** — Print help
