@@ -4,7 +4,7 @@
 use super::native::Trust;
 use super::{Context, Error, Result, dirs, go_proxy, strict};
 use jdix_flake::devenv::{self, Captured};
-use jdix_flake::http::{redact_text, url_to_approve};
+use jdix_flake::http::{redact_text, redact_url, url_to_approve};
 use jdix_flake::{flakeref, nix_config, source};
 use jdix_trust::{
     self as trust, AllowRequest, Answer, BareKind, Change, Changed, Grant, NixConfig, Outcome,
@@ -580,6 +580,20 @@ impl Project {
         let home = std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from);
+        // A URL is no path, and its password doesn't belong in a message about one.
+        if let Some(text) = path.to_str().filter(|text| text.contains(':'))
+            && reference.is_none()
+            && !path.exists()
+            && !matches!(
+                flakeref::parse_flake(text, None),
+                Ok(flakeref::FlakeRef::Local { .. })
+            )
+        {
+            return Err(Error::msg(format!(
+                "'{}' is not a local flake",
+                redact_url(text)
+            )));
+        }
         let flake = match reference {
             Some(text) => flakeref::parse_flake(text, home.as_deref())?,
             None => flakeref::FlakeRef::Local {

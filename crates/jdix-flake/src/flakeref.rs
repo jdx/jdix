@@ -270,15 +270,20 @@ pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable>
         ),
         None => (fragment, Outputs::Default),
     };
-    let flake = parse_flake(flake, home).map_err(|err| {
-        // The `#` can be in a password. Then the text before it ends too early to
-        // tell, and `shown` needs the whole of it.
-        if fragment.contains('@') && flake.contains("://") {
-            Error::msg(format!("'{}' is not a valid flake reference", shown(text)))
-        } else {
-            err
+    // The `#` can be in a password. Then the text before it ends too early to tell,
+    // and `shown` needs the whole of it.
+    let in_user =
+        flake.contains("://") && ["@", "%40", "%2540"].iter().any(|at| fragment.contains(at));
+    let flake = match parse_flake(flake, home) {
+        Err(_) if in_user => {
+            return Err(Error::msg(format!(
+                "'{}' is not a valid flake reference",
+                shown(text)
+            )));
         }
-    })?;
+        Ok(FlakeRef::Other(_)) if in_user => FlakeRef::Other(text.into()),
+        other => other?,
+    };
     Ok(Installable::Flake {
         flake,
         attr: percent_decode(attr),

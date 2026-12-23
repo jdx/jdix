@@ -238,7 +238,7 @@ fn is_file(scheme: &str) -> bool {
 }
 
 fn has_at(text: &str) -> bool {
-    text.contains('@') || text.contains("%40")
+    ["@", "%40", "%2540"].iter().any(|at| text.contains(at))
 }
 
 fn is_scheme_byte(b: u8) -> bool {
@@ -336,6 +336,7 @@ fn url_end(text: &str, start: usize, host: usize, next_at: &mut NextAt<'_>) -> u
 fn last_at(text: &str) -> Option<usize> {
     text.rfind('@')
         .or_else(|| text.rfind("%40").filter(|at| !text[..*at].ends_with('/')))
+        .or_else(|| text.rfind("%2540"))
 }
 
 /// Whether `text` can only be an empty host or `host[:port]`.
@@ -418,7 +419,7 @@ fn push_parameter(out: &mut String, parameter: &str) {
     };
     match parameter.split_once('=') {
         _ if parameter.is_empty() => {}
-        Some((key, value)) if HARMLESS.contains(&key) && harmless(value) => {
+        Some((key, value)) if HARMLESS.contains(&key) && harmless(key, value) => {
             out.push_str(parameter);
         }
         // Without a value this can be Base64 with its padding.
@@ -432,16 +433,34 @@ fn push_parameter(out: &mut String, parameter: &str) {
 }
 
 /// Whether the value of a harmless parameter has no URL or user info in it.
-fn harmless(value: &str) -> bool {
+fn harmless(key: &str, value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    !["@", "%40", ":/", "%3a", "?", "%3f"]
-        .iter()
-        .any(|text| lower.contains(text))
+    // A hash can be `sha256:…`.
+    let user = key != "narHash" && lower.contains(':');
+    !user
+        && !["@", "%40", "%2540", ":/", "%3a", "%253a", "?", "%3f"]
+            .iter()
+            .any(|text| lower.contains(text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_harmless_parameter_with_user_info_is_hidden() {
+        for (text, shown) in [
+            ("github:o/r?ref=user:SECRET", "github:o/r?ref=***"),
+            ("github:o/r?dir=user%253ASECRET", "github:o/r?dir=***"),
+            (
+                "github:o/r?narHash=sha256:0a",
+                "github:o/r?narHash=sha256:0a",
+            ),
+            ("github:o/r?ref=a..b", "github:o/r?ref=a..b"),
+        ] {
+            assert_eq!(url(text), shown);
+        }
+    }
 
     #[test]
     fn a_forge_url_shows_no_host_that_can_be_a_token() {
@@ -450,6 +469,7 @@ mod tests {
             ("gitlab://SECRET?x@gitlab.com/o/r", "gitlab://***"),
             ("sourcehut://SECRET#x@git.sr.ht/~o/r", "sourcehut://***"),
             ("flake://SECRET/x%40h/o", "flake://***"),
+            ("github://SECRET/x%2540github.com/o/r", "github://***"),
             (
                 "github://SECRET@github.com/o/r",
                 "github://***@github.com/o/r",

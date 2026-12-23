@@ -23,7 +23,7 @@ pub(super) fn is_null_device(url: &str) -> bool {
 fn invalid(reference: &str, reason: &str) -> BuildError {
     BuildError::Invalid(format!(
         "flake reference '{}': {}",
-        printable_text(&redact_url(reference)),
+        printable_text(&shown(reference)),
         printable_text(reason)
     ))
 }
@@ -31,9 +31,18 @@ fn invalid(reference: &str, reason: &str) -> BuildError {
 fn unsupported(reference: &str, reason: &str) -> BuildError {
     BuildError::Unsupported(format!(
         "flake reference '{}': {}",
-        printable_text(&redact_url(reference)),
+        printable_text(&shown(reference)),
         printable_text(reason)
     ))
+}
+
+/// A reference, or the name of an input, for a message.
+fn shown(reference: &str) -> String {
+    if reference.contains(':') {
+        jdix_core::redact::url(reference)
+    } else {
+        reference.to_owned()
+    }
 }
 
 /// `url` with its userinfo replaced by `***`, for messages. The userinfo is
@@ -554,17 +563,39 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
 fn check_names(reference: &str, attrs: &Attrs) -> Result<(), BuildError> {
     let text = |key| attrs.get(key).and_then(Value::as_str);
     if let Some(name) = text("ref").filter(|name| !is_ref(name)) {
-        let reason = format!("'{name}' is not a valid branch or tag name");
-        return Err(invalid(reference, &reason));
+        let reason = format!("'{}' is not a valid branch or tag name", shown_name(name));
+        return Err(invalid(&source(reference, attrs), &reason));
     }
     let host = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
     if text("host").is_some_and(|name| name.is_empty() || !name.chars().all(host)) {
         // It can have a password, and the query repeats it. So neither is shown.
-        let reference = reference.split('?').next().unwrap_or(reference);
         let reason = "'host' is not a valid host name; it can have no user, port or path";
-        return Err(invalid(reference, reason));
+        return Err(invalid(&source(reference, attrs), reason));
     }
     Ok(())
+}
+
+/// A branch or tag name for a message. One with these characters can be a URL's
+/// user info that was put there by mistake.
+pub(in crate::sources::fetch) fn shown_name(name: &str) -> &str {
+    if name.contains(['@', ':', '%']) {
+        "***"
+    } else {
+        name
+    }
+}
+
+/// The part of a reference that names a repository, without its query, branch or
+/// tag. The name of an input stays as it is.
+fn source(reference: &str, attrs: &Attrs) -> String {
+    let text = |key| attrs.get(key).and_then(Value::as_str);
+    let base = reference.split('?').next().unwrap_or(reference);
+    match (base.split_once(':'), text("owner"), text("repo")) {
+        (Some((forge, _)), Some(owner), Some(repo)) if text("type") == Some(forge) => {
+            format!("{forge}:{owner}/{repo}")
+        }
+        _ => base.to_owned(),
+    }
 }
 
 /// The rules of `git check-ref-format --allow-onelevel`. As in Nix, a name also does
@@ -950,6 +981,17 @@ mod tests {
                     format!("{forge}:o/r?host=user:SECRET/x@{host}"),
                     format!("{forge}:o/r?ref=a..b&host=user:SECRET@{host}"),
                     format!("{forge}:o/r?ref=main&host=SECRET/x%40[::1]"),
+                    format!("{forge}:o/r?ref=user%3ASECRET%40{host}"),
+                    format!("{forge}:o/r?ref=user:SECRET"),
+                    format!("{forge}:o/r/user:SECRET@{host}"),
+                    format!("{forge}:o/r/user:SECRET"),
+                    format!("{forge}:o/r/user%3ASECRET%40{host}"),
+                    format!("{forge}:o/r/SECRET@{host}/..?host=x:1"),
+                    format!("{forge}:o/r?rev=user%3ASECRET%40{host}"),
+                    format!("{forge}:o/r?dir=user%3ASECRET%40{host}&rev=x"),
+                    format!("git+https://{host}/o?ref=user%3ASECRET%40{host}"),
+                    format!("git+https://{host}/o?rev=user%3ASECRET%40{host}"),
+                    format!("git+https://{host}/o?ref=a..b&dir=user%3ASECRET%40h"),
                 ] {
                     let err = parse(&reference).unwrap_err();
                     let shown = format!("{err} {err:?}");
@@ -983,6 +1025,13 @@ mod tests {
             for url in ["github:o/r", "gitlab:o/r", "git+https://example.org/r"] {
                 let err = parse(&format!("{url}?ref={name}")).unwrap_err().to_string();
                 assert!(err.contains("not a valid branch or tag name"), "{err}");
+                // An ordinary name is quoted.
+                let quoted = if name.contains(['@', ':']) {
+                    "'***'".to_owned()
+                } else {
+                    format!("'{}'", name.replace("%20", " "))
+                };
+                assert!(err.contains(&quoted), "{err}");
             }
         }
         for name in [

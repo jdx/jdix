@@ -454,14 +454,40 @@ fn a_link_with_another_hash_stops_the_lock() {
         .replace('+', "%2B")
         .replace('/', "%2F")
         .replace('=', "%3D");
-    let mut server = Linked::default();
-    let link = immutable(&format!("{FIXED}?narHash={other}"));
-    server.serve(FORGE, b"x", &[&link]);
-    let error = FlakeLocker::new(&flake(FORGE), None)
-        .resolve(|request| server.send(request))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("NAR hash mismatch"), "{error}");
+    // Also if something else in the link would make it unusable.
+    let rest = [
+        "",
+        "&token=%zz",
+        "&token=x",
+        "&rev=%zz",
+        "&%zz=1",
+        "&x",
+        "#x",
+    ];
+    for rest in rest {
+        let mut server = Linked::default();
+        let link = immutable(&format!("{FIXED}?narHash={other}{rest}"));
+        server.serve(FORGE, b"x", &[&link]);
+        let error = FlakeLocker::new(&flake(FORGE), None)
+            .resolve(|request| server.send(request))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("NAR hash mismatch"), "{rest}: {error}");
+        // What follows the padding of a hash is not read.
+        if matches!(rest, "" | "#x") {
+            continue;
+        }
+        // With the right hash or none, it is only not used.
+        let right = hash(b"x").replace('+', "%2B").replace('=', "%3D");
+        for link in [
+            format!("narHash={right}{rest}"),
+            format!("lastModified=7{rest}"),
+        ] {
+            let (locked, warnings) = lock(FORGE, &[&immutable(&format!("{FIXED}?{link}"))]);
+            assert_eq!(locked["url"], FORGE, "{link}");
+            assert_eq!(warnings.len(), 1, "{link}");
+        }
+    }
 }
 
 #[test]

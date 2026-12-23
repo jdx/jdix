@@ -4894,6 +4894,15 @@ fn no_output_shows_the_secret_of_a_url() {
         "gitlab://user:SECRET/x@gitlab.com/o/r",
         "sourcehut://user:SECRET/x@git.sr.ht/~o/r",
         "github:o/r?host=user:SECRET/x@github.com",
+        "github:o/r?ref=user%3ASECRET%40github.com",
+        "github:o/r?ref=user%253ASECRET%2540github.com",
+        "github:o/r?rev=user%3ASECRET%40github.com",
+        "github:o/r?dir=user%3ASECRET%40github.com",
+        "git+https://h.example/a?ref=user%3ASECRET%40h",
+        "gitlab://SECRET#x@gitlab.com/o/r",
+        "sourcehut://SECRET#x%40git.sr.ht/~o/r",
+        "flake://SECRET#x@h/r",
+        "gitlab://SECRET/x%2540gitlab.com/o/r",
     ] {
         fs::write(
             dir.join("flake.nix"),
@@ -4906,6 +4915,8 @@ fn no_output_shows_the_secret_of_a_url() {
             vec!["--offline", "-v", "metadata", url],
             vec!["--offline", "-v", "build", url],
             vec!["--offline", "-v", "info", url],
+            vec!["trust", url],
+            vec!["trust", "--ignore", url],
             vec!["--offline", "-v", "eval", url],
             vec![
                 "--offline",

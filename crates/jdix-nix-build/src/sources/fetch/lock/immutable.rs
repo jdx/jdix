@@ -30,20 +30,18 @@ pub(super) fn apply(
     let Some(link) = links.and_then(|links| link::recorded(links)) else {
         return Ok(None);
     };
-    let mut linked = attributes(link);
-    // The entry keeps the hash of the archive, however the server spells its own.
-    if let Some(claimed) = linked.as_mut().and_then(|attrs| attrs.remove("narHash")) {
-        let claimed = claimed.as_str().unwrap_or_default();
-        let actual = optional(locked, "narHash").unwrap_or_default();
-        if !same_nar_hash(claimed, actual) {
-            return Err(BuildError::Invalid(format!(
-                "input '{label}': NAR hash mismatch: the server's immutable link has {}, \
-                 got {actual}",
-                printable_text(claimed)
-            )));
-        }
+    // Also if the rest of the link cannot be used.
+    let actual = optional(locked, "narHash").unwrap_or_default();
+    if let Some(claimed) = claimed_hashes(link).find(|claimed| !same_nar_hash(claimed, actual)) {
+        return Err(BuildError::Invalid(format!(
+            "input '{label}': NAR hash mismatch: the server's immutable link has {}, \
+             got {actual}",
+            printable_text(&claimed)
+        )));
     }
-    if let Some(linked) = linked {
+    if let Some(mut linked) = attributes(link) {
+        // The entry keeps the hash of the archive, however the server spells its own.
+        linked.remove("narHash");
         let mut entry = locked.clone();
         entry.extend(linked);
         if evaluates(original, &entry) {
@@ -68,6 +66,18 @@ fn shown(link: &str) -> Option<String> {
     }
     let base = link.split(['?', '#']).next().unwrap_or(link);
     Some(redact::url(base))
+}
+
+// The valid hashes in the query of a link, whatever else it has.
+fn claimed_hashes(link: &str) -> impl Iterator<Item = String> {
+    let link = link.split('#').next().unwrap_or(link);
+    let query = link.split_once('?').map_or("", |(_, query)| query);
+    query.split('&').filter_map(move |part| {
+        let (name, value) = part.split_once('=')?;
+        let named = decode(link, name).is_ok_and(|name| name == "narHash");
+        let hash = decode(link, value).ok().filter(|_| named)?;
+        canonical_nar_hash(&hash).map(|_| hash)
+    })
 }
 
 // The attributes that a link sets. `None` if one of them is malformed. The
