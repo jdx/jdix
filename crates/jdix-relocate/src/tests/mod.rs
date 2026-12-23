@@ -3,6 +3,7 @@ mod archive_arrays;
 mod beam;
 mod clone;
 mod compact;
+mod context;
 mod dangling;
 mod deep;
 mod elf32;

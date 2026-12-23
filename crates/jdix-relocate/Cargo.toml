@@ -14,6 +14,7 @@ fuzzing = []
 crc32fast = "1"
 data-encoding = "2"
 flate2 = "1"
+md-5 = "0.11"
 memchr = "2"
 jdix-core.workspace = true
 object = { version = "0.41", default-features = false, features = ["read_core", "unaligned", "elf", "macho"] }

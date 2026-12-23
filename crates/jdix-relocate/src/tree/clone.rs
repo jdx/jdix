@@ -97,7 +97,7 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
     let plain = meta.uid() == ctx.uid && meta.st_flags() == 0 && no_attributes(input);
     let stored = meta.mtime() == STORE_MTIME && meta.mtime_nsec() == 0;
     if meta.is_dir() {
-        let names = directory_names(input, None).ok()?;
+        let names = directory_names(input).ok()?;
         let mut digest = DirectoryDigest::new();
         let mut children = Vec::with_capacity(names.len());
         let mut whole = plain && stored && meta.mode() & 0o7777 == 0o555;
@@ -133,6 +133,7 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
     if meta.is_symlink() {
         check_linked_python_cache(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
         let target = fs::read_link(input).ok()?;
+        super::context::check_link(input, &target, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
         if ctx.paths.link(&target, depth).ok()? != target {
             return None;
         }

@@ -15,6 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 mod clone;
+mod context;
 mod existing;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
@@ -1095,10 +1096,12 @@ fn copy_node(
             fs::set_permissions(output, Permissions::from_mode(0o700))?;
             state.created();
         }
-        copy_directory(input, output, depth, state, |name, state| {
+        let renames = context::renames(input, depth, paths, source)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        copy_directory(input, output, depth, state, &renames, |name, state| {
             copy_node(
                 &input.join(name),
-                &output.join(name),
+                &output.join(copied_name(&renames, name)),
                 paths,
                 source,
                 state,
@@ -1110,8 +1113,8 @@ fn copy_node(
         check_linked_python_cache(input, depth, paths, source, &state.roots)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let old = fs::read_link(input)?;
-        let target = paths
-            .link(&old, depth)
+        let target = context::check_link(input, &old, depth, paths, source, &state.roots)
+            .and_then(|()| paths.link(&old, depth))
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         if let Some(existing) = &state.existing {
             existing.link(output, &target)?;
@@ -1345,7 +1348,7 @@ fn check_linked_pycache_dir(
         dep_root,
     };
     let mut checked_stems = BTreeSet::new();
-    for name in directory_names(&dep_root.join(&dep_cache_rel), None)? {
+    for name in directory_names(&dep_root.join(&dep_cache_rel))? {
         let Some(stem) = python_cache_stem(name.as_bytes()) else {
             continue;
         };
@@ -1492,7 +1495,7 @@ impl<'a> Object<'a> {
         // The caches may be out of reach, so begin with the sources.
         let dir = self.at.parent().unwrap_or(Path::new(""));
         let mut renamed = Vec::new();
-        for name in directory_names(&self.root.join(dir), None)? {
+        for name in directory_names(&self.root.join(dir))? {
             if let Some(stem) = name.as_bytes().strip_suffix(b".py")
                 && self.renames_words(&dir.join(&name))?
             {
@@ -1508,7 +1511,7 @@ impl<'a> Object<'a> {
             Err(e) if e.kind() == ErrorKind::Unsupported => return Err(stale_constant()),
             Err(e) => return Err(e),
         };
-        for name in directory_names(&caches, None)? {
+        for name in directory_names(&caches)? {
             if let Some(stem) = python_cache_stem(name.as_bytes())
                 && renamed.iter().any(|renamed| renamed == stem)
                 && let py = [stem, b".py"].concat()
@@ -1570,6 +1573,16 @@ impl<'a> Object<'a> {
     /// objects of the closure. A missing path is None. A link that leaves the
     /// closure, or that this cannot follow, is unsupported.
     fn follow(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        self.follow_with(path, |_, _, _, _| Ok(()))
+    }
+
+    /// [Self::follow], calling `visit` for each name on the way that exists,
+    /// with its directory, the depth of that and the object.
+    fn follow_with(
+        &self,
+        path: &Path,
+        mut visit: impl FnMut(&Path, usize, &str, &OsStr) -> io::Result<()>,
+    ) -> io::Result<Option<PathBuf>> {
         let lost = || unsupported("a link that leads out of the closure");
         let names = |path: &Path| -> Vec<OsString> {
             let mut names: Vec<_> = path.iter().map(OsStr::to_owned).collect();
@@ -1592,6 +1605,9 @@ impl<'a> Object<'a> {
                 }
                 meta => meta?,
             };
+            if let (Some(dir), Some(name)) = (full.parent(), full.file_name()) {
+                visit(dir, at.components().count() - 1, source, name)?;
+            }
             if !meta.is_symlink() {
                 if directory && rest.is_empty() && !meta.is_dir() {
                     return Ok(None);
@@ -2038,16 +2054,21 @@ fn link_digest(target: &Path) -> [u8; 32] {
         .into()
 }
 
-fn directory_names(dir: &Path, compare: Option<&Path>) -> io::Result<Vec<std::ffi::OsString>> {
+fn directory_names(dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
     let mut names = dir
         .read_dir()?
         .map(|r| r.map(|e| e.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
-    if let Some(other) = compare {
-        existing::names(other, names.iter().map(|name| name.as_os_str()))?;
-    }
     names.sort();
     Ok(names)
+}
+
+/// The name in the copy of an entry that the copy has.
+fn copied_name<'a>(renames: &'a context::Renames, name: &'a OsStr) -> &'a OsStr {
+    match renames.get(name) {
+        Some(Some(new)) => new,
+        _ => name,
+    }
 }
 
 struct DirectoryDigest(Sha256);
@@ -2097,9 +2118,17 @@ fn copy_directory(
     output: &Path,
     _depth: usize,
     state: &mut CopyState,
+    renames: &context::Renames,
     mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
 ) -> io::Result<[u8; 32]> {
-    let names = directory_names(input, state.existing.as_ref().map(|_| output))?;
+    let mut names = directory_names(input)?;
+    if !renames.is_empty() {
+        names.retain(|name| renames.get(name) != Some(&None));
+        names.sort_by(|a, b| copied_name(renames, a).cmp(copied_name(renames, b)));
+    }
+    if state.existing.is_some() {
+        existing::names(output, names.iter().map(|name| copied_name(renames, name)))?;
+    }
     let mut hash = DirectoryDigest::new();
     #[cfg(target_os = "macos")]
     // Reuse signs each copy alone in its own private directory.
@@ -2143,12 +2172,12 @@ fn copy_directory(
             sign_images(&mut nodes, state)?;
             let taken = nodes.len();
             for (name, node) in group.iter().zip(nodes) {
-                hash.add(name, node.digest()?);
+                hash.add(copied_name(renames, name), node.digest()?);
             }
             rest = &rest[taken..];
             continue;
         }
-        hash.add(name, node.digest()?);
+        hash.add(copied_name(renames, name), node.digest()?);
         rest = tail;
     }
     Ok(hash.finish())
@@ -2167,7 +2196,7 @@ pub(crate) fn digest_within(path: &Path, depth: usize, limit: u64) -> io::Result
     let meta = path.symlink_metadata()?;
     if meta.is_dir() {
         let mut hash = DirectoryDigest::new();
-        for name in directory_names(path, None)? {
+        for name in directory_names(path)? {
             hash.add(&name, digest_within(&path.join(&name), depth + 1, limit)?);
         }
         Ok(hash.finish())
