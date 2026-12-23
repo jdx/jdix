@@ -61,11 +61,11 @@
 14	package	actionlint	--version	n	
 14	package	air	--version	n	
 15	package	-	--version	y	packages
-15	app	-	--version	y	apps
+15	app	-	--help	y	apps
 15	shell	-	python3 --version	y	devShells
 15	package	poetry2nix	--version	n	
 15	app	poetry	--version	n	
-15	app	poetry2nix	--version	n	
+15	app	poetry2nix	--help	n	
 16	package	-	--version	y	packages
 16	shell	-	cargo --version	y	devShells
 16	package	jujutsu	--version	n	
@@ -79,7 +79,7 @@
 18	package	sops-import-keys-hook	--version	n	
 18	app	unit-tests	--version	n	
 18	app	update-dev-private-narHash	--version	n	
-19	package	-	--version	y	packages
+19	package	-	mdbook --version	y	packages
 19	shell	-	-	y	devShells
 19	package	bench	--version	n	
 19	package	docs	--version	n	
@@ -282,7 +282,7 @@
 70	package	install	--version	n	
 70	package	saveFromGC	--version	n	
 71	package	-	--version	y	packages
-71	shell	-	node --version	y	devShells
+71	shell	-	node -e 0	y	devShells
 71	package	agent-browser	--version	n	
 71	package	agent-deck	--version	n	
 71	package	agent-desktop	--version	n	
@@ -296,7 +296,7 @@
 73	app	cli	--version	n	
 73	app	docs	--version	n	
 74	package	-	--version	y	packages
-74	shell	-	node --version	y	devShells
+74	shell	-	node -e 0	y	devShells
 74	package	core	--version	n	
 74	package	demos	--version	n	
 74	package	manuals	--version	n	
@@ -406,7 +406,7 @@
 94	package	nixGLIntel	--version	n	
 94	package	nixGLNvidia	--version	n	
 95	package	-	--version	y	packages
-95	shell	-	node --version	y	devShells
+95	shell	-	node -e 0	y	devShells
 95	shell	bootstrap-check	ocaml -version	n	
 95	shell	bootstrap-check_4_14	-	n	
 95	shell	cinaps	ocaml -version	n	
@@ -466,7 +466,7 @@
 106	package	-	--version	y	packages
 106	shell	-	cargo --version	y	devShells
 106	shell	flake-info	cargo --version	n	
-106	shell	frontend	node --version	n	
+106	shell	frontend	node -e 0	n	
 106	package	desktop-entries-index	--version	n	
 106	package	flake-info	--version	n	
 106	package	frontend	--version	n	
