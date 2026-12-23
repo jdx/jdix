@@ -273,6 +273,39 @@ fn an_ignored_file_needs_force() {
 }
 
 #[test]
+fn a_directory_is_suggested_only_if_git_can_add_it() {
+    let project = Project::locked("v = builtins.readDir ./dir;");
+    let missing = |out: &Output| stderr(out).starts_with("error: missing source file \"dir\"\n");
+    // Git tracks files, so there is nothing to add here.
+    fs::create_dir_all(project.dir.join("dir/deep/empty")).unwrap();
+    let out = project.eval(".#v");
+    assert!(missing(&out), "{}", stderr(&out));
+    project.write("dir/nested/file", "");
+    project.git_in(&project.dir.join("dir/nested"), &["init", "-q"]);
+    let out = project.eval(".#v");
+    assert!(missing(&out), "{}", stderr(&out));
+
+    // Every file in it is ignored, but not the directory.
+    project.write(".gitignore", "*.log\n");
+    project.write("dir/deep/a.log", "");
+    project.write("dir/deep/b.log", "");
+    let named = project.untracked("dir").replace("add -N", "add -f -N");
+    let out = project.eval(".#v");
+    assert!(stderr(&out).starts_with(&named), "{}", stderr(&out));
+
+    project.write("dir/deep/file", "");
+    let out = project.eval(".#v");
+    assert!(
+        stderr(&out).starts_with(&project.untracked("dir")),
+        "{}",
+        stderr(&out)
+    );
+    fs::remove_dir_all(project.dir.join("dir/nested")).unwrap();
+    project.git(&["add", "-N", "dir"]);
+    assert_eq!(stdout(&project.eval(".#v")), "{ deep = \"directory\"; }\n");
+}
+
+#[test]
 fn an_untracked_lock_file_is_not_blamed_for_other_errors() {
     let project = Project::new("");
     assert_success(&project.jdix(&["lock"]));

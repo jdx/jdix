@@ -159,17 +159,37 @@ fn untracked(checkout: &Path, path: &str, missing: &str) -> Option<(String, bool
         }
         parent = above;
     }
-    let mode = if host.is_symlink() || !host.is_dir() {
-        gix::index::entry::Mode::FILE
-    } else {
-        gix::index::entry::Mode::DIR
-    };
     let source = gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped;
-    let ignored = repo
-        .excludes(&index, None, source)
-        .ok()?
-        .at_path(&found, Some(mode))
-        .ok()?
-        .is_excluded();
+    let mut excludes = repo.excludes(&index, None, source).ok()?;
+    let ignored = needs_force(&mut excludes, &host, &found)?;
     Some((found, ignored))
+}
+
+/// Whether `git add` needs `-f` to add `path`, which is at `host`. None if it
+/// adds nothing either way: Git tracks files, so not an empty directory.
+fn needs_force(excludes: &mut gix::AttributeStack<'_>, host: &Path, path: &str) -> Option<bool> {
+    use gix::index::entry::Mode;
+    let mut any = false;
+    let mut left = vec![(host.to_owned(), PathBuf::from(path))];
+    while let Some((host, path)) = left.pop() {
+        let kind = host.symlink_metadata().ok()?.file_type();
+        let mode = if kind.is_dir() { Mode::DIR } else { Mode::FILE };
+        let ignored = excludes.at_path(&path, Some(mode)).ok()?.is_excluded();
+        // One ignored file is enough to know that `-f` adds something.
+        if ignored && any {
+            continue;
+        }
+        if kind.is_file() || kind.is_symlink() {
+            if !ignored {
+                return Some(false);
+            }
+            any = true;
+        } else if kind.is_dir() && host.join(".git").symlink_metadata().is_err() {
+            for entry in std::fs::read_dir(&host).ok()? {
+                let name = entry.ok()?.file_name();
+                left.push((host.join(&name), path.join(&name)));
+            }
+        }
+    }
+    any.then_some(true)
 }
