@@ -521,7 +521,48 @@ fn relock(
     if outcome.should_write() {
         publish(&guard, &lock_path, old.as_deref(), outcome.lock())?;
     }
+    let by_git = matches!(
+        &reference,
+        flakeref::FlakeRef::Local {
+            git: Some(true),
+            ..
+        }
+    );
+    if by_git && (old.is_some() || outcome.should_write()) {
+        warn_untracked(ctx, &flake, &lock_path);
+    }
     Ok(())
+}
+
+/// Warn if Git leaves the lock out of the flake's source. Nix then ignores its
+/// contents, and so does evaluation. An index that cannot be read says nothing.
+fn warn_untracked(ctx: &Context, flake: &source::Flake, lock: &Path) {
+    let Ok(file) = lock.strip_prefix(&flake.root) else {
+        return;
+    };
+    let shown = |path: &Path| jdix_nix_build::printable_text(&source::shown_path(path));
+    let name = shown(lock);
+    match tracked_name(&flake.root, file) {
+        // `-f` also adds a file that `.gitignore` names, and makes no difference
+        // for another one. Git would expand a `*` or `[` in the path itself.
+        Ok(None) => ctx.warn(&format!(
+            "Git does not track '{name}', so evaluation and Nix ignore it; {}",
+            match (flake.root.to_str(), lock.to_str()) {
+                (Some(root), Some(path)) if path == name => format!(
+                    "run: git -C {} --literal-pathspecs add -f {}",
+                    jdix_flake::devenv::quote(root),
+                    jdix_flake::devenv::quote(path)
+                ),
+                // Escaped or redacted, so no command can name it.
+                _ => "add it with git add -f".into(),
+            }
+        )),
+        Ok(Some(other)) if other != file => ctx.warn(&format!(
+            "Git tracks '{name}' as '{}', so evaluation and Nix ignore it; rename it with git mv",
+            shown(&other)
+        )),
+        _ => {}
+    }
 }
 
 /// The `flake.nix` and `flake.lock` to lock `flake` from, which is open and in `dir`.
@@ -573,7 +614,7 @@ fn flake_files(
     let checked_lock = checked("flake.lock")?;
     let left_out = || -> Result<bool> {
         let file = Path::new(&flake.flake_dir).join("flake.lock");
-        Ok(checked_lock.is_none() && by_git && !git_tracks(&flake.root, &file)?)
+        Ok(checked_lock.is_none() && by_git && tracked_name(&flake.root, &file)?.is_none())
     };
     if checked_lock != old && !left_out()? {
         return Err(Error::msg(format!(
@@ -586,10 +627,30 @@ fn flake_files(
     Ok((flake_nix, old))
 }
 
-/// Whether the index of the Git repository at `root` has `file`, a path below it.
+/// The name that the index of the Git repository at `root` has for `file`, a path
+/// below it. On a file system that ignores case it can be spelled differently.
 /// A missing index is an error.
-fn git_tracks(root: &Path, file: &Path) -> Result<bool> {
-    Ok(index_files(root, false)?.contains(&root.join(file)))
+fn tracked_name(root: &Path, file: &Path) -> Result<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let wanted = root.join(file);
+    let place = |path: &Path| {
+        let found = std::fs::symlink_metadata(path).ok()?;
+        Some((found.dev(), found.ino()))
+    };
+    let mut other = None;
+    for path in index_files(root, false)? {
+        if path.as_os_str() == wanted.as_os_str() {
+            return Ok(Some(file.to_owned()));
+        }
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.eq_ignore_ascii_case(wanted.as_os_str().as_bytes())
+            && place(&path).is_some_and(|found| place(&wanted) == Some(found))
+        {
+            other = path.strip_prefix(root).ok().map(Path::to_owned);
+        }
+    }
+    Ok(other)
 }
 
 /// Every file that the Git repository at `root` tracks. None before its first
@@ -940,6 +1001,55 @@ mod tests {
                 std::fs::rename(root.join(".git/away"), &index).unwrap();
                 git(&["add", "-A"]);
             }
+        }
+    }
+
+    /// As on a file system that ignores case, both names here are one file.
+    #[test]
+    fn a_lock_can_be_tracked_under_a_name_in_another_case() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .status();
+            assert!(status.unwrap().success(), "{args:?}");
+        };
+        std::fs::write(root.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        std::fs::write(root.join("FLAKE.LOCK"), "{}").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        let (lock, other) = (Path::new("flake.lock"), Path::new("FLAKE.LOCK"));
+        let ignores_case = root.join(lock).exists();
+        if !ignores_case {
+            assert_eq!(tracked_name(&root, lock).unwrap(), None);
+            std::fs::write(root.join(lock), "{}").unwrap();
+            assert_eq!(tracked_name(&root, lock).unwrap(), None);
+            std::fs::remove_file(root.join(lock)).unwrap();
+            std::fs::hard_link(root.join(other), root.join(lock)).unwrap();
+        }
+        assert_eq!(tracked_name(&root, lock).unwrap().as_deref(), Some(other));
+
+        // The hash covers such a lock only under the other name.
+        let hash = |text: &str| {
+            let (chosen, reference) = local_dir(Some(text)).unwrap();
+            let flake = source::open(&jdix_flake::Quiet, false, &reference).unwrap();
+            let files = flake_files(&chosen, &reference, &flake);
+            (flake.snapshot.nar_hash().replace('+', "%2B"), files)
+        };
+        let plain = format!("git+file://{}", root.display());
+        let pinned = format!("{plain}?narHash={}", hash(&plain).0);
+        let err = hash(&pinned).1.unwrap_err().to_string();
+        assert!(err.contains("changed while"), "{err}");
+
+        if !ignores_case {
+            git(&["add", "-A"]);
+            assert_eq!(tracked_name(&root, lock).unwrap().as_deref(), Some(lock));
         }
     }
 

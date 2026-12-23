@@ -92,8 +92,8 @@ pub struct Source {
     /// For [Forge::Git], the repository URL from the lock, without a `?dir=`
     /// that repeats `dir`.
     pub repo: String,
-    /// Full revision from the lock or the GitHub archive URL. Empty
-    /// for files, cached paths and tarballs without a revision.
+    /// Full revision from the lock or the GitHub archive URL. Empty for cached
+    /// paths, and for files and tarballs without a revision.
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
@@ -211,6 +211,11 @@ pub(super) fn component(part: &str) -> bool {
         && part
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+/// A revision that can name a commit.
+pub(super) fn commit(rev: &str) -> bool {
+    revision(rev) && !rev.bytes().all(|b| b == b'0')
 }
 
 pub(super) fn revision(rev: &str) -> bool {

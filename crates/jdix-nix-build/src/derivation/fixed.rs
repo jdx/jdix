@@ -103,6 +103,7 @@ impl<'a> Upstream<'a> {
                 headers: &[],
                 body: None,
                 final_url: None,
+                link: None,
                 hosts,
             }),
         }
