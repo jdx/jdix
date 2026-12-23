@@ -919,6 +919,40 @@ fn installs_only_the_filtered_workspaces() {
         copied,
         &[("--filter=other", &ALL[..2]), ("--filter=other...", ALL)],
     );
+    // The copy also leads to what it links to, whatever the filter is.
+    let leads = |to: &str| {
+        lock()
+            .replace("version: link:packages/web", "version: link:elsewhere")
+            .replacen(
+                "\npackages:\n",
+                "\n  packages/other:\n    dependencies:\n      copy:\n        specifier: file:../copy\n        version: file:packages/copy\n\npackages:\n\n  copy@file:packages/copy:\n    resolution: {directory: packages/copy, type: directory}\n",
+                1,
+            )
+            .replacen(
+                "snapshots:\n",
+                &format!("snapshots:\n\n  copy@file:packages/copy:\n    dependencies:\n      '@app/web': {to}\n"),
+                1,
+            )
+    };
+    filters(
+        PNPM_9,
+        ["", ""],
+        leads("link:packages/web"),
+        &[("--filter=other", ALL), ("--filter=app", &ALL[..2])],
+    );
+    filters(
+        PNPM_9,
+        ["", ""],
+        leads("link:../web"),
+        &[("--filter=other", &ALL[..2])],
+    );
+    // A filter does not follow a plain link.
+    filters(
+        PNPM_9,
+        ["", ""],
+        unlinked().replace("specifier: workspace:*", "specifier: link:../web"),
+        &[("--filter=other...", &ALL[..2])],
+    );
     // So is a project it links to.
     filters(
         PNPM_9,
@@ -1504,6 +1538,18 @@ fn fails_closed_on_unsupported_sources() {
             ],
             "'--filter=web'",
             "workspace web is not in the lockfile",
+        ),
+        (
+            vec![
+                ("package.json", "{\"name\":\"app\"}".into()),
+                (
+                    "packages/web/package.json",
+                    "{\"name\":\"web\",\"peerDependencies\":{\"tool\":\"*\",\"app\":\"workspace:*\"}}".into(),
+                ),
+                ("pnpm-lock.yaml", lock.clone()),
+            ],
+            "'--filter=web...'",
+            "does not have app, a workspace peer of packages/web",
         ),
     ] {
         let dirs = Dirs::new();
