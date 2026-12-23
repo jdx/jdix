@@ -1064,7 +1064,7 @@ fn every_command_evaluates_deep_recursion() {
         assert_success(&fx.shim().args(args).output().unwrap());
     }
     // A shell needs a build, which not every machine can run. This one stops
-    // right after the recursion.
+    // right after the recursion. macOS refuses before evaluating it.
     let out = fx
         .shim()
         .args(["print-dev-env", "--offline"])
@@ -1072,7 +1072,12 @@ fn every_command_evaluates_deep_recursion() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
-    assert!(err.contains("past the deep value"), "{err}");
+    let expected = if cfg!(target_os = "macos") {
+        "development environments on macOS"
+    } else {
+        "past the deep value"
+    };
+    assert!(err.contains(expected), "{err}");
 
     // Recursion without an end still stops.
     let out = fx.shim().args(["eval", ".#endless"]).output().unwrap();
