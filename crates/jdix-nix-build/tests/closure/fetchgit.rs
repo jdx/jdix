@@ -5,16 +5,16 @@ use jdix_store::source::nar_from_files;
 use sha1::Sha1;
 use std::io::Write;
 
-const REPO_URL: &str = "https://git.example.invalid/tree-sitter/tree-sitter-json.git";
+pub(super) const REPO_URL: &str = "https://git.example.invalid/tree-sitter/tree-sitter-json.git";
 const FETCHGIT_BUILDER: &str = "h445hjgw9yqxc3yib4pd8flhpr22adjb-builder.sh";
 const PREFETCH_GIT: &str = "55555555555555555555555555555555-nix-prefetch-git";
 const WRAPPER: &str = "44444444444444444444444444444444-source-stdenv.sh";
-const GRAMMAR: &[u8] = b"module.exports = grammar({ name: 'json' });\n";
-const BUILD_SCRIPT: &[u8] = b"#!/bin/sh\necho ok\n";
+pub(super) const GRAMMAR: &[u8] = b"module.exports = grammar({ name: 'json' });\n";
+pub(super) const BUILD_SCRIPT: &[u8] = b"#!/bin/sh\necho ok\n";
 
-type Oid = [u8; 20];
+pub(super) type Oid = [u8; 20];
 
-struct SyntheticGit {
+pub(super) struct SyntheticGit {
     objects: Vec<(u8, Oid, Vec<u8>)>,
     refs: BTreeMap<String, (Oid, Option<Oid>)>,
     log: RefCell<Vec<String>>,
@@ -107,7 +107,7 @@ impl SyntheticGit {
         out
     }
 
-    fn respond(&self, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+    pub(super) fn respond(&self, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         self.respond_at(REPO_URL, request)
     }
 
@@ -166,7 +166,19 @@ impl SyntheticGit {
     }
 }
 
-fn repo_fixture(with_submodule: bool) -> (SyntheticGit, Oid, Vec<u8>) {
+/// A repository with these files in its root.
+pub(super) fn repo_with(files: &[(&str, &[u8])]) -> (SyntheticGit, Oid) {
+    let mut git = SyntheticGit::new();
+    let entries: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| ("100644", *name, git.blob(bytes)))
+        .collect();
+    let root = git.tree(&entries);
+    let commit = git.commit(root);
+    (git, commit)
+}
+
+pub(super) fn repo_fixture(with_submodule: bool) -> (SyntheticGit, Oid, Vec<u8>) {
     let mut git = SyntheticGit::new();
     let grammar = git.blob(GRAMMAR);
     let script = git.blob(BUILD_SCRIPT);
