@@ -85,7 +85,20 @@ fn fixture(nodes: &[(&str, &[&str])]) -> Fixture {
 }
 
 fn limits(jobs: usize) -> Limits {
-    Limits { jobs, cores: 1 }
+    Limits {
+        jobs,
+        cores: 1,
+        stack: 8 << 20,
+    }
+}
+
+/// Limits whose threads the host refuses to start: no address space has
+/// room for their stack.
+fn refused(jobs: usize) -> Limits {
+    Limits {
+        stack: 1 << 60,
+        ..limits(jobs)
+    }
 }
 
 fn name(plan: &StorePlan) -> String {
@@ -459,7 +472,10 @@ fn receipts_match_a_serial_run() {
         let mut cache = BuildCache::recording();
         // Later nodes finish first where they can. Neither that nor the
         // cores a builder gets shows in a receipt.
-        let limits = Limits { jobs, cores: 7 };
+        let limits = Limits {
+            cores: 7,
+            ..limits(jobs)
+        };
         let slowly = |plan: StorePlan| {
             assert_eq!(plan.env["NIX_BUILD_CORES"], "7");
             let at = shape.iter().position(|(n, _)| *n == name(&plan)).unwrap();
@@ -546,6 +562,40 @@ fn a_replay_refuses_a_changed_output_at_any_place_in_the_graph() {
             );
         }
     }
+}
+
+#[test]
+fn a_replay_that_cannot_read_everything_at_once_reads_one_at_a_time() {
+    let f = fixture(WIDE);
+    let (_, records) = recorded(&f);
+    let caller = std::thread::current().id();
+    let alone = || std::thread::current().id() == caller;
+    let exhausted = || BuildError::Io(rustix::io::Errno::MFILE.into());
+    let replay = |audit: &(dyn Fn(&StorePlan) -> Result<Built, BuildError> + Sync)| {
+        f.graph.replay_with(&records, &[], limits(4), audit)
+    };
+
+    let (nodes, effective) = replay(&|plan| {
+        if alone() {
+            plan.audit()
+        } else {
+            Err(exhausted())
+        }
+    })
+    .unwrap();
+    assert_eq!(nodes.len(), WIDE.len());
+    assert_eq!(effective, records);
+
+    let error = replay(&|_| Err(exhausted())).unwrap_err();
+    assert!(matches!(error, BuildError::Io(_)), "{error}");
+
+    // A changed output is a verdict, which nothing repeats.
+    let error = replay(&|plan| {
+        assert!(!alone());
+        Err(BuildError::Output(plan.directory.clone()))
+    })
+    .unwrap_err();
+    assert!(matches!(error, BuildError::Output(_)), "{error}");
 }
 
 #[test]
@@ -723,7 +773,7 @@ fn a_fixed_output_is_fetched_on_the_calling_thread_beside_the_builds() {
 }
 
 #[test]
-fn a_graph_finishes_on_the_calling_thread_when_no_other_starts() {
+fn a_graph_finishes_on_the_calling_thread_when_the_host_refuses_others() {
     let caller = std::thread::current().id();
     let (_tmp, graph, path) = sourced();
     let mut fetcher = Fetcher::new(|_: &str| Ok(TARBALL));
@@ -732,7 +782,7 @@ fn a_graph_finishes_on_the_calling_thread_when_no_other_starts() {
             BUILDING,
             &mut BuildCache::default(),
             Some(&mut fetcher),
-            limits(0),
+            refused(4),
             |plan| {
                 assert_eq!(std::thread::current().id(), caller);
                 if name(&plan) == "r" {
@@ -752,7 +802,7 @@ fn a_graph_finishes_on_the_calling_thread_when_no_other_starts() {
         BUILDING,
         &mut BuildCache::default(),
         None,
-        limits(0),
+        refused(4),
         |_| {
             **runs.lock().unwrap() += 1;
             Err(Invalid("broken".into()))

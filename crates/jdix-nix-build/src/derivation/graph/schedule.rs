@@ -20,10 +20,6 @@ use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
 
-/// The stack of a thread that runs builds, that of a usual main thread:
-/// audits and copies recurse into the trees they read.
-const STACK_BYTES: usize = 8 << 20;
-
 /// A node's outputs, with a fixed output's source.
 type NodeOutputs = (StoreOutputs, Option<FixedSource>);
 
@@ -305,7 +301,7 @@ impl BuildGraph {
                 let (queue, context, run_build) = (&queue, context.as_ref(), &run_build);
                 let spawned = thread::Builder::new()
                     .name("jdix-build".into())
-                    .stack_size(STACK_BYTES)
+                    .stack_size(limits.stack)
                     .spawn_scoped(scope, move || {
                         progress::enter(context, || queue.work(&[Lane::Build], run_build));
                     });
