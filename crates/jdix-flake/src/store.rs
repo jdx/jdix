@@ -13,8 +13,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -83,9 +82,18 @@ static HELD: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 
 /// Hold a shared lock on prefix `dir` for the rest of this process. This
 /// waits while `store gc` deletes it, so check the prefix again after.
+/// Prefix ids are short, so another command may have made a new prefix of
+/// the same name meanwhile. The lock doesn't cover that one: it is NotFound.
 pub(crate) fn hold(dir: &Path) -> io::Result<()> {
-    let file = File::open(dir)?;
+    hold_opened(dir, File::open(dir)?)
+}
+
+fn hold_opened(dir: &Path, file: File) -> io::Result<()> {
     rustix::fs::flock(&file, FlockOperation::LockShared)?;
+    let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
+    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push((dir.to_owned(), file));
@@ -208,6 +216,10 @@ fn record(root: &Path, link: &Path) -> Result<()> {
     Ok(())
 }
 
+fn read_marker(dir: &Path) -> Option<Marker> {
+    serde_json::from_slice(&fs::read(dir.join(MARKER)).ok()?).ok()
+}
+
 /// Kept prefixes and their markers.
 fn prefixes(root: &Path) -> Result<Vec<(PathBuf, Option<Marker>)>> {
     let mut found = Vec::new();
@@ -219,9 +231,7 @@ fn prefixes(root: &Path) -> Result<Vec<(PathBuf, Option<Marker>)>> {
         if name.len() > 4 || !entry.file_type()?.is_dir() {
             continue;
         }
-        let marker = fs::read(entry.path().join(MARKER))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let marker = read_marker(&entry.path());
         found.push((entry.path(), marker));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -277,6 +287,10 @@ pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
             && marker.logical == logical
             && marker.path.starts_with(&dir)
             && hold(&dir).is_ok()
+            // The prefix held now may be a newer one than the marker's.
+            && read_marker(&dir).is_some_and(|now| {
+                now.logical == marker.logical && now.path == marker.path
+            })
             && marker.path.symlink_metadata().is_ok()
         {
             touch_prefix(&dir);
@@ -1132,6 +1146,26 @@ mod tests {
         drop(busy);
     }
 
+    /// A command opens a prefix to reuse it and waits while collection
+    /// deletes it. Before it gets the lock, another command makes a new
+    /// prefix with the same id.
+    #[test]
+    fn a_prefix_replaced_while_waiting_for_its_lock_is_not_held() {
+        let (_dir, root) = private_root();
+        let dir = make_prefix(&root, "aa", "/nix/store/a", b"old", 1);
+        let opened = File::open(&dir).unwrap();
+        let found = garbage(&root).unwrap();
+        assert!(delete(&found[0]).unwrap().is_some());
+        make_prefix(&root, "aa", "/nix/store/a", b"new", 1);
+        drop(found);
+        let err = hold_opened(&dir, opened).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!held_prefixes().contains(&dir));
+        // Nothing in use is unprotected: the new prefix can be held.
+        hold(&dir).unwrap();
+        assert!(garbage(&root).unwrap().is_empty());
+    }
+
     /// Another thread may be starting a program when a lock is released: the
     /// child shares the locked descriptor until it execs.
     #[test]
@@ -1142,6 +1176,7 @@ mod tests {
         let store = store_lock(&root, FlockOperation::LockExclusive).unwrap();
         let _child = store.file().try_clone().unwrap();
         drop(store);
+        drop(store_lock(&root, FlockOperation::NonBlockingLockExclusive).unwrap());
         let found = garbage(&root).unwrap().pop().unwrap();
         let _child_too = found._lock.file().try_clone().unwrap();
         drop(found);
