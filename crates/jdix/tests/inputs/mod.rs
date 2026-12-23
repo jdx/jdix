@@ -1,7 +1,6 @@
 //! Locked inputs that cannot be had, through the built `jdix`.
 use crate::support::*;
 use ed25519_dalek::SigningKey;
-use jdix_flake::devenv::{Captured, capture_dir, capture_dir_available};
 use jdix_flake::nix_config::Applied;
 use jdix_flake::realise::Session;
 use jdix_flake::source::Flake;
@@ -302,8 +301,11 @@ fn a_reused_evaluation_fetches_its_inputs_from_its_own_caches() {
     assert_eq!(*session.substituters.borrow(), granted);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_strict_capture_of_a_saved_evaluation_still_needs_every_input() {
+    use jdix_flake::devenv::{Captured, capture_dir, capture_dir_available};
+
     let fx = Fixture::new();
     let inputs = store_path_input(&fx);
     // No cache has the package, and nothing here may build it.
