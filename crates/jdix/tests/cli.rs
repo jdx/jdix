@@ -3328,7 +3328,11 @@ fn hook_grants_work_for_a_directory_that_a_grant_cannot_name() {
     }
     let out = env_hook();
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("it is not trusted"));
+    // `jdix trust --allow` would approve the hook of the flake at the root.
+    let err = stderr(&out);
+    assert!(err.contains("it is not trusted"), "{err}");
+    assert!(err.contains("cannot name a flake"), "{err}");
+    assert!(!err.contains("--allow"), "{err}");
     store.allow(&dir, grant, "test").unwrap();
     assert_success(&env_hook());
 }

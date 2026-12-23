@@ -374,6 +374,13 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
             return Ok(true);
         }
     }
+    if root != project.root() {
+        // `jdix trust` would take the grant for the flake at the project root.
+        return Err(Error::msg(format!(
+            "not running the shellHook of {}#{attribute}: it is not trusted.\n'jdix trust' cannot name a flake in this directory. Run this in a terminal to be asked about the hook, or rename the directory.",
+            dir.display()
+        )));
+    }
     Err(Error::msg(format!(
         "not running the shellHook of {}#{attribute}: it is not trusted.\nReview it in 'jdix env --json' (variable shellHook), then allow it with:\n  {}",
         dir.display(),
