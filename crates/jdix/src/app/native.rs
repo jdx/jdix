@@ -581,7 +581,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             } else {
                 usage_rs::render_failure_plain(Native::spec(), &refs, &err)
             };
-            eprintln!("{}", rendered.trim_end());
+            eprintln!("{}", jdix_flake::http::redact_text(rendered.trim_end()));
             return Err(Error::Exit(1));
         }
     };
@@ -853,22 +853,30 @@ fn project_caches(
         } else {
             super::trust::caches_granted(&root, &requested)?
         };
-        if allowed {
+        if let Some(allowed) = allowed {
             granted_files.push(project.file.clone());
-            for (list, add) in [
-                (&mut ctx.config.substituters, &project.substituters),
+            for (list, add, allowed) in [
+                (
+                    &mut ctx.config.substituters,
+                    &project.substituters,
+                    allowed.substituters(),
+                ),
                 (
                     &mut ctx.config.trusted_public_keys,
                     &project.trusted_public_keys,
+                    allowed.trusted_public_keys(),
                 ),
             ] {
                 for item in add {
-                    if !list.contains(item) {
+                    if allowed.contains(item) && !list.contains(item) {
                         list.push(item.clone());
                     }
                 }
             }
-        } else if allow_prompt {
+        } else if allow_prompt
+            // Without any that can be granted, the warnings said it all.
+            && let (Some(requested), _) = super::trust::certain(&requested)?
+        {
             let grants = super::trust::grants(&root)?;
             ctx.warn(&format!(
                 "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",

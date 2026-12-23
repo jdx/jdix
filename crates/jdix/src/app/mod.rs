@@ -34,6 +34,7 @@ mod update_check;
 mod watchdog;
 
 // The orchestration lives in jdix-flake; jdix formats its results.
+use jdix_flake::http::redact_text;
 use jdix_flake::{devenv, flakeref, realise, source, store};
 
 use args::{Command, FlakeCommand, Globals, JdixCli, ProfileCommand, StoreCommand};
@@ -229,7 +230,7 @@ pub fn prompter() -> jdix_ui::prompt::Prompter {
 }
 
 pub fn warn(message: &str) {
-    jdix_ui::progress::eprintln(&format!("warning: {message}"));
+    jdix_ui::progress::eprintln(&redact_text(&format!("warning: {message}")));
 }
 
 /// Warnings and progress on stderr, detail with `-v`.
@@ -246,13 +247,13 @@ impl jdix_flake::Reporter for Report {
 
     fn progress(&self, message: &str) {
         if self.verbosity >= 0 {
-            jdix_ui::progress::eprintln(message);
+            jdix_ui::progress::eprintln(&redact_text(message));
         }
     }
 
     fn debug(&self, message: &str) {
         if self.verbosity >= 1 {
-            jdix_ui::progress::eprintln(message);
+            jdix_ui::progress::eprintln(&redact_text(message));
         }
     }
 }
@@ -337,9 +338,10 @@ fn shim_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
     Some(shim)
 }
 
-/// Print `error: ...`, with continuation lines under the message as upstream does.
+/// Print `error: ...`, with continuation lines under the message as upstream
+/// does. Whatever the error quotes, its URLs lose their secrets here.
 pub fn print_error(err: &Error) {
-    eprintln!("{}", error_text(&err.to_string()));
+    eprintln!("{}", error_text(&redact_text(&err.to_string())));
 }
 
 /// `error: <message>`, continuation lines indented under the message and

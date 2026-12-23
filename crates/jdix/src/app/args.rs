@@ -242,7 +242,8 @@ fn max_jobs(value: &str) -> Result<MaxJobs, Error> {
             "'max-jobs = 0': it forbids local builds, and jdix has no remote builders".into(),
         )),
         None => Err(Error::Usage(format!(
-            "invalid value '{value}' for 'max-jobs'"
+            "invalid value '{}' for 'max-jobs'",
+            jdix_flake::http::redact_url(value)
         ))),
     }
 }
@@ -258,9 +259,12 @@ pub fn parse_max_jobs(value: &str) -> Option<Option<MaxJobs>> {
 }
 
 fn cores(value: &str) -> Result<u32, Error> {
-    value
-        .parse()
-        .map_err(|_| Error::Usage(format!("invalid value '{value}' for 'cores'")))
+    value.parse().map_err(|_| {
+        Error::Usage(format!(
+            "invalid value '{}' for 'cores'",
+            jdix_flake::http::redact_url(value)
+        ))
+    })
 }
 
 /// A Nix-compatible command for flakes

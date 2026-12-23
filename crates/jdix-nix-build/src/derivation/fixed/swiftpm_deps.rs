@@ -22,6 +22,7 @@ use super::{
 };
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
+use jdix_core::redact;
 use jdix_store::source::{Entry, PinnedArchive, TarballLimits};
 use serde_json::Map;
 use std::cell::Cell;
@@ -416,7 +417,10 @@ impl Lock {
             if !old {
                 let kind = string(pin, "kind")?;
                 if kind != REMOTE {
-                    return Err(Unsupported(format!("has {url:?} of the kind {kind:?}")));
+                    return Err(Unsupported(format!(
+                        "has {:?} of the kind {kind:?}",
+                        redact::url(&url)
+                    )));
                 }
             }
             let Some(Value::Object(state)) = pin.get("state") else {
@@ -428,12 +432,15 @@ impl Lock {
             }
             let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
             if rev.len() != 40 || !rev.bytes().all(hex) {
-                return Err(Unsupported(format!("has the revision {rev:?} of {url:?}")));
+                return Err(Unsupported(format!(
+                    "has the revision {rev:?} of {:?}",
+                    redact::url(&url)
+                )));
             }
             // Git gets the URL as it is written, so any spelling of it will do.
             let name = checkout_name(&url)
                 .filter(|_| downloadable(&url) && !url.contains(['?', '#']))
-                .ok_or_else(|| Unsupported(format!("has the URL {url:?}")))?
+                .ok_or_else(|| Unsupported(format!("has the URL {:?}", redact::url(&url))))?
                 .to_owned();
             // The second one would be fetched into the directory of the first.
             if pins.contains_key(&name) {
@@ -470,7 +477,12 @@ fn entry(package: &str, url: &str, state: &Object) -> Result<String, LockError> 
         let value = match value {
             Value::Null => "null".to_owned(),
             Value::String(text) => quote(text)?,
-            _ => return Err(Unsupported(format!("has the state {key:?} of {url:?}"))),
+            _ => {
+                return Err(Unsupported(format!(
+                    "has the state {key:?} of {:?}",
+                    redact::url(url)
+                )));
+            }
         };
         fields.push(format!("        {}: {value}", quote(key)?));
     }

@@ -2,6 +2,9 @@
 //! synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use jdix_nix_build::{
     BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
 };
@@ -777,4 +780,37 @@ fn accepts_long_urls_of_archives() {
     let inputs = dirs.inputs(&lock().replace(TWO_URL, &url), None);
     let result = dirs.realize(&deps(repository(false)), &inputs, get);
     assert!(matches!(result, Err(BuildError::Fetch { url: requested, .. }) if requested == url));
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_package() {
+    let drv = deps(repository(false));
+    for url in secrets::urls("php.example.invalid/two.zip") {
+        for lock in [
+            lock().replace(TWO_URL, &url),
+            lock().replace(TWO_URL, &format!("{url}%version%")),
+        ] {
+            let dirs = Dirs::new();
+            let inputs = dirs.inputs(&lock, None);
+            let error = dirs
+                .realize(&drv, &inputs, |requested| match requested {
+                    ONE_URL => get(requested),
+                    requested => secrets::refuse(requested),
+                })
+                .unwrap_err();
+            // The host of a malformed URL is not certain.
+            let text = error.to_string();
+            let hosts = ["example.invalid", "https://user:***/***", "https://***\""];
+            assert!(hosts.iter().any(|host| text.contains(host)), "{error}");
+            secrets::check(&error, &url);
+            // Composer may ask for a URL with a query. Its archive is bad then.
+            let error = dirs
+                .realize(&drv, &inputs, |requested| match requested {
+                    ONE_URL => get(requested),
+                    _ => Ok(Cursor::new(b"tampered".to_vec())),
+                })
+                .unwrap_err();
+            secrets::check(&error, &url);
+        }
+    }
 }

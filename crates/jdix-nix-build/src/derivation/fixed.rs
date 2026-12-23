@@ -8,6 +8,7 @@ use crate::output::{DigestWriter, nar_digest};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use base64::prelude::*;
+use jdix_core::redact;
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
@@ -525,7 +526,7 @@ impl Recipe {
                     let (site, file) = rest
                         .split_once('/')
                         .filter(|(site, file)| !site.is_empty() && !file.is_empty())
-                        .ok_or_else(|| Invalid(format!("{drv}: bad URL {url}")))?;
+                        .ok_or_else(|| Invalid(format!("{drv}: bad URL {}", redact::url(url))))?;
                     // Like fetchurl, skip an unknown site. No mirror helps if
                     // the file is not fit for a URL.
                     let bases = mirrors
@@ -1103,7 +1104,7 @@ impl Fixed {
                     let object = self.download(body, &recipe.kind, directory)?;
                     return Ok((object, FixedSource::Download));
                 }
-                Err(source) => failure = Some(BuildError::Fetch { url, source }),
+                Err(source) => failure = Some(BuildError::fetch(&url, source)),
             }
         }
         Err(failure.unwrap_or_else(|| self.failed("no HTTPS URL to download")))
@@ -1462,10 +1463,7 @@ impl Fixed {
                     return self.download(body, &Kind::File { executable: false }, directory);
                 }
                 Err(source) => {
-                    predicted_err = Some(BuildError::Fetch {
-                        url: url.clone(),
-                        source,
-                    });
+                    predicted_err = Some(BuildError::fetch(url, source));
                 }
             }
         }
@@ -1473,10 +1471,9 @@ impl Fixed {
             return Err(predicted_err.unwrap_or_else(|| self.failed("no HTTPS URL to download")));
         };
         let url = pypi::resolve_url(&self.drv, lookup, upstream)?;
-        let body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let body = upstream
+            .get(&url)
+            .map_err(|source| BuildError::fetch(&url, source))?;
         self.download(body, &Kind::File { executable: false }, directory)
     }
 }

@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchMixDeps` realized natively from synthetic projects.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
     BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
@@ -457,5 +460,33 @@ fn refuses_large_files_of_mix_before_any_download() {
             matches!(&error, BuildError::Unsupported(error) if error.contains(&reason)),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_dependency() {
+    let drv = deps(output(&["one", "two"]));
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    for url in secrets::urls("git.example.invalid/one") {
+        let exs = MIX_EXS.replace("\"~> 1.0\"}", &format!("git: \"{url}\"}}"));
+        let same = format!(r#"%{{"one": {{:git, "{url}", "{rev}", []}}}}"#);
+        let other = same.replace("/one", "/other");
+        let option = same.replace("[]", &format!("[x: \"{url}\"]"));
+        for (exs, lock) in [
+            (exs.as_str(), &same),
+            (&exs, &other),
+            (&exs, &option),
+            (MIX_EXS, &same),
+        ] {
+            let error = Dirs::new()
+                .realize(
+                    &drv,
+                    &[("mix.exs", exs), ("mix.lock", lock)],
+                    secrets::refuse,
+                )
+                .err()
+                .unwrap();
+            secrets::check(&error, &url);
+        }
     }
 }

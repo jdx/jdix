@@ -871,10 +871,7 @@ fn download<R: Read>(
         final_url: None,
     })
     .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
-    .map_err(|source| BuildError::Fetch {
-        url: url.to_owned(),
-        source,
-    })?;
+    .map_err(|source| BuildError::fetch(url, source))?;
     if archive.len() > max_transfer {
         return Err(Failure::limit(BuildError::Invalid(format!(
             "source node {:?}: download exceeds the remaining budget",

@@ -29,6 +29,7 @@ use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use index_db::{IndexDb, IndexedFile, Js};
+use jdix_core::redact;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha512};
@@ -405,7 +406,10 @@ fn parse(
     }
     let registry = attrs.get("NIX_NPM_REGISTRY")?;
     if !registry.is_empty() && !is_registry(&registry) {
-        return Err(format!("fetchPnpmDeps with the registry {registry}"));
+        return Err(format!(
+            "fetchPnpmDeps with the registry {}",
+            redact::url(&registry)
+        ));
     }
     let tools = attrs.get("nativeBuildInputs")?;
     // Any setting of pnpm can also be a variable.
@@ -917,12 +921,12 @@ fn packages<E: From<LockError>>(
         }
         let snapshot = snapshots
             .and_then(|snapshots| snapshots.get(&key))
-            .ok_or_else(|| BadLock(format!("no snapshot {key:?}")))?;
+            .ok_or_else(|| BadLock(format!("no snapshot {:?}", redact::named(&key))))?;
         for kind in ["dependencies", "optionalDependencies"] {
             for (name, version) in section(snapshot, kind)?.into_iter().flatten() {
-                let version = version
-                    .text()
-                    .ok_or_else(|| BadLock(format!("{key}: {name} has no version")))?;
+                let version = version.text().ok_or_else(|| {
+                    BadLock(format!("{}: {name} has no version", redact::named(&key)))
+                })?;
                 // The copy of a project links to those it depends on, and a
                 // package to the projects that are its peers.
                 if let Some(link) = version.strip_prefix("link:")
@@ -938,7 +942,7 @@ fn packages<E: From<LockError>>(
         if !found.contains_key(id) {
             let package = packages
                 .and_then(|packages| packages.get(id))
-                .ok_or_else(|| BadLock(format!("no package {id:?}")))?;
+                .ok_or_else(|| BadLock(format!("no package {:?}", redact::named(id))))?;
             if !is_directory(id, package) {
                 found.insert(id.to_owned(), pinned_package(id, package)?);
             }
@@ -951,7 +955,11 @@ fn packages<E: From<LockError>>(
         if let Some(other) = unique.get(&package.id)
             && *other != package
         {
-            return Err(BadLock(format!("{} has two integrities", package.id)).into());
+            return Err(BadLock(format!(
+                "{} has two integrities",
+                redact::named(&package.id)
+            ))
+            .into());
         }
         unique.insert(package.id.clone(), package);
     }
@@ -1007,7 +1015,10 @@ fn package_id<'k>(
         if matches!(key.as_bytes().get(shared), None | Some(b'('))
             && found.replace(&key[..shared]).is_some()
         {
-            return Err(BadLock(format!("two packages for {key:?}")));
+            return Err(BadLock(format!(
+                "two packages for {:?}",
+                redact::named(key)
+            )));
         }
         end = Bound::Excluded(&key[..shared]);
     }
@@ -1015,7 +1026,7 @@ fn package_id<'k>(
         Some(id) => Ok(id),
         None => {
             let id = key.split('(').next().unwrap_or_default();
-            Err(BadLock(format!("no package {id:?}")))
+            Err(BadLock(format!("no package {:?}", redact::named(id))))
         }
     }
 }
@@ -1077,28 +1088,37 @@ fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
         })
-        .ok_or_else(|| UnsupportedLock(format!("has a dependency {id} from no registry")))?;
-    let resolution =
-        section(package, "resolution")?.ok_or_else(|| BadLock(format!("{id}: no resolution")))?;
+        .ok_or_else(|| {
+            UnsupportedLock(format!(
+                "has a dependency {} from no registry",
+                redact::named(id)
+            ))
+        })?;
+    let resolution = section(package, "resolution")?
+        .ok_or_else(|| BadLock(format!("{}: no resolution", redact::named(id))))?;
     if let Some(key) = resolution
         .keys()
         .find(|key| !matches!(key.as_str(), "integrity" | "tarball"))
     {
         return Err(UnsupportedLock(format!(
-            "has a resolution of {id} with {key}"
+            "has a resolution of {} with {key}",
+            redact::named(id)
         )));
     }
     let text = resolution
         .get("integrity")
         .and_then(Yaml::text)
-        .ok_or_else(|| BadLock(format!("{id}: no integrity")))?;
-    let integrity = Integrity::parse(text).map_err(|reason| BadLock(format!("{id}: {reason}")))?;
+        .ok_or_else(|| BadLock(format!("{}: no integrity", redact::named(id))))?;
+    let integrity = Integrity::parse(text)
+        .map_err(|reason| BadLock(format!("{}: {reason}", redact::named(id))))?;
     let url = match resolution.get("tarball") {
         Some(tarball) => tarball
             .text()
-            .ok_or_else(|| BadLock(format!("{id}: tarball is not a string")))?
+            .ok_or_else(|| BadLock(format!("{}: tarball is not a string", redact::named(id))))?
             .to_owned(),
-        None if from_url.is_some() => return Err(BadLock(format!("{id}: no tarball"))),
+        None if from_url.is_some() => {
+            return Err(BadLock(format!("{}: no tarball", redact::named(id))));
+        }
         None => {
             let file = name.rsplit('/').next().unwrap_or_default();
             let version = version.split('+').next().unwrap_or_default();
@@ -1107,16 +1127,24 @@ fn pinned_package(id: &str, package: &Yaml) -> Result<Package, LockError> {
     };
     if !normal_url(&url) {
         return Err(UnsupportedLock(format!(
-            "has an unsupported URL for {id}: {url:?}"
+            "has an unsupported URL for {}: {:?}",
+            redact::named(id),
+            redact::url(&url)
         )));
     }
     if is_git_host(&url) {
         return Err(UnsupportedLock(format!(
-            "has the tarball of a Git host for {id}: {url}"
+            "has the tarball of a Git host for {}: {}",
+            redact::named(id),
+            redact::url(&url)
         )));
     }
     if from_url.is_some_and(|from| from != url) {
-        return Err(UnsupportedLock(format!("has another URL for {id}: {url}")));
+        return Err(UnsupportedLock(format!(
+            "has another URL for {}: {}",
+            redact::named(id),
+            redact::url(&url)
+        )));
     }
     Ok(Package {
         id: from_url.unwrap_or(id).to_owned(),
@@ -1312,22 +1340,25 @@ pub(super) fn realize(
     let mut unpacked = 0;
     for package in &packages {
         let url = &package.url;
-        let mut body = upstream.get(url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(url)
+            .map_err(|source| BuildError::fetch(url, source))?;
         let path = scratch.join("tarball");
         let mut tarball = fs::File::create(&path)?;
         let limit = MAX_TARBALL.min(MAX_DOWNLOADS - downloaded);
         let size = io::copy(&mut body.by_ref().take(limit + 1), &mut tarball)?;
         drop(tarball);
         if size > limit {
-            return Err(failed(format!("{url} exceeds the download size limit")));
+            return Err(failed(format!(
+                "{} exceeds the download size limit",
+                redact::url(url)
+            )));
         }
         downloaded += size;
         if !package.integrity.matches(&mut fs::File::open(&path)?)? {
             return Err(failed(format!(
-                "{url} integrity mismatch, expected {}",
+                "{} integrity mismatch, expected {}",
+                redact::url(url),
                 package.integrity.sri()
             )));
         }
@@ -1335,7 +1366,7 @@ pub(super) fn realize(
             .add(package, &path, MAX_UNPACKED - unpacked)
             .map_err(|err| match err.kind() {
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                    failed(format!("{url}: {err}"))
+                    failed(format!("{}: {err}", redact::url(url)))
                 }
                 _ => err.into(),
             })?;

@@ -20,6 +20,7 @@ use super::{
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::redact;
 use jdix_store::source::TarballLimits;
 use serde_json::{Map, Value};
 use sha2::Sha256;
@@ -379,10 +380,9 @@ fn fetch_crates(
         seen.insert(key, pkg.checksum.clone());
 
         let url = format!("{CRATES_IO_DL}/{}/{}/download", pkg.name, pkg.version);
-        let mut body = upstream.get(&url).map_err(|source| BuildError::Fetch {
-            url: url.clone(),
-            source,
-        })?;
+        let mut body = upstream
+            .get(&url)
+            .map_err(|source| BuildError::fetch(&url, source))?;
 
         let tarball_path = tarballs_dir.join(format!("{}-{}.tar.gz", pkg.name, pkg.version));
         let mut file = fs::File::create_new(&tarball_path)?;
@@ -879,7 +879,8 @@ fn parse_cargo_lock(text: &str, drv: &str) -> Result<Lock, BuildError> {
         } else if source.starts_with("git+") {
             let (url, rev) = git_source(&source).ok_or_else(|| {
                 Unsupported(format!(
-                    "fixed-output derivation {drv}: cargo-vendor-staging unsupported git source {source}"
+                    "fixed-output derivation {drv}: cargo-vendor-staging unsupported git source {}",
+                    redact::named(&source)
                 ))
             })?;
             lock.git.insert(rev.to_owned(), url.to_owned());
@@ -888,7 +889,8 @@ fn parse_cargo_lock(text: &str, drv: &str) -> Result<Lock, BuildError> {
             }
         } else {
             return Err(Unsupported(format!(
-                "fixed-output derivation {drv}: cargo-vendor-staging unsupported crate source {source}"
+                "fixed-output derivation {drv}: cargo-vendor-staging unsupported crate source {}",
+                redact::named(&source)
             )));
         }
     }

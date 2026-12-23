@@ -1,6 +1,9 @@
 //! nixpkgs' `fetchPnpmDeps` realized natively from synthetic lockfiles.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
@@ -2016,4 +2019,38 @@ fn nested_env_replaces_a_structured_attribute() {
         error.to_string().contains("with NODE_ENV production"),
         "{error}"
     );
+}
+
+#[test]
+fn no_error_shows_the_secret_in_the_url_of_a_package() {
+    let files = expected(3, 10, ALL);
+    let good = deps(&files, 3, PNPM_10, "");
+    for url in secrets::urls("npm.example.invalid/tool.tgz") {
+        for lock in [
+            lock().replace(TOOL_URL, &format!("'{url}'")),
+            lock().replace("tool@3.0.0", &format!("tool@{url}")),
+            lock()
+                .replace(TOOL_URL, &format!("'{url}'"))
+                .replace("tool@3.0.0", &format!("tool@{url}")),
+        ] {
+            let dirs = Dirs::new();
+            let inputs = dirs.source(&[("pnpm-lock.yaml", lock.as_str())]);
+            let error = dirs.realize(&good, &inputs, secrets::refuse).unwrap_err();
+            secrets::check(&error, &url);
+        }
+        let mut drv = good.clone();
+        drv["env"]["NIX_NPM_REGISTRY"] = json!(url);
+        let dirs = Dirs::new();
+        let error = dirs
+            .realize(&drv, &dirs.workspace(), secrets::refuse)
+            .unwrap_err();
+        // The host of a malformed URL is not certain.
+        let text = error.to_string();
+        let malformed = ["https://user:***/***", "https://***"];
+        assert!(
+            text.contains("npm.example.invalid") || malformed.iter().any(|end| text.ends_with(end)),
+            "{error}"
+        );
+        secrets::check(&error, &url);
+    }
 }

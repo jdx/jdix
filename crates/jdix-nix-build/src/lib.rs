@@ -137,6 +137,7 @@ pub use sources::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
+use jdix_core::redact::{self, Redacted};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -218,26 +219,28 @@ impl BuildError {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+/// An error of this crate. Its texts can quote URLs from a flake, a lockfile or
+/// a server, so both `Display` and `Debug` leave out what may be a secret in one.
+#[derive(thiserror::Error)]
 pub enum BuildError {
     #[cfg(target_os = "macos")]
     #[error(transparent)]
     DevShellCleanup(Box<DevShellCleanup>),
-    #[error("invalid or unsupported derivation JSON: {0}")]
+    #[error("invalid or unsupported derivation JSON: {}", Redacted(.0))]
     Json(#[from] serde_json::Error),
-    #[error("invalid or unsupported derivation JSON in {drv}: {source}")]
+    #[error("invalid or unsupported derivation JSON in {drv}: {}", Redacted(.source))]
     DerivationJson {
         drv: String,
         #[source]
         source: serde_json::Error,
     },
-    #[error("unsupported derivation: {0}")]
+    #[error("unsupported derivation: {}", Redacted(.0))]
     Unsupported(String),
     /// Evaluation failed. The evaluator's error is kept as it is, so a
     /// caller can match [jdix_nix_eval::Error::MissingAttribute].
     #[error(transparent)]
     Eval(jdix_nix_eval::Error),
-    #[error("invalid build input: {0}")]
+    #[error("invalid build input: {}", Redacted(.0))]
     Invalid(String),
     #[error("private build directory already exists: {0}")]
     Occupied(PathBuf),
@@ -261,18 +264,90 @@ pub enum BuildError {
     },
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
-    #[error("private build I/O: {0}")]
+    #[error("private build I/O: {}", Redacted(.0))]
     Io(#[from] std::io::Error),
-    #[error("fixed-output derivation {drv}: {reason}")]
+    #[error("fixed-output derivation {drv}: {}", Redacted(.reason))]
     Fixed { drv: String, reason: String },
-    #[error("binary cache: {0}")]
+    #[error("binary cache: {}", Redacted(.0))]
     Cache(#[from] jdix_store::Error),
-    #[error("fetching {url}: {source}")]
+    #[error("fetching {}: {}", redact::url(.url), Redacted(.source))]
     Fetch {
         url: String,
         #[source]
         source: std::io::Error,
     },
+}
+
+impl BuildError {
+    /// A failed request for `url`, without what may be a secret in it.
+    pub(crate) fn fetch(url: &str, source: std::io::Error) -> Self {
+        Self::Fetch {
+            url: redact::url(url),
+            source: redact::error(source),
+        }
+    }
+}
+
+impl std::fmt::Debug for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tuple = |f: &mut std::fmt::Formatter<'_>, name: &str, field: &dyn std::fmt::Debug| {
+            f.debug_tuple(name).field(&Redacted(field)).finish()
+        };
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::DevShellCleanup(cleanup) => tuple(f, "DevShellCleanup", cleanup),
+            Self::Json(error) => tuple(f, "Json", error),
+            Self::DerivationJson { drv, source } => f
+                .debug_struct("DerivationJson")
+                .field("drv", drv)
+                .field("source", &Redacted(source))
+                .finish(),
+            Self::Unsupported(reason) => tuple(f, "Unsupported", reason),
+            Self::Eval(error) => tuple(f, "Eval", error),
+            Self::Invalid(reason) => tuple(f, "Invalid", reason),
+            Self::Occupied(path) => tuple(f, "Occupied", path),
+            Self::Failed(status) => tuple(f, "Failed", status),
+            Self::Output(path) => tuple(f, "Output", path),
+            Self::Reference { output, reference } => f
+                .debug_struct("Reference")
+                .field("output", output)
+                .field("reference", reference)
+                .finish(),
+            Self::OutputCycle { output, from } => f
+                .debug_struct("OutputCycle")
+                .field("output", output)
+                .field("from", from)
+                .finish(),
+            Self::Disallowed { output, paths } => f
+                .debug_struct("Disallowed")
+                .field("output", output)
+                .field("paths", paths)
+                .finish(),
+            Self::TooLarge {
+                output,
+                size,
+                limit,
+            } => f
+                .debug_struct("TooLarge")
+                .field("output", output)
+                .field("size", size)
+                .field("limit", limit)
+                .finish(),
+            Self::Sandbox(error) => tuple(f, "Sandbox", error),
+            Self::Io(error) => tuple(f, "Io", error),
+            Self::Fixed { drv, reason } => f
+                .debug_struct("Fixed")
+                .field("drv", drv)
+                .field("reason", &Redacted(reason))
+                .finish(),
+            Self::Cache(error) => tuple(f, "Cache", error),
+            Self::Fetch { url, source } => f
+                .debug_struct("Fetch")
+                .field("url", &redact::url(url))
+                .field("source", &Redacted(source))
+                .finish(),
+        }
+    }
 }
 
 /// Identifies the input edge in the official derivation. Use the base names
@@ -398,6 +473,60 @@ impl BuildPlan {
             recipe_id: self.id.clone(),
             tree_sha256,
         })
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::{BuildError, SandboxError};
+    use std::io;
+
+    #[test]
+    fn no_error_shows_the_secret_in_a_url() {
+        let url = "https://user:SECRET@h.example/x?token=SECRET";
+        let text = || format!("the replacement {url} is not in src");
+        let io = || io::Error::other(text());
+        let json = || serde_json::from_str::<bool>(&format!("{url:?}")).unwrap_err();
+        for error in [
+            BuildError::Json(json()),
+            BuildError::DerivationJson {
+                drv: "x.drv".into(),
+                source: json(),
+            },
+            BuildError::Unsupported(text()),
+            BuildError::Invalid(text()),
+            BuildError::Sandbox(SandboxError::Launch(io::ErrorKind::Other.into())),
+            BuildError::Io(io()),
+            BuildError::Fixed {
+                drv: "x.drv".into(),
+                reason: text(),
+            },
+            BuildError::Cache(jdix_store::Error::Fetch {
+                key: "x.narinfo".into(),
+                source: io(),
+            }),
+            BuildError::Fetch {
+                url: url.into(),
+                source: io(),
+            },
+            BuildError::fetch(url, io()),
+        ] {
+            let shown = format!("{error} {error:?} {error:#?}");
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(
+                shown.contains("https://***@h.example/x") || shown.contains("Sandbox"),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_without_a_secret_keep_their_form() {
+        let error = BuildError::Unsupported("a \"b\"".into());
+        assert_eq!(format!("{error:?}"), r#"Unsupported("a \"b\"")"#);
+        let source = io::Error::new(io::ErrorKind::TimedOut, "late");
+        let error = BuildError::fetch("https://h.example/x", source);
+        assert_eq!(error.to_string(), "fetching https://h.example/x: late");
     }
 }
 

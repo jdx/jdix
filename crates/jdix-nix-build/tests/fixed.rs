@@ -5,6 +5,9 @@
 //! rewrite their URLs and hashes and serve made-up bytes.
 #![cfg(target_os = "linux")]
 
+#[path = "support/secrets.rs"]
+mod secrets;
+
 use base64::prelude::*;
 use jdix_nix_build::{
     BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Input,
@@ -3450,5 +3453,35 @@ fn legacy_sha1_and_md5_substitute_from_cache_but_refuse_local_download() {
             .unwrap_err();
         assert!(matches!(error, BuildError::Unsupported(_)), "{error}");
         assert!(upstream.requests().is_empty());
+    }
+}
+
+#[test]
+fn no_error_shows_the_secret_in_a_url_of_fetchurl() {
+    let mut urls = secrets::urls("files.example.invalid/a");
+    urls.extend([
+        "mirror://user:SECRET@x".into(),
+        "mirror://x?token=SECRET".into(),
+    ]);
+    for url in urls {
+        let s = scratch();
+        let (doc, _) = hello(&[&url], FixedHash::Flat(sha256(b"x")));
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .and_then(|graph| {
+                graph.execute_trusted_with_fetcher(
+                    &mut BuildCache::default(),
+                    &mut Fetcher::new(secrets::refuse),
+                )
+            })
+            .err()
+            .unwrap();
+        secrets::check(&error, &url);
+        if let BuildError::Fetch { url, source } = &error {
+            assert!(url.starts_with("https://files.example.invalid/a?"), "{url}");
+            assert!(
+                source.to_string().ends_with(": HTTP status 403"),
+                "{source}"
+            );
+        }
     }
 }

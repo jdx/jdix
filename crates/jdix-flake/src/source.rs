@@ -296,11 +296,15 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
         }
         FlakeRef::Remote(url) => {
             return Err(Error::Unsupported(format!(
-                "remote flakes as the installable yet: '{url}'; clone it and use a local path"
+                "remote flakes as the installable yet: '{}'; clone it and use a local path",
+                super::flakeref::shown(url)
             )));
         }
         FlakeRef::Other(text) => {
-            return Err(Error::Unsupported(format!("the flake reference '{text}'")));
+            return Err(Error::Unsupported(format!(
+                "the flake reference '{}'",
+                super::flakeref::shown(text)
+            )));
         }
     };
     let start = std::path::absolute(path)?;

@@ -326,7 +326,7 @@ fn download<R: Read>(
     let mut bytes = Vec::new();
     fetch(&url)
         .and_then(|body| body.take(limit as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|source| BuildError::Fetch { url, source })?;
+        .map_err(|source| BuildError::fetch(&url, source))?;
     charge(limit, bytes.len())?;
     Ok(bytes)
 }

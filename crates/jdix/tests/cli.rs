@@ -3294,3 +3294,152 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
     assert_success(&out);
     assert!(!stdout(&out).contains("BASH_FUNC_greet"));
 }
+
+#[test]
+fn no_output_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("secret");
+    fs::create_dir(&dir).unwrap();
+    for url in [
+        "https://user:SECRET@h.example/a.tar.gz",
+        "https://h.example/a.tar.gz?token=SECRET",
+        "tarball+https://user:pa/SECRET@h.example/a?token=SECRET",
+        "git+https://user:SECRET@h.example/a?token=SECRET",
+        "github:o/r?host=user:SECRET@h.example",
+        "https://user:12 SECRET@h.example/a.tar.gz",
+        "https://user:12'SECRET@h.example/a.tar.gz",
+        "git+https://user:12 SECRET@h.example/a",
+        "git+https://user:12'SECRET@h.example/a?ref=x",
+    ] {
+        fs::write(
+            dir.join("flake.nix"),
+            format!("{{ inputs.dep.url = \"{url}\"; outputs = _: {{ }}; }}\n"),
+        )
+        .unwrap();
+        for args in [
+            vec!["--offline", "-v", "lock"],
+            vec!["--offline", "-v", "prefetch", url],
+            vec!["--offline", "-v", "metadata", url],
+            vec!["--offline", "-v", "build", url],
+        ] {
+            let out = fx.jdix().current_dir(&dir).args(&args).output().unwrap();
+            assert!(!out.status.success(), "{args:?}");
+            let text = stdout(&out) + &stderr(&out);
+            assert!(
+                !text.is_empty() && !text.contains("SECRET"),
+                "{args:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_settings_error_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("secret-settings");
+    fs::create_dir(&dir).unwrap();
+    let url = "https://user:SECRET@h.example/x";
+    let run = |args: &[&str], conf: &str, toml: &str| {
+        fs::write(dir.join("jdix.toml"), toml).unwrap();
+        let mut command = fx.jdix();
+        command.current_dir(&dir).args(args);
+        let out = command.env("NIX_CONFIG", conf).output().unwrap();
+        assert!(!out.status.success(), "{args:?} {conf} {toml}");
+        let text = stdout(&out) + &stderr(&out);
+        assert!(!text.contains("SECRET"), "{text}");
+        text
+    };
+    let config = ["--offline", "config", "list"];
+    let text = run(&config, &format!("bad line {url}"), "");
+    assert!(text.contains("NIX_CONFIG:1: syntax error"), "{text}");
+    let text = run(&config, &format!("\ncores = {url}"), "");
+    assert!(text.contains("NIX_CONFIG:2: the setting 'cores'"), "{text}");
+    let text = run(&config, "", &format!("substituters = {url}\n"));
+    assert!(
+        text.contains("jdix.toml") && text.contains("line 1"),
+        "{text}"
+    );
+    run(&config, "", &format!("cores = \"{url}\"\n"));
+    run(&["--cores", url, "config", "list"], "", "");
+    run(
+        &["nix", "--option", "cores", url, "flake", "metadata"],
+        "",
+        "",
+    );
+    run(&["eval", "--expr", &format!("throw \"no {url}\"")], "", "");
+}
+
+/// Only the cache whose host is not certain is ignored, and the grant for the
+/// others does not cover it.
+#[test]
+fn a_cache_without_a_certain_host_does_not_disable_the_others() {
+    for in_flake in [true, false] {
+        let fx = Fixture::new();
+        let file = if in_flake {
+            other_cache_in_nix_config(&fx);
+            "flake.nix"
+        } else {
+            other_cache_in_jdix_toml(&fx, &fx.flake);
+            "jdix.toml"
+        };
+        let file = fx.flake.join(file);
+        let text = fs::read_to_string(&file).unwrap();
+        let comma = if in_flake { "" } else { "," };
+        let more = format!("\"https://\u{202e}a.example\"{comma} \"daemon\"{comma} \"file://");
+        fs::write(&file, text.replacen("\"file://", &more, 1)).unwrap();
+
+        let run = |args: &[&str]| fx.jdix().args(args).output().unwrap();
+        let shown = run(&["trust", "--show", "nix-config"]);
+        assert_success(&shown);
+        let text = stdout(&shown);
+        assert!(
+            text.contains("other-cache") && !text.contains("daemon"),
+            "{text}"
+        );
+        let grant = text
+            .lines()
+            .find_map(|line| line.strip_prefix("current: "))
+            .unwrap();
+        assert_success(&run(&["trust"]));
+        assert_success(&run(&["trust", "--allow", grant]));
+
+        let out = run(&["-v", "--offline", "build", ".#hello"]);
+        assert_success(&out);
+        for err in [stderr(&shown), stderr(&out)] {
+            assert!(err.contains("ignoring a cache"), "{err}");
+            assert!(err.contains("'daemon'"), "{err}");
+            assert!(err.contains("\\u{202e}a.example"), "{err}");
+            assert!(!err.contains('\u{202e}'), "{err}");
+        }
+    }
+}
+
+/// A flake whose only cache is left out keeps the user's caches and their keys.
+#[test]
+fn a_left_out_cache_does_not_replace_the_keys_of_the_others() {
+    let fx = Fixture::cached();
+    let flake = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap();
+    let key = support::base64(
+        ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let config = format!(
+        "{{ nixConfig = {{ substituters = [ \"daemon\" ]; trusted-public-keys = [ \"other-1:{key}\" ]; }};"
+    );
+    fs::write(&flake, text.replacen('{', &config, 1)).unwrap();
+    let run = |args: &[&str]| fx.jdix().args(args).output().unwrap();
+    let shown = run(&["trust", "--show", "nix-config"]);
+    assert_success(&shown);
+    let shown = stdout(&shown);
+    let grant = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("current: "))
+        .unwrap();
+    assert_success(&run(&["trust"]));
+    assert_success(&run(&["trust", "--allow", grant]));
+    let out = run(&["--offline", "build", ".#hello"]);
+    assert_success(&out);
+    assert!(stderr(&out).contains("ignoring a cache"));
+}
