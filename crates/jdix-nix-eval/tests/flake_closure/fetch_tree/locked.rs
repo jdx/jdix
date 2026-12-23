@@ -979,7 +979,9 @@ fn no_error_shows_the_secret_in_a_url() {
                 let error = evaluate(fetcher, &format!("builtins.{call}")).unwrap_err();
                 let text = format!("{error} {error:?}");
                 assert!(!text.contains("SECRET"), "{call}: {text}");
-                shown += usize::from(text.contains("h.example/a.tgz"));
+                shown += usize::from(
+                    text.contains("h.example/a.tgz") || text.contains("https://user:***/***"),
+                );
             }
         }
     }

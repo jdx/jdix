@@ -566,7 +566,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             } else {
                 usage_rs::render_failure_plain(Native::spec(), &refs, &err)
             };
-            eprintln!("{}", rendered.trim_end());
+            eprintln!("{}", jdix_flake::http::redact_text(rendered.trim_end()));
             return Err(Error::Exit(1));
         }
     };

@@ -4,9 +4,14 @@
 //!
 //! The user info is left out, and so are the values of the query and the
 //! fragment, except for a few that name a revision or a directory and never a
-//! secret. The scheme, host and path stay. A URL that does not clearly have a
-//! host loses everything that may come before one.
+//! secret. A path is cut where another URL begins in it.
+//!
+//! What is the host, the port and the user info is what [http::Uri] says, the
+//! parser that requests are made with. So the host shown is the one that is
+//! asked. A text that it refuses is never requested: more of it is hidden, and
+//! nothing that only looks like its host is shown.
 
+use http::uri::{Authority, Uri};
 use std::borrow::Cow;
 use std::fmt;
 use std::io;
@@ -36,26 +41,33 @@ const HARMLESS: [&str; 16] = [
 /// `url` for a message. The text need not be a valid URL.
 pub fn url(url: &str) -> String {
     let start = url.len() - url.trim_start().len();
-    let start = scheme_end(&url[start..]).map_or(start, |end| start + end);
-    let rest = &url[start..];
-    // Without a scheme there may be user info all the same, as in the proxy
-    // `user:password@host:port`.
-    let scheme = url[..start].ends_with("://");
-    let (hidden, rest) = split_user_info(rest, scheme);
-    let mut out = url[..start].to_owned();
-    if hidden {
-        out.push_str(HIDDEN);
-    }
-    let end = rest.find(['?', '#']).unwrap_or(rest.len());
-    let path = &rest[..end];
-    match nested(path) {
-        Some(at) => {
-            out.push_str(&path[..at]);
+    let Some(end) = scheme_end(&url[start..]) else {
+        return without_scheme(url);
+    };
+    let (scheme, rest) = url.split_at(start + end);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let mut out = scheme.to_owned();
+    let parsed = url[start..scheme.len() + end].parse::<Uri>().ok();
+    if let Some(parsed) = parsed.as_ref().and_then(Uri::authority) {
+        if !push_authority(&mut out, parsed) && has_at(tail) {
+            // The user info may end only there, after an unescaped `/`, `?` or
+            // `#` in a password.
+            out.push_str(&tail[..1]);
             out.push_str(HIDDEN);
+            return out;
         }
-        None => out.push_str(path),
+    } else if authority.is_empty() && is_file(&scheme[start..scheme.len() - 3]) {
+        // Only a path follows.
+    } else if has_at(rest) {
+        out.push_str(HIDDEN);
+        return out;
+    } else if authority.contains(|c: char| odd(c) || c == ':') {
+        out.push_str(HIDDEN);
+    } else {
+        out.push_str(authority);
     }
-    push_parameters(&mut out, &rest[end..]);
+    push_tail(&mut out, tail);
     out
 }
 
@@ -76,9 +88,10 @@ pub fn text(text: &str) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
+    let mut next_at = NextAt { text, found: 0 };
     while let Some(found) = text[done..].find("://") {
         let start = scheme_start(&text[done..], found) + done;
-        let end = url_end(text, start, done + found + 3);
+        let end = url_end(text, start, done + found + 3, &mut next_at);
         out.push_str(&text[done..start]);
         if text[start..].starts_with(':') {
             // Something else than a scheme is before it. The rest is the same.
@@ -122,6 +135,88 @@ impl<T: fmt::Debug> fmt::Debug for Redacted<T> {
     }
 }
 
+/// Append `authority` without its user info. Returns false if what follows the
+/// host is no port, so that it may be a part of a password.
+fn push_authority(out: &mut String, authority: &Authority) -> bool {
+    let text = authority.as_str();
+    let place = &text[text.rfind('@').map_or(0, |at| at + 1)..];
+    if place.len() < text.len() {
+        out.push_str(HIDDEN);
+        out.push('@');
+    }
+    out.push_str(authority.host());
+    if let Some(port) = authority.port_u16() {
+        out.push_str(&format!(":{port}"));
+        return true;
+    }
+    match &place[authority.host().len()..] {
+        "" => return true,
+        ":" => out.push(':'),
+        _ => {
+            out.push(':');
+            out.push_str(HIDDEN);
+        }
+    }
+    false
+}
+
+/// [url] for a text that does not begin with `scheme://`.
+fn without_scheme(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    if let Some((scheme, after)) = text.split_once(':')
+        && (is_file(scheme) || FORGES.contains(&scheme))
+    {
+        // The `@` in `path:/home/a@b` or `github:o/r/pkg@1.2` ends no user info.
+        let path = !FORGES.contains(&scheme) && !after.starts_with("//");
+        if !path && last_at(after).is_some_and(|at| after[..at].contains(':')) {
+            return format!("{scheme}:{HIDDEN}");
+        }
+    } else if text.starts_with(['/', '.'])
+        && !text.starts_with("//")
+        && !last_at(text).is_some_and(|at| text[..at].contains(':'))
+    {
+        // A local path.
+    } else if let Some(at) = last_at(text) {
+        // As in the proxy `user:password@host:port`. With anything else than
+        // one `@`, nothing tells the host from a password.
+        if text.find('@') != Some(at) || text[..at].contains(['/', '?', '#', '\\', '%']) {
+            return HIDDEN.to_owned();
+        }
+        out.push_str(HIDDEN);
+        out.push('@');
+        rest = &text[at + 1..];
+    }
+    push_tail(&mut out, rest);
+    out
+}
+
+/// Append a path with what follows it.
+fn push_tail(out: &mut String, tail: &str) {
+    let end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..end];
+    match nested(path) {
+        Some(at) => {
+            out.push_str(&path[..at]);
+            out.push_str(HIDDEN);
+        }
+        None => out.push_str(path),
+    }
+    push_parameters(out, &tail[end..]);
+}
+
+/// Flake references of the form `forge:owner/repo`, or with only a name.
+const FORGES: [&str; 4] = ["github", "gitlab", "sourcehut", "flake"];
+
+/// Whether `scheme` is one for local paths, which has no user info.
+fn is_file(scheme: &str) -> bool {
+    scheme == "path" || scheme == "file" || scheme.ends_with("+file")
+}
+
+fn has_at(text: &str) -> bool {
+    text.contains('@') || text.contains("%40")
+}
+
 fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-.".contains(&b)
 }
@@ -146,8 +241,43 @@ fn scheme_start(text: &str, end: usize) -> usize {
     start
 }
 
-/// Where the URL ends whose scheme begins at `start` and ends at `host`.
-fn url_end(text: &str, start: usize, host: usize) -> usize {
+/// The next `@` from a place that only moves on, so that all searches together
+/// read the text once.
+struct NextAt<'a> {
+    text: &'a str,
+    found: usize,
+}
+
+impl NextAt<'_> {
+    fn from(&mut self, place: usize) -> usize {
+        if self.found < place || !self.text[self.found..].starts_with('@') {
+            let found = self.text[place..].find('@');
+            self.found = found.map_or(self.text.len(), |at| place + at);
+        }
+        self.found
+    }
+}
+
+/// The end of the word that `rest` begins with. What follows a comma or a
+/// quote in it may be another URL.
+fn word_end(rest: &str) -> usize {
+    for (at, c) in rest.char_indices() {
+        if c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>') {
+            return at;
+        }
+        if c == ':' && rest[at..].starts_with("://") {
+            let start = scheme_start(rest, at);
+            if rest[..start].ends_with([',', ';', '\'', '(']) {
+                return start;
+            }
+        }
+    }
+    rest.len()
+}
+
+/// Where the URL ends whose scheme begins at `start` and ends at `host`. It
+/// reads little more than what it returns, or [text] would take quadratic time.
+fn url_end(text: &str, start: usize, host: usize, next_at: &mut NextAt<'_>) -> usize {
     let quote = text[..start]
         .chars()
         .next_back()
@@ -157,66 +287,23 @@ fn url_end(text: &str, start: usize, host: usize) -> usize {
         // The quote itself can be escaped.
         Some(end) => rest[..end].trim_end_matches('\\').len(),
         None => {
-            let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>');
-            let word = &rest[..rest.find(ends).unwrap_or(rest.len())];
-            // What follows a comma or a quote may be another URL.
-            let next = word.match_indices("://").find_map(|(at, _)| {
-                let start = scheme_start(word, at);
-                word[..start]
-                    .ends_with([',', ';', '\'', '('])
-                    .then_some(start)
-            });
-            let word = &word[..next.unwrap_or(word.len())];
             let punctuation = |c: char| ",:;.)]}'\\".contains(c);
-            word.trim_end_matches(punctuation).len()
+            rest[..word_end(rest)].trim_end_matches(punctuation).len()
         }
     };
-    // A space or a quote in a password ended the URL too early. A bound on the
-    // search keeps the work linear.
-    let authority = rest[..end].split(['/', '?', '#']).next().unwrap_or("");
-    let cut = !rest[..end].contains('@') && !plain_authority(authority);
-    let mut near = rest[end..].char_indices().take(4096);
-    match near.find(|(_, c)| cut && *c == '@') {
-        Some((at, _)) => {
-            let after = host + end + at;
-            let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\'' | '<' | '>');
-            text[after..].find(ends).map_or(text.len(), |at| after + at)
-        }
-        None => host + end,
+    let end = host + end;
+    // A space or a quote in a password ended the URL too early. It is not
+    // searched far, so that a later `@` does not hide the text before it.
+    let authority = text[host..end].split(['/', '?', '#']).next().unwrap_or("");
+    if text[host..end].contains('@') || plain_authority(authority) {
+        return end;
     }
-}
-
-/// Whether something before the host has to be hidden, and what follows it.
-/// `rest` is a URL after its `scheme://`, or all of it if it has none.
-fn split_user_info(rest: &str, scheme: bool) -> (bool, &str) {
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    let at = if !scheme {
-        // Nothing tells a host from a password here.
-        last_at(rest)
-    } else if let Some(at) = authority.rfind('@') {
-        // With an unescaped `@` and `/` in the password, the real one comes
-        // later. The `@` of an npm scope follows a slash.
-        let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
-        let later = path
-            .match_indices('@')
-            .rfind(|(at, _)| !path[..*at].ends_with('/'))
-            .map(|(at, _)| end + at);
-        if plain_authority(&authority[at + 1..]) {
-            Some(later.unwrap_or(at))
-        } else {
-            Some(last_at(tail).map_or(end, |at| end + at))
-        }
-    } else if plain_authority(authority) {
-        None
-    } else {
-        // An unescaped `/`, `?` or `#` in the password ends it too early.
-        Some(last_at(rest).unwrap_or(end))
-    };
-    match at {
-        Some(at) => (true, &rest[at..]),
-        None => (false, rest),
+    let at = next_at.from(end);
+    if at == text.len() || at - end > 4096 {
+        return end;
     }
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\'' | '<' | '>');
+    text[at..].find(ends).map_or(text.len(), |end| at + end)
 }
 
 /// The last `@`, or the last escaped one if there is none.
@@ -240,12 +327,16 @@ fn plain_authority(text: &str) -> bool {
         },
         None => text.split_at(text.find(':').unwrap_or(text.len())),
     };
-    let odd = |c: char| c.is_whitespace() || c.is_control() || "%@\\\"'`<>[]".contains(c);
     let digits = port.strip_prefix(':').unwrap_or(port);
     !host.contains(odd)
         && digits.len() <= 5
         && digits.bytes().all(|b| b.is_ascii_digit())
         && (port.is_empty() || port.starts_with(':'))
+}
+
+/// Whether no host name has `c`.
+fn odd(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || "%@\\\"'`<>[]".contains(c)
 }
 
 /// Where a path has another URL, user info or a query with escapes in it. The
@@ -340,7 +431,12 @@ mod tests {
             "https://example.com/a.tar.gz?narHash=sha256-AAAA%3D",
             "git+file:///home/me/a@b",
             "github:o/r/main?dir=sub",
+            "github:o/r/pkg@1.2.3",
             "path:/a/b",
+            "path:/home/a@corp/p",
+            "/home/a@corp/p",
+            "file:///home/a@corp/p",
+            "https://bücher.example/x",
             "proxy:8080",
             "nixpkgs",
             "mirror://gnu/hello.tar.gz",
@@ -351,38 +447,53 @@ mod tests {
         }
     }
 
-    const CASES: [(&str, &str); 45] = [
+    const CASES: [(&str, &str); 55] = [
         ("https://user:SECRET@h/x", "https://***@h/x"),
         ("https://SECRET@h:1/x", "https://***@h:1/x"),
-        ("ssh://git@h/x", "ssh://***@h/x"),
+        ("ssh://git:SECRET@h/x", "ssh://***@h/x"),
         ("https://:SECRET@h/@s/p", "https://***@h/@s/p"),
         ("https://user:SECRET@[::1]:80/x", "https://***@[::1]:80/x"),
         ("https://user%3ASECRET@h/x", "https://***@h/x"),
-        ("https://user%3ASECRET%40h/x", "https://***%40h/x"),
-        ("https://user:SECRET%40h/x", "https://***%40h/x"),
-        ("https%3A%2F%2Fuser%3ASECRET%40h%2Fx", "***%40h%2Fx"),
-        ("https%3A%2F%2Fh%2Fx%3Ftoken%3DSECRET", "***"),
-        // Characters that have to be escaped in a password.
-        ("https://user:pa/SECRET@h/x", "https://***@h/x"),
-        ("https://user:SECRET/pa%40h/x", "https://***%40h/x"),
-        ("https://user:pa?SECRET@h/x", "https://***@h/x"),
-        ("https://user:pa#SECRET@h/x", "https://***@h/x"),
         ("https://user:pa@SECRET@h/x", "https://***@h/x"),
-        ("https://user:pa@w/SECRET@h/x", "https://***@h/x"),
-        ("https://user:pa SECRET@h/x", "https://***@h/x"),
-        ("https://user:pa\\SECRET@h/x", "https://***@h/x"),
-        ("https://user:pa'SECRET\"@h/x", "https://***@h/x"),
-        ("https://user:pa\nSECRET@h/x", "https://***@h/x"),
-        // No host is certain.
-        ("https://user:SECRET/x", "https://***/x"),
-        ("https://user:SECRET", "https://***"),
+        ("https://user:pa'SECRET@h/x", "https://***@h/x"),
+        // An `@` in the path is not the end of any user info.
+        (
+            "https://SECRET@h/o/pkg@1.2.tar.gz",
+            "https://***@h/o/pkg@1.2.tar.gz",
+        ),
+        ("https://SECRET@h/a@other/x", "https://***@h/a@other/x"),
+        // The parser takes what is before the colon for the host.
+        ("https://user:pa/SECRET@h/x", "https://user:***/***"),
+        ("https://user:/SECRET@h/x", "https://user:/***"),
+        ("https://user:SECRET/pa%40h/x", "https://user:***/***"),
+        ("https://user:pa?SECRET@h/x", "https://user:***?***"),
+        ("https://user:pa#SECRET@h/x", "https://user:***#***"),
+        ("https://user:SECRET/x", "https://user:***/x"),
+        ("https://user:SECRET", "https://user:***"),
+        // It refuses these.
+        ("https://user%3ASECRET%40h/x", "https://***"),
+        ("https://user:SECRET%40h/x", "https://***"),
+        ("https://user:pa SECRET@h/x", "https://***"),
+        ("https://user:pa\\SECRET@h/x", "https://***"),
+        ("https://user:pa'SECRET\"@h/x", "https://***"),
+        ("https://user:pa\nSECRET@h/x", "https://***"),
+        ("https://u:SECRET@/x@h", "https://***"),
+        ("https:///user:SECRET@h/x", "https://***"),
         ("https://[SECRET/x", "https://***/x"),
-        ("https:/user:SECRET@h/x", "***@h/x"),
+        ("https://a:SECRET:b/x", "https://***/x"),
+        // Without a scheme.
+        ("https%3A%2F%2Fuser%3ASECRET%40h%2Fx", "***"),
+        ("https%3A%2F%2Fh%2Fx%3Ftoken%3DSECRET", "***"),
+        ("https:/user:SECRET@h/x", "***"),
         ("https:user:SECRET@h/x", "***@h/x"),
-        ("//user:SECRET@h/x", "***@h/x"),
+        ("//user:SECRET@h/x", "***"),
         ("user:SECRET@h:80", "***@h:80"),
+        ("user:pa/SECRET@h:80", "***"),
+        ("user:pa@SECRET@h:80", "***"),
         ("SECRET@h:o/r", "***@h:o/r"),
-        ("1https://user:SECRET@h/x", "***@h/x"),
+        ("1https://user:SECRET@h/x", "***"),
+        ("github:user:SECRET@h/x", "github:***"),
+        ("github:user:pa?SECRET@h/x", "github:***"),
         (" https://user:SECRET@h/x", " https://***@h/x"),
         // Queries and fragments.
         (
@@ -465,6 +576,29 @@ mod tests {
             ("ä://ü", "ä://ü"),
         ] {
             assert_eq!(text(message), expected);
+        }
+    }
+
+    #[test]
+    fn a_long_text_takes_linear_time() {
+        // This took 40 seconds when the time was quadratic.
+        for part in [
+            "x://a;",
+            "https://a,",
+            "https://a:b ",
+            "'x://a ",
+            "x://,,,,",
+            "1://",
+            "https://u:p@h/%3a",
+            "a",
+        ] {
+            let long = part.repeat((1 << 20) / part.len());
+            for long in [long.clone(), format!("x://{long}"), format!("{long}@")] {
+                let start = std::time::Instant::now();
+                assert!(!text(&long).is_empty());
+                let took = start.elapsed().as_secs();
+                assert!(took < 10, "{part}: {took} s");
+            }
         }
     }
 

@@ -3212,3 +3212,39 @@ fn no_output_shows_the_secret_of_a_url() {
         }
     }
 }
+
+#[test]
+fn no_settings_error_shows_the_secret_of_a_url() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("secret-settings");
+    fs::create_dir(&dir).unwrap();
+    let url = "https://user:SECRET@h.example/x";
+    let run = |args: &[&str], conf: &str, toml: &str| {
+        fs::write(dir.join("jdix.toml"), toml).unwrap();
+        let mut command = fx.jdix();
+        command.current_dir(&dir).args(args);
+        let out = command.env("NIX_CONFIG", conf).output().unwrap();
+        assert!(!out.status.success(), "{args:?} {conf} {toml}");
+        let text = stdout(&out) + &stderr(&out);
+        assert!(!text.contains("SECRET"), "{text}");
+        text
+    };
+    let config = ["--offline", "config", "list"];
+    let text = run(&config, &format!("bad line {url}"), "");
+    assert!(text.contains("NIX_CONFIG:1: syntax error"), "{text}");
+    let text = run(&config, &format!("\ncores = {url}"), "");
+    assert!(text.contains("NIX_CONFIG:2: the setting 'cores'"), "{text}");
+    let text = run(&config, "", &format!("substituters = {url}\n"));
+    assert!(
+        text.contains("jdix.toml") && text.contains("line 1"),
+        "{text}"
+    );
+    run(&config, "", &format!("cores = \"{url}\"\n"));
+    run(&["--cores", url, "config", "list"], "", "");
+    run(
+        &["nix", "--option", "cores", url, "flake", "metadata"],
+        "",
+        "",
+    );
+    run(&["eval", "--expr", &format!("throw \"no {url}\"")], "", "");
+}

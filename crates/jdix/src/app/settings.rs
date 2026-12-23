@@ -507,8 +507,8 @@ fn resolve_native_with_excluded(
     }
     layers = layers.then(&nix_layer);
 
-    let mut resolved =
-        resolve(Settings::SETTINGS_REGISTRY, layers).map_err(|err| Error::msg(err.to_string()))?;
+    let mut resolved = resolve(Settings::SETTINGS_REGISTRY, layers)
+        .map_err(|err| Error::msg(without_source(&err.to_string())))?;
     check_warnings(&resolved)?;
 
     // Compute operator-only caches layer by layer (nix.conf -> system XDG ->
@@ -525,7 +525,7 @@ fn resolve_native_with_excluded(
     for (dir, path) in &project_paths {
         let single = FileLayer::at(path.clone(), FileScope::Project);
         let file_res = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&single))
-            .map_err(|err| Error::msg(err.to_string()))?;
+            .map_err(|err| Error::msg(without_source(&err.to_string())))?;
         let subs = project_file_list(&file_res, "substituters", "extra-substituters");
         let keys = project_file_list(
             &file_res,
@@ -564,7 +564,7 @@ fn resolve_native_with_excluded(
     }
     op_layers = op_layers.then(&nix_layer);
     let op_resolved = resolve(Settings::SETTINGS_REGISTRY, op_layers)
-        .map_err(|err| Error::msg(err.to_string()))?;
+        .map_err(|err| Error::msg(without_source(&err.to_string())))?;
     for extra_key in ["extra-substituters", "extra-trusted-public-keys"] {
         let op_list = read_string_list(&op_resolved, extra_key).unwrap_or_default();
         let op_note = op_resolved
@@ -573,7 +573,7 @@ fn resolve_native_with_excluded(
         sync_cache_resolution(&mut resolved, extra_key, &op_list, op_note.as_deref());
     }
 
-    let settings = Settings::read(&resolved).map_err(|err| Error::msg(err.to_string()))?;
+    let settings = Settings::read(&resolved).map_err(|err| unread(&err))?;
 
     let mut active_files = Vec::new();
     for path in &nix_caches.active_files {
@@ -636,7 +636,7 @@ fn resolve_native_with_excluded(
 pub fn read_project_caches(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
     let single = FileLayer::at(path.to_path_buf(), FileScope::Project);
     let resolved = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&single))
-        .map_err(|err| Error::msg(err.to_string()))?;
+        .map_err(|err| Error::msg(without_source(&err.to_string())))?;
     check_warnings(&resolved)?;
     let subs = project_file_list(&resolved, "substituters", "extra-substituters");
     let keys = project_file_list(
@@ -763,6 +763,50 @@ pub fn record_granted_caches(
     }
 }
 
+/// An error of the TOML parser, or one that quotes it, without the line of the
+/// file that it shows. Its number stays.
+pub fn without_source(error: &str) -> String {
+    let shown = |line: &&str| {
+        let text = line
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        !text.trim_start().starts_with('|')
+    };
+    error.lines().filter(shown).collect::<Vec<_>>().join("\n")
+}
+
+/// The settings that can't be read, without their values.
+fn unread(errors: &usage_config::ReadErrors) -> Error {
+    let text = |error: &usage_config::ReadError| {
+        let mut text = match &error.kind {
+            usage_config::ReadErrorKind::Type(err) => {
+                format!(
+                    "{} has an invalid value: expected {}",
+                    error.key, err.expected
+                )
+            }
+            _ => format!("{} has no value and no default", error.key),
+        };
+        if let Some(origin) = &error.origin {
+            text += &format!(" (set by {})", origin.describe());
+        }
+        text
+    };
+    let all: Vec<_> = errors.0.iter().map(text).collect();
+    Error::msg(all.join("\n"))
+}
+
+/// The message of `warning` without the value, which it quotes at the end.
+fn without_value(warning: &usage_config::Warning) -> &str {
+    let message = &warning.message;
+    match warning.kind {
+        WarningKind::WrongType | WarningKind::NotAllowed => message
+            .split_once(" but has `")
+            .map_or(message.as_str(), |(text, _)| text),
+        _ => message,
+    }
+}
+
 fn check_warnings(resolved: &Resolved) -> Result<()> {
     for warning in &resolved.warnings {
         match warning.kind {
@@ -771,8 +815,8 @@ fn check_warnings(resolved: &Resolved) -> Result<()> {
             | WarningKind::NotAllowed
             | WarningKind::OutOfScope => {
                 let msg = match &warning.origin {
-                    Some(origin) => format!("{}: {}", origin.describe(), warning.message),
-                    None => warning.message.clone(),
+                    Some(origin) => format!("{}: {}", origin.describe(), without_value(warning)),
+                    None => without_value(warning).to_owned(),
                 };
                 return Err(Error::msg(jdix_flake::http::redact_text(&msg)));
             }
@@ -802,7 +846,7 @@ fn resolve_operator_caches(
 
     let mut apply_one = |layer: &dyn Layer| -> Result<()> {
         let one = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(layer))
-            .map_err(|err| Error::msg(err.to_string()))?;
+            .map_err(|err| Error::msg(without_source(&err.to_string())))?;
         apply_cache_pair(
             &one,
             "substituters",
@@ -1201,6 +1245,22 @@ mod tests {
 
         let from_dotconfig = discover_project_files(&dotconfig, Some(&home), &[], Some(&home));
         assert_eq!(from_dotconfig, vec![(dotconfig, home_dotconfig_file)]);
+    }
+
+    #[test]
+    fn an_error_names_the_place_but_not_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("jdix.toml");
+        for (line, place) in [
+            ("substituters = https://user:SECRET@h/x", "line 2"),
+            ("cores = \"SECRET\"", "cores"),
+            ("cores = [\"https://user:SECRET@h/x\"]", "cores"),
+        ] {
+            std::fs::write(&file, format!("offline = true\n{line}\n")).unwrap();
+            let err = read_project_caches(&file).unwrap_err().to_string();
+            assert!(!err.contains("SECRET"), "{err}");
+            assert!(err.contains("jdix.toml") && err.contains(place), "{err}");
+        }
     }
 
     #[test]

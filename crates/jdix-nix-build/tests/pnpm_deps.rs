@@ -1815,7 +1815,13 @@ fn no_error_shows_the_secret_in_the_url_of_a_package() {
         let error = dirs
             .realize(&drv, &dirs.workspace(), secrets::refuse)
             .unwrap_err();
-        assert!(error.to_string().contains("npm.example.invalid"), "{error}");
+        // The host of a malformed URL is not certain.
+        let text = error.to_string();
+        let malformed = ["https://user:***/***", "https://***"];
+        assert!(
+            text.contains("npm.example.invalid") || malformed.iter().any(|end| text.ends_with(end)),
+            "{error}"
+        );
         secrets::check(&error, &url);
     }
 }

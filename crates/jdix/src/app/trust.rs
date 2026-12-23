@@ -4,7 +4,7 @@
 use super::native::Trust;
 use super::{Context, Error, Result};
 use jdix_flake::devenv::{self, Captured};
-use jdix_flake::http::{redact_text, redact_url};
+use jdix_flake::http::{redact_text, url_to_approve};
 use jdix_flake::{flakeref, nix_config, source};
 use jdix_trust::{
     self as trust, AllowRequest, BareKind, Grant, NixConfig, ProjectGrants, Revoke, TrustStore,
@@ -167,14 +167,19 @@ pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<
     if !prompter.can_ask() {
         return Ok(false);
     }
-    let mut list = format!("{what} asks to use these caches and keys:\n");
-    for url in requested.substituters() {
-        list += &format!("  substituter {}\n", redact_url(url));
-    }
-    for key in requested.trusted_public_keys() {
-        list += &format!("  trusted-public-key {key}\n");
-    }
-    eprint!("{}", visible(&list));
+    let list = match reviewed(requested) {
+        Ok(list) => list,
+        Err(err) => {
+            super::warn(&format!("ignoring the caches and keys of {what}: {err}"));
+            return Ok(false);
+        }
+    };
+    eprint!(
+        "{}",
+        visible(&format!(
+            "{what} asks to use these caches and keys:\n{list}\n"
+        ))
+    );
     if !prompter
         .confirm_trust("Allow them for this project?", false)?
         .is_yes()
@@ -184,6 +189,26 @@ pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<
     let grant = Grant::NixConfig(requested.clone());
     record(&store, root, grant, grants.project().is_some())?;
     Ok(true)
+}
+
+/// The caches and keys of a question, one on each line. Each cache is shown
+/// with the host that is asked. One whose host is not certain is an error, so
+/// that nobody allows another one than they read.
+fn reviewed(requested: &NixConfig) -> Result<String> {
+    let mut lines = Vec::new();
+    let mut hidden = false;
+    for url in requested.substituters() {
+        let shown = url_to_approve(url)?;
+        hidden |= shown != *url;
+        lines.push(format!("  substituter {shown}"));
+    }
+    for key in requested.trusted_public_keys() {
+        lines.push(format!("  trusted-public-key {key}"));
+    }
+    if hidden {
+        lines.push("  (*** is a part that is not shown, since it can be a password)".into());
+    }
+    Ok(lines.join("\n"))
 }
 
 /// The hook command a refusal names, for a capture that has a hook.
@@ -524,17 +549,8 @@ fn current(
         }
         BareKind::NixConfig => current_caches(ctx, root, start)?
             .into_iter()
-            .map(|set| {
-                let mut lines = Vec::new();
-                for url in set.substituters() {
-                    lines.push(format!("  substituter {}", redact_url(url)));
-                }
-                for key in set.trusted_public_keys() {
-                    lines.push(format!("  trusted-public-key {key}"));
-                }
-                (lines.join("\n"), Grant::NixConfig(set))
-            })
-            .collect(),
+            .map(|set| Ok((visible(&reviewed(&set)?), Grant::NixConfig(set))))
+            .collect::<Result<_>>()?,
         BareKind::GoProxy => {
             let sha = go_sum(root)?;
             let grant = Grant::go_proxy_sum(&sha).map_err(fail)?;
@@ -662,6 +678,39 @@ mod tests {
             allow_command(Path::new("/src/p"), &Grant::Project, true),
             "jdix trust --allow project /src/p"
         );
+    }
+
+    #[test]
+    fn a_question_names_the_host_that_is_asked() {
+        let review = |url: &str| reviewed(&NixConfig::new([url], ["k:1"]).unwrap());
+        for (url, line) in [
+            (
+                "https://x@127.0.0.1:1/a@cache.nixos.org",
+                "  substituter https://***@127.0.0.1:1/a@cache.nixos.org\n",
+            ),
+            (
+                "https://h.example/https://cache.nixos.org",
+                "  substituter https://h.example/***\n",
+            ),
+        ] {
+            let shown = review(url).unwrap();
+            assert!(shown.starts_with(line), "{shown}");
+            assert!(shown.contains("(*** is a part"), "{shown}");
+        }
+        let plain = review("https://cache.nixos.org").unwrap();
+        let expected = "  substituter https://cache.nixos.org\n  trusted-public-key k:1";
+        assert_eq!(plain, expected);
+        for url in [
+            "https://127.0.0.1%2F@cache.nixos.org\\@x",
+            "https://127.0.0.1\\@cache.nixos.org",
+            "https://127.0.0.1:80x/..@cache.nixos.org",
+            "https:///x@cache.nixos.org",
+            "x@cache.nixos.org",
+            "cache.nixos.org",
+        ] {
+            let err = review(url).unwrap_err().to_string();
+            assert!(!err.contains("SECRET"), "{err}");
+        }
     }
 
     fn captured(root: &Path, hook: &str) -> Captured {

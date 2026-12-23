@@ -338,9 +338,10 @@ fn shim_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
     Some(shim)
 }
 
-/// Print `error: ...`, with continuation lines under the message as upstream does.
+/// Print `error: ...`, with continuation lines under the message as upstream
+/// does. Whatever the error quotes, its URLs lose their secrets here.
 pub fn print_error(err: &Error) {
-    eprintln!("{}", error_text(&err.to_string()));
+    eprintln!("{}", error_text(&redact_text(&err.to_string())));
 }
 
 /// `error: <message>`, continuation lines indented under the message and

@@ -99,9 +99,28 @@ fn boolean(name: &str, value: &str) -> Result<bool> {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(Error::msg(format!(
-            "invalid Boolean value '{value}' for setting '{name}'"
+            "the setting '{name}' must be true or false"
         ))),
     }
+}
+
+/// The value itself is not quoted, since a line in the wrong place can have a
+/// password in it.
+fn invalid(name: &str) -> Error {
+    Error::msg(format!("the setting '{name}' has an invalid value"))
+}
+
+/// `err` with the place in a settings file that it is about.
+fn at(origin: &Path, line: usize, err: Error) -> Error {
+    match err {
+        Error::Msg(text) => Error::Msg(format!("{}:{line}: {text}", origin.display())),
+        err => err,
+    }
+}
+
+fn no_setting(origin: &Path, line: usize) -> Error {
+    let text = "syntax error: expected 'name = value' or 'include file'";
+    at(origin, line, Error::msg(text))
 }
 
 /// Parse a Nix byte-size setting (`min-free`, `max-free`), supporting plain
@@ -116,9 +135,7 @@ fn parse_nix_bytes(name: &str, value: &str, allow_unlimited: bool) -> Result<u64
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(trimmed.len());
     let (digits, suffix) = trimmed.split_at(split);
-    let base: u64 = digits
-        .parse()
-        .map_err(|_| Error::msg(format!("invalid value '{value}' for setting '{name}'")))?;
+    let base: u64 = digits.parse().map_err(|_| invalid(name))?;
     let multiplier: u64 = match suffix.to_ascii_lowercase().as_str() {
         "" => 1,
         "k" | "kib" => 1 << 10,
@@ -126,13 +143,10 @@ fn parse_nix_bytes(name: &str, value: &str, allow_unlimited: bool) -> Result<u64
         "g" | "gib" => 1 << 30,
         "t" | "tib" => 1 << 40,
         _ => {
-            return Err(Error::msg(format!(
-                "invalid value '{value}' for setting '{name}'"
-            )));
+            return Err(invalid(name));
         }
     };
-    base.checked_mul(multiplier)
-        .ok_or_else(|| Error::msg(format!("invalid value '{value}' for setting '{name}'")))
+    base.checked_mul(multiplier).ok_or_else(|| invalid(name))
 }
 
 impl Config {
@@ -142,7 +156,7 @@ impl Config {
             config.read_file(&file, false, 0)?;
         }
         if let Some(text) = std::env::var_os("NIX_CONFIG") {
-            config.read_text(&text.to_string_lossy(), Path::new("."), 0)?;
+            config.read_text(&text.to_string_lossy(), Path::new("NIX_CONFIG"), 0)?;
         }
         let gc = super::settings::load_global_gc_overrides();
         if let Some(v) = gc.auto_gc {
@@ -193,15 +207,16 @@ impl Config {
             return Err(Error::msg("too many nested nix.conf includes"));
         }
         match std::fs::read_to_string(path) {
-            Ok(text) => self.read_text(&text, path.parent().unwrap_or(Path::new("/")), depth),
+            Ok(text) => self.read_text(&text, path, depth),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && depth == 0 => Ok(()),
             Err(err) => Err(Error::msg(format!("reading {}: {err}", path.display()))),
         }
     }
 
-    fn read_text(&mut self, text: &str, base: &Path, depth: u32) -> Result<()> {
-        for line in text.lines() {
+    fn read_text(&mut self, text: &str, origin: &Path, depth: u32) -> Result<()> {
+        let base = origin.parent().unwrap_or(Path::new("/"));
+        for (number, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
@@ -216,11 +231,10 @@ impl Config {
                 continue;
             }
             let Some((name, value)) = line.split_once('=') else {
-                return Err(Error::msg(format!(
-                    "syntax error in configuration line '{line}'"
-                )));
+                return Err(no_setting(origin, number + 1));
             };
-            self.set(name.trim(), value.trim())?;
+            self.set(name.trim(), value.trim())
+                .map_err(|err| at(origin, number + 1, err))?;
         }
         Ok(())
     }
@@ -259,20 +273,10 @@ impl Config {
             "bash-prompt" => self.bash_prompt = Some(value.to_owned()),
             "bash-prompt-prefix" => self.bash_prompt_prefix = Some(value.to_owned()),
             "bash-prompt-suffix" => self.bash_prompt_suffix = Some(value.to_owned()),
-            "connect-timeout" => {
-                self.connect_timeout = value.parse().map_err(|_| {
-                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
-                })?
-            }
-            "cores" => {
-                self.cores = Some(value.parse().map_err(|_| {
-                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
-                })?)
-            }
+            "connect-timeout" => self.connect_timeout = value.parse().map_err(|_| invalid(name))?,
+            "cores" => self.cores = Some(value.parse().map_err(|_| invalid(name))?),
             "max-jobs" => {
-                self.max_jobs = args::parse_max_jobs(value).ok_or_else(|| {
-                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
-                })?;
+                self.max_jobs = args::parse_max_jobs(value).ok_or_else(|| invalid(name))?;
                 self.no_local_builds = self.max_jobs.is_none();
             }
             "min-free" => self.min_free = parse_nix_bytes(name, value, false)?,
@@ -361,7 +365,7 @@ pub fn load_nix_caches() -> Result<NixCaches> {
         read_text_tracked(
             &mut config,
             &text.to_string_lossy(),
-            Path::new("."),
+            Path::new("NIX_CONFIG"),
             0,
             &mut tracked,
         )?;
@@ -398,13 +402,7 @@ fn read_file_tracked(
         return Err(Error::msg("too many nested nix.conf includes"));
     }
     match std::fs::read_to_string(path) {
-        Ok(text) => read_text_tracked(
-            config,
-            &text,
-            path.parent().unwrap_or(Path::new("/")),
-            depth,
-            tracked,
-        ),
+        Ok(text) => read_text_tracked(config, &text, path, depth, tracked),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && depth == 0 => Ok(()),
         Err(err) => Err(Error::msg(format!("reading {}: {err}", path.display()))),
@@ -414,11 +412,12 @@ fn read_file_tracked(
 fn read_text_tracked(
     config: &mut Config,
     text: &str,
-    base: &Path,
+    origin: &Path,
     depth: u32,
     tracked: &mut TrackedNixKeys,
 ) -> Result<()> {
-    for line in text.lines() {
+    let base = origin.parent().unwrap_or(Path::new("/"));
+    for (number, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -438,9 +437,7 @@ fn read_text_tracked(
             continue;
         }
         let Some((name, value)) = line.split_once('=') else {
-            return Err(Error::msg(format!(
-                "syntax error in configuration line '{line}'"
-            )));
+            return Err(no_setting(origin, number + 1));
         };
         let name = name.trim();
         let base_name = name.strip_prefix("extra-").unwrap_or(name);
@@ -451,7 +448,9 @@ fn read_text_tracked(
             "max-free" => tracked.max_free = true,
             _ => {}
         }
-        config.set(name, value.trim())?;
+        config
+            .set(name, value.trim())
+            .map_err(|err| at(origin, number + 1, err))?;
     }
     Ok(())
 }
@@ -553,12 +552,39 @@ mod tests {
     }
 
     #[test]
+    fn an_error_names_the_line_but_not_its_text() {
+        for (line, setting) in [
+            ("bad https://user:SECRET@h/x", "syntax error"),
+            ("cores = https://user:SECRET@h/x", "'cores'"),
+            ("warn-dirty = SECRET", "'warn-dirty'"),
+            ("max-jobs = SECRET", "'max-jobs'"),
+            ("max-free = 1SECRET", "'max-free'"),
+        ] {
+            let text = format!("system = x\n\n{line}\n");
+            let origin = Path::new("/etc/nix/nix.conf");
+            let mut tracked = TrackedNixKeys::default();
+            for result in [
+                Config::default().read_text(&text, origin, 0),
+                read_text_tracked(&mut Config::default(), &text, origin, 0, &mut tracked),
+            ] {
+                let err = result.unwrap_err().to_string();
+                assert!(err.starts_with("/etc/nix/nix.conf:3: "), "{err}");
+                assert!(err.contains(setting) && !err.contains("SECRET"), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn includes() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("other.conf"), "warn-dirty = false\n").unwrap();
         let mut c = Config::default();
-        c.read_text("include other.conf\n!include missing.conf\n", dir.path(), 0)
-            .unwrap();
+        c.read_text(
+            "include other.conf\n!include missing.conf\n",
+            &dir.path().join("nix.conf"),
+            0,
+        )
+        .unwrap();
         assert!(!c.warn_dirty);
     }
 

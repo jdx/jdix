@@ -158,6 +158,39 @@ pub fn redact_url(url: &str) -> String {
     redact::url(url)
 }
 
+/// `url` for a question whether to use it: like [redact_url], but an error if
+/// it is not certain which host a request for `url` goes to. A `file://` URL is
+/// a local path and shown whole.
+pub fn url_to_approve(url: &str) -> io::Result<String> {
+    if url.starts_with("file://") {
+        return Ok(url.to_owned());
+    }
+    let shown = redact_url(url);
+    match (request_target(url), request_target(&shown)) {
+        (Some(asked), Some(named)) if asked == named => Ok(shown),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the host of the URL '{shown}' is not certain"),
+        )),
+    }
+}
+
+/// The scheme, host and port that a request for `url` goes to.
+fn request_target(url: &str) -> Option<(String, String, Option<u16>)> {
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    let scheme = uri.scheme_str()?;
+    let authority = uri.authority()?;
+    let (host, port) = (authority.host(), authority.port_u16());
+    // The parser ignores a port that is none, which can be half a password.
+    let end = port.map_or(host.to_owned(), |_| format!("{host}:"));
+    let place = authority.as_str().rsplit('@').next()?;
+    let whole = match port {
+        Some(_) => place.starts_with(&end),
+        None => place == end,
+    };
+    (whole && !host.is_empty()).then(|| (scheme.to_owned(), host.to_owned(), port))
+}
+
 /// `text` with [redact_url] applied to every URL that it quotes, for messages.
 pub fn redact_text(text: &str) -> String {
     redact::text(text).into_owned()
@@ -1180,6 +1213,80 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 20_000,
+            failure_persistence: None,
+            ..Default::default()
+        })]
+        /// `ureq` asks the host and port of the `Uri` that it parses.
+        #[test]
+        fn the_host_shown_is_the_host_asked(
+            scheme in proptest::sample::select(vec!["https://", "https://", "git+https://", ""]),
+            parts in proptest::collection::vec(proptest::sample::select(vec![
+                "@", "/", ":", "?", "#", "%40", "%2F", "%3A", "\\", ".", "&", "=", ",", ";", "'",
+                "\"", " ", "\n", "é", "*", "[::1]", "[", "]", "80", "80x", "a", "user", "SECRET",
+                "://", "https://", "h.example", "cache.nixos.org", "127.0.0.1", "ref=",
+            ]), 0..12),
+        ) {
+            use proptest::prelude::{prop_assert, prop_assert_eq};
+            let url = format!("{scheme}{}", parts.concat());
+            let parse = |url: &str| url.parse::<ureq::http::Uri>().ok();
+            let shown = redact_url(&url);
+            let approved = url_to_approve(&url);
+            let asked = parse(&url).filter(|uri| uri.scheme().is_some());
+            // It takes `://h` and `80://h` too, which are never requested.
+            if let Some(scheme) = asked.as_ref().and_then(|uri| uri.scheme_str())
+                && !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            {
+                return Ok(());
+            }
+            if let Some(asked) = asked {
+                let authority = asked.authority().unwrap();
+                let user = if authority.as_str().contains('@') { "***@" } else { "" };
+                let port = asked.port_u16().map_or(String::new(), |port| format!(":{port}"));
+                let (scheme, host) = (asked.scheme_str().unwrap(), authority.host());
+                let place = format!("{scheme}://{user}{host}{port}");
+                prop_assert!(shown.starts_with(&place), "{} {}", url, shown);
+                // Only a port that the parser ignores follows it, and the path
+                // is the same up to where it is cut.
+                let rest = &shown[place.len()..];
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                let ignored = asked.port_u16().is_none() && [":", ":***"].contains(&&rest[..end]);
+                prop_assert!(end == 0 || ignored, "{} {}", url, shown);
+                let path = rest[end..].split(['?', '#']).next().unwrap();
+                let same = path.split_once("***").map_or(path, |(path, _)| path);
+                prop_assert!(asked.path().starts_with(same), "{} {}", url, shown);
+                if approved.is_ok() {
+                    let named = parse(&shown).unwrap();
+                    prop_assert_eq!(asked.host(), named.host());
+                    prop_assert_eq!(asked.port_u16(), named.port_u16());
+                }
+                if let Ok(approved) = approved {
+                    prop_assert_eq!(approved, shown);
+                }
+            } else {
+                prop_assert!(approved.is_err(), "{}", url);
+                // What is shown in the place of a host is the parser's, hidden,
+                // or all that was there.
+                let place = |url: &str| {
+                    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+                    rest.split(['/', '?', '#']).next().unwrap().to_owned()
+                };
+                let named = place(&shown);
+                let named = named.strip_prefix("***@").unwrap_or(&named);
+                let head = parse(&format!("https://{}", place(&url)));
+                let real = head.as_ref().and_then(|uri| uri.host());
+                prop_assert!(
+                    named.is_empty() || named.starts_with("***")
+                        || named == place(&url)
+                        || real.is_some_and(|host| named.starts_with(host)),
+                    "{} {}", url, shown
+                );
+            }
+        }
+    }
+
     #[test]
     fn redacts_credentials_even_in_malformed_urls() {
         for (url, expected) in [
@@ -1190,9 +1297,9 @@ mod tests {
             // An unescaped `/` or `#` in the password ends the authority.
             (
                 "ftp://user:pass/secret@proxy.invalid:21",
-                "ftp://***@proxy.invalid:21",
+                "ftp://user:***/***",
             ),
-            ("https://user:pa#secret@h/x", "https://***@h/x"),
+            ("https://user:pa#secret@h/x", "https://user:***#***"),
             ("user:secret@proxy:8080", "***@proxy:8080"),
             ("proxy:8080", "proxy:8080"),
         ] {
@@ -1428,7 +1535,9 @@ mod tests {
                 let shown = format!("{err} {err:?}");
                 assert!(!shown.contains("SECRET"), "{shown}");
                 assert!(
-                    shown.contains("127.0.0.1") || shown.contains("https://***@/x"),
+                    shown.contains("127.0.0.1")
+                        || n > 3 && shown.contains("https://***")
+                        || shown.contains("https://user:***/***"),
                     "{shown}"
                 );
             }
