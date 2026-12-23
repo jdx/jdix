@@ -3187,7 +3187,20 @@ fn a_new_hook_grant_replaces_one_recorded_under_the_flake() {
         } else {
             let grant = hook_grant("flake", "echo hook-ran").to_string();
             let args = ["trust", "--allow", &grant];
-            assert_success(&fx.jdix().args(args).output().unwrap());
+            let out = fx.jdix().args(args).output().unwrap();
+            assert_success(&out);
+            // Only the flake's directory is trusted, not the Git root.
+            assert_eq!(
+                stderr(&out),
+                format!(
+                    "grants apply once the project is trusted: jdix trust {}\n",
+                    fx.base.display()
+                )
+            );
+            let args = ["trust", "--allow", &grant, "--allow", "project"];
+            let out = fx.jdix().args(args).output().unwrap();
+            assert_success(&out);
+            assert_eq!(stderr(&out), "");
         }
         let left = store.load(&fx.flake).unwrap();
         assert_eq!(

@@ -230,7 +230,9 @@ hook or the caches are approved again. `jdix trust --show`, `--revoke` and `--un
 include them when given the flake's directory. Given only the Git root, they leave them:
 
 - After a bare `--revoke hook` or `--revoke nix-config` they stay in force, since the root
-  keeps its `project` grant. `--revoke hook:sub#<attribute>` does remove the hook's.
+  keeps its `project` grant. `--revoke hook:sub#<attribute>` does remove the hook's,
+  unless `sub` is a Git repository of its own: that is another project, so pass its
+  directory.
 - After `--untrust` they apply only if the subdirectory has its own `project` grant, or
   once the root is trusted again.
 

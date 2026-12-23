@@ -518,6 +518,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         }
         println!("revoked {removed} grant(s) matching {arg}");
     }
+    let mut allowed = false;
     for arg in &cmd.allow {
         let grant = match AllowRequest::parse(arg).map_err(fail)? {
             AllowRequest::Grant(grant) => check_pin(ctx, &root, grant)?,
@@ -558,6 +559,13 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
             _ => &root,
         };
         allow(&store, &root, dir, grant)?;
+        allowed = true;
+    }
+    if allowed && store.load(&root).map_err(fail)?.project().is_none() {
+        eprintln!(
+            "grants apply once the project is trusted: jdix trust {}",
+            shell_word(&root.display().to_string())
+        );
     }
     if show {
         list(&store, &root, &root)?;
