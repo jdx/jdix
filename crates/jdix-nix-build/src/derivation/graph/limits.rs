@@ -11,6 +11,10 @@ const DEFAULT_JOBS: usize = 8;
 /// enough CPUs for more than one.
 const DEFAULT_CORES: usize = 2;
 
+/// The stack of a thread that runs builds, that of a usual main thread:
+/// audits and copies recurse into the trees they read.
+const STACK_BYTES: usize = 8 << 20;
+
 /// How many derivations may build at the same time, Nix's `max-jobs`.
 /// There is no zero: it forbids local builds, and there are no remote
 /// builders to take them.
@@ -29,6 +33,8 @@ pub(super) struct Limits {
     pub jobs: usize,
     /// `NIX_BUILD_CORES` for every builder of the graph.
     pub cores: u32,
+    /// The stack of each thread that runs builds, in bytes.
+    pub stack: usize,
 }
 
 impl Limits {
@@ -64,7 +70,11 @@ impl Limits {
             Some(cores) => cores,
             None => share(cpus / jobs),
         };
-        Self { jobs, cores }
+        Self {
+            jobs,
+            cores,
+            stack: STACK_BYTES,
+        }
     }
 }
 

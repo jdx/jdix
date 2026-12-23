@@ -1,12 +1,19 @@
 //! Locked inputs that cannot be had, through the built `jdix`.
 use crate::support::*;
 use ed25519_dalek::SigningKey;
+use jdix_flake::nix_config::Applied;
+use jdix_flake::realise::Session;
+use jdix_flake::source::Flake;
+use jdix_flake::store::AutoGcPolicy;
+use jdix_flake::{Quiet, Settings, TrustPolicy};
+use jdix_nix_build::Installable;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
@@ -149,6 +156,175 @@ fn write_flake(fx: &Fixture, declared: &str, locked: &str, original: &str) -> St
 
 fn run(command: &mut Command) -> Output {
     command.output().unwrap()
+}
+
+/// A reused evaluation fetches no input until something has to be built here.
+/// If the response is unusable by then, only a build that goes on without the
+/// input may call it unneeded.
+#[test]
+fn a_local_build_of_a_saved_evaluation_reports_an_unusable_input() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let source = r#""type": "tarball", "url": "https://src.example/dep.tar.gz""#;
+    let hash = sri(&nar(&lib_tree()));
+    write_flake(
+        &fx,
+        r#"url = "https://src.example/dep.tar.gz";"#,
+        &format!(r#"{{{source}, "narHash": "{hash}"}}"#),
+        &format!("{{{source}}}"),
+    );
+    // `plain` is downloaded, which needs no sandbox. `reads` has the input as
+    // a source, so it cannot be planned without it.
+    let flake = format!(
+        r#"{{
+  inputs.dep.url = "https://src.example/dep.tar.gz";
+  outputs = inputs: {{
+    packages.{system} = {{
+      plain = derivation {{
+        # Long, so that a prefix below any temporary directory fits.
+        name = "plain-{pad}"; system = "{system}"; builder = "/never";
+        __structuredAttrs = true; urls = [ "https://src.example/file" ];
+        outputHashMode = "flat"; outputHashAlgo = "sha256"; outputHash = "{hash}";
+      }};
+      reads = derivation {{
+        name = "reads"; system = "{system}"; builder = "/never"; dep = "${{inputs.dep}}";
+      }};
+    }};
+  }};
+}}"#,
+        system = system(),
+        hash = sri(b"contents"),
+        pad = "x".repeat(100),
+    );
+    fs::write(fx.flake.join("flake.nix"), flake).unwrap();
+    let build = |dep: Vec<u8>, args: &[&str]| {
+        let files = BTreeMap::from([("/dep.tar.gz", dep), ("/file", b"contents".to_vec())]);
+        let proxy = serve(files, &ca);
+        run(fx
+            .jdix()
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .args(["-v", "build"])
+            .args(args))
+    };
+    for package in [".#plain", ".#reads"] {
+        assert_success(&build(tarball(LIB), &[package, "--dry-run"]));
+    }
+    fs::remove_dir_all(fx.base.join("xdg-cache/jdix/inputs")).unwrap();
+    for (package, code, warnings) in [(".#plain", 0, 1), (".#reads", 1, 0)] {
+        let out = build(b"<html>gone</html>".to_vec(), &[package]);
+        let log = stderr(&out);
+        assert!(log.contains("reusing the saved evaluation of "), "{log}");
+        assert_eq!(out.status.code(), Some(code), "{log}");
+        assert!(log.contains("flake input 'dep' is unavailable: "), "{log}");
+        let warning = "warning: skipped flake input 'dep', which was not needed";
+        assert_eq!(log.matches(warning).count(), warnings, "{log}");
+    }
+}
+
+/// Grants each flake the cache beside it.
+struct OwnCache;
+
+impl TrustPolicy for OwnCache {
+    fn decide(&self, flake: &Flake, _: &BTreeMap<String, String>) -> jdix_flake::Result<Applied> {
+        let mut applied = Applied::default();
+        let cache = flake.root.with_extension("cache");
+        applied.substituters = Some(vec![format!("file://{}", cache.display())]);
+        Ok(applied)
+    }
+}
+
+fn library_session(fx: &Fixture) -> Session {
+    let public = base64(fx.trusted.verifying_key().as_bytes());
+    let settings = Settings {
+        root: fx.root.clone(),
+        cache_dir: fx.base.join("cache-dir"),
+        substituters: Vec::new(),
+        trusted_public_keys: vec![format!("{KEY_NAME}:{public}")],
+        offline: true,
+        connect_timeout: 0,
+        system: None,
+        warn_dirty: false,
+        proxy: None,
+        home: None,
+        cores: None,
+        access_tokens: Vec::new(),
+        auto_gc: AutoGcPolicy::default(),
+    };
+    Session::new(settings, Box::new(Quiet), Box::new(OwnCache)).unwrap()
+}
+
+/// Lock a store path that only the cache beside the flake has. Return the
+/// directory of the inputs already fetched.
+fn store_path_input(fx: &Fixture) -> PathBuf {
+    let nar = nar(&lib_tree());
+    let hash = sri(&nar);
+    let source = jdix_store::source::LargeSource::verify(&nar, &hash).unwrap();
+    let path = source.source_path().unwrap();
+    write_flake(
+        fx,
+        r#"url = "nixpkgs";"#,
+        &format!(r#"{{"type": "path", "path": "{path}", "narHash": "{hash}", "lastModified": 0}}"#),
+        r#"{"type": "indirect", "id": "nixpkgs"}"#,
+    );
+    let cache = fx.flake.with_extension("cache");
+    fs::create_dir_all(cache.join("nar")).unwrap();
+    publish_path(&cache, &path, &lib_tree(), &fx.trusted, KEY_NAME);
+    fx.base.join("cache-dir/inputs")
+}
+
+#[test]
+fn a_reused_evaluation_fetches_its_inputs_from_its_own_caches() {
+    let fx = Fixture::new();
+    let inputs = store_path_input(&fx);
+    let other = fx.base.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+    let parse = |dir: &Path| jdix_flake::flakeref::parse_flake(dir.to_str().unwrap(), None);
+    let (flake, other) = (parse(&fx.flake).unwrap(), parse(&other).unwrap());
+
+    let evaluate = |session: &Session| {
+        let fetches = session.fetches();
+        session.evaluate(&flake, Installable::Package("one"), &fetches)
+    };
+    evaluate(&library_session(&fx)).unwrap();
+    fs::remove_dir_all(&inputs).unwrap();
+    let fetched = || fs::read_dir(&inputs).unwrap().count();
+    let session = library_session(&fx);
+    let evaluation = evaluate(&session).unwrap();
+    assert_eq!(fetched(), 0, "a reused evaluation fetched its inputs");
+    // The session now has the grants of the other flake, and keeps them.
+    session.open(&other).unwrap();
+    let granted = session.substituters.borrow().clone();
+    evaluation.inputs(&session).unwrap();
+    assert_ne!(fetched(), 0);
+    assert_eq!(*session.substituters.borrow(), granted);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_strict_capture_of_a_saved_evaluation_still_needs_every_input() {
+    use jdix_flake::devenv::{Captured, capture_dir, capture_dir_available};
+
+    let fx = Fixture::new();
+    let inputs = store_path_input(&fx);
+    // No cache has the package, and nothing here may build it.
+    let capture = |capture: fn(&Session, &Path, &str) -> jdix_flake::Result<Captured>| {
+        let mut session = library_session(&fx);
+        // A local build would ask for the inputs itself.
+        session.no_build = true;
+        let captured = capture(&session, &fx.flake, "one");
+        captured.map(|_| ()).unwrap_err().to_string()
+    };
+    let missing = "locked store path is not in the binary cache";
+    let err = capture(capture_dir);
+    assert!(!err.contains(missing), "{err}");
+    fs::remove_dir_all(&inputs).unwrap();
+    fs::remove_dir_all(fx.flake.with_extension("cache")).unwrap();
+    let err = capture(capture_dir);
+    assert!(err.contains(missing), "{err}");
+    let err = capture(capture_dir_available);
+    assert!(!err.contains(missing), "{err}");
 }
 
 #[test]

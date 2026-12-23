@@ -6,12 +6,16 @@
 //! settings and results all come in the order of the packages, on the
 //! caller's thread. Only the evaluations overlap. They share a flake's
 //! verified sources, which are read-only, and never an evaluator's heap.
+//!
+//! A package whose saved evaluation still holds is not evaluated. A flake's
+//! inputs are fetched for the first of its packages that is.
 use crate::flakeref::FlakeRef;
-use crate::nix_config::{self, Applied};
-use crate::realise::{Send, Session, evaluate};
+use crate::nix_config;
+use crate::realise::{Evaluation, Found, InputError, Inputs, Missing, Send, Session, evaluate};
 use crate::source::Flake;
 use crate::{Error, Reporter, Result, memory};
 use jdix_core::progress;
+use jdix_nix_build::activation::Reuse;
 use jdix_nix_build::{
     FetchedArchive, FetchedSources, Installable, LockedFetch, LockedFetcher, LockedFetches,
     ResolvedInstallable,
@@ -28,6 +32,10 @@ const EVALUATION_MEMORY: u64 = 2 << 30;
 
 /// The most distinct flakes to hold open at once. Each keeps its sources.
 const MAX_FLAKES: usize = 8;
+
+/// The most saved evaluations to hold at once. Each is a whole derivation
+/// graph, and none waits for memory in the queue.
+const MAX_SAVED: usize = 8;
 
 /// Whether to open another flake before its turn. A flake keeps up to a quarter
 /// of the files this process may open, and the package before it may build.
@@ -48,9 +56,16 @@ pub struct Package {
 /// An evaluated package and what it takes to realise it.
 pub struct Evaluated<'a> {
     pub flake: &'a Flake,
-    pub inputs: &'a FetchedSources,
     pub fetches: &'a LockedFetches<'a, Send>,
     pub resolved: ResolvedInstallable,
+    inputs: &'a Inputs,
+}
+
+impl<'a> Evaluated<'a> {
+    /// The flake's locked inputs, as [Evaluation::inputs].
+    pub fn inputs(&self, session: &Session) -> Result<&'a FetchedSources> {
+        self.inputs.get(session, self.flake)
+    }
 }
 
 impl Session {
@@ -62,6 +77,9 @@ impl Session {
     ///
     /// `finish` can build: it is called once the running evaluations have
     /// ended, and no other starts until it returns.
+    ///
+    /// For each package of a local flake, a saved evaluation is returned as by
+    /// [Session::evaluate_available].
     ///
     /// Flakes and their inputs may all be read before the first call to
     /// `finish`, and a flake named more than once may be read once. If `finish`
@@ -110,9 +128,13 @@ impl Session {
         finish: &mut impl FnMut(usize, Option<Result<Evaluated<'_>>>) -> std::result::Result<(), E>,
     ) -> std::result::Result<usize, E> {
         let mut opened: Vec<(&FlakeRef, Opened)> = Vec::new();
-        let mut slots: Vec<(usize, &str)> = Vec::new();
+        let mut slots = Vec::new();
+        let mut saved = 0;
         let mut failed = None;
         for package in packages {
+            if saved == MAX_SAVED {
+                break;
+            }
             let known = opened
                 .iter()
                 .position(|(flake, _)| **flake == package.flake);
@@ -133,7 +155,7 @@ impl Session {
                         match self.open_ahead(&package.flake) {
                             Ahead::Open(new) => *new,
                             Ahead::Failed(refused) => {
-                                failed = Some(refused);
+                                failed = Some(*refused);
                                 break;
                             }
                             Ahead::Later => break,
@@ -143,7 +165,33 @@ impl Session {
                     opened.len() - 1
                 }
             };
-            slots.push((index, &package.attr));
+            let new = &mut opened[index].1;
+            let found = self.find(
+                &new.flake,
+                &new.inputs.applied,
+                Installable::Package(&package.attr),
+            );
+            if matches!(found, Found::Evaluate(_)) && new.inputs.fetched().is_none() {
+                match self.fetch(new, slots.is_empty()) {
+                    Ok(()) => {}
+                    Err(err) if slots.is_empty() => {
+                        finish(base, Some(Err(err.into())))?;
+                        return Ok(1);
+                    }
+                    // An earlier package may still provide it.
+                    Err(err) if err.unavailable => break,
+                    Err(err) => {
+                        failed = Some(Refused {
+                            opened: Some(index),
+                            read: Vec::new(),
+                            error: err.error,
+                        });
+                        break;
+                    }
+                }
+            }
+            saved += usize::from(matches!(found, Found::Saved(_)));
+            slots.push((index, package.attr.as_str(), found));
         }
 
         let system = self.system();
@@ -151,26 +199,35 @@ impl Session {
         let downloads = Downloads::default();
         let mut jobs = VecDeque::new();
         let mut waiting = Vec::new();
-        for (index, attr) in &slots {
+        for (index, attr, found) in slots {
             let fetches = Arc::new(self.fetches());
-            let (send, receive) = mpsc::channel();
-            jobs.push_back((&opened[*index].1, *attr, fetches.clone(), send));
-            waiting.push((*index, *attr, fetches, receive));
+            let turn = match found {
+                Found::Saved(resolved) => Turn::Saved(resolved),
+                Found::Evaluate(saving) => {
+                    let (send, receive) = mpsc::channel();
+                    let opened = &opened[index].1;
+                    let inputs = opened.inputs.fetched().expect("fetched for this package");
+                    jobs.push_back((&opened.flake, inputs, attr, fetches.clone(), saving, send));
+                    Turn::Job(receive)
+                }
+            };
+            waiting.push((index, attr, fetches, turn));
         }
+        let packages = waiting.len();
         let count = jobs.len();
         let queue = Queue::new(jobs, |held| {
             memory::available().is_some_and(|bytes| fits(bytes, held))
         });
         // Run the next evaluation, unless none is left.
         let step = || {
-            let Some((opened, attr, fetches, send)) = queue.next() else {
+            let Some((flake, inputs, attr, fetches, saving, send)) = queue.next() else {
                 return false;
             };
             // Reported on its turn, like any other result.
             let result = catch_unwind(AssertUnwindSafe(|| {
                 evaluate(
-                    &opened.flake,
-                    &opened.inputs,
+                    flake,
+                    inputs,
                     &system,
                     Installable::Package(attr),
                     &Shared {
@@ -178,6 +235,7 @@ impl Session {
                         downloads: &downloads,
                     },
                     environment,
+                    saving,
                 )
             }));
             let _ = send.send(result);
@@ -198,62 +256,80 @@ impl Session {
                         .ok()
                 })
                 .count();
-            for (offset, (index, attr, fetches, receive)) in waiting.into_iter().enumerate() {
+            for (offset, (index, attr, fetches, turn)) in waiting.into_iter().enumerate() {
                 let (flake, opened) = &opened[index];
-                // Without workers each evaluation runs on its turn. Nothing
-                // is held then, so it never waits for this thread.
-                if started == 0 {
-                    step();
-                }
-                let answer = receive.recv().expect("a worker answers every job");
+                let (answer, fetched) = match turn {
+                    Turn::Saved(resolved) => (Ok(Ok((*resolved, Some(Reuse::Hit)))), None),
+                    Turn::Job(receive) => {
+                        // Without workers each evaluation runs on its turn. Nothing
+                        // is held then, so it never waits for this thread.
+                        if started == 0 {
+                            step();
+                        }
+                        let answer = receive.recv().expect("a worker answers every job");
+                        (answer, opened.inputs.fetched())
+                    }
+                };
+                // Only a job holds a place in the queue.
+                let resume = || match fetched {
+                    Some(_) => queue.delivered(),
+                    None => queue.resume(),
+                };
                 // It may have needed an input that is there by now.
                 if offset > 0
                     && matches!(answer, Ok(Err(_)))
-                    && !opened.inputs.unavailable().is_empty()
+                    && fetched.is_some_and(|inputs| !inputs.unavailable().is_empty())
                 {
                     queue.pause();
                     self.evaluate_now(flake, attr, |result| finish(base + offset, Some(result)))?;
-                    queue.delivered();
+                    resume();
                     continue;
                 }
+                // The first flake was opened on its turn.
                 let ready = if offset == 0 {
-                    // Opening the other flakes may have changed it.
-                    self.apply(opened.applied.clone())
+                    Ok(())
                 } else {
-                    self.reopen(
-                        &opened.flake,
-                        &opened.settings,
-                        &opened.read,
-                        &opened.fetched,
-                    )
+                    self.reopen(opened, fetched.is_some())
                 };
                 let result = ready.and_then(|()| match answer {
                     Ok(resolved) => resolved.map_err(|err| self.flake_error(&opened.flake, err)),
                     Err(panic) => resume_unwind(panic),
                 });
-                let evaluated = result.map(|resolved| {
-                    self.warn_skipped(&opened.flake, &opened.inputs);
+                let evaluated = result.map(|(resolved, reuse)| {
+                    if let Some(inputs) = fetched {
+                        self.warn_skipped(&opened.flake, inputs);
+                    }
+                    self.report_reuse(&opened.flake, reuse.as_ref());
                     Evaluated {
                         flake: &opened.flake,
-                        inputs: &opened.inputs,
                         fetches: &fetches,
                         resolved,
+                        inputs: &opened.inputs,
                     }
                 });
                 // It may build, and nothing here knows how much memory that
                 // takes. After an error the queue stops instead.
                 queue.pause();
                 finish(base + offset, Some(evaluated))?;
-                queue.delivered();
+                resume();
             }
             Ok(())
         })?;
         if let Some(refused) = failed {
-            let error = self.refuse(*refused);
-            finish(base + count, Some(Err(error)))?;
-            return Ok(count + 1);
+            let error = match refused.opened {
+                Some(index) => match self.reopen(&opened[index].1, true) {
+                    Ok(()) => refused.error,
+                    Err(err) => err,
+                },
+                None => {
+                    replay(&refused.read, &*self.report);
+                    refused.error
+                }
+            };
+            finish(base + packages, Some(Err(error)))?;
+            return Ok(packages + 1);
         }
-        Ok(count)
+        Ok(packages)
     }
 
     /// Open a flake and evaluate one package of it, on this thread.
@@ -263,44 +339,44 @@ impl Session {
         attr: &str,
         finish: impl FnOnce(Result<Evaluated<'_>>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let (flake, inputs) = match self.open_available(flake) {
-            Ok(open) => open,
-            Err(err) => return finish(Err(err)),
-        };
         let fetches = self.fetches();
-        let resolved = self.resolve(&flake, &inputs, Installable::Package(attr), &fetches);
-        finish(resolved.map(|resolved| Evaluated {
-            flake: &flake,
-            inputs: &inputs,
-            fetches: &fetches,
-            resolved,
-        }))
+        let package = Installable::Package(attr);
+        match self.evaluate_available(flake, package, &fetches) {
+            Ok(Evaluation {
+                flake,
+                resolved,
+                inputs,
+            }) => finish(Ok(Evaluated {
+                flake: &flake,
+                fetches: &fetches,
+                resolved,
+                inputs: &inputs,
+            })),
+            Err(err) => finish(Err(err)),
+        }
     }
 
-    /// [Session::open_available], keeping what a later package of the same
-    /// flake repeats.
+    /// The part of [Session::open_available] before the inputs, keeping what
+    /// a later package of the same flake repeats.
     fn open_now(&self, flake: &FlakeRef) -> Result<Opened> {
         let read = Recorder::live(&*self.report);
-        let mut flake = self.read(&read, flake)?;
+        let flake = self.read(&read, flake)?;
         let settings = nix_config::read(&flake);
         let applied = self.trust.decide(&flake, &settings)?;
         self.apply(applied.clone())?;
-        let fetched = Recorder::live(&*self.report);
-        let inputs = self.available_inputs(&fetched, &mut flake)?;
         Ok(Opened {
             flake,
-            inputs,
+            inputs: Inputs::new(applied, Missing::Record),
             settings,
-            applied,
             read: read.messages(),
-            fetched: fetched.messages(),
+            fetched: Vec::new(),
         })
     }
 
     /// Open a flake before its turn, saying nothing yet.
     fn open_ahead(&self, flake: &FlakeRef) -> Ahead {
         let read = Recorder::default();
-        let mut flake = match self.read(&read, flake) {
+        let flake = match self.read(&read, flake) {
             Ok(flake) => flake,
             // Nothing pins a local flake, so no check failed.
             Err(_) if matches!(flake, FlakeRef::Local { .. }) => return Ahead::Later,
@@ -308,7 +384,6 @@ impl Session {
                 return Ahead::Failed(Box::new(Refused {
                     opened: None,
                     read: read.messages(),
-                    fetched: Vec::new(),
                     error,
                 }));
             }
@@ -320,58 +395,50 @@ impl Session {
         let Ok(applied) = self.trust.decide(&flake, &settings) else {
             return Ahead::Later;
         };
-        if self.apply(applied.clone()).is_err() {
+        if self.caches(&applied).is_err() {
             return Ahead::Later;
         }
-        let fetched = Recorder::default();
-        let inputs = self.available_inputs(&fetched, &mut flake);
-        let (read, fetched) = (read.messages(), fetched.messages());
-        match inputs {
-            Ok(inputs) => Ahead::Open(Box::new(Opened {
-                flake,
-                inputs,
-                settings,
-                applied,
-                read,
-                fetched,
-            })),
-            Err(err) if err.unavailable => Ahead::Later,
-            Err(err) => Ahead::Failed(Box::new(Refused {
-                opened: Some((flake, settings)),
-                read,
-                fetched,
-                error: err.error,
-            })),
-        }
+        Ahead::Open(Box::new(Opened {
+            flake,
+            inputs: Inputs::new(applied, Missing::Record),
+            settings,
+            read: read.messages(),
+            fetched: Vec::new(),
+        }))
     }
 
-    /// Say and decide what opening this flake again would, and return its
-    /// error.
-    fn refuse(&self, refused: Refused) -> Error {
-        let Some((flake, settings)) = refused.opened else {
-            replay(&refused.read, &*self.report);
-            return refused.error;
+    /// Fetch the inputs of an open flake, for its first package that has to
+    /// be evaluated. Unless that has its turn now, say nothing yet.
+    fn fetch(&self, opened: &mut Opened, now: bool) -> std::result::Result<(), InputError> {
+        let report = if now {
+            Recorder::live(&*self.report)
+        } else {
+            Recorder::default()
         };
-        match self.reopen(&flake, &settings, &refused.read, &refused.fetched) {
-            Ok(()) => refused.error,
-            Err(err) => err,
-        }
+        let result = opened.inputs.fetch(self, &report, &mut opened.flake);
+        opened.fetched = report.messages();
+        result.map(|_| ())
     }
 
-    /// Say and decide what opening this flake again would.
-    fn reopen(
-        &self,
-        flake: &Flake,
-        settings: &BTreeMap<String, String>,
-        read: &[Message],
-        fetched: &[Message],
-    ) -> Result<()> {
-        replay(read, &*self.report);
-        self.apply(self.trust.decide(flake, settings)?)?;
-        replay(fetched, &*self.report);
+    /// Say and decide what opening this flake again would, with its inputs
+    /// when `fetched`.
+    fn reopen(&self, opened: &Opened, fetched: bool) -> Result<()> {
+        replay(&opened.read, &*self.report);
+        self.apply(self.trust.decide(&opened.flake, &opened.settings)?)?;
+        if fetched {
+            replay(&opened.fetched, &*self.report);
+        }
         Ok(())
     }
 }
+
+/// How a package gets its evaluation.
+enum Turn {
+    Saved(Box<ResolvedInstallable>),
+    Job(mpsc::Receiver<thread::Result<Answer>>),
+}
+
+type Answer = std::result::Result<(ResolvedInstallable, Option<Reuse>), jdix_nix_build::BuildError>;
 
 /// What opening a flake before its turn came to.
 enum Ahead {
@@ -385,21 +452,20 @@ enum Ahead {
     Later,
 }
 
-/// A flake that did not verify, or that has such an input, and what it said
-/// before and after the trust decision. `opened` is `None` in the first case.
+/// A flake that did not verify, with what it said, or an open one with such
+/// an input.
 struct Refused {
-    opened: Option<(Flake, BTreeMap<String, String>)>,
+    opened: Option<usize>,
     read: Vec<Message>,
-    fetched: Vec<Message>,
     error: Error,
 }
 
-/// An open flake, and what it said before and after the trust decision.
+/// An open flake, and what it said before the trust decision and while its
+/// inputs were fetched.
 struct Opened {
     flake: Flake,
-    inputs: FetchedSources,
+    inputs: Inputs,
     settings: BTreeMap<String, String>,
-    applied: Applied,
     read: Vec<Message>,
     fetched: Vec<Message>,
 }
@@ -564,10 +630,13 @@ impl<J, A: Fn(usize) -> bool> Queue<J, A> {
 
     /// The result of one ended job is no longer held. Ends a pause.
     fn delivered(&self) {
-        let mut state = lock(&self.state);
-        state.held -= 1;
-        state.paused = false;
-        drop(state);
+        lock(&self.state).held -= 1;
+        self.resume();
+    }
+
+    /// End a pause.
+    fn resume(&self) {
+        lock(&self.state).paused = false;
         self.changed.notify_all();
     }
 

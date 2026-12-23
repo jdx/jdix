@@ -136,20 +136,15 @@ fn build_one(session: &Session, target: Target<'_>) -> Result<Built> {
         Target::Package(package, outputs) => (package, outputs),
         Target::StorePath(path) => return built_store_path(session, &path),
     };
-    let Evaluated {
-        flake,
-        inputs,
-        fetches,
-        resolved,
-    } = *package;
-    let names = select_outputs(&resolved.closure, &outputs)?;
+    let closure = &package.resolved.closure;
+    let names = select_outputs(closure, &outputs)?;
     let mut realised = Vec::new();
     for name in names {
-        let r = session.realise(flake, inputs, &resolved, Purpose::Build(&name), fetches)?;
+        let r = session.realise_evaluated(&package, Purpose::Build(&name))?;
         realised.push((name, r));
     }
     Ok(Built {
-        drv_path: resolved.closure.drv_path.clone(),
+        drv_path: closure.drv_path.clone(),
         outputs: realised,
     })
 }

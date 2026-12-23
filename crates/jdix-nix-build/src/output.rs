@@ -112,8 +112,20 @@ const MAX_DANGLING: usize = 4096;
 /// is kept whole until it ends. More fails the audit.
 const MAX_DANGLING_BYTES: usize = MAX_DANGLING * (STORE.len() + 4096);
 
+/// Which bytes are in [NIX32]. The scanner asks for almost every byte of an
+/// output, and searching the alphabet each time costs more than hashing.
+const IS_NIX32: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < NIX32.len() {
+        table[NIX32[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
 fn nix32_byte(b: u8) -> bool {
-    NIX32.contains(&b)
+    IS_NIX32[usize::from(b)]
 }
 
 fn name_byte(b: u8) -> bool {
@@ -135,6 +147,8 @@ pub(super) struct Scanner<'a> {
     /// The start in [Self::window] of a name the last read left open, and
     /// how many name bytes it had then, so a long name is not counted again.
     open: Option<(usize, usize)>,
+    #[cfg(test)]
+    feeds: usize,
 }
 
 impl<'a> Scanner<'a> {
@@ -148,12 +162,18 @@ impl<'a> Scanner<'a> {
             window: Vec::new(),
             hashed: 0,
             open: None,
+            #[cfg(test)]
+            feeds: 0,
         }
     }
 
     /// Matches can span calls. The last bytes of each call are scanned again
     /// with the next one, which can only repeat a match.
     pub(super) fn feed(&mut self, bytes: &[u8]) {
+        #[cfg(test)]
+        {
+            self.feeds += 1;
+        }
         self.window.extend_from_slice(bytes);
         let data = &self.window;
         // Look at the last byte of each 32-byte window first and skip past
@@ -276,18 +296,59 @@ pub(super) struct Audit {
     pub dangling: BTreeSet<String>,
 }
 
+/// How much of a NAR to collect before hashing and scanning it.
+const CHUNK: usize = 65536;
+
 struct Nar<'a> {
+    /// [CHUNK] bytes, of which the first [Self::filled] are the end of the
+    /// NAR so far, not yet hashed or scanned. The NAR of an output with many
+    /// small entries is mostly short strings, and on every call the scanner
+    /// searches up to [KEEP] earlier bytes again.
+    buffer: Vec<u8>,
+    filled: usize,
     hash: Sha256,
     size: u64,
     scanner: Scanner<'a>,
     candidates: &'a BTreeMap<[u8; 32], String>,
 }
 
-impl Nar<'_> {
-    fn write(&mut self, bytes: &[u8]) {
+impl<'a> Nar<'a> {
+    fn new(candidates: &'a BTreeMap<[u8; 32], String>) -> Self {
+        Self {
+            buffer: vec![0; CHUNK],
+            filled: 0,
+            hash: Sha256::new(),
+            size: 0,
+            scanner: Scanner::new(candidates),
+            candidates,
+        }
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let room = self.room();
+            let n = room.len().min(bytes.len());
+            room[..n].copy_from_slice(&bytes[..n]);
+            self.filled += n;
+            bytes = &bytes[n..];
+        }
+    }
+
+    /// Where the next bytes of the NAR go. Never empty.
+    fn room(&mut self) -> &mut [u8] {
+        if self.filled == self.buffer.len() {
+            self.flush();
+        }
+        &mut self.buffer[self.filled..]
+    }
+
+    /// Hash and scan what [Self::buffer] holds.
+    fn flush(&mut self) {
+        let bytes = &self.buffer[..self.filled];
         self.hash.update(bytes);
         self.size += bytes.len() as u64;
         self.scanner.feed(bytes);
+        self.filled = 0;
     }
 
     fn string(&mut self, bytes: &[u8]) {
@@ -328,14 +389,13 @@ impl Nar<'_> {
             self.string(b"contents");
             self.write(&meta.len().to_le_bytes());
             let mut file = File::open(path)?;
-            let mut buffer = vec![0; 65536];
             let mut total = 0;
             loop {
-                let n = file.read(&mut buffer)?;
+                let n = file.read(self.room())?;
                 if n == 0 {
                     break;
                 }
-                self.write(&buffer[..n]);
+                self.filled += n;
                 total += n as u64;
             }
             if total != meta.len() {
@@ -722,14 +782,10 @@ pub(super) fn audit_store(
     root: &Path,
     candidates: &BTreeMap<[u8; 32], String>,
 ) -> Result<Audit, BuildError> {
-    let mut nar = Nar {
-        hash: Sha256::new(),
-        size: 0,
-        scanner: Scanner::new(candidates),
-        candidates,
-    };
+    let mut nar = Nar::new(candidates);
     nar.string(b"nix-archive-1");
     nar.node(root, 0)?;
+    nar.flush();
     let Nar {
         hash,
         size,
@@ -957,6 +1013,62 @@ mod tests {
                 }
                 assert_eq!(scanner.finish(), Ok(Default::default()), "{size}");
             }
+        }
+    }
+
+    #[test]
+    fn audit_joins_strings_and_files_across_chunks() {
+        let candidates = candidates();
+        let tmp = tempfile::tempdir().unwrap();
+        let other = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
+        // Move the entries over a chunk's end one step at a time, so that it
+        // falls into a file, a name, a link's target and the framing.
+        for pad in (CHUNK - 1200..CHUNK + 64).step_by(72) {
+            let root = tmp.path().join(pad.to_string());
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("a"), "x".repeat(pad)).unwrap();
+            fs::write(root.join("b"), format!("{SELF} {other}")).unwrap();
+            fs::write(root.join(format!("c{}", &A[11..])), "").unwrap();
+            symlink(format!("{A}/bin"), root.join("d")).unwrap();
+            fs::write(root.join("e"), "y".repeat(CHUNK + 1)).unwrap();
+            canonicalize(&root, 0).unwrap();
+            let audit = audit_store(&root, &candidates).unwrap();
+            assert_eq!(
+                audit.nar_sha256[..],
+                nar_digest::<Sha256>(&root).unwrap()[..],
+                "{pad}"
+            );
+            assert_eq!(audit.nar_size, nar_size(&root).unwrap(), "{pad}");
+            assert_eq!(
+                audit.references,
+                BTreeSet::from([A.to_owned(), SELF.to_owned()]),
+                "{pad}"
+            );
+            assert_eq!(audit.dangling, BTreeSet::from([other.to_owned()]), "{pad}");
+        }
+    }
+
+    #[test]
+    fn audit_scans_whole_chunks_not_every_string() {
+        let candidates = candidates();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("out");
+        fs::create_dir(&root).unwrap();
+        for i in 0..500 {
+            symlink(format!("{A}/{i}"), root.join(i.to_string())).unwrap();
+        }
+        let mut nar = Nar::new(&candidates);
+        nar.node(&root, 0).unwrap();
+        nar.flush();
+        // Five hundred links need thousands of strings.
+        assert!(nar.size > CHUNK as u64);
+        assert_eq!(nar.scanner.feeds as u64, nar.size.div_ceil(CHUNK as u64));
+    }
+
+    #[test]
+    fn nix32_bytes_match_the_alphabet() {
+        for b in 0..=u8::MAX {
+            assert_eq!(nix32_byte(b), NIX32.contains(&b), "{b}");
         }
     }
 

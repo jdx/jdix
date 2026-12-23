@@ -33,18 +33,22 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
       # One target failing should not deny the others their artifacts.
       fail-fast: false
       matrix:
+        # pgo: optimize with a recorded profile. The instrumented binary has to
+        # run on the build machine, so the aarch64 Linux targets go without.
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            pgo: true
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
+            pgo: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
@@ -53,11 +57,43 @@ jobs:
           # No Windows targets: jdix runs only on Linux and macOS.
           - target: aarch64-apple-darwin
             os: macos-latest
+            pgo: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+
+      # A retry runs this workflow on the tag's own files. Tags up to v1.3.0
+      # have no dist profile and no PGO scripts, so build those as before.
+      - name: Choose the build profile
+        id: profile
+        run: |
+          set -euo pipefail
+          if grep -qxF '[profile.dist]' Cargo.toml; then
+            echo "name=dist" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::This tag has no dist profile; building with the release profile and no PGO"
+            echo "name=release" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install cross
+        if: matrix.pgo && steps.profile.outputs.name == 'dist' && endsWith(matrix.target, '-linux-musl')
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cross
+
+      # Sets RUSTFLAGS for the build below.
+      - name: Record a profile
+        if: matrix.pgo && steps.profile.outputs.name == 'dist'
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD_TOOL: ${{ endsWith(matrix.target, '-linux-musl') && 'cross' || 'cargo' }}
+        run: |
+          set -euo pipefail
+          rustup component add llvm-tools
+          rustup target add "$TARGET"
+          scripts/pgo/record.sh "$TARGET" "$BUILD_TOOL" >> "$GITHUB_ENV"
 
       # Cross-compiles and produces the archive. `dry-run` builds without
       # uploading, so a later target failing cannot leave a half-populated
@@ -67,12 +103,19 @@ jobs:
           package: jdix
           bin: jdix
           target: ${{ matrix.target }}
+          profile: ${{ steps.profile.outputs.name }}
           # `cross` for the aarch64 Linux targets and for x86_64 musl, plain
           # cargo elsewhere. x86_64 musl is the runner's own architecture, but
           # native dependencies (ring, zstd-sys) compile C/assembly with the
           # target's C compiler, and the runner has no x86_64-linux-musl-gcc.
           build-tool: ${{ (startsWith(matrix.target, 'aarch64-unknown-linux') || endsWith(matrix.target, '-linux-musl')) && 'cross' || 'cargo' }}
           dry-run: true
+
+      - name: Check that the profile was used
+        if: matrix.pgo && steps.profile.outputs.name == 'dist'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/pgo/check.sh "target/$TARGET/dist/jdix"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

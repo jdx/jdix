@@ -115,7 +115,7 @@ impl Js {
         }
     }
 
-    fn truthy(&self) -> bool {
+    pub(super) fn truthy(&self) -> bool {
         match self {
             Self::Undefined | Self::Null => false,
             Self::Bool(value) => *value,
@@ -304,6 +304,7 @@ fn clean_version(text: &str) -> Option<String> {
 }
 
 /// A file of a package.
+#[derive(Clone)]
 pub(super) struct IndexedFile {
     digest: [u8; 64],
     mode: u32,
@@ -318,18 +319,42 @@ impl IndexedFile {
             size: entry.size,
         }
     }
+
+    /// The same file after pnpm wrote it to a directory.
+    pub(super) fn unpacked(&self) -> Self {
+        let mode = match self.mode & 0o111 {
+            0 => 0o644,
+            _ => 0o755,
+        };
+        Self {
+            mode,
+            ..self.clone()
+        }
+    }
+}
+
+/// What the index says about a package from a Git host.
+#[derive(Clone, Copy)]
+pub(super) struct Prepare {
+    pub(super) required: bool,
+    /// Whether pnpm 11 only adds that to the index of the tarball.
+    pub(super) is_last: bool,
 }
 
 /// The index of a package, with its files in the order in which pnpm lists them.
+/// One from a Git host also tells whether it `requires_prepare`.
 pub(super) fn package_index(
     pnpm: Pnpm,
     requires_build: bool,
+    requires_prepare: Option<Prepare>,
     manifest: &Js,
     files: &[(String, IndexedFile)],
 ) -> io::Result<Vec<u8>> {
     let mut encoder = Encoder::new();
     let requires_build = Js::Bool(requires_build);
     let algorithm = Js::Text("sha512".into());
+    let prepare = Js::Bool(requires_prepare.is_some_and(|prepare| prepare.required));
+    let is_last = requires_prepare.is_some_and(|prepare| prepare.is_last);
     let mut fields = match pnpm {
         Pnpm::V12 => vec![
             ("algo", &algorithm),
@@ -342,10 +367,17 @@ pub(super) fn package_index(
             ("algo", &algorithm),
         ],
     };
+    if requires_prepare.is_some() && !is_last {
+        let after = fields.iter().position(|(key, _)| *key == "requiresBuild");
+        fields.insert(after.map_or(0, |at| at + 1), ("requiresPrepare", &prepare));
+    }
     // pnpm 12 leaves out a manifest without fields.
     fields.retain(|(_, value)| pnpm != Pnpm::V12 || **value != Js::Undefined);
     let mut keys: Vec<_> = fields.iter().map(|&(key, _)| key).collect();
     keys.push("files");
+    if is_last {
+        keys.push("requiresPrepare");
+    }
     encoder.record(&keys)?;
     for (_, value) in fields {
         encoder.value(value)?;
@@ -367,6 +399,9 @@ pub(super) fn package_index(
                 _ => encoder.number(0.0),
             }
         }
+    }
+    if is_last {
+        encoder.value(&prepare)?;
     }
     Ok(encoder.bytes)
 }
