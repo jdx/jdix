@@ -53,8 +53,9 @@ impl Session {
     /// `finish` can build: it is called once the running evaluations have
     /// ended, and no other starts until it returns.
     ///
-    /// An error from `finish` stops: nothing after it is evaluated or
-    /// reported. To go on after a failed evaluation, return `Ok`.
+    /// An error from `finish` stops: no further evaluation starts and nothing
+    /// more is reported. Later packages may already have been evaluated. To
+    /// go on after a failed evaluation, return `Ok`.
     pub fn evaluate_packages<E>(
         &self,
         packages: &[Option<Package>],

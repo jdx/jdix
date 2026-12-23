@@ -90,42 +90,65 @@ fn nothing_runs_during_a_pause() {
     assert!(queue.next().is_none());
 }
 
+type Limited = Queue<i32, Box<dyn Fn(usize) -> bool + std::marker::Send + Sync>>;
+
+/// A queue that holds at most `limit` results, and says when it refuses more.
+fn limited(
+    jobs: impl IntoIterator<Item = i32>,
+    limit: usize,
+) -> (Arc<Limited>, mpsc::Receiver<()>) {
+    let (refuse, refused) = mpsc::channel();
+    let admits = move |held| {
+        let admitted = held < limit;
+        if !admitted {
+            refuse.send(()).unwrap();
+        }
+        admitted
+    };
+    let queue = Queue::new(jobs.into_iter().collect(), Box::new(admits) as Box<_>);
+    (Arc::new(queue), refused)
+}
+
+/// Take the next job on another thread. The thread is not joined, so a job
+/// that never comes fails the test instead of hanging it.
+fn next_elsewhere(queue: &Arc<Limited>) -> mpsc::Receiver<Option<i32>> {
+    let (send, receive) = mpsc::channel();
+    let queue = queue.clone();
+    thread::spawn(move || send.send(queue.next()));
+    receive
+}
+
 #[test]
 fn an_undelivered_result_holds_its_place() {
-    let queue = Queue::new(VecDeque::from([0, 1, 2]), |held| held < 2);
+    let (queue, refused) = limited([0, 1, 2], 2);
     for job in 0..2 {
         assert_eq!(queue.next(), Some(job));
         queue.done();
     }
-    let (send, receive) = mpsc::channel();
-    thread::scope(|scope| {
-        scope.spawn(|| send.send(queue.next()).unwrap());
-        assert!(receive.recv_timeout(Duration::from_millis(20)).is_err());
-        queue.delivered();
-        assert_eq!(receive.recv_timeout(LONG).unwrap(), Some(2));
-    });
+    let next = next_elsewhere(&queue);
+    refused.recv_timeout(LONG).unwrap();
+    assert!(next.try_recv().is_err());
+    queue.delivered();
+    assert_eq!(next.recv_timeout(LONG).unwrap(), Some(2));
 }
 
 #[test]
 fn a_paused_queue_can_stop() {
-    let queue = Queue::new(VecDeque::from([0]), |_| true);
-    thread::scope(|scope| {
-        queue.pause();
-        let waiting = scope.spawn(|| queue.next());
-        queue.stop();
-        assert_eq!(waiting.join().unwrap(), None);
-    });
+    let (queue, _refused) = limited([0], 1);
+    queue.pause();
+    let next = next_elsewhere(&queue);
+    queue.stop();
+    assert_eq!(next.recv_timeout(LONG).unwrap(), None);
 }
 
 #[test]
 fn a_stopped_queue_starts_nothing_more() {
-    let queue = Queue::new(VecDeque::from([0, 1, 2]), |_| false);
+    let (queue, refused) = limited([0, 1, 2], 1);
     assert_eq!(queue.next(), Some(0));
-    thread::scope(|scope| {
-        let waiting = scope.spawn(|| queue.next());
-        drop(Stop(&queue));
-        assert_eq!(waiting.join().unwrap(), None);
-    });
+    let next = next_elsewhere(&queue);
+    refused.recv_timeout(LONG).unwrap();
+    drop(Stop(&queue));
+    assert_eq!(next.recv_timeout(LONG).unwrap(), None);
 }
 
 #[test]
