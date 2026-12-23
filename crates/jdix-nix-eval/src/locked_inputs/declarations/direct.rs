@@ -44,6 +44,12 @@ pub(super) fn direct_matches(
             return Err(unsupported("unsupported direct input option"));
         }
         let declared = &*forge_url(literal(declaration, "url")?);
+        // Nix records an archive without the prefix that names its type.
+        let kind = original.get("type").and_then(|v| v.as_str());
+        let named = declared
+            .strip_prefix("tarball+")
+            .filter(|_| kind == Some("tarball"));
+        let declared = named.unwrap_or(declared);
         // Read an equal FlakeHub range in the lock's own spelling.
         let same_range = super::super::archives::same_range(declared, url);
         let declared = if same_range { url } else { declared };
@@ -63,7 +69,7 @@ pub(super) fn direct_matches(
                 || (declared == url && !declared_flake && !names_archive(url)));
         }
         if original.get("type").and_then(|v| v.as_str()) == Some("tarball") {
-            return Ok(declared == url && (declared_flake || names_archive(url)));
+            return Ok(declared == url && (named.is_some() || declared_flake || names_archive(url)));
         }
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));
