@@ -475,7 +475,6 @@ func main() {
 }
 "#;
 
-/// Set `MISE_PKG_TEST_GO` to a `go` program. It sends nothing.
 /// What nobody is asked about: public modules, and never a private name that is
 /// only listed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -552,6 +551,7 @@ fn a_host_allows_no_more_than_it_names() {
     assert_eq!(policy.modules().collect::<Vec<_>>(), [(lib, version)]);
 }
 
+/// Set `MISE_PKG_TEST_GO` to a `go` program. It sends nothing.
 #[test]
 #[ignore = "needs Go"]
 fn go_agrees() {

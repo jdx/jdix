@@ -289,7 +289,20 @@ fn an_old_line_of_a_private_module_is_never_sent() {
     );
     let before = fs::read_to_string(&main).unwrap();
     fs::write(&main, imports).unwrap();
-    assert_eq!(build(&text).status.code(), Some(1));
+    let out = build(&text);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("no required module has the package"), "{err}");
+    let why = "git.corp.example/secret/tool@v0.1.0 is only listed in a go.sum, and your GOPRIVATE \
+               keeps it private, so jdix did not ask for it.";
+    assert!(err.contains(why), "{err}");
+    // What it prints is a command that works, and names this module alone.
+    let command = err.lines().last().unwrap().trim();
+    let allow = "--allow go-proxy:module=git.corp.example/secret/tool@v0.1.0";
+    assert!(
+        command.ends_with(&format!("jdix trust {allow} {}", go.root())),
+        "{command}"
+    );
     let sent = go.sent();
     assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
     fs::write(&main, before).unwrap();
@@ -315,6 +328,21 @@ fn an_old_line_of_a_private_module_is_never_sent() {
         let text = stdout(&out).replace('\r', "");
         assert!(text.contains(kept), "{text}");
     }
+    assert_eq!(go.sent(), [""; 0]);
+}
+
+/// Nothing is said about a build that needs no module.
+#[test]
+fn a_build_that_needs_no_module_says_nothing() {
+    let go = Go::new(&[LIB]);
+    let main = "package main\n\nfunc main() {}\n";
+    fs::write(go.fx.flake.join("main.go"), main).unwrap();
+    let file = go.fx.flake.join("go.mod");
+    let text = fs::read_to_string(&file).unwrap();
+    let kept = text.lines().filter(|line| !line.contains(LIB.0));
+    fs::write(&file, kept.collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    let err = stderr(&go.fresh(&[], &["build", ".#one"]));
+    assert!(!err.contains("getting"), "{err}");
     assert_eq!(go.sent(), [""; 0]);
 }
 

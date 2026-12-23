@@ -216,10 +216,92 @@ pub fn allowed(
         }
         Error::msg(text)
     })?;
+    note_withheld(flake, requests, &chosen, &granted)?;
     if !earlier && !offline {
         tell(requests);
     }
     Ok(chosen)
+}
+
+/// A private module that is only listed in a `go.sum`, so that a build goes on
+/// without it, until it turns out to need it after all.
+struct Withheld {
+    module: Module,
+    setting: &'static str,
+    /// What allows its name. None for a flake that is no local project.
+    command: Option<String>,
+}
+
+static WITHHELD: std::sync::Mutex<Vec<Withheld>> = std::sync::Mutex::new(Vec::new());
+
+fn withheld() -> std::sync::MutexGuard<'static, Vec<Withheld>> {
+    let list = WITHHELD.lock();
+    list.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keep what `chosen` leaves out of `requests`, for [explain].
+fn note_withheld(
+    flake: &Flake,
+    requests: &[GoProxyRequest],
+    chosen: &PublicGoProxy,
+    granted: &Granted,
+) -> Result<()> {
+    let mut left_out = owned(requests.iter().flat_map(GoProxyRequest::modules));
+    for module in owned(chosen.modules()) {
+        left_out.remove(&module);
+    }
+    if left_out.is_empty() {
+        return Ok(());
+    }
+    let setting = user_settings()?.private_setting();
+    let mut list = withheld();
+    for module in left_out {
+        let grant = Grant::go_proxy_module(&name(&module)).map_err(fail)?;
+        let grants = [(grant, None)];
+        let command = (!flake.is_remote())
+            .then(|| allow_commands(&flake.root, &named(flake), &grants, &granted.first));
+        list.push(Withheld {
+            module,
+            setting,
+            command,
+        });
+    }
+    Ok(())
+}
+
+/// What to add to an error about a Go module or package that a build doesn't
+/// have, if the user's settings kept its name from the proxy.
+pub fn explain(error: &str) -> Option<String> {
+    let list = withheld();
+    let found = list
+        .iter()
+        .find(|withheld| lacks(error, &withheld.module))?;
+    let mut text = format!(
+        "{} is only listed in a go.sum, and your {} keeps it private, so jdix did not ask for it. \
+         If the build needs it, require it in go.mod.",
+        name(&found.module),
+        found.setting
+    );
+    if let Some(command) = &found.command {
+        text += &format!(" If the public proxy may learn this name, run:\n  {command}");
+    }
+    Some(visible(&text))
+}
+
+/// Whether the error of a build is about `module`, or a package that is in it if
+/// it is anywhere.
+fn lacks(error: &str, module: &Module) -> bool {
+    let word = |before: &str| {
+        let (_, rest) = error.split_once(before)?;
+        rest.split([' ', '\n', ',', ';', ':']).next()
+    };
+    if let Some(asked) = word("requires host approval to get ") {
+        return asked == name(module);
+    }
+    let package = word("no required module has the package ");
+    package
+        .and_then(|package| package.strip_prefix(&*module.0))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Why nothing may be sent.
@@ -246,10 +328,12 @@ fn approve(
 
 /// One line about what the proxy gets to know. A module counts once, and only if
 /// it seems to be needed. Every such module is allowed, or the build stopped.
+/// If none is needed, the build fails without a request.
 fn tell(requests: &[GoProxyRequest]) {
     let required = requests.iter().flat_map(GoProxyRequest::required);
     let paths: BTreeSet<&str> = required.map(|(path, _)| path).collect();
     let (count, names) = match paths.len() {
+        0 => return,
         1 => ("1 Go module".into(), "its name"),
         count => (format!("{count} Go modules"), "their names"),
     };

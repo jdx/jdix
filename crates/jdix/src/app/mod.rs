@@ -311,7 +311,10 @@ pub fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Exit(code)) => ExitCode::from(code),
         Err(err) => {
-            print_error(&err);
+            match go_proxy::explain(&err.to_string()) {
+                Some(why) => print_error(&Error::msg(format!("{err}\n{why}"))),
+                None => print_error(&err),
+            }
             if matches!(err, Error::Usage(_)) {
                 eprintln!("Try '{} --help' for more information.", program.name());
             }
