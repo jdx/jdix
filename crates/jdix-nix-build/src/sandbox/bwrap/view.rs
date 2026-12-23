@@ -698,11 +698,14 @@ mod tests {
     }
 
     #[test]
-    fn builds_with_many_paths_work_with_a_low_namespace_limit() {
+    fn only_a_high_namespace_limit_lets_a_build_take_a_view() {
         if unavailable() {
             return;
         }
-        for (limit, starts) in [(3, LAUNCHER), (SPARE_NAMESPACES, NSENTER)] {
+        for (limit, starts) in [
+            (SPARE_NAMESPACES - 1, LAUNCHER),
+            (SPARE_NAMESPACES, NSENTER),
+        ] {
             // The limit only holds in the namespaces of this holder.
             let holder = Holder::start(true).unwrap();
             let run = holder
