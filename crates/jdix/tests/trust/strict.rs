@@ -1239,6 +1239,11 @@ fn every_message_with_a_trust_command_is_tested() {
             "a_message_about_go_modules_allows_no_code",
         ),
         (
+            "go_proxy.rs",
+            "note_withheld",
+            "a_message_about_go_modules_allows_no_code",
+        ),
+        (
             "native.rs",
             "project_caches",
             "a_message_about_caches_allows_no_code",

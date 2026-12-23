@@ -490,6 +490,11 @@ fn only_an_ignored_project_gets_no_modules() {
             assert_eq!(go.sent(), [""; 0]);
         }
     }
+    // The ignore could be in a place that can't be used.
+    let out = go.fresh(&[("JDIX_TRUST_DIR", "relative")], &["build", ".#one"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("JDIX_TRUST_DIR is set, but"));
+    assert_eq!(go.sent(), [""; 0]);
     // Damaged grants allow nothing, which public modules don't need. But nobody
     // can tell what a refusal says that others can write to.
     let id = jdix_trust::project_id(&go.fx.flake).unwrap();
@@ -729,4 +734,20 @@ fn a_message_about_go_modules_allows_no_code() {
         assert_eq!(store.answer(&go.fx.flake).unwrap(), None);
     }
     assert_success(&go.with(PRIVATE_ALL, &["build", ".#one"]));
+
+    // The same for a module that turns out to be needed.
+    assert_success(&go.jdix(&["trust", "--untrust"]));
+    fs::write(go.fx.flake.join("go.sum"), go_sum(&[PRIVATE, LIB])).unwrap();
+    let main = format!(
+        "package main\n\nimport _ \"{}\"\nfunc main() {{}}\n",
+        PRIVATE.0
+    );
+    fs::write(go.fx.flake.join("main.go"), main).unwrap();
+    let out = go.fresh(&[("GOPRIVATE", "git.corp.example")], &["build", ".#one"]);
+    let err = stderr(&out);
+    let command = err.lines().last().unwrap().trim();
+    assert!(command.starts_with(&base), "{err}");
+    go.run_printed(command);
+    assert_eq!(store.answer(&go.fx.flake).unwrap(), None);
+    assert!(store.load(&go.fx.flake).unwrap().project().is_some());
 }
