@@ -140,7 +140,7 @@ fn unique<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 pub(super) fn parse(text: &str) -> Result<Lock, Error> {
-    if text.len() > 256 * 1024 {
+    if text.len() > super::MAX_LOCK_BYTES {
         return Err(Error::Limit);
     }
     let Object(lock) =
@@ -155,7 +155,7 @@ pub(super) fn parse(text: &str) -> Result<Lock, Error> {
     if !lock.nodes.contains_key(&lock.root) {
         return Err(Error::MissingNode(lock.root));
     }
-    let mut remaining: usize = 4096;
+    let mut remaining = super::MAX_INPUTS;
     for (id, node) in &lock.nodes {
         check_name(id)?;
         if let Some(parent) = &node.parent {

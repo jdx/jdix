@@ -8,6 +8,7 @@ mod evaluations;
 mod go_proxy;
 mod inputs;
 mod support;
+mod trust;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1368,7 +1369,12 @@ fn flake_cache_grants_apply_without_the_flag() {
 
     let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
     assert_success(&out);
-    assert_eq!(stdout(&out), format!("removed every grant for {root}\n"));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "removed every grant for {root}\nrecorded that {root} is not trusted\nA command that you type there, such as 'jdix dev', trusts it again, and in CI it is trusted for each run. To ignore it for good, run:\n  jdix trust --ignore {root}\n"
+        )
+    );
 }
 
 /// A cache grant for a flake that `dir` selects is pinned to that flake's
@@ -1496,7 +1502,9 @@ fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
 /// A build from `dir` ignores the caches of its `jdix.toml` and prints the
 /// commands that grant them; after running those, the build uses them.
 fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     other_cache_in_jdix_toml(fx, dir);
+    support::private(&[dir, &dir.join("jdix.toml")]);
     let build = || {
         let mut command = fx.jdix();
         command
@@ -1517,6 +1525,16 @@ fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
         .unwrap_or_else(|| panic!("{err}"));
     assert!(line.starts_with("jdix trust "), "{line}");
     assert!(line.ends_with(&format!(" {}", dir.display())), "{line}");
+    // Another account's project is named, and that changes nothing else.
+    let file = dir.join("jdix.toml");
+    let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    let named = format!("other accounts can write to {}", file.display());
+    assert!(!err.contains(&named), "{err}");
+    mode(0o666);
+    let theirs = build();
+    assert_eq!(theirs.status.code(), Some(1));
+    assert!(stderr(&theirs).contains(&named), "{}", stderr(&theirs));
+    mode(0o600);
     run_printed(fx, line);
 
     let out = build();
@@ -1701,10 +1719,8 @@ fn untrust_removes_an_unreadable_project_file() {
     assert_eq!(out.status.code(), Some(1));
     let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
     assert_success(&out);
-    assert_eq!(
-        stdout(&out),
-        format!("removed every grant for {}\n", fx.flake.display())
-    );
+    let first = format!("removed every grant for {}\n", fx.flake.display());
+    assert!(stdout(&out).starts_with(&first), "{}", stdout(&out));
     assert!(!file.exists());
 }
 
@@ -1717,23 +1733,40 @@ fn trust_records_and_revokes_grants() {
         assert_success(&out);
         stdout(&out)
     };
-    assert_eq!(trust(&["--show"]), format!("{root} has no grants\n"));
-    assert_eq!(trust(&[]), format!("allowed project for {root}\n"));
+    let shown = trust(&["--show"]);
+    let first = format!("{root} has no grants\n  answer: no answer for the whole project\n");
+    assert!(shown.starts_with(&first), "{shown}");
     assert_eq!(
-        trust(&[]),
+        trust(&["--allow", "project"]),
+        format!("allowed project for {root}\n")
+    );
+    assert_eq!(
+        trust(&["--allow", "project"]),
         format!("project was already allowed for {root}\n")
     );
+    let said = trust(&[]).starts_with(&format!("trusted {root}\n"));
+    assert!(said, "the first line names the project");
+    assert_eq!(trust(&[]), format!("{root} was already trusted\n"));
     assert_eq!(
         trust(&["--allow", "env:API_URL"]),
         format!("allowed env:API_URL for {root}\n")
     );
     assert_eq!(
         trust(&["--revoke", "env:api_url"]),
-        "revoked 1 grant(s) matching env:api_url\n"
+        format!(
+            "revoked 1 grant(s) matching env:api_url\n\
+             {root} is still trusted; to take that back, run:\n  jdix trust --untrust {root}\n"
+        )
     );
     assert_eq!(
         trust(&["--untrust"]),
-        format!("removed every grant for {root}\n")
+        format!(
+            "removed every grant for {root}\nrecorded that {root} is not trusted\nA command that you type there, such as 'jdix dev', trusts it again, and in CI it is trusted for each run. To ignore it for good, run:\n  jdix trust --ignore {root}\n"
+        )
+    );
+    assert_eq!(
+        trust(&["--untrust"]),
+        format!("{root} had no grants\n{root} was recorded as not trusted already\n")
     );
 
     let out = fx
@@ -2589,6 +2622,120 @@ fn a_lock_with_a_hash_can_be_repeated_before_the_first_commit() {
         }
         assert!(texts.iter().all(|text| *text == texts[0]));
     }
+}
+
+#[test]
+fn lock_commands_warn_about_a_lock_that_git_does_not_track() {
+    let fx = Fixture::new();
+    for sub in ["", "sub", "it's"] {
+        let root = fx.base.join(format!("untracked-{sub}"));
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &fx.base)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        let lock = dir.canonicalize().unwrap().join("flake.lock");
+        // The command that a warning prints, if there is one.
+        let command = |args: &[&str]| {
+            let out = fx.jdix().current_dir(&dir).args(args).output().unwrap();
+            assert_success(&out);
+            let text = String::from_utf8(out.stderr).unwrap();
+            let line = text.lines().find(|line| line.contains("does not track"))?;
+            assert!(line.contains(&lock.display().to_string()), "{line}");
+            Some(line.split_once("; run: ").unwrap().1.to_owned())
+        };
+        let warns = |args: &[&str]| command(args).is_some();
+        // Outside a repository, every file is part of the source.
+        assert!(!warns(&["lock"]));
+        fs::remove_file(&lock).unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "flake.nix"]);
+        // The new lock, the kept one and an ignored one.
+        assert!(warns(&["lock"]));
+        let text = fs::read_to_string(&lock).unwrap();
+        assert!(warns(&["lock"]) && warns(&["update"]));
+        assert!(!warns(&["-q", "lock"]));
+        fs::write(dir.join(".gitignore"), "flake.lock\n").unwrap();
+        let printed = command(&["lock"]).unwrap();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), text);
+        // The command works as it is, in any directory and for an ignored file too.
+        let status = std::process::Command::new("sh")
+            .args(["-c", &printed])
+            .current_dir(&fx.base)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{printed}");
+        assert!(!warns(&["lock"]));
+        git(&["rm", "-q", "--cached", "flake.lock"]);
+        assert!(warns(&["lock"]));
+        // The index has it, with or without its contents.
+        git(&["add", "-f", "-N", "flake.lock"]);
+        assert!(!warns(&["lock"]));
+        git(&["add", "-f", "flake.lock"]);
+        assert!(!warns(&["lock"]) && !warns(&["update"]));
+    }
+}
+
+// Git reads a path as a pattern, unless it is told not to.
+#[test]
+fn the_printed_command_adds_only_the_lock_that_it_names() {
+    let fx = Fixture::new();
+    let root = fx.base.join("patterns");
+    let git = |script: &str| {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for name in ["a[1]", "a1"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(
+            root.join(name).join("flake.nix"),
+            "{ outputs = { self }: { }; }\n",
+        )
+        .unwrap();
+        fs::write(root.join(name).join("flake.lock"), "{}\n").unwrap();
+    }
+    fs::remove_file(root.join("a[1]/flake.lock")).unwrap();
+    git("git init -q && git add '*flake.nix'");
+    let out = fx
+        .jdix()
+        .current_dir(root.join("a[1]"))
+        .arg("lock")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = String::from_utf8(out.stderr).unwrap();
+    let (_, command) = text.split_once("; run: ").unwrap();
+    git(command.lines().next().unwrap());
+    assert_eq!(
+        git("git ls-files"),
+        "a1/flake.nix\na[1]/flake.lock\na[1]/flake.nix\n"
+    );
 }
 
 #[test]
@@ -3454,6 +3601,18 @@ fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
 /// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
 #[cfg(target_os = "linux")]
 fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
+    let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
+    keep_capture_with(fx, drv, variables, functions);
+}
+
+/// [keep_capture] with exactly these functions.
+#[cfg(target_os = "linux")]
+fn keep_capture_with(
+    fx: &Fixture,
+    drv: &str,
+    variables: serde_json::Value,
+    functions: serde_json::Value,
+) {
     use jdix_flake::realise::{Prefix, Runtime};
     let mut prefix = Prefix::new(&fx.root).unwrap();
     prefix.retain(drv, &prefix.path()).unwrap();
@@ -3461,7 +3620,7 @@ fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
         .unwrap()
         .publish(&serde_json::json!({
             "env": {
-                "bashFunctions": { "greet": " \n    echo captured\n" },
+                "bashFunctions": functions,
                 "variables": variables,
             },
             "outputs": {},
@@ -3555,24 +3714,18 @@ const CODE_BEARING: [&str; 5] = [
     "PYTHONPATH",
 ];
 
-/// The warnings for `names`, for a project with or without its own grant.
+/// The warning for `names`, with what makes them apply.
 #[cfg(target_os = "linux")]
-fn left_out(fx: &Fixture, names: &[&str], trusted: bool) -> String {
+fn left_out(fx: &Fixture, names: &[&str]) -> String {
     let root = fx.flake.display();
-    let first = if trusted {
-        String::new()
-    } else {
-        format!("jdix trust {root} && ")
-    };
-    names
-        .iter()
-        .map(|name| {
-            format!(
-                "warning: left out {name} from the dev shell: it can make other programs run code; \
-                 allow it with: {first}jdix trust --allow env:{name} {root}\n"
-            )
-        })
-        .collect()
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "warning: left out {} from the dev shell: {root} is not trusted. If you trust its code, run: \
+         jdix trust {root}\n",
+        names.join(", ")
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -3589,7 +3742,7 @@ const ENV_FORMATS: [&[&str]; 5] = [
 fn env_and_x_leave_out_variables_that_carry_code() {
     let fx = Fixture::new();
     keep_dev_shell(&fx, Some("echo hook-ran"));
-    let expected = left_out(&fx, &CODE_BEARING, false);
+    let expected = left_out(&fx, &CODE_BEARING);
     for args in ENV_FORMATS {
         let out = fx.jdix().args(args).output().unwrap();
         assert_success(&out);
@@ -3617,13 +3770,39 @@ fn env_and_x_leave_out_variables_that_carry_code() {
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
 #[cfg(target_os = "linux")]
-const STEERING: [&str; 60] = [
+const STEERING: [&str; 112] = [
+    "AC_APPCIRCLE",
+    "AGOLA_REPOSITORY_URL",
     "ALL_PROXY",
+    "APPCENTER_BUILD_ID",
     "APPDATA",
+    "APPVEYOR",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "BUILD_NUMBER",
     "CARGO_REGISTRY_INDEX",
+    "CF_BUILD_ID",
     "CI",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CI_NAME",
+    "CI_XCODE_PROJECT",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "CONTINUOUS_INTEGRATION",
     "CURL_CA_BUNDLE",
     "CURL_HOME",
+    "DRONE",
+    "DSARI",
+    "EARTHLY_CI",
+    "FLOWCI_JOB_BUILD_NUM",
+    "GERRIT_PROJECT",
+    "GITEA_ACTIONS",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
     "GIT_ALLOW_PROTOCOL",
     "GIT_SSL_CAINFO",
     "GIT_SSL_CAPATH",
@@ -3640,13 +3819,23 @@ const STEERING: [&str; 60] = [
     "GOPROXY",
     "GOSUMDB",
     "GOVCS",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
     "HTTPS_PROXY",
     "HTTP_PROXY",
+    "HUDSON_URL",
     "JDIX_EXTRA_SUBSTITUTERS",
     "JDIX_TRUST_DIR",
+    "JENKINS_URL",
+    "JOB_URL",
+    "JX_CHART_REPOSITORY",
     "Jdix_Root",
+    "LAYERCI",
     "LOCALAPPDATA",
+    "MAGNUM",
     "MISE_TRUSTED_CONFIG_PATHS",
+    "NETLIFY",
+    "NEVERCODE",
     "NIX_BUILD_SHELL",
     "NIX_CACHE_HOME",
     "NIX_CONFIG",
@@ -3660,29 +3849,51 @@ const STEERING: [&str; 60] = [
     "NIX_STATE_HOME",
     "NIX_STORE_DIR",
     "NIX_USER_CONF_FILES",
+    "NODE",
     "NODENV_ROOT",
     "NODE_BUILD_MIRROR_URL",
     "NODE_DEFAULT_PACKAGES_FILE",
+    "NOW_BUILDER",
     "NO_PROXY",
     "NVM_DIR",
     "PROGRAMDATA",
+    "PROW_JOB_ID",
     "PYENV_ROOT",
+    "RENDER",
+    "RUN_ID",
     "RUSTUP_DIST_SERVER",
     "RUSTUP_UPDATE_ROOT",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
     "SSL_CERT_DIR",
     "SSL_CERT_FILE",
+    "STRIDER",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
     "USERPROFILE",
+    "VELA_BUILD_NUMBER",
+    "VERCEL",
+    "XCS",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_DIRS",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "__MISE_DIFF",
+    "bamboo_planKey",
     "https_proxy",
 ];
 
+/// A value with which every name counts: some do only with a value that names
+/// a CI service.
+#[cfg(target_os = "linux")]
+const STEERING_VALUE: &str = "/s/heroku/builds.sr.ht";
+
 /// Names that only look like one of [STEERING], or are ordinary settings.
 #[cfg(target_os = "linux")]
-const NOT_STEERING: [&str; 7] = [
+const NOT_STEERING: [&str; 9] = [
+    "BUILD_ID",
     "CI_PROJECT_DIR",
     "GOPATH",
     "GOPROXY_URL",
@@ -3690,6 +3901,7 @@ const NOT_STEERING: [&str; 7] = [
     "MISERY",
     "MY_JDIX_ROOT",
     "NIX_PATH",
+    "NODE_ENV",
 ];
 
 /// Without a grant, no format and no command gets a variable that steers the
@@ -3702,29 +3914,19 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
         "PATH": { "type": "exported", "value": "/s/bin" },
     });
     for name in STEERING.iter().chain(&NOT_STEERING) {
-        variables[*name] = serde_json::json!({ "type": "exported", "value": "/s/set" });
+        variables[*name] = serde_json::json!({ "type": "exported", "value": STEERING_VALUE });
     }
     keep_dev_shell_of(&fx, variables);
-    let root = fx.flake.display();
-    let warnings = |granted: &[&str], first: &str| -> String {
-        STEERING
-            .iter()
-            .filter(|name| !granted.contains(name))
-            .map(|name| {
-                format!(
-                    "warning: left out {name} from the dev shell: it can change what jdix, mise, \
-                     Nix or Go trust or fetch; allow it with: {first}jdix trust --allow \
-                     env:{name} {root}\n"
-                )
-            })
-            .collect()
+    let warnings = |granted: &[&str]| -> String {
+        let names = STEERING.iter().filter(|name| !granted.contains(name));
+        left_out(&fx, &names.copied().collect::<Vec<_>>())
     };
     // The names set by a line of any format, or by `env` in the command.
     let set = |text: &str, name: &str| {
         [
-            format!("{name}=/s/set"),
-            format!("{name}='/s/set'"),
-            format!("set -gx {name} '/s/set'"),
+            format!("{name}={STEERING_VALUE}"),
+            format!("{name}='{STEERING_VALUE}'"),
+            format!("set -gx {name} '{STEERING_VALUE}'"),
             format!("\"{name}\":{{"),
         ]
         .iter()
@@ -3734,8 +3936,8 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
             })
         })
     };
-    let check = |granted: &[&str], first: &str| {
-        let expected = warnings(granted, first);
+    let check = |granted: &[&str]| {
+        let expected = warnings(granted);
         for args in ENV_FORMATS
             .into_iter()
             .chain([&["x", "--", "/usr/bin/env"][..]])
@@ -3755,23 +3957,89 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     let trust = |args: &[&str]| {
         assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
     };
-    check(&[], &format!("jdix trust {root} && "));
-    trust(&[]);
-    check(&[], "");
-    for name in ["CI", "GOPROXY", "JDIX_TRUST_DIR", "https_proxy"] {
+    check(&[]);
+    trust(&["--allow", "project"]);
+    check(&[]);
+    for name in [
+        "BUILDKITE",
+        "CI",
+        "GOPROXY",
+        "JDIX_TRUST_DIR",
+        "https_proxy",
+    ] {
         trust(&["--allow", &format!("env:{name}")]);
         // Proxies are read in both cases, so one grant covers both.
         let granted = match name {
             "https_proxy" => &["https_proxy", "HTTPS_PROXY"][..],
             _ => &[name],
         };
-        check(granted, "");
+        check(granted);
         trust(&["--revoke", &format!("env:{name}")]);
     }
     let grants: Vec<String> = STEERING.iter().map(|n| format!("env:{n}")).collect();
     let all: Vec<&str> = grants.iter().flat_map(|g| ["--allow", g]).collect();
     trust(&all);
-    check(&STEERING, "");
+    check(&STEERING);
+    trust(&["--untrust"]);
+    check(&[]);
+    // One answer for all of them.
+    trust(&[]);
+    check(&STEERING);
+}
+
+/// A path of the shell's own output becomes one below the current directory,
+/// so an ordinary value with one can mean something else in the end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directorys_name_cannot_change_what_a_kept_variable_means() {
+    use jdix_flake::realise::Runtime;
+    let fx = Fixture::new();
+    let own = "/nix/store/aaaa-shell";
+    let exported = |value: String| serde_json::json!({ "type": "exported", "value": value });
+    let variables = serde_json::json!({
+        "PATH": exported("/s/bin".into()),
+        "GOFLAGS": exported(format!("-tags={own}")),
+        "JOB_URL": exported(format!("file://{own}/job")),
+        "NODE": exported(format!("{own}/bin/node")),
+        "GOROOT": exported(format!("{own}/go")),
+    });
+    keep_dev_shell_of(&fx, variables);
+    let system = support::system();
+    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    kept["outputs"] = serde_json::json!({ "out": own });
+    runtime.publish(&kept).unwrap();
+    drop(runtime);
+    let names = ["GOFLAGS", "JOB_URL", "NODE"];
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    for granted in [false, true] {
+        if granted {
+            trust(&["--allow", "project"]);
+            for name in names {
+                trust(&["--allow", &format!("env:{name}")]);
+            }
+        }
+        for dir in ["heroku-app", "builds.sr.ht", "a -toolexec=x", "plain"] {
+            let cwd = fx.flake.join(dir);
+            fs::create_dir_all(&cwd).unwrap();
+            for args in ENV_FORMATS
+                .into_iter()
+                .chain([&["x", "--", "/usr/bin/env"][..]])
+            {
+                let out = fx.jdix().current_dir(&cwd).args(args).output().unwrap();
+                assert_success(&out);
+                let (text, warnings) = (stdout(&out), stderr(&out));
+                assert!(text.contains("GOROOT"), "{dir} {args:?}: {text}");
+                for name in names {
+                    assert_eq!(text.contains(name), granted, "{dir} {args:?}: {text}");
+                    assert_ne!(warnings.contains(name), granted, "{dir}: {warnings}");
+                }
+            }
+        }
+    }
 }
 
 /// The caller's own values stay, also where the shell only assigns a name.
@@ -3786,6 +4054,7 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
             "GOPRIVATE": { "type": "exported", "value": "" },
             "GONOPROXY": { "type": "var", "value": "none" },
             "GOFLAGS": { "type": "exported", "value": "-mod=vendor -trimpath" },
+            "NODE": { "type": "exported", "value": "/s/bin/node" },
         }),
     );
     let out = fx
@@ -3799,8 +4068,14 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
     let text = stdout(&out);
     assert!(text.contains("GOPRIVATE=mine\n"), "{text}");
     assert!(text.contains("GONOPROXY=mine\n"), "{text}");
+    // An ordinary value of a name that can mean CI is the shell's own.
+    assert!(text.contains("NODE=/s/bin/node\n"), "{text}");
     assert!(text.contains("GOFLAGS=-mod=vendor -trimpath\n"), "{text}");
-    assert_eq!(stderr(&out).matches("left out").count(), 2);
+    assert!(
+        stderr(&out).contains("left out GONOPROXY, GOPRIVATE from"),
+        "{}",
+        stderr(&out)
+    );
     // An explicit `dev` applies the whole shell, as before.
     let out = fx
         .jdix()
@@ -3856,9 +4131,8 @@ fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
         !text.contains("/s/trust") && !text.contains("/s/x.so"),
         "{text}"
     );
-    assert_eq!(
-        warnings.matches("left out DIRENV_").count(),
-        3,
+    assert!(
+        warnings.contains("left out DIRENV_CONFIG, DIRENV_DIFF, DIRENV_DIR from"),
         "{warnings}"
     );
     // The stand-in does obey them in the whole shell.
@@ -3867,8 +4141,8 @@ fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
     assert!(text.contains("JDIX_TRUST_DIR=/s/trust\n"), "{text}");
 }
 
-/// stdenv sets `SHELL` in every shell, so the caller's stays and nothing is
-/// said about it.
+/// stdenv sets `SHELL` and `XDG_DATA_DIRS` in most shells, so the caller's stay
+/// and nothing is said about it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_data_only_shell_keeps_the_callers_shell_silently() {
@@ -3878,6 +4152,7 @@ fn a_data_only_shell_keeps_the_callers_shell_silently() {
         serde_json::json!({
             "PATH": { "type": "exported", "value": "/s/bin" },
             "SHELL": { "type": "exported", "value": "/s/theirs" },
+            "XDG_DATA_DIRS": { "type": "exported", "value": "/s/theirs" },
         }),
     );
     let trust = |args: &[&str]| {
@@ -3885,7 +4160,12 @@ fn a_data_only_shell_keeps_the_callers_shell_silently() {
     };
     let run = |args: &[&str]| {
         let mut jdix = fx.jdix();
-        let out = jdix.args(args).env("SHELL", "/mine").output().unwrap();
+        let out = jdix
+            .args(args)
+            .env("SHELL", "/mine")
+            .env("XDG_DATA_DIRS", "/mine")
+            .output()
+            .unwrap();
         assert_success(&out);
         assert_eq!(stderr(&out), "", "{args:?}");
         stdout(&out)
@@ -3900,9 +4180,21 @@ fn a_data_only_shell_keeps_the_callers_shell_silently() {
             .lines()
             .any(|l| l == "SHELL=/s/theirs")
     );
-    trust(&[]);
-    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    trust(&["--allow", "project"]);
+    let text = run(&x);
+    assert!(text.lines().any(|l| l == "SHELL=/mine"));
+    assert!(text.lines().any(|l| l == "XDG_DATA_DIRS=/mine"));
+    // An old grant for each, or one yes.
+    trust(&["--allow", "env:XDG_DATA_DIRS"]);
+    assert!(run(&["env"]).contains("XDG_DATA_DIRS='/s/theirs'"));
+    let both = "XDG_DATA_DIRS=/s/theirs:/mine";
+    assert!(run(&x).lines().any(|l| l == both));
     trust(&["--allow", "env:SHELL"]);
+    assert!(run(&x).lines().any(|l| l == "SHELL=/s/theirs"));
+    trust(&["--untrust"]);
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    trust(&[]);
+    assert!(run(&x).lines().any(|l| l == both));
     for args in ENV_FORMATS {
         assert!(run(args).contains("/s/theirs"), "{args:?}");
     }
@@ -3922,7 +4214,8 @@ fn a_jdix_inside_a_data_only_shell_keeps_the_users_trust_store() {
             "JDIX_TRUST_DIR": { "type": "exported", "value": other },
         }),
     );
-    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let allow = ["trust", "--allow", "project"];
+    assert_success(&fx.jdix().args(allow).output().unwrap());
     let show = ["trust", "--show"];
     let outside = fx.jdix().args(show).output().unwrap();
     let inside = fx
@@ -3980,9 +4273,9 @@ fn an_env_grant_lets_one_variable_through() {
     // Without the project grant it does not apply.
     trust(&["--allow", "env:pythonpath"]);
     let out = fx.jdix().args(["env", "--zsh"]).output().unwrap();
-    assert_eq!(stderr(&out), left_out(&fx, &CODE_BEARING, false));
-    trust(&[]);
-    let rest = left_out(&fx, &CODE_BEARING[..4], true);
+    assert_eq!(stderr(&out), left_out(&fx, &CODE_BEARING));
+    trust(&["--allow", "project"]);
+    let rest = left_out(&fx, &CODE_BEARING[..4]);
     for args in ENV_FORMATS {
         let out = fx.jdix().args(args).output().unwrap();
         assert_success(&out);
@@ -4008,11 +4301,10 @@ fn an_env_grant_lets_one_variable_through() {
     trust(&["--revoke", "env:PYTHONPATH"]);
     let (text, warnings) = x();
     assert!(!text.contains("PYTHONPATH="), "{text}");
-    assert_eq!(warnings, left_out(&fx, &CODE_BEARING, true));
+    assert_eq!(warnings, left_out(&fx, &CODE_BEARING));
 }
 
-/// `jdix trust` records grants at the Git root, also for a `path:` flake
-/// below it, so that is where they are looked up.
+/// The command for a `path:` flake below a Git root is for that source.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
@@ -4031,17 +4323,8 @@ fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
     };
     let (text, warnings) = env();
     assert!(!text.contains("PYTHONPATH"), "{text}");
-    let printed = warnings
-        .lines()
-        .find_map(|line| {
-            line.contains(" PYTHONPATH ")
-                .then(|| line.split_once("allow it with: ").unwrap().1)
-        })
-        .unwrap();
-    for command in printed.split(" && ") {
-        let args = command.strip_prefix("jdix ").unwrap().split(' ');
-        assert_success(&fx.jdix().args(args).output().unwrap());
-    }
+    let (_, printed) = warnings.split_once("run: ").unwrap();
+    run_in_shell(&fx, printed);
     let (text, warnings) = env();
     assert!(text.contains("PYTHONPATH='/s/python'"), "{text}");
     assert!(!warnings.contains("PYTHONPATH"), "{warnings}");
@@ -4090,18 +4373,19 @@ fn printed_trust_commands_are_for_the_source_that_asks() {
         };
         let (_, text, warnings) = env(&[]);
         assert!(!text.contains("NODE_OPTIONS"), "{text}");
-        let line = warnings
-            .lines()
-            .find(|line| line.contains(" NODE_OPTIONS "))
-            .unwrap();
-        run_in_shell(&fx, line.split_once("allow it with: ").unwrap().1);
+        assert!(warnings.contains("NODE_OPTIONS"), "{warnings}");
+        let (_, line) = warnings.split_once("run: ").unwrap();
+        run_in_shell(&fx, line);
         let (_, text, warnings) = env(&[]);
         assert!(text.contains("NODE_OPTIONS="), "{text}");
         assert!(!warnings.contains("NODE_OPTIONS"), "{warnings}");
 
+        let untrust = format!("path:{}?dir=sub", source.display());
+        let out = fx.jdix().args(["trust", "--untrust", &untrust]).output();
+        assert_success(&out.unwrap());
         let (ok, _, refusal) = env(&["--hook"]);
         assert!(!ok);
-        let (_, line) = refusal.split_once("allow it with:\n  ").unwrap();
+        let (_, line) = refusal.split_once("its code, run:\n  ").unwrap();
         run_in_shell(&fx, line);
         let (ok, text, errors) = env(&["--hook"]);
         assert!(ok, "{errors}");
@@ -4109,9 +4393,8 @@ fn printed_trust_commands_are_for_the_source_that_asks() {
 
         // Which project has the grants.
         let store = jdix_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap();
-        let grants = store.load(&source).unwrap();
-        assert!(grants.project().is_some());
-        assert_eq!(grants.env_names(), ["NODE_OPTIONS"]);
+        let answer = store.answer(&source).unwrap();
+        assert_eq!(answer, Some(jdix_trust::Answer::Trusted));
         for other in [
             around.ok(),
             Some(fx.flake.canonicalize().unwrap()),
@@ -4143,7 +4426,7 @@ fn a_printed_hook_command_works_for_a_source_in_a_worktree() {
             .unwrap()
     };
     let refusal = stderr(&hook());
-    let (_, line) = refusal.split_once("allow it with:\n  ").unwrap();
+    let (_, line) = refusal.split_once("its code, run:\n  ").unwrap();
     run_in_shell(&fx, line);
     let out = hook();
     assert_success(&out);
@@ -4180,7 +4463,7 @@ fn a_printed_hook_command_validates_the_same_files() {
                 .unwrap()
         };
         let refusal = stderr(&hook());
-        let (_, line) = refusal.split_once("allow it with:\n  ").unwrap();
+        let (_, line) = refusal.split_once("its code, run:\n  ").unwrap();
         run_in_shell(&fx, line);
         let out = hook();
         assert_success(&out);
@@ -4249,13 +4532,7 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
     // Nothing that is removed from the source changes what the repository
     // allows, so the output says so, with the command that does.
     let mut line = String::new();
-    for args in [
-        &["--show"][..],
-        &["--revoke", "env:node_options"],
-        &["--revoke", "project"],
-        &["--untrust"],
-        &["--untrust"],
-    ] {
+    for args in [&["--show"][..], &["--revoke", "env:node_options"]] {
         let out = trust(args);
         assert_success(&out);
         let text = stdout(&out);
@@ -4266,6 +4543,20 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
         assert!(what.contains(&owner), "{args:?}: {text}");
         assert!(env().contains("NODE_OPTIONS="));
         line = command.to_owned();
+    }
+    // A no to the source also takes what the repository allows from it.
+    for (args, before, allowed) in [
+        (["--revoke", "project"], "--allow=project", true),
+        (["--untrust", "--"], "--allow=project", false),
+        (["--revoke", "project"], "--", false),
+    ] {
+        store.untrust(&source).unwrap();
+        store.clear_revoked(&source).unwrap();
+        assert_success(&trust(&[before]));
+        let out = trust(&args);
+        assert_success(&out);
+        assert_eq!(stdout(&out).contains("repository"), allowed, "{args:?}");
+        assert_eq!(env().contains("NODE_OPTIONS="), allowed, "{args:?}");
     }
     assert!(store.show(&source).unwrap().is_none());
     // Not for a variable or a kind that the repository does not allow.
@@ -4307,14 +4598,14 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
     for out in [env_hook(), x_hook()] {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(stdout(&out), "");
-        assert!(stderr(&out).contains("it is not trusted"));
+        assert!(stderr(&out).contains("is not trusted.\n"));
     }
     let grant = format!(
         "hook:.#devShells.{}.default=sha256:{}",
         support::system(),
         hex::encode(Sha256::digest(hook))
     );
-    for args in [&[][..], &["--allow", &grant]] {
+    for args in [["--allow", "project"], ["--allow", &grant]] {
         assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
     }
     let out = env_hook();
@@ -4336,7 +4627,7 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
     for out in [env_hook(), x_hook()] {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(stdout(&out), "");
-        assert!(stderr(&out).contains("it is not trusted"));
+        assert!(stderr(&out).contains("is not trusted.\n"));
     }
 }
 
@@ -4347,7 +4638,7 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
 fn a_shell_without_a_hook_is_whole_only_in_dev_and_the_shim() {
     let fx = Fixture::new();
     keep_dev_shell(&fx, None);
-    let expected = left_out(&fx, &CODE_BEARING, false);
+    let expected = left_out(&fx, &CODE_BEARING);
     let out = fx.jdix().args(["env", "--hook"]).output().unwrap();
     assert_success(&out);
     assert_eq!(stderr(&out), expected);
@@ -4421,7 +4712,10 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
         .output()
         .unwrap();
     assert_success(&out);
-    assert!(!stdout(&out).contains("BASH_FUNC_greet"));
+    // The caller's own function, and nothing of the shell.
+    let text = stdout(&out);
+    assert!(text.contains("echo mine"), "{text}");
+    assert!(!text.contains("captured"), "{text}");
 }
 
 #[test]

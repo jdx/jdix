@@ -1,5 +1,6 @@
 //! For a command that opens one flake for each of its outputs: say each
-//! warning once, and decide on each flake's settings once.
+//! warning once, and decide on each flake's settings once. Forward every other
+//! method, as a default could differ from what the policy inside does.
 use jdix_flake::nix_config::Applied;
 use jdix_flake::source::Flake;
 use jdix_flake::{Reporter, TrustPolicy};
@@ -82,6 +83,18 @@ impl<T: TrustPolicy> TrustPolicy for Trust<T> {
         requests: &[jdix_nix_build::GoProxyRequest],
     ) -> jdix_flake::Result<bool> {
         self.inner.go_modules(flake, requests)
+    }
+
+    fn go_proxy(
+        &self,
+        flake: &Flake,
+        requests: &[jdix_nix_build::GoProxyRequest],
+    ) -> jdix_flake::Result<Option<jdix_nix_build::PublicGoProxy>> {
+        self.inner.go_proxy(flake, requests)
+    }
+
+    fn go_settings(&self) -> jdix_flake::Result<jdix_nix_build::GoSettings> {
+        self.inner.go_settings()
     }
 }
 

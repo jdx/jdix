@@ -1,7 +1,10 @@
 //! Realize a plan once, then either relocate or capture a generated source.
 use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, STORE};
 use crate::derivation::{FixedSource, store::nix32};
-use crate::{BuildCache, BuildError, Fetcher, GoProxyRequest, LocalObject, Request, StoreOutput};
+use crate::{
+    BuildCache, BuildError, Fetcher, GoProxyRequest, LocalObject, PublicGoProxy, Request,
+    StoreOutput,
+};
 use jdix_store::source::{ClosureFiles, ClosureObject, SourceSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
@@ -63,7 +66,7 @@ pub(super) struct Asking<U, A>(U, A);
 
 pub(super) fn asking<U, A>(upstream: U, ask: A) -> Asking<U, A>
 where
-    A: FnMut(&[GoProxyRequest]) -> Result<bool, BuildError>,
+    A: FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError>,
 {
     Asking(upstream, ask)
 }
@@ -71,7 +74,7 @@ where
 impl<U, A> IntoFetcher for Asking<U, A>
 where
     U: IntoFetcher,
-    A: FnMut(&[GoProxyRequest]) -> Result<bool, BuildError>,
+    A: FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError>,
 {
     fn into_fetcher<'a>(self) -> Fetcher<'a>
     where
@@ -79,6 +82,13 @@ where
     {
         self.0.into_fetcher().asking_for_go_modules(self.1)
     }
+}
+
+/// A yes to all modules of a question, or a no.
+pub(super) fn all_or_none(
+    mut ask: impl FnMut(&[GoProxyRequest]) -> Result<bool, BuildError>,
+) -> impl FnMut(&[GoProxyRequest]) -> Result<Option<PublicGoProxy>, BuildError> {
+    move |requests| Ok(ask(requests)?.then(|| PublicGoProxy::for_requests(requests)))
 }
 
 pub(crate) struct Realization {

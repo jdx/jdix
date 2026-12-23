@@ -4,6 +4,7 @@ use super::flakeref::Installable;
 use super::flakeref::Outputs;
 use super::realise::select_outputs;
 use super::realise::{self, Purpose, Realised, Session};
+use super::trust::one_line;
 use super::{Context, Error, Result, store};
 use jdix_flake::batch::{Evaluated, Package};
 use jdix_flake::outputs::{Category, Unavailable};
@@ -89,7 +90,10 @@ pub fn build_all(ctx: &Context, cmd: Build) -> Result<()> {
                         ),
                         _ => ("unavailable", "nixpkgs does not allow it".to_owned()),
                     };
-                    ctx.warn(&format!("skipping package '{}': {text}", package.name));
+                    ctx.warn(&format!(
+                        "skipping package '{}': {text}",
+                        one_line(&package.name)
+                    ));
                     Selected::Skipped(reason)
                 }
             };
@@ -136,6 +140,9 @@ fn run(
             entries.push(skipped(name, reason));
             return Ok(());
         }
+        if let Ok(Target::Package(package, _)) = &target {
+            super::decide::build(ctx, package.flake);
+        }
         match target.and_then(|target| build_one(session, target)) {
             Ok(b) => {
                 entries.push(json(name, "built", &b));
@@ -177,7 +184,7 @@ fn run(
 /// Say which package of `--all` failed. An installable is named already.
 fn in_package(name: Option<&str>, err: Error) -> Error {
     match name {
-        Some(name) => Error::msg(format!("package '{name}': {err}")),
+        Some(name) => Error::msg(format!("package '{}': {err}", one_line(name))),
         None => err,
     }
 }
