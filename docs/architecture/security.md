@@ -88,7 +88,7 @@ If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jd
 
 `SHELL` is left out without a warning, because nixpkgs sets it to its own Bash in every shell. Yours stays, and `jdix trust --allow env:SHELL` lets the project's through.
 
-Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. So do search paths and toolchain settings such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
+Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. `GOFLAGS`, `NODE` and `JOB_URL` are always left out when they contain the path of the dev shell's own output, because that path becomes one below the current directory. Search paths and toolchain settings stay too, such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
 
 ## Single-user store model
 

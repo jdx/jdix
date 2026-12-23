@@ -3838,6 +3838,62 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     check(&STEERING, "");
 }
 
+/// A path of the shell's own output becomes one below the current directory,
+/// so an ordinary value with one can mean something else in the end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directorys_name_cannot_change_what_a_kept_variable_means() {
+    use jdix_flake::realise::Runtime;
+    let fx = Fixture::new();
+    let own = "/nix/store/aaaa-shell";
+    let exported = |value: String| serde_json::json!({ "type": "exported", "value": value });
+    let variables = serde_json::json!({
+        "PATH": exported("/s/bin".into()),
+        "GOFLAGS": exported(format!("-tags={own}")),
+        "JOB_URL": exported(format!("file://{own}/job")),
+        "NODE": exported(format!("{own}/bin/node")),
+        "GOROOT": exported(format!("{own}/go")),
+    });
+    keep_dev_shell_of(&fx, variables);
+    let system = support::system();
+    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    kept["outputs"] = serde_json::json!({ "out": own });
+    runtime.publish(&kept).unwrap();
+    drop(runtime);
+    let names = ["GOFLAGS", "JOB_URL", "NODE"];
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    for granted in [false, true] {
+        if granted {
+            trust(&[]);
+            for name in names {
+                trust(&["--allow", &format!("env:{name}")]);
+            }
+        }
+        for dir in ["heroku-app", "builds.sr.ht", "a -toolexec=x", "plain"] {
+            let cwd = fx.flake.join(dir);
+            fs::create_dir_all(&cwd).unwrap();
+            for args in ENV_FORMATS
+                .into_iter()
+                .chain([&["x", "--", "/usr/bin/env"][..]])
+            {
+                let out = fx.jdix().current_dir(&cwd).args(args).output().unwrap();
+                assert_success(&out);
+                let (text, warnings) = (stdout(&out), stderr(&out));
+                assert!(text.contains("GOROOT"), "{dir} {args:?}: {text}");
+                for name in names {
+                    assert_eq!(text.contains(name), granted, "{dir} {args:?}: {text}");
+                    let warning = format!("left out {name} from");
+                    assert_ne!(warnings.contains(&warning), granted, "{dir}: {warnings}");
+                }
+            }
+        }
+    }
+}
+
 /// The caller's own values stay, also where the shell only assigns a name.
 #[cfg(target_os = "linux")]
 #[test]

@@ -72,9 +72,15 @@ fn code_bearing(name: &str, var: &Value) -> bool {
 /// Whether a captured variable steers jdix, mise, Nix or Go (see
 /// [jdix_core::steers]). One that is not exported counts as in
 /// [code_bearing], and proxies are read in lowercase too.
-fn steering(name: &str, var: &Value) -> bool {
+///
+/// An ordinary value counts as well when it has a path of the shell's own
+/// `outputs`: that becomes one below the current directory, whose name can
+/// then mean something else.
+fn steering(name: &str, var: &Value, outputs: &BTreeMap<String, String>) -> bool {
+    let is_final = |value: &str| !outputs.values().any(|path| value.contains(path.as_str()));
     var["value"]
         .as_str()
+        .filter(|value| is_final(value))
         .map_or(jdix_core::is_steering(name), |value| {
             jdix_core::steers(name, value)
         })
@@ -137,7 +143,7 @@ impl Captured {
             return Vec::new();
         };
         vars.iter()
-            .filter(|(name, var)| steering(name, var))
+            .filter(|(name, var)| steering(name, var, &self.outputs))
             .map(|(name, _)| name.as_str())
             .collect()
     }
@@ -1281,6 +1287,26 @@ eval \"${shellHook:-}\"
             ]
         );
         assert!(shell.json().contains("-mod=vendor"));
+
+        // An ordinary value stays, unless it has a path that is still to be
+        // replaced by one below the current directory.
+        for (path, removed) in [
+            ("/nix/store/bbbb-node", false),
+            ("/nix/store/aaaa-shell", true),
+        ] {
+            for (name, value) in [
+                ("GOFLAGS", format!("-mod=vendor -tags={path}")),
+                ("JOB_URL", format!("file://{path}/job")),
+                ("NODE", format!("{path}/bin/node")),
+            ] {
+                for kind in ["exported", "var"] {
+                    let mut shell = set(&[(name, kind, json!(value))]);
+                    let names = shell.data_only(&[]);
+                    assert_eq!(names == [name], removed, "{name}={value}");
+                    assert_eq!(names.is_empty(), !removed, "{name}={value}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -179,6 +179,9 @@ pub fn is_steering(name: &str) -> bool {
 ///   every such package has one.
 /// - `NODE` and `JOB_URL` that don't name the CI service they are a sign of.
 ///   Projects set `NODE` to the path of their Node.
+///
+/// `value` has to be the final one: a path put into it later can change the
+/// answer.
 pub fn steers(name: &str, value: &str) -> bool {
     // In lower case as `ci_info` compares it, where a Kelvin sign is a `k`.
     let contains = |part: &str| value.to_lowercase().contains(part);
