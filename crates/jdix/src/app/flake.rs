@@ -481,6 +481,9 @@ fn local_dir(text: Option<&str>) -> Result<(PathBuf, flakeref::FlakeRef)> {
         })?;
         path.clone()
     };
+    if git.is_none() {
+        *git = Some(source::project_root(&dir)?.join(".git").exists());
+    }
     Ok((dir, flake))
 }
 
@@ -535,12 +538,21 @@ fn flake_files(
             })
     };
     let old = read("flake.lock")?;
-    let pinned = matches!(reference, flakeref::FlakeRef::Local { params, .. } if params.contains_key("narHash"));
+    let (pinned, by_git) = match reference {
+        flakeref::FlakeRef::Local { params, git, .. } => {
+            (params.contains_key("narHash"), *git == Some(true))
+        }
+        _ => (false, false),
+    };
     if !pinned {
         let path = dir.join("flake.nix");
         let flake_nix = std::fs::read_to_string(&path)
             .map_err(|err| Error::msg(format!("{}: {err}", path.display())))?;
         return Ok((flake_nix, old));
+    }
+    // The search for a flake can end above `dir`.
+    if flake.root.join(&flake.flake_dir) != dir {
+        return Err(Error::msg(format!("'{}' has no flake.nix", dir.display())));
     }
     let tree = flake.snapshot.source()?;
     let checked = |name: &str| {
@@ -553,9 +565,13 @@ fn flake_files(
             Err(err) => Err(Error::msg(format!("'{}': {err}", path.display()))),
         }
     };
-    // Git can leave out a new lock, which the hash then does not cover.
+    // Git leaves out a lock that it does not track. The hash does not cover it.
     let checked_lock = checked("flake.lock")?;
-    if checked_lock != old && (checked_lock.is_some() || flake.git.is_none()) {
+    let left_out = || -> Result<bool> {
+        let file = Path::new(&flake.flake_dir).join("flake.lock");
+        Ok(checked_lock.is_none() && by_git && !git_tracks(&flake.root, &file)?)
+    };
+    if checked_lock != old && !left_out()? {
         return Err(Error::msg(format!(
             "{} changed while the flake was read; run the command again",
             dir.join("flake.lock").display()
@@ -564,6 +580,24 @@ fn flake_files(
     let flake_nix = checked("flake.nix")?
         .ok_or_else(|| Error::msg(format!("'{}' has no flake.nix", dir.display())))?;
     Ok((flake_nix, old))
+}
+
+/// Whether the index of the Git repository at `root` has `file`, a path below it.
+/// An index that cannot be read, or that leaves out files, is an error.
+fn git_tracks(root: &Path, file: &Path) -> Result<bool> {
+    let context = |err: &dyn std::fmt::Display| {
+        Error::msg(format!("reading Git index at {}: {err}", root.display()))
+    };
+    let repo = gix::open_opts(root, gix::open::Options::isolated()).map_err(|e| context(&e))?;
+    let index = repo.index().map_err(|e| context(&e))?;
+    if index.is_sparse() {
+        return Err(Error::Unsupported("sparse Git indexes".into()));
+    }
+    let file = file.as_os_str().as_encoded_bytes();
+    Ok(index.entries().iter().any(|entry| {
+        let path: &[u8] = entry.path(&index).as_ref();
+        path == file
+    }))
 }
 
 /// Open `dir` and hold an exclusive `flock` on it until the file is
@@ -819,6 +853,71 @@ mod tests {
                 }
             }
             std::fs::remove_file(base.join(&declared)).unwrap();
+        }
+    }
+
+    /// Only a lock that Git does not track can be missing from what was checked.
+    #[test]
+    fn a_tracked_lock_that_comes_back_is_a_change() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        for (sub, commit) in [("", true), ("s", true), ("", false), ("s", false)] {
+            let root = base.join(format!("{sub}-{commit}"));
+            let dir = root.join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                    .env("HOME", &base)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .status();
+                assert!(status.unwrap().success(), "{args:?}");
+            };
+            let lock = dir.join("flake.lock");
+            for dir in [&root, &dir] {
+                std::fs::write(dir.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+            }
+            std::fs::write(&lock, "{}").unwrap();
+            git(&["init", "-q"]);
+            git(&["add", "-A"]);
+            if commit {
+                git(&["commit", "-qm", "init"]);
+            }
+            for form in ["", "git+file://"] {
+                let plain = format!("{form}{}?dir={sub}", root.display());
+                let read = |text: &str| {
+                    let _ = std::fs::remove_file(&lock);
+                    let (chosen, reference) = local_dir(Some(text)).unwrap();
+                    let flake = source::open(&jdix_flake::Quiet, false, &reference).unwrap();
+                    std::fs::write(&lock, "{}").unwrap();
+                    let files = flake_files(&chosen, &reference, &flake);
+                    (flake, files.map(|(_, old)| old))
+                };
+                let (flake, files) = read(&plain);
+                assert_eq!(files.unwrap().as_deref(), Some("{}"), "{plain}");
+                let hash = flake.snapshot.nar_hash().replace('+', "%2B");
+                let pinned = format!("{plain}&narHash={hash}");
+                let err = read(&pinned).1.unwrap_err().to_string();
+                assert!(err.contains("changed while"), "{pinned}: {err}");
+
+                git(&["rm", "-q", "--cached", &format!("./{sub}/flake.lock")]);
+                let files = read(&pinned).1;
+                assert_eq!(files.unwrap().as_deref(), Some("{}"), "{pinned}");
+
+                // Without an index, nobody knows.
+                let (chosen, reference) = local_dir(Some(&pinned)).unwrap();
+                let flake = source::open(&jdix_flake::Quiet, false, &reference).unwrap();
+                let index = root.join(".git/index");
+                std::fs::rename(&index, root.join(".git/away")).unwrap();
+                assert!(flake_files(&chosen, &reference, &flake).is_err());
+                std::fs::rename(root.join(".git/away"), &index).unwrap();
+                git(&["add", "-A"]);
+            }
         }
     }
 

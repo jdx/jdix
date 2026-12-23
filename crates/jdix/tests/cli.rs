@@ -2431,6 +2431,86 @@ fn commands_use_the_flake_that_dir_selects() {
     assert!(!top.join("flake.lock").exists());
 }
 
+// The hash of the source at `reference`, from the error for a wrong one.
+fn source_hash(fx: &Fixture, reference: &str) -> String {
+    let wrong = format!("{reference}?narHash=sha256-{}=", "A".repeat(43));
+    let out = fx.jdix().args(["info", &wrong]).output().unwrap();
+    let error = stderr(&out);
+    let hash = error.split("got '").nth(1).expect(&error);
+    hash.split('\'').next().unwrap().replace('+', "%2B")
+}
+
+// The hash is the one of the flake above, so it says nothing about the directory
+// that the reference names.
+#[test]
+fn a_lock_with_a_hash_is_written_beside_the_flake_that_was_checked() {
+    let fx = Fixture::new();
+    let top = fx.base.join("above");
+    let child = top.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir(top.join("dep")).unwrap();
+    fs::write(top.join("dep/flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    fs::write(
+        top.join("flake.nix"),
+        "{ inputs.dep.url = \"path:./dep\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], reference: &str| {
+        let out = fx.jdix().args(args).arg(reference).output().unwrap();
+        (out.status.success(), stderr(&out))
+    };
+    let check = |form: &str| {
+        let hash = source_hash(&fx, &format!("{form}{}", top.display()));
+        for args in [&["lock"][..], &["update", "--flake"]] {
+            let reference = format!("{form}{}?narHash={hash}", child.display());
+            let (fine, error) = run(args, &reference);
+            assert!(!fine, "{args:?} {reference}");
+            assert!(error.contains("flake.nix"), "{args:?} {reference}: {error}");
+            assert!(!child.join("flake.lock").exists(), "{args:?} {reference}");
+            assert!(!top.join("flake.lock").exists(), "{args:?} {reference}");
+        }
+    };
+    check("path:");
+    check("");
+    let git = |args: &[&str]| {
+        let mut command = fx.command("git");
+        assert_success(&command.current_dir(&top).args(args).output().unwrap());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    check("git+file://");
+    check("");
+}
+
+// Git leaves out the new lock, so the second run has the same hash.
+#[test]
+fn a_lock_with_a_hash_can_be_repeated_before_the_first_commit() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("unborn");
+    fs::create_dir_all(dir.join("dep")).unwrap();
+    fs::write(dir.join("dep/flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    fs::write(
+        dir.join("flake.nix"),
+        "{ inputs.dep.url = \"path:./dep\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    for args in [&["init", "-q"][..], &["add", "-A"]] {
+        let mut command = fx.command("git");
+        assert_success(&command.current_dir(&dir).args(args).output().unwrap());
+    }
+    for form in ["", "git+file://"] {
+        let _ = fs::remove_file(dir.join("flake.lock"));
+        let reference = format!("{form}{}", dir.display());
+        let pinned = format!("{reference}?narHash={}", source_hash(&fx, &reference));
+        let mut texts = Vec::new();
+        for args in [&["lock"][..], &["lock"], &["update", "--flake"]] {
+            assert_success(&fx.jdix().args(args).arg(&pinned).output().unwrap());
+            texts.push(fs::read_to_string(dir.join("flake.lock")).unwrap());
+        }
+        assert!(texts.iter().all(|text| *text == texts[0]));
+    }
+}
+
 #[test]
 fn lock_commands_warn_about_a_dirty_tree() {
     let fx = Fixture::new();
