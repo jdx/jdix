@@ -52,7 +52,7 @@ jdix dev -- cargo test
 
 What happens under the hood:
 
-1. `jdix` prompts once to trust the project (and its `shellHook`, if present) and persists that scoped grant so you are not asked again until the hook changes.
+1. `jdix` trusts the project because you typed the command there, and says so. Its `shellHook` then runs without a question, and its variables also apply when you enter the directory. `jdix trust --untrust` takes that back, and `jdix trust --ignore` makes `jdix` never run the project's code.
 2. `flake.nix` evaluates natively against `flake.lock` without modifying your checkout or touching `flake.lock`.
 3. Prebuilt dependencies download from `cache.nixos.org` (and any configured substituters), verify against Ed25519 signatures and NAR hashes, and land in your private store under `$HOME`.
 4. Anything missing from the binary cache builds locally inside a sandbox (Bubblewrap on Linux, Seatbelt on macOS).

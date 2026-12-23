@@ -17,7 +17,12 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// Tell messages whether strict trust is on, since that decides which commands
 /// they can name.
 pub fn tell(ctx: &Context) {
-    ON.store(ctx.config.strict_trust, Ordering::Relaxed);
+    ON.store(undecided(ctx), Ordering::Relaxed);
+}
+
+/// The same when nobody can tell.
+pub fn assume() {
+    ON.store(true, Ordering::Relaxed);
 }
 
 pub fn is_on() -> bool {
@@ -269,7 +274,7 @@ pub fn check_shell(ctx: &Context, captured: &Captured, reference: Option<&str>) 
 }
 
 /// Whether strict trust is on, or can't be known.
-fn undecided(ctx: &Context) -> bool {
+pub fn undecided(ctx: &Context) -> bool {
     ctx.config.strict_trust || ctx.config.strict_trust_unknown.is_some()
 }
 
@@ -295,6 +300,28 @@ pub fn check(ctx: &Context, flake: &Flake, resolved: &ResolvedInstallable) -> Re
     code.check(flake.git.is_none())
 }
 
+pub fn copy(captured: &Captured) -> Captured {
+    Captured {
+        env: captured.env.clone(),
+        outputs: captured.outputs.clone(),
+        prefix: captured.prefix.clone(),
+        origin: captured.origin.clone(),
+    }
+}
+
+/// Leave out the dev shell's own Bash and its functions. Returns whether it had
+/// any functions.
+pub fn without_bash(captured: &mut Captured) -> bool {
+    if let Some(vars) = captured.env["variables"].as_object_mut() {
+        vars.remove("BASH");
+    }
+    let had = captured.env["bashFunctions"]
+        .as_object()
+        .is_some_and(|functions| !functions.is_empty());
+    captured.env["bashFunctions"] = json!({});
+    had
+}
+
 /// Without a yes to the dev shell, leave out its Bash, its functions and the
 /// variables that carry code or steer, whatever grants there are. Returns a
 /// warning if there are any, or None when strict trust doesn't decide.
@@ -311,25 +338,14 @@ pub fn data_only(
         return Ok(None);
     };
     known(ctx)?;
-    let mut data = Captured {
-        env: captured.env.clone(),
-        outputs: captured.outputs.clone(),
-        prefix: captured.prefix.clone(),
-        origin: captured.origin.clone(),
-    };
+    let mut data = copy(captured);
     let mut left_out = data.data_only(&[]);
-    if let Some(vars) = data.env["variables"].as_object_mut() {
-        vars.remove("BASH");
-    }
-    if data.env["bashFunctions"]
-        .as_object()
-        .is_some_and(|functions| !functions.is_empty())
-    {
-        data.env["bashFunctions"] = json!({});
+    if without_bash(&mut data) {
         left_out.push("its functions".into());
     }
     let why = match left_out.is_empty() {
-        // Only `BASH` and `SHELL`, which nobody is asked or told about.
+        // Only `BASH`, `SHELL` and `XDG_DATA_DIRS`, which nobody is asked or told
+        // about.
         true if trust::store().is_ok_and(|store| code.trusted(&store).unwrap_or(false)) => {
             return Ok(Some(Vec::new()));
         }

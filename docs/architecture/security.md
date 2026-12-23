@@ -10,7 +10,7 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 ## Core invariants
 
 1. **Fail closed everywhere:** Any signature failure, NAR hash mismatch, unexpected network failure, sandbox initialization error, or lock mismatch aborts immediately rather than falling back to unverified bytes or unsandboxed execution.
-2. **Never execute code during discovery or activation:** Entering a directory, running `mise activate`, or calling `jdix info` / `jdix ls` never executes package code, `shellHook`, or code-bearing environment variables.
+2. **Never execute code during discovery or activation:** Entering a directory, running `mise activate`, or calling `jdix info` / `jdix ls` never executes package code or `shellHook`, and never trusts a project. Code-bearing environment variables apply there only for a project that you trust.
 3. **Immutable upstream identities:** Lockfiles (`flake.lock` and `mise.lock`) record only immutable upstream identities and full cryptographic hashes — never credentials, tokens, or machine-local paths.
 4. **Zero `unsafe` & audited dependencies:** `unsafe_code = "forbid"` is enforced across the entire Rust workspace; `cargo-deny` enforces bans, licenses, and sources on every CI run and checks RustSec advisories on a daily schedule (plus manual dispatch).
 
@@ -22,16 +22,31 @@ Rather than scattering separate CLI approval flags across commands, `jdix trust`
 
 | Command | Answer | Effect |
 |---|---|---|
-| `jdix trust [DIR]` | trusted | The project's grants count. It ends an earlier `--untrust` or `--ignore`, and brings no grant from before that back |
-| `jdix trust --untrust [DIR]` | not trusted | Every grant is removed. `jdix` may ask again |
-| `jdix trust --ignore [DIR]` | ignored | Every grant is removed, and `jdix` doesn't ask about this project's grants again |
+| `jdix trust [DIR]` | trusted | The project's code runs without a question: its `shellHook` and its code-bearing and steering variables, also after they change. It ends an earlier `--untrust` or `--ignore`, and brings no grant from before that back |
+| `jdix trust --untrust [DIR]` | not trusted | Every grant is removed, until a typed command, a yes to a question or CI trusts the project again |
+| `jdix trust --ignore [DIR]` | ignored | Every grant is removed, and nothing trusts the project again but `jdix trust`. `jdix` never asks about it |
 | `jdix trust --show [DIR]` | | Shows the answer, when and by what it was recorded, the grants and the store |
 
-- **A yes is not enough for everything yet.** A trusted project's `shellHook`, code-bearing variables, Go modules and caches still need a grant each, from the table below.
-- **A no wins.** While a project is ignored or not trusted, no grant for it counts in any command, not even one that an earlier release of `jdix` adds later. `jdix dev` and `--hook` don't run its `shellHook` and fail, `jdix env` and `jdix x` leave out its code-bearing variables, its caches are not used, and its Go module names are not sent.
-- **A no does not stop everything yet.** `jdix run`, builds, and `jdix dev` without a hook or with `--no-hook` still work for an ignored project, and `--accept-flake-config` still uses its caches. The commands under `jdix nix` run hooks as Nix does, without asking for trust.
-- A Git repository's no also counts for a `path:` flake inside it.
-- `--allow` and `--revoke` record and remove single grants as before, and never make a project trusted as a whole. After `--untrust`, `--allow`, or a yes to a question, ends that no and starts anew with only that grant. `jdix` prints a line about it. The project is then no longer recorded as not trusted, but not trusted as a whole either. For an ignored project it fails: run `jdix trust` first. `--revoke project` on a trusted project takes the whole answer back, like `--untrust`.
+Without a yes, it depends on who runs the command:
+
+| Situation | `jdix dev`, `jdix x --hook`, `jdix env --hook` with a `shellHook` | `jdix env`, `jdix x -- CMD` | `jdix run`, `jdix x REF`, `jdix build`, a shell without a hook |
+|---|---|---|---|
+| You type the command on a terminal | trusts the project, says so, and runs | trusts the project, says so, and applies every variable | runs, trusts the project and says so |
+| A terminal, but the output goes elsewhere, as in `jdix dev > log` | asks | leaves variables out | runs |
+| A script, an `.envrc` or a shell integration, an AI coding agent, or questions turned off | fails with the command to run | leaves variables out | runs |
+| CI | runs, for this run only | applies every variable, for this run only | runs |
+| The project belongs to another account, or is or holds your home directory | asks on a terminal, else fails, also in CI | leaves variables out, also in CI | runs |
+| Ignored | fails | leaves variables out | fails, but `jdix build` works |
+
+- **Entering a directory never asks and never trusts.** `jdix env` for a shell, or anything in an `.envrc`, uses only an answer that is already there. After you typed `jdix dev` in a project, or trusted it, its variables also apply when you enter it.
+- **`jdix dev --no-hook`** runs without an answer and records none, unless the project is ignored. The commands under `jdix nix` run hooks as Nix does, without asking for trust, but not for an ignored project.
+- **CI** means that `CI` is set to anything but an empty value, `0` or `false`. `jdix` prints a line when it trusts a project for that reason, and records nothing.
+- **A flake from the internet**, such as `github:owner/repo`, runs once when you name it in a command, and nothing is recorded. `jdix env` leaves its variables out.
+- **A yes is not enough for everything yet.** Go modules and caches still need a grant each, from the table below.
+- **A no wins.** While a project is ignored or not trusted, no grant for it counts in any command, not even one that an earlier release of `jdix` adds later. Its caches are not used and its Go module names are not sent. `--ignore` is the lasting no: nothing of the project runs outside of the sandbox. `jdix build` and `jdix eval` still work, and `--accept-flake-config` still uses its caches.
+- **Earlier grants** keep their meaning. A `hook` grant covers exactly its text and an `env:<VAR>` grant one variable, and neither trusts the project.
+- A Git repository's answer also counts for a `path:` flake inside it. Such a flake can have an answer of its own, and a no to either one wins.
+- `--allow` and `--revoke` record and remove single grants as before, and never make a project trusted as a whole. After `--untrust`, `--allow`, or a yes to a question about caches or Go modules, ends that no and starts anew with only that grant. `jdix` prints a line about it. The project is then no longer recorded as not trusted, but not trusted as a whole either. For an ignored project it fails: run `jdix trust` first. `--revoke project` on a trusted project takes the whole answer back, like `--untrust`.
 - `--untrust` and `--ignore` also work when the directory is gone, if you name it by the path that was trusted.
 - As root through `sudo`, `doas` or `pkexec`, `jdix` creates no trust store in the home of the account that became root, which could not read it. Run it as that account, or set `JDIX_TRUST_DIR` to a directory of root. A store that is there and belongs to root still works. `jdix` finds that account in `SUDO_UID`, `PKEXEC_UID`, or `DOAS_USER` with `/etc/passwd`, so without these, as in most containers, it creates the store.
 - The answer belongs to one exact directory. If that directory later becomes part of a Git repository, the answer of the repository counts instead.
@@ -53,20 +68,21 @@ By default a grant for a project outlives most changes to it. With `strict-trust
 - `jdix trust` records a yes to the default dev shell, and `jdix trust --attribute <ATTR>` to something else. The error of a command names the one to run, with the digest of the refused code: if `--digest` finds other code, such as after a change, it records nothing and fails. `jdix trust` says which flake and full attribute it recorded. A full one, such as `packages.x86_64-linux.hello`, means exactly that dev shell, app or package. With a dot before it, as in `.packages.x86_64-linux.hello`, it means the dev shell of that attribute. Any other name means the dev shell that `jdix dev` finds with it. On a terminal, `jdix trust` shows the code and asks. Without one it needs `--digest`: otherwise it records nothing, fails, shows the code and prints the command with the digest. `hook` and `env:<VAR>` grants and a plain yes to the project from before don't count.
 - A file that the hook reads from the checkout when it runs, as in `source ./setup.sh`, is not part of the derivation, so a change to it doesn't ask again. `source ${./setup.sh}` is part of it.
 - A project's `jdix.toml` can't contain the setting, and `JDIX_STRICT_TRUST` can only turn it on. But other variables say where your `config.toml` is (`HOME`, `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`) and where your answers are (`HOME`, `XDG_STATE_HOME`, `JDIX_TRUST_DIR`). An environment that you allow to change them, such as an `.envrc` after `direnv allow`, can lead `jdix` to other files without the setting. `jdix env` and `jdix x` leave these variables out until you allow them.
-- Caches and Go modules keep their own grants, which count after `jdix trust --allow project`. That allows no code. `jdix trust --untrust` ends an `--ignore` without trusting anything.
+- Caches and Go modules keep their own grants, which count after `jdix trust --allow project`. While strict trust is on, that allows no code. But once it is off again, `--allow project` also makes the `hook` and `env:<VAR>` grants from before count again: `jdix trust --show` lists them, and `--revoke` removes them. `jdix trust --untrust` ends an `--ignore` without trusting anything.
+- Neither a typed command nor CI is a yes with strict trust. After `--untrust`, only `jdix trust` or a yes to a question about the current code allows it again.
 - If `config.toml` can't be read, or has an error and names the setting, nothing of a local project runs until that is fixed.
 - Flakes that are not local projects work as before.
 
 ### Projects of another account
 
-If a project, or a file that decides what `jdix` runs from it, belongs to another account or can be changed by one, every question and error about its grants says so and names the owner. This is a warning only: what works without a question still does, for example in a container where the checkout has another user ID, and so does every grant.
+If a project, or a file that decides what `jdix` runs from it, belongs to another account or can be changed by one, every question and error about its grants says so and names the owner. What works without a question still does, for example in a container where the checkout has another user ID, and so does every grant. But neither a typed command nor CI trusts such a project: that needs `jdix trust`, or a yes to the question. The same goes for your home directory, a directory that holds it, and `/`.
 
 ### Grant kinds
 
 | Grant | Scope & pinning |
 |---|---|
-| `project` | Base trust for a directory: flake evaluation, realization, and sandboxed `stdenv` env capture |
-| `hook` | Pinned to the SHA-256 of `shellHook` (auto-reprompts if the hook text changes) |
+| `project` | Base trust for a directory: other grants count only with it |
+| `hook` | Pinned to the SHA-256 of `shellHook` (another text needs a new yes) |
 | `nix-config` | Exact substituter URLs and trusted public keys declared in `flake.nix` `nixConfig` |
 | `go-proxy` | Reviewed `go.sum` SHA-256 or explicit Go module patterns (prevents leaking private module paths to `proxy.golang.org` and `storage.googleapis.com`, and automatically recognizes Go vendor/toolchain derivations once granted) |
 | `env:<VAR>` | Per-project approval for a specific code-bearing or [steering](#steering-variables) environment variable exported by a flake |
@@ -95,32 +111,35 @@ Your own Go settings come before the question. If they keep one of the modules f
 
 ### Interactive vs. CI behavior
 
-- **Interactive TTY:** Unless the project is ignored, prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
-- **Non-interactive / CI:** Fails closed with the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
-- **`env:<VAR>` never prompts:** a variable without a grant is left out, the command goes on, and stderr shows the command that allows it.
+- **Code of the project:** the [table above](#one-answer-for-each-project) says when `jdix` asks. The question shows the `shellHook` and who else can change the project, and a yes trusts the project.
+- **Caches and Go modules on a terminal:** unless the project is ignored, prompts once showing the concrete artifact being approved (exact substituter/key, or the number of Go modules, the names of those not on well-known public hosts and the `go.sum` hash) and persists the grant so it **never needs to be repeated online or offline** until the pinned value or hash changes.
+- **Caches and Go modules without a terminal, and in CI:** fails closed with the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
+- **Variables never prompt:** without a yes they are left out, the command goes on, and one line on stderr names them and the command that trusts the project.
 - **Inspect & revoke anytime:**
   ```sh
   jdix trust --show                # show the answer, grants and pinned digests
   jdix trust --allow env:PYTHONPATH
   jdix trust --revoke hook
-  jdix trust --untrust             # take trust back, with all grants for the project
-  jdix trust --ignore              # the same, and never ask about the project again
+  jdix trust --untrust             # take trust back, until you type jdix dev there or CI runs it
+  jdix trust --ignore              # take trust back for good
   ```
 
 ### Code-bearing environment variables
 
-On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables are dropped by default and reported on stderr with an actionable `trust --allow env:<VAR>` hint:
+On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables of a project without a yes are left out and reported on stderr:
 
-- **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): development shells set these routinely; allow the ones you need with per-project `env:<VAR>` grants.
-- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`): strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
+- **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`), which development shells set routinely.
+- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
 
-`jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook` you approved: in a shell without one it approves nothing, and they are still dropped. A flake that is not a local project has nowhere to record grants, so its code-bearing variables are always dropped on these paths.
+`jdix trust` lets all of them through, and `jdix trust --allow project --allow env:<VAR>` only one. `jdix x` also doesn't use the Bash and the shell functions of a project without a yes.
+
+`jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook`: in a shell without one it changes nothing. A flake that is not a local project has nowhere to record an answer. `jdix env` always leaves its code-bearing variables out, and `jdix x` applies them for that run, unless strict trust is on.
 
 `jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment.
 
 ### Steering variables
 
-`jdix env` and `jdix x` also leave out variables that steer jdix, mise, Nix or Go themselves, so that the project's values don't replace your settings for the commands you run there. The rules are the same: every format, one line on stderr for each, an `env:<VAR>` grant lets that one variable through, and a `shellHook` you approved brings them all in.
+`jdix env` and `jdix x` also leave out variables that steer jdix, mise, Nix or Go themselves, so that the project's values don't replace your settings for the commands you run there. The rules are the same: every format, the same line on stderr, a yes to the project or a `shellHook` that runs brings them all in, and an `env:<VAR>` grant lets one through.
 
 | Variables | What they decide |
 |---|---|
@@ -138,9 +157,9 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 | `GOSUMDB`, `GONOSUMDB`, `GOINSECURE`, `GOVCS`, `GIT_ALLOW_PROTOCOL` | How Go fetches and checks modules |
 | `GOAUTH`, `GOCACHEPROG`, `GOPACKAGESDRIVER`, `GOFLAGS` | What Go's own commands start |
 
-If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jdix x -- go build` may then ask the public proxy for the names of private modules. Set these variables yourself, for example with `go env -w`, or allow the project's with `jdix trust --allow env:GOPRIVATE`.
+If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jdix x -- go build` may then ask the public proxy for the names of private modules. Set these variables yourself, for example with `go env -w`, or trust the project.
 
-`SHELL` is left out without a warning, because nixpkgs sets it to its own Bash in every shell. Yours stays, and `jdix trust --allow env:SHELL` lets the project's through.
+`SHELL` and `XDG_DATA_DIRS` are left out without a warning, because nixpkgs sets them in most shells. Yours stay until you trust the project.
 
 Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. `GOFLAGS`, `NODE` and `JOB_URL` are always left out when they contain the path of the dev shell's own output, because that path becomes one below the current directory. Search paths and toolchain settings stay too, such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
 

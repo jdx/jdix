@@ -357,6 +357,7 @@ mod tests {
         Context {
             globals: Globals::default(),
             config: Config::default(),
+            typed: None,
         }
     }
 

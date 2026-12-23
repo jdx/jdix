@@ -1884,8 +1884,8 @@
           {
             "name": "untrust",
             "usage": "--untrust",
-            "help": "Take trust back, with every grant for the project",
-            "help_first_line": "Take trust back, with every grant for the project",
+            "help": "Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again",
+            "help_first_line": "Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again",
             "short": [],
             "long": [
               "untrust"
@@ -1897,8 +1897,8 @@
           {
             "name": "ignore",
             "usage": "--ignore",
-            "help": "Remove every grant for the project, let none count from now on, and never ask about it",
-            "help_first_line": "Remove every grant for the project, let none count from now on, and never ask about it",
+            "help": "Take trust back for good: remove every grant, never ask, and let neither a typed command nor CI trust it",
+            "help_first_line": "Take trust back for good: remove every grant, never ask, and let neither a typed command nor CI trust it",
             "short": [],
             "long": [
               "ignore"

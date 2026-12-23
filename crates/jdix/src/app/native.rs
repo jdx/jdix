@@ -477,10 +477,10 @@ pub struct Trust {
     /// Remove matching grants
     #[usage(long, var)]
     pub revoke: Vec<String>,
-    /// Take trust back, with every grant for the project
+    /// Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again
     #[usage(long, effect = "destructive")]
     pub untrust: bool,
-    /// Remove every grant for the project, let none count from now on, and never ask about it
+    /// Take trust back for good: remove every grant, never ask, and let neither a typed command nor CI trust it
     #[usage(long, effect = "destructive")]
     pub ignore: bool,
     /// With strict-trust, trust the current code of this attribute (default: the default dev shell)
@@ -498,11 +498,11 @@ impl Trust {
     /// Whether this only shows or takes back what was recorded.
     fn allows_nothing(&self) -> bool {
         // `--show hook` and the like evaluate the project.
-        let grants =
-            matches!(&self.show, Some(Some(word)) if jdix_trust::AllowRequest::parse(word).is_ok());
+        let evaluates =
+            matches!(&self.show, Some(Some(word)) if super::trust::shown_kind(word).is_some());
         self.allow.is_empty()
             && (self.untrust || self.ignore || !self.revoke.is_empty() || self.show.is_some())
-            && !grants
+            && !evaluates
     }
 }
 
@@ -639,9 +639,12 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 // A no needs no settings, and must work when they are broken.
                 Verb::Trust(cmd) if cmd.allows_nothing() => {
                     super::warn(&err.to_string());
+                    // Nobody can tell, so no message may assume that it is off.
+                    super::strict::assume();
                     let ctx = Context {
                         globals: Globals::default(),
                         config: super::config::Config::default(),
+                        typed: None,
                     };
                     super::trust::trust(&ctx, cmd)
                 }
@@ -667,7 +670,11 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         no_warn_dirty: !config.warn_dirty,
         ..Globals::default()
     };
-    let mut ctx = Context { globals, config };
+    let mut ctx = Context {
+        globals,
+        config,
+        typed: None,
+    };
     super::strict::tell(&ctx);
     // Untrusting reads no grants, so an unreadable project file can go.
     // Passive commands inspect state without prompting to modify grants.
@@ -689,6 +696,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
     }
     match cli.command {
         Verb::Dev(cmd) => {
+            ctx.typed = Some("jdix dev");
             cmd.deny.check()?;
             override_inputs(&mut ctx, &cmd.override_input)?;
             let enter = Enter {
@@ -707,6 +715,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             shell::enter(&ctx, enter, command(cmd.command))
         }
         Verb::X(cmd) => {
+            ctx.typed = Some("jdix x");
             cmd.deny.check()?;
             cmd.build.apply(&mut ctx)?;
             if cmd.command.is_empty() {
@@ -736,6 +745,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             shell::shell(&ctx, packages, command(cmd.command))
         }
         Verb::Run(cmd) => {
+            ctx.typed = Some("jdix run");
             cmd.deny.check()?;
             cmd.build.apply(&mut ctx)?;
             let run = args::Run {
@@ -745,10 +755,12 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             shell::run(&ctx, run, None)
         }
         Verb::Env(cmd) => {
+            ctx.typed = Some("jdix env");
             override_inputs(&mut ctx, &cmd.override_input)?;
             shell::env(&ctx, cmd)
         }
         Verb::Build(cmd) => {
+            ctx.typed = Some("jdix build");
             ctx.globals.keep_going = cmd.keep_going;
             cmd.build.apply(&mut ctx)?;
             let build = args::Build {

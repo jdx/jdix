@@ -11,6 +11,10 @@ pub enum Change {
     /// but grants that were recorded for a project without an answer count from
     /// then on. After a no, nothing from before returns.
     Trust,
+    /// The same for a yes that nobody gave by naming the project, such as the
+    /// answer to a question or a command typed in it: it ends [Answer::Revoked]
+    /// but never [Answer::Declined].
+    AllowAll,
     /// Record a single grant. This is no yes to the project. After
     /// [Answer::Revoked] it ends that no and starts anew with only this grant.
     /// It never ends [Answer::Declined]. After an error, a no still stands.
@@ -128,7 +132,11 @@ impl TrustStore {
         };
         let yes_or_grant = matches!(
             change,
-            Change::Trust | Change::Allow(_) | Change::Contents(_) | Change::AllowContents(_)
+            Change::Trust
+                | Change::AllowAll
+                | Change::Allow(_)
+                | Change::Contents(_)
+                | Change::AllowContents(_)
         );
         if yes_or_grant
             && let Some(around) = around
@@ -145,6 +153,15 @@ impl TrustStore {
         let yes = matches!(before, Some(Answer::Trusted | Answer::ContentsOnly));
         done.changed = match change {
             Change::Trust => self.trust_in(&locked, &name, &root, via)?,
+            Change::AllowAll => {
+                if before == Some(Answer::Declined) {
+                    return Ok(Outcome::Declined(root.into_owned()));
+                }
+                if before == Some(Answer::Revoked) && !self.clear_no_in(&locked, &name, &root)? {
+                    return Ok(Outcome::Unclear);
+                }
+                self.trust_in(&locked, &name, &root, via)?
+            }
             Change::Allow(grant) => match before {
                 Some(Answer::Declined) => return Ok(Outcome::Declined(root.into_owned())),
                 Some(Answer::Revoked) => {

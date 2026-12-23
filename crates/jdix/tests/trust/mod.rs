@@ -1,4 +1,6 @@
 //! The answer that `jdix trust` records, and who obeys it.
+#[cfg(target_os = "linux")]
+mod decides;
 pub(crate) mod strict;
 
 use crate::support::{Fixture, assert_success, stderr, stdout};
@@ -57,7 +59,7 @@ fn each_command_records_its_answer() {
     assert_eq!(answer(), Some(Answer::Declined));
     shown("ignored");
     // It says what this doesn't stop.
-    for still in ["not stop 'jdix run'", "--accept-flake-config", "'jdix nix'"] {
+    for still in ["not stop 'jdix build'", "--accept-flake-config"] {
         assert!(text.contains(still), "{text}");
     }
     let again = done(&fx, &["--ignore"]);
@@ -152,16 +154,51 @@ fn the_flags_for_an_answer_exclude_each_other() {
     assert!(!store(&fx).dir().exists());
 }
 
-/// The shell of an ignored project still opens when it has no hook, as
-/// `--ignore` says.
-#[cfg(target_os = "linux")]
+/// Nothing of an ignored project runs, whatever the command, and in CI neither.
+/// Builds and evaluation still work.
 #[test]
-fn a_no_does_not_stop_a_shell_without_a_hook() {
-    let fx = Fixture::new();
+fn nothing_of_an_ignored_project_runs() {
+    let fx = Fixture::cached();
+    #[cfg(target_os = "linux")]
     crate::keep_dev_shell(&fx, None);
     done(&fx, &["--ignore"]);
-    let out = fx.jdix().args(["dev", "--", "/usr/bin/env"]).output();
-    assert_success(&out.unwrap());
+    let root = fx.flake.display();
+    let ignored = format!(
+        "error: {root} is ignored: you chose not to trust it. To change that, run:\n         \
+         jdix trust {root}\n"
+    );
+    let mut refused = vec![
+        &["run", ".#hello"][..],
+        &["x", ".#hello", "--", "hello"],
+        &["nix", "run", ".#hello"],
+        &["nix", "shell", ".#hello", "-c", "hello"],
+    ];
+    if cfg!(target_os = "linux") {
+        refused.extend([
+            &["dev", "--", "/usr/bin/env"][..],
+            &["dev", "--no-hook", "--", "/usr/bin/env"],
+            &["x", "--hook", "--", "/usr/bin/env"],
+            &["env", "--hook"],
+            &["nix", "develop", "-c", "/usr/bin/env"],
+            &["nix", "print-dev-env"],
+        ]);
+    }
+    for ci in ["", "true"] {
+        let run = |args: &[&str]| fx.jdix().env("CI", ci).args(args).output().unwrap();
+        for args in &refused {
+            let out = run(args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert_eq!(stdout(&out), "", "{args:?}");
+            assert_eq!(stderr(&out), ignored, "{args:?}");
+        }
+        for args in [&["build", ".#hello"][..], &["eval", ".#number"]] {
+            assert_success(&run(args));
+        }
+    }
+    assert_eq!(
+        store(&fx).answer(&fx.flake).unwrap(),
+        Some(Answer::Declined)
+    );
 }
 
 /// A source in an ignored repository can't be trusted or granted anything. A
@@ -356,7 +393,11 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
                 assert_eq!(out.status.code(), Some(1), "{args:?}");
                 assert_eq!(stdout(&out), "", "{args:?}");
                 let err = stderr(&out);
-                assert!(err.contains("not running the shellHook"), "{err}");
+                assert_eq!(
+                    err.contains("not running the shellHook"),
+                    flag == "--untrust",
+                    "{err}"
+                );
                 let ignored = format!("{root} is ignored: you chose not to trust it");
                 assert_eq!(err.contains(&ignored), flag == "--ignore", "{err}");
                 let last = err.lines().last().unwrap().trim();
@@ -367,7 +408,10 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
                 assert_success(&out);
                 assert!(!stdout(&out).contains("PYTHONPATH"), "{args:?}");
                 let err = stderr(&out);
-                assert!(err.contains("left out PYTHONPATH"), "{err}");
+                // A shell loads `jdix env` on every `cd`.
+                let silent = flag == "--ignore" && args[0] == "env";
+                assert_eq!(err.is_empty(), silent, "{args:?}: {err}");
+                assert!(silent || err.contains("PYTHONPATH from"), "{err}");
             }
         }
         let shown = done(&fx, &["--show"]);
@@ -383,12 +427,15 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
         }
         mode(0o600);
     }
-    // A yes to the project ends the no, and brings no earlier grant back.
+    // A yes to the project ends the no, and is one for everything in it.
     done(&fx, &["--untrust"]);
     fs::write(&file, "{").unwrap();
     done(&fx, &[]);
     for args in with_hook {
-        assert_eq!(run(args).status.code(), Some(1), "{args:?}");
+        assert_success(&run(args));
+    }
+    for args in without {
+        assert!(stdout(&run(args)).contains("PYTHONPATH"), "{args:?}");
     }
 }
 

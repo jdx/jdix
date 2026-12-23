@@ -1370,7 +1370,9 @@ fn flake_cache_grants_apply_without_the_flag() {
     assert_success(&out);
     assert_eq!(
         stdout(&out),
-        format!("removed every grant for {root}\nrecorded that {root} is not trusted\n")
+        format!(
+            "removed every grant for {root}\nrecorded that {root} is not trusted\nA command that you type there, such as 'jdix dev', trusts it again, and in CI it is trusted for each run. To ignore it for good, run:\n  jdix trust --ignore {root}\n"
+        )
     );
 }
 
@@ -1757,7 +1759,9 @@ fn trust_records_and_revokes_grants() {
     );
     assert_eq!(
         trust(&["--untrust"]),
-        format!("removed every grant for {root}\nrecorded that {root} is not trusted\n")
+        format!(
+            "removed every grant for {root}\nrecorded that {root} is not trusted\nA command that you type there, such as 'jdix dev', trusts it again, and in CI it is trusted for each run. To ignore it for good, run:\n  jdix trust --ignore {root}\n"
+        )
     );
     assert_eq!(
         trust(&["--untrust"]),
@@ -3595,24 +3599,18 @@ const CODE_BEARING: [&str; 5] = [
     "PYTHONPATH",
 ];
 
-/// The warnings for `names`, for a project with or without its own grant.
+/// The warning for `names`, with what makes them apply.
 #[cfg(target_os = "linux")]
-fn left_out(fx: &Fixture, names: &[&str], trusted: bool) -> String {
+fn left_out(fx: &Fixture, names: &[&str]) -> String {
     let root = fx.flake.display();
-    let first = if trusted {
-        String::new()
-    } else {
-        format!("jdix trust {root} && ")
-    };
-    names
-        .iter()
-        .map(|name| {
-            format!(
-                "warning: left out {name} from the dev shell: it can make other programs run code; \
-                 allow it with: {first}jdix trust --allow env:{name} {root}\n"
-            )
-        })
-        .collect()
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "warning: left out {} from the dev shell: {root} is not trusted. If you trust its code, run: \
+         jdix trust {root}\n",
+        names.join(", ")
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -3629,7 +3627,7 @@ const ENV_FORMATS: [&[&str]; 5] = [
 fn env_and_x_leave_out_variables_that_carry_code() {
     let fx = Fixture::new();
     keep_dev_shell(&fx, Some("echo hook-ran"));
-    let expected = left_out(&fx, &CODE_BEARING, false);
+    let expected = left_out(&fx, &CODE_BEARING);
     for args in ENV_FORMATS {
         let out = fx.jdix().args(args).output().unwrap();
         assert_success(&out);
@@ -3804,19 +3802,9 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
         variables[*name] = serde_json::json!({ "type": "exported", "value": STEERING_VALUE });
     }
     keep_dev_shell_of(&fx, variables);
-    let root = fx.flake.display();
-    let warnings = |granted: &[&str], first: &str| -> String {
-        STEERING
-            .iter()
-            .filter(|name| !granted.contains(name))
-            .map(|name| {
-                format!(
-                    "warning: left out {name} from the dev shell: it can change what jdix, mise, \
-                     Nix or Go trust or fetch; allow it with: {first}jdix trust --allow \
-                     env:{name} {root}\n"
-                )
-            })
-            .collect()
+    let warnings = |granted: &[&str]| -> String {
+        let names = STEERING.iter().filter(|name| !granted.contains(name));
+        left_out(&fx, &names.copied().collect::<Vec<_>>())
     };
     // The names set by a line of any format, or by `env` in the command.
     let set = |text: &str, name: &str| {
@@ -3833,8 +3821,8 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
             })
         })
     };
-    let check = |granted: &[&str], first: &str| {
-        let expected = warnings(granted, first);
+    let check = |granted: &[&str]| {
+        let expected = warnings(granted);
         for args in ENV_FORMATS
             .into_iter()
             .chain([&["x", "--", "/usr/bin/env"][..]])
@@ -3854,9 +3842,9 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     let trust = |args: &[&str]| {
         assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
     };
-    check(&[], &format!("jdix trust {root} && "));
-    trust(&[]);
-    check(&[], "");
+    check(&[]);
+    trust(&["--allow", "project"]);
+    check(&[]);
     for name in [
         "BUILDKITE",
         "CI",
@@ -3870,13 +3858,18 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
             "https_proxy" => &["https_proxy", "HTTPS_PROXY"][..],
             _ => &[name],
         };
-        check(granted, "");
+        check(granted);
         trust(&["--revoke", &format!("env:{name}")]);
     }
     let grants: Vec<String> = STEERING.iter().map(|n| format!("env:{n}")).collect();
     let all: Vec<&str> = grants.iter().flat_map(|g| ["--allow", g]).collect();
     trust(&all);
-    check(&STEERING, "");
+    check(&STEERING);
+    trust(&["--untrust"]);
+    check(&[]);
+    // One answer for all of them.
+    trust(&[]);
+    check(&STEERING);
 }
 
 /// A path of the shell's own output becomes one below the current directory,
@@ -3909,7 +3902,7 @@ fn a_directorys_name_cannot_change_what_a_kept_variable_means() {
     };
     for granted in [false, true] {
         if granted {
-            trust(&[]);
+            trust(&["--allow", "project"]);
             for name in names {
                 trust(&["--allow", &format!("env:{name}")]);
             }
@@ -3927,8 +3920,7 @@ fn a_directorys_name_cannot_change_what_a_kept_variable_means() {
                 assert!(text.contains("GOROOT"), "{dir} {args:?}: {text}");
                 for name in names {
                     assert_eq!(text.contains(name), granted, "{dir} {args:?}: {text}");
-                    let warning = format!("left out {name} from");
-                    assert_ne!(warnings.contains(&warning), granted, "{dir}: {warnings}");
+                    assert_ne!(warnings.contains(name), granted, "{dir}: {warnings}");
                 }
             }
         }
@@ -3964,7 +3956,11 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
     // An ordinary value of a name that can mean CI is the shell's own.
     assert!(text.contains("NODE=/s/bin/node\n"), "{text}");
     assert!(text.contains("GOFLAGS=-mod=vendor -trimpath\n"), "{text}");
-    assert_eq!(stderr(&out).matches("left out").count(), 2);
+    assert!(
+        stderr(&out).contains("left out GONOPROXY, GOPRIVATE from"),
+        "{}",
+        stderr(&out)
+    );
     // An explicit `dev` applies the whole shell, as before.
     let out = fx
         .jdix()
@@ -4020,9 +4016,8 @@ fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
         !text.contains("/s/trust") && !text.contains("/s/x.so"),
         "{text}"
     );
-    assert_eq!(
-        warnings.matches("left out DIRENV_").count(),
-        3,
+    assert!(
+        warnings.contains("left out DIRENV_CONFIG, DIRENV_DIFF, DIRENV_DIR from"),
         "{warnings}"
     );
     // The stand-in does obey them in the whole shell.
@@ -4031,8 +4026,8 @@ fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
     assert!(text.contains("JDIX_TRUST_DIR=/s/trust\n"), "{text}");
 }
 
-/// stdenv sets `SHELL` in every shell, so the caller's stays and nothing is
-/// said about it.
+/// stdenv sets `SHELL` and `XDG_DATA_DIRS` in most shells, so the caller's stay
+/// and nothing is said about it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_data_only_shell_keeps_the_callers_shell_silently() {
@@ -4042,6 +4037,7 @@ fn a_data_only_shell_keeps_the_callers_shell_silently() {
         serde_json::json!({
             "PATH": { "type": "exported", "value": "/s/bin" },
             "SHELL": { "type": "exported", "value": "/s/theirs" },
+            "XDG_DATA_DIRS": { "type": "exported", "value": "/s/theirs" },
         }),
     );
     let trust = |args: &[&str]| {
@@ -4049,7 +4045,12 @@ fn a_data_only_shell_keeps_the_callers_shell_silently() {
     };
     let run = |args: &[&str]| {
         let mut jdix = fx.jdix();
-        let out = jdix.args(args).env("SHELL", "/mine").output().unwrap();
+        let out = jdix
+            .args(args)
+            .env("SHELL", "/mine")
+            .env("XDG_DATA_DIRS", "/mine")
+            .output()
+            .unwrap();
         assert_success(&out);
         assert_eq!(stderr(&out), "", "{args:?}");
         stdout(&out)
@@ -4064,9 +4065,21 @@ fn a_data_only_shell_keeps_the_callers_shell_silently() {
             .lines()
             .any(|l| l == "SHELL=/s/theirs")
     );
-    trust(&[]);
-    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    trust(&["--allow", "project"]);
+    let text = run(&x);
+    assert!(text.lines().any(|l| l == "SHELL=/mine"));
+    assert!(text.lines().any(|l| l == "XDG_DATA_DIRS=/mine"));
+    // An old grant for each, or one yes.
+    trust(&["--allow", "env:XDG_DATA_DIRS"]);
+    assert!(run(&["env"]).contains("XDG_DATA_DIRS='/s/theirs'"));
+    let both = "XDG_DATA_DIRS=/s/theirs:/mine";
+    assert!(run(&x).lines().any(|l| l == both));
     trust(&["--allow", "env:SHELL"]);
+    assert!(run(&x).lines().any(|l| l == "SHELL=/s/theirs"));
+    trust(&["--untrust"]);
+    assert!(run(&x).lines().any(|l| l == "SHELL=/mine"));
+    trust(&[]);
+    assert!(run(&x).lines().any(|l| l == both));
     for args in ENV_FORMATS {
         assert!(run(args).contains("/s/theirs"), "{args:?}");
     }
@@ -4086,7 +4099,8 @@ fn a_jdix_inside_a_data_only_shell_keeps_the_users_trust_store() {
             "JDIX_TRUST_DIR": { "type": "exported", "value": other },
         }),
     );
-    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let allow = ["trust", "--allow", "project"];
+    assert_success(&fx.jdix().args(allow).output().unwrap());
     let show = ["trust", "--show"];
     let outside = fx.jdix().args(show).output().unwrap();
     let inside = fx
@@ -4144,9 +4158,9 @@ fn an_env_grant_lets_one_variable_through() {
     // Without the project grant it does not apply.
     trust(&["--allow", "env:pythonpath"]);
     let out = fx.jdix().args(["env", "--zsh"]).output().unwrap();
-    assert_eq!(stderr(&out), left_out(&fx, &CODE_BEARING, false));
-    trust(&[]);
-    let rest = left_out(&fx, &CODE_BEARING[..4], true);
+    assert_eq!(stderr(&out), left_out(&fx, &CODE_BEARING));
+    trust(&["--allow", "project"]);
+    let rest = left_out(&fx, &CODE_BEARING[..4]);
     for args in ENV_FORMATS {
         let out = fx.jdix().args(args).output().unwrap();
         assert_success(&out);
@@ -4172,11 +4186,10 @@ fn an_env_grant_lets_one_variable_through() {
     trust(&["--revoke", "env:PYTHONPATH"]);
     let (text, warnings) = x();
     assert!(!text.contains("PYTHONPATH="), "{text}");
-    assert_eq!(warnings, left_out(&fx, &CODE_BEARING, true));
+    assert_eq!(warnings, left_out(&fx, &CODE_BEARING));
 }
 
-/// `jdix trust` records grants at the Git root, also for a `path:` flake
-/// below it, so that is where they are looked up.
+/// The command for a `path:` flake below a Git root is for that source.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
@@ -4195,17 +4208,8 @@ fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
     };
     let (text, warnings) = env();
     assert!(!text.contains("PYTHONPATH"), "{text}");
-    let printed = warnings
-        .lines()
-        .find_map(|line| {
-            line.contains(" PYTHONPATH ")
-                .then(|| line.split_once("allow it with: ").unwrap().1)
-        })
-        .unwrap();
-    for command in printed.split(" && ") {
-        let args = command.strip_prefix("jdix ").unwrap().split(' ');
-        assert_success(&fx.jdix().args(args).output().unwrap());
-    }
+    let (_, printed) = warnings.split_once("run: ").unwrap();
+    run_in_shell(&fx, printed);
     let (text, warnings) = env();
     assert!(text.contains("PYTHONPATH='/s/python'"), "{text}");
     assert!(!warnings.contains("PYTHONPATH"), "{warnings}");
@@ -4254,18 +4258,19 @@ fn printed_trust_commands_are_for_the_source_that_asks() {
         };
         let (_, text, warnings) = env(&[]);
         assert!(!text.contains("NODE_OPTIONS"), "{text}");
-        let line = warnings
-            .lines()
-            .find(|line| line.contains(" NODE_OPTIONS "))
-            .unwrap();
-        run_in_shell(&fx, line.split_once("allow it with: ").unwrap().1);
+        assert!(warnings.contains("NODE_OPTIONS"), "{warnings}");
+        let (_, line) = warnings.split_once("run: ").unwrap();
+        run_in_shell(&fx, line);
         let (_, text, warnings) = env(&[]);
         assert!(text.contains("NODE_OPTIONS="), "{text}");
         assert!(!warnings.contains("NODE_OPTIONS"), "{warnings}");
 
+        let untrust = format!("path:{}?dir=sub", source.display());
+        let out = fx.jdix().args(["trust", "--untrust", &untrust]).output();
+        assert_success(&out.unwrap());
         let (ok, _, refusal) = env(&["--hook"]);
         assert!(!ok);
-        let (_, line) = refusal.split_once("allow it with:\n  ").unwrap();
+        let (_, line) = refusal.split_once("its code, run:\n  ").unwrap();
         run_in_shell(&fx, line);
         let (ok, text, errors) = env(&["--hook"]);
         assert!(ok, "{errors}");
@@ -4273,9 +4278,8 @@ fn printed_trust_commands_are_for_the_source_that_asks() {
 
         // Which project has the grants.
         let store = jdix_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap();
-        let grants = store.load(&source).unwrap();
-        assert!(grants.project().is_some());
-        assert_eq!(grants.env_names(), ["NODE_OPTIONS"]);
+        let answer = store.answer(&source).unwrap();
+        assert_eq!(answer, Some(jdix_trust::Answer::Trusted));
         for other in [
             around.ok(),
             Some(fx.flake.canonicalize().unwrap()),
@@ -4307,7 +4311,7 @@ fn a_printed_hook_command_works_for_a_source_in_a_worktree() {
             .unwrap()
     };
     let refusal = stderr(&hook());
-    let (_, line) = refusal.split_once("allow it with:\n  ").unwrap();
+    let (_, line) = refusal.split_once("its code, run:\n  ").unwrap();
     run_in_shell(&fx, line);
     let out = hook();
     assert_success(&out);
@@ -4344,7 +4348,7 @@ fn a_printed_hook_command_validates_the_same_files() {
                 .unwrap()
         };
         let refusal = stderr(&hook());
-        let (_, line) = refusal.split_once("allow it with:\n  ").unwrap();
+        let (_, line) = refusal.split_once("its code, run:\n  ").unwrap();
         run_in_shell(&fx, line);
         let out = hook();
         assert_success(&out);
@@ -4479,14 +4483,14 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
     for out in [env_hook(), x_hook()] {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(stdout(&out), "");
-        assert!(stderr(&out).contains("it is not trusted"));
+        assert!(stderr(&out).contains("is not trusted.\n"));
     }
     let grant = format!(
         "hook:.#devShells.{}.default=sha256:{}",
         support::system(),
         hex::encode(Sha256::digest(hook))
     );
-    for args in [&[][..], &["--allow", &grant]] {
+    for args in [["--allow", "project"], ["--allow", &grant]] {
         assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
     }
     let out = env_hook();
@@ -4508,7 +4512,7 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
     for out in [env_hook(), x_hook()] {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(stdout(&out), "");
-        assert!(stderr(&out).contains("it is not trusted"));
+        assert!(stderr(&out).contains("is not trusted.\n"));
     }
 }
 
@@ -4519,7 +4523,7 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
 fn a_shell_without_a_hook_is_whole_only_in_dev_and_the_shim() {
     let fx = Fixture::new();
     keep_dev_shell(&fx, None);
-    let expected = left_out(&fx, &CODE_BEARING, false);
+    let expected = left_out(&fx, &CODE_BEARING);
     let out = fx.jdix().args(["env", "--hook"]).output().unwrap();
     assert_success(&out);
     assert_eq!(stderr(&out), expected);
@@ -4593,7 +4597,10 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
         .output()
         .unwrap();
     assert_success(&out);
-    assert!(!stdout(&out).contains("BASH_FUNC_greet"));
+    // The caller's own function, and nothing of the shell.
+    let text = stdout(&out);
+    assert!(text.contains("echo mine"), "{text}");
+    assert!(!text.contains("captured"), "{text}");
 }
 
 #[test]

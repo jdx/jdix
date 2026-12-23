@@ -13,10 +13,10 @@ Trust a project, take trust back, ignore it, or show its answer and grants
 - **`--show [KIND]`** — Show the answer and the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
 - **`--allow <ALLOW>`** — Grant: project, hook[:&lt;flake>#&lt;attr>=sha256:&lt;hex>], nix-config[=sha256:&lt;hex>], env:&lt;VAR>, ...
 - **`--revoke <REVOKE>`** — Remove matching grants
-- **`--untrust`** — Take trust back, with every grant for the project
+- **`--untrust`** — Take trust back, with every grant, until a typed command, such as `jdix dev`, or CI trusts it again
 
   **Effect:** destructive — may delete or irreversibly overwrite
-- **`--ignore`** — Remove every grant for the project, let none count from now on, and never ask about it
+- **`--ignore`** — Take trust back for good: remove every grant, never ask, and let neither a typed command nor CI trust it
 
   **Effect:** destructive — may delete or irreversibly overwrite
 - **`--attribute <ATTR>`** — With strict-trust, trust the current code of this attribute (default: the default dev shell)
