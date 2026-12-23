@@ -538,6 +538,20 @@ fn approves_what_is_needed_and_not_private() {
     assert!(GoSettings::default().approve(&[], none).is_ok());
 }
 
+/// A host can only leave out modules of the request.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_host_allows_no_more_than_it_names() {
+    use crate::{GoProxyRequest, PublicGoProxy};
+    let [lib, old, other] = ["a.example/lib", "a.example/old", "a.example/other"];
+    let version = "v1.0.0";
+    let request = GoProxyRequest::of(&[(lib, version), (old, version)], Some(&[lib]));
+    let allowed = PublicGoProxy::new([(lib, version), (other, version)]).unwrap();
+    let mut policy = PublicGoProxy::default();
+    policy.approve(&request, &allowed);
+    assert_eq!(policy.modules().collect::<Vec<_>>(), [(lib, version)]);
+}
+
 #[test]
 #[ignore = "needs Go"]
 fn go_agrees() {

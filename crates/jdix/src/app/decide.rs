@@ -6,7 +6,8 @@
 //! 3. One that the user trusted runs.
 //! 4. One that isn't the user's own needs a yes in so many words.
 //! 5. CI trusts it for this run, and records nothing.
-//! 6. A command that a person types trusts it, records that and says so.
+//! 6. A command that a person types trusts it, records that and says so. See
+//!    [Who::now] for what counts as that.
 //! 7. For any other, a `shellHook` needs an answer, and `jdix env` and `jdix x`
 //!    leave out the variables that carry code or steer.
 //!
@@ -80,6 +81,14 @@ impl<'a> Source<'a> {
             dir => self.root.join(dir),
         };
         let mut files = trust::own_files(around, &dir);
+        // A yes is for all of the repository, not only this part of it.
+        if around != self.root {
+            files.extend(trust::own_files(around, around));
+            match super::flake::git_files(around) {
+                Ok(tracked) => files.extend(tracked),
+                Err(err) => return unknown(&err),
+            }
+        }
         match git_files(around) {
             Ok(git) => files.extend(git),
             Err(err) => return unknown(&err),
@@ -98,13 +107,14 @@ impl<'a> Source<'a> {
     }
 }
 
-/// What decides which files a linked worktree or a submodule has. Its `.git` is
-/// a file that names another directory, which can be another account's.
+/// What decides which files a repository has. In a linked worktree or a
+/// submodule, `.git` is a file that names another directory, which can be another
+/// account's.
 fn git_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let git = root.join(".git");
     match git.metadata() {
         Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(Vec::new()),
+        Ok(_) => return Ok(["HEAD", "index"].map(|name| git.join(name)).into()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     }
@@ -139,17 +149,25 @@ impl Who {
             return Self::default();
         }
         let situation = jdix_ui::Situation::detect();
-        // In an `.envrc`, all three are terminals.
-        let can_ask = situation.can_ask() && std::env::var_os("DIRENV_IN_ENVRC").is_none();
+        let can_ask = super::asks_about_code();
+        // `eval "$(jdix env)"` has two terminals.
+        let alone = || std::io::stdout().is_terminal() && leads_terminal();
+        let hidden = || jdix_ui::signs_turned_off(|name| std::env::var_os(name));
         Self {
             ci: situation.ci,
-            // `eval "$(jdix env)"` has two terminals.
-            typed: ctx
-                .typed
-                .filter(|_| can_ask && std::io::stdout().is_terminal()),
+            typed: ctx.typed.filter(|_| can_ask && alone() && !hidden()),
             can_ask,
         }
     }
+}
+
+/// Whether this process leads the terminal's foreground process group. A shell
+/// makes each command that somebody types the leader of a group. What `make` or
+/// a script starts is in the group of that program. This can't tell a typed
+/// command from what a shell function or `PROMPT_COMMAND` starts.
+fn leads_terminal() -> bool {
+    let group = rustix::termios::tcgetpgrp(std::io::stdin());
+    group.is_ok_and(|group| group == rustix::process::getpid())
 }
 
 #[derive(Debug, PartialEq)]

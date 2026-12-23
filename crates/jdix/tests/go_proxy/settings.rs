@@ -270,6 +270,17 @@ fn an_old_line_of_a_private_module_is_never_sent() {
         "{sent:?}"
     );
     assert!(!sent.iter().any(|url| url.contains("secret")), "{sent:?}");
+    // A public one that nothing needs doesn't count either.
+    fs::write(
+        &sum,
+        go_sum(&[PRIVATE, ("github.com/acme/unused", "v1.0.0"), LIB]),
+    )
+    .unwrap();
+    let out = build(&text);
+    assert_success(&out);
+    assert!(stderr(&out).contains(&line), "{}", stderr(&out));
+    fs::write(&sum, go_sum(&[PRIVATE, LIB])).unwrap();
+    go.sent();
     // A package that imports it is refused by the proxy's list, not by the proxy.
     let main = go.fx.flake.join("main.go");
     let imports = format!(

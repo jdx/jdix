@@ -587,21 +587,39 @@ fn flake_files(
 }
 
 /// Whether the index of the Git repository at `root` has `file`, a path below it.
-/// An index that cannot be read, or that leaves out files, is an error.
+/// A missing index is an error.
 fn git_tracks(root: &Path, file: &Path) -> Result<bool> {
+    Ok(index_files(root, false)?.contains(&root.join(file)))
+}
+
+/// Every file that the Git repository at `root` tracks. None before its first
+/// `git add`, which makes the index.
+pub fn git_files(root: &Path) -> Result<Vec<PathBuf>> {
+    index_files(root, true)
+}
+
+/// An index that cannot be read, or that leaves out files, is an error.
+fn index_files(root: &Path, may_miss: bool) -> Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
     let context = |err: &dyn std::fmt::Display| {
         Error::msg(format!("reading Git index at {}: {err}", root.display()))
     };
     let repo = gix::open_opts(root, gix::open::Options::isolated()).map_err(|e| context(&e))?;
-    let index = repo.index().map_err(|e| context(&e))?;
+    let index = match may_miss {
+        true => repo.index_or_empty(),
+        false => repo.index(),
+    };
+    let index = index.map_err(|e| context(&e))?;
     if index.is_sparse() {
         return Err(Error::Unsupported("sparse Git indexes".into()));
     }
-    let file = file.as_os_str().as_encoded_bytes();
-    Ok(index.entries().iter().any(|entry| {
-        let path: &[u8] = entry.path(&index).as_ref();
-        path == file
-    }))
+    let entries = index.entries().iter();
+    Ok(entries
+        .map(|entry| {
+            let path: &[u8] = entry.path(&index).as_ref();
+            root.join(std::ffi::OsStr::from_bytes(path))
+        })
+        .collect())
 }
 
 /// Open `dir` and hold an exclusive `flock` on it until the file is

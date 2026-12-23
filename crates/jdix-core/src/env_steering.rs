@@ -21,7 +21,7 @@
 //! [EnvPolicy]: crate::EnvPolicy
 //! [is_code_bearing]: crate::is_code_bearing
 
-/// Exact names that steer jdix, mise, Nix or Go.
+/// Exact names that steer jdix, mise, Nix or Go, with [AGENT_SIGNS].
 pub const STEERING: &[&str] = &[
     // Whether anybody can be asked. mise also answers yes to its own
     // confirmations when it is set.
@@ -157,6 +157,67 @@ pub const STEERING: &[&str] = &[
     "GOFLAGS",
 ];
 
+/// Signs of an AI coding agent, which jdix and mise read to tell it from a
+/// person. An agent gets no question, and what it runs is no yes, so a project
+/// must not hide it. These steer as [STEERING] does. A test in `jdix-ui`, which
+/// looks for the agent, fails if one is missing. It also reads `PAGER`, `PS1`
+/// and `PROMPT_COMMAND`, which carry code.
+pub const AGENT_SIGNS: &[&str] = &[
+    "AGENT_CONTEXT_OUT",
+    "AGENT_DISPLAY_OUT",
+    "AI_AGENT",
+    "AMP_CURRENT_THREAD_ID",
+    "ANTIGRAVITY_AGENT",
+    "AUGMENT_AGENT",
+    "AWS_EXECUTION_ENV",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_IS_COWORK",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLINE_ACTIVE",
+    "CLINE_TASK_ID",
+    "CODEBUDDY",
+    "CODEBUDDY_PROJECT_DIR",
+    "CODEBUDDY_SESSION_ID",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_THREAD_ID",
+    "COPILOT_AGENT",
+    "COPILOT_AGENT_JOB_ID",
+    "COPILOT_AGENT_SESSION_ID",
+    "COPILOT_CLI",
+    "CRUSH",
+    "CURSOR_AGENT",
+    "CURSOR_EXTENSION_HOST_ROLE",
+    "CURSOR_SANDBOX",
+    "CURSOR_TRACE_ID",
+    "FIREBENDER_TERMINAL",
+    "GEMINI_CLI",
+    "GOOSE_TERMINAL",
+    "GROK_AGENT",
+    "IFLOW_CLI",
+    "KIRO_AGENT_PATH",
+    "OPENCODE",
+    "OPENCODE_APP_INFO",
+    "OPENCODE_BIN_PATH",
+    "OPENCODE_CLIENT",
+    "OPENCODE_MODES",
+    "OPENCODE_PID",
+    "OPENCODE_SERVER",
+    "OZ_RUN_ID",
+    "PI_CODING_AGENT",
+    "QWEN_CODE",
+    "REPLIT_MODE",
+    "REPL_ID",
+    "ROO_CODE_TASK_ID",
+    "TRAE_AI_SHELL_ID",
+    "VECLI_DIR",
+    "VECLI_SANDBOX",
+];
+
 /// Name prefixes that steer jdix or mise: every setting of theirs has a
 /// variable, among them the trust store, caches, keys and trusted paths.
 pub const STEERING_PREFIXES: &[&str] = &["JDIX_", "MISE_", "__MISE_"];
@@ -166,6 +227,7 @@ pub const STEERING_PREFIXES: &[&str] = &["JDIX_", "MISE_", "__MISE_"];
 pub fn is_steering(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     STEERING.contains(&name.as_str())
+        || AGENT_SIGNS.contains(&name.as_str())
         || STEERING_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -341,6 +403,19 @@ mod tests {
         }
     }
 
+    /// Whatever the value is: an empty one hides the agent.
+    #[test]
+    fn every_sign_of_an_agent_steers() {
+        for name in AGENT_SIGNS {
+            assert_eq!(*name, name.to_ascii_uppercase());
+            assert!(!STEERING.contains(name), "{name}");
+            for value in ["", "0", "x"] {
+                assert!(steers(name, value), "{name}={value}");
+                assert!(steers(&name.to_ascii_lowercase(), value), "{name}={value}");
+            }
+        }
+    }
+
     #[test]
     fn prefixes_cover_every_setting() {
         for name in [
@@ -455,7 +530,7 @@ mod tests {
 
     #[test]
     fn the_lists_do_not_overlap() {
-        for name in STEERING.iter().chain(STEERING_PREFIXES) {
+        for name in STEERING.iter().chain(AGENT_SIGNS).chain(STEERING_PREFIXES) {
             assert!(!is_code_bearing(name), "{name}");
         }
     }

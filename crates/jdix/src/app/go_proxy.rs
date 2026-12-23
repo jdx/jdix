@@ -217,7 +217,7 @@ pub fn allowed(
         Error::msg(text)
     })?;
     if !earlier && !offline {
-        tell(requests, &chosen);
+        tell(requests);
     }
     Ok(chosen)
 }
@@ -245,14 +245,10 @@ fn approve(
 }
 
 /// One line about what the proxy gets to know. A module counts once, and only if
-/// it seems to be needed.
-fn tell(requests: &[GoProxyRequest], chosen: &PublicGoProxy) {
-    let chosen: BTreeSet<_> = chosen.modules().collect();
+/// it seems to be needed. Every such module is allowed, or the build stopped.
+fn tell(requests: &[GoProxyRequest]) {
     let required = requests.iter().flat_map(GoProxyRequest::required);
-    let paths: BTreeSet<&str> = required
-        .filter(|module| chosen.contains(module))
-        .map(|(path, _)| path)
-        .collect();
+    let paths: BTreeSet<&str> = required.map(|(path, _)| path).collect();
     let (count, names) = match paths.len() {
         1 => ("1 Go module".into(), "its name"),
         count => (format!("{count} Go modules"), "their names"),

@@ -222,7 +222,7 @@ impl Code {
             return Ok(Some(ignored));
         }
         if ask == Ask::Person
-            && super::prompter().can_ask()
+            && super::asks_about_code()
             && self.ask(store, Change::AllowContents)?
         {
             return Ok(None);
@@ -423,7 +423,7 @@ pub fn trust_now(
             visible(digest)
         )));
     }
-    let asks = super::prompter().can_ask();
+    let asks = super::asks_about_code();
     if (asks || digest.is_none()) && code.trusted(store)? {
         println!("exactly this code of {} was already trusted", code.shown());
         return Ok(true);
