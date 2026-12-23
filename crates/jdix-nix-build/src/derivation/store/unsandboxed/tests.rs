@@ -433,23 +433,35 @@ chmod 555 "$out""#;
 
 /// The copy to another file system included.
 #[test]
-fn links_to_the_null_device_are_kept_and_other_outside_links_refused() {
+fn links_nixos_makes_are_kept_and_other_outside_links_refused() {
     for fixture in [Some(Fixture::new()), Fixture::across_devices()] {
         let Some(fixture) = fixture else { continue };
         let built = fixture
-            .build(r#"mkdir "$out" && ln -s /dev/null "$out/getty.service""#)
+            .build(
+                r#"mkdir "$out" && ln -s /dev/null "$out/getty.service"
+ln -s /proc/mounts "$out/mtab" && ln -s /etc/zoneinfo/UTC "$out/localtime"
+ln -s /etc/fonts/fonts.conf "$out/fonts.conf""#,
+            )
             .unwrap();
         let output = &built.outputs["out"];
-        assert_eq!(
-            fs::read_link(output.object.path.join("getty.service")).unwrap(),
-            Path::new("/dev/null")
-        );
+        for (name, target) in [
+            ("getty.service", "/dev/null"),
+            ("mtab", "/proc/mounts"),
+            ("localtime", "/etc/zoneinfo/UTC"),
+            ("fonts.conf", "/etc/fonts/fonts.conf"),
+        ] {
+            assert_eq!(
+                fs::read_link(output.object.path.join(name)).unwrap(),
+                Path::new(target)
+            );
+        }
         assert!(output.object.references.is_empty());
     }
     for script in [
         r#"mkdir "$out" && ln -s /dev//null "$out/getty.service""#,
         r#"mkdir "$out" && ln -s /etc/passwd "$out/getty.service""#,
         r#"ln -s /dev/null "$out""#,
+        r#"ln -s /proc/mounts "$out""#,
     ] {
         let error = Fixture::new().build(script).err().unwrap();
         assert!(matches!(error, BuildError::Output(_)), "{script}: {error}");

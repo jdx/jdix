@@ -1,0 +1,312 @@
+//! Environment variables that steer jdix, mise, Nix or Go themselves: what
+//! they trust, which servers they fetch from or tell names to, and where they
+//! keep their settings and records. A development shell that sets one makes
+//! the next command in that shell follow the project instead of the user, so
+//! a consumer that applies the shell of a project the user has not approved
+//! leaves these out, as it does with [is_code_bearing] variables.
+//!
+//! The two lists are separate because the reasons are: a variable here does
+//! not make an unrelated program run code. [EnvPolicy] knows only the
+//! code-bearing ones, so its callers check [steers] as well.
+//!
+//! What only makes these programs stricter or quieter, or places their own
+//! build files, is not listed. Neither are search paths and toolchain roots
+//! (`NIX_PATH`, `GOROOT`, `GOPATH`, `GOTOOLCHAIN`, `CC`): like `PATH`, they
+//! are what a development shell is for. The list is best-effort, like the
+//! code-bearing one.
+//!
+//! Names compare without regard to ASCII case, as in [is_code_bearing].
+//! The proxy variables are read in lowercase too.
+//!
+//! [EnvPolicy]: crate::EnvPolicy
+//! [is_code_bearing]: crate::is_code_bearing
+
+/// Exact names that steer jdix, mise, Nix or Go.
+pub const STEERING: &[&str] = &[
+    // Whether anybody can be asked. mise also answers yes to its own
+    // confirmations when it is set.
+    "CI",
+    // Where jdix, mise, Nix and Go look for settings, trust records, caches
+    // and installed plugins. `HOME` and `XDG_CONFIG_HOME` carry code.
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    // The same places on Windows.
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "USERPROFILE",
+    // Which server their downloads go through, and which certificate
+    // authorities can vouch for it.
+    "ALL_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "NIX_SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    // The same for Git and curl, which mise, Go and their plugins fetch with.
+    "CURL_CA_BUNDLE",
+    "CURL_HOME",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_NO_VERIFY",
+    // Nix settings, such as caches and their keys, inline or by file. jdix
+    // reads the first three too.
+    "NIX_CONFIG",
+    "NIX_CONF_DIR",
+    "NIX_USER_CONF_FILES",
+    "NIX_CONFIG_HOME",
+    // Which store or daemon Nix uses, and where it keeps its records.
+    "NIX_CACHE_HOME",
+    "NIX_DAEMON_SOCKET_PATH",
+    "NIX_REMOTE",
+    "NIX_STATE_DIR",
+    "NIX_STATE_HOME",
+    "NIX_STORE_DIR",
+    // A program and SSH options that Nix's own commands start with.
+    "NIX_BUILD_SHELL",
+    "NIX_SSHOPTS",
+    // Servers that mise gets crates, rustup, Rust and Node from.
+    "CARGO_REGISTRY_INDEX",
+    "NODE_BUILD_MIRROR_URL",
+    "RUSTUP_DIST_SERVER",
+    "RUSTUP_UPDATE_ROOT",
+    // npm packages that mise installs with every Node, and other version
+    // managers' directories whose tools it takes over.
+    "NODE_DEFAULT_PACKAGES_FILE",
+    "NODENV_ROOT",
+    "NVM_DIR",
+    "PYENV_ROOT",
+    // Go's settings file.
+    "GOENV",
+    // Which servers learn a module's name. jdix is to follow these too.
+    "GONOPROXY",
+    "GOPRIVATE",
+    "GOPROXY",
+    // Whether Go checks a module against the public checksum database, and
+    // over which connections and tools it may fetch one.
+    "GOINSECURE",
+    "GONOSUMDB",
+    "GOSUMDB",
+    "GOVCS",
+    "GIT_ALLOW_PROTOCOL",
+    // Commands that Go runs for credentials, its cache and package lists.
+    "GOAUTH",
+    "GOCACHEPROG",
+    "GOPACKAGESDRIVER",
+    // Options for every Go command. They can name a program to run. See
+    // [steers] for the ones that don't.
+    "GOFLAGS",
+];
+
+/// Name prefixes that steer jdix or mise: every setting of theirs has a
+/// variable, among them the trust store, caches, keys and trusted paths.
+pub const STEERING_PREFIXES: &[&str] = &["JDIX_", "MISE_", "__MISE_"];
+
+/// Whether `name` steers jdix, mise, Nix or Go. See the module
+/// documentation. With the value at hand, use [steers].
+pub fn is_steering(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    STEERING.contains(&name.as_str())
+        || STEERING_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether `name` set to `value` steers jdix, mise, Nix or Go:
+/// [is_steering], except for a `GOFLAGS` with only ordinary build options.
+/// nixpkgs sets `-mod=vendor -trimpath` for every Go package, so the shell of
+/// nearly every such package has one.
+pub fn steers(name: &str, value: &str) -> bool {
+    is_steering(name) && !(name.eq_ignore_ascii_case("GOFLAGS") && plain_go_flags(value))
+}
+
+/// Whether every option in a `GOFLAGS` value is known to name no program,
+/// file or server. A quoted option is never one of them.
+fn plain_go_flags(value: &str) -> bool {
+    value.split_ascii_whitespace().all(|flag| {
+        let (name, _) = flag.split_once('=').unwrap_or((flag, ""));
+        matches!(
+            name,
+            "-buildvcs"
+                | "-count"
+                | "-mod"
+                | "-modcacherw"
+                | "-p"
+                | "-race"
+                | "-tags"
+                | "-timeout"
+                | "-trimpath"
+                | "-v"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::is_code_bearing;
+
+    /// Written out again, so that a name cannot leave the list unnoticed.
+    const NAMES: &[&str] = &[
+        "CI",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "USERPROFILE",
+        "ALL_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "NIX_SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "CURL_HOME",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_SSL_NO_VERIFY",
+        "NIX_CONFIG",
+        "NIX_CONF_DIR",
+        "NIX_USER_CONF_FILES",
+        "NIX_CONFIG_HOME",
+        "NIX_CACHE_HOME",
+        "NIX_DAEMON_SOCKET_PATH",
+        "NIX_REMOTE",
+        "NIX_STATE_DIR",
+        "NIX_STATE_HOME",
+        "NIX_STORE_DIR",
+        "NIX_BUILD_SHELL",
+        "NIX_SSHOPTS",
+        "CARGO_REGISTRY_INDEX",
+        "NODE_BUILD_MIRROR_URL",
+        "RUSTUP_DIST_SERVER",
+        "RUSTUP_UPDATE_ROOT",
+        "NODE_DEFAULT_PACKAGES_FILE",
+        "NODENV_ROOT",
+        "NVM_DIR",
+        "PYENV_ROOT",
+        "GOENV",
+        "GONOPROXY",
+        "GOPRIVATE",
+        "GOPROXY",
+        "GOINSECURE",
+        "GONOSUMDB",
+        "GOSUMDB",
+        "GOVCS",
+        "GIT_ALLOW_PROTOCOL",
+        "GOAUTH",
+        "GOCACHEPROG",
+        "GOPACKAGESDRIVER",
+        "GOFLAGS",
+    ];
+
+    #[test]
+    fn every_name_steers_in_any_case() {
+        assert_eq!(STEERING, NAMES);
+        for name in NAMES {
+            assert_eq!(*name, name.to_ascii_uppercase());
+            assert!(is_steering(name), "{name}");
+            assert!(is_steering(&name.to_ascii_lowercase()), "{name}");
+            assert!(steers(name, "x"), "{name}");
+        }
+    }
+
+    #[test]
+    fn prefixes_cover_every_setting() {
+        for name in [
+            "JDIX_TRUST_DIR",
+            "JDIX_EXTRA_SUBSTITUTERS",
+            "JDIX_ROOT",
+            "Jdix_Later",
+            "MISE_TRUSTED_CONFIG_PATHS",
+            "MISE_YES",
+            "__MISE_DIFF",
+        ] {
+            assert!(is_steering(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn similar_names_and_ordinary_settings_do_not_steer() {
+        for name in [
+            "CIRCLE",
+            "CI_PROJECT_DIR",
+            "MY_CI",
+            "JDIX",
+            "MISE",
+            "MISERY",
+            "_MISE_X",
+            "MY_MISE_ENV",
+            "XJDIX_ROOT",
+            "GOPROXY_URL",
+            "MY_GOPROXY",
+            "NIX_CONFIGURE",
+            "HTTPS_PROXY_PORT",
+            // What every captured shell or many projects have.
+            "GO111MODULE",
+            "GOARCH",
+            "GOCACHE",
+            "GOMODCACHE",
+            "GOOS",
+            "GOPATH",
+            "GOROOT",
+            "GOTOOLCHAIN",
+            "IN_NIX_SHELL",
+            "NIX_BUILD_CORES",
+            "NIX_CFLAGS_COMPILE",
+            "NIX_PATH",
+            "NIX_STORE",
+            "PATH",
+            "XDG_DATA_DIRS",
+        ] {
+            assert!(!is_steering(name), "{name}");
+            assert!(!steers(name, "x"), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_ordinary_go_flags_pass() {
+        for value in [
+            "",
+            "-mod=vendor -trimpath",
+            " -tags=a,b\n-v -buildvcs=false",
+        ] {
+            assert!(!steers("GOFLAGS", value), "{value}");
+            assert!(!steers("goflags", value), "{value}");
+        }
+        for value in [
+            "-toolexec=x",
+            "-mod=vendor -toolexec=x",
+            "-mod=vendor\t--toolexec=x",
+            "'-mod=vendor'",
+            "-ldflags=-extld=x",
+            "-overlay=x.json",
+            "-modfile=x.mod",
+            "-insecure",
+            "-exec=x",
+            "-mod=vendor -exec=x",
+            "-C=x",
+            "-vettool=x",
+            "-pkgdir=x",
+            "-gccgoflags=x",
+            "x",
+        ] {
+            assert!(steers("GOFLAGS", value), "{value}");
+        }
+        assert!(steers("GOPROXY", "-mod=vendor"));
+    }
+
+    #[test]
+    fn the_lists_do_not_overlap() {
+        for name in STEERING.iter().chain(STEERING_PREFIXES) {
+            assert!(!is_code_bearing(name), "{name}");
+        }
+    }
+}
