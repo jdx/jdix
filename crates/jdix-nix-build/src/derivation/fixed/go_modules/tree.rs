@@ -3,7 +3,8 @@
 use super::super::go_proxy::MAX_MOD_BYTES;
 use super::super::tar::invalid;
 use super::Stop;
-use rustix::io::Errno;
+use super::budget::{Budget, OPEN, STEP};
+use super::walk::{self, Place};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,7 +29,9 @@ pub(super) enum Kind {
 /// Names and kinds of a directory's entries.
 pub(super) type Entries = BTreeMap<String, Kind>;
 
-/// Paths in it are relative, with `/` between names. Its root is `""`.
+/// Paths in it are relative, with `/` between names. Its root is `""`. Whatever is
+/// looked up, listed or read in it counts towards the work for the output, each
+/// time.
 pub(super) enum Tree {
     Directory(Directory),
     Archive(Box<Archive>),
@@ -38,15 +41,32 @@ impl Tree {
     /// The entries of the directory `path`, or `None` if it is not one.
     pub(super) fn list(&self, path: &str) -> Result<Option<Entries>, Stop> {
         match self {
-            Self::Directory(tree) => tree.list(path),
+            Self::Directory(tree) => {
+                let place = tree.find(path)?;
+                place.map_or(Ok(None), |place| place.list(path, &tree.budget))
+            }
             Self::Archive(tree) => tree.list(path),
         }
+    }
+
+    /// Whether the directory `path` is the root of another module.
+    pub(super) fn is_module(&self, path: &str) -> Result<bool, Stop> {
+        let kind = match self {
+            Self::Directory(tree) => {
+                tree.budget.look_up()?;
+                let place = tree.find(path)?;
+                place.map_or(Ok(None), |place| place.kind("go.mod"))?
+            }
+            // An archive has no other modules in it.
+            Self::Archive(_) => None,
+        };
+        Ok(kind.is_some_and(|kind| kind != Kind::Directory))
     }
 
     /// Whether `path` is a regular file, or a link to one.
     pub(super) fn is_file(&self, path: &str) -> Result<bool, Stop> {
         Ok(match self {
-            Self::Directory(tree) => tree.resolve(path)?.is_some_and(|path| path.is_file()),
+            Self::Directory(tree) => tree.find(path)?.is_some_and(|place| place.is_file()),
             Self::Archive(tree) => tree.files.contains_key(path),
         })
     }
@@ -57,27 +77,38 @@ impl Tree {
             "go.mod" => MAX_MOD_BYTES as u64,
             _ => MAX_TEXT,
         };
-        self.open(path, |file| {
+        let text = self.open(path, |file| {
             let mut text = Vec::new();
             file.take(limit + 1).read_to_end(&mut text)?;
-            if text.len() as u64 > limit {
-                return Err(invalid(format!("{path} exceeds {} MiB", limit >> 20)));
-            }
             Ok(text)
-        })
+        })?;
+        if text.len() as u64 > limit {
+            let reason = format!("{path} exceeds {} MiB", limit >> 20);
+            return Err(Stop::Limit(reason));
+        }
+        self.budget().step(text.len() as u64)?;
+        Ok(text)
     }
 
     /// Copy a regular file of at most `limit` bytes to the new file `dest`, and
     /// return its size.
     pub(super) fn copy(&self, path: &str, dest: &Path, limit: u64) -> Result<u64, Stop> {
-        self.open(path, |file| {
+        let size = self.open(path, |file| {
             let mut dest = fs::File::create_new(dest)?;
-            let size = io::copy(&mut file.take(limit.saturating_add(1)), &mut dest)?;
-            if size > limit {
-                return Err(invalid("the vendored files exceed the size limit"));
-            }
-            Ok(size)
-        })
+            io::copy(&mut file.take(limit.saturating_add(1)), &mut dest)
+        })?;
+        if size > limit {
+            let reason = "the vendored files exceed the size limit";
+            return Err(Stop::Limit(reason.to_owned()));
+        }
+        Ok(size)
+    }
+
+    fn budget(&self) -> &Budget {
+        match self {
+            Self::Directory(tree) => &tree.budget,
+            Self::Archive(tree) => &tree.budget,
+        }
     }
 
     fn open<T>(
@@ -85,13 +116,16 @@ impl Tree {
         path: &str,
         read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
     ) -> Result<T, Stop> {
+        self.budget().step(OPEN)?;
         match self {
             Self::Directory(tree) => {
-                let file = tree.resolve(path)?.filter(|path| path.is_file());
-                let file = file.ok_or_else(|| Stop::from(format!("{path} is not a file")))?;
-                Ok(read(&mut fs::File::open(file)?)?)
+                let place = tree.find(path)?;
+                let file = place.map_or(Ok(None), |place| place.open())?;
+                let mut file = file.ok_or_else(|| Stop::from(format!("{path} is not a file")))?;
+                Ok(read(&mut file)?)
             }
             Self::Archive(tree) => {
+                tree.budget.look_up()?;
                 let index = tree.files.get(path);
                 let index = *index.ok_or_else(|| Stop::from(format!("{path} is not a file")))?;
                 let mut zip = tree.zip.borrow_mut();
@@ -103,62 +137,43 @@ impl Tree {
 }
 
 pub(super) struct Directory {
-    /// Both are canonical.
-    root: PathBuf,
-    /// The derivation's source, outside of which nothing is read.
+    /// The canonical path of the derivation's source, outside of which nothing is
+    /// read.
     source: PathBuf,
+    /// The path in it, without links.
+    root: Vec<u8>,
+    budget: Rc<Budget>,
 }
 
 impl Directory {
     /// The directory `path` in `source`, or `None` if there is none.
-    pub(super) fn new(source: &Path, path: &str) -> Result<Option<Self>, Stop> {
+    pub(super) fn new(
+        source: &Path,
+        path: &str,
+        budget: &Rc<Budget>,
+    ) -> Result<Option<Self>, Stop> {
         let source = fs::canonicalize(source)?;
-        let tree = Self {
-            root: source.clone(),
-            source: source.clone(),
+        let root = match walk::find(&source, b"", path, budget)? {
+            Some(Place::Directory(_, root)) => root,
+            _ => return Ok(None),
         };
-        let root = tree.resolve(path)?.filter(|root| root.is_dir());
-        Ok(root.map(|root| Self { root, source }))
+        Ok(Some(Self {
+            source,
+            root,
+            budget: budget.clone(),
+        }))
     }
 
     /// Where `path` leads, or `None` if that does not exist.
-    fn resolve(&self, path: &str) -> Result<Option<PathBuf>, Stop> {
-        match fs::canonicalize(self.root.join(path)) {
-            Ok(target) if target.starts_with(&self.source) => Ok(Some(target)),
-            Ok(_) => Err(format!("{path} leads out of src").into()),
-            Err(err) => match Errno::from_io_error(&err) {
-                Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
-                _ => Err(err.into()),
-            },
-        }
+    fn find(&self, path: &str) -> Result<Option<Place>, Stop> {
+        walk::find(&self.source, &self.root, path, &self.budget)
     }
+}
 
-    fn list(&self, path: &str) -> Result<Option<Entries>, Stop> {
-        let Some(dir) = self.resolve(path)?.filter(|dir| dir.is_dir()) else {
-            return Ok(None);
-        };
-        let mut entries = Entries::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let name = entry.file_name().into_string().map_err(|name| {
-                Stop::from(format!("{path}: the file name {name:?} is not UTF-8"))
-            })?;
-            entries.insert(
-                name,
-                if kind.is_file() {
-                    Kind::File
-                } else if kind.is_dir() {
-                    Kind::Directory
-                } else if kind.is_symlink() {
-                    Kind::Link
-                } else {
-                    Kind::Other
-                },
-            );
-        }
-        Ok(Some(entries))
-    }
+/// Count an entry of the directory `path` before it is listed. Whoever lists it
+/// may join the two.
+pub(super) fn count_entry(budget: &Budget, path: &str, name: &str) -> Result<(), Stop> {
+    budget.step(STEP + (path.len() + name.len()) as u64)
 }
 
 /// A verified module ZIP, which has regular files only.
@@ -166,11 +181,16 @@ pub(super) struct Archive {
     zip: RefCell<ZipArchive<BufReader<Section>>>,
     /// The index of every file by its path in the module.
     files: BTreeMap<String, usize>,
+    budget: Rc<Budget>,
 }
 
 impl Archive {
     /// `prefix` is that of all names.
-    pub(super) fn new(mut zip: ZipArchive<BufReader<Section>>, prefix: &str) -> io::Result<Self> {
+    pub(super) fn new(
+        mut zip: ZipArchive<BufReader<Section>>,
+        prefix: &str,
+        budget: Rc<Budget>,
+    ) -> io::Result<Self> {
         let mut files = BTreeMap::new();
         for index in 0..zip.len() {
             let file = zip.by_index_raw(index)?;
@@ -184,10 +204,12 @@ impl Archive {
         Ok(Self {
             zip: RefCell::new(zip),
             files,
+            budget,
         })
     }
 
     fn list(&self, path: &str) -> Result<Option<Entries>, Stop> {
+        self.budget.look_up()?;
         let prefix = if path.is_empty() {
             String::new()
         } else {
@@ -202,6 +224,7 @@ impl Archive {
                 Some((child, _)) => (child, Kind::Directory),
                 None => (rest, Kind::File),
             };
+            count_entry(&self.budget, path, child)?;
             // Go on after everything in the directory, or after the file.
             from = format!("{prefix}{child}");
             from.push(if kind == Kind::Directory { '0' } else { '\0' });
@@ -230,6 +253,20 @@ impl Section {
             len,
             at: 0,
         }
+    }
+
+    /// The size of the list of files in the ZIP archive that this is, as its last
+    /// record says. `unzip::open` refuses the archive before it reads the list
+    /// if that is wrong.
+    pub(super) fn list_size(&self) -> io::Result<u64> {
+        const END: u64 = 22;
+        let mut end = [0; END as usize];
+        let Some(at) = self.len.checked_sub(END) else {
+            return Ok(0);
+        };
+        self.file.read_exact_at(&mut end, self.start + at)?;
+        let size = [end[12], end[13], end[14], end[15]];
+        Ok(u32::from_le_bytes(size).into())
     }
 }
 
@@ -300,7 +337,9 @@ mod tests {
         let len = file.metadata().unwrap().len();
         let section = BufReader::new(Section::new(Rc::new(file), 0, len));
         let zip = unzip::open(section, 100, false).unwrap();
-        Tree::Archive(Box::new(Archive::new(zip, "m@v1/").unwrap()))
+        Tree::Archive(Box::new(
+            Archive::new(zip, "m@v1/", Rc::new(Budget::new())).unwrap(),
+        ))
     }
 
     #[test]
@@ -328,6 +367,14 @@ mod tests {
         assert_eq!(list("c"), None);
         assert_eq!(tree.read("a/b/c.go").unwrap(), b"m@v1/a/b/c.go");
         assert!(tree.is_file("a/b/c.go").unwrap() && !tree.is_file("a/b").unwrap());
+        let steps = || tree.budget().left().1;
+        let before = steps();
+        list("a/b");
+        let listed = steps();
+        tree.read("a/b/c.go").unwrap();
+        // Two entries with their paths, and a file of 13 bytes.
+        assert_eq!(before - listed, 8 * STEP + 2 * STEP + 2 * 3 + 4 + 1);
+        assert_eq!(listed - steps(), OPEN + 8 * STEP + 13);
         assert!(archive(&["m@v1/a", "m@v1/a/b"]).list("").is_err());
     }
 
@@ -342,12 +389,38 @@ mod tests {
         link("../secret.go", "out.go").unwrap();
         link("a.go", "in.go").unwrap();
         link("nothing", "broken.go").unwrap();
-        let tree = Tree::Directory(Directory::new(&source, "").unwrap().unwrap());
+        let new = |path| Directory::new(&source, path, &Rc::new(Budget::new()));
+        let tree = Tree::Directory(new("").unwrap().unwrap());
         assert_eq!(tree.list("").unwrap().unwrap()["in.go"], Kind::Link);
         assert_eq!(tree.read("in.go").unwrap(), b"a");
         assert!(tree.is_file("in.go").unwrap() && !tree.is_file("broken.go").unwrap());
         assert!(tree.read("out.go").is_err() && tree.is_file("out.go").is_err());
-        assert!(Directory::new(&source, "..").is_err());
-        assert!(Directory::new(&source, "none").unwrap().is_none());
+        assert!(new("..").is_err());
+        assert!(new("none").unwrap().is_none());
+    }
+
+    /// Anything but a directory with the name `go.mod` makes one.
+    #[test]
+    fn finds_the_root_of_a_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["file", "link", "none", "dir/go.mod"] {
+            fs::create_dir_all(path(name)).unwrap();
+        }
+        fs::write(path("file/go.mod"), "").unwrap();
+        std::os::unix::fs::symlink("nothing", path("link/go.mod")).unwrap();
+        let budget = Rc::new(Budget::new());
+        let tree = Directory::new(dir.path(), "", &budget).unwrap().unwrap();
+        let tree = Tree::Directory(tree);
+        for (name, expected) in [("file", true), ("link", true), ("none", false)] {
+            assert_eq!(tree.is_module(name).unwrap(), expected, "{name}");
+        }
+        for name in ["dir", "nothing", "file/go.mod"] {
+            assert!(!tree.is_module(name).unwrap(), "{name}");
+        }
+        // The path, its only name and `go.mod`.
+        let before = budget.left().1;
+        tree.is_module("file").unwrap();
+        assert_eq!(before - budget.left().1, 3 * 8 * STEP);
     }
 }

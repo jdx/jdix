@@ -3,6 +3,7 @@
 //! any builder: every package is substituted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod inputs;
 mod support;
 
 use std::fs;
@@ -937,6 +938,155 @@ fn dry_run_reports_what_would_be_built() {
 }
 
 #[test]
+fn several_installables_keep_their_order() {
+    let fx = Fixture::cached();
+    more_packages(&fx);
+    let build = |args: &[&str]| fx.shim().arg("build").args(args).output().unwrap();
+    let (hello, fail) = (build_path(&fx, ".#hello"), build_path(&fx, ".#fail"));
+
+    let out = build(&[
+        ".#fail",
+        ".#hello",
+        ".#fail",
+        "--no-link",
+        "--print-out-paths",
+    ]);
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}\n{}\n{}\n",
+            fail.display(),
+            hello.display(),
+            fail.display()
+        )
+    );
+
+    // Failures to evaluate, parse, open and look up, between two builds.
+    let missing = "/nix/store/00000000000000000000000000000000-absent";
+    let system = system();
+    let nope = |name: &str| {
+        format!(
+            "error: flake '{}' does not provide attribute 'packages.{system}.{name}', \
+             'legacyPackages.{system}.{name}' or '{name}'\n",
+            fx.flake_url()
+        )
+    };
+    let absent = format!(
+        "error: path '{missing}' is not valid in jdix's store; build it from its flake first\n"
+    );
+    let mixed = [
+        ".#hello",
+        ".#nope",
+        missing,
+        ".#gone",
+        ".#fail",
+        "--no-link",
+        "--print-out-paths",
+    ];
+    let out = build(&[&mixed[..], &["--keep-going"]].concat());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!("{}{absent}{}", nope("nope"), nope("gone"))
+    );
+    assert_eq!(
+        stdout(&out),
+        format!("{}\n{}\n", hello.display(), fail.display())
+    );
+    // Without it, only the first failure is reported.
+    assert_failure(&build(&mixed), 1, &nope("nope"));
+
+    // A dry run stops at the first failure and lists in order.
+    assert_failure(
+        &build(&[".#src", ".#gone", ".#nope", "--dry-run", "--keep-going"]),
+        1,
+        &nope("gone"),
+    );
+    let drv = |name: &str| fx.eval_raw(&format!(".#{name}.drvPath"));
+    let out = build(&[
+        ".#src",
+        ".#hello",
+        ".#multi",
+        ".#src",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "these 2 derivations will be built:\n  {}\n  {}\n",
+            drv("src"),
+            drv("multi")
+        )
+    );
+    let text = stdout(&out);
+    let at = |name: &str| text.find(&drv(name)).unwrap();
+    assert!(
+        at("src") < at("hello") && at("hello") < at("multi"),
+        "{text}"
+    );
+    assert!(text.rfind(&drv("src")).unwrap() > at("multi"), "{text}");
+}
+
+/// NixOS systems recurse past the evaluator's standard limits.
+#[test]
+fn every_command_evaluates_deep_recursion() {
+    const LIMIT: &str = "exceeds evaluator limits";
+    let fx = Fixture::new();
+    let path = fx.flake.join("flake.nix");
+    let deep = r#"(let f = n: if n == 0 then "" else f (n - 1) + ""; in f 1000)"#;
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "number = 42;",
+        &format!(
+            r#"number = 42;
+      nested = {deep};
+      packages.${{system}} = {{ inherit hello fail; default = hello;
+        deep = mk "deep${{{deep}}}" {{ }}; }};
+      devShells.${{system}}.default = builtins.seq {deep} (throw "past the deep value");
+      endless = let f = n: 1 + f n; in f 0;"#
+        ),
+        1,
+    );
+    let start = text.find("      packages.${system} = {\n").unwrap();
+    let end = start + text[start..].find("};\n").unwrap() + 3;
+    fs::write(&path, format!("{}{}", &text[..start], &text[end..])).unwrap();
+
+    assert_eq!(fx.eval_raw(".#nested"), "");
+    let file = fx.base.join("deep.nix");
+    fs::write(&file, deep).unwrap();
+    for args in [
+        &["eval", "--raw", "--expr", deep][..],
+        &["eval", "--raw", "-f", file.to_str().unwrap()],
+        &["build", ".#deep", ".#hello", "--dry-run"],
+    ] {
+        assert_success(&fx.shim().args(args).output().unwrap());
+    }
+    // A shell needs a build, which not every machine can run. This one stops
+    // right after the recursion. macOS refuses before evaluating it.
+    let out = fx
+        .shim()
+        .args(["print-dev-env", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let expected = if cfg!(target_os = "macos") {
+        "development environments on macOS"
+    } else {
+        "past the deep value"
+    };
+    assert!(err.contains(expected), "{err}");
+
+    // Recursion without an end still stops.
+    let out = fx.shim().args(["eval", ".#endless"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains(LIMIT), "{}", stderr(&out));
+}
+
+#[test]
 fn empty_key_and_substituter_lists() {
     let fx = Fixture::cached();
     let drv = fx.eval_raw(".#hello.drvPath");
@@ -1761,6 +1911,74 @@ fn lock_update_and_prefetch_local_inputs() {
         prefetched["hash"], lock["nodes"]["dep"]["locked"]["narHash"],
         "{prefetched}"
     );
+}
+
+/// The user's flake at a relative path can name a local path for an input of a
+/// downloaded flake, and an update of that input reads it.
+#[test]
+fn update_reads_a_local_path_that_a_relative_flake_names() {
+    let fx = Fixture::new();
+    let (lib, top) = (fx.base.join("lib"), fx.base.join("top"));
+    fs::create_dir(&lib).unwrap();
+    fs::create_dir_all(top.join("sub")).unwrap();
+    fs::write(lib.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+    fs::write(
+        top.join("flake.nix"),
+        r#"{ inputs.sub = { type = "path"; path = "./sub"; }; outputs = _: { }; }"#,
+    )
+    .unwrap();
+    let forge = serde_json::json!({
+        "type": "github", "owner": "o", "repo": "dep",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    let mut dep = forge.clone();
+    dep["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
+    let sub = serde_json::json!({ "type": "path", "path": "./sub" });
+    let path = serde_json::json!({ "type": "path", "path": lib });
+    let mut old = path.clone();
+    old["narHash"] = dep["narHash"].clone();
+    let lock = serde_json::json!({ "version": 7, "root": "root", "nodes": {
+        "root": { "inputs": { "sub": "sub" } },
+        "sub": { "inputs": { "dep": "dep" }, "original": sub, "locked": sub, "parent": [] },
+        "dep": { "inputs": { "lib": "lib" }, "original": forge, "locked": dep },
+        "lib": { "original": path, "locked": old },
+    }})
+    .to_string();
+    fs::write(top.join("flake.lock"), &lock).unwrap();
+    let update = |more: &str| {
+        let sub = format!(
+            r#"{{ inputs.dep.url = "github:o/dep/{}"; {more} outputs = _: {{ }}; }}"#,
+            forge["rev"].as_str().unwrap()
+        );
+        fs::write(top.join("sub/flake.nix"), sub).unwrap();
+        fx.jdix()
+            .current_dir(&top)
+            .args(["update", "sub/dep/lib"])
+            .output()
+            .unwrap()
+    };
+
+    // Nothing says that the user named the path.
+    let out = update("");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("input 'sub/dep/lib': cannot update the local path"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(top.join("flake.lock")).unwrap(), lock);
+
+    let out = update(&format!(
+        r#"inputs.dep.inputs.lib.url = "path:{}";"#,
+        lib.display()
+    ));
+    assert_success(&out);
+    let new: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(top.join("flake.lock")).unwrap()).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_str(&lock).unwrap();
+    assert_ne!(new["nodes"]["lib"], expected["nodes"]["lib"]);
+    expected["nodes"]["lib"] = new["nodes"]["lib"].clone();
+    assert_eq!(new, expected);
 }
 
 /// A `#` in a project's path is part of the path, not an attribute: the hook
@@ -2606,4 +2824,357 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
     // The verified tree is kept, so the binary cache is not needed again.
     fs::remove_dir_all(&fx.cache).unwrap();
     assert_eq!(stdout(&eval()), "from the cache");
+}
+
+/// Keep a capture for the fixture's default dev shell, so that commands use
+/// it without a sandbox. Its environment has code-bearing variables of each
+/// kind Bash records, and `hook` as its `shellHook`.
+#[cfg(target_os = "linux")]
+fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
+    use jdix_flake::realise::{Prefix, Runtime};
+    let system = support::system();
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "      number = 42;",
+        "      devShells.${system}.default = mk \"shell\" { };\n      number = 42;",
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
+
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    let mut variables = serde_json::json!({
+        "PATH": exported("/s/bin"),
+        "GOROOT": exported("/s/go"),
+        "PYTHONPATH": exported("/s/python"),
+        "NODE_OPTIONS": exported("--require /s/x.js"),
+        "GIT_SSH_COMMAND": exported("/s/ssh"),
+        "LD_PRELOAD": exported("/s/preload.so"),
+        "PROMPT_COMMAND": { "type": "array", "value": ["/s/prompt"] },
+        // Every capture has these. They name no code.
+        "HOME": exported("/build"),
+        "PS4": { "type": "var", "value": "+ " },
+        "env": { "type": "associative", "value": { "A": "b" } },
+    });
+    if let Some(hook) = hook {
+        variables["shellHook"] = exported(hook);
+    }
+    let mut prefix = Prefix::new(&fx.root).unwrap();
+    prefix.retain(&drv, &prefix.path()).unwrap();
+    Runtime::open(&fx.root, &format!("devenv-v2:{drv}"))
+        .unwrap()
+        .publish(&serde_json::json!({
+            "env": {
+                "bashFunctions": { "greet": " \n    echo captured\n" },
+                "variables": variables,
+            },
+            "outputs": {},
+            "prefix": prefix.id(),
+        }))
+        .unwrap();
+}
+
+/// The code-bearing variables of [keep_dev_shell], in the order reported.
+#[cfg(target_os = "linux")]
+const CODE_BEARING: [&str; 5] = [
+    "GIT_SSH_COMMAND",
+    "LD_PRELOAD",
+    "NODE_OPTIONS",
+    "PROMPT_COMMAND",
+    "PYTHONPATH",
+];
+
+/// The warnings for `names`, for a project with or without its own grant.
+#[cfg(target_os = "linux")]
+fn left_out(fx: &Fixture, names: &[&str], trusted: bool) -> String {
+    let root = fx.flake.display();
+    let first = if trusted {
+        String::new()
+    } else {
+        format!("jdix trust {root} && ")
+    };
+    names
+        .iter()
+        .map(|name| {
+            format!(
+                "warning: left out {name} from the dev shell: it can make other programs run code; \
+                 allow it with: {first}jdix trust --allow env:{name} {root}\n"
+            )
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+const ENV_FORMATS: [&[&str]; 5] = [
+    &["env"],
+    &["env", "--bash"],
+    &["env", "--zsh"],
+    &["env", "--fish"],
+    &["env", "--json"],
+];
+
+#[cfg(target_os = "linux")]
+#[test]
+fn env_and_x_leave_out_variables_that_carry_code() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, Some("echo hook-ran"));
+    let expected = left_out(&fx, &CODE_BEARING, false);
+    for args in ENV_FORMATS {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), expected, "{args:?}");
+        let text = stdout(&out);
+        assert!(text.contains("GOROOT"), "{args:?}: {text}");
+        for name in CODE_BEARING {
+            assert!(!text.contains(name), "{args:?}: {name} in {text}");
+        }
+    }
+    let out = fx
+        .jdix()
+        .args(["x", "--", "/usr/bin/env"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stderr(&out), expected);
+    let text = stdout(&out);
+    assert!(text.contains("GOROOT=/s/go\n"), "{text}");
+    assert!(!text.contains("hook-ran"), "{text}");
+    for name in CODE_BEARING {
+        assert!(!text.contains(&format!("{name}=")), "{name} in {text}");
+    }
+}
+
+/// Only values are missing from the JSON: its shape, the hook text a user
+/// reviews and the names every capture has stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn env_json_keeps_its_shape_without_code() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, Some("echo hook-ran"));
+    let json = |command: &mut std::process::Command| -> serde_json::Value {
+        let out = command.output().unwrap();
+        assert_success(&out);
+        serde_json::from_str(&stdout(&out)).unwrap()
+    };
+    let env = json(fx.jdix().args(["env", "--json"]));
+    // The Nix-compatible command prints the whole capture, silently.
+    let out = fx
+        .shim()
+        .args(["print-dev-env", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+    let mut whole: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    for name in CODE_BEARING {
+        let removed = whole["variables"].as_object_mut().unwrap().remove(name);
+        assert!(removed.is_some(), "{name}");
+    }
+    assert_eq!(env, whole);
+    assert_eq!(env["variables"]["shellHook"]["value"], "echo hook-ran");
+    assert_eq!(env["variables"]["HOME"]["value"], "/build");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_env_grant_lets_one_variable_through() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, None);
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    // Without the project grant it does not apply.
+    trust(&["--allow", "env:pythonpath"]);
+    let out = fx.jdix().args(["env", "--zsh"]).output().unwrap();
+    assert_eq!(stderr(&out), left_out(&fx, &CODE_BEARING, false));
+    trust(&[]);
+    let rest = left_out(&fx, &CODE_BEARING[..4], true);
+    for args in ENV_FORMATS {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), rest, "{args:?}");
+        let text = stdout(&out);
+        assert!(text.contains("PYTHONPATH"), "{args:?}: {text}");
+        assert!(!text.contains("NODE_OPTIONS"), "{args:?}: {text}");
+    }
+    let x = || {
+        let out = fx
+            .jdix()
+            .args(["x", "--", "/usr/bin/env"])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        (stdout(&out), stderr(&out))
+    };
+    let (text, warnings) = x();
+    assert!(text.contains("PYTHONPATH=/s/python\n"), "{text}");
+    assert!(!text.contains("NODE_OPTIONS="), "{text}");
+    assert_eq!(warnings, rest);
+
+    trust(&["--revoke", "env:PYTHONPATH"]);
+    let (text, warnings) = x();
+    assert!(!text.contains("PYTHONPATH="), "{text}");
+    assert_eq!(warnings, left_out(&fx, &CODE_BEARING, true));
+}
+
+/// `jdix trust` records grants at the Git root, also for a `path:` flake
+/// below it, so that is where they are looked up.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, None);
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&fx.base)
+        .output()
+        .unwrap();
+    assert_success(&init);
+    let env = || {
+        let out = fx.jdix().args(["env", &fx.flake_url()]).output().unwrap();
+        assert_success(&out);
+        (stdout(&out), stderr(&out))
+    };
+    let (text, warnings) = env();
+    assert!(!text.contains("PYTHONPATH"), "{text}");
+    let printed = warnings
+        .lines()
+        .find_map(|line| {
+            line.contains(" PYTHONPATH ")
+                .then(|| line.split_once("allow it with: ").unwrap().1)
+        })
+        .unwrap();
+    for command in printed.split(" && ") {
+        let args = command.strip_prefix("jdix ").unwrap().split(' ');
+        assert_success(&fx.jdix().args(args).output().unwrap());
+    }
+    let (text, warnings) = env();
+    assert!(text.contains("PYTHONPATH='/s/python'"), "{text}");
+    assert!(!warnings.contains("PYTHONPATH"), "{warnings}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_approved_hook_brings_in_variables_that_carry_code() {
+    use sha2::{Digest, Sha256};
+    let fx = Fixture::new();
+    let hook = "echo hook-ran";
+    keep_dev_shell(&fx, Some(hook));
+    let env_hook = || fx.jdix().args(["env", "--hook"]).output().unwrap();
+    let x_hook = || {
+        fx.jdix()
+            .args(["x", "--hook", "--", "/usr/bin/env"])
+            .output()
+            .unwrap()
+    };
+    // An unapproved hook refuses the whole command, as before.
+    for out in [env_hook(), x_hook()] {
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains("it is not trusted"));
+    }
+    let grant = format!(
+        "hook:.#devShells.{}.default=sha256:{}",
+        support::system(),
+        hex::encode(Sha256::digest(hook))
+    );
+    for args in [&[][..], &["--allow", &grant]] {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    }
+    let out = env_hook();
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+    for name in CODE_BEARING {
+        assert!(stdout(&out).contains(name), "{name}");
+    }
+    let out = x_hook();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("hook-ran\n"), "{text}");
+    assert!(text.contains("PYTHONPATH=/s/python\n"), "{text}");
+    assert!(!stderr(&out).contains("left out"), "{}", stderr(&out));
+}
+
+/// `--hook` approves nothing by itself: a shell without a hook stays data.
+/// `jdix dev` and the Nix-compatible commands apply the whole shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_without_a_hook_is_whole_only_in_dev_and_the_shim() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, None);
+    let expected = left_out(&fx, &CODE_BEARING, false);
+    let out = fx.jdix().args(["env", "--hook"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stderr(&out), expected);
+    assert!(!stdout(&out).contains("PYTHONPATH"));
+    let out = fx
+        .jdix()
+        .args(["x", "--hook", "--", "/usr/bin/env"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stderr(&out), expected);
+    assert!(!stdout(&out).contains("PYTHONPATH="));
+
+    for args in [
+        &["dev", "--", "/usr/bin/env"][..],
+        &["dev", "--no-hook", "--", "/usr/bin/env"],
+        &["nix", "develop", "-c", "/usr/bin/env"],
+        &["nix", "print-dev-env"],
+    ] {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        let text = stdout(&out);
+        assert!(text.contains("PYTHONPATH="), "{args:?}: {text}");
+        assert!(text.contains("LD_PRELOAD="), "{args:?}: {text}");
+        assert!(!stderr(&out).contains("left out"), "{}", stderr(&out));
+    }
+}
+
+/// What a data-only shell must not do to the shell that applies it: replace
+/// a code-bearing variable it already exports, or a function it exports.
+#[cfg(target_os = "linux")]
+#[test]
+fn applying_a_data_only_shell_keeps_the_callers_code() {
+    let fx = Fixture::new();
+    keep_dev_shell(&fx, None);
+    let script = "greet() { echo mine; }; export -f greet; export PYTHONPATH=/mine\n\
+         eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
+         greet; /usr/bin/env\n";
+    let out = fx
+        .command("bash")
+        .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.starts_with("captured\n"), "{text}");
+    assert!(text.contains("PYTHONPATH=/mine\n"), "{text}");
+    assert!(!text.contains("BASH_FUNC_greet"), "{text}");
+
+    // `set -a` exports new functions. The caller's setting stays on.
+    let script = "set -ae; eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
+         greet; [[ $- == *a* ]] || exit 3\n/usr/bin/env\n";
+    let out = fx
+        .command("bash")
+        .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.starts_with("captured\n"), "{text}");
+    assert!(!text.contains("BASH_FUNC_"), "{text}");
+    let out = fx
+        .command("bash")
+        .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+        .args([
+            "-c",
+            "greet() { echo mine; }; export -f greet; exec \"$JDIX\" x -- /usr/bin/env",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(!stdout(&out).contains("BASH_FUNC_greet"));
 }

@@ -108,7 +108,7 @@ pub use derivation::AppProgram;
 pub use derivation::DevShellLibraries;
 pub use derivation::PublicGoProxy;
 pub use derivation::{
-    BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
+    BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle, MaxJobs,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
     StoreOutputs, StorePlan,
 };
@@ -127,7 +127,7 @@ pub use jdix_nix_eval::verified::{
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{
     BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
-    Request, SourceCache,
+    MissingPaths, Request, SourceCache,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{

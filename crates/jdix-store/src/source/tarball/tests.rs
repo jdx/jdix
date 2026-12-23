@@ -1,6 +1,7 @@
 mod storage;
 
 use super::*;
+use crate::source::LimitExceeded;
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
@@ -707,6 +708,7 @@ fn enforces_limits() {
         entries: 10,
     };
     let err = nar_from_tarball(&big, ANY_HASH, limits).unwrap_err();
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(
         err.to_string()
             .contains("archive content exceeds size limit"),
@@ -718,6 +720,7 @@ fn enforces_limits() {
         entries: 10,
     };
     let err = nar_from_tarball(&big, ANY_HASH, limits).unwrap_err();
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(
         err.to_string().contains("source NAR exceeds size limit"),
         "{err}"
@@ -733,6 +736,7 @@ fn enforces_limits() {
         entries: 4,
     };
     let err = nar_from_tarball(&many, ANY_HASH, limits).unwrap_err();
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(err.to_string().contains("entry limit"), "{err}");
 
     let err = nar_from_tarball(b"PK\x03\x04", ANY_HASH, TarballLimits::default()).unwrap_err();
@@ -1248,7 +1252,7 @@ fn file_data_spools_to_tempfile_past_threshold_and_preserves_nar_encoding() {
     let err = mem
         .read_entry_with_threshold(&mut [0u8; 32].as_slice(), 32, 20, 16)
         .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(LimitExceeded::is_in(&err), "{err}");
     assert!(matches!(mem, FileData::Memory(_)));
 }
 

@@ -16,14 +16,17 @@ mod import;
 mod plan;
 mod references;
 mod relative;
-pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
+pub use attribute::{
+    Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute,
+    evaluate_attribute_with_available,
+};
 pub(crate) use fetch_tree::TreePin;
-pub use fetch_tree::{FetchTree, SourceOptions};
+pub use fetch_tree::{AvailableInputs, FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput, OutputRealizer};
 pub(crate) use import::{Realize, on_worker_realizing};
 pub(crate) use plan::producer;
-pub use plan::{EvaluationStep, plan_installable_at};
+pub use plan::{EvaluationStep, plan_installable_at, plan_installable_with_available};
 pub(crate) use references::References;
 
 pub use crate::archive::ClosureProfile;
@@ -373,7 +376,14 @@ impl FlakeClosure {
 /// locked input. If it has inputs, its own `flake.lock` must match their
 /// declarations and pin each one to a GitHub commit, HTTPS tarball or HTTPS
 /// file by NAR hash. They are all fetched before the flake is called. Its
-/// `nixConfig` is never applied. Other references fail without I/O.
+/// `nixConfig` is never applied. It also accepts
+/// `https://HOST/PATH?narHash=HASH`, a tarball pinned by its SRI hash, under
+/// the same rules. A tarball's server may report a commit and a time that are
+/// not known here, so a result that depends on them fails. The last form is
+/// `path:STORE_PATH?narHash=HASH`. It must name the root of a locked input or
+/// of a tree fetched during this evaluation, and the hash must be that tree's.
+/// As in Nix, its `sourceInfo` has only an `outPath`. All forms can have a
+/// `dir` parameter. Other references fail without I/O.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// with larger shared budgets of 2,048 files, 3,072 lookup paths, 12 MiB
@@ -510,11 +520,12 @@ pub fn resolve_installable_at_with_git(
 /// With [SourceOptions::fetcher], a forced `fetchTree` of a full GitHub
 /// commit or of an HTTPS tarball with a `narHash`, or a `fetchTarball`
 /// with a `sha256`, that no verified tree matches goes to the fetcher. So do
-/// the commit that `getFlake` names and the inputs its `flake.lock` pins. The
-/// evaluator requires the fetcher to report any requested hash, checks the
-/// NAR bytes against the reported hash, and mounts the tree as `source`. Up to
-/// 512 trees can be fetched. Like extra trees, they are reachable only
-/// through the values that the fetch returned.
+/// the GitHub commit or HTTPS tarball with a `narHash` that `getFlake` names
+/// and the inputs its `flake.lock` pins. The evaluator requires the fetcher to
+/// report any requested hash, checks the NAR bytes against the reported hash,
+/// and mounts the tree as `source`. Up to 512 trees can be fetched. Like extra
+/// trees, they are reachable only through the values that the fetch returned,
+/// or by `getFlake` with both their store path and hash.
 ///
 /// Set [SourceOptions::profile] to [ClosureProfile::Nixpkgs] only if the
 /// caller has budgeted for a larger evaluation. The evaluator never retries
@@ -524,6 +535,22 @@ pub fn resolve_installable_at_with_sources(
     root: &LargeSource<'_>,
     root_dir: &str,
     inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<ResolvedInstallable> {
+    let none = BTreeMap::new();
+    let inputs = AvailableInputs::new(inputs, &none);
+    resolve_installable_with_available(lock, root, root_dir, inputs, system, installable, options)
+}
+
+/// Like [resolve_installable_at_with_sources], but go on without the inputs
+/// that [AvailableInputs::unavailable] names unless evaluation needs one.
+pub fn resolve_installable_with_available(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: AvailableInputs<'_>,
     system: &str,
     installable: Installable<'_>,
     options: SourceOptions<'_>,
@@ -538,7 +565,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     lock: &str,
     root: &LargeSource<'_>,
     root_dir: &str,
-    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    inputs: AvailableInputs<'_>,
     system: &str,
     installable: Installable<'_>,
     options: SourceOptions<'_>,
@@ -598,7 +625,7 @@ fn run_locked(
     lock: &str,
     root: &LargeSource<'_>,
     root_dir: &str,
-    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    inputs: AvailableInputs<'_>,
     system: &str,
     job: Job<'_>,
     options: SourceOptions<'_>,
@@ -629,8 +656,24 @@ fn run_locked(
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
-    let graph = locked_inputs::resolve(lock).map_err(invalid)?;
-    if inputs.len() != graph.pinned_inputs() {
+    let AvailableInputs {
+        sources: inputs,
+        unavailable,
+    } = inputs;
+    let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
+    let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
+    let kept = locked_inputs::kept_hashes(lock, withheld.keys()).map_err(invalid)?;
+    let locks = |label: &String| graph.nodes.get(label).is_some_and(|n| n.source.is_some());
+    // An archive below an unavailable input may be left out, no other.
+    let missing = |label: &String| !inputs.contains_key(label) && !withheld.contains_key(label);
+    if inputs
+        .keys()
+        .any(|label| !locks(label) || unavailable.contains_key(label))
+        || graph
+            .nodes
+            .keys()
+            .any(|label| locks(label) && missing(label))
+    {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
@@ -651,10 +694,13 @@ fn run_locked(
         (TreeId::archive(0), format!("{prefix}flake.nix")),
     )]);
     for (label, node) in &graph.nodes {
+        if unavailable.contains_key(label) {
+            continue;
+        }
         let Some(pin) = &node.source else { continue };
-        let archive = inputs
-            .get(label)
-            .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
+        let Some(archive) = inputs.get(label) else {
+            continue;
+        };
         let file = pin.forge.is_file();
         if archive.nar_hash() != pin.nar_hash
             || !matches!(
@@ -670,6 +716,11 @@ fn run_locked(
         {
             return Err(invalid(locked_inputs::Error::InvalidSource(label.clone())));
         }
+        // Mounting a tree lets any expression reach it by its store path,
+        // so one whose pin was never compared with a declaration stays out.
+        if withheld.contains_key(label) {
+            continue;
+        }
         let path = match pin.directory() {
             dir if dir.is_empty() => "flake.nix".into(),
             dir => format!("{dir}/flake.nix"),
@@ -677,7 +728,8 @@ fn run_locked(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
-    let relative = relative::bind(&graph, root_dir, &sources, &mut trees).map_err(invalid)?;
+    let relative =
+        relative::bind(&graph, root_dir, &sources, &withheld, &mut trees).map_err(invalid)?;
     let limits = options.profile.limits();
     let task = jdix_core::progress::Task::start(job.label());
     // Each output counts like a caller-supplied source, as in the check above.
@@ -713,10 +765,14 @@ fn run_locked(
                 }
             },
             options.overridden_inputs,
+            unavailable,
         )
         .map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
+            if withheld.contains_key(label) {
+                continue;
+            }
             let (tree, _) = trees[label];
             // Nix gives a relative input the sourceInfo of its whole tree.
             let place = relative.get(label);
@@ -751,8 +807,10 @@ fn run_locked(
         }
         let closure_inputs = closure::Inputs {
             nodes: &nodes,
-            archives: sources.len(),
             root: &graph.root,
+            unavailable: &withheld,
+            kept: &kept,
+            archives: sources.len(),
             extras: options.fetch_trees,
             fetcher: options.fetcher,
             realize: realize.as_ref().map(|realize| realize as Realize<'_>),

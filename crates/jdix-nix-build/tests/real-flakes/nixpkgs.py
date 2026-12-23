@@ -116,8 +116,13 @@ def prepare(data, binary):
                           str(data / "git" / f"{PID}.tracked"), rev, modified],
                          check=True, capture_output=True, text=True).stdout
     print(out.strip(), file=sys.stderr)
-    if json.loads(out.splitlines()[-1]).get("status") != "ok":
+    report = json.loads(out.splitlines()[-1])
+    if report.get("status") != "ok":
         sys.exit("fetching the pinned nixpkgs failed")
+    # The tool succeeds without an input it cannot have.
+    missing = run.missing_inputs(project, data / "nars", report.get("unavailable") or {})
+    if missing:
+        sys.exit("the pinned nixpkgs is not in the cache: " + "; ".join(missing))
 
 
 def nix_setup(data, system):

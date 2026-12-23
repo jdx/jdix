@@ -45,7 +45,7 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>) -> Result<(
             ));
         }
     };
-    let (flake, inputs) = session.open(&flake)?;
+    let (flake, inputs) = session.open_available(&flake)?;
     let fetches = session.fetches();
     let selected = (!attr.is_empty()).then_some(attr.as_str());
     let resolved = session.resolve(&flake, &inputs, Select::App(selected), &fetches)?;
@@ -72,7 +72,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
                 attr,
                 outputs,
             } => {
-                let (flake, inputs) = session.open(&flake)?;
+                let (flake, inputs) = session.open_available(&flake)?;
                 let fetches = session.fetches();
                 let resolved =
                     session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
@@ -118,6 +118,7 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
         ignore_environment: cmd.ignore_environment,
         keep: cmd.keep,
         profile: cmd.profile,
+        data_only: false,
     };
     self::enter(ctx, enter, trailing)
 }
@@ -148,13 +149,16 @@ pub struct Enter {
     pub ignore_environment: bool,
     pub keep: Vec<String>,
     pub profile: Option<PathBuf>,
+    /// Without an approved hook to run, leave out the variables that carry
+    /// code and that the user has not allowed for the project.
+    pub data_only: bool,
 }
 
 /// Capture a dev shell's environment and run `argv` in it, or an
 /// interactive shell without one.
 pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result<()> {
     let session = ctx.session()?;
-    let captured = devenv::capture(&session, enter.installable.as_deref())?;
+    let mut captured = devenv::capture_available(&session, enter.installable.as_deref())?;
     if let Some(profile) = &enter.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
@@ -163,6 +167,9 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         Hook::Skip => false,
         Hook::Check => super::trust::hook_allowed(&captured)?,
     };
+    if enter.data_only && !hook {
+        data_only(ctx, &mut captured)?;
+    }
     let cwd = std::env::current_dir()?;
     let script = captured.script_with(&cwd, hook);
     let gcroot = captured.dir(&session.root).display().to_string();
@@ -212,6 +219,14 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     failed
 }
 
+/// [super::trust::data_only], with a warning for each variable left out.
+fn data_only(ctx: &Context, captured: &mut devenv::Captured) -> Result<()> {
+    for warning in super::trust::data_only(captured)? {
+        ctx.warn(&warning);
+    }
+    Ok(())
+}
+
 /// The rc file after its removal line. The environment can define functions
 /// named like any command, so nothing after it looks one up: `NIX_GCROOT`
 /// is exported before it and assigned again after it, the prompt lines are
@@ -253,7 +268,7 @@ fn exec_line(words: &[OsString]) -> Vec<u8> {
 
 pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
     let session = ctx.session()?;
-    let captured = devenv::capture(&session, cmd.installable.as_deref())?;
+    let captured = devenv::capture_available(&session, cmd.installable.as_deref())?;
     if let Some(profile) = &cmd.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
@@ -287,6 +302,8 @@ fn prompt(ctx: &Context, applied: &jdix_flake::nix_config::Applied) -> String {
 }
 
 /// `jdix env`: the dev shell's environment for Bash, zsh, fish or as JSON.
+/// Every form is data only, JSON included, since its readers apply it too.
+/// Only an approved hook that runs brings in the variables that carry code.
 pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     let chosen = [cmd.bash, cmd.zsh, cmd.fish, cmd.json];
     if chosen.iter().filter(|c| **c).count() > 1 {
@@ -300,7 +317,11 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
         ));
     }
     let session = ctx.session()?;
-    let captured = devenv::capture(&session, cmd.flake.as_deref())?;
+    let mut captured = devenv::capture_available(&session, cmd.flake.as_deref())?;
+    let hook = cmd.hook && super::trust::hook_allowed(&captured)?;
+    if !hook {
+        data_only(ctx, &mut captured)?;
+    }
     let cwd = std::env::current_dir()?;
     let mut out = std::io::stdout().lock();
     if cmd.json {
@@ -322,7 +343,6 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
             writeln!(out, "{line}")?;
         }
     } else {
-        let hook = cmd.hook && super::trust::hook_allowed(&captured)?;
         write!(out, "{}", captured.script_with(&cwd, hook))?;
     }
     Ok(())

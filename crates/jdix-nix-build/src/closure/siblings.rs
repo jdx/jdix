@@ -308,7 +308,7 @@ impl<'a, 's> Siblings<'a, 's> {
                     "{drv} has no HTTPS URL to download after expanding mirrors"
                 )));
             }
-            Err(Invalid(e)) => return Ok(Err(format!("{drv}: {e}"))),
+            Err(Invalid(e) | Unsupported(e)) => return Ok(Err(format!("{drv}: {e}"))),
             Err(e) => return Err(e),
         }
         let mut reads = Reads {

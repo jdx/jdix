@@ -52,6 +52,45 @@ pub(super) fn present(store: &File, name: &str) -> io::Result<bool> {
     }
 }
 
+/// Whether `name` is the tree `nodes` was captured from, with the root's owner
+/// given write access. Its inode alone would not tell: a later directory can
+/// be given the same one.
+pub(super) fn opened_up_root(
+    store: &File,
+    name: &str,
+    size: u64,
+    nodes: &Nodes,
+) -> io::Result<bool> {
+    let stat = match statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    // Only the root's inode can be the journaled tree. Anything else is left
+    // alone without reading it.
+    let mut root = node_hash(store_stamp(store)?, None, &stat);
+    root.update(b"d");
+    if stat.st_mode & 0o7777 != 0o755 || !nodes.contains::<Stamp>(&root.finalize().into()) {
+        return Ok(false);
+    }
+    match capture(store, name, size) {
+        Ok(live) => Ok(live == *nodes),
+        // What a different tree gives. Any other error may pass, and leaves
+        // the journal to try again.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidData
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn capture(store: &File, name: &str, size: u64) -> io::Result<Nodes> {
     let mut scan = Walk {
         bytes: size,
@@ -133,7 +172,10 @@ impl Walk {
         }
         #[cfg(target_os = "macos")]
         if stat.st_dev != fstat(&*parent)?.st_dev {
-            return Err(invalid("unexpected reclamation device"));
+            return Err(io::Error::new(
+                io::ErrorKind::CrossesDevices,
+                "unexpected reclamation device",
+            ));
         }
         // Only the root changes name on detach.
         let mut hash = node_hash(ancestry, (depth != 0).then_some(name), &stat);
@@ -144,8 +186,11 @@ impl Walk {
         let mut directory = None;
         match kind {
             FileType::Directory => {
-                // A previous interrupted purge may already have unsealed it.
-                if !matches!(stat.st_mode & 0o7777, 0o555 | 0o700) {
+                // A previous interrupted purge may already have unsealed it,
+                // or an interrupted detach may have left the root writable:
+                // see [jdix_core::sealed].
+                let mode = stat.st_mode & 0o7777;
+                if !(matches!(mode, 0o555 | 0o700) || depth == 0 && mode == 0o755) {
                     return Err(invalid("unexpected directory permissions"));
                 }
                 hash.update(b"d");

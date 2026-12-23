@@ -105,9 +105,33 @@ jdix eval --expr '1 + 2' --json
 - `github:` (branches, tags, commits, and archive tarballs)
 - `git+https://`, `git+ssh://`, and `git+file://` (including shallow pins and pinned commits via `builtins.fetchGit`)
 - `tarball` URLs and FlakeHub releases
-- `path:` and local relative inputs
+- `path:` and local relative inputs (see [Local inputs](#local-inputs))
 - Evaluation-time fetches (`builtins.fetchTarball`, `builtins.fetchTree`, `builtins.fetchGit`) and import-from-derivation (IFD)
 - `builtins.getFlake "github:OWNER/REPO/REV"` with a full commit, optionally with `dir=` and `narHash=`. A flake that has inputs needs a `flake.lock` that pins them to GitHub commits, or to HTTPS tarballs and files that are also supported as inputs of your own flake. Other references are refused
+- `builtins.getFlake "https://HOST/PATH.tar.gz?narHash=sha256-..."`, optionally with `dir=`, under the same rules. The server may report a commit and a time for the tarball that `jdix` does not see, so a flake that reads its own `rev`, `shortRev`, `revCount`, `lastModified` or `lastModifiedDate` is refused, as is one whose result depends on whether the first three exist
+- `builtins.getFlake "path:/nix/store/...-source?narHash=sha256-..."`, optionally with `dir=`, under the same rules for inputs. The path must be the root of your flake's source, of one of its locked inputs or of a tree fetched during the same evaluation, and the hash must be the hash of that tree. This lets a flake in a subdirectory load the flake at the root of the same source with `"path:${self.sourceInfo}?narHash=${self.narHash}"`, after `builtins.unsafeDiscardStringContext`. As in Nix, the loaded flake has no `rev`, `lastModified` or `narHash`. Any other local path is refused, and so is a wrong hash, which Nix ignores
+
+### Local inputs
+
+Your own flakes can name a Git repository (`git+file:///work/lib`) or a directory (`path:/work/lib`) on your machine as an input. So can a flake that one of your flakes names this way. Any flake in a local directory counts as yours, including a repository that you cloned, so read the inputs of a clone before you lock it. `jdix` can lock an absolute `path:` input, but cannot evaluate it yet.
+
+A flake that `jdix` downloaded cannot. When `jdix lock`, `jdix update` or `--override-input` creates or updates a lock, an absolute local path that comes from a downloaded flake or its `flake.lock` is refused before `jdix` opens it. This is stricter than Nix 2.36.0, which accepts such an input. This does not change relative inputs inside a flake's source: an entry that `flake.lock` already has is kept until something resolves it again, for example `jdix update sub`. That still fails (`relative path inputs`), and so does locking an entry that `flake.lock` lacks. A flake at a relative path belongs to the flake that names it: `./sub` in your own flake is yours too, and `./sub` in a downloaded flake is not.
+
+The same holds for a flake that you name by URL, such as `jdix build github:OWNER/REPO`. If its own `flake.lock` has an input with an absolute local path, `jdix` refuses the flake before it opens the path, even if the entry is complete and pinned. Replace each such input with `--override-input`, or clone the flake and open your checkout. A lock can still pin nixpkgs to the exact `/nix/store` path that its hash gives, because `jdix` takes those contents from its cache or a signed binary cache and never opens the path.
+
+The error names the input and the flake that declares it. To supply a local path yourself, set it in your `flake.nix`, for example with `inputs.dep.inputs.lib.url = "git+file:///work/lib"`. To use it for one command only, pass it on the command line:
+
+```sh
+jdix build --override-input dep/lib git+file:///work/lib
+```
+
+`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, `jdix build`, `jdix run` and `jdix x` need the option too, and commands without it, such as `jdix eval`, fail. Setting the path in your `flake.nix` works for every command.
+
+If the `flake.lock` of your own flake already has such an input, it is kept until you update that input or one above it: `jdix update dep` also resolves `dep/lib` again, and can refuse it. A lock does not record who named the path. If you wrote it with `jdix lock --override-input`, `jdix lock` keeps it, but `jdix update dep/lib` needs the option again:
+
+```sh
+jdix update dep/lib --override-input dep/lib git+file:///work/lib
+```
 
 ## Offline & checkout guarantees
 

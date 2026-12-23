@@ -10,6 +10,9 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 
+mod local_inputs;
+mod relative_flakes;
+
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const REV_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -497,6 +500,79 @@ fn copies_an_input_flakes_own_lock_and_renames_collisions() {
 
 fn json(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
+}
+
+// Path syntax that nixpkgs and other flakes use in their outputs.
+const PATHS: &str = r#"
+    lib = import ./lib;
+    here = import ./. { };
+    parent = ../sibling;
+    named = name: ./pkgs/${name}/default.nix;
+    absolute = /etc/hosts;
+    lookup = <nixpkgs/lib>;
+    position = __curPos;
+"#;
+
+#[test]
+fn paths_in_outputs_do_not_affect_locking() {
+    let mut fake = Fake::default();
+    let child = format!(
+        r#"{{
+          inputs.leaf.url = "github:o/leaf/{REV_B}";
+          outputs = {{ self, leaf }}: {{ {PATHS} }};
+        }} # no newline after this comment"#
+    );
+    fake.github("o", "child", REV_A, &[("flake.nix", child.as_bytes())]);
+    fake.head("o", "child", REV_A);
+    fake.github("o", "leaf", REV_B, &[("flake.nix", LEAF)]);
+    let flake = format!(
+        r#"{{
+          inputs.child.url = "github:o/child";
+          outputs = {{ self, child }}: {{ {PATHS} }};
+        }}"#
+    );
+    let created = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(created.lock()).unwrap();
+    assert_eq!(lock["nodes"]["child"]["locked"]["rev"], REV_A);
+    assert_eq!(
+        lock["nodes"]["child"]["inputs"],
+        json(r#"{"leaf": "leaf"}"#)
+    );
+    assert_eq!(lock["nodes"]["leaf"]["locked"]["rev"], REV_B);
+
+    // Updating reads both declarations again.
+    fake.take_log();
+    for locker in [
+        FlakeLocker::new(&flake, Some(created.lock())).update_all(),
+        FlakeLocker::new(&flake, Some(created.lock())).update_inputs(["child"]),
+    ] {
+        let updated = locker.resolve(|request| fake.send(request)).unwrap();
+        assert!(!fake.take_log().is_empty());
+        assert_eq!(updated.lock(), created.lock());
+    }
+}
+
+#[test]
+fn a_path_in_an_input_declaration_is_still_refused() {
+    for inputs in [
+        "inputs.a.url = ./sub;",
+        "inputs.a.url = /etc;",
+        "inputs.a.url = ./sub/${\"x\"};",
+        "inputs.a.url = <nixpkgs>;",
+        "inputs = import ./inputs.nix;",
+        "inputs.a.url = builtins.readFile ./url;",
+        "inputs.a = { type = \"path\"; path = ./sub; };",
+    ] {
+        let flake = format!("{{ {inputs} outputs = _: {{ }}; }}");
+        let error = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+        assert!(matches!(error, BuildError::Invalid(_)), "{inputs}: {error}");
+        assert!(
+            error.to_string().contains("flake.nix: "),
+            "{inputs}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -1024,6 +1100,34 @@ fn fetches_local_git_input_and_rejects_mismatches() {
 }
 
 #[test]
+fn a_local_commit_over_a_limit_is_not_a_corrupt_repository() {
+    use crate::sources::fetch::git::local::{Selector, read};
+    use jdix_store::source::TarballLimits;
+    let repo = GitRepo::new();
+    let files: [(&str, &[u8]); 3] = [("a", b"a"), ("b", b"b"), ("c", b"c")];
+    let small = repo.commit(&files, 1_797_707_685);
+    let large = repo.commit(&[("a", &vec![0; 17 << 20])], 1_797_707_686);
+    let fetch = |rev: &str, nar_bytes, entries| {
+        let limits = TarballLimits { nar_bytes, entries };
+        read(&repo.path(), Selector::Rev(rev), false, limits, "dep")
+    };
+    assert!(fetch(&small, 4096, 4).is_ok());
+    // Objects are counted and their bytes added up while they are read, and
+    // again when the archive is written.
+    for (rev, nar_bytes, entries) in [
+        (&small, 4096, 1),
+        (&small, 4096, 3),
+        (&small, 64, 4),
+        (&large, 4096, 4),
+    ] {
+        let err = fetch(rev, nar_bytes, entries).err().unwrap();
+        assert!(err.is_limit(), "{err:?}");
+    }
+    let absent = BuildError::from(fetch(&"0".repeat(40), 4096, 4).err().unwrap());
+    assert!(matches!(absent, BuildError::Invalid(_)), "{absent}");
+}
+
+#[test]
 fn locks_a_path_input() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("flake.nix"), LEAF).unwrap();
@@ -1043,6 +1147,26 @@ fn locks_a_path_input() {
         lock["nodes"]["p"]["original"],
         serde_json::json!({"path": path.display().to_string(), "type": "path"})
     );
+}
+
+#[test]
+fn a_linked_directory_makes_the_worktree_dirty() {
+    let repo = GitRepo::new();
+    let files: [(&str, &[u8]); 2] = [("flake.nix", DEP_FLAKE), ("sub/file", b"marker\n")];
+    repo.commit(&files, 1_797_707_685);
+    let path = repo.path();
+    let flake = format!(
+        r#"{{ inputs.dep.url = "git+file://{}"; outputs = _: {{ }}; }}"#,
+        path.display()
+    );
+    FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+
+    // The same file, but outside the worktree. It must not even be read.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::rename(path.join("sub"), outside.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("sub"), path.join("sub")).unwrap();
+    let err = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+    assert!(err.to_string().contains("dirty"), "{err}");
 }
 
 #[test]

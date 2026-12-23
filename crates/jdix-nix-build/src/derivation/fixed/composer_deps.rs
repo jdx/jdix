@@ -167,7 +167,7 @@ pub(super) fn parse(
     }
     let offline = attrs.exported("COMPOSER_DISABLE_NETWORK")?;
     if !matches!(offline.as_str(), "" | "0") {
-        return Err("composerRepositoryHook COMPOSER_DISABLE_NETWORK is unsupported".into());
+        return Err(format!("{hook} COMPOSER_DISABLE_NETWORK is unsupported"));
     }
     let input = |key: &str| {
         let path = attrs.get(key)?;
@@ -260,35 +260,102 @@ fn preferred_install(project: &[u8]) -> Result<Value, serde_json::Error> {
     Ok(preferred.cloned().unwrap_or_default())
 }
 
-/// Whether Composer could install a package from its Git repository. It uses the
-/// first pattern that matches the name. The order is lost here, so all of them must
-/// agree: a mixed answer is refused, and never read as the wrong one. `dev`
-/// tells whether it is a development version.
-fn prefers_source(preferred: &Value, name: &str, dev: bool) -> bool {
-    let source = |preference: &Value| match preference.as_str() {
-        Some("dist") => false,
-        Some("auto") => dev,
-        _ => true,
-    };
-    match preferred {
-        Value::Null => false,
-        Value::Object(patterns) => {
-            let mut matching = patterns
-                .iter()
-                .filter(|(pattern, _)| matches(pattern, name))
-                .peekable();
-            match matching.peek() {
-                None => dev,
-                Some(_) => matching.any(|(_, preference)| source(preference)),
-            }
+/// How Composer installs a package, from the least to the most likely use of its
+/// Git repository.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Preference {
+    Dist,
+    /// The source of a development version, the dist of any other.
+    Auto,
+    Source,
+}
+
+impl Preference {
+    fn new(value: &Value) -> Self {
+        match value.as_str() {
+            Some("dist") => Self::Dist,
+            Some("auto") => Self::Auto,
+            _ => Self::Source,
         }
-        preference => source(preference),
     }
 }
 
-/// Whether `name` matches a pattern in which `*` is for any characters.
+/// Most work to compare the packages of a lockfile with the patterns of
+/// `config.preferred-install` that have a `*`, in bytes of these patterns.
+const MAX_PATTERN_STEPS: usize = 1 << 28;
+
+/// `config.preferred-install`, ready to be compared with many packages.
+struct Preferred {
+    /// For packages that no pattern matches.
+    other: Preference,
+    /// Patterns without a `*`, in lower case.
+    names: BTreeMap<String, Preference>,
+    /// Patterns with a `*`, in lower case.
+    globs: Vec<(String, Preference)>,
+    /// What it takes to compare one package with `globs`.
+    steps: usize,
+    /// What is left of [MAX_PATTERN_STEPS].
+    left: usize,
+}
+
+impl Preferred {
+    fn new(preferred: &Value) -> Self {
+        let mut new = Self {
+            other: Preference::Auto,
+            names: BTreeMap::new(),
+            globs: Vec::new(),
+            steps: 0,
+            left: MAX_PATTERN_STEPS,
+        };
+        match preferred {
+            Value::Null => new.other = Preference::Dist,
+            Value::Object(patterns) => {
+                for (pattern, preference) in patterns {
+                    let (pattern, preference) =
+                        (pattern.to_lowercase(), Preference::new(preference));
+                    if pattern.contains('*') {
+                        new.steps += pattern.len();
+                        new.globs.push((pattern, preference));
+                    } else {
+                        let known = new.names.entry(pattern).or_insert(preference);
+                        *known = preference.max(*known);
+                    }
+                }
+            }
+            preference => new.other = Preference::new(preference),
+        }
+        new
+    }
+
+    /// Whether Composer could install a package from its Git repository. It uses
+    /// the first pattern that matches the name. The order is lost here, so all of
+    /// them must agree: a mixed answer is refused, and never read as the wrong
+    /// one. `dev` tells whether it is a development version.
+    fn source(&mut self, name: &str, dev: bool) -> Result<bool, LockError> {
+        let left = self.left.checked_sub(self.steps);
+        self.left = left.ok_or_else(|| {
+            UnsupportedLock(format!(
+                "has too many packages for the preferred-install patterns of {COMPOSER_JSON}"
+            ))
+        })?;
+        let name = name.to_lowercase();
+        let globs = self.globs.iter();
+        let matching = globs
+            .filter(|(pattern, _)| matches(pattern, &name))
+            .map(|(_, preference)| *preference)
+            .chain(self.names.get(&name).copied())
+            .max();
+        Ok(match matching.unwrap_or(self.other) {
+            Preference::Dist => false,
+            Preference::Auto => dev,
+            Preference::Source => true,
+        })
+    }
+}
+
+/// Whether `name` matches a pattern in which `*` is for any characters, both in
+/// lower case.
 fn matches(pattern: &str, name: &str) -> bool {
-    let (pattern, name) = (pattern.to_lowercase(), name.to_lowercase());
     let Some((first, rest)) = pattern.split_once('*') else {
         return pattern == name;
     };
@@ -311,6 +378,14 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// URLs.
 pub(super) const MAX_VERSION: usize = 255;
 
+/// How long a package name may be, since URLs can repeat it with `%package%`.
+const MAX_NAME: usize = 255;
+
+/// How long the URL of an archive may be with the package filled in. With the
+/// limit on packages this bounds all of them to about 40 MiB. GitHub's have about
+/// 120 bytes.
+const MAX_URL: usize = 4096;
+
 pub(super) fn packages(
     text: &[u8],
     no_dev: bool,
@@ -318,7 +393,13 @@ pub(super) fn packages(
 ) -> Result<Vec<Package>, LockError> {
     let lock: Lock = serde_json::from_slice(text).map_err(|err| BadLock(err.to_string()))?;
     let dev = lock.packages_dev.unwrap_or_default();
-    let dev = dev.into_iter().filter(|_| !no_dev);
+    let dev = if no_dev { Vec::new() } else { dev };
+    if lock.packages.len() + dev.len() > MAX_PACKAGES {
+        return Err(UnsupportedLock(format!(
+            "has more than {MAX_PACKAGES} packages"
+        )));
+    }
+    let mut preferred = Preferred::new(preferred);
     let mut seen = BTreeSet::new();
     lock.packages
         .into_iter()
@@ -333,6 +414,11 @@ pub(super) fn packages(
             };
             if name.split('/').count() != 2 || !name.split('/').all(part) {
                 return Err(BadLock(format!("package name {name:?}")));
+            }
+            if name.len() > MAX_NAME {
+                return Err(UnsupportedLock(format!(
+                    "has a package name with more than {MAX_NAME} bytes"
+                )));
             }
             if version.len() > MAX_VERSION {
                 return Err(UnsupportedLock(format!(
@@ -355,7 +441,7 @@ pub(super) fn packages(
                 let normalized = entry.version_normalized.as_ref().and_then(Value::as_str);
                 let normalized = normalized.filter(|version| *version != "9999999-dev");
                 let dev = is_dev(normalized.unwrap_or(&version));
-                if source && prefers_source(preferred, &name, dev) {
+                if source && preferred.source(&name, dev)? {
                     return Err(UnsupportedLock(format!(
                         "has {name}, whose source {COMPOSER_JSON} prefers to its dist"
                     )));
@@ -381,11 +467,19 @@ fn archive(name: &str, version: &str, dist: &Dist) -> Result<Archive, LockError>
             dist.kind
         )));
     }
-    let url = github_archive(&dist.url).unwrap_or_else(|| {
-        // Gitea's registry of packages has such URLs.
-        let url = dist.url.replace("%package%", name);
-        url.replace("%prettyVersion%", version)
-    });
+    // Gitea's registry of packages has such URLs.
+    let url = github_archive(&dist.url)
+        .or_else(|| {
+            fill_in(
+                &dist.url,
+                &[("%package%", name), ("%prettyVersion%", version)],
+            )
+        })
+        .ok_or_else(|| {
+            UnsupportedLock(format!(
+                "has a URL of {name} with more than {MAX_URL} bytes"
+            ))
+        })?;
     let unknown = ["%version%", "%reference%", "%type%"];
     if unknown.iter().any(|name| url.contains(name))
         || !normal_url(url.split('?').next().unwrap_or_default())
@@ -407,6 +501,20 @@ fn archive(name: &str, version: &str, dist: &Dist) -> Result<Archive, LockError>
         ),
     };
     Ok(Archive { url, integrity })
+}
+
+/// Replace each of `values` in a URL. Nothing if it is then longer than
+/// [MAX_URL], which is known before there is any longer text.
+fn fill_in(url: &str, values: &[(&str, &str)]) -> Option<String> {
+    let mut url = url.to_owned();
+    for (key, value) in values {
+        let count = url.matches(key).count();
+        if url.len() - count * key.len() + count * value.len() > MAX_URL {
+            return None;
+        }
+        url = url.replace(key, value);
+    }
+    (url.len() <= MAX_URL).then_some(url)
 }
 
 /// Where `https://api.github.com/repos/<owner>/<repo>/zipball/<commit>` redirects
@@ -480,9 +588,6 @@ pub(super) fn bind(
         .map_err(|err| context.failed(format!("invalid {COMPOSER_JSON}: {err}")))?;
     let packages =
         packages(&lock, deps.no_dev, &preferred).map_err(|error| context.lock_error(error))?;
-    if packages.len() > MAX_PACKAGES {
-        return Err(context.failed(format!("{COMPOSER_LOCK} exceeds {MAX_PACKAGES} packages")));
-    }
     Ok(Bound {
         src,
         lock,
@@ -632,5 +737,37 @@ impl Unpacker {
     }
     fn finish(self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_the_patterns_that_each_package_is_compared_with() {
+        let patterns = |value: Value| Preferred::new(&value);
+        let mut globs = patterns(serde_json::json!({ "a/*": "dist", "*/b": "source", "a/c": 1 }));
+        globs.left = 2 * "a/**/b".len();
+        assert!(matches!(globs.source("a/a", false), Ok(false)));
+        assert!(matches!(globs.source("A/b", false), Ok(true)));
+        assert!(matches!(
+            globs.source("a/a", false),
+            Err(UnsupportedLock(reason)) if reason.contains("preferred-install")
+        ));
+        // Other patterns are looked up by name.
+        let mut names =
+            patterns(serde_json::json!({ "a/b": "auto", "A/B": "dist", "a/c": "source" }));
+        names.left = 0;
+        for (name, dev, source) in [
+            ("a/b", true, true),
+            ("a/b", false, false),
+            ("a/c", false, true),
+        ] {
+            assert!(
+                matches!(names.source(name, dev), Ok(found) if found == source),
+                "{name}"
+            );
+        }
     }
 }

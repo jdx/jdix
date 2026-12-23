@@ -4,7 +4,7 @@ use crate::closure::{CacheTransport, Transport};
 use crate::derivation::store::{private_dir, store_dir, store_name};
 use crate::{
     BuildDirs, BuildError, CachedProgram, ClosureReport, FetchedSources, GoProxyLimits,
-    GoVendorLimits, LocalFlake, PlanOptions, PublicGoProxy,
+    GoVendorLimits, LocalFlake, MaxJobs, PlanOptions, PublicGoProxy,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
@@ -111,6 +111,8 @@ pub struct GoVendorPackage<'a> {
     name: &'a str,
     vendor: GoVendorInput<'a>,
     inputs: Option<&'a FetchedSources>,
+    cores: Option<u32>,
+    max_jobs: Option<MaxJobs>,
 }
 
 impl<'a> GoVendorPackage<'a> {
@@ -166,6 +168,8 @@ impl<'a> GoVendorPackage<'a> {
             name,
             vendor,
             inputs: None,
+            cores: None,
+            max_jobs: None,
         })
     }
 
@@ -179,12 +183,32 @@ impl<'a> GoVendorPackage<'a> {
         self
     }
 
+    /// As [PlanOptions::with_cores].
+    #[must_use]
+    pub const fn with_cores(mut self, cores: u32) -> Self {
+        self.cores = Some(cores);
+        self
+    }
+
+    /// As [PlanOptions::with_max_jobs].
+    #[must_use]
+    pub const fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
+        self.max_jobs = Some(max_jobs);
+        self
+    }
+
     fn options(&self) -> PlanOptions<'_> {
-        let options = PlanOptions::new().with_go_vendors(std::slice::from_ref(&self.vendor));
-        match self.inputs {
-            Some(inputs) => options.with_inputs(inputs),
-            None => options,
+        let mut options = PlanOptions::new().with_go_vendors(std::slice::from_ref(&self.vendor));
+        if let Some(inputs) = self.inputs {
+            options = options.with_inputs(inputs);
         }
+        if let Some(cores) = self.cores {
+            options = options.with_cores(cores);
+        }
+        if let Some(max_jobs) = self.max_jobs {
+            options = options.with_max_jobs(max_jobs);
+        }
+        options
     }
 
     /// Authorize only the selected signed Go tool to run offline on a definite

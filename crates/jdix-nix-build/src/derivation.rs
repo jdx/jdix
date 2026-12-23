@@ -33,7 +33,7 @@ pub(crate) use fixed::{
 pub use fixed::{Fetcher, PublicGoProxy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fixed::{GoProxyInput, GoProxyLimits};
-pub use graph::{BuildCache, BuildGraph};
+pub use graph::{BuildCache, BuildGraph, MaxJobs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};

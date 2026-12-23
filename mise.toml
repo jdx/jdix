@@ -10,6 +10,9 @@ cargo-nextest = "0.9.154"
 # docs build, don't install it.
 shellcheck = { version = "0.11.0", lazy = true }
 cargo-deny = { version = "latest", lazy = true }
+# Reads rustdoc's JSON, whose format changes with new stable Rust releases, so
+# it has to keep up with the toolchain.
+"github:obi1kenobi/cargo-semver-checks" = { version = "latest", lazy = true, lazy_bins = ["cargo-semver-checks"] }
 # Built from crates.io: the GitHub releases have no arm64 builds.
 "cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
 communique = { version = "latest", minimum_release_age = "0s" }
@@ -163,6 +166,7 @@ run = [
   "bash scripts/check-workspace-lints.sh",
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+  "bash scripts/check-freebsd.sh",
   "bash scripts/check-usage-specs.sh",
   "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings bans licenses sources",
   # fuzz/ is a separate workspace. Check it builds against the current APIs.
@@ -180,7 +184,13 @@ run = [
   # crate against the already published members of the same version, so any
   # PR using new API from another member would fail.
   "bash scripts/package-publishable.sh --allow-dirty --no-verify",
+  "bash scripts/check-semver.sh",
 ]
+
+[tasks.semver]
+description = "Check the published libraries for breaking API changes since the last release"
+usage = 'arg "[baseline]" help="Git revision to compare with instead of the last release tag"'
+run = 'bash scripts/check-semver.sh ${usage_baseline:+"$usage_baseline"}'
 
 [tasks.lint-fix]
 run = "cargo fmt --all"

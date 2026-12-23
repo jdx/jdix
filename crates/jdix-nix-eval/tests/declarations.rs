@@ -423,6 +423,11 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "2.6.0",
         // NixOS/nix maintenance branches.
         "2.36-maintenance",
+        // Tags and branches that start with a capital.
+        "V3.0",
+        "V3",
+        "Release-24.05",
+        "Main",
         // Dated snapshots.
         "2026-09-23",
         "refs/tags/v0.5.0.0",
@@ -816,7 +821,10 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
     for name in [
         "",
         "HEAD",
+        "FETCH_HEAD",
         "deadbeef",
+        "DEADBEEF",
+        "Deadbeef12",
         ".hidden",
         "1234567",
         "1deadbeef-cafe",
@@ -1630,8 +1638,7 @@ fn a_forge_url_can_name_only_the_default_host() {
                 format!("//{other}/{owner}/helpers{suffix}"),
                 format!("//user@{host}/{owner}/helpers{suffix}"),
                 format!("//{host}:443/{owner}/helpers{suffix}"),
-                format!("///{owner}/helpers{suffix}"),
-                format!("//{host}//{owner}/helpers{suffix}"),
+                format!("//{other}//{owner}/helpers{suffix}"),
                 format!("//{host}//{host}/{owner}/helpers{suffix}"),
                 format!("//{host}/{owner}/other{suffix}"),
                 format!("//{host}/{owner}/helpers{suffix}/extra"),
@@ -1649,6 +1656,147 @@ fn a_forge_url_can_name_only_the_default_host() {
             let source = url(&format!("//{host}/{owner}/helpers{suffix}"));
             assert!(reconcile(&source, &plain).is_err(), "{forge}{suffix}");
         }
+    }
+}
+
+/// Nix 2.36.0 keeps the lock of `FORGE:OWNER/REPO` for every spelling accepted
+/// here, and for the refused ones reports an invalid URL, changes the lock or
+/// asks the forge for something else.
+#[test]
+fn empty_components_of_a_forge_path_are_ignored() {
+    for (forge, owner, host) in [
+        ("github", "tools", "github.com"),
+        ("gitlab", "tools", "gitlab.com"),
+        ("sourcehut", "~tools", "git.sr.ht"),
+    ] {
+        let locked = |fields: &[(&str, &str)]| {
+            let mut lock = lock();
+            for section in ["original", "locked"] {
+                let node = &mut lock["nodes"]["helpers_2"][section];
+                node["type"] = json!(forge);
+                node["owner"] = json!(owner);
+                for (key, text) in fields {
+                    if section == "original" || *key == "dir" {
+                        node[key] = json!(text);
+                    }
+                }
+            }
+            lock.to_string()
+        };
+        let check = |locator: &str, lock: &str| {
+            reconcile(&flake(&format!(r#"lib.url = "{forge}:{locator}";"#)), lock)
+        };
+        let bare = locked(&[]);
+        let named = locked(&[("ref", "main")]);
+        let pinned = locked(&[("rev", REV)]);
+        let subdir = locked(&[("dir", "sub")]);
+        let both = locked(&[("dir", "sub"), ("ref", "main")]);
+        let paths = [
+            format!("/{owner}/helpers"),
+            format!("///{owner}/helpers"),
+            format!("////{owner}/helpers"),
+            format!("{owner}//helpers"),
+            format!("{owner}///helpers"),
+            format!("{owner}/helpers/"),
+            format!("/{owner}//helpers//"),
+            format!("//{host}//{owner}/helpers"),
+            format!("//{host}/{owner}//helpers/"),
+        ];
+        for path in &paths {
+            for (lock, rest) in [
+                (&bare, String::new()),
+                (&named, "/main".into()),
+                (&named, "//main/".into()),
+                (&named, "?ref=main".into()),
+                (&pinned, format!("/{REV}")),
+                (&pinned, format!("//{REV}//")),
+                (&pinned, format!("?rev={REV}")),
+                (&subdir, "?dir=sub".into()),
+                (&both, "/main?dir=sub".into()),
+                (&both, "?dir=sub&ref=main".into()),
+            ] {
+                let locator = format!("{path}{rest}");
+                assert_eq!(
+                    check(&locator, lock).unwrap(),
+                    resolve(lock).unwrap(),
+                    "{forge}:{locator}"
+                );
+            }
+            // The rest must still match the lock entry.
+            for (lock, rest) in [
+                (&bare, "/main"),
+                (&bare, "?ref=main"),
+                (&bare, "?dir=sub"),
+                (&bare, "/."),
+                (&bare, "/%2F"),
+                (&bare, "#"),
+                (&named, ""),
+                (&named, "/other"),
+                (&named, "/main/extra"),
+                (&named, "?ref=/main"),
+                (&named, "?ref=main/"),
+                (&named, "/main?ref=main"),
+                (&pinned, ""),
+                (&pinned, "/main"),
+                (&subdir, ""),
+                (&subdir, "?dir=/sub"),
+                (&subdir, "?dir=sub/"),
+                (&both, "?dir=sub"),
+                (&both, "/main"),
+            ] {
+                let locator = format!("{path}{rest}");
+                assert_eq!(
+                    check(&locator, lock),
+                    Err(Error::DeclarationMismatch("lib".into())),
+                    "{forge}:{locator}"
+                );
+            }
+        }
+        for (lock, locator) in [
+            // The owner is in the place of a host.
+            (&bare, format!("//{owner}/helpers")),
+            (&named, format!("//{owner}/helpers/main")),
+            (&bare, format!("//{owner}/{owner}/helpers")),
+            // Only two slashes come before a host.
+            (&bare, format!("/{host}/{owner}/helpers")),
+            (&bare, format!("///{host}/{owner}/helpers")),
+            (&bare, format!("{owner}/./helpers")),
+            (&bare, format!("{owner}/%2Fhelpers")),
+            (&bare, format!("%2F{owner}/helpers")),
+            (&bare, format!("/{owner}/other")),
+            (&bare, "/other/helpers".into()),
+            (&bare, format!("/{owner}/")),
+            (&bare, format!("//{host}")),
+            (&bare, "/".into()),
+            (&bare, "//".into()),
+        ] {
+            assert_eq!(
+                check(&locator, lock),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{forge}:{locator}"
+            );
+        }
+    }
+    // Slashes stay significant in any other URL.
+    let lock = lock().to_string();
+    assert!(reconcile(&flake(r#"lib.url = "/github:tools/helpers";"#), &lock).is_err());
+}
+
+#[test]
+fn a_slashed_ref_is_read_without_its_empty_components() {
+    let mut lock = lock();
+    lock["nodes"]["helpers_2"]["original"]["ref"] = json!("user/topic");
+    let lock = lock.to_string();
+    for (rest, same) in [
+        ("/user//topic", true),
+        ("//user/topic/", true),
+        ("?ref=user/topic", true),
+        ("?ref=user//topic", false),
+        ("/user%2Ftopic", false),
+        ("/usertopic", false),
+    ] {
+        let source = flake(&format!(r#"lib.url = "github:tools/helpers{rest}";"#));
+        assert_eq!(reconcile(&source, &lock).is_ok(), same, "{rest}");
     }
 }
 
@@ -1774,4 +1922,44 @@ fn github_names_ignore_case_only_between_the_halves_of_a_lock_node() {
         ),
         Err(Error::InvalidSource("helpers_2".into()))
     );
+}
+
+// Nix 2.36.1 stores each of these as `original.ref`, unchanged.
+#[test]
+fn capitalised_refs_match_exactly_on_every_forge_and_in_the_registry() {
+    for name in ["Main", "V3", "Release-24.05"] {
+        for (original, url) in [
+            (
+                json!({"type":"gitlab", "owner":"tools", "repo":"helpers"}),
+                "gitlab:tools/helpers",
+            ),
+            (
+                json!({"type":"sourcehut", "owner":"~tools", "repo":"helpers"}),
+                "sourcehut:~tools/helpers",
+            ),
+            (json!({"type":"indirect", "id":"nixpkgs"}), "nixpkgs"),
+        ] {
+            let mut data = lock();
+            let node = &mut data["nodes"]["helpers_2"];
+            if original["type"] == "indirect" {
+                node["locked"]["owner"] = json!("NixOS");
+                node["locked"]["repo"] = json!("nixpkgs");
+            } else {
+                for key in ["type", "owner"] {
+                    node["locked"][key] = original[key].clone();
+                }
+            }
+            node["original"] = original;
+            node["original"]["ref"] = json!(name);
+            let raw = data.to_string();
+            let declared = |name: &str| flake(&format!(r#"lib.url = "{url}/{name}";"#));
+            assert_eq!(
+                reconcile(&declared(name), &raw).expect(url),
+                resolve(&raw).unwrap()
+            );
+            for other in [&name.to_lowercase(), "HEAD", "Other"] {
+                assert!(reconcile(&declared(other), &raw).is_err(), "{url}/{other}");
+            }
+        }
+    }
 }
