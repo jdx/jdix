@@ -370,7 +370,13 @@ mod tests {
 
     /// The same if the system resolves the path. Each file contains its path.
     fn resolved(source: &Path, path: &str) -> String {
-        match fs::canonicalize(source.join(path)) {
+        let path = source.join(path);
+        // On macOS, `canonicalize` accepts a slash after a file. Nothing else does.
+        let target = fs::canonicalize(&path).and_then(|target| match fs::metadata(&path) {
+            Err(err) if Errno::from_io_error(&err) == Some(Errno::NOTDIR) => Err(err),
+            _ => Ok(target),
+        });
+        match target {
             Ok(target) => match target.strip_prefix(source) {
                 Ok(path) if target.is_dir() => format!("directory {}", path.display()),
                 Ok(path) if target.is_file() => format!("file {}", path.display()),
