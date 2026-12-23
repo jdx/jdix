@@ -32,6 +32,7 @@ cmd dev help="Enter a flake's development shell" {
     flag --override-input help="Override a flake input for this command" {
         arg "<INPUT> <REF>" var_min=2 var_max=2
     }
+    flag --gpu help="Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs"
     use deny
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference with an optional attribute path"
@@ -40,6 +41,7 @@ cmd dev help="Enter a flake's development shell" {
 cmd x help="Run a command with a dev shell, or packages, on PATH" {
     alias exec
     flag --hook help="Run the dev shell's shellHook first"
+    flag --gpu help="Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs"
     use build-flags
     use deny
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -47,6 +49,7 @@ cmd x help="Run a command with a dev shell, or packages, on PATH" {
     arg "[COMMAND]..." help="The command" double_dash=required
 }
 cmd run help="Run a flake app or a package's main program" {
+    flag --gpu help="Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs"
     use build-flags
     use deny
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -346,6 +349,9 @@ config {
         env "JDIX_MAX_FREE"
         alias "max_free"
         source "nix-conf" "max-free"
+    }
+    prop "gpu" type="bool" default=#false scope="global" help="Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does." long_help="Supply Mesa from the program's nixpkgs to `run`, `x` and `dev`, as `--gpu` does.\n\nLinux only; ignored elsewhere. Global/operator only." {
+        env "JDIX_GPU"
     }
     prop "strict-trust" type="bool" default=#false scope="global" help="Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again." long_help="Trust exact contents instead of projects: a hook, variable, script or program that is new or has changed asks again.\n\nGlobal/operator only. `JDIX_STRICT_TRUST` can turn it on but not off. It also applies to `jdix nix`." {
         env "JDIX_STRICT_TRUST"

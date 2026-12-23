@@ -12,6 +12,7 @@ Run a command with a dev shell, or packages, on PATH
 
 ## Flags
 - **`--hook`** — Run the dev shell's shellHook first
+- **`--gpu`** — Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
 - **`-L --print-build-logs`** — Stream builder logs to stderr
 - **`--no-build`** — Substitute from binary caches only; fail rather than building locally
 - **`--impure`** — Let builtins.getEnv read the environment

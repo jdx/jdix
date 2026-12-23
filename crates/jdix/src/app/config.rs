@@ -56,6 +56,8 @@ pub struct Config {
     /// Target free bytes for a `min-free` collection (`0` frees up to
     /// `min-free`). Mirrors `nix.conf` `max-free`.
     pub max_free: u64,
+    /// Supply Mesa to the programs that `run`, `x` and `dev` start.
+    pub gpu: bool,
     /// Run nothing of a project outside of the sandbox without a yes to its
     /// exact contents.
     pub strict_trust: bool,
@@ -90,6 +92,7 @@ impl Default for Config {
             gc_interval_hours: 24,
             min_free: 0,
             max_free: 0,
+            gpu: false,
             strict_trust: false,
             strict_trust_unknown: None,
             ignored: BTreeSet::new(),

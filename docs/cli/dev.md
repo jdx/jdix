@@ -15,6 +15,7 @@ Enter a flake's development shell
 - **`--no-hook`** — Do not run the dev shell's shellHook
 - **`--impure`** — Let builtins.getEnv read the environment
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command
+- **`--gpu`** — Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
 - **`--deny-net`** — Block all network access
 - **`--deny-write`** — Block writes except temporary and device paths
 - **`--deny-all`** — Block reads, writes, network and inherited environment
