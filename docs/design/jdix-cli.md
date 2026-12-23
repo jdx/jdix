@@ -161,7 +161,7 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
 | `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |
 | `jdix ls [ref]` | The flake's outputs as a tree. `--json`, `--all-systems`. | `flake show` |
-| `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`. | `flake lock`, `flake update` |
+| `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`, beside the `flake.nix` found by searching upward from a plain path. | `flake lock`, `flake update` |
 | `jdix prefetch <ref>` | Fetch a source and print its locked reference and `narHash`. | `flake prefetch` |
 | `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`jdix_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
 | `jdix store gc` | Collects objects no root reaches. | `store gc` |
