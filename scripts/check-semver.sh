@@ -17,7 +17,7 @@ if [[ -z $baseline ]]; then
   baseline=$(git tag --list 'v[0-9]*' --merged HEAD --sort=-v:refname |
     awk '!/-/ && !found { print; found = 1 }')
   if [[ -z $baseline ]]; then
-    echo "No release tag found. Run: git fetch --tags" >&2
+    echo "HEAD contains no release tag. Run git fetch --tags, with --unshallow in a shallow clone" >&2
     exit 1
   fi
   released=${baseline#v}
@@ -45,11 +45,14 @@ for package in json.load(sys.stdin)["packages"]:
 )
 # Look crates up by name, so one that moved to another directory is still
 # compared.
-baseline_names=$(git grep -hE '^name = ' "$baseline" -- ':(top,glob)**/Cargo.toml')
+baseline_names=$(
+  git grep -hE '^name = ' "$baseline" -- ':(top,glob)**/Cargo.toml' |
+    sed -E 's/^name = "([^"]*)".*/\1/'
+)
 args=()
 while read -r name; do
   # A crate added since the baseline has nothing to compare with.
-  if grep -qxF "name = \"$name\"" <<<"$baseline_names"; then
+  if grep -qxF -- "$name" <<<"$baseline_names"; then
     args+=(--package "$name")
   else
     echo "Skipping $name: not in $baseline"
