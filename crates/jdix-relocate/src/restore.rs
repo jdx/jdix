@@ -338,7 +338,7 @@ fn restore_snapshots(reader: &File, writer: &File) -> io::Result<()> {
     for snapshot in binary::snapshot::find(&bytes) {
         let mut restored = vec![0; snapshot.len()];
         writer.read_exact_at(&mut restored, snapshot.start as u64)?;
-        binary::snapshot::record(&mut restored);
+        binary::snapshot::record(&mut restored, 0..snapshot.len());
         writer.write_all_at(&restored, snapshot.start as u64)?;
     }
     Ok(())

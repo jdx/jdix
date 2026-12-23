@@ -20,8 +20,7 @@
 //! checksum covers everything from the version on.
 //!
 //! From Node.js 21 on, V8 does not compare the checksum in a release build. Its
-//! snapshots work with the old one and keep it: a prefix that an earlier jdix
-//! relocated must still match.
+//! snapshots work with the old one and keep it.
 use super::word;
 use memchr::memmem;
 use std::ops::Range;
@@ -60,10 +59,32 @@ pub(crate) fn find(bytes: &[u8]) -> Vec<Range<usize>> {
     found
 }
 
-/// Record the checksum of one of the snapshots [find] returned again.
-pub(crate) fn record(snapshot: &mut [u8]) {
-    let sum = checksum(snapshot);
-    snapshot[CHECKSUM..VERSION].copy_from_slice(&sum.to_le_bytes());
+/// Record the checksum of the snapshot at `range`, one that [find] returned,
+/// again. Returns the field and what it held if that changed it.
+pub(crate) fn record(bytes: &mut [u8], range: Range<usize>) -> Option<Replaced> {
+    let snapshot = &mut bytes[range.clone()];
+    let sum = checksum(snapshot).to_le_bytes();
+    let field = snapshot[CHECKSUM..].first_chunk_mut()?;
+    let old = std::mem::replace(field, sum);
+    (old != sum).then_some(Replaced {
+        at: range.start + CHECKSUM,
+        old,
+    })
+}
+
+/// A checksum field that [record] changed. jdix 1.2 and 1.3 kept the old
+/// value, so a prefix they relocated still holds it.
+#[derive(Clone, Copy)]
+pub(crate) struct Replaced {
+    at: usize,
+    old: [u8; 4],
+}
+
+impl Replaced {
+    /// Put the old value back.
+    pub(crate) fn undo(self, bytes: &mut [u8]) {
+        bytes[self.at..self.at + self.old.len()].copy_from_slice(&self.old);
+    }
 }
 
 /// The length of the snapshot `bytes` starts with, if every field of its

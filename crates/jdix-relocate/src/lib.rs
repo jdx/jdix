@@ -410,6 +410,11 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// directory entry, link target, file mode and byte against the transformation
 /// for this exact prefix. On macOS each image that relocation signs is signed
 /// again as a private copy, which ad hoc signing reproduces byte for byte.
+///
+/// A program with V8 startup snapshots whose checksums [relocate] records
+/// again is also accepted with all of them as they were, as jdix 1.2 and 1.3
+/// wrote it. The report has the hash of the bytes that are there.
+///
 /// Requires Linux statx mount IDs or macOS device numbers, and inspectable
 /// extended attributes. Nested mounts, additional links to files, extended
 /// attributes, macOS ACLs and macOS file flags are rejected. An

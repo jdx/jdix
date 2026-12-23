@@ -71,9 +71,10 @@ pub(crate) fn rewrite_file(
         relocate(bytes, paths, report)?
     };
     if rewritten.changed {
-        for snapshot in snapshots {
-            snapshot::record(&mut bytes[snapshot]);
-        }
+        rewritten.checksums = snapshots
+            .into_iter()
+            .filter_map(|snapshot| snapshot::record(bytes, snapshot))
+            .collect();
     }
     if checked_python_bytecode(bytes)
         && let Some(source) = python_source()?
@@ -95,7 +96,7 @@ pub(crate) fn is_program(head: &[u8]) -> bool {
 }
 
 /// What a rewrite did to a file.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Rewritten {
     changed: bool,
     /// The file is a changed Mach-O image, to be signed before publication.
@@ -103,6 +104,8 @@ pub(crate) struct Rewritten {
     /// The file is a shell script with renamed words, to be written with the
     /// modification time [RENAMED_MTIME].
     pub(crate) words: bool,
+    /// The snapshot checksums that were recorded again.
+    pub(crate) checksums: Vec<snapshot::Replaced>,
 }
 
 impl Rewritten {
@@ -110,6 +113,7 @@ impl Rewritten {
         changed: false,
         sign: false,
         words: false,
+        checksums: Vec::new(),
     };
 
     fn changed(changed: bool) -> Self {
@@ -241,6 +245,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
             changed: true,
             sign: true,
             words: false,
+            ..Rewritten::UNCHANGED
         });
     } else if text {
         report.text_files_changed += 1;
@@ -448,6 +453,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
             changed: true,
             sign: true,
             words: false,
+            ..Rewritten::UNCHANGED
         });
     }
     count_renamed(
@@ -459,6 +465,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         changed: true,
         sign: false,
         words,
+        ..Rewritten::UNCHANGED
     })
 }
 
