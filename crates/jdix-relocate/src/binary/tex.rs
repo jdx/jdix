@@ -173,8 +173,13 @@ impl Dump {
             names.extend_from_slice(file);
             rest = after;
         }
-        let whole = names.last().is_none_or(|last| last.end <= self.whole);
-        whole.then_some(names)
+        // Metafont reads the repeated bytes last, so no name may be in them.
+        let once = match self.whole == self.end {
+            true => self.end,
+            false => self.end - 4,
+        };
+        let alone = names.last().is_none_or(|last| last.end <= once);
+        alone.then_some(names)
     }
 
     /// Whether a store path starts before that break and goes on after it.

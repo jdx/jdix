@@ -270,6 +270,33 @@ fn dumps_that_do_not_add_up_are_refused_unchanged() {
     refused(dump(false, &[&short, name, dir], b"rest"));
 }
 
+#[test]
+fn a_name_in_the_bytes_that_metafont_repeats_is_refused() {
+    let (object, paths) = fixture();
+    let dir = format!("{}/tex/", object.store_path);
+    let name = format!("{dir}a.tex");
+    let (dir, name) = (dir.as_bytes(), name.as_bytes());
+    for after in 0..=8 {
+        for start in 1..=4 {
+            let len = start + name.len() + dir.len() + after;
+            let strings: [&[u8]; 4] = [&b"abcd"[..start], name, dir, &b"12345678"[..after]];
+            let bytes = dump(false, &strings, b"rest");
+            // The last four bytes are there twice unless they are whole.
+            if len % 4 != 0 && after < 4 {
+                assert!(refused(&bytes).contains(OTHER), "{start} {after}");
+                continue;
+            }
+            let mut local = bytes.clone();
+            binary::rewrite(&mut local, &paths, &mut Report::default()).unwrap();
+            let [mut own, mut own_dir] = [name.to_vec(), dir.to_vec()];
+            paths.rewrite(&mut own).unwrap();
+            paths.rewrite(&mut own_dir).unwrap();
+            let strings: [&[u8]; 4] = [strings[0], &own, &own_dir, strings[3]];
+            assert!(local == dump(false, &strings, b"rest"), "{start} {after}");
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn fuzz_damaged_dumps_never_panic_or_resize(
