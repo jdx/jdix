@@ -799,7 +799,9 @@ impl DevShellPlan {
         }
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
-        let mut command = plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files)?;
+        // The script, its name and both directories.
+        let mut command =
+            plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files, 4)?;
         let output = command
             .arg(format!("{SETUP}{}", capture::CAPTURE))
             .arg("mise-develop")
