@@ -358,6 +358,55 @@ fn everything_comes_in_the_order_of_the_packages() {
     assert_eq!(alone, expected);
 }
 
+#[test]
+fn a_flake_waits_for_its_turn_when_files_are_scarce() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const CHILD: &str = "JDIX_TEST_FILE_LIMIT_CHILD";
+    const NAME: &str = "batch::tests::a_flake_waits_for_its_turn_when_files_are_scarce";
+    // The limit is for a whole process.
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let setup = Setup::new();
+    // The second flake changes when the first package is finished, so its
+    // package says when it was opened.
+    let second = |name: &str| {
+        let one = setup.flake(&format!("{name}-one"), "", false);
+        let two = setup.flake(name, "", false);
+        let packages = [Setup::package(&one, "a"), Setup::package(&two, "a")];
+        let mut found = String::new();
+        setup
+            .session
+            .evaluate_packages(&packages, |i, evaluated| {
+                let drv = evaluated.unwrap().unwrap().resolved.closure.drv_path;
+                found = crate::realise::short_name(&drv).to_owned();
+                if i == 0 {
+                    let file = two.join("flake.nix");
+                    let text = std::fs::read_to_string(&file).unwrap();
+                    let text = text.replace(&format!("{name}-a"), "changed");
+                    std::fs::write(&file, text).unwrap();
+                }
+                Ok::<(), Error>(())
+            })
+            .unwrap();
+        found
+    };
+    assert_eq!(second("early"), "early-a.drv");
+    let open = std::fs::read_dir("/dev/fd").unwrap().count();
+    let limit = Rlimit {
+        current: Some(u64::try_from(open * 3).unwrap()),
+        maximum: getrlimit(Resource::Nofile).maximum,
+    };
+    setrlimit(Resource::Nofile, limit).unwrap();
+    assert_eq!(second("late"), "changed.drv");
+}
+
 /// Two flakes. The second has an input that is not in the cache, and its hash.
 fn with_input(setup: &Setup) -> ([Option<Package>; 3], Vec<u8>, String) {
     let one = setup.flake("one", "", false);

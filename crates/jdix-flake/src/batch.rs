@@ -29,6 +29,15 @@ const EVALUATION_MEMORY: u64 = 2 << 30;
 /// The most distinct flakes to hold open at once. Each keeps its sources.
 const MAX_FLAKES: usize = 8;
 
+/// Whether to open another flake before its turn. A flake keeps up to a quarter
+/// of the files this process may open, and the package before it may build.
+fn files_to_spare() -> bool {
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let Some(limit) = limit else { return true };
+    std::fs::read_dir("/dev/fd")
+        .is_ok_and(|open| u64::try_from(open.count()).is_ok_and(|open| open <= limit / 4))
+}
+
 /// A package to evaluate.
 #[derive(Clone, Debug)]
 pub struct Package {
@@ -117,7 +126,7 @@ impl Session {
                                 return Ok(1);
                             }
                         }
-                    } else if opened.len() == MAX_FLAKES {
+                    } else if opened.len() == MAX_FLAKES || !files_to_spare() {
                         break;
                     } else {
                         match self.open_ahead(&package.flake) {
