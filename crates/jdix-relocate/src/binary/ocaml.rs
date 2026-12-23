@@ -8,6 +8,8 @@
 //   code and the debugging values of each unit are, and only the values can
 //   have store references. A compiler with the flambda optimizer marks its
 //   `.cmx` and `.cmxa` files with another letter and lays them out alike.
+//   OxCaml, whose files have version 561, puts a section of values before the
+//   three of an interface, with its length in eight little-endian bytes.
 // - `#!` bytecode programs: code and marshalled sections, then a table of
 //   their names and lengths, a count and a magic.
 // - `runtime-launch-info`: the directory of the runtime, then a program. An
@@ -32,6 +34,7 @@ use std::ops::Range;
 
 const MAGIC: &[u8] = b"Caml1999";
 const MAGIC_LEN: usize = 12;
+const OXCAML_INTERFACE: &[u8] = b"Caml1999I561";
 const VALUE_MAGIC: &[u8] = &[0x84, 0x95, 0xa6, 0xbe];
 const VALUE_HEADER_LEN: usize = 20;
 const LAUNCH_INFO: &[u8] = b"sh\n/";
@@ -146,6 +149,9 @@ fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
     walk.at = MAGIC_LEN;
     // The interface, with a typed tree after it in a `.cmti`.
     if magic == Some(b'I') {
+        if bytes.starts_with(OXCAML_INTERFACE) {
+            walk.section()?;
+        }
         for _ in 0..3 {
             walk.value()?;
         }
@@ -305,6 +311,21 @@ impl<'a> Walk<'a> {
         let range = self.take(4)?;
         let word = u32::from_be_bytes(self.bytes[range].try_into().unwrap());
         usize::try_from(word).map_err(|_| malformed())
+    }
+
+    /// A length, then as many bytes of whole values.
+    fn section(&mut self) -> io::Result<()> {
+        let range = self.take(8)?;
+        let len = u64::from_le_bytes(self.bytes[range].try_into().unwrap());
+        let len = usize::try_from(len).map_err(|_| malformed())?;
+        let end = self.take(len)?.end;
+        self.at = end - len;
+        let limit = std::mem::replace(&mut self.limit, end);
+        while self.at < end {
+            self.value()?;
+        }
+        self.limit = limit;
+        Ok(())
     }
 
     fn string(&mut self, len: usize) -> io::Result<()> {
