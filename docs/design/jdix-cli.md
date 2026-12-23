@@ -959,7 +959,7 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
 | `accept-flake-config` | The nixConfig trust decision. |
 | `experimental-features`, `extra-experimental-features` | Ignored. |
-| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does: what a binary cache has still works, and anything else is refused, even if it was built locally before. |
+| `max-jobs`, `cores` | [Parallelism](#parallelism). `max-jobs = 0` forbids local builds, as `--no-build` does: what a binary cache has still works, and any other package is refused, even if it was built locally before. A development environment that jdix kept from an earlier run is still used, since that builds nothing. |
 | `warn-dirty` | `false` suppresses the dirty warning. |
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
@@ -975,8 +975,9 @@ Fixed-output downloads are not builds: they run one at a time, beside the builds
 failure no other build starts, and those already running finish.
 
 Upstream defaults to `max-jobs = 1` and `cores = 0`, one build with every CPU. jdix
-shares the same CPUs between several builds, so that jobs times cores is never more than
-the CPUs unless both are set:
+shares the same CPUs between several builds. Without either setting, jobs times cores is
+never more than the CPUs. A setting is always used as it is, so either one can ask for
+more than that:
 
 | Set | Jobs | Cores |
 |---|---|---|
@@ -985,10 +986,10 @@ the CPUs unless both are set:
 | `cores` | CPUs / cores, at least 1 and at most 8 | As set |
 | Both | As set | As set |
 
-There are never more jobs than derivations to build, so a lone build gets every CPU. The
-limit of 8 bounds memory and disk use on large hosts. Neither setting is part of a
-derivation, a recipe ID or a receipt, so changing one never causes a rebuild. Builds
-without a sandbox always run one at a time.
+There are never more jobs than derivations to build, so a lone build gets every CPU
+unless `cores` is set. The limit of 8 bounds memory and disk use on large hosts. Neither
+setting is part of a derivation, a recipe ID or a receipt, so changing one never causes a
+rebuild. Builds without a sandbox always run one at a time.
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
 `-v` and above, so a shared `nix.conf` does not spam every command.

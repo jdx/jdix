@@ -187,7 +187,6 @@ impl Context {
             proxy: proxy(|name| std::env::var(name).ok()),
             home: flake::home(),
             cores: self.config.cores,
-            max_jobs: self.config.max_jobs,
             access_tokens: self.config.access_tokens.clone(),
             auto_gc: jdix_flake::store::AutoGcPolicy {
                 enabled: self.config.auto_gc,
@@ -210,6 +209,7 @@ impl Context {
         };
         let mut session = realise::Session::new(settings, Box::new(report), Box::new(trust))?;
         session.no_build = self.config.no_local_builds;
+        session.max_jobs = self.config.max_jobs;
         Ok(session)
     }
 }

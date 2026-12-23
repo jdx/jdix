@@ -51,6 +51,9 @@ pub struct Session {
     /// Refuse local builds; only realised outputs, signed substitutions, and
     /// fixed-output fetches may succeed.
     pub no_build: bool,
+    /// How many derivations build at the same time. `None` chooses a number
+    /// from the CPUs and [Settings::cores](crate::Settings::cores).
+    pub max_jobs: Option<crate::MaxJobs>,
     /// In-memory `--override-input <name> <ref>` overrides applied during
     /// `Session::open` without modifying `flake.lock` on disk.
     pub overrides: Vec<(String, String)>,
@@ -84,6 +87,7 @@ impl Session {
             cache: Cache::open(&settings.cache_dir)?,
             environment: None,
             no_build: false,
+            max_jobs: None,
             overrides: Vec::new(),
             settings,
             report,
@@ -888,7 +892,7 @@ impl Session {
             if let Some(cores) = self.settings.cores {
                 options = options.with_cores(cores);
             }
-            if let Some(max_jobs) = self.settings.max_jobs {
+            if let Some(max_jobs) = self.max_jobs {
                 options = options.with_max_jobs(max_jobs);
             }
             let package = receipt.restore_package(
@@ -922,7 +926,7 @@ impl Session {
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
         }
-        if let Some(max_jobs) = self.settings.max_jobs {
+        if let Some(max_jobs) = self.max_jobs {
             options = options.with_max_jobs(max_jobs);
         }
         let substituter = self.substituter();
@@ -1422,7 +1426,6 @@ mod tests {
                 proxy: None,
                 home: None,
                 cores: None,
-                max_jobs: None,
                 access_tokens: Vec::new(),
                 auto_gc: crate::store::AutoGcPolicy::default(),
             },
@@ -1843,7 +1846,6 @@ mod tests {
             proxy: None,
             home: None,
             cores: None,
-            max_jobs: None,
             access_tokens: Vec::new(),
             auto_gc: crate::store::AutoGcPolicy::default(),
         };

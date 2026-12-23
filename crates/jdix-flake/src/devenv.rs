@@ -675,7 +675,7 @@ fn local_plan(
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
     }
-    if let Some(max_jobs) = session.settings.max_jobs {
+    if let Some(max_jobs) = session.max_jobs {
         options = options.with_max_jobs(max_jobs);
     }
     let substituter = session.substituter();

@@ -104,9 +104,6 @@ pub struct Settings {
     /// `None` shares the CPUs between the builds that run at once, and gives
     /// development shells every CPU.
     pub cores: Option<u32>,
-    /// How many derivations build at the same time. `None` chooses a number
-    /// from the CPUs and [Self::cores].
-    pub max_jobs: Option<MaxJobs>,
     /// `host[:port]=token` entries from `access-tokens`. A token is sent as
     /// `Authorization: Bearer <token>` only on HTTPS requests whose host (and
     /// port, when given) matches exactly. That includes requests for a URL

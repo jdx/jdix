@@ -576,7 +576,12 @@ pub fn realize(args: &[String]) -> Value {
         (Some(proxy), Some(cand)) => {
             GoVendorPackage::new(&root, package, &cand.drv, &cand.toolchain, proxy)
                 .ok()
-                .map(|vendor| vendor.with_inputs(&inputs))
+                .map(|vendor| {
+                    vendor
+                        .with_inputs(&inputs)
+                        .with_cores(1)
+                        .with_max_jobs(MaxJobs::Limit(NonZeroU32::MIN))
+                })
         }
         _ => None,
     };

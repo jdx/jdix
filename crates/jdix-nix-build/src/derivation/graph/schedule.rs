@@ -484,6 +484,18 @@ struct State {
     failed: Option<(usize, BuildError)>,
 }
 
+impl State {
+    /// Start nothing more, and keep the failure that is first in graph order.
+    fn stop(&mut self, failed: Option<(usize, BuildError)>) {
+        self.stopped = true;
+        if let Some((at, error)) = failed
+            && self.failed.as_ref().is_none_or(|(first, _)| at < *first)
+        {
+            self.failed = Some((at, error));
+        }
+    }
+}
+
 impl<'g> Queue<'g> {
     fn new(graph: &'g BuildGraph, task: &'g Task) -> Self {
         let nodes = &graph.nodes;
@@ -595,11 +607,14 @@ impl<'g> Queue<'g> {
                 }
             }
             Err(error) => {
+                // Before the lock is free, or another thread could start a
+                // node while this one reports the failure.
+                state.stop(Some((at, error)));
                 drop(state);
+                self.changed.notify_all();
                 if matches!(self.nodes[at].recipe, Recipe::Build(_)) {
                     report_failure(self.task, &self.nodes[at]);
                 }
-                self.stop(Some((at, error)));
                 return;
             }
         }
@@ -609,14 +624,7 @@ impl<'g> Queue<'g> {
 
     /// Start nothing more.
     fn stop(&self, failed: Option<(usize, BuildError)>) {
-        let mut state = lock(&self.state);
-        state.stopped = true;
-        if let Some((at, error)) = failed
-            && state.failed.as_ref().is_none_or(|(first, _)| at < *first)
-        {
-            state.failed = Some((at, error));
-        }
-        drop(state);
+        lock(&self.state).stop(failed);
         self.changed.notify_all();
     }
 

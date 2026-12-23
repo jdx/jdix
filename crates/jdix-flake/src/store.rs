@@ -1300,7 +1300,6 @@ mod tests {
                 proxy: None,
                 home: None,
                 cores: None,
-                max_jobs: None,
                 access_tokens: Vec::new(),
                 auto_gc: policy,
             },

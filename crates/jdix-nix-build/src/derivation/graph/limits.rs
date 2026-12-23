@@ -15,6 +15,7 @@ const DEFAULT_CORES: usize = 2;
 /// There is no zero: it forbids local builds, and there are no remote
 /// builders to take them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MaxJobs {
     /// One build per available CPU, as `max-jobs = auto`.
     Auto,
