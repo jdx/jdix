@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -131,6 +133,37 @@ class MissingInputTest(unittest.TestCase):
     def test_input_without_a_recorded_reason(self):
         (self.data / "fetch" / "01.json").unlink()
         self.assertEqual(self.compare()[0]["native"]["error"], "not ready: missing input b: never fetched")
+
+    def test_recorded_run_keeps_the_reason(self):
+        reason = "not ready: missing input b: HTTP 404"
+        results = self.data / "results"
+        results.mkdir()
+        (self.data / "cohort.tsv").write_text("01\to/r\trev\n")
+        (self.data / "tool").write_text("")
+        argv = ["run.py", str(self.data), str(self.data / "tool"), "--recorded-nix", "--jobs", "1"]
+        for native in ({"status": "ok", "derivations": 3, "seconds": 1, "rss_mib": 1},
+                       {"status": "error", "error": "jdix failed", "seconds": 1, "rss_mib": 1}):
+            with self.subTest(native["status"]):
+                (results / "results.json").write_text(json.dumps(self.compare()))
+                # The second run reads what the first one published.
+                for _ in range(2):
+                    printed = io.StringIO()
+                    with mock.patch.object(sys, "argv", argv), \
+                            mock.patch.object(run, "native_eval", return_value=native), \
+                            mock.patch.object(run.signal, "signal"), \
+                            contextlib.redirect_stderr(printed):
+                        run.main()
+                    self.assertIn(f"01 {reason}\n", printed.getvalue())
+                    self.assertNotIn("jdix failed", printed.getvalue())
+                    rows = json.loads((results / "results.json").read_text())
+                    self.assertEqual([row["verdict"] for row in rows], ["not-ready"] * 2)
+                    self.assertEqual(rows[0]["native"], native)
+                    self.assertIn(reason, report.table(rows, {}))
+        # A row without the reason, as an earlier version published it.
+        old = [{key: value for key, value in row.items() if key != "not_ready"} for row in rows]
+        with mock.patch.object(run, "native_eval", return_value=native):
+            again = run.recorded_project(self.data, results, None, old, "x86_64-linux")
+        self.assertEqual(again[0]["not_ready"], "not ready: no recorded reason")
 
     def prepare(self, script):
         binary = self.data / "tool"

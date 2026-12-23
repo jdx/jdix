@@ -898,6 +898,12 @@ def recorded_project(data, results, binary, rows, system):
         row["started"] = time.time()
         row.pop("diff", None)
         row.pop("program_mismatch", None)
+        if recorded.get("verdict") == "not-ready":
+            # The native result replaces the recorded one, which has the reason
+            # only if nothing was evaluated then either.
+            native = recorded.get("native", {})
+            reason = native.get("error") if native.get("status") == "skipped" else None
+            row.setdefault("not_ready", reason or "not ready: no recorded reason")
         row["native"] = native_eval(data, binary, row["id"], row["kind"], row["name"], out, system, nix_root_hash)
         row["native_host"] = platform.system().lower() + "-" + platform.machine()
         if row["nix"].get("status") == "skipped":
@@ -918,7 +924,7 @@ def not_ready(pid, slug, kinds, missing):
     """Rows for a project that prepare.sh left without some archives. Nix gets
     every locked input from there, so nothing was evaluated on either side."""
     error = "not ready: missing input " + "; ".join(missing)
-    return [dict(row, native={"status": "skipped", "error": error}, verdict="not-ready")
+    return [dict(row, native={"status": "skipped", "error": error}, verdict="not-ready", not_ready=error)
             for row in setup_error(pid, slug, kinds, error)]
 
 
@@ -1495,7 +1501,8 @@ def main():
                 print(f"{row['id']} {row['project']:36} {row['kind']:7} {row['verdict']}"
                       f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
                       file=sys.stderr, flush=True)
-    unready = {row["id"]: row["native"]["error"] for row in produced.values() if row["verdict"] == "not-ready"}
+    unready = {row["id"]: row.get("not_ready", "not ready: no recorded reason")
+               for row in produced.values() if row["verdict"] == "not-ready"}
     for pid, error in sorted(unready.items()):
         print(f"{pid} {error}", file=sys.stderr)
     if unready:

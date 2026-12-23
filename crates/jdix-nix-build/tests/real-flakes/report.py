@@ -87,6 +87,8 @@ def table(rows, baseline):
         errors = []
         if native.get("status") != "ok" and row["verdict"] != "both-absent":
             errors.append("native: " + short(native.get("error")))
+        if row["verdict"] == "not-ready" and native.get("status") != "skipped":
+            errors.append(short(row.get("not_ready", "not ready: no recorded reason")))
         if native.get("setup_error"):
             errors.append("setup: " + short(native["setup_error"]))
         if nix.get("status") == "error":
