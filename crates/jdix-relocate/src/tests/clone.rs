@@ -190,8 +190,7 @@ fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
 
 /// Seal a tree as the store does: read-only modes and the store's
 /// modification time, directories after their entries.
-#[cfg(target_os = "macos")]
-fn seal_as_store(path: &std::path::Path) {
+pub(super) fn seal_as_store(path: &std::path::Path) {
     use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
     let meta = path.symlink_metadata().unwrap();
     if meta.is_symlink() {

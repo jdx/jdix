@@ -118,7 +118,7 @@ pub use derivation::{
     DevShellProgram, HookExports, ShellVariable,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use derivation::{GoProxyInput, GoProxyLimits};
+pub use derivation::{GoProxyInput, GoProxyLimits, GoProxyRequest};
 pub use jdix_nix_eval::locked_inputs::{FetchPin, Location as FetchLocation, nixos_release_path};
 pub use jdix_nix_eval::verified::{
     ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,

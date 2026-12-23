@@ -2,7 +2,7 @@
 //! shell's `shellHook` and a project's caches. The store and its grammar
 //! live in `jdix_trust`, shared with `mise trust`.
 use super::native::Trust;
-use super::{Context, Error, Result};
+use super::{Context, Error, Result, dirs, go_proxy};
 use jdix_flake::devenv::{self, Captured};
 use jdix_flake::http::{redact_text, url_to_approve};
 use jdix_flake::{flakeref, nix_config, source};
@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 /// What `via` records for grants written here.
 const VIA: &str = "jdix trust";
 
-fn store() -> Result<TrustStore> {
+pub(super) fn store() -> Result<TrustStore> {
     TrustStore::from_env().map_err(fail)
 }
 
-fn fail(err: trust::Error) -> Error {
+pub(super) fn fail(err: trust::Error) -> Error {
     Error::msg(redact_text(&err.to_string()))
 }
 
@@ -29,7 +29,7 @@ pub fn grants(root: &Path) -> Result<ProjectGrants> {
 }
 
 /// A word for a shell command line, quoted only when it needs it.
-fn shell_word(text: &str) -> String {
+pub(super) fn shell_word(text: &str) -> String {
     if !text.is_empty()
         && text
             .bytes()
@@ -62,7 +62,7 @@ fn shell_word(text: &str) -> String {
 }
 
 /// How `jdix trust` names a project on a command line.
-struct Named {
+pub(super) struct Named {
     /// `cd <dir> && ` for a path that would read as a reference with parameters.
     cd: String,
     word: String,
@@ -70,7 +70,7 @@ struct Named {
 
 impl Named {
     /// A directory by its plain path.
-    fn path(path: &Path) -> Self {
+    pub(super) fn path(path: &Path) -> Self {
         let text = path.display().to_string();
         match text.split_once('?') {
             Some((_, query)) if query.contains('=') => Self {
@@ -88,7 +88,7 @@ impl Named {
     /// path if that means the same, else the `path:` reference. `path_source`
     /// tells whether the user named it with `path:`: at the top of a Git
     /// worktree, the plain path leaves out the files that Git does not track.
-    fn source(root: &Path, flake: &str, path_source: bool) -> Self {
+    pub(super) fn source(root: &Path, flake: &str, path_source: bool) -> Self {
         let own = source::project_root(root).is_ok_and(|project| project == root);
         if own && !(path_source && root.join(".git").exists()) {
             return Self::path(root);
@@ -109,6 +109,13 @@ impl Named {
                 word: shell_word(&format!("path:{text}{query}")),
             }
         }
+    }
+}
+
+impl Named {
+    /// `jdix trust` with `args`, each followed by a space, for this project.
+    pub(super) fn trust(&self, args: &str) -> String {
+        format!("{}jdix trust {args}{}", self.cd, self.word)
     }
 }
 
@@ -237,7 +244,7 @@ fn allow_command_for(named: &Named, grant: &Grant, project: bool) -> String {
 /// reorder bidirectional text, are shown as `\u{..}` escapes (`\r` for a
 /// carriage return). Otherwise they could hide what is shown from the
 /// reader, while the shell still runs it.
-fn visible(text: &str) -> String {
+pub(super) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -267,7 +274,7 @@ fn reorders(c: char) -> bool {
 }
 
 /// Record a grant the user just agreed to, saying when it cannot apply yet.
-fn record(
+pub(super) fn record(
     store: &TrustStore,
     root: &Path,
     grant: Grant,
@@ -746,6 +753,17 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
                     }
                 }
             }
+            AllowRequest::Bare(BareKind::GoProxy) => {
+                confirms()?;
+                let grants = go_proxy::review(&go_cache(ctx)?, &root, &project.start)?;
+                if grants.is_empty() {
+                    println!("nothing allowed for {arg}");
+                }
+                for grant in grants {
+                    allow(&store, &root, grant)?;
+                }
+                continue;
+            }
             AllowRequest::Bare(kind) => match bare(ctx, &project, kind)? {
                 Some(grant) => grant,
                 None => {
@@ -823,30 +841,33 @@ fn check_pin(ctx: &Context, project: &Project, grant: Grant) -> Result<Grant> {
             pinned_hook(current_hook(ctx, project, &dir, attribute)?, sha256)
                 .map_err(|err| Error::msg(format!("{flake}#{attribute}: {err}")))
         }
-        Grant::GoProxySum { go_sum_sha256 } => {
-            let actual = go_sum(root)?;
-            if &actual == go_sum_sha256 {
-                Ok(grant)
-            } else {
-                Err(fail(trust::Error::PinMismatch {
-                    expected: go_sum_sha256.clone(),
-                    actual,
-                }))
-            }
+        Grant::GoProxySum { .. } => {
+            go_proxy::check_sum(&go_cache(ctx)?, root, &project.start, &grant)?;
+            Ok(grant)
         }
         _ => Ok(grant),
     }
 }
 
-/// Show the current artifact of a bare kind and pin it after `y`. The grant
-/// is built from the very artifact shown.
-fn bare(ctx: &Context, project: &Project, kind: BareKind) -> Result<Option<Grant>> {
+/// Who confirms a bare grant.
+fn confirms() -> Result<jdix_ui::prompt::Prompter> {
     let prompter = super::prompter();
     if !prompter.can_ask() {
         return Err(Error::msg(
             "a bare grant needs a terminal to confirm it; pass the pinned form instead",
         ));
     }
+    Ok(prompter)
+}
+
+fn go_cache(ctx: &Context) -> Result<PathBuf> {
+    dirs::cache_from(ctx.config.cache_dir.as_deref())
+}
+
+/// Show the current artifact of a bare kind and pin it after `y`. The grant
+/// is built from the very artifact shown.
+fn bare(ctx: &Context, project: &Project, kind: BareKind) -> Result<Option<Grant>> {
+    let prompter = confirms()?;
     let mut current = current(ctx, project, kind)?;
     if current.len() > 1 {
         return Err(Error::msg(
@@ -880,11 +901,7 @@ fn current(ctx: &Context, project: &Project, kind: BareKind) -> Result<Vec<(Stri
                 .map(|(_, set)| Ok((visible(&reviewed(&set)?), Grant::NixConfig(set))))
                 .collect::<Result<_>>()?
         }
-        BareKind::GoProxy => {
-            let sha = go_sum(root)?;
-            let grant = Grant::go_proxy_sum(&sha).map_err(fail)?;
-            vec![(format!("go.sum sha256:{sha}"), grant)]
-        }
+        BareKind::GoProxy => go_proxy::current(&go_cache(ctx)?, root, &project.start)?,
     })
 }
 
@@ -1005,13 +1022,6 @@ fn current_caches(ctx: &Context, project: &Project) -> Result<Vec<(NixConfig, Ni
         )));
     }
     Ok(pairs)
-}
-
-fn go_sum(root: &Path) -> Result<String> {
-    let path = root.join("go.sum");
-    let bytes =
-        std::fs::read(&path).map_err(|err| Error::msg(format!("{}: {err}", path.display())))?;
-    Ok(trust::sha256_hex(&bytes))
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ pub(crate) mod phar;
 pub(crate) mod python;
 pub(crate) mod snapshot;
 mod split;
+mod tex;
 mod zipapp;
 pub(crate) mod zsh;
 
@@ -206,6 +207,11 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     if jimage::is_jimage(bytes) {
         let changed = jimage::rewrite(bytes, paths)?;
         report.jimage_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    // Also without a whole reference, which its memory can spell otherwise.
+    if tex::is_dump(bytes) {
+        let changed = tex::rewrite(bytes, |name| paths.rewrite(name))?;
         return Ok(Rewritten::changed(changed));
     }
     if paths::next_reference(bytes, 0).is_none() {

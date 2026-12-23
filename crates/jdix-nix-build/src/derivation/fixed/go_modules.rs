@@ -493,6 +493,23 @@ impl From<std::io::Error> for Stop {
     }
 }
 
+/// The `go.sum` of the main module, read as [Loader::open] reads it. `None` if
+/// there is none, or if the source cannot be used.
+///
+/// [Loader::open]: loader::Loader::open
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn go_sum(modules: &GoModules, pool: &Pool) -> Option<Vec<u8>> {
+    let source = &pool.get(&modules.src.name)?.path;
+    if !std::fs::symlink_metadata(source).ok()?.is_dir() {
+        return None;
+    }
+    let budget = std::rc::Rc::new(budget::Budget::new());
+    let tree = tree::Directory::new(source, &modules.dir, &budget).ok()??;
+    let tree = tree::Tree::Directory(tree);
+    let is_file = tree.is_file("go.sum").ok()?;
+    is_file.then(|| tree.read("go.sum").ok()).flatten()
+}
+
 /// Realize the output at `out_path`, and return what to add to a hash mismatch.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn realize(

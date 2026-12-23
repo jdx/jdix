@@ -23,6 +23,9 @@ mod fixed;
 #[path = "closure/fixed_nars.rs"]
 mod fixed_nars;
 #[cfg(target_os = "linux")]
+#[path = "closure/go_asking.rs"]
+mod go_asking;
+#[cfg(target_os = "linux")]
 #[path = "closure/go_modules.rs"]
 mod go_modules;
 

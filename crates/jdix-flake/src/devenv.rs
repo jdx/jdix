@@ -799,7 +799,9 @@ fn local_plan(
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
     let inputs = evaluation.inputs(session)?;
+    let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
+        .with_public_go_proxy(&go_proxy)
         .with_inputs(inputs)
         .with_fetches(fetches);
     if let Some(cores) = session.settings.cores {
@@ -821,8 +823,9 @@ fn local_plan(
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
-    let (plan, _receipt) =
-        recorded.realize_dev_shell_trusted_with_requests(closure, |request| send(request))?;
+    let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
+        recorded.realize_dev_shell_trusted_asking(closure, |request| send(request), ask)
+    })?;
     Ok(plan)
 }
 
@@ -1476,6 +1479,15 @@ eval \"${shellHook:-}\"
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         fs::create_dir_all(path.join("ab/r")).unwrap();
+        let marker = Marker {
+            logical: "/nix/store/x.drv".into(),
+            path: path.join("ab/r"),
+        };
+        fs::write(
+            path.join("ab").join(MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
         (root, path)
     }
 

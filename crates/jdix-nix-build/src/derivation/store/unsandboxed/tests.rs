@@ -431,6 +431,31 @@ chmod 555 "$out""#;
     assert!(staged.is_empty(), "{staged:?}");
 }
 
+/// The copy to another file system included.
+#[test]
+fn links_to_the_null_device_are_kept_and_other_outside_links_refused() {
+    for fixture in [Some(Fixture::new()), Fixture::across_devices()] {
+        let Some(fixture) = fixture else { continue };
+        let built = fixture
+            .build(r#"mkdir "$out" && ln -s /dev/null "$out/getty.service""#)
+            .unwrap();
+        let output = &built.outputs["out"];
+        assert_eq!(
+            fs::read_link(output.object.path.join("getty.service")).unwrap(),
+            Path::new("/dev/null")
+        );
+        assert!(output.object.references.is_empty());
+    }
+    for script in [
+        r#"mkdir "$out" && ln -s /dev//null "$out/getty.service""#,
+        r#"mkdir "$out" && ln -s /etc/passwd "$out/getty.service""#,
+        r#"ln -s /dev/null "$out""#,
+    ] {
+        let error = Fixture::new().build(script).err().unwrap();
+        assert!(matches!(error, BuildError::Output(_)), "{script}: {error}");
+    }
+}
+
 fn soon() -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(10))
 }

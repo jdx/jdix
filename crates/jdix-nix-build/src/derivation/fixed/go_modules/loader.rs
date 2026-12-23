@@ -67,7 +67,7 @@ impl Downloads<'_, '_> {
             return Err(Stop::Unapproved(module.to_string()));
         }
         let url = format!("{PROXY}{}.{kind}", module.proxy_path());
-        match self.upstream.get(&url) {
+        match self.upstream.get_from(&url, Some(PublicGoProxy::HOSTS)) {
             Ok(body) => Ok((url, body)),
             Err(source) => Err(BuildError::fetch(&url, source).into()),
         }

@@ -7,10 +7,10 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 const MODULE: &str = "github.com/Example/Lib";
 const VERSION: &str = "v1.2.3";
 const URL: &str = "https://proxy.golang.org/github.com/!example/!lib/@v/v1.2.3.zip";
-const FETCH: &str = "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh";
+pub(super) const FETCH: &str = "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh";
 const FETCH_EARLY_DS_STORE: &str = "qyiynyc5g9vbwwwv4vni9h1l2dn46n35-fetch.sh";
 const FETCH_UNREVIEWED: &str = "9ssdwclnwmvfysikzsr9acmdrdlmfzd3-fetch.sh";
-const WRAPPER: &str = "44444444444444444444444444444444-source-stdenv.sh";
+pub(super) const WRAPPER: &str = "44444444444444444444444444444444-source-stdenv.sh";
 
 fn fixture() -> (FlakeClosure, String) {
     fixture_with_script(FETCH, true)

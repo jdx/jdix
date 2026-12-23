@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const LIB: &str = r#"{ outputs = { self }: { name = "lib"; }; }"#;
 
@@ -26,7 +26,7 @@ fn lib_tree() -> Node {
     )])
 }
 
-fn sri(nar: &[u8]) -> String {
+pub fn sri(nar: &[u8]) -> String {
     format!("sha256-{}", base64(&Sha256::digest(nar)))
 }
 
@@ -35,7 +35,7 @@ fn tarball(flake: &str) -> Vec<u8> {
     archive(&[("flake.nix", flake)])
 }
 
-fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+pub fn archive(files: &[(&str, &str)]) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for (name, text) in files {
         let mut header = tar::Header::new_ustar();
@@ -64,7 +64,29 @@ fn oversized() -> Vec<u8> {
 /// to `ca`. Any other path is a 404. Return the URL of the proxy to use: a lock
 /// takes no URL with a port.
 fn serve(files: BTreeMap<&'static str, Vec<u8>>, ca: &std::path::Path) -> String {
-    let key = rcgen::generate_simple_self_signed(vec!["src.example".to_string()]).unwrap();
+    let files = files.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    serve_as(&["src.example"], files, ca).0
+}
+
+/// The host and path of every request, and the hosts it was asked to reach.
+pub type Requests = Arc<Mutex<Vec<String>>>;
+
+/// Like [serve] for any `hosts`, also returning what was asked for. A file that
+/// starts with `location: ` is a redirect.
+pub fn serve_as(
+    hosts: &[&str],
+    files: BTreeMap<String, Vec<u8>>,
+    ca: &std::path::Path,
+) -> (String, Requests) {
+    let requests = Requests::default();
+    let log = requests.clone();
+    let key = rcgen::generate_simple_self_signed(
+        hosts
+            .iter()
+            .map(|host| host.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     let cert = key.cert.der().clone();
     let body = base64(&cert);
     fs::write(
@@ -86,14 +108,19 @@ fn serve(files: BTreeMap<&'static str, Vec<u8>>, ca: &std::path::Path) -> String
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut tcp in listener.incoming().flatten() {
-            if read_head(&mut tcp).is_err() || tcp.write_all(b"HTTP/1.1 200 X\r\n\r\n").is_err() {
+            let Ok(head) = read_head(&mut tcp) else {
+                continue;
+            };
+            let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
+            log.lock().unwrap().push(target);
+            if tcp.write_all(b"HTTP/1.1 200 X\r\n\r\n").is_err() {
                 continue;
             }
             let conn = rustls::ServerConnection::new(config.clone()).unwrap();
-            let _ = answer(rustls::StreamOwned::new(conn, tcp), &files);
+            let _ = answer(rustls::StreamOwned::new(conn, tcp), &files, &log);
         }
     });
-    format!("http://127.0.0.1:{port}")
+    (format!("http://127.0.0.1:{port}"), requests)
 }
 
 fn read_head(stream: &mut impl Read) -> std::io::Result<String> {
@@ -108,11 +135,22 @@ fn read_head(stream: &mut impl Read) -> std::io::Result<String> {
 
 fn answer(
     mut stream: rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
-    files: &BTreeMap<&'static str, Vec<u8>>,
+    files: &BTreeMap<String, Vec<u8>>,
+    log: &Requests,
 ) -> std::io::Result<()> {
     let head = read_head(&mut stream)?;
     let path = head.split([' ', '?']).nth(1).unwrap_or_default();
+    log.lock().unwrap().push(path.to_owned());
     let (status, body) = match files.get(path) {
+        Some(body) if body.starts_with(b"location: ") => {
+            let line = String::from_utf8_lossy(body);
+            write!(
+                stream,
+                "HTTP/1.1 302 X\r\n{line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )?;
+            stream.conn.send_close_notify();
+            return stream.flush();
+        }
         Some(body) => (200, body.as_slice()),
         None => (404, &b""[..]),
     };

@@ -297,7 +297,7 @@ impl Http {
     ) -> io::Result<Body> {
         self.check(url)?;
         let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
-        request(&agent, url, headers, body, &mut None)
+        request(&agent, url, headers, body, None, &mut None)
     }
 
     /// Like [Http::send], but sends the request up to [MAX_ATTEMPTS] times while
@@ -316,7 +316,22 @@ impl Http {
     ) -> io::Result<Body> {
         self.check(url)?;
         let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
-        request_retrying(&agent, url, headers, body, std::thread::sleep)
+        request_retrying(&agent, url, headers, body, None, std::thread::sleep)
+    }
+
+    /// Like [Http::send_retrying], but nothing is sent to a host that is not
+    /// in `hosts`, not even after a redirect: that is an error. Each is a host
+    /// name, which means port 443, or `host:port`.
+    pub fn send_retrying_to(
+        &self,
+        hosts: &[&str],
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Body> {
+        self.check(url)?;
+        let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
+        request_retrying(&agent, url, headers, body, Some(hosts), std::thread::sleep)
     }
 
     /// GET `url` once and record a failure in `retry`, for a caller that waits
@@ -324,7 +339,7 @@ impl Http {
     pub fn attempt(&self, url: &str, retry: &mut Retry) -> io::Result<Body> {
         self.check(url)?;
         let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
-        attempt(&agent, url, &[], None, retry)
+        attempt(&agent, url, &[], None, None, retry)
     }
 
     fn check(&self, url: &str) -> io::Result<()> {
@@ -528,11 +543,12 @@ fn request_retrying(
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    hosts: Option<&[&str]>,
     mut wait: impl FnMut(Duration),
 ) -> io::Result<Body> {
     let mut retry = Retry::default();
     loop {
-        let result = attempt(agent, url, headers, body, &mut retry);
+        let result = attempt(agent, url, headers, body, hosts, &mut retry);
         match retry.wait() {
             Some(asked) if result.is_err() => wait(asked),
             _ => return result,
@@ -545,10 +561,11 @@ fn attempt(
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    hosts: Option<&[&str]>,
     retry: &mut Retry,
 ) -> io::Result<Body> {
     let mut retry_after = None;
-    let result = request(agent, url, headers, body, &mut retry_after);
+    let result = request(agent, url, headers, body, hosts, &mut retry_after);
     if let Err(err) = &result {
         retry.failed(err, retry_after);
     }
@@ -563,6 +580,87 @@ fn is_temporary(err: &io::Error) -> bool {
         .is_some_and(|status| matches!(status.0, 408 | 429 | 500 | 502 | 503 | 504))
 }
 
+/// Where `response` redirects to, if it does: an HTTPS URL.
+fn redirect_target(
+    url: &str,
+    response: &ureq::http::Response<ureq::Body>,
+) -> io::Result<Option<String>> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(location) = response.headers().get("location") else {
+        return Ok(None);
+    };
+    let location = location
+        .to_str()
+        .map_err(|_| download_error(url, ureq::Error::RedirectFailed))?;
+    let target = resolve_redirect_url(url, location)?;
+    if !is_https_url(&target) {
+        return Err(io::Error::other(format!(
+            "refusing non-HTTPS URL '{}'",
+            redact_url(&target)
+        )));
+    }
+    Ok(Some(target))
+}
+
+fn redirect_headers<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    headers
+        .iter()
+        .copied()
+        .filter(|(name, _)| !is_redirect_stripped_header(name))
+        .collect()
+}
+
+/// Whether a redirect repeats a POST as one.
+fn keeps_body(response: &ureq::http::Response<ureq::Body>) -> bool {
+    !matches!(response.status().as_u16(), 301..=303)
+}
+
+/// Follow redirects here, to look at each host before anything is sent there.
+fn send_within(
+    agent: &Agent,
+    hosts: &[&str],
+    url: &str,
+    headers: &[(&str, &str)],
+    mut body: Option<&[u8]>,
+) -> io::Result<ureq::http::Response<ureq::Body>> {
+    let mut at = url.to_owned();
+    let mut headers = headers.to_vec();
+    for _ in 0..=MAX_REDIRECTS {
+        check_host(hosts, url, &at)?;
+        let response = send_once(agent, &at, &headers, body, 0, false)?;
+        let Some(target) = redirect_target(&at, &response)? else {
+            return Ok(response);
+        };
+        headers = redirect_headers(&headers);
+        body = body.filter(|_| keeps_body(&response));
+        at = target;
+    }
+    Err(download_error(url, ureq::Error::TooManyRedirects))
+}
+
+/// `at` is `url` or what it redirects to. Parsed as ureq does it.
+fn check_host(hosts: &[&str], url: &str, at: &str) -> io::Result<()> {
+    let uri: ureq::http::Uri = at
+        .parse()
+        .map_err(|_| download_error(url, ureq::Error::BadUri(at.to_owned())))?;
+    let name = uri.host().unwrap_or_default();
+    let port = uri.port_u16().unwrap_or(443);
+    let full = format!("{name}:{port}");
+    let is_this = |host: &&str| {
+        host.eq_ignore_ascii_case(&full) || (port == 443 && host.eq_ignore_ascii_case(name))
+    };
+    if hosts.iter().any(is_this) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "refusing to send the request for '{}' to {full}: only {} may get it",
+        redact_url(url),
+        hosts.join(" and ")
+    )))
+}
+
 /// Send one request. An error status sets `retry_after` if the server gave one
 /// in seconds.
 fn request(
@@ -570,53 +668,30 @@ fn request(
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    hosts: Option<&[&str]>,
     retry_after: &mut Option<Duration>,
 ) -> io::Result<Body> {
     let has_private_token = headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("private-token"));
-    let response = if has_private_token {
+    let response = if let Some(hosts) = hosts {
+        send_within(agent, hosts, url, headers, body)?
+    } else if has_private_token {
         // ureq's RedirectAuthHeaders::Never only strips Authorization, not
         // custom credential headers such as GitLab's PRIVATE-TOKEN. Handle the
         // first hop ourselves so any redirect drops both before ureq follows
         // the remaining hops.
         let first = send_once(agent, url, headers, body, 0, false)?;
-        let status = first.status().as_u16();
-        let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            first.headers().get("location")
-        } else {
-            None
-        };
-        if let Some(location) = location {
-            let location = location
-                .to_str()
-                .map_err(|_| download_error(url, ureq::Error::RedirectFailed))?;
-            let target = resolve_redirect_url(url, location)?;
-            if !is_https_url(&target) {
-                return Err(io::Error::other(format!(
-                    "refusing non-HTTPS URL '{}'",
-                    redact_url(&target)
-                )));
-            }
-            let next_body = match status {
-                301..=303 => None,
-                _ => body,
-            };
-            let stripped: Vec<(&str, &str)> = headers
-                .iter()
-                .copied()
-                .filter(|(name, _)| !is_redirect_stripped_header(name))
-                .collect();
-            send_once(
+        match redirect_target(url, &first)? {
+            Some(target) => send_once(
                 agent,
                 &target,
-                &stripped,
-                next_body,
+                &redirect_headers(headers),
+                body.filter(|_| keeps_body(&first)),
                 MAX_REDIRECTS - 1,
                 true,
-            )?
-        } else {
-            first
+            )?,
+            None => first,
         }
     } else {
         send_once(agent, url, headers, body, MAX_REDIRECTS, true)?
@@ -877,7 +952,14 @@ mod tests {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> io::Result<Vec<u8>> {
-        let body = request(&server.agent(), &server.url(path), headers, body, &mut None)?;
+        let body = request(
+            &server.agent(),
+            &server.url(path),
+            headers,
+            body,
+            None,
+            &mut None,
+        )?;
         read_limited(body, 1 << 20)
     }
 
@@ -901,9 +983,16 @@ mod tests {
             }
         });
         let mut waits = Vec::new();
-        let result = request_retrying(&server.agent(), &server.url("/x"), &[], body, |wait| {
-            waits.push(wait.as_secs());
-        })
+        let result = request_retrying(
+            &server.agent(),
+            &server.url("/x"),
+            &[],
+            body,
+            None,
+            |wait| {
+                waits.push(wait.as_secs());
+            },
+        )
         .and_then(|body| read_limited(body, 1 << 20));
         let seen = seen.lock().unwrap();
         assert!(seen.iter().all(|sent| sent == body.unwrap_or_default()));
@@ -1056,6 +1145,49 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_reaches_only_the_given_hosts() {
+        let reached = Arc::new(Mutex::new(0));
+        let count = reached.clone();
+        let other = Server::start(move |_, _| {
+            *count.lock().unwrap() += 1;
+            ok("other")
+        });
+        let port = other.port;
+        let server = Server::start(move |req, own| match req.path.as_str() {
+            "/there" => redirect(format!("https://127.0.0.1:{port}/m@v1.zip")),
+            "/twice" => redirect("/there".into()),
+            "/odd" => redirect(format!("https://127.0.0.1:{own}@127.0.0.1:{port}/m")),
+            "/plain" => redirect(format!("http://127.0.0.1:{own}/m")),
+            _ => redirect_chain(req, own),
+        });
+        let (own, there) = (
+            format!("127.0.0.1:{}", server.port),
+            format!("127.0.0.1:{port}"),
+        );
+        let get = |hosts: &[&str], path: &str| {
+            let (agent, url) = (server.agent(), server.url(path));
+            request(&agent, &url, &[], None, Some(hosts), &mut None)
+                .map(|body| read_limited(body, 100).unwrap())
+                .map_err(|err| err.to_string())
+        };
+        for path in ["/there", "/twice", "/odd"] {
+            let err = get(&[&own], path).unwrap_err();
+            assert!(
+                err.contains(&format!("to {there}: only {own} may get it")),
+                "{err}"
+            );
+        }
+        assert_eq!(*reached.lock().unwrap(), 0);
+        // The default port is not any port.
+        let err = get(&["127.0.0.1"], "/r/0?0").unwrap_err();
+        assert!(err.contains("only 127.0.0.1 may get it"), "{err}");
+        assert!(get(&[&own], "/plain").unwrap_err().contains("non-HTTPS"));
+        assert_eq!(get(&[&own], "/r/0?5").unwrap(), b"5");
+        let err = get(&[&own], "/r/0?6").unwrap_err();
+        assert!(err.contains("too many redirects"), "{err}");
+    }
+
+    #[test]
     fn a_body_names_the_url_that_answered() {
         let server = Server::start(|req, _| match req.path.as_str() {
             "/old?q=1" => redirect("/new?q=1".into()),
@@ -1064,8 +1196,15 @@ mod tests {
         let token = [("PRIVATE-TOKEN", "glpat-top-secret")];
         for headers in [&[][..], &token] {
             for (path, answered) in [("/old?q=1", "/new?q=1"), ("/new?q=1", "/new?q=1")] {
-                let body =
-                    request(&server.agent(), &server.url(path), headers, None, &mut None).unwrap();
+                let body = request(
+                    &server.agent(),
+                    &server.url(path),
+                    headers,
+                    None,
+                    None,
+                    &mut None,
+                )
+                .unwrap();
                 assert_eq!(body.url(), server.url(answered));
             }
         }
@@ -1139,7 +1278,7 @@ mod tests {
             no_proxy: Vec::new(),
         };
         let agent = new_agent(5, server.roots(), Some(&proxy)).unwrap();
-        let body = request(&agent, &server.url("/"), &[], None, &mut None).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None, None, &mut None).unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"through");
         assert_eq!(
             *seen.lock().unwrap(),
@@ -1152,7 +1291,7 @@ mod tests {
             no_proxy: Vec::new(),
         };
         let agent = new_agent(5, server.roots(), Some(&authenticated)).unwrap();
-        let body = request(&agent, &server.url("/"), &[], None, &mut None).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None, None, &mut None).unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"through");
         assert_eq!(
             seen.lock().unwrap()[1..],
@@ -1168,7 +1307,7 @@ mod tests {
             ..proxy
         };
         let agent = new_agent(5, server.roots(), Some(&direct)).unwrap();
-        let body = request(&agent, &server.url("/"), &[], None, &mut None).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None, None, &mut None).unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"through");
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -1330,7 +1469,7 @@ mod tests {
         let server = Server::start(|_, _| ok("secret"));
         let other = Server::start(|_, _| ok(""));
         let agent = new_agent(5, other.roots(), None).unwrap();
-        let err = request(&agent, &server.url("/"), &[], None, &mut None).unwrap_err();
+        let err = request(&agent, &server.url("/"), &[], None, None, &mut None).unwrap_err();
         assert!(err.to_string().starts_with("unable to download"), "{err}");
         assert!(err.get_ref().unwrap().downcast_ref::<Status>().is_none());
     }
@@ -1359,6 +1498,7 @@ mod tests {
             &agent,
             &source.url("/start"),
             &[("Authorization", "Bearer top-secret")],
+            None,
             None,
             &mut None,
         )
@@ -1403,6 +1543,7 @@ mod tests {
                 ("Authorization", "Bearer top-secret"),
                 ("X-Keep", "yes"),
             ],
+            None,
             None,
             &mut None,
         )
@@ -1524,7 +1665,7 @@ mod tests {
         for headers in [&[][..], &[("PRIVATE-TOKEN", "SECRET")]] {
             for n in 0..TARGETS.len() {
                 let url = server.url(&format!("/{n}?token=SECRET"));
-                let err = match request(&agent, &url, headers, None, &mut None) {
+                let err = match request(&agent, &url, headers, None, None, &mut None) {
                     Err(err) => err,
                     // ureq can take a target that is no URL for a path here.
                     Ok(body) => {
@@ -1548,12 +1689,12 @@ mod tests {
             "https://user:SECRET%40127.0.0.1/x",
             "https://127.0.0.1:1/ x?SECRET",
         ] {
-            let err = request(&agent, url, &[], None, &mut None).unwrap_err();
+            let err = request(&agent, url, &[], None, None, &mut None).unwrap_err();
             assert!(!format!("{err} {err:?}").contains("SECRET"), "{err}");
         }
         let url = server.url("/x?token=SECRET");
         let (body, events) = Recorder::record(|| {
-            let body = request(&agent, &url, &[], None, &mut None).unwrap();
+            let body = request(&agent, &url, &[], None, None, &mut None).unwrap();
             // The caller still gets the whole URL.
             assert_eq!(body.url(), url);
             format!("{body:?}")

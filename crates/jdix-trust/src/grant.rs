@@ -40,6 +40,10 @@ pub enum Grant {
     /// last segment, and at least one literal segment must precede it.
     /// Segments are non-empty and hold no whitespace or control characters.
     /// Comparison is case-sensitive, like Go module paths.
+    ///
+    /// A module path with `@` and a version, `github.com/acme/x@v1.2.0`,
+    /// matches only that version. No module path has an `@`, so a release that
+    /// does not know this form finds no match.
     GoProxyModule { pattern: String },
     /// This project's flake layer setting the variable on data-only paths.
     /// Names are `[A-Za-z_][A-Za-z0-9_]*` and compare ASCII
@@ -462,7 +466,13 @@ pub fn grants_digest<'a>(grants: impl IntoIterator<Item = &'a Grant>) -> String 
 
 /// Whether a module path matches a pattern (see [Grant::GoProxyModule]).
 /// A wildcard matches only further segments that are all non-empty.
+/// `module` can have a version, `path@version`, which a pattern without one
+/// ignores.
 pub(super) fn module_matches(pattern: &str, module: &str) -> bool {
+    if pattern.contains('@') {
+        return pattern == module;
+    }
+    let module = module.split_once('@').map_or(module, |(path, _)| path);
     match pattern.strip_suffix("/*") {
         Some(prefix) => module
             .strip_prefix(prefix)

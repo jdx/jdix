@@ -42,6 +42,15 @@ fn verbatim(target: &Path) -> io::Result<PathBuf> {
     Ok(target.to_owned())
 }
 
+/// Any other link below an object's root: one that stays inside the object, or
+/// one to exactly `/dev/null`, which is kept as signed and never followed.
+fn check_link(target: &[u8], depth: usize) -> io::Result<()> {
+    if depth > 0 && jdix_core::is_null_device_link(target) {
+        return Ok(());
+    }
+    nar::check_link(target, depth)
+}
+
 fn check_dependency_syntax(path: &str, allow_whole: bool) -> io::Result<(&str, Option<&str>)> {
     let (name, suffix) = match path.split_once('/') {
         Some((name, suffix)) => (name, Some(suffix)),
@@ -226,7 +235,7 @@ impl Links<'_> {
             local.push(target);
             return Ok(local.into());
         }
-        nar::check_link(raw, depth)?;
+        check_link(raw, depth)?;
         Ok(target.to_owned())
     }
 
@@ -269,7 +278,7 @@ impl Links<'_> {
             self.check_sibling(&signed[offset..])?;
             return Ok(Path::new(OsStr::from_bytes(signed)).to_owned());
         }
-        nar::check_link(raw, depth)?;
+        check_link(raw, depth)?;
         Ok(target.to_owned())
     }
 }

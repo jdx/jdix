@@ -1,7 +1,7 @@
 //! Realize a plan once, then either relocate or capture a generated source.
 use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, STORE};
 use crate::derivation::{FixedSource, store::nix32};
-use crate::{BuildCache, BuildError, Fetcher, LocalObject, Request, StoreOutput};
+use crate::{BuildCache, BuildError, Fetcher, GoProxyRequest, LocalObject, Request, StoreOutput};
 use jdix_store::source::{ClosureFiles, ClosureObject, SourceSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
@@ -55,6 +55,29 @@ where
         Self: 'a,
     {
         Fetcher::with_requests(self.0)
+    }
+}
+
+/// An upstream with the host's answer about Go modules.
+pub(super) struct Asking<U, A>(U, A);
+
+pub(super) fn asking<U, A>(upstream: U, ask: A) -> Asking<U, A>
+where
+    A: FnMut(&[GoProxyRequest]) -> Result<bool, BuildError>,
+{
+    Asking(upstream, ask)
+}
+
+impl<U, A> IntoFetcher for Asking<U, A>
+where
+    U: IntoFetcher,
+    A: FnMut(&[GoProxyRequest]) -> Result<bool, BuildError>,
+{
+    fn into_fetcher<'a>(self) -> Fetcher<'a>
+    where
+        Self: 'a,
+    {
+        self.0.into_fetcher().asking_for_go_modules(self.1)
     }
 }
 

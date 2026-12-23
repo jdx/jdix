@@ -5,18 +5,19 @@ use jdix_nix_build::{BuildGraph, Fetcher, PublicGoProxy, StoreInputs};
 use std::io::Write;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-const GO_SRC: &str = "/nix/store/55555555555555555555555555555555-source";
+pub(super) const GO_SRC: &str = "/nix/store/55555555555555555555555555555555-source";
 const UNCACHED: &str = "/nix/store/99999999999999999999999999999999-source";
 const GO_BUILDER: &str = "/nix/store/22222222222222222222222222222222-default-builder.sh";
 const GO: &str = "/nix/store/33333333333333333333333333333333-go-1.25.4";
 const NAME: &str = "app-1.0-go-modules";
-const ZIP_URL: &str = "https://proxy.golang.org/example.org/lib/@v/v1.2.3.zip";
-const MOD_URL: &str = "https://proxy.golang.org/example.org/lib/@v/v1.2.3.mod";
+pub(super) const ZIP_URL: &str = "https://proxy.golang.org/example.org/lib/@v/v1.2.3.zip";
+pub(super) const MOD_URL: &str = "https://proxy.golang.org/example.org/lib/@v/v1.2.3.mod";
 const LIB_MOD: &str = "module example.org/lib\n\ngo 1.20\n";
-const LIB: &str = "package lib\n";
-const APP_MOD: &str = "module example.org/app\n\ngo 1.24\n\nrequire example.org/lib v1.2.3\n";
+pub(super) const LIB: &str = "package lib\n";
+pub(super) const APP_MOD: &str =
+    "module example.org/app\n\ngo 1.24\n\nrequire example.org/lib v1.2.3\n";
 const APP: &str = "package main\n\nimport _ \"example.org/lib\"\n\nfunc main() {}\n";
-const LIST: &str = "# example.org/lib v1.2.3\n## explicit; go 1.20\nexample.org/lib\n";
+pub(super) const LIST: &str = "# example.org/lib v1.2.3\n## explicit; go 1.20\nexample.org/lib\n";
 const BUILD: &str = r#"runHook preBuild
 
 if [ -d vendor ]; then
@@ -112,7 +113,7 @@ fn h1(files: &[(&str, &str)]) -> String {
     format!("h1:{}", BASE64_STANDARD.encode(digest))
 }
 
-fn source(lib: &str) -> Node {
+pub(super) fn source(lib: &str) -> Node {
     let zip = h1(&[
         ("example.org/lib@v1.2.3/go.mod", LIB_MOD),
         ("example.org/lib@v1.2.3/lib.go", lib),
@@ -143,7 +144,7 @@ fn output() -> (String, FixedHash) {
 }
 
 /// The `goModules` of `buildGoModule` for `src`.
-fn modules(src: &str) -> Value {
+pub(super) fn modules(src: &str) -> Value {
     let (out, hash) = output();
     let mut drv = derivation(
         NAME,
@@ -196,7 +197,7 @@ fn proxy_modules(hash: &FixedHash) -> (String, Value) {
 }
 
 /// The package with two sources of the same output path, in `.drv` order.
-fn siblings(first: Value, second: Value) -> FlakeClosure {
+pub(super) fn siblings(first: Value, second: Value) -> FlakeClosure {
     let mut closure = with_second_source();
     let (out, _) = output();
     for (drv, json) in [(SRC_DRV, first), (SRC2_DRV, second)] {
@@ -210,7 +211,7 @@ fn siblings(first: Value, second: Value) -> FlakeClosure {
     closure
 }
 
-fn cache(lib: &str) -> FakeCache {
+pub(super) fn cache(lib: &str) -> FakeCache {
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV]);
     cache.add(GO_SRC, source(lib), &[]);
@@ -233,7 +234,7 @@ fn plan(
     )
 }
 
-fn get(url: &str, lib: &str) -> std::io::Result<Cursor<Vec<u8>>> {
+pub(super) fn get(url: &str, lib: &str) -> std::io::Result<Cursor<Vec<u8>>> {
     if url == MOD_URL {
         return Ok(Cursor::new(LIB_MOD.into()));
     }
@@ -286,8 +287,10 @@ fn any_other_sibling_is_chosen_before_vendoring() {
     for (first, second, chosen) in [(go.clone(), npm.clone(), SRC2_DRV), (npm, go, SRC_DRV)] {
         let closure = siblings(first, second);
         let dirs = Dirs::new();
-        let plan = plan(&dirs, &closure, &cache(LIB), &PublicGoProxy::default()).unwrap();
-        assert_eq!(plan.fetches(), [chosen]);
+        for policy in [PublicGoProxy::default(), PublicGoProxy::undecided()] {
+            let plan = plan(&dirs, &closure, &cache(LIB), &policy).unwrap();
+            assert_eq!(plan.fetches(), [chosen]);
+        }
     }
 }
 
