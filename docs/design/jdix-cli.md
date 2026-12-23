@@ -157,8 +157,8 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`, and without an approved hook leaves out code-bearing and steering variables that have no `env:<VAR>` grant. | `shell -c`, `develop -c` |
 | `jdix run [ref] [-- args...]` | Runs a flake app, or a package's `mainProgram`. | `run` |
 | `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`, and leaves out code-bearing and steering variables as `jdix x` does, in every format. | `print-dev-env` |
-| `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). With `--all`, every package of the flakes (see [`check` and `build --all`](#check-and-build-all)). | `build --print-out-paths --no-link` |
-| `jdix check [name...]` | Builds the flake's checks, or the named ones, and reports every failure. `--flake <ref>`, `--fail-fast`, `--json`, `--dry-run`, `--no-build` (see [`check` and `build --all`](#check-and-build-all)). | none yet (`flake check`) |
+| `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). With `--all`, every package of the flakes (see [Checks and all packages](#checks-and-all-packages)). | `build --print-out-paths --no-link` |
+| `jdix check [name...]` | Builds the flake's checks, or the named ones, and reports every failure. `--flake <ref>`, `--fail-fast`, `--json`, `--dry-run`, `--no-build` (see [Checks and all packages](#checks-and-all-packages)). | none yet (`flake check`) |
 | `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
 | `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |
 | `jdix ls [ref]` | The flake's outputs as a tree. `--json`, `--all-systems`. | `flake show` |
@@ -181,7 +181,7 @@ Selection, substitution, building and environment capture are the shim commands'
 [Nix shim commands](#nix-shim-commands)). Where the native verb differs, it differs only
 in what it prints and in the `result` link. `mise nix <verb>` takes the same verbs.
 
-### `check` and `build --all`
+### Checks and all packages
 
 jdx approved this interface on 2026-12-23.
 
@@ -218,7 +218,8 @@ jdix build --all [flake-ref...]   # with build's other flags, except -o
 - A check that nixpkgs marks as broken or unsupported fails. Skipping it would report
   success for something that never ran. So does one that is not a derivation.
 - A check whose name is empty or contains `"` or `^` fails too: like `jdix build`, jdix has
-  no attribute path that selects it. The same goes for a package of `build --all`.
+  no attribute path that selects it. The same goes for a package of `build --all`,
+  unless it is skipped.
 - A flake with no checks for this system warns and exits 0.
 
 **`jdix build --all`** builds every package in `packages.<system>`, in name order. It

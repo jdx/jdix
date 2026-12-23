@@ -79,8 +79,12 @@ let
   get = package:
     let result = builtins.tryEval (reason (package.meta or { }));
     in if result.success then result.value else null;
-in map (name: [ name (get entries.${name}) ]) (builtins.attrNames entries)
+  names = builtins.attrNames entries;
+  name = i: builtins.elemAt names (i + @START@);
+in builtins.genList (i: [ (name i) (get entries.${name i}) ]) (@COUNT@)
 "#;
+
+const ALL: &str = "builtins.length names";
 
 impl Session {
     /// The entries of `category` for [Session::system], in name order. None
@@ -93,11 +97,13 @@ impl Session {
         let (flake, inputs) = self.open_available(flake)?;
         let listed = match category {
             Category::Checks => self.list(&flake, &inputs, category, NAMES),
-            // `tryEval` catches only `throw` and `assert`. Do not let any
-            // other error in one package's `meta` hide the rest.
             Category::Packages => self
-                .list(&flake, &inputs, category, AVAILABILITY)
-                .or_else(|_| self.list(&flake, &inputs, category, NAMES)),
+                .list(&flake, &inputs, category, &availability(0, ALL))
+                .or_else(|_| {
+                    let mut entries = self.list(&flake, &inputs, category, NAMES)?;
+                    self.classify(&flake, &inputs, category, 0, &mut entries);
+                    Ok(entries)
+                }),
         };
         let entries = listed.map_err(|err| self.flake_error(&flake, err))?;
         self.warn_skipped(&flake, &inputs);
@@ -110,6 +116,32 @@ impl Session {
                 unavailable,
             })
             .collect())
+    }
+
+    /// Find out which of `entries` are unavailable after that failed for all of
+    /// them at once. `tryEval` catches only `throw` and `assert`, so any other
+    /// error in one package's `meta` fails the evaluation. Halve the packages to
+    /// keep such an error to its own package. `start` is the index of the first.
+    fn classify(
+        &self,
+        flake: &Flake,
+        inputs: &FetchedSources,
+        category: Category,
+        start: usize,
+        entries: &mut [(String, Option<Unavailable>)],
+    ) {
+        if entries.len() < 2 {
+            return;
+        }
+        let (left, right) = entries.split_at_mut(entries.len() / 2);
+        let middle = start + left.len();
+        for (start, half) in [(start, left), (middle, right)] {
+            let lister = availability(start, &half.len().to_string());
+            match self.list(flake, inputs, category, &lister) {
+                Ok(listed) => half.clone_from_slice(&listed),
+                Err(_) => self.classify(flake, inputs, category, start, half),
+            }
+        }
     }
 
     fn list(
@@ -133,6 +165,13 @@ impl Session {
                 .evaluate_attribute(inputs, &system, request, Some(&fetches))?;
         Ok(entries(evaluated.value))
     }
+}
+
+/// The lister for `count` packages from the index `start`.
+fn availability(start: usize, count: &str) -> String {
+    AVAILABILITY
+        .replace("@START@", &start.to_string())
+        .replace("@COUNT@", count)
 }
 
 /// The fragment for `name` below `prefix`. Quotes cannot be escaped in one, so

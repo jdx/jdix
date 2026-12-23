@@ -341,6 +341,11 @@ fn build_all_stops_at_a_failure_unless_told_to_keep_going() {
 
     let out = run(&fx, &["build", "--all", "-k"]);
     assert_eq!(out.status.code(), Some(1));
+    // The error in b2's `meta` does not hide that others are to be skipped.
+    for name in ["broken", "unsupported"] {
+        assert!(stderr(&out).contains(&format!("skipping package '{name}'")));
+        assert!(!stderr(&out).contains(&format!("error: package '{name}'")));
+    }
     // allowed, b2, hello and zfail.
     assert_eq!(stdout(&out).lines().count(), 4, "{}", stderr(&out));
     assert!(stderr(&out).contains("error: package 'b1': "));
