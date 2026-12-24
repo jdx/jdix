@@ -1,8 +1,9 @@
-//! A script before a ZIP archive is outside the archive's checksums, so it is
-//! rewritten if nothing in the archive names a store path.
+//! A script before a ZIP archive and an ELF image around one are outside the
+//! archive's checksums, so they are rewritten if nothing in the archive names a
+//! store path.
 
 use super::store::{TOOL, sources, store_dir};
-use super::{input, jq, private, relocate};
+use super::{input, jq, private, relocate, support};
 use crate::{Report, binary, paths::Paths, relocate_store, restore_store};
 use flate2::{Compression, Crc, write::DeflateEncoder};
 use std::fs;
@@ -342,5 +343,355 @@ fn a_zip_whose_script_names_no_store_path_is_unchanged() {
         let mut data = file.clone();
         assert!(!binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap());
         assert_eq!(data, file);
+    }
+}
+
+/// An ELF image with a ZIP in its data, and `after` behind it.
+fn elf_around(zip: &mut Zip, after: usize) -> Vec<u8> {
+    let path = &jq()[0].store_path;
+    zip.script = support::elf(&format!("{path}/lib/ld.so"), &format!("{path}/lib"));
+    let mut file = zip.build();
+    file.extend(vec![0; after]);
+    file
+}
+
+/// As in MuPDF's library, whose hyphenation patterns end 15 KB before the file.
+#[test]
+fn an_elf_image_around_a_zip_is_rewritten() {
+    for (own_offsets, after) in [(true, 0), (true, 1), (true, 15_510), (false, 0), (false, 9)] {
+        let mut zip = Zip {
+            own_offsets,
+            ..Zip::new(String::new())
+        };
+        let file = elf_around(&mut zip, after);
+        assert!(binary::archive_in(&file).unwrap() == Some("ZIP"));
+        for paths in both() {
+            let mut expected = zip.script.clone();
+            assert!(!binary::rewrite(&mut expected, &paths, &mut Report::default()).unwrap());
+            assert_ne!(expected, zip.script);
+            expected.extend(&file[zip.script.len()..]);
+            let mut data = file.clone();
+            let mut report = Report::default();
+            assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
+            assert!(data == expected, "{own_offsets} {after}");
+            assert_eq!(report.elf_files_changed, 1);
+        }
+    }
+}
+
+#[test]
+fn an_elf_image_around_a_zip_with_a_reference_or_damage_is_refused() {
+    let path = &jq()[0].store_path;
+    let zip = || Zip::new(String::new());
+    for deflated in [false, true] {
+        let mut zip = zip();
+        zip.members
+            .push(member("data", path.repeat(2).into_bytes(), deflated));
+        refused("member", &elf_around(&mut zip, 9));
+    }
+    let mut name = zip();
+    name.members.push(member(path, "", false));
+    refused("name", &elf_around(&mut name, 9));
+    let mut comment = zip();
+    comment.comment = path.clone().into_bytes();
+    refused("comment", &elf_around(&mut comment, 9));
+
+    let mut zip = zip();
+    let file = elf_around(&mut zip, 9);
+    let start = zip.script.len();
+    let central = memchr::memmem::find(&file, b"PK\x01\x02").unwrap();
+    // The CRC-32 in either header, a stored member's text and a gap.
+    let text = memchr::memmem::find(&file, b"stored text").unwrap();
+    for at in [start + 14, central + 16, text] {
+        let mut damaged = file.clone();
+        damaged[at] ^= 1;
+        refused(&format!("byte {at}"), &damaged);
+    }
+    refused("gap", &[&file[..central], b"x", &file[central..]].concat());
+    refused("cut comment", &file[..file.len() - 10]);
+}
+
+/// The ELF image, `between`, and a clean archive at the end.
+fn elf_with(between: &[u8]) -> Vec<u8> {
+    let clean = Zip::new(String::new()).build();
+    elf_with_only(&[between, &clean].concat())
+}
+
+/// The ELF image and `archive`.
+fn elf_with_only(archive: &[u8]) -> Vec<u8> {
+    let path = &jq()[0].store_path;
+    let image = support::elf(&format!("{path}/lib/ld.so"), &format!("{path}/lib"));
+    [&*image, archive].concat()
+}
+
+/// A ZIP whose only member names a store path.
+fn dirty(deflated: bool) -> Vec<u8> {
+    let path = &jq()[0].store_path;
+    let mut zip = Zip::new(String::new());
+    zip.members = vec![member("data", path.repeat(2).into_bytes(), deflated)];
+    zip.build()
+}
+
+#[test]
+fn an_elf_image_with_another_zip_is_refused() {
+    for deflated in [false, true] {
+        let other = dirty(deflated);
+        refused("before", &elf_with(&other));
+        refused("far before", &elf_with(&[&*other, &[0; 70 << 10]].concat()));
+        let clean = Zip::new(String::new()).build();
+        for [members, comment] in [[&other, &clean], [&clean, &other]] {
+            // The comment is the last thing, after its length.
+            let end = members.len() - "a comment".len();
+            let len = (comment.len() as u16).to_le_bytes();
+            let outer = [&members[..end - 2], &len, comment].concat();
+            refused("comment", &elf_with_only(&outer));
+        }
+        // A part of one: only its members, or only its central directory.
+        let central = memchr::memmem::find(&other, b"PK\x01\x02").unwrap();
+        refused("members", &elf_with(&other[..central]));
+        refused("directory", &elf_with(&other[central..]));
+        let after = [&*elf_with(b""), &other[..central]].concat();
+        refused("after", &after);
+    }
+    // Clean as well: only one of them is checked.
+    refused("clean", &elf_with(&Zip::new(String::new()).build()));
+}
+
+/// ZIP readers accept some headers that don't look like any here. The end
+/// record gives such an archive away.
+#[test]
+fn an_elf_image_with_another_zip_of_unusual_headers_is_refused() {
+    let path = &jq()[0].store_path;
+    for deflated in [false, true] {
+        for (what, name, version) in [
+            ("empty name", "", 20),
+            ("NUL", "a\0b", 20),
+            ("version", "a", 64),
+        ] {
+            let mut zip = Zip::new(String::new());
+            zip.members = vec![member(name, path.repeat(20).into_bytes(), deflated)];
+            let mut other = zip.build();
+            other[4] = version;
+            let central = memchr::memmem::rfind(&other, b"PK\x01\x02").unwrap();
+            other[central + 6] = version;
+            refused(what, &elf_with(&other));
+            refused(what, &elf_with(&[&*other, &[0; 70 << 10]].concat()));
+            // With the ordinary one as its comment.
+            let clean = Zip::new(String::new()).build();
+            let cut = other.len() - "a comment".len();
+            let len = (clean.len() as u16).to_le_bytes();
+            let outer = [&other[..cut - 2], &len, &clean].concat();
+            refused(what, &elf_with_only(&outer));
+            // With a signature record between the directory and the end.
+            let end = memchr::memmem::rfind(&other, b"PK\x05\x06").unwrap();
+            let signed = [&other[..end], b"PK\x05\x05\x03\0abc", &other[end..]].concat();
+            refused(what, &elf_with(&signed));
+            // In a member, also with its directory in an earlier piece.
+            for before in [0, (64 << 10) - 40] {
+                let mut outer = Zip::new(String::new());
+                let jar = [&vec![7; before], &*other].concat();
+                outer.members.push(member("jar", jar, true));
+                refused(what, &elf_around(&mut outer, 9));
+            }
+        }
+    }
+}
+
+/// A zlib stream with the header byte `method`, for data that was deflated
+/// after the preset `dictionary`.
+fn zlib(method: u8, level: u32, dictionary: &[u8], contents: &[u8]) -> Vec<u8> {
+    let adler = |bytes: &[u8]| {
+        let (mut a, mut b) = (1, 0);
+        for byte in bytes {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16 | a).to_be_bytes()
+    };
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(level));
+    encoder.write_all(dictionary).unwrap();
+    let mut start = 0;
+    if !dictionary.is_empty() {
+        // Ends at a whole byte.
+        encoder.flush().unwrap();
+        start = encoder.get_ref().len();
+    }
+    encoder.write_all(contents).unwrap();
+    let deflated = encoder.finish().unwrap().split_off(start);
+    let flags = (level.min(3) as u8) << 6 | u8::from(!dictionary.is_empty()) << 5;
+    let check = 31 - u16::from_be_bytes([method, flags]) % 31;
+    let mut stream = vec![method, flags + check as u8];
+    if !dictionary.is_empty() {
+        stream.extend(adler(dictionary));
+    }
+    stream.extend(deflated);
+    stream.extend(adler(contents));
+    stream
+}
+
+#[test]
+fn a_member_in_any_form_of_zlib_is_refused() {
+    let path = &jq()[0].store_path;
+    let long: String = (0..9000).map(|n| format!("{n} {path}\n")).collect();
+    for contents in [path.repeat(3), long] {
+        for window in 0..8 {
+            for level in [1, 2, 6, 9] {
+                // The path itself may come from the dictionary.
+                for dictionary in ["", "some words before", path] {
+                    let method = window << 4 | 8;
+                    let data = zlib(method, level, dictionary.as_bytes(), contents.as_bytes());
+                    // Without its end, unless hardly anything is left then.
+                    let cut = (data.len() > 40).then(|| data[..data.len() - 6].to_vec());
+                    for data in std::iter::once(data).chain(cut) {
+                        for deflated in [false, true] {
+                            let mut zip = Zip::new(String::new());
+                            zip.members.push(member("data", data.clone(), deflated));
+                            let what = format!("{method:x} {level} {dictionary:?} {deflated}");
+                            refused(&what, &elf_around(&mut zip, 9));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn text_that_starts_like_zlib_is_accepted() {
+    let words = " of the words in this text, which is no deflated data at all.\n";
+    for start in [
+        "(4", "(S", "(r", "80", "8O", "8n", "H,", "HK", "Hj", "X\t", "X(", "XG", "Xf", "h$", "hC",
+        "hb", "x ", "x?", "x}",
+    ] {
+        let [method, flags] = *start.as_bytes() else {
+            unreachable!()
+        };
+        assert!(method & 0x8f == 8 && u16::from_be_bytes([method, flags]) % 31 == 0);
+        for contents in [
+            start.to_owned(),
+            format!("{start}\n"),
+            format!("{start} = 1\n"),
+            format!("{start}{words}"),
+            format!("{start}{}", words.repeat(3000)),
+        ] {
+            for deflated in [false, true] {
+                let mut zip = Zip::new(String::new());
+                zip.members.push(member("text", contents.clone(), deflated));
+                let file = elf_around(&mut zip, 9);
+                for paths in both() {
+                    let result = binary::rewrite(&mut file.clone(), &paths, &mut Report::default());
+                    assert!(result.is_ok(), "{:?}", &contents[..contents.len().min(20)]);
+                }
+            }
+        }
+    }
+}
+
+/// A program that reads ZIP files has the signatures in its code and data.
+#[test]
+fn the_signatures_of_a_zip_alone_are_no_archive() {
+    for other in [
+        &b"PK\x03\x04PK\x01\x02PK\x05\x06PK\x06\x06\0"[..],
+        // cmp eax, 0x04034b50; je; and the same with a near jump.
+        b"\x3dPK\x03\x04\x74\x10\x48\x89\xc7\xe8\x01\0\0\0\x0f\x84\x10\0\0\0\x48\x89\xc7\xc3aaaaaaaa",
+        b"\x3dPK\x01\x02\x0f\x84\x10\0\0\0\x48\x89\xc7\xe8\x01\0\0\0\x48\x89\xc7\xc3\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        // An archive without members, as Python's zipfile writes it.
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    ] {
+        let mut data = elf_with(other);
+        for paths in both() {
+            binary::rewrite(&mut data.clone(), &paths, &mut Report::default()).unwrap();
+        }
+        // Also in a member.
+        let mut zip = Zip::new(String::new());
+        zip.members.push(member("code", [b"\0", other].concat(), true));
+        data = elf_around(&mut zip, 9);
+        for paths in both() {
+            binary::rewrite(&mut data.clone(), &paths, &mut Report::default()).unwrap();
+        }
+    }
+}
+
+/// What jdix does not look into could hide a store path.
+#[test]
+fn an_elf_image_around_a_zip_with_packed_members_is_refused() {
+    let path = &jq()[0].store_path;
+    let gzip = {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(path.repeat(9).as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    };
+    let zlib = {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(path.repeat(9).as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    };
+    let mut tar = vec![b'a'; 1024];
+    tar[257..263].copy_from_slice(b"ustar\0");
+    let little: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let big: Vec<u8> = path.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let wide = |text: &[u8]| [text, &[0; 2]].concat();
+    // Up to the first character of the name, in bytes.
+    let shortest = 2 * (path.find('-').unwrap() + 2);
+    let jar = Zip::new(String::new()).build();
+    let mut cases = vec![
+        ("ZIP", jar.clone()),
+        ("ZIP after a script", [b"#!/bin/sh\n", &*jar].concat()),
+        ("gzip", gzip),
+        ("zlib", zlib),
+        ("tar", tar),
+        ("xz", b"\xfd7zXZ\0\0\x04".to_vec()),
+        ("zstd", b"\x28\xb5\x2f\xfd\x04\0".to_vec()),
+        ("bzip2", b"BZh91AY&SY".to_vec()),
+        ("UTF-16LE", wide(&little)),
+        ("UTF-16BE", wide(&big)),
+        ("UTF-16LE before bytes", [&*little, &[0xff; 2]].concat()),
+        ("UTF-16BE before bytes", [&*big, &[0xff; 2]].concat()),
+        (
+            "shortest UTF-16LE",
+            [&little[..shortest], &[0xff; 2]].concat(),
+        ),
+        ("shortest UTF-16BE", [&big[..shortest], &[0xff; 2]].concat()),
+    ];
+    for magic in [
+        &b"\x1f\x9d"[..],
+        b"\x04\x22\x4d\x18",
+        b"\x02\x21\x4c\x18",
+        b"7z\xbc\xaf\x27\x1c",
+        b"LZIP\x01",
+        b"\x89LZO\0\r\n\x1a\n",
+        b"Rar!\x1a\x07\0",
+        b"!<arch>\n",
+        b"!<thin>\n",
+        b"070701",
+        b"070702",
+        b"070707",
+        b"\xc7\x71",
+        b"hsqs",
+        // Frames to skip.
+        b"\x50\x2a\x4d\x18\0\0\0\0",
+        b"\x5f\x2a\x4d\x18\0\0\0\0",
+    ] {
+        cases.push(("magic", [magic, b"rest"].concat()));
+    }
+    // Contents are inflated in pieces of 64 KiB. Wherever one ends, the parts
+    // of what lies across it are put together.
+    for before in ((64 << 10) - 100..(64 << 10) + 4).step_by(3) {
+        cases.push(("ZIP across pieces", [&vec![7; before], &*jar].concat()));
+        let text = [&vec![7; before], &*wide(&big)].concat();
+        cases.push(("UTF-16 across pieces", text));
+    }
+    for (what, contents) in cases {
+        for deflated in [false, true] {
+            let mut zip = Zip::new(String::new());
+            zip.members.push(member("data", contents.clone(), deflated));
+            refused(what, &elf_around(&mut zip, 9));
+        }
+    }
+    // The rule for scripts reads one level.
+    let mut zip = Zip::new(script(path));
+    zip.members.push(member("app.jar", jar, true));
+    for paths in both() {
+        binary::rewrite(&mut zip.build(), &paths, &mut Report::default()).unwrap();
     }
 }

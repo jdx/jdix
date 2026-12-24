@@ -24,6 +24,7 @@ use memchr::memmem;
 use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
 use object::{LittleEndian, elf, macho, pod};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
@@ -42,9 +43,10 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
 /// file that is also one is refused if anything changed, whatever its
 /// leading bytes made of it. The kind comes from the original bytes, which
-/// a rewrite could make look like an archive. Only a script before a ZIP is
-/// outside its checksums ([zipapp::script]). The checksum of a V8 startup
-/// snapshot in a program is recorded again.
+/// a rewrite could make look like an archive. Only a script before a ZIP
+/// ([zipapp::script]) and an ELF image around one ([zipapp::in_elf]) are
+/// outside its checksums. The checksum of a V8 startup snapshot in a program
+/// is recorded again.
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
@@ -63,6 +65,12 @@ pub(crate) fn rewrite_file(
             ..Rewritten::changed(changed)
         });
     }
+    // The archive must stay as it is, byte for byte.
+    let embedded = if archive == Some("ZIP") && paths::next_reference(bytes, 0).is_some() {
+        zipapp::in_elf(bytes).map(|range| (Sha256::digest(&bytes[range.clone()]), range))
+    } else {
+        None
+    };
     let snapshots = if is_program(bytes) && paths::next_reference(bytes, 0).is_some() {
         snapshot::find(bytes)
     } else {
@@ -86,7 +94,9 @@ pub(crate) fn rewrite_file(
         report.python_source_hashes_changed += 1;
         rewritten.changed = true;
     }
-    if let (true, Some(kind)) = (rewritten.changed, archive) {
+    if let (true, Some(kind)) = (rewritten.changed, archive)
+        && !embedded.is_some_and(|(digest, range)| Sha256::digest(&bytes[range]) == digest)
+    {
         return Err(stale_archive(kind));
     }
     Ok(rewritten)
@@ -346,45 +356,103 @@ pub(crate) fn checksummed_archive(
     let base = len - window;
     let mut tail = vec![0; window as usize];
     read_at(base, &mut tail)?;
-    // Signature records, by the offset where each ends.
-    let mut signatures = std::collections::HashMap::<usize, Vec<usize>>::new();
-    for at in memchr::memmem::find_iter(&tail, b"PK\x05\x05") {
-        if let Some(&[low, high]) = tail.get(at + 4..at + 6) {
+    let first = window.saturating_sub(END) as usize;
+    let end = end_records(&tail, first, base, read_at).next();
+    Ok(end.transpose()?.map(|_| "ZIP"))
+}
+
+/// Where each ZIP end record is, from the offset `first` on, that has its
+/// central directory or, in ZIP64, its locator in place. `tail` is the file
+/// from offset `base` on; `read_at` reads what is before it.
+fn end_records<'a>(
+    tail: &'a [u8],
+    first: usize,
+    base: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()> + 'a,
+) -> impl Iterator<Item = io::Result<usize>> + 'a {
+    let mut signatures = SignatureRecords::default();
+    memmem::find_iter(tail, b"PK\x05").filter_map(move |at| {
+        match tail.get(at + 3)? {
+            5 => signatures.add(tail, at),
+            6 if at >= first => {
+                let ends = std::iter::once(at).chain(signatures.ending_at(at));
+                return match ends_archive(tail, at, ends, base, &mut read_at) {
+                    Ok(true) => Some(Ok(at)),
+                    Ok(false) => None,
+                    Err(err) => Some(Err(err)),
+                };
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
+/// The digital signature records of ZIP files that end at or after the
+/// current offset, by the offset where each ends. A record is short, so there
+/// are never many, whatever the file has.
+#[derive(Default)]
+struct SignatureRecords(std::collections::BTreeMap<usize, Vec<usize>>);
+
+impl SignatureRecords {
+    fn add(&mut self, bytes: &[u8], at: usize) {
+        self.forget_before(at);
+        if let Some(&[low, high]) = bytes.get(at + 4..at + 6) {
             let end = at + 6 + usize::from(u16::from_le_bytes([low, high]));
-            signatures.entry(end).or_default().push(at);
+            self.0.entry(end).or_default().push(at);
         }
     }
-    let first = window.saturating_sub(END) as usize;
-    for at in memchr::memmem::rfind_iter(&tail[first..], b"PK\x05\x06") {
-        let at = first + at;
-        let Some(record) = tail.get(at..at + 22) else {
+
+    /// Where those start that end at `at`.
+    fn ending_at(&mut self, at: usize) -> Vec<usize> {
+        self.forget_before(at);
+        self.0.remove(&at).unwrap_or_default()
+    }
+
+    fn forget_before(&mut self, at: usize) {
+        while let Some(entry) = self.0.first_entry()
+            && *entry.key() < at
+        {
+            entry.remove();
+        }
+    }
+}
+
+/// Whether the ZIP end record at `at` has its ZIP64 locator in place, or a
+/// central directory that ends at one of `ends`.
+fn ends_archive(
+    tail: &[u8],
+    at: usize,
+    ends: impl Iterator<Item = usize>,
+    base: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    let Some(record) = tail.get(at..at + 22) else {
+        return Ok(false);
+    };
+    // The ZIP64 end record and its locator sit between the central
+    // directory and this record, which may hold no real size.
+    if at >= 20 && tail[at - 20..].starts_with(b"PK\x06\x07") {
+        return Ok(true);
+    }
+    let size = u64::from(u32::from_le_bytes(record[12..16].try_into().unwrap()));
+    if size < 4 {
+        return Ok(false);
+    }
+    for end in ends {
+        let Some(start) = (base + end as u64).checked_sub(size) else {
             continue;
         };
-        // The ZIP64 end record and its locator sit between the central
-        // directory and this record, which may hold no real size.
-        if at >= 20 && tail[at - 20..].starts_with(b"PK\x06\x07") {
-            return Ok(Some("ZIP"));
+        let mut entry = [0; 4];
+        match start.checked_sub(base) {
+            Some(offset) => entry.copy_from_slice(&tail[offset as usize..][..4]),
+            None => read_at(start, &mut entry)?,
         }
-        let size = u64::from(u32::from_le_bytes(record[12..16].try_into().unwrap()));
-        if size < 4 {
-            continue;
-        }
-        let ends = std::iter::once(at).chain(signatures.get(&at).into_iter().flatten().copied());
-        for end in ends {
-            let Some(start) = (base + end as u64).checked_sub(size) else {
-                continue;
-            };
-            let mut entry = [0; 4];
-            match start.checked_sub(base) {
-                Some(offset) => entry.copy_from_slice(&tail[offset as usize..][..4]),
-                None => read_at(start, &mut entry)?,
-            }
-            if entry == *b"PK\x01\x02" {
-                return Ok(Some("ZIP"));
-            }
+        if entry == *b"PK\x01\x02" {
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 // The checksum field holds the octal sum of the header's bytes, counting
@@ -1830,4 +1898,74 @@ fn verifies_a_failed_batch_again() {
     let damaged = dir.path().join("damaged");
     std::fs::write(&damaged, b"truncated").unwrap();
     assert!(failed(vec![image, damaged]).wait().is_err());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn few_signature_records_are_kept() {
+        let mut bytes = b"PK\x05\x05\xff\xff".repeat(30_000);
+        bytes.extend(b"PK\x05\x05\0\0");
+        let mut signatures = SignatureRecords::default();
+        for at in memmem::find_iter(&bytes, b"PK\x05\x05") {
+            signatures.add(&bytes, at);
+        }
+        let kept: usize = signatures.0.values().map(Vec::len).sum();
+        assert!(kept <= (6 + 0xffff) / 6 + 1, "{kept}");
+        assert_eq!(signatures.ending_at(bytes.len()), [bytes.len() - 6]);
+    }
+
+    /// Compare with a search that looks at every signature record for each
+    /// end record.
+    #[test]
+    fn end_records_are_found_behind_signature_records() {
+        let mut seed = 1_u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % below
+        };
+        let mut found = [0; 2];
+        for _ in 0..20_000 {
+            let mut bytes = Vec::new();
+            for _ in 0..random(12) + 2 {
+                match random(4) {
+                    0 => bytes.extend(b"PK\x01\x02"),
+                    1 => {
+                        bytes.extend(b"PK\x05\x05");
+                        bytes.extend((random(5) as u16 * 4).to_le_bytes());
+                    }
+                    2 => {
+                        bytes.extend(b"PK\x05\x06\0\0\0\0\0\0\0\0");
+                        bytes.extend((random(10) * 4).to_le_bytes());
+                        bytes.extend([0; 6]);
+                    }
+                    _ => bytes.extend([0; 2]),
+                }
+            }
+            let all = |sign: &[u8]| memmem::find_iter(&bytes, sign).collect::<Vec<_>>();
+            let has_directory = |at: usize| {
+                let size = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap());
+                let signed = all(b"PK\x05\x05").into_iter().filter(|&start| {
+                    let len = u16::from_le_bytes([bytes[start + 4], bytes[start + 5]]);
+                    start + 6 + usize::from(len) == at
+                });
+                size >= 4
+                    && std::iter::once(at).chain(signed).any(|end| {
+                        end.checked_sub(size as usize)
+                            .is_some_and(|start| bytes[start..].starts_with(b"PK\x01\x02"))
+                    })
+            };
+            let expected = all(b"PK\x05\x06")
+                .into_iter()
+                .filter(|&at| has_directory(at));
+            let expected: Vec<_> = expected.collect();
+            let nothing = |_, _: &mut [u8]| -> io::Result<()> { unreachable!() };
+            let records = end_records(&bytes, 0, 0, nothing).map(Result::unwrap);
+            assert_eq!(records.collect::<Vec<_>>(), expected, "{bytes:?}");
+            found[usize::from(expected.is_empty())] += 1;
+        }
+        assert!(found.iter().all(|&count| count > 1000), "{found:?}");
+    }
 }
