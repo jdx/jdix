@@ -4,6 +4,7 @@ setup() {
   bats_require_minimum_version 1.12.0
   propose=(bash "$BATS_TEST_DIRNAME/../catalog/propose.sh")
   export RUNNER_TEMP="$BATS_TEST_TMPDIR" GITHUB_RUN_ID=12345
+  export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/output"
   mkdir -p "$RUNNER_TEMP/candidate"
   export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com
   export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
@@ -114,6 +115,9 @@ proposal_ref() {
 
   printf '| jq | — | [rows](https://nix.jdx.dev/rows/tools/x.json) |\n' >"$RUNNER_TEMP/changes.md"
   run -0 "${propose[@]}"
+  [ "$(cat "$GITHUB_OUTPUT")" = "number=2"$'\n'"head=$head" ]
+  : >"$GITHUB_OUTPUT"
+  grep -Fq 'This needs a manual review and merge.' "$RUNNER_TEMP/body"
   [ "$(cat "$RUNNER_TEMP/open-pr")" = "${ref#refs/heads/}" ]
   grep -Fxq '| jq | — | [rows](https://nix.jdx.dev/rows/tools/x.json) |' "$RUNNER_TEMP/body"
   grep -Fq "https://nix.jdx.dev/rows/roots/$(jq -r .sha256 catalog/review.json).json" "$RUNNER_TEMP/body"
@@ -124,6 +128,7 @@ proposal_ref() {
 
   run -0 "${propose[@]}"
   [ "$output" = 'A catalog proposal is already open: #2' ]
+  [ ! -s "$GITHUB_OUTPUT" ]
 
   run -0 "${propose[@]}" --open
   [ "$output" = 2 ]
@@ -135,12 +140,19 @@ proposal_ref() {
   run -0 "${propose[@]}"
   [ "$(cat "$RUNNER_TEMP/closed")" = 2 ]
   [[ $output == *'Closed #2 in favor of #1.'* ]]
+  [ ! -s "$GITHUB_OUTPUT" ]
 
   rm "$RUNNER_TEMP/closed" "$RUNNER_TEMP/open-pr"
   echo 3 > "$RUNNER_TEMP/racer"
   printf '{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"}\n' > "$RUNNER_TEMP/candidate/review.json"
   run -0 "${propose[@]}"
   [ ! -f "$RUNNER_TEMP/closed" ]
+}
+
+@test "a routine proposal says that it merges itself" {
+  run -0 env PROPOSAL_ROUTINE=true "${propose[@]}"
+  grep -Fq 'This only bumps versions of approved tools.' "$RUNNER_TEMP/body"
+  run ! grep -Fq 'manual review' "$RUNNER_TEMP/body"
 }
 
 @test "a new-tool proposal uses its own prefix, title and body" {

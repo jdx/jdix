@@ -151,7 +151,7 @@ mod shells {
 
     /// A project in strict mode whose dev shell is kept.
     fn project() -> Fixture {
-        let fx = Fixture::new();
+        let fx = Fixture::in_memory();
         crate::keep_dev_shell_of(&fx, variables());
         strict(&fx);
         fx
@@ -211,7 +211,7 @@ mod shells {
     /// stay with a yes, as all else does.
     #[test]
     fn a_shell_of_only_data_is_whole_after_a_yes() {
-        let fx = Fixture::new();
+        let fx = Fixture::in_memory();
         let plain = json!({
             "BASH": { "type": "var", "value": "/bin/bash" },
             "SHELL": exported("/s/bin/bash"),
@@ -380,7 +380,7 @@ mod shells {
     /// the shell that was refused, and no other.
     #[test]
     fn the_printed_command_means_the_refused_shell() {
-        let fx = Fixture::new();
+        let fx = Fixture::in_memory();
         let system = system();
         let path = fx.flake.join("flake.nix");
         let odd = "it's $(touch ran).y";
@@ -435,7 +435,7 @@ mod shells {
     /// A name in a hook grant means the shell that `jdix dev` finds with it.
     #[test]
     fn a_hook_grant_finds_what_dev_finds() {
-        let fx = Fixture::new();
+        let fx = Fixture::in_memory();
         let system = system();
         let path = fx.flake.join("flake.nix");
         let text = fs::read_to_string(&path).unwrap().replacen(
@@ -682,7 +682,7 @@ mod shells {
     /// Another account's files change what is said, and nothing else.
     #[test]
     fn a_project_of_others_is_named_and_works_as_before() {
-        let fx = Fixture::new();
+        let fx = Fixture::in_memory();
         crate::keep_dev_shell_of(&fx, variables());
         // The test can't give files away. Others may write to this one.
         let file = fx.flake.join("jdix.toml");
@@ -751,7 +751,7 @@ mod shells {
 /// repository.
 #[test]
 fn a_repository_that_refuses_stops_known_contents() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let source = fx.flake.join("N");
     fs::create_dir(&source).unwrap();
     fs::copy(fx.flake.join("flake.nix"), source.join("flake.nix")).unwrap();
@@ -778,7 +778,7 @@ fn a_repository_that_refuses_stops_known_contents() {
 /// allowed.
 #[test]
 fn programs_and_packages_need_a_yes_to_their_store_paths() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let system = system();
     let app = format!("apps.{system}.hello");
     let package = format!("packages.{system}.hello");
@@ -853,7 +853,7 @@ fn programs_and_packages_need_a_yes_to_their_store_paths() {
 /// Also for programs and packages, whatever else has the same name.
 #[test]
 fn the_printed_command_means_the_refused_program() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let system = system();
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap();
@@ -897,7 +897,7 @@ fn the_printed_command_means_the_refused_program() {
 #[test]
 #[cfg(unix)]
 fn an_unreadable_setting_stops_every_program() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let config = fx.config.join("jdix/config.toml");
     fs::create_dir_all(&config).unwrap();
     let stopped = |args: &[&str]| {
@@ -927,18 +927,68 @@ fn an_unreadable_setting_stops_every_program() {
 
 /// However a flake is named, and whatever else has the same name in it or in
 /// another flake of the project, the printed command means what was refused.
-#[test]
-fn the_printed_command_means_the_refused_flake() {
-    every_way_to_name_a_flake(false);
+/// One test for each thing that is refused, so that they run at the same time.
+mod the_printed_command_means_the_refused_flake {
+    use super::{Refused::*, every_way_to_name_a_flake};
+
+    #[test]
+    fn of_an_app() {
+        every_way_to_name_a_flake(false, App);
+    }
+
+    #[test]
+    fn of_a_package() {
+        every_way_to_name_a_flake(false, Package);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn of_a_dev_shell() {
+        every_way_to_name_a_flake(false, Shell);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn of_a_package_as_dev_shell() {
+        every_way_to_name_a_flake(false, PackageShell);
+    }
+
+    #[test]
+    fn of_an_app_in_git() {
+        every_way_to_name_a_flake(true, App);
+    }
+
+    #[test]
+    fn of_a_package_in_git() {
+        every_way_to_name_a_flake(true, Package);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn of_a_dev_shell_in_git() {
+        every_way_to_name_a_flake(true, Shell);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn of_a_package_as_dev_shell_in_git() {
+        every_way_to_name_a_flake(true, PackageShell);
+    }
 }
 
-#[test]
-fn the_printed_command_means_the_refused_flake_in_git() {
-    every_way_to_name_a_flake(true);
+/// The place of what is refused in `kinds` of [every_way_to_name_a_flake].
+#[derive(Clone, Copy)]
+enum Refused {
+    App,
+    Package,
+    #[cfg(target_os = "linux")]
+    Shell,
+    #[cfg(target_os = "linux")]
+    PackageShell,
 }
 
-fn every_way_to_name_a_flake(git: bool) {
-    let fx = Fixture::cached();
+fn every_way_to_name_a_flake(git: bool, refused: Refused) {
+    let fx = Fixture::cached_in_memory();
     let system = system();
     let top = fx.flake.clone();
     let text = fs::read_to_string(top.join("flake.nix")).unwrap();
@@ -1079,42 +1129,42 @@ fn every_way_to_name_a_flake(git: bool) {
         }
         args
     };
+    let k = refused as usize;
+    let kind = &kinds[k];
     for (i, (form, root, dir)) in forms.iter().enumerate() {
-        for (k, kind) in kinds.iter().enumerate() {
-            let trust = fx.base.join(format!("trust-{i}-{k}"));
-            let command = |program: &str| {
-                let mut command = fx.command(program);
-                command.env("JDIX_TRUST_DIR", &trust);
-                command
-            };
-            let dir_of = |root: &std::path::Path, dir: &str| match dir {
-                "" => root.to_owned(),
-                dir => root.join(dir),
-            };
-            let recorded = format!("{} {}#{}", kind.0, dir_of(root, dir).display(), kind.3);
-            let words = args(kind, form);
-            let words: Vec<&str> = words.iter().map(String::as_str).collect();
-            leads_back(&command, &words, &recorded);
-            // One other name for everything that is something else.
-            let mut seen = vec![(*root, *dir, k)];
-            for (other, other_root, other_dir) in &forms {
-                for (l, other_kind) in kinds.iter().enumerate() {
-                    if seen.contains(&(*other_root, *other_dir, l)) {
-                        continue;
-                    }
-                    seen.push((*other_root, *other_dir, l));
-                    // The outputs and the dev shell of a package share a record.
-                    let out = command(env!("CARGO_BIN_EXE_jdix"))
-                        .args(args(other_kind, other))
-                        .output()
-                        .unwrap();
-                    assert_eq!(out.status.code(), Some(1), "{words:?}: {other}: {l}");
-                    assert!(
-                        stderr(&out).contains("strict trust is on"),
-                        "{}",
-                        stderr(&out)
-                    );
+        let trust = fx.base.join(format!("trust-{i}"));
+        let command = |program: &str| {
+            let mut command = fx.command(program);
+            command.env("JDIX_TRUST_DIR", &trust);
+            command
+        };
+        let dir_of = |root: &std::path::Path, dir: &str| match dir {
+            "" => root.to_owned(),
+            dir => root.join(dir),
+        };
+        let recorded = format!("{} {}#{}", kind.0, dir_of(root, dir).display(), kind.3);
+        let words = args(kind, form);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        leads_back(&command, &words, &recorded);
+        // One other name for everything that is something else.
+        let mut seen = vec![(*root, *dir, k)];
+        for (other, other_root, other_dir) in &forms {
+            for (l, other_kind) in kinds.iter().enumerate() {
+                if seen.contains(&(*other_root, *other_dir, l)) {
+                    continue;
                 }
+                seen.push((*other_root, *other_dir, l));
+                // The outputs and the dev shell of a package share a record.
+                let out = command(env!("CARGO_BIN_EXE_jdix"))
+                    .args(args(other_kind, other))
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(1), "{words:?}: {other}: {l}");
+                assert!(
+                    stderr(&out).contains("strict trust is on"),
+                    "{}",
+                    stderr(&out)
+                );
             }
         }
     }
@@ -1123,7 +1173,7 @@ fn every_way_to_name_a_flake(git: bool) {
 /// The printed command records nothing for other code than the refused one.
 #[test]
 fn a_digest_names_the_code() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     strict(&fx);
     let app = format!("apps.{}.hello", system());
     let refusal = || stderr(&run(&fx, &["run", ".#hello"]));
@@ -1158,7 +1208,7 @@ fn a_digest_names_the_code() {
 /// A no and `--show` need no settings, and a yes does.
 #[test]
 fn a_no_works_with_broken_settings() {
-    let fx = Fixture::new();
+    let fx = Fixture::in_memory();
     done(&fx, &[]);
     fs::create_dir_all(fx.config.join("jdix")).unwrap();
     fs::write(fx.config.join("jdix/config.toml"), "[broken\n").unwrap();
@@ -1194,7 +1244,7 @@ fn a_no_works_with_broken_settings() {
 /// A yes to an app is for its program, whichever name an app has.
 #[test]
 fn a_yes_to_an_app_is_for_its_program() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let system = system();
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap().replacen(

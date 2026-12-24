@@ -1483,6 +1483,18 @@ fn cache_grants_with_dir_hide_a_password() {
     assert!(!text.contains("ignoring untrusted"), "{text}");
 }
 
+/// Also not the read-only directories of its store.
+#[test]
+fn a_fixture_leaves_nothing_behind() {
+    for fx in [Fixture::cached(), Fixture::cached_in_memory()] {
+        assert_success(&fx.jdix().args(["run", ".#hello"]).output().unwrap());
+        let base = fx.base.clone();
+        assert!(base.join("root/runtime/store").is_dir());
+        drop(fx);
+        assert!(!base.exists());
+    }
+}
+
 /// Publish hello to a second cache and name it, with its key, in a
 /// `jdix.toml` in `dir`.
 fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
