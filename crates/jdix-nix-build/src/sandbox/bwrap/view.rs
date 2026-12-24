@@ -555,7 +555,7 @@ mod tests {
             return;
         }
         let mut open = OpenFiles::new();
-        let holder = Holder::start(false).unwrap();
+        let holder = Holder::start(false, false).unwrap();
         assert!(open.only_here(60), "the holder has the file");
         let mut open = OpenFiles::new();
         let mut child = holder.enter("/bin/sleep").arg("300").spawn().unwrap();
