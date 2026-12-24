@@ -8,6 +8,10 @@ diff         Check the lines that the commits of a branch add, their messages
              and given texts, such as that of a pull request.
 fingerprint  Hash the lines of local source trees, so that scan can recognize
              them later without keeping the text.
+
+The hook stops ordinary calls and accidents. It does not know every spelling
+of a command, such as a path after < or a command behind the options of sudo.
+For those, scan checks the results: three known lines in one are a finding.
 """
 
 import argparse
@@ -429,20 +433,22 @@ def read_paths(words):
     if name == "git":
         while rest and rest[0].startswith("-"):
             option, equals, value = rest[0].partition("=")
-            valued = not equals and option in ("-C", "-c", "--git-dir", "--work-tree")
+            valued = not equals and option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source")
             if option in ("-C", "--git-dir", "--work-tree"):
                 places += [value] if equals else rest[1:2]
             rest = rest[2 if valued else 1:]
         name, rest = f"git {rest[0]}" if rest else name, rest[1:]
     if name in ("cd", "pushd", "cat", "head", "tail", "less", "wc", "ls"):
-        places += [word for word in rest if not word.startswith("-")]
+        places += [word.replace("--files0-from=", "") for word in rest if not word.startswith("-") or word.startswith("--files0-from=")]
     elif name == "find":
+        while rest and re.fullmatch(r"-(?:[LHP]|O.*|D)", rest[0]):
+            rest = rest[2 if rest[0] == "-D" else 1:]
         places += rest[:next((n for n, word in enumerate(rest) if word.startswith("-")), None)]
     elif name in ("grep", "egrep", "fgrep", "rg", "sed", "git grep"):
         others, paths, names = split_arguments(rest, *FILES.get(name, FILES["grep"]), "i" if name == "sed" else "")
         # A number is the value of an option that is not known here. Without an option for the pattern, it is the first argument.
         others = [word for word in others if word and not word.isdigit()]
-        places += paths + (others if names & {"e", "f", "--regexp", "--expression", "--file"} else others[1:])
+        places += paths + (others if "--files" in rest or names & {"e", "f", "--regexp", "--expression", "--file"} else others[1:])
     elif name == "git commit" or name == "gh" and rest[:1] != ["api"]:
         places += split_arguments(rest, *FILES[name])[1]
     return places
