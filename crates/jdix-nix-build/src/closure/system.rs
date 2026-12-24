@@ -130,6 +130,7 @@ impl<W: io::Write> io::Write for Counted<W> {
 mod tests {
     use super::*;
     use crate::derivation::store::{nix32, store_dir};
+    use crate::test_support::{TempDir, temp_dir};
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::path::Path;
@@ -138,8 +139,8 @@ mod tests {
     const DEP: &str = "/nix/store/11111111111111111111111111111111-dep";
 
     /// A system store for the current user under a temporary root.
-    fn system_root() -> (tempfile::TempDir, SystemStore) {
-        let root = tempfile::tempdir().unwrap();
+    fn system_root() -> (TempDir, SystemStore) {
+        let root = temp_dir();
         let nix = root.path().join("nix");
         fs::DirBuilder::new().mode(0o755).create(&nix).unwrap();
         let uid = rustix::process::geteuid().as_raw();
@@ -173,7 +174,7 @@ mod tests {
     #[test]
     fn publishes_local_outputs_at_their_store_paths() {
         let (_root, store) = system_root();
-        let builds = tempfile::tempdir().unwrap();
+        let builds = temp_dir();
         let object = built(builds.path(), "#!/bin/sh\necho built\n");
         // A cached object is already in place and is left alone.
         let cached = LocalObject {
@@ -211,7 +212,7 @@ mod tests {
         use jdix_store::gc::Registry;
         let (root, store) = system_root();
         let registry = Registry::initialize(&store.path()).unwrap();
-        let builds = tempfile::tempdir().unwrap();
+        let builds = temp_dir();
         // Only regular files: a store outside /nix keeps no links verbatim.
         let path = builds.path().join(&BUILT[11..]);
         fs::create_dir_all(path.join("bin")).unwrap();
@@ -266,7 +267,7 @@ mod tests {
     #[test]
     fn refuses_an_output_that_differs_from_its_reported_hash() {
         let (root, store) = system_root();
-        let builds = tempfile::tempdir().unwrap();
+        let builds = temp_dir();
         let mut object = built(builds.path(), "#!/bin/sh\n");
         object.nar_hash = nix32(&[7; 32]);
         let open = || SystemStore::open_in(root.path());
@@ -276,9 +277,9 @@ mod tests {
 
     #[test]
     fn publishing_needs_a_system_store() {
-        let builds = tempfile::tempdir().unwrap();
+        let builds = temp_dir();
         let object = built(builds.path(), "#!/bin/sh\n");
-        let missing = tempfile::tempdir().unwrap();
+        let missing = temp_dir();
         let error = publish_with(vec![object], || SystemStore::open_in(missing.path()))
             .unwrap_err()
             .to_string();
