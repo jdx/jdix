@@ -7,6 +7,8 @@ mod filter;
 #[cfg(target_os = "linux")]
 pub(crate) mod network;
 #[cfg(target_os = "linux")]
+mod settings;
+#[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod umask;
@@ -667,13 +669,26 @@ fn launch(
         require_options(launcher, &direct.command, direct.hidden)?;
         direct
     };
-    Ok(watch::watched(
+    watched(
         launcher,
         launch.command,
         launch.mappings,
         launch.more,
         directory.is_some(),
-    )?)
+    )
+}
+
+/// The last step for every sandbox that runs a program of a package.
+#[cfg(target_os = "linux")]
+fn watched(
+    launcher: &Launcher,
+    sandbox: Command,
+    mappings: Vec<command_fds::FdMapping>,
+    more: usize,
+    build: bool,
+) -> Result<Command, BuildError> {
+    settings::check()?;
+    Ok(watch::watched(launcher, sandbox, mappings, more, build)?)
 }
 
 /// What `prepare` makes with the filter of system calls, or without it if the
@@ -720,6 +735,8 @@ fn bind_view(sandbox: &mut Command) {
 
 fn guarded_sandbox(mut command: Command) -> Command {
     command.env_clear().args(ISOLATION);
+    #[cfg(target_os = "linux")]
+    command.args(settings::options());
     // Mark ambient descriptors before adding any explicit mount mappings.
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);
@@ -812,7 +829,7 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
     check_arguments(count_arguments(&sandbox, 0), plan.inputs.len())?;
     require_options(launcher, &sandbox, &[])?;
     #[cfg(target_os = "linux")]
-    let sandbox = watch::watched(launcher, sandbox, Vec::new(), 0, true)?;
+    let sandbox = watched(launcher, sandbox, Vec::new(), 0, true)?;
     Ok(sandbox)
 }
 
@@ -994,7 +1011,7 @@ pub(crate) fn go_vendor_command(
         .args(["mod", "vendor", "-o", "/output/vendor"]);
     check_arguments(count_arguments(&sandbox, 0), objects.len())?;
     require_options(launcher, &sandbox, &[])?;
-    let mut sandbox = watch::watched(
+    let mut sandbox = watched(
         launcher,
         sandbox,
         vec![
@@ -1163,7 +1180,7 @@ impl StorePlan {
         })?;
         let (view, network) = view::View::networked(store, &objects, helper, servers)?;
         launch.mappings.extend(view.mappings());
-        let command = watch::watched(launcher, launch.command, launch.mappings, launch.more, true)?;
+        let command = watched(launcher, launch.command, launch.mappings, launch.more, true)?;
         Ok((command, network))
     }
 
@@ -1419,7 +1436,7 @@ impl StorePlan {
             sandbox.arg("--setenv").arg(key).arg(value);
         }
         sandbox.arg("--").arg(builder).args(&self.args);
-        Ok(watch::watched(launcher, sandbox, mappings, more, false)?)
+        watched(launcher, sandbox, mappings, more, false)
     }
 
     fn mount_closure(&self, sandbox: &mut Command) -> io::Result<()> {

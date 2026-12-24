@@ -217,6 +217,7 @@ Every local build runs under `/usr/bin/bwrap` with:
 - `--die-with-parent --new-session --cap-drop ALL`
 - Cleared environment (`env_clear`) and closed ambient file descriptors (`fdguard`)
 - Only declared inputs mounted read-only at `/nix/store/<path>`, plus a private writable build directory and `/dev` + `/proc`
+- Kernel settings in `/proc` mounted read-only where the user of `jdix` could change them, as root can. A build doesn't start if that fails
 - The same modes for `/`, `/nix`, `/nix/store`, `/build`, `/tmp`, `/etc` and `/dev/shm`, and the same umask (022), as in Nix's sandbox, since a build can copy them into its output (Bubblewrap before 0.5.0 can only set some of the modes)
 - The errors that Nix's sandbox gives for `chmod` with a setuid or setgid bit and for extended attributes, where the kernel can filter system calls. This is for outputs equal to Nix's and protects nothing: no output keeps such a bit on a file either way
 
