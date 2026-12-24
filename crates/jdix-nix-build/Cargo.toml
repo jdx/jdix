@@ -32,6 +32,7 @@ jdix-relocate = { version = "=1.4.0", path = "../jdix-relocate" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 command-fds = "0.3"
+nix = { version = "0.32", default-features = false, features = ["sched"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agent-bridle-fdguard = "=0.8.0-rc.8"

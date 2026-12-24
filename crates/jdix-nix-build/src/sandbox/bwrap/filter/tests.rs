@@ -1,5 +1,5 @@
 use super::super::network::{NetworkHelper, ip};
-use super::super::tests::{FORCED as VIEW, bubblewrap_arguments, store_plan};
+use super::super::tests::{FORCED as VIEW, FORCED_SHELL, bubblewrap_arguments, store_plan};
 use super::super::{LAUNCHER, MAX_ARGUMENTS, probe_by, run_probe, sandbox_command};
 use super::*;
 use crate::{LocalObject, SandboxCheck, SandboxError, StorePlan};
@@ -165,6 +165,13 @@ fn builders_with_a_network_get_the_same_answers() {
         let files = text.lines().filter(|line| line.starts_with("fd "));
         assert!(files.eq(["fd 0", "fd 1", "fd 2"]), "{text}");
     }
+    // Its namespaces need a shell of the host.
+    FORCED_SHELL.set(Some(None));
+    let store = root.join("store");
+    let (build, etc) = (root.join("build"), root.join("etc"));
+    let refused = plan.isolate_networked(&store, &build, &etc, &helper, &[]);
+    let error = refused.err().unwrap().to_string();
+    assert!(error.contains("no shell"), "{error}");
 }
 
 #[test]

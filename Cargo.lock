@@ -2151,6 +2151,7 @@ dependencies = [
  "jdix-store",
  "md-5",
  "memchr",
+ "nix",
  "rustix",
  "serde",
  "serde_json",

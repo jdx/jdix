@@ -16,7 +16,9 @@
 //! last process or descriptor using it.
 
 use super::network::{Network, NetworkHelper};
-use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, watch::become_program};
+use super::{
+    BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, shell, watch::become_program,
+};
 use command_fds::FdMapping;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -103,6 +105,10 @@ impl View {
                 message,
             })
         };
+        if shell().is_none() {
+            let paths = super::SHELLS.map(|shell| shell[0]).join(", ");
+            return Err(fail(&format!("this host has no shell ({paths})")));
+        }
         for program in [NSENTER, MOUNT] {
             if !Path::new(program).exists() {
                 return Err(fail(&format!("{program} is missing (install util-linux)")));
@@ -227,7 +233,10 @@ impl View {
             closed.push_str(&format!(" {NET_FD}<&-"));
         }
         command
-            .args(["--preserve-credentials", "--", "/bin/sh", "-c"])
+            .args(["--preserve-credentials", "--"])
+            // Without a shell, [Self::prepare] fails before this is started.
+            .args(shell().unwrap_or(super::SHELLS[0]))
+            .arg("-c")
             .arg(become_program(&closed))
             .arg("sh")
             .args(program);
@@ -264,7 +273,9 @@ impl Holder {
         if scratch {
             command.args(["--tmpfs", SCRATCH]);
         }
-        command.args(["--", "/bin/sh", "-c", "echo $$; read -r _"]);
+        let shell = shell().ok_or("this host has no shell")?;
+        command.arg("--").args(shell);
+        command.args(["-c", "echo $$; read -r _"]);
         command
             .env_clear()
             .stdin(Stdio::piped())
@@ -327,7 +338,9 @@ impl Holder {
         let output = self
             .enter(LAUNCHER)
             .args(super::ISOLATION)
-            .args(["--ro-bind", "/", "/", "--", "/bin/sh", "-c", ":"])
+            .args(["--ro-bind", "/", "/", "--"])
+            .args(shell().unwrap_or(super::SHELLS[0]))
+            .args(["-c", ":"])
             .output()?;
         Ok(if output.status.success() {
             Ok(())
