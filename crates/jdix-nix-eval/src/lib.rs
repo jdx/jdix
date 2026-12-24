@@ -496,6 +496,26 @@ pub fn evaluate_flake_inputs(source: &str) -> Result<Value> {
     eval::flake_inputs(source)
 }
 
+/// The names in the argument pattern of a `flake.nix`'s outputs function, also
+/// `self` and those with a default. Nix makes an input of each other one that
+/// `inputs` does not declare, and looks its name up in a registry.
+///
+/// The whole file must parse, but nothing is evaluated. There are no names if
+/// `outputs` is not literally a function with such a pattern.
+///
+/// ```
+/// use jdix_nix_eval::flake_output_arguments;
+/// let flake = "{ outputs = { self, nixpkgs, ... }@inputs: { }; }";
+/// assert_eq!(flake_output_arguments(flake).unwrap(), ["nixpkgs", "self"]);
+/// assert!(flake_output_arguments("{ outputs = inputs: { }; }").unwrap().is_empty());
+/// ```
+#[cfg(feature = "verified-sources")]
+pub fn flake_output_arguments(source: &str) -> Result<Vec<String>> {
+    let state = parse::ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
+    let expr = parse::parse_file(source, Some(bundle::Origin::local_root()), &state)?;
+    Ok(locked_inputs::output_argument_names(&expr))
+}
+
 /// An explicit target for pure expressions that probe the evaluator.
 /// Selecting a target does not provide all of that Nix version's features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -26,6 +26,8 @@ pub(super) struct Declaration {
     /// itself.
     pub follows: Option<Vec<String>>,
     pub flake: Option<bool>,
+    /// Only the arguments of `outputs` name the input.
+    pub argument: bool,
     /// `inputs.NAME.inputs.CHILD…` overrides.
     pub inputs: BTreeMap<String, Declaration>,
 }
@@ -42,8 +44,8 @@ impl Declaration {
     }
 }
 
-/// Evaluate `inputs` of a flake in `dir` of its source. A flake without inputs has
-/// none.
+/// Evaluate `inputs` of a flake in `dir` of its source. As in Nix 2.36.0, each other
+/// argument of `outputs` is an input without a source, also one with a default.
 pub(super) fn inputs(
     flake_nix: &str,
     dir: &str,
@@ -55,6 +57,13 @@ pub(super) fn inputs(
             continue;
         }
         out.insert(name.clone(), declaration(&name, &value, 0)?);
+    }
+    let arguments = jdix_nix_eval::flake_output_arguments(flake_nix).map_err(invalid)?;
+    for name in arguments.into_iter().filter(|name| name != "self") {
+        out.entry(name).or_insert_with(|| Declaration {
+            argument: true,
+            ..Declaration::default()
+        });
     }
     Ok(out)
 }

@@ -34,6 +34,17 @@ fn required_indirect_input_matches_offline_nix_2_36_without_registries() {
         result.outputs()["out"],
         "/nix/store/4d7xsgyhzddzbvp53gimd6v86cil94gh-child"
     );
+    // Checked with Nix 2.36.0: the value is the input, not the default.
+    let default = root.replace("flake-utils,", r#"flake-utils ? { label = "default"; },"#);
+    let run = |lock: &str| closure(&default, lock, &[("lib", &lib)], "default");
+    assert_eq!(run(&lock).unwrap().drv_path, result.drv_path);
+    // Nix would look the name up. jdix does not use the default instead.
+    let empty = super::lock(json!({}), json!({}));
+    let error = closure(&default, &empty, &[], "default").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "checking flake inputs: flake node \"root\": checking flake declarations: unsupported Nix feature: implicit flake inputs"
+    );
 }
 
 // Nix 2.36.0 does not compare the inputs of an input with that input's own flake.nix.

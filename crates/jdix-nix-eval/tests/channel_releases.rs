@@ -301,13 +301,14 @@ fn a_registry_name_can_only_be_the_channel_of_the_locked_release() {
         // An undeclared input takes its registry name from the argument.
         let mut implicit = data.clone();
         implicit["nodes"]["root"]["inputs"] = json!({id: "source"});
-        let undeclared = format!("{{ outputs = {{ self, {id} }}: {{}}; }}");
-        assert!(accepts(&undeclared, &implicit), "{id}");
-        assert!(!accepts("{ outputs = { self, other }: {}; }", &implicit));
-        assert!(!accepts(
-            &format!("{{ outputs = {{ self, {id} ? null }}: {{}}; }}"),
-            &implicit
-        ));
+        for argument in [id, &format!("{id} ? null")] {
+            let undeclared = format!("{{ outputs = {{ self, {argument} }}: {{}}; }}");
+            assert!(accepts(&undeclared, &implicit), "{argument}");
+        }
+        for other in ["other", "other ? null", "..."] {
+            let undeclared = format!("{{ outputs = {{ self, {other} }}: {{}}; }}");
+            assert!(!accepts(&undeclared, &implicit), "{other}");
+        }
 
         for wrong in [
             "nixpkgs",

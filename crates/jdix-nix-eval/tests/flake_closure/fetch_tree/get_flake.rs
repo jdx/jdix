@@ -675,6 +675,38 @@ fn a_flake_lock_pins_the_inputs_by_hash() {
     assert!(matches!(err, Error::Fetch(message) if message.contains("NAR hash mismatch")));
 }
 
+// Nix 2.36.0 neither applies nor mentions these settings, but refuses a value
+// that is not a literal string, integer, Boolean or list of strings.
+#[test]
+fn the_settings_of_a_loaded_flake_are_ignored() {
+    let run = |config: &str| {
+        let flake = format!(r#"{{ {config} outputs = {{ self }}: {{ name = "app"; }}; }}"#);
+        let forge = Forge::new([("app", archive(&[("flake.nix", &flake)]))]);
+        let expr = format!(r#"(get "github:example/app/{REV}").name"#);
+        evaluate(Some(&forge), &expr)
+            .map(|found| value(&found))
+            .map_err(root)
+    };
+    for config in [
+        r#"nixConfig.unknown = "a";"#,
+        r#"nixConfig = { unknown = [ "a" "b" ]; other = 1; sandbox = false; };"#,
+        r#"nixConfig.extra-trusted-substituters = "https://cache.example.com";"#,
+        "nixConfig.allow-import-from-derivation = true;",
+    ] {
+        assert_eq!(run(config).as_deref(), Ok("app"), "{config}");
+    }
+    for config in [
+        "nixConfig.unknown = null;",
+        "nixConfig.unknown = { a = 1; };",
+        "nixConfig.unknown = [ 1 ];",
+        r#"nixConfig.unknown = "a" + "b";"#,
+        r#"nixConfig = "a";"#,
+        "unknown = 1;",
+    ] {
+        assert!(matches!(run(config), Err(Error::Inputs(_))), "{config}");
+    }
+}
+
 #[test]
 fn unpinned_or_unsupported_inputs_are_refused() {
     let leaf = archive(&[("flake.nix", "{ outputs = _: { }; }")]);
