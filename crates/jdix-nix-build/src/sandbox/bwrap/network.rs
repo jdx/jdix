@@ -30,7 +30,18 @@ const IP: [&str; 4] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"];
 /// forwards name lookups sent to them to the host's own name server, which may
 /// be one on the host's loopback interface.
 const DNS_V4: &str = "169.254.1.1";
-const DNS_V6: &str = "fe80::1:1";
+/// A link-local address only works with its interface, [INTERFACE].
+const DNS_V6: &str = "fe80::1:1%eth0";
+/// The name of the interface that `pasta` makes, whatever the host's is.
+const INTERFACE: &str = "eth0";
+
+/// The store path and NAR hash of the objects that jdix runs `pasta` from. It
+/// runs on the host, so a key that the user trusts for packages does not
+/// suffice: the contents must be these.
+pub(crate) struct Pinned {
+    pub(crate) passt: (&'static str, &'static str),
+    pub(crate) libc: (&'static str, &'static str),
+}
 
 /// How to start `pasta`.
 #[derive(Clone, Debug)]
@@ -40,33 +51,45 @@ pub(crate) struct NetworkHelper {
 }
 
 impl NetworkHelper {
-    /// nixpkgs' build of passt in cache.nixos.org.
-    pub(crate) const PINNED: Option<&'static str> = if cfg!(target_arch = "x86_64") {
-        Some("/nix/store/k6swk5h15hxr6jnz0n514dlbwgwvggw1-passt-2026_07_16.090d739")
+    /// nixpkgs' build of passt in cache.nixos.org, and its C library.
+    pub(crate) const PINNED: Option<Pinned> = if cfg!(target_arch = "x86_64") {
+        Some(Pinned {
+            passt: (
+                "/nix/store/k6swk5h15hxr6jnz0n514dlbwgwvggw1-passt-2026_07_16.090d739",
+                "sha256:1y369dka2qpg9sysba4w45dcl9f4swl94xxzcrb88cydi1n7mh76",
+            ),
+            libc: (
+                "/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79",
+                "sha256:17wy79k4d331xkglpfxig5ikm2jxggcf01h2lbjc0af9097c2w9l",
+            ),
+        })
     } else if cfg!(target_arch = "aarch64") {
-        Some("/nix/store/xqm14smmw7l0xnqqvz0rdnqxq2c2nyvq-passt-2026_07_16.090d739")
+        Some(Pinned {
+            passt: (
+                "/nix/store/xqm14smmw7l0xnqqvz0rdnqxq2c2nyvq-passt-2026_07_16.090d739",
+                "sha256:0iq7b2ril7g87vpyml2xi5kn3p7ahp7gxqn29lc3lxk9niaw4ar5",
+            ),
+            libc: (
+                "/nix/store/amkplj84nzrafnrxdczmffbk89pw8h8r-glibc-2.44-79",
+                "sha256:1dscwijz5x72lggk6nb2swvs5zww9p6cj33xnlgia1wv1ilh5sfz",
+            ),
+        })
     } else {
         None
     };
 
     /// Start `pasta` of the store object at `passt` with the dynamic loader of
-    /// the C library among `references`. Neither is at its original store
-    /// path, where the program would look for them.
-    pub(crate) fn from_store<'a>(
-        passt: &Path,
-        references: impl IntoIterator<Item = &'a Path>,
-    ) -> Option<Self> {
+    /// the C library at `libc`. Neither is at its original store path, where
+    /// the program would look for them.
+    pub(crate) fn from_store(passt: &Path, libc: &Path) -> Option<Self> {
         let loader = match std::env::consts::ARCH {
             "x86_64" => "ld-linux-x86-64.so.2",
             "aarch64" => "ld-linux-aarch64.so.1",
             _ => return None,
         };
         let program = passt.join("bin/pasta");
-        let libraries = references
-            .into_iter()
-            .map(|object| object.join("lib"))
-            .find(|lib| lib.join(loader).exists())?;
-        program.exists().then(|| Self {
+        let libraries = libc.join("lib");
+        (program.exists() && libraries.join(loader).exists()).then(|| Self {
             program: libraries.join(loader),
             args: vec![
                 "--argv0".into(),
@@ -103,9 +126,12 @@ impl NetworkHelper {
             "--udp-ports=none",
             "--tcp-ns=none",
             "--udp-ns=none",
+            "--ns-ifname",
+            INTERFACE,
             "--quiet",
         ]);
         for server in name_servers() {
+            let (server, _) = server.split_once('%').unwrap_or((server, ""));
             command.args(["--dns-forward", server]);
         }
         // As root it would become `nobody`, who cannot enter the namespace.

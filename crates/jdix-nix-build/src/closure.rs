@@ -898,7 +898,7 @@ impl ClosurePlan {
         #[cfg(target_os = "linux")]
         let network = match run.is_empty() {
             true => None,
-            false => network_for(fixed_builders, cache.network_helper())?,
+            false => network_for(fixed_builders, cache.network_helper(fixed_builders))?,
         };
         let sandbox_paths = shell
             .into_iter()
@@ -2071,20 +2071,21 @@ impl<T: CacheTransport> Cache<'_, T> {
 
     /// `pasta`, which gives a fixed-output builder its own network, from the
     /// binary cache or else the host. A pinned release behaves the same on
-    /// every host, while a cache of one's own may lack it.
+    /// every host, while a cache of one's own may lack it, or have something
+    /// else at its path.
     #[cfg(target_os = "linux")]
-    fn network_helper(&mut self) -> Result<NetworkHelper, BuildError> {
-        if let Some(path) = NetworkHelper::PINNED
-            && self.probe(path)?
+    fn network_helper(&mut self, builders: FixedBuilders) -> Result<NetworkHelper, BuildError> {
+        if let Some(pinned) = NetworkHelper::PINNED
+            && self.probe(pinned.passt.0)?
         {
-            self.install(path)?;
-            let object = &self.objects[path];
-            let libraries = object
-                .references
-                .iter()
-                .filter_map(|reference| self.objects.get(reference))
-                .map(|object| object.path.as_path());
-            if let Some(helper) = NetworkHelper::from_store(&object.path, libraries) {
+            self.install(pinned.passt.0)?;
+            let object = |(path, hash)| {
+                let object = self.objects.get(path)?;
+                (object.nar_hash == hash || builders.any_helper()).then_some(&*object.path)
+            };
+            if let (Some(passt), Some(libc)) = (object(pinned.passt), object(pinned.libc))
+                && let Some(helper) = NetworkHelper::from_store(passt, libc)
+            {
                 return Ok(helper);
             }
         }

@@ -226,8 +226,10 @@ jdix downloads most fixed outputs itself. For a fetcher it does not know, it run
 - jdix lists these builds with `(with network access)` before they start, and refuses them with `--offline` or `--no-build`.
 - The output must match the pinned hash and may not refer to any store path.
 - Of the host's environment, only proxy variables and `GOPROXY` are passed on, and only if the derivation lists them in `impureEnvVars`.
-- On Linux the builder gets its own network namespace, connected by `pasta`. On both systems, services on this machine's own addresses are out of reach. Containers and virtual machines on this machine have addresses of their own and count as the local network.
-- These builders always run in the sandbox, also for library users who turn it off for other builds.
+- On Linux the builder gets its own network namespace, connected by `pasta`, and can't reach any address that this machine has when the build starts. One that is added during the build is not covered. On macOS the profile denies every address of this machine. Containers and virtual machines on this machine have addresses of their own and count as the local network.
+- `pasta` runs outside the sandbox, so jdix only takes it from a binary cache if its contents match a hash in jdix's source, whatever key signed it. Otherwise it uses the host's `/usr/bin/pasta`.
+- These builders need the sandbox. jdix refuses a plan that has one and turns the sandbox off.
+- On macOS, a builder with pnpm among its inputs shares the lock files of the user's pnpm in `/tmp`. It can hold these locks while it runs, but not remove or replace them.
 
 ### macOS (Seatbelt)
 

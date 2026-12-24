@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Private execution of trusted Nix derivations with staged inputs"
 
+[features]
+# Lets the integration tests stand in for programs that jdix runs on the host.
+_test-support = []
+
 [dependencies]
 jdix-core.workspace = true
 base64 = "0.23"
@@ -37,6 +41,7 @@ tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+jdix-nix-build = { path = ".", features = ["_test-support"] }
 ed25519-dalek = { version = "3", default-features = false }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"

@@ -1463,7 +1463,11 @@ const PASST: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "/nix/store/k6swk5h15hxr6jnz0n514dlbwgwvggw1-passt-2026_07_16.090d739"
 };
-const GLIBC: &str = "/nix/store/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-glibc";
+const GLIBC: &str = if cfg!(target_arch = "aarch64") {
+    "/nix/store/amkplj84nzrafnrxdczmffbk89pw8h8r-glibc-2.44-79"
+} else {
+    "/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79"
+};
 
 /// A passt that connects nothing: its dynamic loader is a script.
 fn add_passt(cache: &mut FakeCache) {
@@ -1500,7 +1504,7 @@ fn plan_with_builders(
         Some("out"),
         &cache.client(),
         dirs.build_dirs(),
-        ClosureOptions::new().with_fixed_builders(),
+        ClosureOptions::new().with_unpinned_network_helper(),
         |key| cache.fetch(key),
     )
 }
@@ -1531,6 +1535,32 @@ fn unknown_fetchers_run_their_builder_only_if_the_host_allows_it() {
     assert_eq!(plan.fetches(), [SRC_DRV]);
     assert!(plan.network_builds().is_empty());
     assert!(!cache.requested(PASST));
+}
+
+/// `pasta` runs on the host, so a trusted key for packages is not enough.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cache_cannot_replace_the_network_helper() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::new(
+        &with_custom_fetcher("exit 1"),
+        Some("out"),
+        &cache.client(),
+        dirs.build_dirs(),
+        ClosureOptions::new().with_fixed_builders(),
+        |key| cache.fetch(key),
+    );
+    assert!(cache.requested(PASST));
+    // The host's own is the only other one.
+    if std::path::Path::new("/usr/bin/pasta").exists() {
+        assert!(plan.is_ok());
+    } else {
+        let error = plan.err().unwrap();
+        assert!(error.to_string().contains("needs pasta"), "{error}");
+    }
 }
 
 #[test]
