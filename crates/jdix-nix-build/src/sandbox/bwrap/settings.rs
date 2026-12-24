@@ -40,6 +40,11 @@ pub(super) fn check() -> Result<(), SandboxError> {
     if CHECKED.get().is_some() || !owns_settings() {
         return Ok(());
     }
+    // Unit tests also assemble commands on a host where none can start.
+    #[cfg(test)]
+    if !Path::new(LAUNCHER).exists() {
+        return Ok(());
+    }
     check_with(options())?;
     let _ = CHECKED.set(());
     Ok(())
