@@ -906,6 +906,21 @@ fn literal<'a>(fields: &'a Fields, key: &str) -> Result<&'a str, Error> {
     }
 }
 
+/// The argument names of a literal `outputs` function.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn output_arguments(flake: &Expr) -> Vec<String> {
+    let outputs = literal_fields(flake)
+        .ok()
+        .and_then(|root| root.get("outputs"));
+    match outputs.map(value) {
+        Some(Ok(Expr::Lambda(lambda))) => match &lambda.param {
+            Param::Fields { names, .. } => names.keys().cloned().collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Error> {
     if let Param::Fields { names, open, .. } = param {
         if names.keys().any(|k| k != "self" && !edges.contains_key(k)) {

@@ -330,17 +330,16 @@ impl FlakeLocker {
                 });
             }
         }
-        let root_old = match (&old, &self.update) {
-            (Some(old), Update::None | Update::Inputs(_)) => {
-                resolver.olds.push(OldLock {
-                    graph: old.clone(),
-                    prefix: Vec::new(),
-                    downloaded: self.downloaded_root,
-                });
-                Some((0, ROOT))
-            }
-            _ => None,
-        };
+        if let Some(old) = &old {
+            resolver.olds.push(OldLock {
+                graph: old.clone(),
+                prefix: Vec::new(),
+                downloaded: self.downloaded_root,
+            });
+        }
+        // An update of everything keeps only what jdix cannot resolve again.
+        let keeps = old.is_some() && self.update != Update::All;
+        let root_old = keeps.then_some((0, ROOT));
         let declarations = declare::inputs(&self.flake_nix, &root_dir.unwrap_or_default())?;
         let wants = resolver.declared(ROOT, &[], declarations);
         resolver.compute(ROOT, wants, &[], root_old.as_slice(), true, None)?;
@@ -581,6 +580,7 @@ impl Override {
                 unread_options: self.unread_options,
                 typed: self.typed,
                 ignored: self.ignored.clone(),
+                argument: false,
                 origin: self.origin.clone(),
                 flake: self.flake.unwrap_or(declared),
             });
@@ -622,6 +622,8 @@ struct WantedInput {
     typed: bool,
     // See [Declaration::ignored].
     ignored: Vec<String>,
+    // See [Declaration::argument].
+    argument: bool,
     origin: Origin,
     flake: bool,
 }
@@ -722,6 +724,7 @@ where
                     unread_options: declaration.unread_options,
                     typed: declaration.typed,
                     ignored: declaration.ignored,
+                    argument: declaration.argument,
                     origin: origin.clone(),
                     flake: declaration.flake.unwrap_or(true),
                 }),
@@ -809,12 +812,56 @@ where
                             path.join("/")
                         )));
                     }
-                    Edge::Node(self.input(&path, input, previous, real)?)
+                    if input.argument && !self.update.contains(&path) {
+                        match self.argument(&path, input, previous, real)? {
+                            Some(id) => Edge::Node(id),
+                            None => continue,
+                        }
+                    } else {
+                        Edge::Node(self.input(&path, input, previous, real)?)
+                    }
                 }
             };
             self.graph.nodes[id].inputs.insert(name, edge);
         }
         Ok(())
+    }
+
+    // An input that only the arguments of `outputs` name. Nix looks the name up in a
+    // registry, which jdix does not do, so only an entry of a lock can give its source.
+    fn argument(
+        &mut self,
+        path: &[String],
+        wanted: WantedInput,
+        previous: Option<(usize, usize)>,
+        parent_real: bool,
+    ) -> Result<Option<usize>, BuildError> {
+        let same = |node: &Node| node.original == wanted.original && node.flake == wanted.flake;
+        if let Some((lock, node)) = previous
+            && same(&self.olds[lock].graph.nodes[node])
+        {
+            return self
+                .reuse(path, lock, node, wanted.origin, parent_real)
+                .map(Some);
+        }
+        let label = printable_text(&path.join("/"));
+        let name = reference::to_url(&wanted.original);
+        if let Some(node) = self.current_entry(path)
+            && same(&self.olds[0].graph.nodes[node])
+        {
+            self.warnings.push(format!(
+                "input '{label}' keeps its locked revision, because jdix does not look up \
+                 '{name}' in a flake registry"
+            ));
+            return self
+                .reuse(path, 0, node, wanted.origin, parent_real)
+                .map(Some);
+        }
+        self.warnings.push(format!(
+            "input '{label}' is not locked: only the arguments of 'outputs' name it, and jdix does \
+             not look up '{name}' in a flake registry"
+        ));
+        Ok(None)
     }
 
     fn input(
@@ -982,22 +1029,27 @@ where
     // The entry that the current lock has for an input whose override is a registry
     // name. An update of the flake above it resolves it again, which only Nix can do.
     fn kept_name(&self, path: &[String], original: &Attrs, flake: bool) -> Option<usize> {
-        let old = self.olds.first().filter(|old| old.prefix.is_empty())?;
         if optional(original, "type") != Some("indirect")
+            || *self.update == Update::All
             || self.update.contains(path)
             || self.overrides.get(path)?.reference.is_none()
         {
             return None;
         }
-        let mut id = ROOT;
-        for name in path {
-            let Edge::Node(child) = old.graph.nodes[id].inputs.get(name)? else {
-                return None;
-            };
-            id = *child;
-        }
-        let node = &old.graph.nodes[id];
+        let id = self.current_entry(path)?;
+        let node = &self.olds[0].graph.nodes[id];
         (same_declaration(&node.original, original, false) && node.flake == flake).then_some(id)
+    }
+
+    // The entry at `path` in the current lock, which is the first of the old ones.
+    fn current_entry(&self, path: &[String]) -> Option<usize> {
+        let old = self.olds.first().filter(|old| old.prefix.is_empty())?;
+        path.iter().try_fold(ROOT, |id, name| {
+            match old.graph.nodes[id].inputs.get(name)? {
+                Edge::Node(child) => Some(*child),
+                Edge::Follows(_) => None,
+            }
+        })
     }
 
     // The local path in a node of an old lock, if that lock may not have one.
@@ -1076,6 +1128,7 @@ where
                         unread_options: false,
                         typed: false,
                         ignored: Vec::new(),
+                        argument: false,
                         origin: self.recorded_origin(id, &child_path, lock, child),
                         flake: child.flake,
                     })
