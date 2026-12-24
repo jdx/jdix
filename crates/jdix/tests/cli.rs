@@ -3,12 +3,14 @@
 //! any builder: every package is substituted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod builders;
 mod checks;
 mod evaluations;
 mod go_proxy;
 #[cfg(target_os = "linux")]
 mod gpu;
 mod inputs;
+mod rebuilds;
 mod support;
 mod trust;
 mod untracked;

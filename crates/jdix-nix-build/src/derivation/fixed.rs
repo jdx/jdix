@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 mod cargo_vendor;
 mod deps;
+mod earlier;
 mod fetchpatch;
 mod go_modules;
 mod go_proxy;
@@ -319,6 +320,9 @@ enum Kind {
     SwiftPmDeps(SwiftPmDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
+    /// An output that an earlier release fetched, with what it was made from.
+    /// Only a replay has these, which reopens the output.
+    Earlier(Vec<SourceInput>),
 }
 
 impl Kind {
@@ -331,6 +335,7 @@ impl Kind {
             Kind::GoModules(modules) => modules.sources(),
             Kind::MixDeps(deps) => deps.sources(),
             Kind::SwiftPmDeps(deps) => deps.sources(),
+            Kind::Earlier(sources) => sources.iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -566,7 +571,8 @@ pub(super) fn declared_out(json: &str) -> Option<String> {
 /// `out` was declared as `declared`, can be realized natively, before anything runs. A derivation [BuildGraph] cannot
 /// parse fails here. Otherwise return its download, or why its fetcher is
 /// unsupported, naming the derivation. A cache hit, or a sibling with the
-/// same output path, can still realize that one.
+/// same output path, can still realize that one. `recorded` says that a receipt
+/// lists it as fetched, see [Fixed::recorded].
 ///
 /// [BuildGraph]: super::BuildGraph
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -576,8 +582,12 @@ pub(crate) fn fetch_input(
     declared: &str,
     input_outputs: &BTreeMap<Input, String>,
     public_go_proxy: Option<&PublicGoProxy>,
+    recorded: bool,
 ) -> Result<Result<Download, Refusal>, BuildError> {
-    let fixed = planned_fixed(drv, json, declared, input_outputs)?;
+    let mut fixed = planned_fixed(drv, json, declared, input_outputs)?;
+    if recorded {
+        fixed = fixed.recorded(json, input_outputs)?;
+    }
     let undecided = public_go_proxy.is_some_and(PublicGoProxy::is_undecided);
     Ok(match fixed.recipe {
         Ok(recipe) if recipe.authorized(public_go_proxy) => Ok(Download {
@@ -934,6 +944,33 @@ impl Fixed {
         })
     }
 
+    /// For a derivation that a receipt lists as fetched: also accept what only
+    /// an earlier release fetched itself. This plans the output, as that release
+    /// did, and says nothing about its contents. [Self::reopen_download] still
+    /// holds them to the pinned hash, and the replay to the receipt's.
+    pub(super) fn recorded(
+        mut self,
+        text: &str,
+        input_outputs: &BTreeMap<Input, String>,
+    ) -> Result<Self, BuildError> {
+        // No release fetched an output with a legacy hash.
+        if self.recipe.is_ok() || matches!(self.hash, Hash::Sha1(_) | Hash::Md5(_)) {
+            return Ok(self);
+        }
+        let json: Json = serde_json::from_str(text)?;
+        let structured = json.structured_attrs.as_ref().map(|Attrs(attrs)| attrs);
+        let sources = earlier::sources(&json, structured, self.method, &self.inputs, input_outputs);
+        if let Some(sources) = sources {
+            self.recipe = Ok(Recipe {
+                urls: Vec::new(),
+                mirrors: None,
+                kind: Kind::Earlier(sources),
+                fallback: false,
+            });
+        }
+        Ok(self)
+    }
+
     /// The inputs and expected store base names this realization reads (either
     /// a mirrors list or the sources of a dependency fetcher).
     pub(super) fn required_inputs(&self) -> Vec<(&Input, &str)> {
@@ -1258,6 +1295,9 @@ impl Fixed {
                 Kind::SwiftPmDeps(deps) => {
                     ignored = swiftpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
+                Kind::Earlier(_) => {
+                    return Err(self.failed("only a receipt of an earlier release has this fetch"));
+                }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path)?;
@@ -1529,7 +1569,8 @@ impl Fixed {
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
-            Kind::CargoVendorStaging(_)
+            Kind::Earlier(_)
+            | Kind::CargoVendorStaging(_)
             | Kind::YarnClassic(_)
             | Kind::GoModules(_)
             | Kind::MixDeps(_)

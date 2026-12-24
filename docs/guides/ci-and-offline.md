@@ -50,11 +50,15 @@ env:
 
 ### Go modules in CI
 
-Public Go modules need no grant: `jdix` gets them from `proxy.golang.org` and prints a line that says so. If the job sets `GOPRIVATE`, `GONOPROXY` or `GOPROXY`, the build stops before it sends a name if it needs a module that these keep from the public proxy ([details](../architecture/security.md#go-modules)). To let the proxy learn these names anyway, allow the module paths: `jdix trust --allow 'go-proxy:module=github.com/acme/*'`. A remote flake cannot get this grant: clone it and build the clone.
+Public Go modules need no grant: `jdix` gets them from `proxy.golang.org` and prints a line that says so. If the job sets `GOPRIVATE`, `GONOPROXY` or `GOPROXY`, the build stops before it sends a name if it needs a module that these keep from the public proxy ([details](../architecture/security.md#go-modules)). To let the proxy learn these names anyway, allow the module paths: `jdix trust --allow 'go-proxy:module=github.com/acme/*'`. A remote flake cannot get this grant: clone it and build the clone. A Go fetcher that `jdix` can't replace, such as a `goModules` with its own `installPhase`, is refused with such settings, and no grant changes that.
 
 With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers only the current code, so a job needs a new one after each change to its dev shell. For CI, leave it off, unless that is what you want.
 
 `jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. For caches, [name them beforehand](#caches-in-ci). In CI and for agents, progress is printed as plain lines instead of spinners.
+
+### Proxies
+
+`jdix` itself uses `https_proxy` or `all_proxy`, and passes all proxy variables to builders with [network access](../architecture/security.md#fixed-outputs-with-network-access). Those can't reach the machine that `jdix` runs on. So if the proxy is on `localhost` or another address of that machine, a build that needs such a builder is refused. Use a proxy on another host, or a binary cache that has the output. The dependencies of Yarn 2 and later (`fetchYarnBerryDeps`) are refused with any proxy if their download program would go around it, as that of nixpkgs 25.05 and 25.11 does. If a direct connection is fine, unset the variables for that run.
 
 ### Linux containers & Bubblewrap
 

@@ -98,6 +98,7 @@ impl<'a> Eval<'a> {
                 Expr::Float(n) => Ok(Head::Float(*n)),
                 Expr::String(s) => {
                     self.charge(s.len())?;
+                    self.count_text(s.len())?;
                     Ok(Head::String(s.clone().into()))
                 }
                 Expr::Var(name, slot) => match self.variable(name, env, slot)? {

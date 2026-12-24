@@ -1,5 +1,6 @@
 //! Grants for the public Go proxy, through the built `jdix`. A local server
 //! stands in for `proxy.golang.org` and logs every request.
+mod builders;
 mod settings;
 
 use crate::inputs::{Requests, archive, serve_as, sri};

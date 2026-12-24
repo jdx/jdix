@@ -110,7 +110,10 @@ impl<'a> ClosureOptions<'a> {
     /// [super::ClosurePlan::without_sandbox] refuses such builders.
     ///
     /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
-    /// builder.
+    /// builder. One that may have Go is refused if the user's Go settings, read
+    /// from the environment of this process as in [crate::GoSettings::from_env],
+    /// keep any module private. No approval changes that, as the modules it
+    /// asks for are unknown.
     #[must_use]
     pub const fn with_fixed_builders(mut self) -> Self {
         self.fixed_builders = FixedBuilders::Run;
@@ -205,6 +208,8 @@ pub struct PlanOptions<'a> {
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
     pub(crate) fixed_builders: FixedBuilders,
+    /// What the receipt to replay lists as fetched.
+    pub(crate) recorded: &'a [crate::FetchedOutput],
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -221,6 +226,7 @@ impl<'a> PlanOptions<'a> {
             cores: None,
             max_jobs: None,
             fixed_builders: FixedBuilders::Refuse,
+            recorded: &[],
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -257,7 +263,10 @@ impl<'a> PlanOptions<'a> {
     /// [super::ClosurePlan::without_sandbox] refuses such builders.
     ///
     /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
-    /// builder.
+    /// builder. One that may have Go is refused if the user's Go settings, read
+    /// from the environment of this process as in [crate::GoSettings::from_env],
+    /// keep any module private. No approval changes that, as the modules it
+    /// asks for are unknown.
     #[must_use]
     pub const fn with_fixed_builders(mut self) -> Self {
         self.fixed_builders = FixedBuilders::Run;

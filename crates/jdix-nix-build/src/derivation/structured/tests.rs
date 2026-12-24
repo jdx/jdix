@@ -173,6 +173,8 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         json!({"__structuredArgs": true, "__structuredAttres": true}),
         json!({"__darwinAlowLocalNetworking": true}),
         json!({"exportReferencesGraph": {}, "unsafeDiscardReferences": {}, "impureEnvVars": []}),
+        // Without effect if the output is not fixed, as in Nix.
+        json!({"impureEnvVars": ["HOME", "https_proxy"]}),
         json!({"name": "out", "system": "x86_64-linux", "outputs": ["out"]}),
         json!({"exportReferencesGraph": {"graph": [DEP, [DEP2]], "outputChecks": []}}),
         // Not a set, so Nix exports nothing.
@@ -223,7 +225,10 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         ),
         (json!({"requiredSystemFeatures": [["big-parallel"]]}), false),
         (json!({"unsafeDiscardReferences": {"out": true}}), true),
-        (json!({"impureEnvVars": ["HOME"]}), true),
+        // Nix 2.36 cannot evaluate the first two either.
+        (json!({"impureEnvVars": "HOME"}), false),
+        (json!({"impureEnvVars": {"a": "HOME"}}), false),
+        (json!({"impureEnvVars": ["HOME", 1]}), false),
         (json!({"outputHash": "sha256-x"}), true),
         (json!({"__noChroot": true}), true),
         (json!({"__combined": true}), true),

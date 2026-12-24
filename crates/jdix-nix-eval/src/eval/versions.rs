@@ -90,6 +90,7 @@ impl<'a> Eval<'a> {
             .plain_string("context-free string argument to parseDrvName")?;
         // Pay for scanning the input, copying both parts and their thunks.
         self.charge(2 * text.len() + 2 * 128)?;
+        self.count_text(text.len())?;
         let (name, version) = split_drv_name(&text);
         Ok(Head::Set(Rc::new(
             vec![
@@ -114,6 +115,7 @@ impl<'a> Eval<'a> {
         let mut ids = Vec::new();
         for item in components(&text) {
             self.charge(128 + item.len())?;
+            self.count_text(item.len())?;
             ids.push(self.push(Thunk::Done(Head::String(item.into()))));
         }
         Ok(self.list(ids))

@@ -1,0 +1,126 @@
+{
+  "derivation": {
+    "args": [
+      "-e",
+      "/nix/store/22222222222222222222222222222222-default-builder.sh"
+    ],
+    "builder": "/nix/store/11111111111111111111111111111111-busybox/bin/bash",
+    "env": {
+      "builder": "/nix/store/11111111111111111111111111111111-busybox/bin/sh",
+      "dontBuild": "1",
+      "dontConfigure": "1",
+      "fetcherVersion": "2",
+      "fixupPhase": "runHook preFixup\nfor f in $(find $storePath -name \"*.json\"); do\n  jq --sort-keys \"del(.. | .checkedAt?)\" $f | sponge $f\ndone\nrunHook postFixup\n",
+      "installPhase": "runHook preInstall\nexport HOME=$(mktemp -d)\nstorePath=$out\npnpm config set store-dir $storePath\npnpm install \\\n    --force \\\n    --ignore-scripts \\\n    --registry=\"$NIX_NPM_REGISTRY\" \\\n    --frozen-lockfile\necho 2 > $out/.fetcher-version\nrunHook postInstall\n",
+      "name": "app-pnpm-deps",
+      "nativeBuildInputs": "/nix/store/33333333333333333333333333333333-pnpm-9.15.9",
+      "out": "/nix/store/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps",
+      "outputHash": "sha256-qxEVfLlDga4zyYpk3VR+9a9OERwWuF6l/bbpzscpX+o=",
+      "outputHashMode": "recursive",
+      "src": "/nix/store/55555555555555555555555555555555-source",
+      "system": "x86_64-linux"
+    },
+    "inputs": {
+      "drvs": {},
+      "srcs": [
+        "22222222222222222222222222222222-default-builder.sh",
+        "55555555555555555555555555555555-source"
+      ]
+    },
+    "name": "app-pnpm-deps",
+    "outputs": {
+      "out": {
+        "hash": "sha256-qxEVfLlDga4zyYpk3VR+9a9OERwWuF6l/bbpzscpX+o=",
+        "method": "nar"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  },
+  "output": "/nix/store/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps",
+  "receipts": {
+    "package": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"target\":{\"Package\":\"out\"},\"store_path\":\"/nix/store/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps\",\"go_vendors\":[],\"narinfos\":{\"4k9ilnsp2aycag7dszwvpnljkxhj2amk.narinfo\":null,\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj.nar\\nCompression: none\\nFileHash: sha256:0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj\\nFileSize: 592\\nNarHash: sha256:0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj\\nNarSize: 592\\nReferences: \\nSig: test:dV3/HKJIE3oc5if4L6RSBdIO0peuiS77J6i5OjeLb6JTrKtRm6vULV3ITdfUBsj5XLD+X1ir49yqkZ8wqOA6Dg==\\n\"}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps\",\"nar_hash\":\"sha256:1sjz573wxsdnznjmxf0n3h8lxbzmgradsr4ar4rsx0a3p5y1a4db\"}]}",
+    "shell": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/cccccccccccccccccccccccccccccccc-hello.drv\",\"target\":\"DevShell\",\"store_path\":\"\",\"go_vendors\":[],\"narinfos\":{\"11111111111111111111111111111111.narinfo\":\"StorePath: /nix/store/11111111111111111111111111111111-busybox\\nURL: nar/0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897.nar\\nCompression: none\\nFileHash: sha256:0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897\\nFileSize: 864\\nNarHash: sha256:0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897\\nNarSize: 864\\nReferences: \\nSig: test:zid04bkhVQszVa9z3VDpVUwkSK0wikVRUyLfq1tmObEyTZkrJ/Bm3zu3Ig5LlV+57llHfcky8isANR6jH4xzAA==\\n\",\"22222222222222222222222222222222.narinfo\":\"StorePath: /nix/store/22222222222222222222222222222222-builder.sh\\nURL: nar/0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj.nar\\nCompression: none\\nFileHash: sha256:0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj\\nFileSize: 784\\nNarHash: sha256:0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj\\nNarSize: 784\\nReferences: \\nSig: test:xtN6vACeL2ndC5WnKTkJrxzzY6AGVBl/dJjBK+5Ef0CgUmWsDSpsQliPw8wMSuo+99EjvADQu5OdBOAg852ODw==\\n\",\"44444444444444444444444444444444.narinfo\":\"StorePath: /nix/store/44444444444444444444444444444444-stdenv\\nURL: nar/1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z.nar\\nCompression: none\\nFileHash: sha256:1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z\\nFileSize: 296\\nNarHash: sha256:1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z\\nNarSize: 296\\nReferences: 11111111111111111111111111111111-busybox\\nSig: test:TdJW1p+CqhI0Y6W2ClIaUO1u6NH1+dck4DFBG0vI1JJHDm3qVbfAeZ4MWo28gMD2aH57asbhrQIVPQmV5x5xAg==\\n\",\"4k9ilnsp2aycag7dszwvpnljkxhj2amk.narinfo\":null,\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj.nar\\nCompression: none\\nFileHash: sha256:0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj\\nFileSize: 592\\nNarHash: sha256:0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj\\nNarSize: 592\\nReferences: \\nSig: test:dV3/HKJIE3oc5if4L6RSBdIO0peuiS77J6i5OjeLb6JTrKtRm6vULV3ITdfUBsj5XLD+X1ir49yqkZ8wqOA6Dg==\\n\",\"66666666666666666666666666666666.narinfo\":\"StorePath: /nix/store/66666666666666666666666666666666-tool\\nURL: nar/08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05.nar\\nCompression: none\\nFileHash: sha256:08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05\\nFileSize: 560\\nNarHash: sha256:08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05\\nNarSize: 560\\nReferences: 11111111111111111111111111111111-busybox\\nSig: test:3HGVe8cL8/j/6GBWYc08bNG3XrELNI+BCvnXDRlepVUL2aaDBvU39R0S6Kt2M4m3d31ATZ9o68aCUgVkX0dmDw==\\n\"}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps\",\"nar_hash\":\"sha256:1sjz573wxsdnznjmxf0n3h8lxbzmgradsr4ar4rsx0a3p5y1a4db\"}]}",
+    "source": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"target\":{\"Source\":\"out\"},\"store_path\":\"/nix/store/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps\",\"go_vendors\":[],\"narinfos\":{\"4k9ilnsp2aycag7dszwvpnljkxhj2amk.narinfo\":null,\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj.nar\\nCompression: none\\nFileHash: sha256:0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj\\nFileSize: 592\\nNarHash: sha256:0ijcvjj9x2nphjj3mpnjczym3067hphhsbq9yc9zmp43frbi8fxj\\nNarSize: 592\\nReferences: \\nSig: test:dV3/HKJIE3oc5if4L6RSBdIO0peuiS77J6i5OjeLb6JTrKtRm6vULV3ITdfUBsj5XLD+X1ir49yqkZ8wqOA6Dg==\\n\"}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps\",\"nar_hash\":\"sha256:1sjz573wxsdnznjmxf0n3h8lxbzmgradsr4ar4rsx0a3p5y1a4db\"}]}"
+  },
+  "sources": [
+    "/nix/store/22222222222222222222222222222222-default-builder.sh",
+    "/nix/store/55555555555555555555555555555555-source"
+  ],
+  "trees": {
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467": {
+      "mode": "700"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps": {
+      "mode": "555"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps/.fetcher-version": {
+      "mode": "444",
+      "text": "2\n"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps/v3": {
+      "mode": "555"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps/v3/files": {
+      "mode": "555"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps/v3/files/1f": {
+      "mode": "555"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps/v3/files/1f/426c93e0b76f8af399846b4eed125d7175f0b2e5c4287d1de775c01194d0fe8bfe6f9f8f8470be3bd3566c537097422f023b1e4c568d5621c412d03bd04893": {
+      "mode": "444",
+      "text": "{\"name\":\"one\",\"version\":\"1.0.0\"}"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps/v3/files/c2": {
+      "mode": "555"
+    },
+    "builds/7af21f98e0a44204c024f5ac70d1b26e4cbecf1fd01f1049e100b715567ff467/4k9ilnsp2aycag7dszwvpnljkxhj2amk-app-pnpm-deps/v3/files/c2/334c0b465ca45be70ec3ca344c90efcf73d3b3655ea64f48af6410439840b976ce9e166020ed26347d5ff5f8aeea7e7115bd44848437403d528caa65c99767-index.json": {
+      "mode": "444",
+      "text": "{\n  \"files\": {\n    \"package.json\": {\n      \"integrity\": \"sha512-H0Jsk+C3b4rzmYRrTu0SXXF18LLlxCh9Hed1wBGU0P6L/m+fj4RwvjvTVmxTcJdCLwI7HkxWjVYhxBLQO9BIkw==\",\n      \"mode\": 420,\n      \"size\": 32\n    }\n  },\n  \"name\": \"one\",\n  \"requiresBuild\": false,\n  \"version\": \"1.0.0\"\n}\n"
+    },
+    "store/11111111111111111111111111111111-busybox": {
+      "mode": "555"
+    },
+    "store/11111111111111111111111111111111-busybox/bin": {
+      "mode": "555"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/chmod": {
+      "link": "sh"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/mkdir": {
+      "link": "sh"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/sh": {
+      "mode": "555",
+      "text": ""
+    },
+    "store/22222222222222222222222222222222-builder.sh": {
+      "mode": "444",
+      "text": "set -eu\nbin=/nix/store/11111111111111111111111111111111-busybox/bin\n$bin/mkdir -p \"$out/bin\"\ncase \"$role\" in\ntool)\n  printf '#!%s/sh\\necho \"tool says $1\"\\n' \"$bin\" > \"$out/bin/tool\"\n  $bin/chmod +x \"$out/bin/tool\"\n  ;;\npackage)\n  $bin/mkdir -p \"$out/share\"\n  IFS= read -r line < \"$stdenv/setup\"\n  printf '%s\\n' \"$line\" > \"$out/share/setup\"\n  IFS= read -r line < \"$src\"\n  printf '%s\\n' \"$line\" > \"$out/share/src\"\n  if [ -n \"${keep_src:-}\" ]; then printf '%s\\n' \"$src\" > \"$out/share/src-path\"; fi\n  /bin/sh -c 'echo sandbox-sh' > \"$out/share/sh\"\n  printf '#!%s/sh\\nexec %s/bin/tool \"$@\"\\n' \"$bin\" \"$tool\" > \"$out/bin/hello\"\n  $bin/chmod +x \"$out/bin/hello\"\n  ;;\nesac\n"
+    },
+    "store/44444444444444444444444444444444-stdenv": {
+      "mode": "555"
+    },
+    "store/44444444444444444444444444444444-stdenv/setup": {
+      "mode": "444",
+      "text": "stdenv setup\n"
+    },
+    "store/55555555555555555555555555555555-source": {
+      "mode": "555"
+    },
+    "store/55555555555555555555555555555555-source/pnpm-lock.yaml": {
+      "mode": "444",
+      "text": "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      one:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  one@1.0.0:\n    resolution: {integrity: sha512-wjNMC0ZcpFvnDsPKNEyQ789z07NlXqZPSK9kEEOYQLl2zp4WYCDtJjR9X/X4rup+cRW9RISEN0A9UoyqZcmXZw==}\n\nsnapshots:\n\n  one@1.0.0: {}\n"
+    },
+    "store/66666666666666666666666666666666-tool": {
+      "mode": "555"
+    },
+    "store/66666666666666666666666666666666-tool/bin": {
+      "mode": "555"
+    },
+    "store/66666666666666666666666666666666-tool/bin/tool": {
+      "mode": "555",
+      "text": "#!/nix/store/11111111111111111111111111111111-busybox/bin/sh\necho cached\n"
+    }
+  }
+}

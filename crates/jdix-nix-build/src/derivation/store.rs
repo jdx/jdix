@@ -18,7 +18,7 @@ mod audit;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod log;
-mod mounts;
+pub(super) mod mounts;
 #[cfg(target_os = "linux")]
 mod unsandboxed;
 mod variables;
@@ -134,6 +134,10 @@ pub struct StorePlan {
     pub(crate) pin: Option<crate::derivation::Pin>,
     /// The variables such a builder gets from the host.
     pub(crate) host_variables: Vec<String>,
+    /// Whether such a builder may get Go modules.
+    pub(crate) go: Option<super::go_builder::GoBuilder>,
+    /// What such a builder downloads with, if it may not use proxies.
+    pub(crate) downloader: Option<super::proxy::Downloader>,
     /// Gives such a builder its network.
     #[cfg(target_os = "linux")]
     pub(crate) network: Option<crate::sandbox::NetworkHelper>,
@@ -729,6 +733,8 @@ impl StorePlan {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            go: super::go_builder::GoBuilder::new(&drv.name, drv),
+            downloader: super::proxy::Downloader::new(drv),
             #[cfg(target_os = "linux")]
             network: None,
         })
@@ -851,13 +857,25 @@ impl StorePlan {
         if self.linux32 {
             crate::sandbox::check_linux32()?;
         }
+        if let Some(builder) = &self.go {
+            builder.check_inputs(&self.closure, |name| std::env::var_os(name))?;
+        }
+        if let Some(builder) = &self.downloader {
+            builder.check(super::host_value)?;
+        }
         for name in std::mem::take(&mut self.host_variables) {
             // Like the number of cores, not part of the recipe ID: whatever
             // these say, the output has to match its hash. A value of the
             // derivation's own stays if the host has none.
-            if let Ok(value) = std::env::var(&name) {
+            if let Some(value) = super::host_value(&name) {
                 super::check_impure_value(&name, &value)?;
                 self.env.insert(name, value);
+            }
+        }
+        // Like those of the host, these are not part of the recipe ID.
+        if let Some(builder) = &self.go {
+            for (name, value) in builder.variables(|name| std::env::var_os(name)) {
+                self.env.insert((*name).into(), (*value).into());
             }
         }
         match fs::create_dir(&self.directory) {

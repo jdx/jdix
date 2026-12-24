@@ -4,6 +4,7 @@ use super::{
     Body, BuildDirs, CacheTransport, FixedOutputNars, Goal, LocalInputs, PlanOptions,
     SharedTransport, Transport, execute::Realization,
 };
+use crate::derivation::store::relocation_trees;
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput, LocalBuild,
     LocalFlake,
@@ -151,6 +152,21 @@ impl LocalPackage {
             output,
             prefix,
         )
+    }
+
+    /// Check an existing private `prefix` that [Self::relocate] wrote with
+    /// `output` and `prefix` the same, without writing another copy. Every
+    /// byte is compared with what this version would write from the
+    /// package's own trees, as [jdix_relocate::verify_relocated_trees]
+    /// says. No saved report is trusted.
+    ///
+    /// Hold exclusive access to the prefix, and keep it immutable while it
+    /// is used. Any error means: relocate into a fresh prefix. The
+    /// comparison alone accepts a prefix of another
+    /// [jdix_relocate::TRANSFORM_VERSION] whose bytes are the same.
+    pub fn verify_relocated(&self, prefix: &Path) -> Result<jdix_relocate::Report, BuildError> {
+        let trees = relocation_trees(&self.result.closure);
+        Ok(jdix_relocate::verify_relocated_trees(&trees, prefix)?)
     }
 
     #[cfg(target_os = "linux")]
@@ -638,6 +654,7 @@ impl RecordedPlan {
                 cores: options.cores,
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
+                recorded: options.recorded,
             },
             transport,
         )?;
@@ -1205,6 +1222,7 @@ impl LocalBuildReceipt {
                 FixedBuilders::Refuse => FixedBuilders::Refuse,
                 _ => FixedBuilders::Replay,
             },
+            recorded: &self.0.fetched,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };

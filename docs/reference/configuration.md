@@ -116,7 +116,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_STRICT_TRUST` | Set to `1` or `true` to turn on [strict trust](/architecture/security#strict-trust). It can't turn off `strict-trust` in `config.toml` |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |
-| `GOPRIVATE`, `GONOPROXY`, `GOPROXY`, `GOENV` | Your Go settings. They can keep Go modules from the public proxy, see [Go modules](../architecture/security.md#go-modules) |
+| `GOPRIVATE`, `GONOPROXY`, `GOPROXY`, `GOENV`, `GONOSUMDB`, `GOSUMDB` | Your Go settings. They can keep Go modules from the public proxy, and the last two only matter for builders with network access, see [Go modules](../architecture/security.md#go-modules) |
 | `CI` | Any value but empty, `0` or `false` turns questions off and prints progress as plain lines |
 | `MISE_FLAKE` | Attach a flake reference to `mise` commands for the current shell |
 | `MISE_NIX_ROOT` | Override the private Nix store root when invoked through `mise` |

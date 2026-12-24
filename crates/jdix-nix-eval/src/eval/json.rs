@@ -103,6 +103,10 @@ impl<'a> Node<'_, 'a> {
     fn charge<E: de::Error>(&mut self, amount: usize) -> std::result::Result<(), E> {
         self.eval.charge(amount).map_err(|e| self.fail(e))
     }
+
+    fn count_text<E: de::Error>(&mut self, bytes: usize) -> std::result::Result<(), E> {
+        self.eval.count_text(bytes).map_err(|e| self.fail(e))
+    }
 }
 
 impl<'de, 'a> DeserializeSeed<'de> for Node<'_, 'a> {
@@ -154,6 +158,7 @@ impl<'de, 'a> Visitor<'de> for Node<'_, 'a> {
 
     fn visit_str<E: de::Error>(mut self, text: &str) -> std::result::Result<Self::Value, E> {
         self.charge(text.len())?;
+        self.count_text(text.len())?;
         if text.contains('\0') {
             return Err(self.fail(Error::Unsupported("NUL in JSON string")));
         }
@@ -180,6 +185,7 @@ impl<'de, 'a> Visitor<'de> for Node<'_, 'a> {
             self.eval
                 .charge_insert(&key, fields.len())
                 .map_err(|e| self.fail(e))?;
+            self.count_text(key.len())?;
             if key.contains('\0') {
                 return Err(self.fail(Error::Unsupported("NUL in JSON key")));
             }

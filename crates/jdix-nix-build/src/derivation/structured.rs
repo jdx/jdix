@@ -25,8 +25,7 @@ pub(super) const SH_FILE: &str = ".attrs.sh";
 /// be unset, `null`, `false` or empty. `passAsFile` is not one of them: with
 /// structured attributes Nix 2.36 writes no `.attr-*` file and sets no
 /// `<name>Path`, and keeps it as an ordinary attribute in `.attrs.json`.
-const UNSUPPORTED: [&str; 5] = [
-    "impureEnvVars",
+const UNSUPPORTED: [&str; 4] = [
     "outputHash",
     "outputHashAlgo",
     "outputHashMode",
@@ -130,8 +129,16 @@ pub(super) fn validate(
                 references::parse_structured(attrs)?;
             }
             key if plain_attr(key) => (),
-            "outputHash" | "outputHashAlgo" | "outputHashMode" | "impureEnvVars"
-                if checks.fixed => {}
+            "outputHash" | "outputHashAlgo" | "outputHashMode" if checks.fixed => {}
+            // Without a fixed output it has no effect, but Nix 2.36 cannot
+            // evaluate one that is no list.
+            "impureEnvVars" => {
+                let names = value.as_array();
+                let valid = names.is_some_and(|names| names.iter().all(Value::is_string));
+                if !valid && !checks.fixed && !empty(value) {
+                    return Err(Invalid(key.clone()));
+                }
+            }
             key if (UNSUPPORTED.contains(&key) || key.starts_with("__")) && !empty(value) => {
                 return Err(Unsupported(key.to_owned()));
             }

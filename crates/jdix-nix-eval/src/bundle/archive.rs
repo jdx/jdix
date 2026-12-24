@@ -865,6 +865,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
     for (limits, files, chunks, paths) in [
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
+        (ArchiveProfile::NixpkgsSelection.limits(), 4096, 96, 6144),
         (ClosureProfile::Standard.limits(), 2048, 48, 3072),
         (ClosureProfile::Nixpkgs.limits(), 8192, 256, 9216),
     ] {

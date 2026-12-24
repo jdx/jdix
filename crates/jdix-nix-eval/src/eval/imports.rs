@@ -144,6 +144,7 @@ impl<'a> Eval<'a> {
         }
         let text: Rc<str> = text.into();
         drop(bytes);
+        self.count_text(text.len())?;
         let context = self.mentioned_references(origin, &text)?;
         Ok(contextual(text, context))
     }

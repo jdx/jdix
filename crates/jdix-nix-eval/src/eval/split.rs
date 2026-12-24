@@ -48,6 +48,7 @@ impl<'a> Eval<'a> {
         while let Some(found) = search(from) {
             let range = found.range;
             self.charge(256 + 16 * found.steps + (range.start - field))?;
+            self.count_text(range.start - field)?;
             let prefix = bytes(text, field..range.start).ok_or(NON_UTF8)?;
             ids.push(self.push(Thunk::Done(Head::String(prefix.into()))));
             let captures = self.captures(text, found.captures, "non-UTF-8 split capture")?;
@@ -72,6 +73,7 @@ impl<'a> Eval<'a> {
         }
         let tail = bytes(text, field..text.len()).ok_or(NON_UTF8)?;
         self.charge(128 + tail.len())?;
+        self.count_text(tail.len())?;
         ids.push(self.push(Thunk::Done(Head::String(tail.into()))));
         Ok(self.list(ids))
     }
