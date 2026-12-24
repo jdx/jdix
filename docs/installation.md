@@ -103,4 +103,4 @@ chmod -R u+w ~/.jdix  # packages are read-only, so `rm` alone fails
 rm -rf ~/.jdix ~/.cache/jdix ~/.config/jdix ~/.local/state/jdix
 ```
 
-The last directory has the answers that you gave with `jdix trust`, which `mise` uses too. `JDIX_ROOT`, `JDIX_CACHE_DIR` and `JDIX_TRUST_DIR` name other directories to delete, if you set them. With an `XDG_*_HOME` variable, it is only the `jdix` directory in there.
+The last directory has the answers that you gave with `jdix trust`, which `mise` uses too. `JDIX_ROOT`, `JDIX_CACHE_DIR` and `JDIX_TRUST_DIR` name other directories to delete, if you set them. The one in `JDIX_ROOT` needs the `chmod` first, too. `mise` keeps its packages in a directory of its own, so this doesn't remove them. With an `XDG_*_HOME` variable, it is only the `jdix` directory in there.
