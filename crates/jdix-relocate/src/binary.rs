@@ -1248,18 +1248,22 @@ fn check_macho(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
 // Load commands and signature offsets are relative to their own slice. Bound
 // each parser to that slice and compare signing metadata in CPU order because
 // codesign can move or resize the images.
+//
+// lipo can also make a universal file with one slice, such as the libgcc_s of
+// nixpkgs' gcc.
 fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
     // Java classes share FAT_MAGIC. Avoid treating unrelated files or
-    // unsupported slice counts as malformed two-architecture binaries.
-    if bytes.get(4..8) != Some(&2_u32.to_be_bytes()) {
-        return Err(unsupported("expected a two-slice universal Mach-O"));
+    // unsupported slice counts as malformed universal binaries.
+    if !matches!(bytes.get(4..8).and_then(magic), Some(1 | 2)) {
+        return Err(unsupported("expected a one- or two-slice universal Mach-O"));
     }
     let fat = MachOFatFile::<A>::parse(bytes).map_err(|e| invalid(e.to_string()))?;
-    let mut arches = [&fat.arches()[0], &fat.arches()[1]];
+    let mut arches: Vec<&A> = fat.arches().iter().collect();
     arches.sort_by_key(|arch| arch.file_range().0);
-    let mut end = (size_of::<macho::FatHeader>() + size_of_val(fat.arches())) as u64;
-    let mut slices = Vec::with_capacity(2);
-    for arch in arches {
+    let directory = size_of::<macho::FatHeader>() + size_of_val(fat.arches());
+    let mut end = directory as u64;
+    let mut slices = Vec::with_capacity(arches.len());
+    for arch in &arches {
         let (offset, size) = arch.file_range();
         if offset < end || offset.trailing_zeros() < arch.align() {
             return Err(invalid("overlapping or misaligned Mach-O slice"));
@@ -1276,25 +1280,42 @@ fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
         }
         slices.push(slice);
     }
-    if slices[0].cpu == macho::CPU_TYPE_ARM64 {
-        slices.reverse();
-    }
-    if slices[0].cpu != macho::CPU_TYPE_X86_64 || slices[1].cpu != macho::CPU_TYPE_ARM64 {
-        return Err(unsupported("expected arm64 and x86_64 Mach-O slices"));
-    }
-    if slices[0].filetype != slices[1].filetype {
-        return Err(invalid("inconsistent universal Mach-O file types"));
+    match slices.as_mut_slice() {
+        [slice] => {
+            if !matches!(slice.cpu, macho::CPU_TYPE_X86_64 | macho::CPU_TYPE_ARM64) {
+                return Err(unsupported("expected an arm64 or x86_64 Mach-O slice"));
+            }
+            // lipo can hide an arm64 slice from the count, with its directory
+            // entry after the others. Nothing here would check or sign that.
+            // The slice is in the file, so its start and end are too.
+            let start = arches[0].file_range().0 as usize;
+            if end != bytes.len() as u64 || bytes[directory..start].iter().any(|&b| b != 0) {
+                return Err(unsupported("data outside the only slice of a Mach-O file"));
+            }
+        }
+        [first, second] => {
+            if first.cpu == macho::CPU_TYPE_ARM64 {
+                std::mem::swap(first, second);
+            }
+            if first.cpu != macho::CPU_TYPE_X86_64 || second.cpu != macho::CPU_TYPE_ARM64 {
+                return Err(unsupported("expected arm64 and x86_64 Mach-O slices"));
+            }
+            if first.filetype != second.filetype {
+                return Err(invalid("inconsistent universal Mach-O file types"));
+            }
+            // We sign the entire container in one codesign invocation. Do not
+            // risk applying one architecture's privileges to the other.
+            if first.entitlements != second.entitlements {
+                return Err(unsupported("different entitlements across Mach-O slices"));
+            }
+        }
+        _ => return Err(invalid("inconsistent universal Mach-O slice count")),
     }
     if !matches!(
         slices[0].filetype,
         macho::MH_EXECUTE | macho::MH_DYLIB | macho::MH_BUNDLE
     ) {
         return Err(unsupported("expected a loadable universal Mach-O image"));
-    }
-    // We sign the entire container in one codesign invocation. Do not
-    // risk applying one architecture's privileges to the other.
-    if slices[0].entitlements != slices[1].entitlements {
-        return Err(unsupported("different entitlements across Mach-O slices"));
     }
     Ok(slices)
 }
