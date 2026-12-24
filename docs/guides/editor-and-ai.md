@@ -1,0 +1,101 @@
+---
+title: Editor & AI integration
+description: Connect AI coding assistants via jdix mcp, validate jdix.toml with JSON Schema (jdix schema), and install shell completions (jdix completion).
+---
+
+# Editor & AI integration
+
+`jdix` includes built-in tooling for AI coding agents (MCP), editor validation (JSON Schema), and shell completions — all from the single binary.
+
+## MCP server for AI assistants (`jdix mcp`)
+
+`jdix mcp` starts a synchronous, **strictly read-only** [Model Context Protocol](https://modelcontextprotocol.io/) server over stdio (JSON-RPC 2.0, protocol `2024-11-05`). It lets AI assistants inspect flakes, evaluate pure expressions, check store metadata, and diagnose environment issues without modifying files, building derivations, or mutating locks.
+
+### Available tools
+
+All five tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`:
+
+| Tool | Parameters | What it returns |
+|---|---|---|
+| `doctor` | *(none)* | JSON report of sandbox availability, store root, source cache, binary caches, and `nix` symlink status |
+| `info` | `flake?: string` (default `"."`) | Flake description, locked source metadata, and inputs (`jdix info --json`) |
+| `ls` | `flake?: string`, `all_systems?: boolean` | Flake outputs as JSON (`jdix ls --json`) |
+| `eval` | `target?: string`, `expr?: string`, `apply?: string`, `raw?: boolean` | Evaluated flake attribute or pure Nix expression |
+| `store_info` | `refs?: string[]`, `recursive?: boolean` | Store status (when `refs` is omitted) or verified metadata / closure info for store paths or flake references |
+
+### Client configuration
+
+Register `jdix mcp` as a stdio MCP server in your editor or coding agent (Claude Code, Cursor, VS Code, Antigravity, etc.):
+
+```json
+{
+  "mcpServers": {
+    "jdix": {
+      "command": "jdix",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## TOML schema for editors (`jdix schema`)
+
+`jdix schema` prints the JSON Schema describing `jdix.toml`, `jdix.local.toml`, and `~/.config/jdix/config.toml` (generated directly from the CLI's typed configuration registry):
+
+```sh
+mkdir -p ~/.cache/jdix
+jdix schema > ~/.cache/jdix/config.schema.json
+```
+
+Use it with [Even Better TOML / Taplo](https://taplo.tamasfe.dev/) in VS Code or Neovim by adding a schema directive at the top of `jdix.toml` or `~/.config/jdix/config.toml` (use an absolute path — Taplo resolves relative paths against the TOML file and does not expand `~`):
+
+```toml
+#:schema /home/you/.cache/jdix/config.schema.json
+
+extra-substituters = ["https://my-team.cachix.org"]
+connect-timeout = 20
+```
+
+Or bind it globally in `.taplo.toml` (replacing `/home/you` with your home directory):
+
+```toml
+[[rule]]
+include = ["**/jdix.toml", "**/jdix.local.toml", "**/jdix/config.toml"]
+schema = { path = "/home/you/.cache/jdix/config.schema.json" }
+```
+
+## Shell completions (`jdix completion`)
+
+Generate self-contained completion scripts for `bash`, `zsh`, `fish`, `nu` (`nushell`), `elvish`, or `powershell` (`pwsh`):
+
+::: tabs
+== Bash
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+jdix completion bash > ~/.local/share/bash-completion/completions/jdix
+```
+== zsh
+```sh
+mkdir -p ~/.zfunc
+jdix completion zsh > ~/.zfunc/_jdix
+# Ensure ~/.zfunc is in $fpath before compinit in ~/.zshrc:
+# fpath=(~/.zfunc $fpath)
+# autoload -Uz compinit && compinit
+```
+== fish
+```fish
+mkdir -p ~/.config/fish/completions
+jdix completion fish > ~/.config/fish/completions/jdix.fish
+```
+== Nushell
+```nu
+let dir = ($nu.data-dir | path join "vendor/autoload")
+mkdir $dir
+jdix completion nushell | save -f ($dir | path join "jdix.nu")
+```
+== PowerShell
+```powershell
+jdix completion pwsh | Out-File -Encoding utf8 jdix.ps1
+# Source jdix.ps1 from your $PROFILE
+```
+:::

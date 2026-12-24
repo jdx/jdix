@@ -29,14 +29,26 @@ jdix dev .#docs -- npm run build
 
 Emit shell exports for your current shell or scripts without spawning a subshell:
 
+::: tabs
+== zsh
 ```sh
-jdix env --zsh
-jdix env --bash
-jdix env --fish
+eval "$(jdix env --zsh)"
+```
+== Bash
+```sh
+eval "$(jdix env --bash)"
+```
+== fish
+```fish
+jdix env --fish | source
+```
+== JSON
+```sh
 jdix env --json
 ```
+:::
 
-`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and without a yes to the project it leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work), except those with an earlier `env:<VAR>` grant, in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`. The values in the JSON are plain text: before you turn them into Bash or zsh code, [leave out the variables that are integers there](/architecture/security#code-bearing-environment-variables).
+`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook` (Bash only), and without a yes to the project it leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work), except those with an earlier `env:<VAR>` grant, in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`. The values in the JSON are plain text: before you turn them into Bash or zsh code, [leave out the variables that are integers there](/architecture/security#code-bearing-environment-variables).
 
 ## How `shellHook` and code-bearing env vars work
 
@@ -59,18 +71,38 @@ Merely discovering or entering a directory with a `flake.nix` never runs its `sh
 
 ## `direnv` (`use flake`) & `devenv`
 
-With the [opt-in `nix` symlink](/installation#optional-nix-shim-for-direnv-and-scripts) installed on `PATH` (or with a host Nix installation), `direnv`'s built-in `use flake` works out of the box:
+With the [opt-in `nix` symlink](/installation#optional-nix-shim-for-direnv-and-scripts) installed on `PATH`, `direnv`, `nix-direnv`, and `devenv` work out of the box without installing upstream Nix:
 
+```sh
+jdix shim install
+```
+
+::: tabs
+== direnv (`.envrc`)
 ```sh
 # .envrc
 use flake
 ```
-
 ```sh
 direnv allow
 ```
+== Named dev shell
+```sh
+# .envrc
+use flake .#ci
+```
+== devenv
+```sh
+# .envrc (standard devenv flake setup)
+use flake . --impure
+```
+:::
 
-In Nix-compatibility mode (`argv[0] == "nix"` or `jdix nix`), `jdix` implements the exact `nix print-dev-env`, `nix flake metadata`, and `nix profile wipe-history --profile <path>` stdout, stderr, `--json`, and exit-code contract expected by `direnv`, `nix-direnv`, and `devenv`.
+In Nix-compatibility mode (`argv[0] == "nix"` or `jdix nix`), `jdix` implements the exact `nix print-dev-env`, `nix flake metadata`, and `nix profile wipe-history --profile <path>` stdout, stderr, `--json`, and exit-code contract expected by `direnv`, `nix-direnv`, and `devenv`. See [Nix compatibility & migration](/guides/nix-compatibility) for full shim details.
+
+::: tip Note on network builders in `.envrc`
+Entering a directory via `direnv` never runs a project's `shellHook` or starts [networked fixed-output builders](/architecture/security#fixed-outputs-with-network-access) for an untrusted project. Run `jdix trust` (or `jdix dev`) once in the repo if your dev shell requires them.
+:::
 
 ## Fast warm activation
 

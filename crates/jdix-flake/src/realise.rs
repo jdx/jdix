@@ -643,7 +643,7 @@ impl Session {
     ) -> Result<Evaluation> {
         let (mut flake, applied) = self.open_source(flake)?;
         let inputs = Inputs::new(applied, missing);
-        let (resolved, reuse) = match self.find(&flake, &inputs.applied, installable) {
+        let (resolved, reuse) = match self.find(&flake, &inputs.applied, installable, fetches) {
             Found::Saved(resolved) => (*resolved, Some(Reuse::Hit)),
             Found::Evaluate(saving) => {
                 let fetched = inputs.fetch(self, &*self.report, &mut flake)?;
@@ -670,12 +670,14 @@ impl Session {
     }
 
     /// Look for the saved evaluation of an installable of an open flake,
-    /// before its inputs are fetched.
+    /// before its inputs are fetched. `fetches` is what the evaluation would
+    /// get, and then holds every source that a saved one fetched.
     pub(crate) fn find(
         &self,
         flake: &Flake,
         applied: &nix_config::Applied,
         installable: Installable<'_>,
+        fetches: &LockedFetches<'_, Send>,
     ) -> Found<'_> {
         if self.never_saved(flake).is_some() {
             return Found::Evaluate(None);
@@ -687,7 +689,7 @@ impl Session {
         let key = flake
             .snapshot
             .activation_key(&flake.root, &system, installable, &salt);
-        match cache.saved(&key, &flake.snapshot) {
+        match cache.saved_with_fetches(&key, &flake.snapshot, fetches) {
             Ok(resolved) => Found::Saved(Box::new(resolved)),
             Err(miss) => Found::Evaluate(Some(Saving { cache, salt, miss })),
         }
@@ -818,7 +820,7 @@ pub(crate) fn evaluate(
         return Ok((resolved, None));
     };
     let key = snapshot.activation_key(&flake.root, system, installable, &salt);
-    let found = cache.resolve_missed(&key, snapshot, miss, || {
+    let found = cache.resolve_missed_with_fetches(&key, snapshot, miss, || {
         snapshot.resolve_installable_traced(inputs, system, installable, Some(fetcher))
     })?;
     Ok((found.resolved, Some(found.reuse)))

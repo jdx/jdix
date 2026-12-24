@@ -40,6 +40,7 @@ export default defineConfig({
   description: siteDescription,
   lang: "en-US",
   lastUpdated: true,
+  srcExclude: ["design/**"],
   // Dark by default while still letting readers toggle light mode.
   appearance: "dark",
   cleanUrls: true,
@@ -72,6 +73,7 @@ export default defineConfig({
         items: [
           { text: "CLI commands", link: "/cli/" },
           { text: "Configuration", link: "/reference/configuration" },
+          { text: "Binary relocation", link: "/reference/relocation" },
           { text: "Rust libraries", link: "/reference/rust-api" },
           { text: "FAQ", link: "/faq" },
         ],
@@ -96,9 +98,12 @@ export default defineConfig({
           { text: "Flake projects", link: "/guides/flakes" },
           { text: "Dev shells & direnv", link: "/guides/dev-shells" },
           { text: "Using jdix with mise", link: "/guides/mise-integration" },
+          { text: "Nix compatibility & migration", link: "/guides/nix-compatibility" },
           { text: "Rootless & /nix/store", link: "/guides/system-store" },
           { text: "Caches & signed catalog", link: "/guides/caches-and-catalog" },
           { text: "CI, sandboxes & offline", link: "/guides/ci-and-offline" },
+          { text: "Editor & AI integration", link: "/guides/editor-and-ai" },
+          { text: "Troubleshooting", link: "/guides/troubleshooting" },
         ],
       },
       {
@@ -125,6 +130,7 @@ export default defineConfig({
             ],
           },
           { text: "Configuration", link: "/reference/configuration" },
+          { text: "Binary relocation", link: "/reference/relocation" },
           { text: "Rust libraries", link: "/reference/rust-api" },
           { text: "FAQ", link: "/faq" },
         ],
