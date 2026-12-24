@@ -1464,6 +1464,10 @@ mod tests {
             "/etc/fonts/fonts.conf",
             "/etc/zoneinfo/UTC",
             "/etc/zoneinfo/Europe/Berlin",
+            "/var/lib/cups",
+            "/run/systemd/resolve/stub-resolv.conf",
+            "/run/systemd/resolve/resolv.conf",
+            "/run/opengl-driver/share/egl/egl_external_platform.d/",
         ] {
             let root = tmp.path().join("out");
             fs::create_dir(&root).unwrap();
@@ -1472,7 +1476,7 @@ mod tests {
             // Would fail, or change a file of the system, through the link.
             open_up(&root, 0).unwrap();
             canonicalize(&root, 0).unwrap();
-            assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
+            assert_eq!(fs::read_link(&link).unwrap().as_os_str(), target);
             let mut nar = Vec::new();
             for t in [
                 "nix-archive-1",
@@ -1511,6 +1515,21 @@ mod tests {
         let root = tmp.path().join("out");
         fs::create_dir(&root).unwrap();
         for target in [
+            "/var/lib/cups/",
+            "/var/lib//cups",
+            "/var/lib/cups/x",
+            "/var/lib/cups/../cups",
+            "/var/lib",
+            "../../var/lib/cups",
+            "/run/systemd/resolve/stub-resolv.conf/",
+            "/run/systemd/resolve/resolv.conf/x",
+            "/run/systemd/resolve",
+            "../../run/systemd/resolve/resolv.conf",
+            "/run/opengl-driver/share/egl/egl_external_platform.d",
+            "/run/opengl-driver/share/egl/egl_external_platform.d//",
+            "/run/opengl-driver/share/egl/egl_external_platform.d/x",
+            "/run/opengl-driver/share/egl/",
+            "../../run/opengl-driver/share/egl/egl_external_platform.d/",
             "/proc/mounts/",
             "/proc/self/mounts",
             "../../proc/mounts",

@@ -66,7 +66,8 @@ impl DirectoryTimes {
 ///
 /// A link out of the prefix is followed as it is now. If it leads into the
 /// prefix only later, that isn't noticed: what such a path leads to can change
-/// without a new prefix, as in a Nix store.
+/// without a new prefix, as in a Nix store. One to a path of the system that
+/// NixOS links to is not followed and leads nowhere ([resolve]).
 fn stored(output: &Path, paths: &Paths) -> io::Result<BTreeSet<OsString>> {
     let names = paths.by_source.values().filter_map(|path| path.file_name());
     let (mut stored, short): (BTreeSet<_>, BTreeSet<_>) = names
@@ -90,8 +91,9 @@ fn stored(output: &Path, paths: &Paths) -> io::Result<BTreeSet<OsString>> {
             if !kind.is_symlink() {
                 continue;
             }
-            let target = match path.canonicalize() {
-                Ok(target) => target,
+            let target = match resolve(&path) {
+                Ok(Some(target)) => target,
+                Ok(None) => continue,
                 // It leads to no directory, so there is no time either.
                 Err(error) if leads_nowhere(&error) => continue,
                 Err(_) => return Ok(BTreeSet::new()),
@@ -110,6 +112,42 @@ fn stored(output: &Path, paths: &Paths) -> io::Result<BTreeSet<OsString>> {
         }
     }
     Ok(stored)
+}
+
+/// Like [Path::canonicalize], but None if a link on the way is one that must
+/// never be followed ([jdix_core::is_system_link]).
+fn resolve(path: &Path) -> io::Result<Option<PathBuf>> {
+    /// As many links as Linux follows.
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &Path| {
+        let parts = path.components().rev();
+        Vec::from_iter(parts.map(|part| part.as_os_str().to_owned()))
+    };
+    let mut real = PathBuf::new();
+    let mut rest = parts(path);
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            real.pop();
+            continue;
+        }
+        // The root replaces what is there.
+        let next = real.join(part);
+        if !next.symlink_metadata()?.is_symlink() {
+            real = next;
+            continue;
+        }
+        links += 1;
+        if links > MAX_LINKS {
+            return Err(rustix::io::Errno::LOOP.into());
+        }
+        let target = fs::read_link(&next)?;
+        if jdix_core::is_system_link(target.as_os_str().as_bytes()) {
+            return Ok(None);
+        }
+        rest.extend(parts(&target));
+    }
+    Ok(Some(real))
 }
 
 fn leads_nowhere(error: &io::Error) -> bool {
@@ -249,4 +287,49 @@ fn is_cache_name(name: &OsStr) -> bool {
         && rest
             .rsplit_once(".cache-")
             .is_some_and(|(_, version)| digits(version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    #[test]
+    fn resolves_links_but_never_one_to_the_system() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/file"), "").unwrap();
+        for (name, target) in [
+            ("up", "../a/./b/.."),
+            ("abs", root.join("a/b/").to_str().unwrap()),
+            ("chain", "up/../abs"),
+            ("root", "/"),
+            ("loop", "loop"),
+            ("none", "missing/x"),
+            ("under", "file/x"),
+        ] {
+            symlink(target, root.join("a").join(name)).unwrap();
+            let link = root.join("a").join(name);
+            let kind = |error: std::io::Error| error.raw_os_error();
+            assert_eq!(
+                resolve(&link).map_err(kind),
+                link.canonicalize().map(Some).map_err(kind),
+                "{name}"
+            );
+        }
+        // `/dev/null` is there on every system.
+        for target in ["/dev/null", "/var/lib/cups", "/etc/zoneinfo/UTC"] {
+            let link = root.join("system");
+            symlink(target, &link).unwrap();
+            symlink("../system", root.join("a/through")).unwrap();
+            assert_eq!(resolve(&link).unwrap(), None);
+            assert_eq!(resolve(&root.join("a/through")).unwrap(), None);
+            fs::remove_file(link).unwrap();
+            fs::remove_file(root.join("a/through")).unwrap();
+        }
+        assert_eq!(resolve(Path::new("/")).unwrap(), Some("/".into()));
+    }
 }
