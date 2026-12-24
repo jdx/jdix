@@ -120,7 +120,7 @@ fn has_wide_reference(bytes: &[u8]) -> bool {
 
 /// Whether contents that start with `head` are an archive or compressed.
 fn is_packed(head: &[u8]) -> bool {
-    let magic: [&[u8]; 20] = [
+    let magic: [&[u8]; 19] = [
         b"\x1f\x8b",           // gzip
         b"\x1f\x9d",           // compress
         b"\xfd7zXZ\0",         // xz
@@ -129,7 +129,6 @@ fn is_packed(head: &[u8]) -> bool {
         b"\x04\x22\x4d\x18",   // LZ4
         b"\x02\x21\x4c\x18",   // LZ4, legacy
         b"7z\xbc\xaf\x27\x1c", // 7-Zip
-        b"\x5d\0\0",           // LZMA
         b"LZIP",               // lzip
         b"\x89LZO\0",          // lzop
         b"PK\x05\x06",         // a ZIP without members
@@ -146,8 +145,30 @@ fn is_packed(head: &[u8]) -> bool {
     let skipped = matches!(head, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]);
     skipped
         || is_zlib(head)
+        || is_lzma(head)
         || magic.iter().any(|magic| head.starts_with(magic))
         || head.get(257..262) == Some(b"ustar")
+}
+
+/// Whether contents that start with `head` are an LZMA file. Its header has no
+/// magic number: a byte with the properties, the size of the dictionary and
+/// that of the contents, or all ones if it isn't known. The compressed data
+/// starts with a zero. Text has no zeros, and other data seldom fits.
+fn is_lzma(head: &[u8]) -> bool {
+    if head.starts_with(b"\x5d\0\0") {
+        return true;
+    }
+    let Some((header, [0, ..])) = head.split_at_checked(13) else {
+        return false;
+    };
+    // They are (pb * 5 + lp) * 9 + lc. liblzma has no lc + lp above 4, which
+    // tells ELF files apart.
+    let (literal, position) = (header[0] % 45 % 9, header[0] % 45 / 9);
+    let contents = u64::from_le_bytes(header[5..].try_into().unwrap());
+    header[0] < 9 * 5 * 5
+        && literal + position <= 4
+        // No sizes beyond 256 GiB.
+        && (contents == u64::MAX || (1..1 << 38).contains(&contents))
 }
 
 /// Whether contents that start with `head` are a zlib stream, as RFC 1950
