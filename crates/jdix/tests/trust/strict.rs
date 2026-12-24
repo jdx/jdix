@@ -1404,9 +1404,9 @@ fn every_message_with_a_trust_command_is_tested() {
 }
 
 /// A builder with network access starts by itself only for a trusted project.
-/// macOS always gets as far as that decision. Linux needs a pasta that jdix
-/// accepts, which only a real cache or the host has. The command that a refusal
-/// with strict trust names allows no code by itself.
+/// A host that lacks what such a builder needs says so only after that
+/// decision, and after those of --no-build and --offline. The command that a
+/// refusal with strict trust names allows no code by itself.
 #[test]
 fn network_builds_in_an_envrc_need_a_yes() {
     let fx = Fixture::new();
@@ -1460,20 +1460,34 @@ fn network_builds_in_an_envrc_need_a_yes() {
             store.set_answer(&fx.flake, answer, "test").unwrap();
         }
         let err = build(true, false);
-        if cfg!(target_os = "linux") && err.contains("needs pasta")
-            || err.contains("the build sandbox is unavailable")
-        {
+        if err.contains("the build sandbox is unavailable") {
             return;
         }
+        // No cache here has pasta. Another host may lack more.
+        let lacks = cfg!(target_os = "linux") && !std::path::Path::new("/usr/bin/pasta").exists();
         let trusted = answer == Some(jdix_trust::Answer::Trusted);
         assert_eq!(err.contains(refusal), !trusted, "{answer:?}: {err}");
+        if lacks {
+            assert_eq!(err.contains("(install passt)"), trusted, "{err}");
+        }
         assert_eq!(err.contains("(with network access)"), trusted, "{err}");
         if !trusted {
             assert!(err.contains(&format!("jdix trust {root}")), "{err}");
         }
         // A command that somebody asked for is no different from before.
         let err = build(false, false);
+        if err.contains("the build sandbox is unavailable") {
+            return;
+        }
         assert!(err.contains("(with network access)"), "{answer:?}: {err}");
+        for (flag, own) in [("--no-build", "(--no-build"), ("--offline", " offline: ")] {
+            let out = fx.jdix().args(["build", flag, ".#fetched"]).output();
+            let err = stderr(&out.unwrap());
+            assert!(
+                err.contains(own) && !err.contains("jdix needs"),
+                "{flag}: {err}"
+            );
+        }
     }
     let err = build(true, true);
     assert!(err.contains(refusal), "{err}");

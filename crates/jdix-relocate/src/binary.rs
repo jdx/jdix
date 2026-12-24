@@ -9,6 +9,7 @@ mod jimage;
 mod ocaml;
 pub(crate) mod phar;
 pub(crate) mod python;
+mod shared;
 pub(crate) mod snapshot;
 mod split;
 mod tex;
@@ -255,6 +256,9 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     let text = !bytes.starts_with(b"\x7fELF")
         && !is_macho(bytes)
         && (is_relocatable_text(bytes) || is_nul_list(bytes) || info::is_info(bytes));
+    if bytes.starts_with(b"\x7fELF") {
+        shared::check(&*bytes, paths)?;
+    }
     let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
     if !paths.rewrite(bytes)? && !split {
         return Ok(Rewritten::UNCHANGED);
@@ -1154,6 +1158,14 @@ pub(crate) fn check_large_archive(
     // Members are read and freed in turn, so there is no limit on them together.
     let ranges = Ranges::new(file, size, limit, u64::MAX)?;
     let checked = archive::validate(&ranges, first as usize);
+    ranges.result(checked)
+}
+
+/// Before relocating an ELF program too large to read whole: refuse one with a
+/// string that shares a part of a store path which `paths` do not keep.
+pub(crate) fn check_large_strings(file: &File, size: u64, paths: &Paths) -> io::Result<()> {
+    let ranges = Ranges::new(file, size, crate::tree::input_limit(), u64::MAX)?;
+    let checked = shared::check(&ranges, paths);
     ranges.result(checked)
 }
 

@@ -4,7 +4,7 @@
 //! realised path. A root record in `<root>/roots` names a link the user owns,
 //! such as `result` or a `--profile` generation. Collection keeps every prefix a
 //! live link points into and removes the rest.
-use crate::realise::{self, MARKER, Marker, Realised};
+use crate::realise::{self, KeptMarker, MARKER, Marker, Realised};
 use crate::{Error, Result};
 use jdix_core::FileLock;
 use rustix::fs::FlockOperation;
@@ -220,6 +220,22 @@ fn read_marker(dir: &Path) -> Option<Marker> {
     serde_json::from_slice(&fs::read(dir.join(MARKER)).ok()?).ok()
 }
 
+/// Whether this version relocated what is in the kept prefix `dir`.
+fn is_current(dir: &Path) -> bool {
+    let kept = fs::read(dir.join(MARKER)).ok();
+    let kept = kept.and_then(|kept| serde_json::from_slice::<KeptMarker>(&kept).ok());
+    kept.is_some_and(|kept| kept.transform_version == jdix_relocate::TRANSFORM_VERSION)
+}
+
+/// Whether an earlier version of jdix relocated a realised path of the store
+/// at `root`, which can have changed text in programs. Building the path from
+/// its flake relocates it again.
+pub fn is_outdated(root: &Path, realised: &Realised) -> bool {
+    let id = realised.path.strip_prefix(root).ok();
+    let id = id.and_then(|path| path.iter().next());
+    id.is_some_and(|id| !is_current(&root.join(id)))
+}
+
 /// Kept prefixes and their markers.
 fn prefixes(root: &Path) -> Result<Vec<(PathBuf, Option<Marker>)>> {
     let mut found = Vec::new();
@@ -282,7 +298,13 @@ fn touch_prefix_at(dir: &Path, now: u64) {
 
 /// Find a realised output by its logical path.
 pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
-    for (dir, marker) in prefixes(root)? {
+    let mut prefixes = prefixes(root)?;
+    // An earlier version may have changed text in programs.
+    prefixes.sort_by_cached_key(|(dir, marker)| {
+        let matches = marker.as_ref().is_some_and(|m| m.logical == logical);
+        !(matches && is_current(dir))
+    });
+    for (dir, marker) in prefixes {
         if let Some(marker) = marker
             && marker.logical == logical
             && marker.path.starts_with(&dir)
