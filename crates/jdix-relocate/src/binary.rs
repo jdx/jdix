@@ -23,7 +23,7 @@ use crate::{
 use memchr::memmem;
 use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
-use object::{LittleEndian, elf, macho, pod};
+use object::{BigEndian, LittleEndian, elf, macho, pod};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::File;
@@ -260,6 +260,10 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     if bytes.starts_with(b"\x7fELF") {
         check_elf(&*bytes)?;
+        // [snapshot::find] reads only little-endian ones.
+        if bytes[5] == elf::ELFDATA2MSB.0 && snapshot::has_version(bytes) {
+            return Err(unsupported("V8 startup snapshot in a big-endian ELF"));
+        }
         report.elf_files_changed += 1;
     } else if is_macho(bytes) {
         check_macho(bytes)?;
@@ -974,14 +978,20 @@ fn check_ghc_pkg_db(bytes: &[u8]) -> io::Result<usize> {
 // Read only the tables, never a whole segment.
 fn check_elf(file: &(impl Source + ?Sized)) -> io::Result<()> {
     match file.get(0..file.size().min(6)).as_deref() {
-        Some(b"\x7fELF\x02\x01") => check_segments::<elf::FileHeader64<LittleEndian>>(file),
-        Some(b"\x7fELF\x01\x01") => check_segments::<elf::FileHeader32<LittleEndian>>(file),
-        _ => Err(unsupported("expected a little-endian ELF")),
+        Some(b"\x7fELF\x02\x01") => {
+            check_segments::<elf::FileHeader64<LittleEndian>>(file, LittleEndian)
+        }
+        Some(b"\x7fELF\x01\x01") => {
+            check_segments::<elf::FileHeader32<LittleEndian>>(file, LittleEndian)
+        }
+        Some(b"\x7fELF\x02\x02") => check_segments::<elf::FileHeader64<BigEndian>>(file, BigEndian),
+        _ => Err(unsupported("expected a 64-bit or little-endian ELF")),
     }
 }
 
-fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
+fn check_segments<Elf: FileHeader>(
     file: &(impl Source + ?Sized),
+    endian: Elf::Endian,
 ) -> io::Result<()> {
     let malformed = |e: object::Error| invalid(e.to_string());
     let range = |offset: u64, size: u64| {
@@ -993,7 +1003,6 @@ fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
         0 => Some(Cow::Borrowed(&[][..])),
         _ => file.get(range(offset, size)?),
     };
-    let endian = LittleEndian;
     let header =
         read(0, size_of::<Elf>() as u64).ok_or_else(|| invalid("invalid ELF header size"))?;
     let header = Elf::parse(&*header).map_err(malformed)?;
