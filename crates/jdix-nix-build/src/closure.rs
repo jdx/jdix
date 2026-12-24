@@ -32,6 +32,7 @@ mod replay;
 mod siblings;
 mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
+use options::FixedBuilders;
 pub use options::{BuildDirs, ClosureOptions, PlanOptions};
 #[cfg(target_os = "linux")]
 pub(crate) use program::GoVendorEnv;
@@ -120,7 +121,7 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
     /// See [ClosureOptions::with_fixed_builders].
-    pub(crate) fixed_builders: bool,
+    pub(crate) fixed_builders: FixedBuilders,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -252,8 +253,9 @@ impl ClosurePlan {
     /// copies once it has checked that both have the same store path. Their
     /// sources must be in the cache unless supplied via [ClosureOptions::with_sources].
     /// An uncached fixed output joins the graph to be downloaded by
-    /// [crate::Fetcher] at execution. Its builder never runs, so its inputs
-    /// are never looked up, apart from a `mirror://` URL's mirrors list, which
+    /// [crate::Fetcher] at execution. Its builder does not run, unless
+    /// [ClosureOptions::with_fixed_builders] allows that and nothing else in the
+    /// closure can fetch the output, so its inputs are not looked up, apart from a `mirror://` URL's mirrors list, which
     /// must be in the cache. Builds see `/bin/sh` as the shell of the
     /// package's `stdenv`, like Nix's `sandbox-paths`. The shell must be in
     /// the closure and the cache. On macOS, where Seatbelt cannot place it
@@ -636,7 +638,10 @@ impl ClosurePlan {
                 match refused {
                     // Everything a native fetcher can do is planned, so
                     // builders may now provide the rest.
-                    Some(_) if fixed_builders && !fetchable.runs_builders() => {
+                    Some(_)
+                        if fixed_builders != FixedBuilders::Refuse
+                            && !fetchable.runs_builders() =>
+                    {
                         fetchable.run_builders();
                     }
                     Some(reason) => return Err(Unsupported(reason)),
@@ -871,6 +876,7 @@ impl ClosurePlan {
                 )?;
             }
         }
+        check_network_builds(sandboxed, !run.is_empty())?;
         // Only a sandboxed build or a development shell needs a shell.
         let shell = match needs_sandbox_shell(
             output.is_none(),
@@ -890,9 +896,9 @@ impl ClosurePlan {
             &mut local_sources,
         )?;
         #[cfg(target_os = "linux")]
-        let network = match run.is_empty() || !sandboxed {
+        let network = match run.is_empty() {
             true => None,
-            false => Some(cache.network_helper()?),
+            false => network_for(fixed_builders, cache.network_helper())?,
         };
         let sandbox_paths = shell
             .into_iter()
@@ -1069,9 +1075,11 @@ impl ClosurePlan {
     /// never reuses their outputs.
     /// Development shells, sandboxed apps and Go vendoring still need the
     /// sandbox: a [Self::for_dev_shell] plan refuses, so its input builders
-    /// always run in the sandbox.
+    /// always run in the sandbox. A plan with [Self::network_builds] refuses
+    /// too: their hash is only checked once they have run.
     pub fn without_sandbox(mut self) -> Result<Self, BuildError> {
         check_unsandboxed(self.system, self.shell_inputs.is_some())?;
+        check_network_builds(false, !self.network_builds.is_empty())?;
         self.sandboxed = false;
         Ok(self)
     }
@@ -2440,6 +2448,30 @@ fn check_unsandboxed(system: bool, dev_shell: bool) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// The builder of a fixed output with network access always runs in the
+/// sandbox.
+fn check_network_builds(sandboxed: bool, any: bool) -> Result<(), BuildError> {
+    if any && !sandboxed {
+        return Err(Unsupported(
+            "fixed-output builders with network access always run in the sandbox".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The helper for the plan's network builds, which only a replay can do
+/// without.
+#[cfg(target_os = "linux")]
+fn network_for(
+    builders: FixedBuilders,
+    helper: Result<NetworkHelper, BuildError>,
+) -> Result<Option<NetworkHelper>, BuildError> {
+    match helper {
+        Err(Unsupported(_)) if builders == FixedBuilders::Replay => Ok(None),
+        helper => helper.map(Some),
+    }
+}
+
 fn needs_sandbox_shell(dev_shell: bool, sandboxed: bool, has_local_build: bool) -> bool {
     dev_shell || (sandboxed && has_local_build)
 }
@@ -2586,6 +2618,29 @@ mod tests {
         assert!(!needs_sandbox_shell(false, true, false));
         assert!(!needs_sandbox_shell(false, false, true));
         assert!(!needs_sandbox_shell(false, false, false));
+    }
+
+    #[test]
+    fn network_builds_need_the_sandbox() {
+        assert!(check_network_builds(true, true).is_ok());
+        assert!(check_network_builds(false, false).is_ok());
+        assert!(matches!(
+            check_network_builds(false, true),
+            Err(Unsupported(message)) if message.contains("always run in the sandbox")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_replay_does_without_the_network_helper() {
+        let missing = || Err(Unsupported("no pasta".into()));
+        assert!(network_for(FixedBuilders::Run, missing()).is_err());
+        assert!(matches!(
+            network_for(FixedBuilders::Replay, missing()),
+            Ok(None)
+        ));
+        let broken = Err(Invalid("bad narinfo".into()));
+        assert!(network_for(FixedBuilders::Replay, broken).is_err());
     }
 
     #[test]

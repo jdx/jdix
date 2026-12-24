@@ -226,7 +226,8 @@ jdix downloads most fixed outputs itself. For a fetcher it does not know, it run
 - jdix lists these builds with `(with network access)` before they start, and refuses them with `--offline` or `--no-build`.
 - The output must match the pinned hash and may not refer to any store path.
 - Of the host's environment, only proxy variables and `GOPROXY` are passed on, and only if the derivation lists them in `impureEnvVars`.
-- On Linux the builder gets its own network namespace, connected by `pasta`. On both systems, services on this machine are out of reach.
+- On Linux the builder gets its own network namespace, connected by `pasta`. On both systems, services on this machine's own addresses are out of reach. Containers and virtual machines on this machine have addresses of their own and count as the local network.
+- These builders always run in the sandbox, also for library users who turn it off for other builds.
 
 ### macOS (Seatbelt)
 

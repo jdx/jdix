@@ -21,8 +21,10 @@ use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure}
 use crate::{BuildError, BuildPlan};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::{fs, io};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
 pub(super) const NAME: &str = "sandbox-exec";
@@ -169,17 +171,34 @@ const NETWORK: &str = r#"(allow system-socket)
 "#;
 
 /// pnpm 12 keeps locks in a directory of `/tmp` that is named after the user,
-/// whatever `TMPDIR` says. The user's own pnpm shares it, so a builder may
-/// not leave links there.
-fn pnpm_locks(uid: u32) -> String {
-    let locks = format!("(subpath \"/private/tmp/pnpm-store-operation-locks-{uid}\")");
-    format!(
-        "(allow file-read* file-write*
-  (require-all {locks}
-    (require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))))
-(deny file-link {locks})
+/// whatever `TMPDIR` says. The user's own pnpm shares it, so a builder may only
+/// have plain files there: no links, and no directory, which could be moved
+/// there with links in it. Neither may it make the directory itself, for the
+/// same reason, so this does. Nothing if it is not a directory of the user.
+fn pnpm_locks(uid: u32) -> io::Result<Option<String>> {
+    let locks = format!("/private/tmp/pnpm-store-operation-locks-{uid}");
+    match fs::DirBuilder::new().mode(0o700).create(&locks) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(&locks)?;
+    if !meta.is_dir() || meta.uid() != rustix::process::getuid().as_raw() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "(allow file-read* (literal \"{locks}\"))
+(allow file-read* file-write*
+  (require-all (regex #\"^{locks}/[^/]+$\") (vnode-type REGULAR-FILE)))
+(deny file-link (subpath \"{locks}\"))
 "
-    )
+    )))
+}
+
+/// Whether one of the store paths `read` is pnpm.
+fn has_pnpm(read: &[PathBuf]) -> bool {
+    read.iter()
+        .filter_map(|path| path.file_name()?.to_str()?.split_once('-'))
+        .any(|(_, name)| name.starts_with("pnpm-"))
 }
 
 fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
@@ -257,8 +276,11 @@ pub(crate) fn isolate_store_command(
     }
     if grants.network {
         profile.text.push_str(NETWORK);
-        let uid = rustix::process::getuid().as_raw();
-        profile.text.push_str(&pnpm_locks(uid));
+        if has_pnpm(read)
+            && let Some(rules) = pnpm_locks(rustix::process::getuid().as_raw())?
+        {
+            profile.text.push_str(&rules);
+        }
     }
     launch(profile, cwd, builder)
 }
@@ -296,7 +318,6 @@ fn launch(profile: Profile, cwd: &Path, builder: &Command) -> Result<Command, Bu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
 
@@ -371,7 +392,7 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&locks);
         let build = tempfile::tempdir().unwrap();
         let build = build.path().canonicalize().unwrap();
-        let rules = pnpm_locks(NOBODY);
+        let rules = pnpm_locks(NOBODY).unwrap().unwrap();
         let run = |script: &str| {
             Command::new(LAUNCHER)
                 .arg("-p")
@@ -388,16 +409,21 @@ pub(crate) mod tests {
                 .success()
         };
         let path = locks.display();
-        let written = run(&format!("mkdir {path} && echo x > {path}/lock"));
+        let written = run(&format!("mkdir -p {path} && echo x > {path}/lock"));
         let symlink = run(&format!("ln -s /etc/hosts {path}/link"));
         let hard_link = run(&format!("ln {path}/lock {path}/hard"));
         let build = build.display();
         let moved = run(&format!("echo x > {build}/a && ln {build}/a {path}/moved"));
+        let directory = run(&format!(
+            "mkdir {build}/d && ln -s /etc {build}/d/l && mv {build}/d {path}/d"
+        ));
+        let removed = run(&format!("rm {path}/lock && rmdir {path}"));
         let within = run(&format!("ln {build}/a {build}/b"));
         let other = run(&format!("mkdir {}", name(NOBODY - 1)));
         fs::remove_dir_all(&locks).unwrap();
         assert!(written);
         assert!(!symlink && !hard_link && !moved && !other);
+        assert!(!directory && !removed);
         assert!(within, "a builder may link its own files");
     }
 

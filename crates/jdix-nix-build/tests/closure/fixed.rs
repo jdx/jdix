@@ -1626,10 +1626,12 @@ fn a_fixed_output_builder_is_held_to_its_hash() {
     populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, TOOL]);
     add_passt(&mut cache);
     // It has a name server, but no variable that jdix does not pass on.
+    // One of the host replaces the derivation's.
+    let proxy = std::env::var("ftp_proxy").unwrap_or("kept".into());
     let script = |text: &str| {
         format!(
             "test -z \"${{MISE_PKG_TEST_STATIC_SH+x}}\" || exit 3\n\
-             test \"$ftp_proxy\" = kept || exit 5\n\
+             test \"$ftp_proxy\" = '{proxy}' || exit 5\n\
              read -r key _ < /etc/resolv.conf\ntest \"$key\" = nameserver || exit 4\n\
              echo '{text}' > $out\n"
         )

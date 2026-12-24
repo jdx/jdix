@@ -251,7 +251,7 @@ pub(super) struct Holder {
 }
 
 impl Holder {
-    fn start(scratch: bool, network: bool) -> Result<Self, String> {
+    pub(super) fn start(scratch: bool, network: bool) -> Result<Self, String> {
         let mut command = Command::new(LAUNCHER);
         // Root there is this user, which lets `mount` work and gives no
         // rights over the host.
@@ -295,8 +295,18 @@ impl Holder {
 
     /// `program` in the namespaces, as root there.
     fn enter(&self, program: &str) -> Command {
+        self.enter_namespaces(&[("--user=", "ns/user"), ("--mount=", "ns/mnt")], program)
+    }
+
+    /// `program` in the network of a holder that has its own, with the right
+    /// to change that network.
+    pub(super) fn enter_network(&self, program: &str) -> Command {
+        self.enter_namespaces(&[("--user=", "ns/user"), ("--net=", "ns/net")], program)
+    }
+
+    fn enter_namespaces(&self, namespaces: &[(&str, &str)], program: &str) -> Command {
         let mut command = Command::new(NSENTER);
-        for (option, entry) in [("--user=", "ns/user"), ("--mount=", "ns/mnt")] {
+        for (option, entry) in namespaces {
             let mut option = OsString::from(option);
             option.push(self.proc(entry));
             command.arg(option);
