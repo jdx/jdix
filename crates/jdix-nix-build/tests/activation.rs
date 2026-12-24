@@ -1071,8 +1071,20 @@ fn save_fetching(project: &Project) -> Result<ResolvedInstallable, Skipped> {
         .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&Source::new()))
         .unwrap();
     let key = project.key(DEFAULT, SYSTEM);
-    let stored = project.cache().store(&key, &flake, &traced, b"").unwrap();
-    stored.map(|()| traced.into_resolved())
+    // Without a fetcher no lookup returns it, so it is not saved either.
+    let cache = project.cache();
+    let stored = cache.store(&key, &flake, &traced, b"").unwrap();
+    assert_eq!(stored, Err(Skipped::Fetches));
+    let found = cache
+        .resolve_missed_with_fetches(&key, &flake, Miss::Absent, || {
+            Ok::<_, std::convert::Infallible>(traced)
+        })
+        .unwrap();
+    match found.reuse {
+        Reuse::Stored(_) => Ok(found.resolved),
+        Reuse::Skipped(_, skipped) => Err(skipped),
+        other => panic!("{other:?}"),
+    }
 }
 
 fn saved_with(project: &Project, source: &Source) -> Result<ResolvedInstallable, Miss> {
@@ -1100,6 +1112,33 @@ fn a_fetched_source_is_asked_for_again_before_reuse() {
         Lookup::Miss(found) => assert_eq!(found, miss),
         hit => panic!("{hit:?}"),
     }
+}
+
+/// A caller without a fetcher gets what it always got: no entry of its own.
+/// It also leaves the one that is there.
+#[test]
+fn a_caller_without_a_fetcher_neither_saves_nor_replaces_a_fetching_evaluation() {
+    let project = fetching(FETCHED);
+    let flake = project.snapshot();
+    let key = project.key(DEFAULT, SYSTEM);
+    let run = || {
+        let evaluate = || {
+            let inputs = flake.fetch(no_network).unwrap();
+            flake.resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&Source::new()))
+        };
+        project
+            .cache()
+            .resolve(&key, &flake, evaluate)
+            .unwrap()
+            .reuse
+    };
+    for _ in 0..2 {
+        assert_eq!(run(), Reuse::Skipped(Miss::Absent, Skipped::Fetches));
+    }
+    let resolved = save_fetching(&project).unwrap();
+    let miss = Miss::Fetch(format!("file+{FETCHED}"));
+    assert_eq!(run(), Reuse::Skipped(miss, Skipped::Fetches));
+    assert_eq!(saved_with(&project, &Source::new()), Ok(resolved));
 }
 
 #[test]

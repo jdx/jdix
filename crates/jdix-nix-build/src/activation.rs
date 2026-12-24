@@ -26,7 +26,8 @@
 //! keeps each request with the NAR hash and time of its answer, and
 //! [ActivationCache::saved_with_fetches] makes every request again through
 //! the caller's fetcher. Only the same answers are a hit. Without a fetcher
-//! such an entry is a miss.
+//! such an entry is a miss, so only
+//! [ActivationCache::resolve_missed_with_fetches] writes one.
 //!
 //! Any mismatch, unreadable entry or error is a miss, so the caller
 //! evaluates again; a lookup never returns a stale result.
@@ -270,8 +271,10 @@ pub struct CachedResolution {
 pub enum Skipped {
     /// The evaluation read derivation outputs.
     Imports,
-    /// Evaluated code fetched a source in a way that an entry cannot
-    /// describe, or whose URL may hold a secret.
+    /// Evaluated code fetched a source. Only
+    /// [ActivationCache::resolve_missed_with_fetches] saves such a result,
+    /// unless the URL may hold a secret or an entry cannot describe the
+    /// request.
     Fetches,
     /// The flake or the evaluation used a lock other than the lock file,
     /// from [LocalFlake::set_lock_override].
@@ -483,7 +486,10 @@ impl ActivationCache {
     }
 
     /// The second half of [Self::resolve]: evaluate after `miss`, which
-    /// [Self::saved] or [Self::saved_with_fetches] returned for this key and snapshot, and save the result.
+    /// [Self::saved] returned for this key and snapshot, and save the result.
+    /// The result of an evaluation that fetched sources is not saved, since
+    /// [Self::saved] would never return it. See
+    /// [Self::resolve_missed_with_fetches].
     pub fn resolve_missed<E>(
         &self,
         key: &ActivationKey<'_>,
@@ -491,8 +497,32 @@ impl ActivationCache {
         miss: Miss,
         evaluate: impl FnOnce() -> Result<TracedResolution, E>,
     ) -> Result<CachedResolution, E> {
+        self.evaluate_missed(key, flake, miss, evaluate, false)
+    }
+
+    /// Like [Self::resolve_missed], for a `miss` from
+    /// [Self::saved_with_fetches]. This also saves an evaluation that
+    /// fetched sources, for a later [Self::saved_with_fetches].
+    pub fn resolve_missed_with_fetches<E>(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+        miss: Miss,
+        evaluate: impl FnOnce() -> Result<TracedResolution, E>,
+    ) -> Result<CachedResolution, E> {
+        self.evaluate_missed(key, flake, miss, evaluate, true)
+    }
+
+    fn evaluate_missed<E>(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+        miss: Miss,
+        evaluate: impl FnOnce() -> Result<TracedResolution, E>,
+        with_fetches: bool,
+    ) -> Result<CachedResolution, E> {
         let traced = evaluate()?;
-        let reuse = match self.store(key, flake, &traced, b"") {
+        let reuse = match self.store_traced(key, flake, &traced, b"", with_fetches) {
             Ok(Ok(())) => Reuse::Stored(miss),
             Ok(Err(skipped)) => Reuse::Skipped(miss, skipped),
             Err(err) => Reuse::Failed(miss, err.to_string()),
@@ -550,6 +580,19 @@ impl ActivationCache {
         traced: &TracedResolution,
         payload: &[u8],
     ) -> Result<Result<(), Skipped>, BuildError> {
+        self.store_traced(key, flake, traced, payload, false)
+    }
+
+    // [Self::store]. An evaluation that fetched is saved only for a caller
+    // that looks it up with a fetcher.
+    fn store_traced(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+        traced: &TracedResolution,
+        payload: &[u8],
+        with_fetches: bool,
+    ) -> Result<Result<(), Skipped>, BuildError> {
         let resolved = traced.resolved();
         let reads = traced.reads();
         if traced.imported() || !resolved.closure.imported_outputs.is_empty() {
@@ -557,6 +600,9 @@ impl ActivationCache {
         }
         if traced.incomplete() {
             return Ok(Err(Skipped::Inputs));
+        }
+        if !with_fetches && !traced.fetches().is_empty() {
+            return Ok(Err(Skipped::Fetches));
         }
         let fetches = traced.fetches().iter().map(StoredFetch::new);
         let Some(fetches) = fetches.collect::<Option<Vec<_>>>() else {

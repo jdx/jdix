@@ -820,7 +820,7 @@ pub(crate) fn evaluate(
         return Ok((resolved, None));
     };
     let key = snapshot.activation_key(&flake.root, system, installable, &salt);
-    let found = cache.resolve_missed(&key, snapshot, miss, || {
+    let found = cache.resolve_missed_with_fetches(&key, snapshot, miss, || {
         snapshot.resolve_installable_traced(inputs, system, installable, Some(fetcher))
     })?;
     Ok((found.resolved, Some(found.reuse)))
