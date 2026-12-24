@@ -9,6 +9,8 @@ pub(crate) mod network;
 #[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
+mod umask;
+#[cfg(target_os = "linux")]
 mod view;
 #[cfg(target_os = "linux")]
 mod watch;
@@ -22,9 +24,58 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+pub(crate) use umask::start_build;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use umask::{hide_shells, own_umask};
+
 pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
 pub(super) const LAUNCH_ADVICE: &str = " (install Bubblewrap to build locally)";
+
+/// Where a host may keep a shell. A minimal container can have only one of
+/// these. Each knows all that the scripts here use.
+///
+/// With a socket as its input, which a development shell or an app can inherit,
+/// `bash -c` first runs the user's `~/.bashrc`, and does so outside the
+/// sandbox. Bash doesn't if it is called `sh`, but `nsenter`, `setsid` and
+/// Bubblewrap can't start it under another name than its own. `--norc` works
+/// everywhere.
+#[cfg(target_os = "linux")]
+const SHELLS: [Shell; 4] = [
+    &["/bin/sh"],
+    &["/usr/bin/sh"],
+    &["/bin/bash", "--norc"],
+    &["/usr/bin/bash", "--norc"],
+];
+
+/// The path of a shell and the options to start it with.
+#[cfg(target_os = "linux")]
+type Shell = &'static [&'static str];
+
+/// The host's shell, for scripts that run between jdix and Bubblewrap. A host
+/// without one still builds.
+#[cfg(target_os = "linux")]
+fn shell() -> Option<Shell> {
+    #[cfg(test)]
+    if let Some(forced) = tests::FORCED_SHELL.get() {
+        return forced;
+    }
+    first_shell(can_run)
+}
+
+/// Whether `path` is a file that this process may execute. An execute bit
+/// alone can be meant for somebody else.
+#[cfg(target_os = "linux")]
+fn can_run(path: &str) -> bool {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    Path::new(path).is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn first_shell(runs: impl Fn(&str) -> bool) -> Option<Shell> {
+    SHELLS.into_iter().find(|shell| runs(shell[0]))
+}
 
 /// Bubblewrap refuses more arguments than this. The sandboxed command counts,
 /// and so does every argument read through `--args`.
@@ -1508,6 +1559,9 @@ mod tests {
         /// of its own choice.
         pub(super) static FORCED: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
+        /// What [shell] finds in this thread, in place of the host's.
+        pub(super) static FORCED_SHELL: std::cell::Cell<Option<Option<super::Shell>>> =
+            const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn store_plan(name: &str) -> StorePlan {
@@ -1936,6 +1990,34 @@ mod tests {
             Duration::from_secs(20),
         );
         assert_eq!(missing.has("--chmod"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_shell_that_runs_is_used() {
+        for (index, shell) in SHELLS.into_iter().enumerate() {
+            let found = first_shell(|path| SHELLS[index..].iter().any(|shell| shell[0] == path));
+            assert_eq!(found, Some(shell));
+        }
+        assert_eq!(first_shell(|_| false), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shell_must_be_a_file_that_this_user_may_execute() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!can_run(dir.path().to_str().unwrap()));
+        let path = dir.path().join("sh");
+        assert!(!can_run(path.to_str().unwrap()));
+        fs::write(&path, "").unwrap();
+        // With 611, everybody may execute it but its owner, who runs this. Root
+        // may execute what anybody may.
+        let root = rustix::process::geteuid().is_root();
+        for (mode, runs) in [(0o644, false), (0o611, root), (0o700, true)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(can_run(path.to_str().unwrap()), runs, "{mode:o}");
+        }
     }
 
     #[test]

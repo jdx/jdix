@@ -13,7 +13,7 @@
 //! was about to start when jdix died can still run for some milliseconds in its
 //! sandbox, until this has ended it.
 
-use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, count_arguments};
+use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, Shell, count_arguments, shell};
 use command_fds::{CommandFdExt, FdMapping};
 use std::ffi::OsStr;
 use std::io;
@@ -25,7 +25,6 @@ use std::process::Command;
 /// digit in a redirection.
 const READ_FD: i32 = 6;
 const WRITE_FD: i32 = 7;
-const SHELL: &str = "/bin/sh";
 /// The options a watched Bubblewrap gets. The shell may export variables of
 /// its own, so Bubblewrap clears the environment.
 const OPTIONS: [&str; 3] = ["--clearenv", "--json-status-fd", "7"];
@@ -50,7 +49,8 @@ pub(super) fn become_program(closed: &str) -> String {
 /// can't start another process ends, and then its trap starts the program, or
 /// goes on without one. Bash first tries for 15 seconds, so without a watcher
 /// the program only starts if jdix is still the parent.
-fn start(umask: &str) -> String {
+fn start(umask: &str, shell: Shell) -> String {
+    let shell = shell.join(" ");
     let program = become_program("5<&- 6<&-");
     format!(
         r#"
@@ -68,7 +68,7 @@ trap 'run "$@"' EXIT
 exec 5</proc/self/stat
 trap '' HUP INT QUIT TERM
 s=/usr/bin/setsid; [ -x $s ] || s=
-$s /bin/sh -c "$watch" sh "$jdix" "$$" <&6 >/dev/null 2>&1 3<&- 4<&- 6<&- 7<&- 8<&- 9<&- &
+$s {shell} -c "$watch" sh "$jdix" "$$" <&6 >/dev/null 2>&1 3<&- 4<&- 6<&- 7<&- 8<&- 9<&- &
 run "$@"
 "#
     )
@@ -139,9 +139,9 @@ read -r child <&4 && kill -9 "$inner"
 /// `sandbox`, which starts Bubblewrap, with `mappings` attached and a watcher
 /// beside it if that is possible. The process it starts still becomes
 /// Bubblewrap. `more` is as for [count_arguments]. A `build` runs with the umask
-/// Nix gives its builders, whatever jdix's own is. Anything else inherits it,
-/// and so does a build on a host without [SHELL]: only a program between jdix
-/// and Bubblewrap can set it without changing it for all of jdix.
+/// Nix gives its builders, whatever jdix's own is. Anything else inherits it.
+/// On a host without a [shell] there is no watcher, and [super::umask] sets the
+/// umask of a build when it starts.
 pub(super) fn watched(
     launcher: &Launcher,
     sandbox: Command,
@@ -151,9 +151,13 @@ pub(super) fn watched(
 ) -> io::Result<Command> {
     let umask = if build { "umask 022" } else { "" };
     let mut command = sandbox;
-    if can_watch(launcher, &command, more) {
-        let mut watched = Command::new(SHELL);
-        watched.env_clear().args(["-c", &start(umask), "sh", WATCH]);
+    let shell = shell();
+    if let Some(shell) = shell.filter(|_| can_watch(launcher, &command, more)) {
+        let mut watched = Command::new(shell[0]);
+        watched
+            .env_clear()
+            .args(&shell[1..])
+            .args(["-c", &start(umask, shell), "sh", WATCH]);
         watched.arg(std::process::id().to_string());
         let mut found = false;
         for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
@@ -178,15 +182,16 @@ pub(super) fn watched(
             });
         }
         command = watched;
-    } else if build && Path::new(SHELL).exists() {
-        let mut shell = Command::new(SHELL);
-        shell
+    } else if let Some(shell) = shell.filter(|_| build) {
+        let mut first = Command::new(shell[0]);
+        first
             .env_clear()
+            .args(&shell[1..])
             .args(["-c", &format!("{umask}\n{}", become_program("")), "sh"])
             .arg(command.get_program())
             .args(command.get_args());
-        agent_bridle_fdguard::deny_inherited_fds(&mut shell);
-        command = shell;
+        agent_bridle_fdguard::deny_inherited_fds(&mut first);
+        command = first;
     }
     if !mappings.is_empty() {
         command.fd_mappings(mappings).map_err(io::Error::other)?;
@@ -201,15 +206,14 @@ pub(super) fn watched(
 fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
     launcher.has(OPTIONS[0]) == Some(true)
         && launcher.has(OPTIONS[1]) == Some(true)
-        && Path::new(SHELL).exists()
         && Path::new("/proc/self/stat").exists()
         && count_arguments(command, more) + OPTIONS.len() <= MAX_ARGUMENTS
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{FORCED, bubblewrap_arguments, starter, store_plan};
-    use super::super::{Workspace, go_vendor_command, program_command};
+    use super::super::tests::{FORCED, FORCED_SHELL, bubblewrap_arguments, starter, store_plan};
+    use super::super::{SHELLS, Workspace, can_run, go_vendor_command, program_command};
     use super::*;
     use crate::{LocalObject, StorePlan};
     use rustix::process::{
@@ -224,6 +228,7 @@ mod tests {
     use std::process::{Child, ChildStdout, Stdio};
     use std::time::{Duration, Instant};
 
+    const SHELL: &str = "/bin/sh";
     const TASK: &str = "JDIX_TEST_KILLED_SANDBOX";
     /// Precedes what [waits_for_jdix] prints, unlike the test harness.
     const MARK: &str = "JDIX_TEST_NUMBER=";
@@ -886,6 +891,82 @@ mod tests {
     }
 
     #[test]
+    fn no_shell_runs_the_users_startup_file() {
+        if unavailable() {
+            return;
+        }
+        // Without a watcher no shell comes before a development shell.
+        if !can_watch(&Launcher::ask(), &Command::new(LAUNCHER), 0) {
+            eprintln!("skipped: no watcher here");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mark = root.path().join("mark");
+        fs::write(root.path().join(".bashrc"), ": >\"$HOME/mark\"\n").unwrap();
+        // Whether the file ran, with a socket as input as under Node.
+        let runs_it = |command: &mut Command| {
+            let (input, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+            let output = command
+                .env("HOME", root.path())
+                .stdin(std::os::fd::OwnedFd::from(input))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            (fs::remove_file(&mark).is_ok(), output.stdout)
+        };
+        let plan = plan(root.path(), 3, "echo started");
+        let objects: Vec<_> = plan.closure.values().cloned().collect();
+        for shell in SHELLS {
+            if !can_run(shell[0]) {
+                continue;
+            }
+            if shell[0].ends_with("bash") {
+                let mut bash = Command::new(shell[0]);
+                if !runs_it(bash.env_clear().args(["-c", ":"])).0 {
+                    eprintln!("skipped: {} never runs the file", shell[0]);
+                    continue;
+                }
+            }
+            FORCED_SHELL.set(Some(Some(shell)));
+            for view in [false, true] {
+                FORCED.set(Some(view));
+                let made = plan.dev_command(&root.path().join("etc"), None, None, None, 1);
+                let (mut dev, _lower) = made.unwrap();
+                let program = program_command(Path::new("/x"), &objects, &["x"]).unwrap();
+                let (ran, output) = runs_it(&mut dev);
+                assert_eq!(output, b"started\n");
+                assert!(!ran, "{shell:?} {view}");
+                for command in [&dev, &program] {
+                    // The ones inside find the file through the user database.
+                    let mut args = std::iter::once(command.get_program())
+                        .chain(command.get_args())
+                        .take_while(|arg| *arg != OsStr::new(LAUNCHER));
+                    let mut shells = 0;
+                    while let Some(arg) = args.next() {
+                        if arg == shell[0] {
+                            shells += 1;
+                            for option in &shell[1..] {
+                                assert_eq!(args.next().unwrap(), *option);
+                            }
+                        }
+                    }
+                    let script = command
+                        .get_args()
+                        .nth(shell.len())
+                        .unwrap()
+                        .to_str()
+                        .unwrap();
+                    assert!(script.contains(&format!("$s {} -c", shell.join(" "))));
+                    let used = command.get_args().any(|arg| arg == "/usr/bin/nsenter");
+                    assert_eq!(shells, 1 + usize::from(used));
+                    // A host may refuse a view, which is then left out.
+                    assert!(view || !used);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_first_environment_of_a_large_sandbox_is_empty() {
         if unavailable() || sizes("build").len() == 1 {
             return;
@@ -913,7 +994,7 @@ mod tests {
             for (jdix, expected) in [(std::process::id(), "[a b][c]"), (1, "")] {
                 let mut command = Command::new("/usr/bin/prlimit");
                 command.args(["--nproc=1", "--"]).arg(&shell);
-                command.args(["-c", &start(""), "sh", WATCH, &jdix.to_string()]);
+                command.args(["-c", &start("", &[SHELL]), "sh", WATCH, &jdix.to_string()]);
                 command.args(["/usr/bin/printf", "[%s]", "a b", "c"]);
                 attach(&mut command);
                 let output = command.output().unwrap();
