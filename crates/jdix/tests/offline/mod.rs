@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 
 /// A build of `attr` with `--offline` and only a cache on the network, which
 /// then answers nothing. `keys` replaces the trusted ones.
-fn offline_command(fx: &Fixture, attr: &str, keys: Option<&str>) -> Command {
+pub(crate) fn offline_command(fx: &Fixture, attr: &str, keys: Option<&str>) -> Command {
     let mut command = command(fx, attr);
     let config = command
         .get_envs()

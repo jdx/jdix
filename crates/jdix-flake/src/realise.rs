@@ -988,6 +988,31 @@ impl Shared {
     }
 }
 
+/// An object that is in the shared store with other contents than signed.
+struct Damaged {
+    /// Its store path.
+    path: String,
+    there: PathBuf,
+    reason: String,
+}
+
+/// The object in the shared `store` that made an install or a restore fail.
+fn damaged_object(store: &Path, err: &BuildError) -> Option<Damaged> {
+    let BuildError::Cache(jdix_store::Error::Store { path, source }) = err else {
+        return None;
+    };
+    let there = store.join(path.strip_prefix("/nix/store/")?);
+    let damaged = matches!(
+        source.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+    );
+    (damaged && there.symlink_metadata().is_ok()).then(|| Damaged {
+        path: path.clone(),
+        there,
+        reason: source.to_string(),
+    })
+}
+
 /// Receipts for one identity, under an exclusive lock on the runtime
 /// directory. Open one per process at a time: a second open waits for the
 /// first. Use [Self::read_for] and [Self::publish_for] for other records.
@@ -1621,6 +1646,7 @@ impl Session {
         };
         let go_proxy = PublicGoProxy::undecided();
         // A record that no longer restores vouches for nothing: build afresh.
+        let mut damage = None;
         let restored = runtime.read::<Local>().and_then(|saved| {
             let Some(saved) = saved else {
                 return Ok(None);
@@ -1651,7 +1677,11 @@ impl Session {
                 &self.client.borrow(),
                 jdix_nix_build::BuildDirs::new(&store, &builds),
                 options,
-            )?;
+            );
+            let package = package.inspect_err(|err| {
+                damage = damaged_object(&runtime.store, err)
+                    .and_then(|object| self.offline_damage(&object));
+            })?;
             Ok(Some((package, saved)))
         });
         match restored {
@@ -1676,7 +1706,14 @@ impl Session {
                 return Ok(path);
             }
             Ok(None) => {}
-            Err(err) => self.report.debug(&format!("restoring {logical}: {err}")),
+            Err(err) => {
+                // A new plan needs the same object. Stop while the finished
+                // build is still there for when it is repaired.
+                if let Some(damage) = damage {
+                    return Err(damage);
+                }
+                self.report.debug(&format!("restoring {logical}: {err}"));
+            }
         }
         if !is_fixed_output(closure, name) {
             require_sandbox()?;
@@ -1761,36 +1798,24 @@ impl Session {
         store: &Path,
         mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> Result<T> {
-        use jdix_nix_build::BuildError::Cache;
         let mut repaired = BTreeSet::new();
         loop {
-            let (path, source) = match install() {
-                Err(Cache(jdix_store::Error::Store { path, source })) => (path, source),
+            let err = match install() {
+                Err(err) => err,
                 result => return result.map_err(Error::from),
             };
-            let there = path
-                .strip_prefix("/nix/store/")
-                .map(|name| store.join(name))
-                .filter(|there| there.symlink_metadata().is_ok());
-            let damaged = matches!(
-                source.kind(),
-                io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
-            );
-            let Some(there) = there.filter(|_| damaged && !repaired.contains(&path)) else {
-                return Err(jdix_nix_build::BuildError::from(jdix_store::Error::Store {
-                    path,
-                    source,
-                })
-                .into());
+            let object = damaged_object(store, &err);
+            let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
+                return Err(err.into());
             };
-            // A cache on this machine can still have it.
-            let local = |base: &String| base.starts_with("file://");
-            if self.settings.offline && !self.substituters.borrow().iter().any(local) {
-                return Err(Error::msg(format!(
-                    "{path} is damaged ({source}) in {}, and jdix can't download it again offline",
-                    there.display()
-                )));
+            if let Some(damage) = self.offline_damage(&object) {
+                return Err(damage);
             }
+            let Damaged {
+                path,
+                there,
+                reason: source,
+            } = object;
             jdix_store::remove_damaged(store, &path).map_err(|err| {
                 Error::msg(format!(
                     "{path} is damaged ({source}), and {} could not be removed: {err}",
@@ -1802,6 +1827,22 @@ impl Session {
             ));
             repaired.insert(path);
         }
+    }
+
+    /// The error for a damaged object that no cache can send again now.
+    fn offline_damage(&self, object: &Damaged) -> Option<Error> {
+        // A cache on this machine can still have it.
+        let local = |base: &String| base.starts_with("file://");
+        if !self.settings.offline || self.substituters.borrow().iter().any(local) {
+            return None;
+        }
+        Some(Error::msg(format!(
+            "{} is damaged ({}) in {}, and jdix can't download it again offline. \
+             The next build without --offline repairs it",
+            object.path,
+            object.reason,
+            object.there.display()
+        )))
     }
 
     /// The id of a prefix just written, unless this host makes every later

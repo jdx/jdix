@@ -278,24 +278,64 @@ fn damage_is_named_offline() {
     let Some(fx) = fixture(COPY) else { return };
     assert_eq!(text(&build(&fx)), "first\n");
     damage(&fx);
-    let mut command = fx.jdix();
-    let config = command
-        .get_envs()
-        .find(|(name, _)| *name == "NIX_CONFIG")
-        .and_then(|(_, value)| value?.to_str())
-        .unwrap()
-        .replace("file://", "https://localhost:1");
-    // Offline, a cache on the network answers nothing, so this can only ask for
-    // what the finished build has. That one is damaged.
-    let out = command
-        .env("NIX_CONFIG", config)
-        .args(["--offline", "nix", "build", "--no-link", ".#local"])
-        .output()
-        .unwrap();
-    assert_ne!(out.status.code(), Some(0), "{}", stderr(&out));
-    // It is still there for when there is a network again.
-    assert!(data(&fx).exists());
+    // With the metadata of the objects, and without, as after an update from a
+    // release that didn't keep it.
+    // The second try with each finds the finished build still there.
+    for kept in [true, true, false, false] {
+        if !kept && fx.root.join("runtime/narinfos").exists() {
+            remove(&fx.root.join("runtime/narinfos"));
+        }
+        let out = crate::offline::offline_command(&fx, "local", None).output();
+        let out = out.unwrap();
+        let err = stderr(&out);
+        assert_ne!(out.status.code(), Some(0), "{err}");
+        let error = &err[err.find("error: ").unwrap()..];
+        assert!(error.contains(&name_of(&fx, "sh")), "{err}");
+        assert!(
+            error.contains("The next build without --offline repairs it"),
+            "{err}"
+        );
+        assert_eq!(error.matches("is damaged").count(), 1, "{err}");
+        // It is still there for when there is a network again.
+        assert!(data(&fx).exists());
+    }
     assert_eq!(text(&build(&fx)), "first\n");
+    let out = crate::offline::offline_command(&fx, "local", None).output();
+    assert_eq!(text(&out.unwrap()), "first\n");
+}
+
+/// Both are trusted, and signed other contents for one path. Each project gets
+/// those of its own cache, though the shared store has room for only one.
+#[test]
+fn two_caches_can_differ_about_a_path() {
+    let Some(fx) = fixture(r#"read data < "$tool/data"; echo "$data" > "$out""#) else {
+        return;
+    };
+    let other = fx.base.join("other-cache");
+    fs::create_dir(&other).unwrap();
+    let shell = crate::sandbox_shell().unwrap();
+    let bin = Node::Dir(vec![("sh", Node::File(shell, true))]);
+    let file = Node::File(b"other\n".to_vec(), false);
+    let tree = Node::Dir(vec![("bin", bin), ("data", file)]);
+    let key = crate::support::KEY_NAME;
+    fx.publish_to(&other, "sh", &tree, &fx.trusted, key);
+    fx.publish_to(&other, "stdenv", &Node::Dir(vec![]), &fx.trusted, key);
+    for round in 0..4 {
+        edit(&fx, &format!("{round}"));
+        let mut command = command(&fx, "local");
+        if round % 2 == 1 {
+            let config = command
+                .get_envs()
+                .find(|(name, _)| *name == "NIX_CONFIG")
+                .and_then(|(_, value)| value?.to_str())
+                .unwrap()
+                .replace(fx.cache.to_str().unwrap(), other.to_str().unwrap());
+            command.env("NIX_CONFIG", config);
+        }
+        let out = command.output().unwrap();
+        let expected = if round % 2 == 1 { "other\n" } else { "data\n" };
+        assert_eq!(text(&out), expected);
+    }
 }
 
 /// Let the automatic collection run after every command.
