@@ -906,6 +906,22 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "/run/opengl-driver/share/egl/egl_external_platform.d/x",
         "/run/opengl-driver/share/egl/",
         "../../run/opengl-driver/share/egl/egl_external_platform.d/",
+        "/etc/environment/",
+        "/etc//environment",
+        "/etc/environment.d",
+        "/etc",
+        "../etc/environment",
+        "../../etc/environment",
+        "../../../../etc/environment",
+        "../../../../../etc/environment",
+        "./../../../etc/environment",
+        "../.././../etc/environment",
+        "../..//../etc/environment",
+        "../../../etc/environment/",
+        "../../../etc/../etc/environment",
+        "../../../etc/passwd",
+        "../../../dev/null",
+        "bin/../../../../etc/environment",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let store = temp.path().join("store");
@@ -921,6 +937,8 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "/run/systemd/resolve/stub-resolv.conf",
         "/run/systemd/resolve/resolv.conf",
         "/run/opengl-driver/share/egl/egl_external_platform.d/",
+        "/etc/environment",
+        "../../../etc/environment",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let store = temp.path().join("store");
@@ -943,6 +961,10 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         ("/etc/zoneinfo/UTC", true),
         ("/var/lib/cups", false),
         ("/var/lib/cups", true),
+        ("/etc/environment", false),
+        ("/etc/environment", true),
+        ("../../etc/environment", false),
+        ("../../etc/environment", true),
         ("/run/systemd/resolve/stub-resolv.conf", false),
         ("/run/systemd/resolve/stub-resolv.conf", true),
         ("/run/systemd/resolve/resolv.conf", false),
@@ -967,6 +989,76 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         };
         assert!(result.is_err());
         assert!(store.join(NAME).symlink_metadata().is_err());
+    }
+}
+
+/// systemd has `lib/environment.d/99-environment.conf`, which climbs from its
+/// place in the Nix store to `/`. In a private store the same text leads to
+/// some other file, which nothing may read or change.
+#[test]
+fn a_link_climbing_to_etc_environment_is_only_text() {
+    const TARGET: &str = "../../../../../etc/environment";
+    let archive = |target: &str| {
+        let directory = ["(", "type", "directory", "entry", "(", "name"];
+        let mut parts = Vec::new();
+        for name in ["lib", "environment.d"] {
+            parts.extend(directory);
+            parts.extend([name, "node"]);
+        }
+        parts.extend(directory);
+        parts.extend(["99-environment.conf", "node"]);
+        parts.extend(["(", "type", "symlink", "target", target, ")"]);
+        parts.extend([")"; 6]);
+        nar(&parts)
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("a/b/store");
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    // Where the link leads from there, with a mode that a repair would change.
+    let decoy = temp.path().join("a/etc/environment");
+    fs::create_dir(decoy.parent().unwrap()).unwrap();
+    fs::write(&decoy, "decoy").unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = decoy.metadata().unwrap();
+
+    let bytes = archive(TARGET);
+    let cache = Cache::new(&bytes, &bytes);
+    let installed = cache.install(&store).unwrap();
+    let root = &installed[0].path;
+    let link = root.join("lib/environment.d/99-environment.conf");
+    assert_eq!(fs::read_link(&link).unwrap().as_os_str(), TARGET);
+    assert_eq!(fs::read(&link).unwrap(), b"decoy");
+    // Hashed again from the disk, as signed.
+    assert_eq!(cache.install(&store).unwrap(), installed);
+    let after = decoy.metadata().unwrap();
+    assert_eq!(
+        (after.mode(), after.mtime(), after.mtime_nsec()),
+        (before.mode(), before.mtime(), before.mtime_nsec())
+    );
+    // The absolute form isn't what the cache signed.
+    let directory = link.parent().unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink("/etc/environment", &link).unwrap();
+    nar::normalize_mtime(&link).unwrap();
+    nar::normalize_mtime(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(cache.install(&store).is_err());
+
+    for bad in [
+        "../../../etc/environment",
+        "../../../../etc/environment",
+        "../../../../../../etc/environment",
+        "../../../../../etc/passwd",
+    ] {
+        let bytes = archive(bad);
+        let store = temp.path().join("bad");
+        assert!(Cache::new(&bytes, &bytes).install(&store).is_err(), "{bad}");
+        assert!(!store.join(NAME).exists());
+    }
+    jdix_core::sealed::wait_until_sealed(root);
+    for path in [root.clone(), root.join("lib"), directory.to_owned()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
 

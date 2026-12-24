@@ -453,7 +453,10 @@ ln -s /proc/mounts "$out/mtab" && ln -s /etc/zoneinfo/UTC "$out/localtime"
 ln -s /etc/fonts/fonts.conf "$out/fonts.conf" && ln -s /var/lib/cups "$out/cups"
 ln -s /run/systemd/resolve/stub-resolv.conf "$out/resolv.conf"
 ln -s /run/systemd/resolve/resolv.conf "$out/dnsmasq-resolv.conf"
-ln -s /run/opengl-driver/share/egl/egl_external_platform.d/ "$out/egl""#,
+ln -s /run/opengl-driver/share/egl/egl_external_platform.d/ "$out/egl"
+ln -s /etc/environment "$out/environment"
+mkdir -p "$out/lib/environment.d"
+ln -s ../../../../../etc/environment "$out/lib/environment.d/99-environment.conf""#,
             )
             .unwrap();
         let output = &built.outputs["out"];
@@ -469,6 +472,11 @@ ln -s /run/opengl-driver/share/egl/egl_external_platform.d/ "$out/egl""#,
                 "egl",
                 "/run/opengl-driver/share/egl/egl_external_platform.d/",
             ),
+            ("environment", "/etc/environment"),
+            (
+                "lib/environment.d/99-environment.conf",
+                "../../../../../etc/environment",
+            ),
         ] {
             let kept = fs::read_link(output.object.path.join(name)).unwrap();
             assert_eq!(kept.as_os_str(), target);
@@ -481,6 +489,9 @@ ln -s /run/opengl-driver/share/egl/egl_external_platform.d/ "$out/egl""#,
         r#"ln -s /dev/null "$out""#,
         r#"ln -s /proc/mounts "$out""#,
         r#"ln -s /var/lib/cups "$out""#,
+        r#"ln -s /etc/environment "$out""#,
+        r#"ln -s ../../etc/environment "$out""#,
+        r#"mkdir "$out" && ln -s ../../../../etc/environment "$out/environment""#,
         r#"mkdir "$out" && ln -s /var/lib/cups/ "$out/cups""#,
         r#"mkdir "$out" && ln -s /run/opengl-driver/share/egl/egl_external_platform.d "$out/egl""#,
     ] {
