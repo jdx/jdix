@@ -146,10 +146,23 @@ const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfig
 /// rule wins, and `localhost` stands for every address of this host, so its
 /// services stay out of reach. The same rules with `ip` in place of `tcp` and
 /// `udp` do not deny anything. The socket is the system's resolver.
+///
+/// `trustd.agent` checks certificates for programs that use the system's
+/// verifier, as nixpkgs' Yarn Berry fetcher does.
+///
+/// pnpm 12 keeps locks in a directory of `/tmp`, whatever `TMPDIR` says. The
+/// user's own pnpm shares it, so a builder may not leave links there.
 const NETWORK: &str = r#"(allow system-socket)
 (allow network-outbound (remote tcp "*:*") (remote udp "*:*"))
 (deny network-outbound (remote tcp "localhost:*") (remote udp "localhost:*"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow mach-lookup (global-name "com.apple.trustd.agent"))
+(allow file-read* file-write*
+  (require-all
+    (regex #"^/private/tmp/pnpm-store-operation-locks-[0-9]+(/|$)")
+    (require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))))
+(deny file-link)
+(allow file-read-metadata (literal "/private/tmp") (literal "/tmp"))
 (allow file-read*
   (literal "/private/etc/hosts")
   (literal "/private/etc/resolv.conf")
@@ -338,6 +351,35 @@ pub(crate) mod tests {
         // A staged root may itself be a link into another staged root.
         std::os::unix::fs::symlink("tool", store.join("alias")).unwrap();
         plan(store, script)
+    }
+
+    /// A link there could lead the user's own pnpm to another file.
+    #[test]
+    fn network_builds_leave_no_links_in_the_locks_of_pnpm() {
+        // Not the directory of a real user.
+        let locks = PathBuf::from("/private/tmp/pnpm-store-operation-locks-4294967294");
+        let _ = fs::remove_dir_all(&locks);
+        let run = |script: &str| {
+            Command::new(LAUNCHER)
+                .arg("-p")
+                .arg(format!(
+                    "(version 1)(allow default)(deny file-write*){NETWORK}"
+                ))
+                .args(["/bin/sh", "-c", script])
+                .current_dir("/private/tmp")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let path = locks.display();
+        let written = run(&format!("mkdir {path} && echo x > {path}/lock"));
+        let symlink = run(&format!("ln -s /etc/hosts {path}/link"));
+        let hard_link = run(&format!("ln {path}/lock {path}/hard"));
+        let outside = run("mkdir /private/tmp/pnpm-store-operation-locks-x");
+        fs::remove_dir_all(&locks).unwrap();
+        assert!(written);
+        assert!(!symlink && !hard_link && !outside);
     }
 
     /// The rule that keeps this host's services out of reach depends on how

@@ -694,6 +694,13 @@ impl StorePlan {
                 env.insert(name.to_owned(), value);
             }
         }
+        // Mix takes its lock with a socket on the loopback interface, which a
+        // macOS sandbox can't have to itself. Nothing else uses this build's
+        // directories, so it needs no lock.
+        if cfg!(target_os = "macos") && drv.pin.is_some() {
+            env.entry("MIX_OS_CONCURRENCY_LOCK".into())
+                .or_insert_with(|| "0".into());
+        }
         env.insert("NIX_LOG_FD".into(), "2".into());
         env.insert("TERM".into(), "xterm-256color".into());
 
