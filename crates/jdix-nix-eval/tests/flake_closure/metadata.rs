@@ -791,3 +791,68 @@ fn a_flakehub_release_can_be_locked_without_its_time() {
         assert!(eval(locked).is_err(), "{key}");
     }
 }
+
+// Nix 2.36.0 neither applies nor mentions the settings of an input. It checks their
+// types only while it locks the input, not in a flake that is locked already.
+#[test]
+fn settings_of_inputs_are_ignored_whatever_they_are() {
+    use jdix_nix_eval::verified::{Installable, ResolvedInstallable, resolve_installable};
+    let resolve = |settings: [&str; 3]| -> Result<ResolvedInstallable, Error> {
+        let [root, dep, deep] = settings.map(|text| format!("{{ {text}"));
+        let deep = archive(&[(
+            "flake.nix",
+            &format!("{deep} outputs = {{ self }}: {{ label = \"child\"; }}; }}"),
+        )]);
+        let dep = archive(&[(
+            "flake.nix",
+            &format!(
+                r#"{dep} inputs.deep.url = "github:example/deep";
+                outputs = {{ self, deep }}: {{ inherit (deep) label; }}; }}"#
+            ),
+        )]);
+        let root = format!(
+            r#"{root} inputs.dep.url = "github:example/dep";
+            outputs = {{ self, dep }}: {{ packages.x86_64-linux.default = derivation {{
+              name = dep.label; system = "x86_64-linux"; builder = "/never";
+            }}; }}; }}"#
+        );
+        let mut nodes = json!({
+            "dep": super::github("dep", &dep.hash),
+            "deep": super::github("deep", &deep.hash),
+        });
+        nodes["dep"]["inputs"] = json!({"deep":"deep"});
+        let lock = lock(nodes, json!({"dep":"dep"}));
+        let root = archive(&[("flake.nix", &root), ("flake.lock", &lock)]);
+        let [root, dep, deep] =
+            [&root, &dep, &deep].map(|data| LargeSource::verify(&data.nar, &data.hash).unwrap());
+        let inputs = BTreeMap::from([("dep".to_owned(), &dep), ("deep".to_owned(), &deep)]);
+        let package = Installable::Package("");
+        resolve_installable(&lock, &root, &inputs, super::SYSTEM, package)
+    };
+    let plain = resolve([""; 3]).unwrap();
+    assert!(plain.ignored_nix_config.is_empty());
+    for settings in [
+        r#"nixConfig.extra-trusted-substituters = [ "https://cache.example.invalid" ];"#,
+        "nixConfig = { sandbox = false; pure-eval = false; allow-import-from-derivation = true; };",
+        "nixConfig.unknown = { a = 1; };",
+        "nixConfig.unknown = x: x;",
+        r#"nixConfig.extra-substituters = [ "https://${throw "not read"}" ];"#,
+        r#"nixConfig.${throw "not read"} = 1;"#,
+        r#"nixConfig = rec { unknown = throw "not read"; };"#,
+        r#"nixConfig = throw "not read";"#,
+        "nixConfig = 1;",
+    ] {
+        for all in [["", settings, ""], ["", "", settings]] {
+            assert_eq!(resolve(all).unwrap(), plain, "{settings}");
+        }
+        // Those of the flake itself could apply.
+        let error = resolve([settings, "", ""]).unwrap_err();
+        assert!(error.to_string().contains("unsupported"), "{error}");
+    }
+    // Names that are reported for the root are also reported here.
+    let known =
+        r#"nixConfig = { extra-substituters = [ "https://a.invalid" ]; sandbox = false; };"#;
+    let known = resolve(["", known, ""]).unwrap();
+    assert_eq!(known.ignored_nix_config, ["extra-substituters"]);
+    assert_eq!(known.closure, plain.closure);
+}
