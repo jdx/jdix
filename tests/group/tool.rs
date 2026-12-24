@@ -2,7 +2,8 @@ use super::{
     SYSTEM, base64, directory, directory_with_mode, fresh_root, private_dir, signed_cache, writable,
 };
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, SelectError, ToolRecord, select, select_tool, select_tool_locked,
+    LargeSource, SelectError, ToolError, ToolRecord, select, select_tool, select_tool_explained,
+    select_tool_locked,
 };
 use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
@@ -55,6 +56,120 @@ fn chooses_the_declared_binary_and_a_single_program_name() {
     }
     // Named library selection must not force program metadata.
     assert!(select(&source, SYSTEM, "invalid", "out").is_ok());
+}
+
+// nixpkgs' nodejs takes over the attributes of nodejs-slim, drvAttrs and all
+// included. Its ruby has a set with `__toString` as its version.
+#[test]
+fn a_package_can_carry_the_attributes_of_another_one() {
+    let module = r#"{ system, ... }:
+      let
+        mk = name: outputs: derivation { inherit name system outputs; builder = "/never-run"; };
+        slim = mk "slim-1.0" [ "out" "bin" ] // { version = "1.0"; };
+        tool = mk "tool-1.0" [ "out" ];
+      in {
+        wrapper = tool // {
+          inherit (slim) version drvAttrs all;
+          pname = "tool";
+          npm = throw "use slim.npm";
+        };
+        text = tool // { version = { major = "4"; __toString = self: "${self.major}.0.10"; }; };
+      }"#;
+    let nar = archive(module);
+    let source = source(&nar);
+    let wrapper = select_tool(&source, SYSTEM, "wrapper").unwrap().record();
+    let text = select_tool(&source, SYSTEM, "text").unwrap().record();
+    assert_eq!(wrapper.main_program, "tool");
+    assert_eq!(wrapper.selection.output, "out");
+    assert!(wrapper.selection.drv_path.ends_with("-tool-1.0.drv"));
+    assert_eq!(wrapper.selection.drv_path, text.selection.drv_path);
+    assert_eq!(wrapper.selection.store_path, text.selection.store_path);
+    assert_eq!(text.selection.version, "4.0.10");
+}
+
+#[test]
+fn the_error_says_which_condition_failed() {
+    let module = r#"{ system, ... }:
+      let
+        mk = attrs: derivation ({ name = "a-1"; inherit system; builder = "/never-run"; } // attrs)
+          // { version = "1"; };
+        tool = mk {};
+        other = mk { name = "b-1"; };
+        split = mk { outputs = [ "out" "bin" ]; };
+      in {
+        inherit tool;
+        text = "tool";
+        plain = { type = "text"; };
+        path = tool // { outPath = other.outPath; };
+        drv = tool // { drvPath = "/nix/store/00000000000000000000000000000000-a-1.drv"; };
+        swapped = tool // { drvPath = other.drvPath; };
+        out = tool // { out = other.out; };
+        hidden = split // { outputs = [ "out" ]; };
+        invented = tool // { outputs = [ "out" "bin" ]; bin = tool.out // { outputName = "bin"; }; };
+        system = mk { system = "other"; };
+        relabeled = mk { system = "other"; } // { inherit system; };
+        none = mk { outputs = [ "lib" ]; };
+        version = tool // { version = null; };
+        set = tool // { version = { major = "1"; }; };
+        program = tool // { meta.mainProgram = null; };
+        escape = tool // { meta.mainProgram = "../a"; };
+        unfree = throw "Refusing to evaluate package 'a-1' because it has an unfree license\na) To allow it, set X";
+        loop = let f = x: f x; in f 1;
+      }"#;
+    let nar = archive(module);
+    let source = source(&nar);
+    let explain = |attr: &str| select_tool_explained(&source, SYSTEM, attr).unwrap_err();
+    assert!(select_tool_explained(&source, SYSTEM, "tool").is_ok());
+    let outputs = "its outputs differ from those of its derivation";
+    for (attr, reason) in [
+        ("plain", "it is not a derivation"),
+        ("path", "its outPath differs from that of its derivation"),
+        ("drv", "its drvPath does not come from a derivation"),
+        ("swapped", outputs),
+        ("out", outputs),
+        ("hidden", outputs),
+        ("invented", outputs),
+        ("system", "it is for another system"),
+        ("relabeled", "it is for another system"),
+        ("none", "its derivation does not have the requested output"),
+        ("version", "its version is not a printable string"),
+        ("program", "its main program is not a string"),
+        ("escape", "its main program is not a plain file name"),
+    ] {
+        let error = explain(attr);
+        assert!(
+            matches!(error, ToolError::Invalid(found) if found == reason),
+            "{attr}: {error}"
+        );
+        assert!(
+            matches!(
+                select_tool(&source, SYSTEM, attr),
+                Err(SelectError::InvalidOutput)
+            ),
+            "{attr}"
+        );
+    }
+    let error = explain("unfree");
+    assert!(matches!(error, ToolError::Refused(_)));
+    assert_eq!(
+        error.to_string(),
+        "nixpkgs refuses this package: \
+         Refusing to evaluate package 'a-1' because it has an unfree license"
+    );
+    for attr in ["text", "set", "loop", "missing"] {
+        let error = explain(attr);
+        assert!(
+            matches!(error, ToolError::Evaluation(_) | ToolError::Invalid(_)),
+            "{attr}: {error}"
+        );
+    }
+    for attr in ["unfree", "loop", "missing"] {
+        assert!(matches!(
+            select_tool(&source, SYSTEM, attr),
+            Err(SelectError::Evaluation(_))
+        ));
+    }
+    assert!(matches!(explain("a..b"), ToolError::InvalidRequest));
 }
 
 #[test]

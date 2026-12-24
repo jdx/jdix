@@ -65,6 +65,7 @@ type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
+const BULK_STEP: usize = 256;
 // The value of a field that Nix has only if a tarball's server named a
 // commit, which fetchers do not report. Even its presence is unknown. See
 // `sets::optional` for the rules that every operation on sets follows.
@@ -212,6 +213,10 @@ struct Eval<'a> {
     positions: position::Positions<'a>,
     order: &'a IdentifierOrder,
     budget: usize,
+    // The part of the budget that large single charges can take.
+    bulk: usize,
+    // How many thunks the arena can hold.
+    thunks: usize,
     depth_limit: usize,
     toml_bytes: usize,
     json_bytes: usize,
@@ -300,9 +305,22 @@ pub(crate) fn archive<'a>(
     target: crate::CompatibilityTarget,
     limits: &crate::archive::Limits,
 ) -> Result<Value> {
+    archive_with_derivations(expr, bundle, target, limits).map(|found| found.value)
+}
+
+/// Like [archive], and return the derivations that the value names.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn archive_with_derivations<'a>(
+    expr: &'a Expr,
+    bundle: &'a Bundle<'a>,
+    target: crate::CompatibilityTarget,
+    limits: &crate::archive::Limits,
+) -> Result<crate::ArchiveEvaluation> {
     let (mut eval, globals) = Eval::new_archive(expr, bundle, target, limits)?;
     let head = eval.evaluate(expr, &globals, 0)?;
-    eval.materialize(head, &mut Vec::new())
+    let value = eval.materialize(head, &mut Vec::new())?;
+    let derivations = eval.identities.named_in(&value);
+    Ok(crate::ArchiveEvaluation { value, derivations })
 }
 
 /// Evaluate an expression string for display, optionally selecting a
@@ -384,6 +402,8 @@ impl<'a> Eval<'a> {
         eval.target = Some(target);
         eval.depth_limit = limits.depth;
         eval.budget = limits.work;
+        eval.bulk = limits.bulk;
+        eval.thunks = limits.thunks;
         eval.toml_bytes = limits.toml_bytes;
         eval.json_bytes = limits.json_bytes;
         Ok((eval, globals))
@@ -404,6 +424,8 @@ impl<'a> Eval<'a> {
             positions: position::Positions::default(),
             order,
             budget: WORK_BUDGET,
+            bulk: usize::MAX,
+            thunks: usize::MAX,
             depth_limit: 96,
             toml_bytes: DEFAULT_TOML_BYTES,
             json_bytes: crate::parse::MAX_SOURCE,
@@ -610,7 +632,23 @@ impl<'a> Eval<'a> {
 
     // Bound work, including expansion of shared subtrees and repeated concatenation.
     fn charge(&mut self, cost: usize) -> Result<()> {
+        if self.heap.len() > self.thunks {
+            return Err(Error::Limit);
+        }
         self.budget = self.budget.checked_sub(cost).ok_or(Error::Limit)?;
+        // One charge above this is mostly bytes that the step copies or scans.
+        if cost > BULK_STEP {
+            let bulk = self.bulk.checked_sub(cost - BULK_STEP);
+            self.bulk = bulk.ok_or(Error::Limit)?;
+        }
+        Ok(())
+    }
+
+    // Append to a string or list that can grow by many small pieces. Every
+    // byte counts as bulk work, however short the piece is.
+    fn charge_append(&mut self, bytes: usize) -> Result<()> {
+        self.budget = self.budget.checked_sub(bytes).ok_or(Error::Limit)?;
+        self.bulk = self.bulk.checked_sub(bytes).ok_or(Error::Limit)?;
         Ok(())
     }
 

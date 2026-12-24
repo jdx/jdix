@@ -823,6 +823,50 @@ fn only_closure_planning_gets_the_larger_work_budget() {
     }
 }
 
+#[test]
+fn only_nixpkgs_selection_limits_copies_and_thunks() {
+    use crate::archive::ArchiveProfile;
+
+    let files = BTreeMap::from([(crate::bundle::ROOT.into(), "{}".into())]);
+    let bundle = Bundle::new(&files).unwrap();
+    let new = |profile: ArchiveProfile| {
+        let target = crate::CompatibilityTarget::Nix2_36;
+        let root = bundle.root().unwrap();
+        Eval::new_archive(root, &bundle, target, &profile.limits())
+            .unwrap()
+            .0
+    };
+    const COPIES: usize = 640 << 20;
+    // One long copy counts without the fixed part of a step's cost. The bytes
+    // of an append all count, so many short pieces are no way around it.
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    eval.charge(COPIES + 256).unwrap();
+    eval.charge(256).unwrap();
+    assert!(matches!(eval.charge(257), Err(Error::Limit)));
+    assert!(matches!(eval.charge_append(1), Err(Error::Limit)));
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    eval.charge_append(COPIES - 1).unwrap();
+    eval.charge_append(1).unwrap();
+    assert!(matches!(eval.charge_append(1), Err(Error::Limit)));
+    // The whole work budget is available in small steps.
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    for _ in 0..320 * super::WORK_BUDGET / 256 {
+        eval.charge(256).unwrap();
+    }
+    assert!(matches!(eval.charge(1), Err(Error::Limit)));
+
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    eval.thunks = eval.heap.len();
+    eval.charge(1).unwrap();
+    eval.push(Thunk::Busy);
+    assert!(matches!(eval.charge(1), Err(Error::Limit)));
+    assert_eq!(new(ArchiveProfile::NixpkgsSelection).thunks, 8 << 20);
+    for profile in [ArchiveProfile::Standard, ArchiveProfile::Nixpkgs] {
+        let eval = new(profile);
+        assert_eq!((eval.bulk, eval.thunks), (usize::MAX, usize::MAX));
+    }
+}
+
 #[cfg(test)]
 mod charges {
     use super::{Error, Evaluated, Result};

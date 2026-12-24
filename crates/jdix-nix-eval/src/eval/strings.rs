@@ -82,19 +82,19 @@ impl<'a> Eval<'a> {
                 if output.is_empty() {
                     output.origin = text.origin;
                 }
-                self.charge(text.text.len())?;
+                self.charge_append(text.text.len())?;
                 output.push_str(&text.text);
             }
             Head::ContextString(text, context) => {
                 self.merge_context(&mut output.context, &context)?;
-                self.charge(text.len())?;
+                self.charge_append(text.len())?;
                 output.push_str(&text);
             }
             Head::ByteString(bytes, context) => {
                 if let Some(context) = context {
                     self.merge_context(&mut output.context, &context)?;
                 }
-                self.charge(bytes.len())?;
+                self.charge_append(bytes.len())?;
                 output.push_bytes(&bytes);
             }
             _ => return Err(Error::Type("string")),
@@ -130,11 +130,11 @@ impl<'a> Eval<'a> {
             if index > 0 {
                 match &sep {
                     Sep::Utf8(sep) => {
-                        self.charge(sep.len())?;
+                        self.charge_append(sep.len())?;
                         output.push_str(sep);
                     }
                     Sep::Bytes(sep) => {
-                        self.charge(sep.len())?;
+                        self.charge_append(sep.len())?;
                         output.push_bytes(sep);
                     }
                 }

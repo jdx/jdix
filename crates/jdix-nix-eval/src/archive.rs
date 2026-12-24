@@ -1,5 +1,6 @@
 use crate::{CompatibilityTarget, Error, Result, Value, bundle, eval, parse};
 use jdix_store::source::LargeSource;
+use std::collections::BTreeMap;
 
 /// Resource budgets for explicit, verified archive evaluation. A Nix
 /// expression cannot select or raise its own limits.
@@ -11,6 +12,16 @@ pub enum ArchiveProfile {
     /// Allow deeper imports and a larger aggregate source tree. This does
     /// not enable any additional language features or grant host access.
     Nixpkgs,
+    /// Select one package from a nixpkgs source that the caller pinned by
+    /// hash. Allows 4,096 files, 6,144 lookup paths, 24 MiB of ordinary
+    /// source, 2,097,152 tokens, 8 MiB per JSON document and 320 times the
+    /// basic work budget. Two larger modules, such as the Hackage package
+    /// set, can have up to 16 MiB each. Depth and stack are those of
+    /// [Self::Nixpkgs]. It also limits copied text and lists to 640 MiB and
+    /// evaluation to 8,388,608 thunks. The worst hostile expression measured
+    /// on x86_64 Linux had a peak of 1.7 GiB. Don't use it for a source that a
+    /// project chooses.
+    NixpkgsSelection,
 }
 
 pub(crate) const MAX_MANIFEST: usize = 8 << 20;
@@ -28,6 +39,12 @@ pub(crate) struct Limits {
     pub(crate) module_bytes: usize,
     pub(crate) tokens: usize,
     pub(crate) work: usize,
+    /// The part of `work` that single charges above 256 units can take, each
+    /// counted without its first 256. Copying long strings and lists fills
+    /// memory about four times as fast as other work.
+    pub(crate) bulk: usize,
+    /// Thunks in the evaluator's arena, which keeps every one until the end.
+    pub(crate) thunks: usize,
 }
 
 // The depth limit is what keeps a runaway recursion from overflowing the
@@ -142,6 +159,26 @@ impl ClosureProfile {
     }
 }
 
+/// A value from [CompatibilityTarget::evaluate_archive_with_derivations].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ArchiveEvaluation {
+    pub value: Value,
+    /// Each derivation that evaluation computed and whose `.drv` path is a
+    /// string in the value, by that path. A `.drv` path that the expression
+    /// only wrote as text is not here.
+    pub derivations: BTreeMap<String, ArchiveDerivation>,
+}
+
+/// What a derivation itself says, whatever attributes a package puts over it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ArchiveDerivation {
+    pub system: String,
+    /// The store path of each output, by output name.
+    pub outputs: BTreeMap<String, String>,
+}
+
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
     /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call in
@@ -166,6 +203,23 @@ impl CompatibilityTarget {
             eval::archive(&expr, &bundle, self, &limits)
         })
     }
+
+    /// Evaluate as in [Self::evaluate_archive_with_profile], and also report
+    /// the derivations whose `drvPath` is in the value. A package set can
+    /// replace every attribute of a derivation, including `drvAttrs` and
+    /// `outPath`. Compare those attributes with this record.
+    pub fn evaluate_archive_with_derivations(
+        self,
+        expression: &str,
+        source: &LargeSource<'_>,
+        profile: ArchiveProfile,
+    ) -> Result<ArchiveEvaluation> {
+        let limits = profile.limits();
+        on_worker(&limits, || {
+            let (bundle, expr) = bundle::Bundle::from_archive(expression, source, &limits)?;
+            eval::archive_with_derivations(&expr, &bundle, self, &limits)
+        })
+    }
 }
 
 impl ArchiveProfile {
@@ -183,6 +237,8 @@ impl ArchiveProfile {
                 module_bytes: parse::MAX_SOURCE,
                 tokens: parse::MAX_TOKENS,
                 work: eval::WORK_BUDGET,
+                bulk: usize::MAX,
+                thunks: usize::MAX,
             },
             ArchiveProfile::Nixpkgs => Limits {
                 large_set: false,
@@ -198,6 +254,31 @@ impl ArchiveProfile {
                 // tokens across 439 files, within the 6 MiB source budget.
                 tokens: 576 * 1024,
                 work: 144 * eval::WORK_BUDGET,
+                bulk: usize::MAX,
+                thunks: usize::MAX,
+            },
+            // The highest use in 1,243 selections from nixpkgs dd3cfca
+            // (181 common tools on three systems and 700 random packages):
+            // 2,001 files, 3,083 paths, 11,446,335 bytes, 981,727 tokens,
+            // 4,245,396 thunks and a 7,590,571-byte JSON index of R packages.
+            // Tools written in Haskell need the Hackage set. yt-dlp needs
+            // most among the common tools: 2.54 billion work units, of which
+            // 563,706,601 are bulk. Four of the random packages need more.
+            // The worst hostile expression found takes 1,758 MiB: list
+            // copies, then dense syntax, then JSON objects with short names.
+            ArchiveProfile::NixpkgsSelection => Limits {
+                large_set: true,
+                json_bytes: MAX_MANIFEST,
+                files: 4096,
+                paths: 6144,
+                bytes: 24 << 20,
+                module_bytes: 3 << 20,
+                tokens: 2 << 20,
+                // Not above usize::MAX on 32-bit targets.
+                work: eval::WORK_BUDGET.saturating_mul(320),
+                bulk: 640 << 20,
+                thunks: 8 << 20,
+                ..ArchiveProfile::Nixpkgs.limits()
             },
         }
     }
@@ -243,6 +324,7 @@ mod tests {
         for (limits, tokens) in [
             (ArchiveProfile::Standard.limits(), 131_072),
             (ArchiveProfile::Nixpkgs.limits(), 589_824),
+            (ArchiveProfile::NixpkgsSelection.limits(), 2_097_152),
             (ClosureProfile::Standard.limits(), 1_048_576),
             (ClosureProfile::Nixpkgs.limits(), 6_291_456),
         ] {
@@ -262,6 +344,7 @@ mod tests {
         for (limits, bytes) in [
             (ArchiveProfile::Standard.limits(), eval::DEFAULT_TOML_BYTES),
             (ArchiveProfile::Nixpkgs.limits(), 512 * 1024),
+            (ArchiveProfile::NixpkgsSelection.limits(), 512 * 1024),
             (ClosureProfile::Standard.limits(), 512 * 1024),
             (ClosureProfile::Nixpkgs.limits(), 2 << 20),
         ] {
@@ -276,6 +359,11 @@ mod tests {
             (
                 ArchiveProfile::Nixpkgs.limits(),
                 parse::MAX_SOURCE,
+                NIXPKGS_DEPTH,
+            ),
+            (
+                ArchiveProfile::NixpkgsSelection.limits(),
+                MAX_MANIFEST,
                 NIXPKGS_DEPTH,
             ),
             (ClosureProfile::Standard.limits(), 3 << 20, 512),

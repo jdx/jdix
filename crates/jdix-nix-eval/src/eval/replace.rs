@@ -45,7 +45,7 @@ impl<'a> Eval<'a> {
                 self.charge(1 + pattern.len().min(rest.len()))?;
                 if let Some(tail) = rest.strip_prefix(pattern.as_bytes()) {
                     let value = self.replace_string(*replacement, depth, Some(&mut context))?;
-                    self.charge(value.len())?;
+                    self.charge_append(value.len())?;
                     output.extend_from_slice(value.as_bytes());
                     if pattern.is_empty() {
                         // An empty match also copies one input byte, and

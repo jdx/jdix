@@ -34,14 +34,71 @@ pub fn select_tool(
     system: &str,
     attr: &str,
 ) -> Result<Tool, SelectError> {
+    Ok(select_tool_explained(source, system, attr)?)
+}
+
+/// Why [select_tool_explained] selected nothing.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ToolError {
+    #[error("invalid nixpkgs system, attribute path or output name")]
+    InvalidRequest,
+    /// nixpkgs itself throws, for example for a package that is unfree,
+    /// broken, removed or not available on the system. The message is the
+    /// first line of the one in nixpkgs, since the others are about Nix
+    /// settings that the selection does not read.
+    #[error("nixpkgs refuses this package: {}", first_line(.0))]
+    Refused(jdix_nix_eval::Error),
+    #[error("cannot evaluate nixpkgs: {0}")]
+    Evaluation(jdix_nix_eval::Error),
+    /// The package evaluates, but is not a derivation that can be selected.
+    /// This says which condition failed.
+    #[error("cannot select this nixpkgs package: {0}")]
+    Invalid(&'static str),
+}
+
+impl From<jdix_nix_eval::Error> for ToolError {
+    fn from(error: jdix_nix_eval::Error) -> Self {
+        match error.root() {
+            jdix_nix_eval::Error::Throw(_) => Self::Refused(error),
+            _ => Self::Evaluation(error),
+        }
+    }
+}
+
+impl From<ToolError> for SelectError {
+    fn from(error: ToolError) -> Self {
+        match error {
+            ToolError::InvalidRequest => Self::InvalidRequest,
+            ToolError::Refused(error) | ToolError::Evaluation(error) => Self::Evaluation(error),
+            ToolError::Invalid(_) => Self::InvalidOutput,
+        }
+    }
+}
+
+fn first_line(error: &jdix_nix_eval::Error) -> String {
+    let message = error.root().to_string();
+    let first = message.trim_start().lines().next();
+    first.unwrap_or_default().trim_end().to_owned()
+}
+
+/// Like [select_tool], but the error says which condition failed, and tells a
+/// package that nixpkgs refuses from one that cannot be evaluated.
+pub fn select_tool_explained(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+) -> Result<Tool, ToolError> {
     let (output, program) = evaluate(source, system, attr, None)?;
-    let main_program = program.ok_or(SelectError::InvalidOutput)?;
+    let main_program = program.ok_or(ToolError::Invalid("it has no main program"))?;
     if matches!(main_program.as_str(), "" | "." | "..")
         || main_program.len() > 255
         || main_program.contains(['/', '\\'])
         || main_program.chars().any(char::is_control)
     {
-        return Err(SelectError::InvalidOutput);
+        return Err(ToolError::Invalid(
+            "its main program is not a plain file name",
+        ));
     }
     Ok(Tool {
         output,
