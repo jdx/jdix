@@ -59,6 +59,13 @@ pub(crate) fn find(bytes: &[u8]) -> Vec<Range<usize>> {
     found
 }
 
+/// Whether a file has a version of V8 as a snapshot does, in any byte order.
+pub(crate) fn has_version(bytes: &[u8]) -> bool {
+    V8.iter()
+        .flat_map(|version| memmem::find_iter(bytes, version))
+        .any(|at| bytes.get(at..at + VERSION_LEN).is_some_and(is_version))
+}
+
 /// Record the checksum of the snapshot at `range`, one that [find] returned,
 /// again. Returns the field and what it held if that changed it.
 pub(crate) fn record(bytes: &mut [u8], range: Range<usize>) -> Option<Replaced> {
