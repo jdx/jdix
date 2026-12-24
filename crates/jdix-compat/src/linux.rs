@@ -201,7 +201,8 @@ pub fn run(
     let log = format!("/proc/{}/fd/{}", std::process::id(), writer.as_raw_fd());
     let capture = std::thread::Builder::new().spawn(move || io::read_to_string(reader))?;
     let start = Instant::now();
-    let output = Command::new("/usr/bin/timeout")
+    let mut command = Command::new("/usr/bin/timeout");
+    command
         .env_clear()
         .stdin(stdin)
         .args([
@@ -235,8 +236,10 @@ pub fn run(
         .arg(root)
         .args(["/", "--tmpfs", "/tmp", "--chdir", "/", "--"])
         .arg(&case.program)
-        .args(&case.args)
-        .output();
+        .args(&case.args);
+    // The sandbox gets only the descriptors it needs.
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
+    let output = command.output();
     drop(writer);
     let elapsed_us = start.elapsed().as_micros() as u64;
     let log = capture

@@ -16,6 +16,7 @@ tempfile = "3"
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
+agent-bridle-fdguard = "=0.8.0-rc.8"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]

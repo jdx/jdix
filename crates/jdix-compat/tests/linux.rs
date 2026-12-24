@@ -47,7 +47,7 @@ fn isolated_probe() {
         root.join("fallback/libfixture.so"),
     )
     .unwrap();
-    for name in ["probe", "child"] {
+    for name in ["probe", "child", "descriptors"] {
         compile(
             root,
             &[
@@ -96,6 +96,20 @@ fn isolated_probe() {
     let changed = probe(filter);
     assert_eq!(changed.failures, [Failure::Stdout]);
     assert_ne!(piped.key, changed.key);
+
+    // The program finds none but its first three, whatever this process has.
+    let file = fs::File::open(root.join("probe")).unwrap();
+    rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+    let descriptors = probe(Case {
+        program: "/descriptors".into(),
+        args: vec![],
+        stdin: vec![],
+        stdout: b"0\n1\n2\n".to_vec(),
+        libraries: ["/libc.so.6".into()].into(),
+        children: vec![],
+    });
+    drop(file);
+    assert!(descriptors.failures.is_empty(), "{descriptors:?}");
 
     fs::remove_file(root.join("expected/libfixture.so")).unwrap();
     let fallback = probe(case.clone());
