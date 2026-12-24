@@ -144,18 +144,28 @@ const HOST_SHELL: &str = r#"(allow process-exec file-read*
 const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))
 "#;
 
-/// Connections to other hosts, for the builder of a fixed output. The later
-/// rule wins, and `localhost` stands for every address of this host, so its
-/// services stay out of reach. The same rules with `ip` in place of `tcp` and
-/// `udp` do not deny anything. The socket is the system's resolver.
+/// All that the builder of a fixed output may do on the network: TCP over
+/// IPv4 to other hosts, and names from the system's resolver through its
+/// socket. `localhost` stands for every address that this host has at that
+/// moment, so its services stay out of reach. IPv6, also for IPv4 addresses,
+/// and UDP stay closed.
+///
+/// Later rules win. How Seatbelt combines address filters is not documented,
+/// so any change, also by a later part of the profile, needs the tests below on
+/// every supported macOS. `settle_network` in `derivation/store.rs` tells
+/// programs that would use IPv6.
+const NETWORK: &str = r#"(allow system-socket)
+(allow network-outbound (remote tcp4 "*:*") (remote udp4 "*:*"))
+(deny network-outbound (remote tcp "localhost:*") (remote udp "localhost:*"))
+(deny network-outbound (remote udp "*:*"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+"#;
+
+/// What programs with [NETWORK] access need besides the network itself.
 ///
 /// `trustd.agent` checks certificates for programs that use the system's
 /// verifier, as nixpkgs' Yarn Berry fetcher does.
-const NETWORK: &str = r#"(allow system-socket)
-(allow network-outbound (remote tcp "*:*") (remote udp "*:*"))
-(deny network-outbound (remote tcp "localhost:*") (remote udp "localhost:*"))
-(allow network-outbound (literal "/private/var/run/mDNSResponder"))
-(allow mach-lookup (global-name "com.apple.trustd.agent"))
+const NETWORK_SERVICES: &str = r#"(allow mach-lookup (global-name "com.apple.trustd.agent"))
 (allow file-read-metadata (literal "/private/tmp") (literal "/tmp"))
 (allow file-read*
   (literal "/private/etc/hosts")
@@ -236,7 +246,7 @@ pub(crate) struct StoreGrants {
     pub host_shell: bool,
     /// See [CONFIGD].
     pub configd: bool,
-    /// See [NETWORK].
+    /// See [NETWORK] and [NETWORK_SERVICES].
     pub network: bool,
 }
 
@@ -278,6 +288,7 @@ pub(crate) fn isolate_store_command(
     }
     if grants.network {
         profile.text.push_str(NETWORK);
+        profile.text.push_str(NETWORK_SERVICES);
         if has_pnpm(read)
             && let Some(rules) = pnpm_locks(rustix::process::getuid().as_raw())?
         {
@@ -320,7 +331,12 @@ fn launch(profile: Profile, cwd: &Path, builder: &Command) -> Result<Command, Bu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use rustix::net::sockopt::set_socket_broadcast;
+    use rustix::net::{AddressFamily, SendFlags, SocketType, sendto, socket};
+    use std::io::Write;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::ExitStatusExt;
 
     /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
@@ -400,7 +416,7 @@ pub(crate) mod tests {
                 .arg("-p")
                 .arg(format!(
                     "(version 1)(allow default)(deny file-write*)\
-                     (allow file-write* (subpath \"{}\")){NETWORK}{rules}",
+                     (allow file-write* (subpath \"{}\")){NETWORK}{NETWORK_SERVICES}{rules}",
                     build.display()
                 ))
                 .args(["/bin/sh", "-c", script])
@@ -435,27 +451,209 @@ pub(crate) mod tests {
         assert!(within, "a builder may link its own files");
     }
 
-    /// The rule that keeps this host's services out of reach depends on how
-    /// Seatbelt matches addresses, so ask it.
+    /// Every change needs the test below on each supported macOS.
+    #[test]
+    fn the_network_rules_are_the_tested_ones() {
+        assert_eq!(
+            NETWORK,
+            "(allow system-socket)\n\
+             (allow network-outbound (remote tcp4 \"*:*\") (remote udp4 \"*:*\"))\n\
+             (deny network-outbound (remote tcp \"localhost:*\") (remote udp \"localhost:*\"))\n\
+             (deny network-outbound (remote udp \"*:*\"))\n\
+             (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n"
+        );
+        assert!(!NETWORK_SERVICES.contains("network"));
+    }
+
+    /// Set to the targets in the sandboxed process of the test below.
+    const TARGETS: &str = "JDIX_TEST_TARGETS";
+
+    /// How Seatbelt matches addresses is not documented, so ask it.
     #[test]
     fn network_builds_cannot_reach_this_host() {
-        let listeners = ["127.0.0.1", "::1"]
-            .map(|address| (address, std::net::TcpListener::bind((address, 0)).unwrap()));
-        let connects = |rules: &str, address: &str, port: u16| {
-            Command::new(LAUNCHER)
-                .arg("-p")
-                .arg(format!("(version 1)(allow default)(deny network*){rules}"))
-                .args(["/usr/bin/nc", "-z", "-w", "5", address, &port.to_string()])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        };
-        for (address, listener) in &listeners {
-            let port = listener.local_addr().unwrap().port();
-            assert!(connects("(allow network-outbound)", address, port));
-            assert!(!connects(NETWORK, address, port), "{address}");
+        if let Ok(targets) = std::env::var(TARGETS) {
+            return targets.split(' ').for_each(contact);
         }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        let v4 = listen("0.0.0.0", &sender);
+        let v6 = listen("::", &sender);
+        let path = dir.join("socket");
+        let unix = UnixListener::bind(&path).unwrap();
+        std::thread::spawn({
+            let sender = sender.clone();
+            move || {
+                for stream in unix.incoming() {
+                    let text = io::read_to_string(stream.unwrap()).unwrap();
+                    sender.send(text).unwrap();
+                }
+            }
+        });
+        let mut targets = vec![format!("unix={}", path.display())];
+        for address in host_addresses() {
+            let port = if address.contains(':') && !address.contains("::ffff:") {
+                v6
+            } else {
+                v4
+            };
+            targets.extend(["tcp", "udp"].map(|kind| format!("{kind}={address}={port}")));
+        }
+
+        let test = std::env::current_exe().unwrap();
+        let reached = |rules: &str| {
+            let mut profile = profile(std::slice::from_ref(&test), std::slice::from_ref(&dir));
+            profile.text.push_str(rules);
+            let mut builder = Command::new(&test);
+            builder
+                .env_clear()
+                .env(TARGETS, targets.join(" "))
+                .args(["--exact", "--nocapture"])
+                .arg(std::thread::current().name().unwrap());
+            let output = launch(profile, &dir, &builder).unwrap().output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            // It got to the end.
+            assert_eq!(text.matches("tried ").count(), targets.len(), "{text}");
+            let moment = std::time::Duration::from_millis(500);
+            std::iter::from_fn(|| received.recv_timeout(moment).ok()).collect::<BTreeSet<String>>()
+        };
+        // The listeners work, also for addresses in another form.
+        let open = reached("(allow system-socket)(allow network-outbound)");
+        for target in [
+            targets[0].clone(),
+            format!("tcp=127.0.0.1={v4}"),
+            format!("udp=127.0.0.1={v4}"),
+            format!("tcp=::1={v6}"),
+            format!("tcp=::ffff:127.0.0.1={v4}"),
+            format!("udp=::ffff:127.0.0.1={v4}"),
+        ] {
+            assert!(open.contains(&target), "{target}: {open:?}");
+        }
+        assert_eq!(reached(NETWORK), BTreeSet::new());
+        assert_eq!(
+            reached(&[NETWORK, NETWORK_SERVICES].concat()),
+            BTreeSet::new()
+        );
+    }
+
+    /// Report what arrives at `address` over TCP and UDP. Returns the port.
+    fn listen(address: &str, sender: &std::sync::mpsc::Sender<String>) -> u16 {
+        // The port has to be free for both.
+        let (tcp, udp) = std::iter::repeat_with(|| {
+            let tcp = TcpListener::bind((address, 0)).unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            UdpSocket::bind((address, port)).ok().map(|udp| (tcp, udp))
+        })
+        .take(20)
+        .find_map(|pair| pair)
+        .unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if address.contains(':') {
+            let _ = udp.join_multicast_v6(&"ff02::fb".parse().unwrap(), 0);
+        } else {
+            let group = "224.0.0.251".parse().unwrap();
+            let _ = udp.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
+        }
+        let streams = sender.clone();
+        std::thread::spawn(move || {
+            for stream in tcp.incoming() {
+                let text = io::read_to_string(stream.unwrap()).unwrap();
+                streams.send(text).unwrap();
+            }
+        });
+        let packets = sender.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 200];
+            while let Ok(length) = udp.recv(&mut buffer) {
+                let text = String::from_utf8_lossy(&buffer[..length]).into_owned();
+                packets.send(text).unwrap();
+            }
+        });
+        port
+    }
+
+    /// The addresses of this host in every form, and those of groups. Those
+    /// that need an interface name it by its number.
+    fn host_addresses() -> BTreeSet<String> {
+        let output = Command::new("/sbin/ifconfig").output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut found: BTreeSet<String> = [
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "224.0.0.251",
+            "::",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.251",
+        ]
+        .map(String::from)
+        .into();
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let after = |key: &str| {
+                let index = words.iter().position(|word| *word == key)?;
+                words.get(index + 1).copied()
+            };
+            if let Some(address) = after("inet") {
+                found.insert(address.into());
+                found.insert(format!("::ffff:{address}"));
+                found.insert(format!("::{address}"));
+            }
+            found.extend(after("broadcast").map(String::from));
+            if let Some(address) = after("inet6") {
+                let plain = address.split('%').next().unwrap();
+                match after("scopeid") {
+                    None => drop(found.insert(plain.into())),
+                    Some(scope) => {
+                        let scope = u32::from_str_radix(scope.trim_start_matches("0x"), 16);
+                        let scope = scope.unwrap();
+                        for address in [plain, "ff02::1", "ff02::fb"] {
+                            found.insert(format!("{address}%{scope}"));
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Send the text of `target` to it. The sandbox may refuse that.
+    fn contact(target: &str) {
+        let parts: Vec<&str> = target.split('=').collect();
+        match parts[..] {
+            ["unix", path] => {
+                if let Ok(mut stream) = UnixStream::connect(path) {
+                    let _ = stream.write_all(target.as_bytes());
+                }
+            }
+            [kind, address, port] => {
+                let (address, scope) = address.split_once('%').unwrap_or((address, "0"));
+                let port = port.parse().unwrap();
+                let address = match address.parse().unwrap() {
+                    IpAddr::V4(v4) => SocketAddr::from((v4, port)),
+                    IpAddr::V6(v6) => SocketAddrV6::new(v6, port, 0, scope.parse().unwrap()).into(),
+                };
+                if kind == "tcp" {
+                    let limit = std::time::Duration::from_millis(500);
+                    if let Ok(mut stream) = TcpStream::connect_timeout(&address, limit) {
+                        let _ = stream.write_all(target.as_bytes());
+                    }
+                } else {
+                    // One of the standard library would bind it first, which
+                    // the sandbox refuses.
+                    let family = match address {
+                        SocketAddr::V4(_) => AddressFamily::INET,
+                        SocketAddr::V6(_) => AddressFamily::INET6,
+                    };
+                    let socket = socket(family, SocketType::DGRAM, None).unwrap();
+                    let _ = set_socket_broadcast(&socket, true);
+                    let _ = sendto(&socket, target.as_bytes(), SendFlags::empty(), &address);
+                }
+            }
+            _ => panic!("{target}"),
+        }
+        println!("\ntried {target}");
     }
 
     #[test]

@@ -692,12 +692,8 @@ impl StorePlan {
             env.insert(name.into(), "/build".into());
             build_paths.insert(name.into());
         }
-        // Mix takes its lock with a socket on the loopback interface, which a
-        // macOS sandbox can't have to itself. Nothing else uses this build's
-        // directories, so it needs no lock.
         if cfg!(target_os = "macos") && drv.pin.is_some() {
-            env.entry("MIX_OS_CONCURRENCY_LOCK".into())
-                .or_insert_with(|| "0".into());
+            settle_network(&mut env);
         }
         env.insert("NIX_LOG_FD".into(), "2".into());
         env.insert("TERM".into(), "xterm-256color".into());
@@ -1170,6 +1166,27 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Settings for the builder of a fixed output in the macOS sandbox, which only
+/// gives it IPv4 connections to other hosts. The derivation's own values win.
+fn settle_network(env: &mut BTreeMap<String, String>) {
+    // Mix takes its lock with a socket on the loopback interface, which a
+    // macOS sandbox can't have to itself. Nothing else uses this build's
+    // directories, so it needs no lock.
+    env.entry("MIX_OS_CONCURRENCY_LOCK".into())
+        .or_insert_with(|| "0".into());
+    // Java and .NET use IPv6 sockets for IPv4 connections too, unless told
+    // not to.
+    env.entry("DOTNET_SYSTEM_NET_DISABLEIPV6".into())
+        .or_insert_with(|| "1".into());
+    let java = env.entry("JAVA_TOOL_OPTIONS".into()).or_default();
+    if !java.contains("java.net.preferIPv4Stack") {
+        if !java.is_empty() {
+            java.push(' ');
+        }
+        java.push_str("-Djava.net.preferIPv4Stack=true");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,6 +1314,32 @@ mod tests {
             Err(BuildError::Output(path)) if path == file
         ));
         assert!(!build.exists());
+    }
+
+    #[test]
+    fn programs_are_told_to_use_ipv4() {
+        let settled = |name: &str, value: Option<&str>| {
+            let mut env = BTreeMap::new();
+            env.extend(value.map(|value| (name.to_owned(), value.to_owned())));
+            settle_network(&mut env);
+            env.remove(name).unwrap()
+        };
+        let ipv4 = "-Djava.net.preferIPv4Stack=true";
+        for (given, expected) in [
+            (None, ipv4.to_owned()),
+            (Some(""), ipv4.to_owned()),
+            (Some("-Xmx1g"), format!("-Xmx1g {ipv4}")),
+            (
+                Some("-Djava.net.preferIPv4Stack=false"),
+                "-Djava.net.preferIPv4Stack=false".to_owned(),
+            ),
+        ] {
+            assert_eq!(settled("JAVA_TOOL_OPTIONS", given), expected);
+        }
+        for name in ["DOTNET_SYSTEM_NET_DISABLEIPV6", "MIX_OS_CONCURRENCY_LOCK"] {
+            assert!(settled(name, None).len() == 1);
+            assert_eq!(settled(name, Some("own")), "own");
+        }
     }
 
     #[test]

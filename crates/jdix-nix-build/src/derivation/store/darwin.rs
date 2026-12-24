@@ -529,7 +529,10 @@ impl StorePlan {
             let _ = reader.join();
         }
         if !status.success() {
-            return Err(BuildError::Failed(status));
+            return Err(match &self.pin {
+                Some(pin) => pin.builder_failed(status),
+                None => BuildError::Failed(status),
+            });
         }
         if let Some(task) = task {
             task.finish();
