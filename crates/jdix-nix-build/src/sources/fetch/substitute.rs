@@ -249,7 +249,7 @@ pub(super) fn substitute<R: Read>(
 fn missing_reason(err: &Failure, label: &str) -> Option<String> {
     let broke_off = |source: &io::Error| source.kind() != io::ErrorKind::InvalidData;
     let reason = |cache: &jdix_store::Error| {
-        super::printable_text(&format!("source node {label:?}: {cache}"))
+        jdix_core::printable::printable_text(&format!("source node {label:?}: {cache}"))
     };
     match err.error() {
         BuildError::Fetch { source, .. } if !broke_off(source) => None,

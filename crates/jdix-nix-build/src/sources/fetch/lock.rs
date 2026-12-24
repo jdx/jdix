@@ -13,7 +13,6 @@ mod own;
 pub(super) mod reference;
 
 use super::failure::Failure;
-use super::printable_text;
 use super::{
     MAX_ENTRIES, MAX_NAR_BYTES, Request, descriptor_headroom, download_key, forge_archive, get,
     git, release,
@@ -21,6 +20,7 @@ use super::{
 use crate::BuildError;
 use declare::Declaration;
 use graph::{Edge, Flat, Graph, Node, ROOT};
+use jdix_core::printable::printable_text;
 use jdix_nix_eval::locked_inputs::{Forge, flake_directory};
 use jdix_store::source::{
     Download, LargeSource, PinnedArchive, Spool, SpoolError, TarballLimits, TarballWork,

@@ -129,7 +129,7 @@ pub use jdix_nix_eval::verified::{
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{
     BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
-    MissingPaths, Request, SourceCache, printable_text,
+    MissingPaths, Request, SourceCache,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{
@@ -139,6 +139,7 @@ pub use sources::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
+use jdix_core::printable;
 use jdix_core::redact::{self, Redacted};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -255,7 +256,7 @@ impl std::fmt::Display for Message<'_> {
         // Their text has [evaluation_text](sources), which chose the line breaks.
         let lines = || {
             let text = text.to_string();
-            let lines = text.split('\n').map(printable_text);
+            let lines = text.split('\n').map(printable::printable_text);
             lines.collect::<Vec<_>>().join("\n")
         };
         if starts(&[
@@ -291,8 +292,18 @@ impl std::fmt::Display for Message<'_> {
         } else {
             return write!(f, "{}{text}", self.derivation);
         };
-        write!(f, "{prefix}{}", printable_text(&text.to_string()))
+        write!(
+            f,
+            "{prefix}{}",
+            printable::printable_text(&text.to_string())
+        )
     }
+}
+
+/// `text` with control characters and text direction marks as escapes, so that
+/// they cannot change what a terminal shows.
+pub fn printable_text(text: &str) -> String {
+    printable::printable_text(text)
 }
 
 /// An error of this crate. Its texts can quote URLs from a flake, a lockfile or
@@ -346,7 +357,7 @@ pub enum BuildError {
     Fixed { drv: String, reason: String },
     #[error("binary cache: {}", Redacted(.0))]
     Cache(#[from] jdix_store::Error),
-    #[error("fetching {}: {}", printable_text(&redact::url(.url)), printable_text(&Redacted(.source).to_string()))]
+    #[error("fetching {}: {}", printable::printable_text(&redact::url(.url)), printable::printable_text(&Redacted(.source).to_string()))]
     Fetch {
         url: String,
         #[source]
@@ -361,7 +372,7 @@ impl BuildError {
     pub(crate) fn reason(&self) -> Option<String> {
         match self {
             Self::Unsupported(text) | Self::Invalid(text) => {
-                Some(printable_text(&Redacted(text).to_string()))
+                Some(printable::printable_text(&Redacted(text).to_string()))
             }
             _ => None,
         }

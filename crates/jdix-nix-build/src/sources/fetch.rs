@@ -1,5 +1,5 @@
 use crate::BuildError;
-use jdix_core::{progress::Task, redact};
+use jdix_core::{printable, progress::Task, redact};
 use jdix_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, TarballWork};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,6 @@ pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 pub(crate) use git::{Checkout, check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
-pub use jdix_core::printable::printable_text;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use lock::downloaded::check_lock as check_downloaded_lock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -697,7 +696,7 @@ fn authenticated_pins(
     }
     let found = locked_inputs::fetch_available_pins(lock).map_err(|err| lock_error(lock, err))?;
     let reasons = found.unavailable.into_iter();
-    let reasons = reasons.map(|(label, err)| (label, printable_text(&err.to_string())));
+    let reasons = reasons.map(|(label, err)| (label, printable::printable_text(&err.to_string())));
     Ok((found.pins, reasons.collect()))
 }
 

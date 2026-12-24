@@ -1,6 +1,6 @@
 //! Why an input has no source, in more detail than the public [BuildError].
-use super::printable_text;
 use crate::BuildError;
+use jdix_core::printable::printable_text;
 use jdix_store::source::LimitExceeded;
 use std::io;
 
