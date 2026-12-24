@@ -1,5 +1,5 @@
 use crate::BuildError;
-use jdix_core::is_system_link;
+use jdix_core::{is_system_link, is_system_link_at};
 use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +48,7 @@ pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildE
             pending.extend(children);
         } else if meta.is_symlink() {
             let target = fs::read_link(&path)?;
+            // Not the relative one, which only has a meaning in /nix/store.
             let kept = path != root && is_system_link(target.as_os_str().as_encoded_bytes());
             if !kept {
                 crate::paths::resolve(&path, &roots)
@@ -446,9 +447,9 @@ impl<'a> Nar<'a> {
     /// and continue into a candidate, or relative links that stay inside this
     /// object. A root link must be an absolute link into a candidate. Any
     /// other link may name one of the files of the system that NixOS links to
-    /// ([is_system_link]).
+    /// ([is_system_link_at]).
     fn link_allowed(&self, target: &Path, depth: usize) -> bool {
-        if depth > 0 && is_system_link(target.as_os_str().as_encoded_bytes()) {
+        if is_system_link_at(target.as_os_str().as_encoded_bytes(), depth) {
             return true;
         }
         if target.is_absolute() {
@@ -1445,6 +1446,7 @@ mod tests {
     }
     #[test]
     fn audit_keeps_the_links_nixos_makes_to_system_files() {
+        const CLIMBING: &str = "../../../etc/environment";
         let tmp = temp_dir();
         let candidates = candidates();
         for target in [
@@ -1456,6 +1458,8 @@ mod tests {
             "/run/systemd/resolve/stub-resolv.conf",
             "/run/systemd/resolve/resolv.conf",
             "/run/opengl-driver/share/egl/egl_external_platform.d/",
+            "/etc/environment",
+            CLIMBING,
         ] {
             let root = tmp.path().join("out");
             fs::create_dir(&root).unwrap();
@@ -1490,7 +1494,9 @@ mod tests {
             let audit = audit_store(&root, &candidates).unwrap();
             assert_eq!(audit.nar_sha256, <[u8; 32]>::from(Sha256::digest(&nar)));
             assert!(audit.references.is_empty() && audit.dangling.is_empty());
-            digest(&root, &[]).unwrap();
+            // This tree stays where it is, so the relative link would lead
+            // to another file.
+            assert_eq!(digest(&root, &[]).is_ok(), target != CLIMBING, "{target}");
             jdix_relocate::remove_tree(&root).unwrap();
 
             // The output itself must not be such a link.
@@ -1529,6 +1535,13 @@ mod tests {
             "/etc/zoneinfo/UTC/",
             "/etc/zoneinfo/UTC\n",
             "/etc/passwd",
+            "/etc/environment/",
+            "/etc//environment",
+            "../../etc/environment",
+            "../../../../etc/environment",
+            "./../../../etc/environment",
+            "../../../etc/./environment",
+            "../../../etc/passwd",
         ] {
             let link = root.join("link");
             symlink(target, &link).unwrap();

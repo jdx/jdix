@@ -450,7 +450,10 @@ impl Client {
     /// targets containing `..` after a named component are unsupported.
     /// A link to one of the few files of the system that NixOS links to
     /// ([jdix_core::is_system_link]), such as `/dev/null` for a disabled
-    /// systemd unit, is kept as it is unless it is the object itself.
+    /// systemd unit, is kept as it is unless it is the object itself. So is
+    /// systemd's relative link to `/etc/environment`
+    /// ([jdix_core::is_system_link_at]), which leads to another file from
+    /// `store`: never follow it there. Relocation makes it absolute.
     /// Earlier releases refuse relative links into a dependency, so they
     /// cannot verify, reuse or collect a store that holds such an object.
     pub fn install<R: Read>(

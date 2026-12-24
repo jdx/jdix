@@ -494,6 +494,81 @@ fn non_utf8_data_without_nuls_relocates_only_when_references_have_ascii_boundari
     }
 }
 
+/// Tells whether anything opens, reads, writes or changes a file, by whatever
+/// path it gets there.
+#[cfg(target_os = "linux")]
+struct Watch(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Watch {
+    fn new(path: &Path) -> Self {
+        use rustix::fs::inotify;
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&watch, path, inotify::WatchFlags::ALL_EVENTS).unwrap();
+        Self(watch)
+    }
+
+    fn touched(&self) -> bool {
+        match rustix::io::read(&self.0, &mut [0; 4096][..]) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error, rustix::io::Errno::AGAIN);
+                false
+            }
+        }
+    }
+}
+
+/// In a private directory, systemd's relative link to `/etc/environment` leads
+/// to some other file. Relocation neither follows it nor writes it there.
+#[test]
+#[cfg(target_os = "linux")]
+fn relocation_never_follows_a_climbing_link() {
+    let objects = &jq()[..1];
+    let base = private();
+    let place = |name: &str| {
+        let top = base.path().join(name);
+        let store = top.join("b/s");
+        for path in [&top, &top.join("etc"), &top.join("b"), &store] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let decoy = top.join("etc/environment");
+        fs::write(&decoy, "decoy").unwrap();
+        (store, Watch::new(&decoy))
+    };
+    let (source, near_source) = place("a");
+    let (prefix, near_prefix) = place("c");
+    let at = "lib/environment.d/99-environment.conf";
+    let link = input(&source, &objects[0]).join(at);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink("../../../../../etc/environment", &link).unwrap();
+
+    let report = relocate(&source, &prefix, &prefix, objects).unwrap();
+    report.verify_at(&prefix).unwrap();
+    assert_eq!(
+        crate::verify_relocated(&source, &prefix, objects).unwrap(),
+        report
+    );
+    let kept = fs::read_link(report.objects[0].path.join(at)).unwrap();
+    assert_eq!(kept.as_os_str(), "/etc/environment");
+    assert!(!near_source.touched() && !near_prefix.touched());
+    // It does lead there, and the watch would have told.
+    assert_eq!(fs::read(&link).unwrap(), b"decoy");
+    assert!(near_source.touched());
+
+    // A copy with the relative text is damage.
+    let moved = report.objects[0].path.join(at);
+    let directory = moved.parent().unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&moved).unwrap();
+    symlink("../../../../../etc/environment", &moved).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(report.verify_at(&prefix).is_err());
+    assert!(crate::verify_relocated(&source, &prefix, objects).is_err());
+    assert!(!near_prefix.touched());
+}
+
 #[test]
 fn climbing_and_allowlisted_external_symlinks_relocate_as_absolute_links() {
     let objects = &jq()[..1];
