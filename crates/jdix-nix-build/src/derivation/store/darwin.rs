@@ -533,7 +533,8 @@ impl StorePlan {
             if self.pin.is_some() && !stop.load(Ordering::Relaxed) {
                 match &task {
                     Some(task) => task.logger().log(NETWORK_HINT),
-                    // As for the log, don't wait for long on a full stderr.
+                    // As for the log, don't wait for long on a full stderr. The
+                    // log may lack a line break at its end.
                     None => {
                         let second = Timespec {
                             tv_sec: 1,
@@ -542,7 +543,7 @@ impl StorePlan {
                         let stderr = io::stderr();
                         let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
                         if poll(&mut fds, Some(&second)) == Ok(1) {
-                            let _ = writeln!(&stderr, "{NETWORK_HINT}");
+                            let _ = writeln!(&stderr, "\n{NETWORK_HINT}");
                         }
                     }
                 }
