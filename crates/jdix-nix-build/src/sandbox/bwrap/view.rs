@@ -554,18 +554,25 @@ mod tests {
         if unavailable() || !crate::test_support::alone() {
             return;
         }
-        let mut open = OpenFiles::new();
-        let holder = Holder::start(false, false).unwrap();
-        assert!(open.only_here(60), "the holder has the file");
-        let mut open = OpenFiles::new();
-        let mut child = holder.enter("/bin/sleep").arg("300").spawn().unwrap();
-        let alone = open.only_here(60);
-        // It didn't just end, which would also close the file.
-        let ended = child.try_wait().unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(ended.is_none(), "{ended:?}");
-        assert!(alone, "a program in the holder's namespaces has the file");
+        for network in [false, true] {
+            let mut open = OpenFiles::new();
+            let holder = Holder::start(false, network).unwrap();
+            assert!(open.only_here(60), "the holder has the file");
+            let mut open = OpenFiles::new();
+            let mut command = if network {
+                holder.enter_network("/bin/sleep")
+            } else {
+                holder.enter("/bin/sleep")
+            };
+            let mut child = command.arg("300").spawn().unwrap();
+            let alone = open.only_here(60);
+            // It didn't just end, which would also close the file.
+            let ended = child.try_wait().unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(ended.is_none(), "{ended:?}");
+            assert!(alone, "a program in the holder's namespaces has the file");
+        }
     }
 
     /// The mounts in `table` at or below `dir`. Other programs mount and
