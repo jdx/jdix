@@ -513,7 +513,7 @@ pub fn evaluate_flake_inputs(source: &str) -> Result<Value> {
 pub fn flake_output_arguments(source: &str) -> Result<Vec<String>> {
     let state = parse::ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
     let expr = parse::parse_file(source, Some(bundle::Origin::local_root()), &state)?;
-    Ok(locked_inputs::output_arguments(&expr))
+    Ok(locked_inputs::output_argument_names(&expr))
 }
 
 /// An explicit target for pure expressions that probe the evaluator.

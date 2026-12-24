@@ -72,6 +72,9 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// root names, use [Self::resolve_with_source]. `file:///dev/null` and
 /// `file:/dev/null` lock as an empty file that is never opened. Registry references such as
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
+/// An input that only the arguments of `outputs` name is one too. It keeps the entry
+/// that a lock has for it, also in [Self::update_all]. Without one it is left out, and
+/// [LockOutcome::warnings] names it.
 /// If the server of a `tarball` sends an immutable link, as the NixOS channels do,
 /// the lock records that link and its `rev`, `revCount` and `lastModified`. The
 /// transport has to pass it on in [Request]'s `link`.
