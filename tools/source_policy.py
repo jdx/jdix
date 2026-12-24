@@ -446,8 +446,7 @@ def read_paths(words):
         places += rest[:next((n for n, word in enumerate(rest) if word.startswith("-")), None)]
     elif name in ("grep", "egrep", "fgrep", "rg", "sed", "git grep"):
         others, paths, names = split_arguments(rest, *FILES.get(name, FILES["grep"]), "i" if name == "sed" else "")
-        # A number is the value of an option that is not known here. Without an option for the pattern, it is the first argument.
-        others = [word for word in others if word and not word.isdigit()]
+        # Without an option for the pattern, it is the first argument, also if that is empty or a number.
         places += paths + (others if "--files" in rest or names & {"e", "f", "--regexp", "--expression", "--file"} else others[1:])
     elif name == "git commit" or name == "gh" and rest[:1] != ["api"]:
         places += split_arguments(rest, *FILES[name])[1]
