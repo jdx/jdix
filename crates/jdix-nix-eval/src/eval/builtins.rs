@@ -481,6 +481,7 @@ impl<'a> Eval<'a> {
                     match &value {
                         Head::Path(path) => {
                             self.charge(128 + path.target_len())?;
+                            self.count_text(path.target_len())?;
                             return Ok(match path.archive_parent() {
                                 Some(parent) => Head::Path(parent.into()),
                                 None => {
@@ -499,6 +500,7 @@ impl<'a> Eval<'a> {
                         }
                         Head::LexicalPath(path, origin) => {
                             self.charge(128 + path.len())?;
+                            self.count_text(path.len())?;
                             return Ok(Head::LexicalPath(dir_of(path).into(), origin.clone()));
                         }
                         // As for a path, a string from `toString` keeps its
@@ -506,6 +508,7 @@ impl<'a> Eval<'a> {
                         // lists the parent of each path it is given.
                         Head::String(plain) if plain.origin.is_some() => {
                             self.charge(128 + plain.len())?;
+                            self.count_text(plain.len())?;
                             let mut parent = super::Plain::from(dir_of(&plain.text));
                             parent.origin = plain.origin.clone();
                             // Ascend within the tree until the origin is an
@@ -543,6 +546,7 @@ impl<'a> Eval<'a> {
                 // Nix splits on literal slashes on every host. Only baseNameOf
                 // drops one trailing slash. Neither operation normalizes paths.
                 self.charge(text.len() + 1)?;
+                self.count_text(text.len())?;
                 let part = if matches!(op, Primitive::BaseNameOf) {
                     let trimmed = text.strip_suffix('/').unwrap_or(&text);
                     trimmed.rsplit_once('/').map_or(trimmed, |(_, name)| name)
@@ -566,6 +570,7 @@ impl<'a> Eval<'a> {
                     return Err(Error::Type("absolute path"));
                 }
                 self.charge(text.len() + 1)?;
+                self.count_text(text.len())?;
                 let canonical = crate::parse::canonical_absolute(&text);
                 Ok(contextual(canonical.into(), context))
             }
@@ -675,6 +680,7 @@ impl<'a> Eval<'a> {
             return Ok(None);
         }
         self.charge(text.len() + 1)?;
+        self.count_text(text.len())?;
         Ok(Some(rest.rsplit('/').next().unwrap_or(rest).into()))
     }
 }

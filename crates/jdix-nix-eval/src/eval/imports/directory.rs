@@ -374,6 +374,7 @@ impl<'a> Eval<'a> {
         let mut fields = Vec::new();
         for (name, child) in children {
             self.charge(192 + dir.len() + 2 * name.len())?;
+            self.count_text(name.len())?;
             let key = std::str::from_utf8(name)
                 .map_err(|_| Error::Unsupported("non-UTF-8 directory entry"))?;
             let kind = entry_kind(&child);
