@@ -36,6 +36,11 @@ jobs:
     permissions:
       contents: read
       checks: read
+    # Set only when this run opened a proposal that just bumps versions.
+    outputs:
+      bump: ${{ steps.changes.outputs.routine == 'true' && steps.propose.outputs.number || '' }}
+      head: ${{ steps.propose.outputs.head }}
+      review: ${{ steps.changes.outputs.review }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +70,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 -B -m catalog.rows ensure "$CATALOG_CLI"
       - name: Check for newer upstream releases of the approved packages
+        id: changes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -76,6 +82,9 @@ jobs:
           # Only changed tools: their objects, buckets and the root differ.
           python3 -B -m catalog.rows changes "$RUNNER_TEMP/candidate" >"$RUNNER_TEMP/changes.md"
           cat "$RUNNER_TEMP/changes.md" >>"$GITHUB_STEP_SUMMARY"
+          routine=$(python3 -B -m catalog.rows routine "$RUNNER_TEMP/candidate")
+          review=$(jq -c . "$RUNNER_TEMP/candidate/review.json")
+          printf 'routine=%s\nreview=%s\n' "$routine" "$review" >>"$GITHUB_OUTPUT"
       - name: Require green main before exposing the bucket credential
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:
@@ -92,11 +101,55 @@ jobs:
             python3 -B -m catalog.rows stage "$CATALOG_CLI" "$RUNNER_TEMP/candidate"
           fi
       - name: Propose updated pins for native testing
+        id: propose
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:
           # A PR opened with GITHUB_TOKEN would not trigger the normal checks.
           GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          PROPOSAL_ROUTINE: ${{ steps.changes.outputs.routine }}
         run: bash catalog/propose.sh
+
+  verify-bump:
+    # Buildkite verifies only the Linux rows of a proposal. A bad Apple
+    # Silicon row on main would stop every publish, so check it before merging.
+    # This runs main's code and takes only the review descriptor, the one file
+    # a proposal changes, so it never executes code from the PR's branch.
+    needs: discover
+    if: needs.discover.outputs.bump != ''
+    runs-on: xcode-27
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the bumped Apple Silicon outputs without executing them
+        env:
+          REVIEW: ${{ needs.discover.outputs.review }}
+        run: |
+          printf '%s\n' "$REVIEW" >catalog/review.json
+          bash catalog/check-platform.sh --since "$GITHUB_SHA"
+
+  merge-bump:
+    # Publishing aborts if main advances, so wait for it to finish. Whether it
+    # succeeded does not matter: the bump has its own checks.
+    needs: [discover, verify-bump, publish]
+    if: >-
+      !cancelled() && needs.discover.outputs.bump != '' &&
+      needs.verify-bump.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Merge the version bumps once Buildkite passes
+        env:
+          # A merge made with GITHUB_TOKEN would not start main's checks.
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          NUMBER: ${{ needs.discover.outputs.bump }}
+          HEAD: ${{ needs.discover.outputs.head }}
+        # Main requires Buildkite's final check, and --auto waits for it.
+        run: gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD"
 
   rehearse:
     # A manual dispatch can rehearse any branch. This job holds no secrets,

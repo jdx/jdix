@@ -1483,6 +1483,18 @@ fn cache_grants_with_dir_hide_a_password() {
     assert!(!text.contains("ignoring untrusted"), "{text}");
 }
 
+/// Also not the read-only directories of its store.
+#[test]
+fn a_fixture_leaves_nothing_behind() {
+    for fx in [Fixture::cached(), Fixture::cached_in_memory()] {
+        assert_success(&fx.jdix().args(["run", ".#hello"]).output().unwrap());
+        let base = fx.base.clone();
+        assert!(base.join("root/runtime/store").is_dir());
+        drop(fx);
+        assert!(!base.exists());
+    }
+}
+
 /// Publish hello to a second cache and name it, with its key, in a
 /// `jdix.toml` in `dir`.
 fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
@@ -3147,6 +3159,132 @@ fn build_and_path_info_read_environment_only_with_impure() {
         "stderr: {}",
         stderr(&info)
     );
+}
+
+/// nixpkgs refuses an unfree package this way, and its message says to pass
+/// `--impure`. Every native command that evaluates a flake takes it.
+#[test]
+fn native_commands_read_the_environment_only_with_impure() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("unfree");
+    fs::create_dir(&dir).unwrap();
+    let sys = system();
+    fs::write(
+        dir.join("flake.nix"),
+        format!(
+            r#"{{ outputs = {{ self }}: let
+  package = derivation {{
+    name = if builtins.getEnv "JDIX_TEST_ALLOW" == "1" then "allowed" else throw "refused as unfree";
+    system = "{sys}";
+    builder = "/never";
+  }};
+in {{
+  packages.{sys}.default = package;
+  devShells.{sys}.default = package;
+  checks.{sys}.default = package;
+}}; }}"#
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        fx.jdix()
+            .current_dir(&dir)
+            .env("JDIX_TEST_ALLOW", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut commands = vec![
+        vec!["build", "--dry-run", "--json"],
+        vec!["build", "--all", "--dry-run", "--json"],
+        vec!["check", "--dry-run", "--json"],
+        vec!["ls", "--json"],
+        vec!["eval", "--raw", ".#packages.@.default.name"],
+        // These go on to need the output, which no cache has.
+        vec!["run", "--no-build"],
+        vec!["x", "--no-build", ".", "--", "true"],
+        vec!["store", "info", "."],
+    ];
+    if cfg!(target_os = "linux") {
+        commands.push(vec!["x", "--no-build", "--", "true"]);
+        commands.push(vec!["dev", "--", "true"]);
+        commands.push(vec!["env"]);
+    }
+    let attribute = format!(".#packages.{sys}.default.name");
+    for command in &commands {
+        let pure: Vec<&str> = command
+            .iter()
+            .map(|arg| if arg.contains('@') { &attribute } else { *arg })
+            .collect();
+        let out = run(&pure);
+        assert_eq!(out.status.code(), Some(1), "{pure:?}");
+        assert!(
+            stderr(&out).contains("refused as unfree"),
+            "{pure:?}: {}",
+            stderr(&out)
+        );
+
+        let mut impure = pure.clone();
+        let words = if pure[0] == "store" { 2 } else { 1 };
+        impure.insert(words, "--impure");
+        let out = run(&impure);
+        let said = stdout(&out) + &stderr(&out);
+        assert!(!said.contains("refused as unfree"), "{impure:?}: {said}");
+        // A host without a build sandbox stops `dev` and `env` before they name
+        // the package, but after its evaluation.
+        assert!(
+            said.contains("allowed") || said.contains("the build sandbox is unavailable"),
+            "{impure:?}: {said}"
+        );
+        assert_eq!(
+            out.status.success(),
+            matches!(pure[0], "build" | "check" | "ls" | "eval"),
+            "{impure:?}: {said}"
+        );
+    }
+}
+
+/// Which outputs there are can depend on the environment too, so that list must
+/// not be saved either.
+#[test]
+fn an_impure_list_of_outputs_is_never_saved() {
+    let fx = Fixture::new();
+    let sys = system();
+    let dir = fx.base.join("names");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("flake.nix"),
+        format!(
+            r#"{{ outputs = {{ self }}: let
+  named = {{ ${{"p" + builtins.getEnv "JDIX_TEST_NAME"}} = derivation {{
+    name = "a"; system = "{sys}"; builder = "/never";
+  }}; }};
+in {{ packages.{sys} = named; checks.{sys} = named; }}; }}"#
+        ),
+    )
+    .unwrap();
+    for command in [&["build", "--all"][..], &["check"]] {
+        for (value, flags, name) in [
+            ("1", &["--impure"][..], "p1"),
+            ("2", &["--impure"], "p2"),
+            ("2", &[], "p"),
+            ("3", &["--impure"], "p3"),
+        ] {
+            let out = fx
+                .jdix()
+                .current_dir(&dir)
+                .env("JDIX_TEST_NAME", value)
+                .args([command, &["--dry-run", "--json"], flags].concat())
+                .output()
+                .unwrap();
+            assert_success(&out);
+            let text = stdout(&out);
+            assert!(
+                text.contains(&format!(r#""name":"{name}""#)),
+                "{command:?} {value}: {text}"
+            );
+        }
+    }
 }
 
 #[test]

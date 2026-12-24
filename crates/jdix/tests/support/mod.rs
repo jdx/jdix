@@ -93,16 +93,63 @@ pub fn private(paths: &[&Path]) {
     }
 }
 
+/// Where a test that starts hundreds of commands can keep its files. Many of
+/// them wait until the file system has written everything, also what other
+/// programs write, so on a busy disk they take a minute instead of seconds.
+/// Without enough memory for that, or permission to run programs there, the
+/// usual directory.
+fn memory() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{StatVfsMountFlags, statvfs};
+        let shm = PathBuf::from("/dev/shm");
+        if let Ok(stat) = statvfs(&shm)
+            && !stat.f_flag.contains(StatVfsMountFlags::NOEXEC)
+            && stat.f_bavail.saturating_mul(stat.f_frsize) >= 1 << 30
+            && tempfile::tempdir_in(&shm).is_ok()
+        {
+            return shm;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// The directories in the store are read-only, which would keep `TempDir` from
+/// removing them.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let mut dirs = vec![self.base.clone()];
+        while let Some(dir) = dirs.pop() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            // This is not true for a link to a directory.
+            let is_dir = |entry: &fs::DirEntry| entry.file_type().is_ok_and(|kind| kind.is_dir());
+            dirs.extend(entries.flatten().filter(is_dir).map(|entry| entry.path()));
+        }
+    }
+}
+
 impl Fixture {
     /// A flake and an empty cache directory.
     pub fn new() -> Self {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    /// [Self::new] for a test that starts many commands. See [memory].
+    pub fn in_memory() -> Self {
+        Self::new_in(&memory())
+    }
+
+    fn new_in(parent: &Path) -> Self {
         let watchdog = Watchdog::start();
         // Outside any Git worktree, so the flake is a `path:` flake. Private,
         // because relocation refuses a prefix below a group-writable directory.
         let dir = tempfile::Builder::new()
             .prefix("jdix-")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(std::env::temp_dir())
+            .tempdir_in(parent)
             .unwrap();
         let base = dir.path().canonicalize().unwrap();
         let flake = base.join("flake");
@@ -131,10 +178,18 @@ impl Fixture {
 
     /// A flake whose packages are all in the cache.
     pub fn cached() -> Self {
-        let fixture = Self::new();
-        fixture.publish("hello", &hello_tree(), &fixture.trusted);
-        fixture.publish("fail", &fail_tree(), &fixture.trusted);
-        fixture
+        Self::new().with_packages()
+    }
+
+    /// [Self::cached] for a test that starts many commands. See [memory].
+    pub fn cached_in_memory() -> Self {
+        Self::in_memory().with_packages()
+    }
+
+    fn with_packages(self) -> Self {
+        self.publish("hello", &hello_tree(), &self.trusted);
+        self.publish("fail", &fail_tree(), &self.trusted);
+        self
     }
 
     pub fn flake_url(&self) -> String {

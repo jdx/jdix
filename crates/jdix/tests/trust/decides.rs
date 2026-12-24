@@ -12,14 +12,14 @@ const QUESTION: &str = "and run its code?";
 const CODE: &str = "/s/python";
 
 fn project() -> Fixture {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     crate::keep_dev_shell(&fx, Some(HOOK));
     fx
 }
 
 /// [project] with a Bash of its own, which leaves a file when it starts.
 fn project_with_bash() -> Fixture {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let bash = fx.base.join("project-bash");
     let ran = fx.base.join("bash-ran");
     let script = format!("#!/bin/sh\n: > '{}'\nexec bash \"$@\"\n", ran.display());
@@ -388,38 +388,7 @@ fn nothing_trusts_a_project_of_another_account_by_itself() {
     // A file that only the source has.
     mode(&deep, 0o666);
     let why = format!("other accounts can write to {}", deep.display());
-    let checks = |fx: &Fixture, why: &str, always: bool| {
-        for place in PLACES {
-            for (kind, args) in COMMANDS {
-                let case = format!("{place:?} jdix {args}");
-                let asks = kind == Host && (place == Typed || place.asks());
-                let Some(out) = run_in(fx, place, args, asks.then_some("n")) else {
-                    return;
-                };
-                let refused = kind == Host;
-                assert_eq!(
-                    out.code,
-                    if refused { "1" } else { "0" },
-                    "{case}: {}",
-                    out.err
-                );
-                assert!(
-                    !out.err.contains("trusted for this run"),
-                    "{case}: {}",
-                    out.err
-                );
-                assert!(!out.err.contains("jdix trusted"), "{case}: {}", out.err);
-                if matches!(kind, Host | Command | Env) {
-                    // A look at every file takes too long for a message alone.
-                    let looks = always || asks || matches!(place, Typed | Ci | CiTerminal);
-                    assert_eq!(out.err.contains(why), looks, "{case}: {}", out.err);
-                    assert!(!out.text.contains(CODE), "{case}: {}", out.text);
-                }
-                assert_eq!(answer(fx), None, "{case}");
-            }
-        }
-    };
-    checks(&fx, &why, false);
+    nothing_trusts_it(&fx, &why, false);
     // An explicit yes counts, and so does an answer to the question.
     if let Some(out) = run_in(&fx, Typed, "dev -- /usr/bin/env", Some("y")) {
         assert!(out.text.contains("hook-ran"), "{}", out.text);
@@ -428,11 +397,48 @@ fn nothing_trusts_a_project_of_another_account_by_itself() {
     done(&fx, &["--untrust"]);
     done(&fx, &[]);
     assert!(run_in(&fx, Piped, "env", None).unwrap().text.contains(CODE));
+}
 
-    // The home directory is one of those.
+/// The same for a project that is the home directory.
+#[test]
+fn nothing_trusts_the_home_directory_by_itself() {
     let mut fx = project();
     fx.home.clone_from(&fx.flake);
-    checks(&fx, "is or holds your home directory", true);
+    nothing_trusts_it(&fx, "is or holds your home directory", true);
+}
+
+/// Run every command in every place. None of them trusts the project, and those
+/// where that decides, or `always` all of them, say `why`.
+fn nothing_trusts_it(fx: &Fixture, why: &str, always: bool) {
+    for place in PLACES {
+        for (kind, args) in COMMANDS {
+            let case = format!("{place:?} jdix {args}");
+            let asks = kind == Host && (place == Typed || place.asks());
+            let Some(out) = run_in(fx, place, args, asks.then_some("n")) else {
+                return;
+            };
+            let refused = kind == Host;
+            assert_eq!(
+                out.code,
+                if refused { "1" } else { "0" },
+                "{case}: {}",
+                out.err
+            );
+            assert!(
+                !out.err.contains("trusted for this run"),
+                "{case}: {}",
+                out.err
+            );
+            assert!(!out.err.contains("jdix trusted"), "{case}: {}", out.err);
+            if matches!(kind, Host | Command | Env) {
+                // A look at every file takes too long for a message alone.
+                let looks = always || asks || matches!(place, Typed | Ci | CiTerminal);
+                assert_eq!(out.err.contains(why), looks, "{case}: {}", out.err);
+                assert!(!out.text.contains(CODE), "{case}: {}", out.text);
+            }
+            assert_eq!(answer(fx), None, "{case}");
+        }
+    }
 }
 
 fn refuses_git_files(fx: &Fixture, git: &std::path::Path) {
@@ -508,7 +514,7 @@ fn a_typed_command_in_a_part_needs_all_of_the_repository() {
 /// like a person.
 #[test]
 fn a_project_cannot_hide_an_agent() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     let mut variables = serde_json::json!({
         "BASH": { "type": "var", "value": "/bin/bash" },
@@ -796,7 +802,8 @@ fn an_ignore_during_the_evaluation_counts() {
         // In front of the proxy, so that it is recorded before the answer.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let front = format!("http://{}", listener.local_addr().unwrap());
-        let to = proxy.strip_prefix("http://").unwrap().to_owned();
+        let (_, to) = proxy.rsplit_once('@').unwrap();
+        let to = to.to_owned();
         let (records, root) = (store(&fx), fx.flake.clone());
         std::thread::spawn(move || {
             for mut client in listener.incoming().flatten() {
@@ -1080,7 +1087,7 @@ fn without_a_place_for_records_a_hook_never_runs() {
 /// that are named when they are left out, and also in an `.envrc`.
 #[test]
 fn ci_always_says_that_it_trusts() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     crate::keep_dev_shell_of(
         &fx,
@@ -1128,7 +1135,7 @@ fn ci_always_says_that_it_trusts() {
 /// name. Without a record there is nothing to say then.
 #[test]
 fn a_damaged_record_is_named_without_any_variable() {
-    let fx = Fixture::cached();
+    let fx = Fixture::cached_in_memory();
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     crate::keep_dev_shell_with(
         &fx,

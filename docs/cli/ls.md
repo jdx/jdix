@@ -12,5 +12,6 @@ List a flake's outputs
 ## Flags
 - **`--json`** — Print JSON
 - **`--all-systems`** — Every system, not only this one
+- **`--impure`** — Let builtins.getEnv read the environment
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`-h --help`** — Print help

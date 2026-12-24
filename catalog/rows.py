@@ -238,6 +238,58 @@ def stage(executable: Path, bundle: Path, base: Path | None = None) -> None:
     print(f"Staged {len(tools)} tool objects in {len(buckets)} buckets", file=sys.stderr)
 
 
+def _identity(row: dict) -> dict:
+    """What a version bump must not change: everything but the version, the
+    nixpkgs revision and the output path that follow from it."""
+    kept = {key: value for key, value in row.items() if key not in ("version", "store_path")}
+    kept["flake"] = {key: value for key, value in row["flake"].items() if key != "rev"}
+    return kept
+
+
+def _is_bump(old: list, new: list) -> bool:
+    """Whether one tool's rows only gain newer preferred pins.
+
+    Every old pin must stay, and each system may gain one new version of the
+    package it already prefers.
+    """
+    before, after = {}, {}
+    for rows, systems in ((old, before), (new, after)):
+        for row in rows:
+            systems.setdefault(resolution(row)["system"], []).append(row)
+    if before.keys() != after.keys():
+        return False
+    for system, pins in before.items():
+        kept = [resolution(row) for row in pins]
+        head = [resolution(row) for row in after[system]]
+        added = [row for row in after[system] if resolution(row) not in kept]
+        if any(pin not in head for pin in kept) or len(head) != len(kept) + len(added):
+            return False
+        if not added:
+            # The same pins must also keep the same preferred one.
+            if any(row not in pins for row in after[system]):
+                return False
+            continue
+        preferred = [resolution(row) for row in pins if row.keys() == {"preferred"}] or kept
+        if len(added) != 1 or len(preferred) != 1 or added[0].keys() != {"preferred"}:
+            return False
+        pin = resolution(added[0])
+        if _identity(pin) != _identity(preferred[0]) or pin["version"] in {row["version"] for row in kept}:
+            return False
+    return True
+
+
+def routine(base: Path, bundle: Path, store: Path) -> bool:
+    """Whether a proposal only bumps versions of approved tools, so it can
+    merge without a person reading it. Anything else needs review, including
+    a base that cannot be read, where every tool counts as added."""
+    entries = [entry for _, tools in diff(base, bundle, store) for entry in tools]
+    return bool(entries) and all(
+        old is not None and new is not None
+        and _is_bump(json.loads(_object(store, "tools", old)), json.loads(_required(bundle, "tools", new)))
+        for _, old, new in entries
+    )
+
+
 def _cell(text: str) -> str:
     return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", text)
 
@@ -275,5 +327,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "changes":
         with TemporaryDirectory() as tmp:
             sys.stdout.write(describe(diff(REVIEW, Path(sys.argv[2]), Path(tmp))))
+    elif len(sys.argv) == 3 and sys.argv[1] == "routine":
+        with TemporaryDirectory() as tmp:
+            print("true" if routine(REVIEW, Path(sys.argv[2]), Path(tmp)) else "false")
     else:
-        sys.exit("usage: python3 -m catalog.rows fetch CLI | staged | ensure CLI | stage CLI BUNDLE | changes BUNDLE")
+        sys.exit("usage: python3 -m catalog.rows fetch CLI | staged | ensure CLI | stage CLI BUNDLE | changes BUNDLE | routine BUNDLE")

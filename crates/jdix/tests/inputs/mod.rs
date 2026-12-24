@@ -73,6 +73,11 @@ pub type Requests = Arc<Mutex<Vec<String>>>;
 
 /// Like [serve] for any `hosts`, also returning what was asked for. A file that
 /// starts with `location: ` is a redirect.
+///
+/// The URL has a password of its own. A `jdix` that outlives its test can still
+/// ask the port of its old proxy, which another test may have by then. So a
+/// request with another password is refused and not recorded. One without any is
+/// recorded: it could be from a `jdix` of this test that lost the password.
 pub fn serve_as(
     hosts: &[&str],
     files: BTreeMap<String, Vec<u8>>,
@@ -89,6 +94,9 @@ pub fn serve_as(
     .unwrap();
     let cert = key.cert.der().clone();
     let body = base64(&cert);
+    // The key is random, so no other proxy has this one.
+    let user = format!("test:{}", hex::encode(Sha256::digest(&cert)));
+    let own = base64(user.as_bytes());
     fs::write(
         ca,
         format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"),
@@ -111,6 +119,10 @@ pub fn serve_as(
             let Ok(head) = read_head(&mut tcp) else {
                 continue;
             };
+            if password(&head).is_some_and(|given| given != own) {
+                let _ = tcp.write_all(b"HTTP/1.1 407 X\r\ncontent-length: 0\r\n\r\n");
+                continue;
+            }
             let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
             log.lock().unwrap().push(target);
             if tcp.write_all(b"HTTP/1.1 200 X\r\n\r\n").is_err() {
@@ -120,7 +132,16 @@ pub fn serve_as(
             let _ = answer(rustls::StreamOwned::new(conn, tcp), &files, &log);
         }
     });
-    (format!("http://127.0.0.1:{port}"), requests)
+    (format!("http://{user}@127.0.0.1:{port}"), requests)
+}
+
+/// What a request authorizes itself with at a proxy, in Base64.
+fn password(head: &str) -> Option<&str> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let given = name.eq_ignore_ascii_case("proxy-authorization");
+        given.then(|| value.rsplit(' ').next().unwrap_or_default())
+    })
 }
 
 fn read_head(stream: &mut impl Read) -> std::io::Result<String> {

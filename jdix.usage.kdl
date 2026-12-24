@@ -11,6 +11,7 @@ flagset deny {
 flagset build-flags {
     flag "-L --print-build-logs" help="Stream builder logs to stderr"
     flag --no-build help="Substitute from binary caches only; fail rather than building locally"
+    flag --impure help="Let builtins.getEnv read the environment"
     flag --override-input help="Override a flake input for this command" {
         arg "<INPUT> <REF>" var_min=2 var_max=2
     }
@@ -27,6 +28,7 @@ cmd dev help="Enter a flake's development shell" {
     alias develop
     flag --bash help="Start Bash with stdenv's functions instead of $SHELL"
     flag --no-hook help="Do not run the dev shell's shellHook"
+    flag --impure help="Let builtins.getEnv read the environment"
     flag --override-input help="Override a flake input for this command" {
         arg "<INPUT> <REF>" var_min=2 var_max=2
     }
@@ -60,6 +62,7 @@ cmd env help="Print a dev shell's environment as shell code or JSON" effect=read
     flag --fish help="fish exports"
     flag --json help=JSON
     flag --hook help="Include the shellHook (Bash only)"
+    flag --impure help="Let builtins.getEnv read the environment"
     flag --override-input help="Override a flake input for this command" {
         arg "<INPUT> <REF>" var_min=2 var_max=2
     }
@@ -123,6 +126,7 @@ cmd info help="Show a flake's description, locked source and inputs" effect=read
 cmd ls help="List a flake's outputs" effect=read {
     flag --json help="Print JSON"
     flag --all-systems help="Every system, not only this one"
+    flag --impure help="Let builtins.getEnv read the environment"
     flag --override-input help="Override a flake input for this command" {
         arg "<INPUT> <REF>" var_min=2 var_max=2
     }
@@ -176,6 +180,7 @@ cmd store help="Manage jdix's store" subcommand_required=#true {
     cmd info help="Show verified metadata of realised objects" effect=read {
         flag "-r --recursive" help="Include the closure"
         flag --json help="Print JSON"
+        flag --impure help="Let builtins.getEnv read the environment"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[REFS]..." help="Flake references or store paths"
     }

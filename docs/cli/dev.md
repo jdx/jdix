@@ -13,6 +13,7 @@ Enter a flake's development shell
 ## Flags
 - **`--bash`** — Start Bash with stdenv's functions instead of $SHELL
 - **`--no-hook`** — Do not run the dev shell's shellHook
+- **`--impure`** — Let builtins.getEnv read the environment
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`--gpu`** — Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
 - **`--deny-net`** — Block all network access
