@@ -282,7 +282,16 @@ fn touch_prefix_at(dir: &Path, now: u64) {
 
 /// Find a realised output by its logical path.
 pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
-    for (dir, marker) in prefixes(root)? {
+    let mut prefixes = prefixes(root)?;
+    // jdix 1.4 and earlier did not keep the name of an object, which could
+    // change text in programs. Prefer a prefix made since.
+    let name = logical.get("/nix/store/".len() + 32..).unwrap_or_default();
+    let keeps_name = |marker: &Option<Marker>| {
+        let path = marker.as_ref().map(|marker| marker.path.as_os_str());
+        path.is_some_and(|path| path.as_encoded_bytes().ends_with(name.as_bytes()))
+    };
+    prefixes.sort_by_key(|(_, marker)| !keeps_name(marker));
+    for (dir, marker) in prefixes {
         if let Some(marker) = marker
             && marker.logical == logical
             && marker.path.starts_with(&dir)

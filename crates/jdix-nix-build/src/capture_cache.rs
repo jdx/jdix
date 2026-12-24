@@ -286,6 +286,10 @@ pub struct CachedCapture {
 #[derive(Serialize, Deserialize)]
 struct Record {
     format: u32,
+    /// The [jdix_relocate::TRANSFORM_VERSION] that filled the slot. Records
+    /// from before this field were filled by 25 or earlier.
+    #[serde(default)]
+    transform_version: u32,
     key: String,
     slot: String,
     fill: FillId,
@@ -515,6 +519,7 @@ impl CaptureCache {
 
             let record = Record {
                 format: FORMAT,
+                transform_version: jdix_relocate::TRANSFORM_VERSION,
                 key: key_hex.clone(),
                 slot: slot.to_owned(),
                 fill: fill.clone(),
@@ -623,7 +628,10 @@ impl CaptureCache {
 
     fn read_record(&self, key_hex: &str) -> Option<Record> {
         let record = read_record_file(&self.record_path(key_hex))?;
-        if record.format != FORMAT || record.key != key_hex {
+        if record.format != FORMAT
+            || record.transform_version != jdix_relocate::TRANSFORM_VERSION
+            || record.key != key_hex
+        {
             return None;
         }
         Some(record)

@@ -135,6 +135,18 @@ pub struct Captured {
     pub origin: Option<Origin>,
 }
 
+/// How a capture is kept. jdix 1.4 and earlier read and wrote only the capture
+/// itself.
+#[derive(Serialize, Deserialize)]
+struct Kept<C> {
+    #[serde(flatten)]
+    captured: C,
+    /// The [jdix_relocate::TRANSFORM_VERSION] that made the prefix, or zero in
+    /// a record from before this field.
+    #[serde(default)]
+    transform_version: u32,
+}
+
 /// The flake and attribute a capture was requested for, which a hook grant
 /// names.
 #[derive(Clone, Debug)]
@@ -862,17 +874,31 @@ fn capture_flake(
 
     let identity = format!("devenv-v2:{}", closure.drv_path);
     let runtime = Runtime::open(&session.root, &identity)?;
-    if let Some(saved) = runtime.read::<Captured>()?
-        && kept(&session.root, &saved.prefix, &closure.drv_path)
-    {
-        drop(runtime);
-        session.maybe_auto_gc();
-        let saved = with_origin(saved);
-        return Ok((saved, evaluation.flake));
-    }
-
-    let plan = dev_shell_plan(session, &evaluation, &runtime, &fetches)?;
-    let captured = capture_plan(session, &plan, closure.drv_path.as_str(), &runtime)?;
+    let saved = runtime
+        .read::<Kept<Captured>>()?
+        .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
+    let current = saved
+        .as_ref()
+        .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
+    let captured = match saved {
+        Some(saved) if current => saved.captured,
+        saved => {
+            let captured = dev_shell_plan(session, &evaluation, &runtime, &fetches)
+                .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime));
+            match (captured, saved) {
+                (Ok(captured), _) => captured,
+                // The shell of an earlier version still works, for example
+                // offline without what a new one needs.
+                (Err(err), Some(saved)) => {
+                    session.report.warn(&format!(
+                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
+                    ));
+                    saved.captured
+                }
+                (Err(err), None) => return Err(err),
+            }
+        }
+    };
     drop(runtime);
     session.maybe_auto_gc();
     let captured = with_origin(captured);
@@ -1027,7 +1053,10 @@ fn capture_plan(
     let captured = record(&env, session.settings.cores, prefix.id())?;
     keepable(&captured)?;
     prefix.retain(drv_path, &prefix.path())?;
-    runtime.publish(&captured)?;
+    runtime.publish(&Kept {
+        captured: &captured,
+        transform_version: jdix_relocate::TRANSFORM_VERSION,
+    })?;
     Ok(captured)
 }
 

@@ -3899,8 +3899,36 @@ fn keep_capture_with(
             },
             "outputs": {},
             "prefix": prefix.id(),
+            "transform_version": jdix_relocate::TRANSFORM_VERSION,
         }))
         .unwrap();
+}
+
+/// A shell that jdix 1.4 or earlier kept is captured again. If that cannot be
+/// done, as here without its builder, it still opens.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
+    use jdix_flake::realise::Runtime;
+    let fx = Fixture::new();
+    let drv = keep_dev_shell_of(
+        &fx,
+        serde_json::json!({ "TAG": { "type": "exported", "value": "kept" } }),
+    );
+    let open = || {
+        let out = fx.jdix().args(["env", "--json"]).output().unwrap();
+        assert_success(&out);
+        assert!(stdout(&out).contains("kept"));
+        stderr(&out).contains("could not relocate this development shell again")
+    };
+    assert!(!open());
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    let version = kept.as_object_mut().unwrap().remove("transform_version");
+    assert!(version.is_some());
+    runtime.publish(&kept).unwrap();
+    drop(runtime);
+    assert!(open());
 }
 
 /// A kept shell is found by its derivation, which the inputs decide, so an
