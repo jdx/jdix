@@ -173,11 +173,13 @@ const NEWER_OPTIONS: [(&str, &str); 7] = [
 /// The file [LAUNCHER] names: device, inode, size and modification time.
 type Identity = (u64, u64, u64, i64, i64);
 
-/// A launcher output, kept for as long as [LAUNCHER] is the same file.
-type Cached = Mutex<Option<(Identity, Option<String>)>>;
+/// A launcher output, kept for as long as [LAUNCHER] is the same file. A run
+/// that gave none says nothing about that file, so it is not kept: on a busy
+/// host the next one can succeed.
+type Cached = Mutex<Option<(Identity, String)>>;
 
-/// The output of `bwrap --help`.
-static HELP: Cached = Mutex::new(None);
+/// How long a run of Bubblewrap for its help or version may take.
+const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 /// What one run of the host's Bubblewrap gave.
 enum Probe {
@@ -189,19 +191,26 @@ enum Probe {
     Replaced,
 }
 
-/// Run the host's Bubblewrap with `arg`, with the identity of the file it
-/// ran. None if [LAUNCHER] is missing. The output is reused until
-/// [LAUNCHER] is replaced, so upgrading Bubblewrap needs no restart. The
-/// launch closes inherited descriptors, as every sandbox launch does.
-fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity, Probe)> {
-    let identity = launcher_identity()?;
-    let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((seen, output)) = cached.as_ref()
+/// Run Bubblewrap at `path` with `arg`, with the identity of the file it ran.
+/// None if there is no such file. The output is reused until the file is
+/// replaced, so upgrading Bubblewrap needs no restart. The launch closes
+/// inherited descriptors, as every sandbox launch does.
+fn launcher_output(
+    path: &Path,
+    arg: &str,
+    cell: &Cached,
+    limit: Duration,
+) -> Option<(Identity, Probe)> {
+    // Not locked during a run, so that sandboxes that start at the same time
+    // don't wait for each other's.
+    let cached = || cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let identity = launcher_identity(path)?;
+    if let Some((seen, output)) = cached().as_ref()
         && *seen == identity
     {
-        return Some((identity, Probe::Ran(output.clone())));
+        return Some((identity, Probe::Ran(Some(output.clone()))));
     }
-    let mut command = Command::new(LAUNCHER);
+    let mut command = Command::new(path);
     command
         .arg(arg)
         .env_clear()
@@ -209,19 +218,21 @@ fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity
         .stderr(Stdio::null());
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);
-    let output = bounded_output(command, Duration::from_secs(5));
-    let after = launcher_identity()?;
+    let output = bounded_output(command, limit);
+    let after = launcher_identity(path)?;
     if after != identity {
         return Some((after, Probe::Replaced));
     }
-    *cached = Some((identity, output.clone()));
+    if let Some(output) = &output {
+        *cached() = Some((identity, output.clone()));
+    }
     Some((identity, Probe::Ran(output)))
 }
 
-/// The identity of [LAUNCHER], or None if it is missing.
-fn launcher_identity() -> Option<Identity> {
+/// The identity of the launcher at `path`, or None if it is missing.
+fn launcher_identity(path: &Path) -> Option<Identity> {
     use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(LAUNCHER).ok()?;
+    let meta = fs::metadata(path).ok()?;
     Some((
         meta.dev(),
         meta.ino(),
@@ -275,11 +286,41 @@ fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
     status.success().then(|| text.trim().to_owned())
 }
 
-/// Whether the host's Bubblewrap has `option`.
-fn launcher_lists(option: &str) -> bool {
-    match launcher_output("--help", &HELP) {
-        Some((_, Probe::Ran(Some(help)))) => lists(&help, option),
-        _ => false,
+/// What the host's Bubblewrap can do. Each sandbox command asks once and
+/// makes all its choices from the answer, so they agree with each other, and a
+/// Bubblewrap that hangs costs [PROBE_LIMIT] once.
+struct Launcher {
+    /// The output of `bwrap --help` and the file it is from, or None if
+    /// Bubblewrap is missing or gave no answer.
+    help: Option<(Identity, String)>,
+}
+
+impl Launcher {
+    fn ask() -> Self {
+        static HELP: Cached = Mutex::new(None);
+        Self::ask_at(Path::new(LAUNCHER), &HELP, PROBE_LIMIT)
+    }
+
+    fn ask_at(path: &Path, cell: &Cached, limit: Duration) -> Self {
+        // It may be replaced while it runs. If it keeps changing, there is no
+        // answer.
+        for _ in 0..3 {
+            match launcher_output(path, "--help", cell, limit) {
+                Some((_, Probe::Replaced)) => continue,
+                Some((identity, Probe::Ran(Some(help)))) => {
+                    return Self {
+                        help: Some((identity, help)),
+                    };
+                }
+                _ => break,
+            }
+        }
+        Self { help: None }
+    }
+
+    /// Whether it has `option`. None if it gave no answer.
+    fn has(&self, option: &str) -> Option<bool> {
+        self.help.as_ref().map(|(_, help)| lists(help, option))
     }
 }
 
@@ -293,40 +334,30 @@ fn lists(help: &str, option: &str) -> bool {
 /// naming the release that added it, rather than let Bubblewrap fail with
 /// "Unknown option". `hidden` names options passed outside the command line,
 /// through `--args`. Options are read from `bwrap --help`, which also lists
-/// those a distribution backported. If Bubblewrap can't run, launching the
-/// command reports that.
-fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxError> {
+/// those a distribution backported. If Bubblewrap gave no answer, launching
+/// the command reports what happens.
+fn require_options(
+    launcher: &Launcher,
+    command: &Command,
+    hidden: &[&str],
+) -> Result<(), SandboxError> {
     static VERSION: Cached = Mutex::new(None);
-    // A command that uses none of the newer options needs no probe.
-    if missing_option(command, hidden, "").is_none() {
+    let Some((identity, help)) = &launcher.help else {
         return Ok(());
+    };
+    let Some((option, since)) = missing_option(command, hidden, help) else {
+        return Ok(());
+    };
+    // Name only the version of the file whose help lacked the option. If
+    // Bubblewrap was replaced since, the launch reports what happens.
+    match launcher_output(Path::new(LAUNCHER), "--version", &VERSION, PROBE_LIMIT) {
+        Some((seen, Probe::Ran(version))) if seen == *identity => Err(SandboxError::Outdated {
+            version: version.unwrap_or_else(|| "an unknown version".to_owned()),
+            option,
+            since,
+        }),
+        _ => Ok(()),
     }
-    // Bubblewrap may be replaced between the two probes. Name only the
-    // version of the file whose help lacked the option; if it keeps
-    // changing, let the launch report what happens.
-    for _ in 0..3 {
-        let (identity, help) = match launcher_output("--help", &HELP) {
-            Some((identity, Probe::Ran(Some(help)))) => (identity, help),
-            Some((_, Probe::Replaced)) => continue,
-            // Bubblewrap is missing or its help can't be read: the launch
-            // reports what happens.
-            _ => return Ok(()),
-        };
-        let Some((option, since)) = missing_option(command, hidden, &help) else {
-            return Ok(());
-        };
-        match launcher_output("--version", &VERSION) {
-            Some((seen, Probe::Ran(version))) if seen == identity => {
-                return Err(SandboxError::Outdated {
-                    version: version.unwrap_or_else(|| "an unknown version".to_owned()),
-                    option,
-                    since,
-                });
-            }
-            _ => continue,
-        }
-    }
-    Ok(())
 }
 
 /// How many arguments Bubblewrap counts for `command`, with `more` that it
@@ -486,6 +517,7 @@ const VIEW_PATHS: usize = 250;
 /// on namespaces, still gets every sandbox that Bubblewrap can start directly.
 #[cfg(target_os = "linux")]
 fn launch(
+    launcher: &Launcher,
     directory: Option<&Path>,
     objects: &[(&str, &Path)],
     build: impl Fn(Closure) -> Result<Launch, BuildError>,
@@ -494,7 +526,7 @@ fn launch(
     let through_view = || -> Result<Launch, BuildError> {
         let mut launch = build(Closure::View)?;
         check_arguments(count(&launch), objects.len())?;
-        require_options(&launch.command, launch.hidden)?;
+        require_options(launcher, &launch.command, launch.hidden)?;
         let view = view::View::new(directory, objects)?;
         launch.mappings.extend(view.mappings());
         Ok(launch)
@@ -512,10 +544,11 @@ fn launch(
     } else if faster && let Ok(launch) = through_view() {
         launch
     } else {
-        require_options(&direct.command, direct.hidden)?;
+        require_options(launcher, &direct.command, direct.hidden)?;
         direct
     };
     Ok(watch::watched(
+        launcher,
         launch.command,
         launch.mappings,
         launch.more,
@@ -558,9 +591,11 @@ fn guarded_sandbox(mut command: Command) -> Command {
 /// Give `path`, which the sandbox made, the mode it has in Nix's sandbox. A
 /// builder can copy these modes into its output, as an initrd does with
 /// `/nix`. Bubblewrap before 0.5.0 can't, and then `path` keeps its own mode.
+/// If Bubblewrap gave no answer, the option is passed: one that lacks it then
+/// refuses to start, while leaving it out could change an output silently.
 /// `path` must not be a mount of a host directory.
-fn chmod(sandbox: &mut Command, mode: &str, path: &str) {
-    if launcher_lists("--chmod") {
+fn chmod(launcher: &Launcher, sandbox: &mut Command, mode: &str, path: &str) {
+    if launcher.has("--chmod") != Some(false) {
         sandbox.args(["--chmod", mode, path]);
     }
 }
@@ -580,9 +615,9 @@ fn make_parents<'a>(sandbox: &mut Command, paths: impl IntoIterator<Item = &'a s
 }
 
 /// The last steps for a sandbox with `/etc`: modes, and a read-only root.
-fn finish_root(sandbox: &mut Command) {
-    chmod(sandbox, "0555", "/etc");
-    chmod(sandbox, "0750", "/");
+fn finish_root(launcher: &Launcher, sandbox: &mut Command) {
+    chmod(launcher, sandbox, "0555", "/etc");
+    chmod(launcher, sandbox, "0750", "/");
     sandbox.args(["--remount-ro", "/"]);
 }
 
@@ -602,6 +637,7 @@ fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
 }
 
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
+    let launcher = &Launcher::ask();
     let mut sandbox = sandbox_command();
     for path in &plan.inputs {
         if path.is_symlink() {
@@ -628,9 +664,9 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
         .arg(builder.get_program())
         .args(builder.get_args());
     check_arguments(count_arguments(&sandbox, 0), plan.inputs.len())?;
-    require_options(&sandbox, &[])?;
+    require_options(launcher, &sandbox, &[])?;
     #[cfg(target_os = "linux")]
-    let sandbox = watch::watched(sandbox, Vec::new(), 0, true)?;
+    let sandbox = watch::watched(launcher, sandbox, Vec::new(), 0, true)?;
     Ok(sandbox)
 }
 
@@ -647,7 +683,7 @@ pub(crate) fn program_command(
             Ok((name, object.path.as_path()))
         })
         .collect::<Result<Vec<_>, BuildError>>()?;
-    launch(None, &named, |closure| {
+    launch(&Launcher::ask(), None, &named, |closure| {
         let mut sandbox = closure_sandbox(closure, &[LAUNCHER]);
         sandbox.args([
             "--clearenv",
@@ -745,6 +781,7 @@ pub(crate) fn go_vendor_command(
     let status = tempfile::NamedTempFile::new_in(work)?;
     let marker = Path::new("/output").join(status.path().file_name().unwrap());
     let (reader, release) = io::pipe()?;
+    let launcher = &Launcher::ask();
     let mut limited = Command::new("/usr/bin/prlimit");
     limited
         .arg(format!("--as={}", limits.address_space_bytes))
@@ -810,8 +847,9 @@ pub(crate) fn go_vendor_command(
         .arg(executable)
         .args(["mod", "vendor", "-o", "/output/vendor"]);
     check_arguments(count_arguments(&sandbox, 0), objects.len())?;
-    require_options(&sandbox, &[])?;
+    require_options(launcher, &sandbox, &[])?;
     let mut sandbox = watch::watched(
+        launcher,
         sandbox,
         vec![
             FdMapping {
@@ -929,8 +967,9 @@ impl StorePlan {
         build: &Path,
         etc: &Path,
     ) -> Result<Command, BuildError> {
+        let launcher = &Launcher::ask();
         #[cfg(target_os = "linux")]
-        return launch(Some(store), &self.objects(), |closure| {
+        return launch(launcher, Some(store), &self.objects(), |closure| {
             // The personality Nix gives this plan's builder. Bubblewrap and
             // everything it starts inherit it.
             let program: &[&str] = if self.linux32 {
@@ -939,9 +978,15 @@ impl StorePlan {
                 &[LAUNCHER]
             };
             let mut sandbox = closure_sandbox(closure, program);
-            self.mount_build(&mut sandbox, store, build, closure == Closure::Direct)?;
+            self.mount_build(
+                launcher,
+                &mut sandbox,
+                store,
+                build,
+                closure == Closure::Direct,
+            )?;
             Ok(Launch {
-                command: self.command(sandbox, etc),
+                command: self.command(launcher, sandbox, etc),
                 mappings: Vec::new(),
                 more: 0,
                 hidden: &[],
@@ -950,16 +995,17 @@ impl StorePlan {
         #[cfg(not(target_os = "linux"))]
         {
             let mut sandbox = sandbox_command();
-            self.mount_build(&mut sandbox, store, build, true)?;
-            let command = self.command(sandbox, etc);
+            self.mount_build(launcher, &mut sandbox, store, build, true)?;
+            let command = self.command(launcher, sandbox, etc);
             check_arguments(count_arguments(&command, 0), self.closure.len())?;
-            require_options(&command, &[])?;
+            require_options(launcher, &command, &[])?;
             Ok(command)
         }
     }
 
     fn mount_build(
         &self,
+        launcher: &Launcher,
         sandbox: &mut Command,
         store: &Path,
         build: &Path,
@@ -970,8 +1016,8 @@ impl StorePlan {
         // Nix's Linux sandbox and preventing ENOENT for builders/tests that
         // hardcode /tmp instead of $TMPDIR.
         sandbox.args(["--tmpfs", "/tmp"]);
-        chmod(sandbox, "1777", "/tmp");
-        chmod(sandbox, "1777", "/dev/shm");
+        chmod(launcher, sandbox, "1777", "/tmp");
+        chmod(launcher, sandbox, "1777", "/dev/shm");
         sandbox.args(["--dir", "/nix"]);
         // A view brings the closure with this mount, so nothing may come
         // between the two.
@@ -996,19 +1042,26 @@ impl StorePlan {
     ) -> Result<(Command, Option<snapshot::Lower>), BuildError> {
         // Stage a large snapshot first, once for either way. Check the overlay
         // options before that, so a refusal leaves nothing behind.
+        let launcher = &Launcher::ask();
         let mut overlay = Command::new(LAUNCHER);
         let mut lower = None;
         if let Some(Workspace::Snapshot(source)) = &checkout
             && source.entries().nth(512 + 1).is_some()
         {
-            require_options(&overlay, &["--overlay-src", "--tmp-overlay"])?;
+            require_options(launcher, &overlay, &["--overlay-src", "--tmp-overlay"])?;
             lower = Some(snapshot::overlay(source, &mut overlay)?);
         }
         let staged = lower.is_some().then_some(&overlay);
-        let command = launch(None, &self.objects(), |closure| {
-            let mut launch =
-                self.dev_launch(checkout.as_ref(), staged, hook, libraries, closure)?;
-            launch.command = self.command(launch.command, etc);
+        let command = launch(launcher, None, &self.objects(), |closure| {
+            let mut launch = self.dev_launch(
+                launcher,
+                checkout.as_ref(),
+                staged,
+                hook,
+                libraries,
+                closure,
+            )?;
+            launch.command = self.command(launcher, launch.command, etc);
             launch.more += more;
             Ok(launch)
         });
@@ -1038,6 +1091,7 @@ impl StorePlan {
     #[cfg(target_os = "linux")]
     fn dev_launch(
         &self,
+        launcher: &Launcher,
         checkout: Option<&Workspace<'_>>,
         overlay: Option<&Command>,
         hook: Option<&str>,
@@ -1047,15 +1101,15 @@ impl StorePlan {
         use command_fds::FdMapping;
         let mut sandbox = closure_sandbox(closure, &[LAUNCHER]);
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix", "--dir", "/nix/store"]);
-        chmod(&mut sandbox, "0700", "/build");
-        chmod(&mut sandbox, "1777", "/dev/shm");
+        chmod(launcher, &mut sandbox, "0700", "/build");
+        chmod(launcher, &mut sandbox, "1777", "/dev/shm");
         let mut mappings = Vec::new();
         match closure {
             Closure::Direct => self.mount_closure(&mut sandbox)?,
             Closure::View => bind_view(&mut sandbox),
         }
         // Without a store of its own, a sandbox made this directory.
-        chmod(&mut sandbox, "1775", "/nix/store");
+        chmod(launcher, &mut sandbox, "1775", "/nix/store");
         let mut fd = FREE_FD;
         self.mount_sandbox_paths(&mut sandbox);
         let (mut more, mut hidden): (usize, &[&str]) = (0, &[]);
@@ -1126,10 +1180,11 @@ impl StorePlan {
         files: &[(String, String)],
         more: usize,
     ) -> Result<Command, BuildError> {
+        let launcher = &Launcher::ask();
         let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build"]);
-        chmod(&mut sandbox, "0700", "/build");
-        chmod(&mut sandbox, "1777", "/dev/shm");
+        chmod(launcher, &mut sandbox, "0700", "/build");
+        chmod(launcher, &mut sandbox, "1777", "/dev/shm");
         sandbox.arg("--ro-bind").arg(inputs).arg(inputs);
         make_parents(&mut sandbox, ["/bin/sh"]);
         sandbox.arg("--ro-bind").arg(builder).arg("/bin/sh");
@@ -1148,13 +1203,13 @@ impl StorePlan {
                 .arg(etc.join(file))
                 .arg(format!("/etc/{file}"));
         }
-        finish_root(&mut sandbox);
+        finish_root(launcher, &mut sandbox);
         sandbox.args(["--chdir", "/build"]);
         for (key, value) in env {
             sandbox.arg("--setenv").arg(key).arg(value);
         }
         sandbox.arg("--").arg(builder).args(&self.args);
-        Ok(watch::watched(sandbox, mappings, more, false)?)
+        Ok(watch::watched(launcher, sandbox, mappings, more, false)?)
     }
 
     fn mount_closure(&self, sandbox: &mut Command) -> io::Result<()> {
@@ -1184,14 +1239,14 @@ impl StorePlan {
         }
     }
 
-    fn command(&self, mut sandbox: Command, etc: &Path) -> Command {
+    fn command(&self, launcher: &Launcher, mut sandbox: Command, etc: &Path) -> Command {
         for file in ["passwd", "group", "hosts"] {
             sandbox
                 .arg("--ro-bind")
                 .arg(etc.join(file))
                 .arg(format!("/etc/{file}"));
         }
-        finish_root(&mut sandbox);
+        finish_root(launcher, &mut sandbox);
         sandbox.args(["--chdir", "/build"]);
         for (key, value) in &self.env {
             sandbox.arg("--setenv").arg(key).arg(value);
@@ -1601,6 +1656,115 @@ mod tests {
             ),
             SandboxHint::Docker
         );
+    }
+
+    /// Bubblewrap's stand-in: the script counts its runs in `runs`.
+    struct StandIn(tempfile::TempDir);
+
+    impl StandIn {
+        fn new(script: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            // Another process writes the file: one that this process has open
+            // to write can't be executed while a child of another test that
+            // was forked meanwhile still holds it.
+            let text = format!(
+                "#!/bin/sh\ncd '{}'\necho >>runs\n{script}\n",
+                dir.path().display()
+            );
+            let status = Command::new("/bin/sh")
+                .args(["-c", "printf %s \"$1\" >bwrap && chmod 755 bwrap", "sh"])
+                .arg(text)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            Self(dir)
+        }
+
+        fn ask(&self, cell: &Cached, limit: Duration) -> Launcher {
+            Launcher::ask_at(&self.0.path().join("bwrap"), cell, limit)
+        }
+
+        fn runs(&self) -> usize {
+            let runs = fs::read_to_string(self.0.path().join("runs"));
+            runs.unwrap_or_default().lines().count()
+        }
+    }
+
+    /// The modes that a build's command sets.
+    fn modes(launcher: &Launcher) -> Vec<String> {
+        let plan = store_plan("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool");
+        let mut sandbox = sandbox_command();
+        let (store, build) = (Path::new("/private/store"), Path::new("/private/build"));
+        plan.mount_build(launcher, &mut sandbox, store, build, true)
+            .unwrap();
+        let command = plan.command(launcher, sandbox, Path::new("/private/etc"));
+        bubblewrap_arguments(&command)
+            .windows(3)
+            .filter(|args| args[0] == "--chmod")
+            .map(|args| args[1..].join(" "))
+            .collect()
+    }
+
+    const MODES: [&str; 4] = ["1777 /tmp", "1777 /dev/shm", "0555 /etc", "0750 /"];
+    const HELP_LINE: &str = "echo '    --chmod OCTAL PATH    Change permissions'";
+
+    #[test]
+    fn a_failed_probe_is_asked_again_by_the_next_command() {
+        for failure in ["exit 1", "exec sleep 30"] {
+            let script = format!("[ -e slow ] || {{ : >slow; {failure}; }}\n{HELP_LINE}");
+            let stand_in = StandIn::new(&script);
+            let cell = Mutex::new(None);
+            // Enough for the shell to start on a busy host.
+            let first = stand_in.ask(&cell, Duration::from_secs(3));
+            assert_eq!(first.has("--chmod"), None, "{failure}");
+            assert_eq!(modes(&first), MODES, "{failure}");
+            assert_eq!(stand_in.runs(), 1);
+            let second = stand_in.ask(&cell, Duration::from_secs(20));
+            assert_eq!(second.has("--chmod"), Some(true), "{failure}");
+            assert_eq!(second.has("--perms"), Some(false));
+            assert_eq!(modes(&second), MODES);
+            assert_eq!(stand_in.runs(), 2);
+            // An answer is kept.
+            assert_eq!(
+                stand_in.ask(&cell, Duration::from_secs(20)).has("--chmod"),
+                Some(true)
+            );
+            assert_eq!(stand_in.runs(), 2);
+        }
+    }
+
+    #[test]
+    fn a_probe_that_always_fails_runs_once_per_command_and_keeps_the_modes() {
+        let stand_in = StandIn::new("exec sleep 30");
+        let cell = Mutex::new(None);
+        for command in 1..=2 {
+            let start = Instant::now();
+            let launcher = stand_in.ask(&cell, Duration::from_millis(500));
+            assert_eq!(modes(&launcher), MODES);
+            let mut newer = Command::new(LAUNCHER);
+            newer.args(["--clearenv", "--perms", "0700"]);
+            assert!(require_options(&launcher, &newer, &[]).is_ok());
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(stand_in.runs() <= command);
+        }
+        assert!(cell.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn modes_are_left_out_only_if_the_help_lacks_the_option() {
+        let stand_in = StandIn::new("echo '    --tmpfs DEST    see --chmod'");
+        let launcher = stand_in.ask(&Mutex::new(None), Duration::from_secs(20));
+        assert_eq!(launcher.has("--chmod"), Some(false));
+        assert!(modes(&launcher).is_empty());
+        assert_eq!(stand_in.runs(), 1);
+        // No Bubblewrap at all: nothing starts either way.
+        let missing = Launcher::ask_at(
+            &stand_in.0.path().join("missing"),
+            &Mutex::new(None),
+            Duration::from_secs(20),
+        );
+        assert_eq!(missing.has("--chmod"), None);
     }
 
     #[test]

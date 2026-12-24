@@ -11,7 +11,7 @@
 //! The watcher only adds to `--die-with-parent`. Where it can't run, or if it
 //! is killed, a sandbox starts and ends as it does without one.
 
-use super::{LAUNCHER, MAX_ARGUMENTS, count_arguments, launcher_lists};
+use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, count_arguments};
 use command_fds::{CommandFdExt, FdMapping};
 use std::ffi::OsStr;
 use std::io;
@@ -139,6 +139,7 @@ read -r child <&4 && kill -9 "$inner"
 /// Bubblewrap. `more` is as for [count_arguments]. A `build` runs with the umask
 /// Nix gives its builders, whatever jdix's own is. Anything else inherits it.
 pub(super) fn watched(
+    launcher: &Launcher,
     sandbox: Command,
     mut mappings: Vec<FdMapping>,
     more: usize,
@@ -146,7 +147,7 @@ pub(super) fn watched(
 ) -> io::Result<Command> {
     let umask = if build { "umask 022" } else { "" };
     let mut command = sandbox;
-    if can_watch(&command, more) {
+    if can_watch(launcher, &command, more) {
         let mut watched = Command::new(SHELL);
         watched.env_clear().args(["-c", &start(umask), "sh", WATCH]);
         watched.arg(std::process::id().to_string());
@@ -191,10 +192,11 @@ pub(super) fn watched(
 
 /// A sandbox that starts without a watcher must not fail with one: the host
 /// needs no other program or Bubblewrap version, and a command with no room
-/// for [OPTIONS] keeps its arguments.
-fn can_watch(command: &Command, more: usize) -> bool {
-    launcher_lists(OPTIONS[0])
-        && launcher_lists(OPTIONS[1])
+/// for [OPTIONS] keeps its arguments. Nor is there one if Bubblewrap gave no
+/// answer: the watcher only adds to `--die-with-parent`.
+fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
+    launcher.has(OPTIONS[0]) == Some(true)
+        && launcher.has(OPTIONS[1]) == Some(true)
         && Path::new(SHELL).exists()
         && Path::new("/proc/self/stat").exists()
         && count_arguments(command, more) + OPTIONS.len() <= MAX_ARGUMENTS
