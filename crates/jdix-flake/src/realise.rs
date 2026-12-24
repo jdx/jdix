@@ -918,6 +918,8 @@ struct Signed {
 #[derive(Serialize, Deserialize)]
 struct Local {
     pin: String,
+    /// The kept prefix that has the build relocated, if a build kept one.
+    /// jdix 1.4 and earlier never recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix: Option<String>,
 }
@@ -1447,13 +1449,7 @@ impl Session {
                 closure.drv_path
             )));
         }
-        let report = self.build_locally(flake, inputs()?, resolved, name, fetches, &prefix)?;
-        let path = match purpose {
-            Purpose::Run(app) => app.path(&report, &prefix)?,
-            Purpose::Build(_) => selected(&report, &logical)?,
-        };
-        // A program runs from this prefix too; keep it until `store gc`.
-        dir.retain(&logical, &path)?;
+        let path = self.build_locally(flake, inputs()?, resolved, purpose, fetches, dir)?;
         self.maybe_auto_gc();
         Ok(Realised { path })
     }
@@ -1508,12 +1504,25 @@ impl Session {
         flake: &Flake,
         inputs: &FetchedSources,
         resolved: &ResolvedInstallable,
-        name: &str,
+        purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
-        prefix: &Path,
-    ) -> Result<Report> {
+        mut dir: Prefix,
+    ) -> Result<PathBuf> {
         let closure = &resolved.closure;
+        let name = match purpose {
+            Purpose::Build(name) => name,
+            Purpose::Run(app) => app.output(),
+        };
         let logical = &closure.outputs()[name];
+        let prefix = dir.path();
+        // Where a finished build is in its prefix.
+        let locate = |report: &Report| -> Result<PathBuf> {
+            match purpose {
+                Purpose::Run(app) => Ok(app.path(report, &prefix)?),
+                Purpose::Build(_) => selected(report, logical),
+            }
+        };
+        let keep = matches!(purpose, Purpose::Build(_));
         let key = hex::encode(Sha256::digest(serde_json::to_vec(&(
             "jdix-local-v1",
             self.root.as_os_str().as_encoded_bytes(),
@@ -1529,7 +1538,7 @@ impl Session {
         let receipt_path = work.join("receipt.json");
         let relocate = |package: jdix_nix_build::LocalPackage| -> Result<Report> {
             let task = Task::start(format!("relocating {}", short_name(logical)));
-            let report = package.relocate(prefix, prefix)?;
+            let report = package.relocate(&prefix, &prefix)?;
             task.finish();
             if report
                 .relocation
@@ -1571,12 +1580,21 @@ impl Session {
                 jdix_nix_build::BuildDirs::new(&store, &builds),
                 options,
             )?;
-            Ok(Some(package))
+            Ok(Some((package, saved)))
         });
         match restored {
-            Ok(Some(package)) => {
+            Ok(Some((package, mut saved))) => {
                 self.warn_skipped(flake, inputs);
-                return relocate(package);
+                if keep && let Some(path) = self.kept_local(&package, &saved, logical) {
+                    return Ok(path);
+                }
+                let path = locate(&relocate(package)?)?;
+                dir.retain(logical, &path)?;
+                if keep {
+                    saved.prefix = Some(dir.id());
+                    runtime.publish(&saved)?;
+                }
+                return Ok(path);
             }
             Ok(None) => {}
             Err(err) => self.report.debug(&format!("restoring {logical}: {err}")),
@@ -1631,11 +1649,52 @@ impl Session {
         })?;
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;
+        // The record names the prefix only once that is sure to be kept. The
+        // build itself is worth recording either way.
+        // A program runs from this prefix too; keep it until `store gc`.
+        let path = locate(&report).and_then(|path| {
+            dir.retain(logical, &path)?;
+            Ok(path)
+        });
         runtime.publish(&Local {
             pin: hex::encode(pin),
-            prefix: None,
+            prefix: (keep && path.is_ok()).then(|| dir.id()),
         })?;
-        Ok(report)
+        path
+    }
+
+    /// The path of `logical` in the prefix that `saved` names, if that is
+    /// still what this version would relocate `package` to, byte for byte.
+    fn kept_local(
+        &self,
+        package: &jdix_nix_build::LocalPackage,
+        saved: &Local,
+        logical: &str,
+    ) -> Option<PathBuf> {
+        let dir = Prefix::existing(&self.root, saved.prefix.as_deref()?)?;
+        let task = Task::start(format!("verifying {}", short_name(logical)));
+        let verified = if crate::store::is_current(&dir.dir) {
+            package
+                .verify_relocated(&dir.path())
+                .map_err(Error::from)
+                .and_then(|report| selected(&report, logical))
+        } else {
+            Err(Error::msg("relocated by another version"))
+        };
+        match verified {
+            Ok(path) => {
+                task.finish();
+                Some(path)
+            }
+            Err(err) => {
+                task.fail();
+                self.report.debug(&format!(
+                    "relocating {logical} again, not using {}: {err}",
+                    dir.path().display()
+                ));
+                None
+            }
+        }
     }
 }
 

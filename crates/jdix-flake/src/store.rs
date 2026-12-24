@@ -221,7 +221,7 @@ fn read_marker(dir: &Path) -> Option<Marker> {
 }
 
 /// Whether this version relocated what is in the kept prefix `dir`.
-fn is_current(dir: &Path) -> bool {
+pub(crate) fn is_current(dir: &Path) -> bool {
     let kept = fs::read(dir.join(MARKER)).ok();
     let kept = kept.and_then(|kept| serde_json::from_slice::<KeptMarker>(&kept).ok());
     kept.is_some_and(|kept| kept.transform_version == jdix_relocate::TRANSFORM_VERSION)
