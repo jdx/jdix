@@ -340,9 +340,16 @@ impl Paths {
         self.whole
     }
 
-    /// The longest prefix for which that is so with these objects.
-    pub(super) fn longest_prefix_with_names(&self) -> usize {
-        NAME_AT - 1 - rank_len(self.by_source.len())
+    /// The longest prefix with which [Self::rewrite] keeps the reference `key`
+    /// from `offset` on, which is in its name or at the dash before it.
+    pub(super) fn longest_prefix_keeping(&self, key: &str, offset: usize) -> usize {
+        // Objects whose paths are equally long share their ranks.
+        let digits = self.object(key).map_or(1, |(path, _)| {
+            let same = self.by_source.keys().filter(|p| p.len() == path.len());
+            rank_len(same.count())
+        });
+        let whole = NAME_AT - 1 - rank_len(self.by_source.len());
+        whole.max(offset - 1 - digits)
     }
 
     /// The dangling references rewritten so far, in store path order.

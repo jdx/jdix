@@ -3915,14 +3915,17 @@ fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
         &fx,
         serde_json::json!({ "TAG": { "type": "exported", "value": "kept" } }),
     );
-    let open = || {
-        let out = fx.jdix().args(["env", "--json"]).output().unwrap();
+    let open_with = |options: &[&str], config: &str| {
+        let mut jdix = fx.jdix();
+        jdix.env("NIX_CONFIG", config);
+        let out = jdix.args(["env", "--json"]).args(options).output().unwrap();
         assert_success(&out);
         assert!(stdout(&out).contains("kept"));
         let warnings = stderr(&out);
         let now = warnings.contains("could not relocate this development shell again");
         (now, warnings.contains("within the last hour"))
     };
+    let open = || open_with(&[], "");
     assert_eq!(open(), (false, false));
     let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
     let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
@@ -3930,6 +3933,9 @@ fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
     assert!(version.is_some());
     runtime.publish(&kept).unwrap();
     drop(runtime);
+    // A start with less than the usual means does not count.
+    assert_eq!(open_with(&["--offline"], ""), (true, false));
+    assert_eq!(open_with(&[], "max-jobs = 0"), (true, false));
     assert_eq!(open(), (true, false));
     // Not each start tries again, but a later one does.
     assert_eq!(open(), (false, true));

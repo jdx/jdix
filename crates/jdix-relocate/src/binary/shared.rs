@@ -35,7 +35,7 @@ const CHUNK: usize = 1 << 20;
 const OVERLAP: usize = 1 << 13;
 /// How many bytes of code can copy a path in pieces.
 const COPY: u64 = 256;
-/// How many uses of paths with a lost part to keep. They take 16 MiB.
+/// How many uses of paths with a lost part to keep. They take 24 MiB.
 const MOST_USES: usize = 1 << 20;
 /// How many segments to look for each reference in. Linkers write up to ten.
 const MOST_SEGMENTS: usize = 256;
@@ -77,8 +77,8 @@ enum Use {
 struct Uses {
     /// Uses of what is before the name.
     starts: Vec<(u64, usize)>,
-    /// Loads of the lost part.
-    loads: Vec<(u64, usize)>,
+    /// Loads of the lost part, with the address they read.
+    loads: Vec<(u64, usize, u64)>,
 }
 
 impl Lost {
@@ -97,7 +97,7 @@ impl Lost {
         if to < self.0[at].0.start {
             uses.starts.push((code, at));
         } else if how == Use::Load {
-            uses.loads.push((code, at));
+            uses.loads.push((code, at, to));
         } else {
             return self.refuse(to, paths);
         }
@@ -114,7 +114,7 @@ impl Lost {
     fn finish(&self, mut uses: Uses, paths: &Paths) -> io::Result<()> {
         uses.starts
             .sort_unstable_by_key(|&(code, part)| (part, code));
-        for (code, part) in uses.loads {
+        for (code, part, to) in uses.loads {
             let from = (part, code.saturating_sub(COPY));
             let first = uses
                 .starts
@@ -124,7 +124,7 @@ impl Lost {
                 .get(first)
                 .is_some_and(|&(start, other)| other == part && start <= code.saturating_add(COPY));
             if !near {
-                self.refuse(self.0[part].0.start, paths)?;
+                self.refuse(to, paths)?;
             }
         }
         Ok(())
@@ -133,7 +133,7 @@ impl Lost {
     /// Refuse a reference to `address` if that is in one of the parts.
     fn refuse(&self, address: u64, paths: &Paths) -> io::Result<()> {
         let after = self.0.partition_point(|(part, _)| part.start <= address);
-        let Some((_, key)) = after
+        let Some((part, key)) = after
             .checked_sub(1)
             .map(|at| &self.0[at])
             .filter(|(part, _)| part.contains(&address))
@@ -141,8 +141,8 @@ impl Lost {
             return Ok(());
         };
         Err(unsupported(format!(
-            "a string shares the end of {key}, which this prefix has no room to keep (at most {} bytes keep it), use a shorter prefix",
-            paths.longest_prefix_with_names()
+            "a string shares the end of {key}, which this prefix has no room to keep (at most {} bytes keep that string), use a shorter prefix",
+            paths.longest_prefix_keeping(key, (address - part.start) as usize + NAME_AT)
         )))
     }
 }

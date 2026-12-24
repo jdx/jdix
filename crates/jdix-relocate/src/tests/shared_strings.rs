@@ -144,7 +144,7 @@ fn a_string_without_room_is_refused_and_no_other() {
                     message.contains("shares the end of /nix/store/"),
                     "{message}"
                 );
-                assert!(message.contains("at most 41 bytes"), "{message}");
+                assert!(message.contains("bytes keep that string"), "{message}");
             }
         }
         // The path itself, a piece of its hash and the end that is kept.
@@ -360,4 +360,16 @@ fn a_copy_of_a_whole_path_is_no_string_of_its_own() {
     // The whole name is lost from here on, so 48 is in the lost part.
     relocated(50, &text, AARCH64, arm(&[48])).unwrap_err();
     relocated(50, &text, AARCH64, arm(&[0, 8, 48])).unwrap();
+}
+
+#[test]
+fn the_error_names_the_longest_prefix_for_that_string() {
+    let text = format!("{GCC}\0{DANGLING}\0");
+    for (name, longest) in [("-gcc-16", 41), ("gcc-16", 42), ("16.2.0", 46)] {
+        let at = text.find(name).unwrap();
+        relocated(longest, &text, X86_64, pointer(at)).unwrap();
+        let error = relocated(longest + 1, &text, X86_64, pointer(at)).unwrap_err();
+        let limit = format!("at most {longest} bytes");
+        assert!(error.to_string().contains(&limit), "{error}");
+    }
 }

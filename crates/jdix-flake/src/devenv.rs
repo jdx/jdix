@@ -9,6 +9,7 @@ use crate::flakeref::{FlakeRef, Installable};
 use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
 use crate::source::Flake;
 use crate::{Error, Result, store};
+use jdix_core::progress::Task;
 use jdix_nix_build::{
     DevEnvironment, DevShellPlan, DevShellReceipt, Installable as Select, ShellVariable,
     check_sandbox,
@@ -907,9 +908,12 @@ fn capture_flake(
                 // The shell of an earlier version still works, for example
                 // offline without what a new one needs.
                 (Err(err), Some(mut saved)) => {
-                    saved.failed = Some(now);
-                    // Without the note, the next start tries again.
-                    let _ = runtime.publish(&saved);
+                    // Without the note, the next start tries again. It should
+                    // after one that was not allowed to build or download.
+                    if !session.no_build && !session.settings.offline {
+                        saved.failed = Some(now);
+                        let _ = runtime.publish(&saved);
+                    }
                     session.report.warn(&format!(
                         "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
                     ));
@@ -1069,7 +1073,9 @@ fn capture_plan(
     drv_path: &str,
     runtime: &Runtime,
 ) -> Result<Captured> {
+    let task = Task::start("relocating the development shell");
     let (env, mut prefix) = capture_environment(session, plan)?;
+    task.finish();
     let captured = record(&env, session.settings.cores, prefix.id())?;
     keepable(&captured)?;
     prefix.retain(drv_path, &prefix.path())?;
