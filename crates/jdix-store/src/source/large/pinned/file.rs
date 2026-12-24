@@ -37,6 +37,10 @@ pub(crate) struct FileNar {
 }
 
 impl FileNar {
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     pub(crate) fn size(&self) -> u32 {
         self.size
     }
@@ -157,13 +161,24 @@ impl TarballLimits {
     /// chunk past the limit to detect overflow.
     pub fn read_nar_file(self, file: File, nar_hash: &str) -> Result<PinnedArchive, ReadNarError> {
         let parallel = thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+        self.read_nar_file_with(file, Some(nar_hash), parallel)
+    }
+
+    // A NAR that this process wrote to a private file. Without a pin, only
+    // compute its hash.
+    pub(crate) fn read_spooled(
+        self,
+        file: File,
+        nar_hash: Option<&str>,
+    ) -> Result<PinnedArchive, ReadNarError> {
+        let parallel = thread::available_parallelism().is_ok_and(|n| n.get() > 1);
         self.read_nar_file_with(file, nar_hash, parallel)
     }
 
     fn read_nar_file_with(
         self,
         file: File,
-        nar_hash: &str,
+        nar_hash: Option<&str>,
         parallel: bool,
     ) -> Result<PinnedArchive, ReadNarError> {
         let max = self.nar_bytes.min(LargeSource::MAX_NAR);
@@ -204,7 +219,9 @@ impl TarballLimits {
             let Chunks { whole, blocks, .. } = input;
             Ok((scan, size, whole.finish()?, blocks.finish()?))
         })?;
-        let digest = VerifiedSource::check_pin(digest, nar_hash).map_err(ReadNarError::Invalid)?;
+        if let Some(nar_hash) = nar_hash {
+            VerifiedSource::check_pin(digest, nar_hash).map_err(ReadNarError::Invalid)?;
+        }
         let mut scan = scan.map_err(ReadNarError::Invalid)?;
         // Scan::decode has bounded the size by u32::MAX.
         let size = size as u32;

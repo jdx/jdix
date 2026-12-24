@@ -153,7 +153,16 @@ description = "Run the Rust workspace tests"
 run = [
   "cargo nextest run --workspace --all-features --locked",
   "cargo test --workspace --all-features --locked --doc",
+  { task = "test:sealed-renames" },
 ]
+
+[tasks."test:sealed-renames"]
+description = "Run the store and build tests as on macOS 15, which refuses to rename a sealed directory"
+# No other system refuses it, so jdix_core::sealed does if this is set, and only
+# in builds with debug assertions. Same packages and features as test:cargo, so
+# that nothing is compiled again; the filter picks the tests.
+env = { JDIX_TEST_REFUSE_SEALED_RENAMES = "1" }
+run = "cargo nextest run --workspace --all-features --locked -E 'package(jdix-core) + package(jdix-store) + package(jdix-env) + package(jdix-nix-build) + package(jdix-lib)'"
 
 [tasks.fuzz]
 description = "Run the parser property tests with many more cases"

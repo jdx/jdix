@@ -27,6 +27,29 @@ pub trait SourceCache {
         Ok(None)
     }
 
+    /// Where to keep the temporary files of a large download, on Linux and macOS.
+    /// With a directory, a large input is never held in memory as a whole while
+    /// it is downloaded, unpacked and stored. Use a private directory on the
+    /// disk of the cache. The default, None, keeps downloads and their NARs in
+    /// memory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn spool(&self) -> Option<jdix_store::source::Spool> {
+        None
+    }
+
+    /// Like [Self::store], from a file in [Self::spool] that holds the verified
+    /// input. The file has no name. A cache can give it one, or copy it. The
+    /// input stays in use, so never write to the file. Read it with positional
+    /// reads. The default reads it into memory for [Self::store].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn store_file(&self, nar_hash: &str, nar: &File) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let size = usize::try_from(nar.metadata()?.len()).map_err(io::Error::other)?;
+        let mut bytes = vec![0; size];
+        nar.read_exact_at(&mut bytes, 0)?;
+        self.store(nar_hash, &bytes)
+    }
+
     /// The small JSON record [super::LockedFetches] stored under `key`: the
     /// NAR hash and time of a fetched tree. Hash the key before using it as
     /// a file name. Without records, every such fetch downloads again.

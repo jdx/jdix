@@ -472,9 +472,13 @@ impl FetchedSources {
                     _ => match url {
                         Some(url) => {
                             make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
-                            download(
-                                &mut send, &url, nar_hash, limits, shared[0], file, &mut work,
-                            )
+                            if file {
+                                download_file(&mut send, &url, nar_hash, limits, shared[0])
+                            } else {
+                                download(
+                                    &mut send, &url, nar_hash, limits, shared[0], cache, &mut work,
+                                )
+                            }
                         }
                         None => Err(BuildError::Unsupported(format!(
                             "source node {:?}: verified source missing from cache",
@@ -515,11 +519,17 @@ impl FetchedSources {
             let (archive, count) = if hit {
                 input
             } else {
-                let nar = input.0.nar()?;
-                with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
-                drop(nar);
+                let spooled =
+                    with_room(&mut nars, &mut files, |_| store(cache, nar_hash, &input.0))?;
                 downloads += usize::from(pin.location != Location::EmptyFile);
-                if files > 0 {
+                if spooled {
+                    // The archive reads the file that the cache now has too.
+                    let (mut archive, count) = input;
+                    if files == 0 {
+                        release(&mut archive)?;
+                    }
+                    (archive, count)
+                } else if files > 0 {
                     reopen(cache, nar_hash, limits, file).unwrap_or(input)
                 } else {
                     input
@@ -756,6 +766,12 @@ fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
     let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
         return Ok(false);
     };
+    release(archive)?;
+    Ok(true)
+}
+
+// Read an archive into memory and close its file.
+fn release(archive: &mut PinnedArchive) -> Result<(), BuildError> {
     // The same verified bytes, checked again against the pin.
     let limits = TarballLimits {
         nar_bytes: archive.nar_size(),
@@ -763,7 +779,7 @@ fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
     };
     let nar = archive.nar()?.into_owned();
     *archive = limits.verify_nar(nar, &archive.nar_hash())?;
-    Ok(true)
+    Ok(())
 }
 
 // Remaining descriptors under the soft RLIMIT_NOFILE, when readable.
@@ -831,6 +847,18 @@ fn with_room<T>(
     }
 }
 
+// Store a verified download. Return whether it is in a temporary file, which the
+// archive goes on reading.
+fn store(cache: &dyn SourceCache, nar_hash: &str, archive: &PinnedArchive) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(file) = archive.nar_file() {
+        cache.store_file(nar_hash, file)?;
+        return Ok(true);
+    }
+    cache.store(nar_hash, &archive.nar()?)?;
+    Ok(false)
+}
+
 // Read a just-stored directory download back from a reopenable cache so it
 // need not stay in memory. Keep the verified download if the entry cannot
 // be reopened or does not verify.
@@ -876,44 +904,31 @@ fn download<R: Read>(
     nar_hash: &str,
     limits: TarballLimits,
     label: &str,
-    file: bool,
+    cache: &dyn SourceCache,
     work: &mut Work,
 ) -> Result<(PinnedArchive, usize), Failure> {
     // One transfer serves every label sharing the pin. A compressed
     // archive can exceed its NAR through headers, padding and
     // incompressible content, so allow a quarter more plus 1 MiB.
-    let nar_bytes = allowance(limits, file).nar_bytes;
-    let max_transfer = if file {
-        nar_bytes
-    } else {
-        nar_bytes + nar_bytes / 4 + (1 << 20)
+    let max_transfer = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let spool = cache.spool();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let spool = {
+        let _ = cache;
+        None
     };
-    let mut archive = Vec::new();
-    send(&Request {
-        url,
-        headers: &[],
-        body: None,
-        final_url: None,
-        link: None,
-        hosts: None,
-    })
-    .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
-    .map_err(|source| BuildError::fetch(url, source))?;
+    let archive = send(&get(url))
+        .and_then(|r| Download::read(r, max_transfer, spool.as_ref()))
+        .map_err(|source| transfer_error(url, source))?;
     if archive.len() > max_transfer {
         return Err(Failure::limit(BuildError::Invalid(format!(
-            "source node {:?}: download exceeds the remaining budget",
-            label
+            "source node {label:?}: download exceeds the remaining budget"
         ))));
-    }
-    if file {
-        let pinned = limits
-            .pin_file(&archive, nar_hash)
-            .map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
-        return Ok((pinned, 1));
     }
     // An xz file can use something unsupported after any amount of data.
     let mut unpacked = TarballWork::default();
-    let result = limits.unpack_tarball(&archive, nar_hash, &mut unpacked);
+    let result = archive.unpack(Some(nar_hash), limits, &mut unpacked);
     *work = Work {
         bytes: unpacked.bytes.min(limits.nar_bytes),
         entries: unpacked.entries.min(limits.entries),
@@ -922,6 +937,79 @@ fn download<R: Read>(
         result.map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
     let entries = unpacked.archive.entries();
     Ok((unpacked.archive, entries))
+}
+
+// A plain file input is small, so it stays in memory.
+fn download_file<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), Failure> {
+    let max = allowance(limits, true).nar_bytes;
+    let mut bytes = Vec::new();
+    send(&get(url))
+        .and_then(|r| r.take(max as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|source| BuildError::fetch(url, source))?;
+    if bytes.len() > max {
+        return Err(Failure::limit(BuildError::Invalid(format!(
+            "source node {label:?}: download exceeds the remaining budget"
+        ))));
+    }
+    let pinned = limits
+        .pin_file(&bytes, nar_hash)
+        .map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
+    Ok((pinned, 1))
+}
+
+fn get(url: &str) -> Request<'_> {
+    Request {
+        url,
+        headers: &[],
+        body: None,
+        final_url: None,
+        link: None,
+        hosts: None,
+    }
+}
+
+// Tell a full disk from a failed transfer.
+fn transfer_error(url: &str, source: io::Error) -> BuildError {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if jdix_store::source::SpoolError::is_in(&source) {
+        return source.into();
+    }
+    BuildError::fetch(url, source)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use jdix_store::source::Download;
+
+// Elsewhere every download stays in memory.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct Download(Vec<u8>);
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Download {
+    fn read(reader: impl Read, max: usize, _: Option<&()>) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(Self(bytes))
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn unpack(
+        self,
+        nar_hash: Option<&str>,
+        limits: TarballLimits,
+        work: &mut TarballWork,
+    ) -> io::Result<jdix_store::source::TarballNar> {
+        limits.unpack_tarball(&self.0, nar_hash.unwrap_or_default(), work)
+    }
 }
 
 /// The archive of a commit. Without a `host`, it is on the forge's public one.

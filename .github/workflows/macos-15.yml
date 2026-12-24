@@ -1,0 +1,65 @@
+name: macos-15
+# macOS 15 refuses to rename a directory that its owner cannot write, which no
+# later macOS and no Linux does. The other checks run on newer systems, where
+# `mise run test:sealed-renames` imitates that. This runs the store and a real
+# install on macOS 15 itself before each release: a failure keeps
+# auto-merge-release.yml from merging the release PR.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-15-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    if: >-
+      github.repository == 'jdx/jdix' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          min_version: 2026.12.15
+          # The cargo wrapper needs mr-boxington.
+          install_args: mr-boxington cargo-nextest
+          cache: false
+        env:
+          MISE_LOCKED: "1"
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: sw_vers
+      - name: Test the store
+        run: cargo nextest run -p jdix-core -p jdix-store --all-features --locked --no-fail-fast
+      - run: cargo build -p jdix --bin jdix --locked
+      # In an empty home, without this job's environment. What the package
+      # contains runs without network access and can write only to that home.
+      - name: Install and run a package
+        run: |
+          set -euo pipefail
+          home=$(mktemp -d "$RUNNER_TEMP/home.XXXXXX")
+          home=$(cd "$home" && pwd -P)
+          jdix=$CARGO_TARGET_DIR/debug/jdix
+          isolated=(env -i "HOME=$home" "TMPDIR=$home" PATH=/usr/bin:/bin)
+          cd "$home"
+          "${isolated[@]}" "$jdix" build -o hello nixpkgs#hello
+          profile='(version 1) (allow default) (deny network*) (deny file-write*)
+            (allow file-write* (subpath (param "HOME")) (subpath "/dev"))'
+          "${isolated[@]}" /usr/bin/sandbox-exec -D "HOME=$home" -p "$profile" \
+            ./hello/bin/hello | tee hello.txt
+          grep -q 'Hello, world!' hello.txt
