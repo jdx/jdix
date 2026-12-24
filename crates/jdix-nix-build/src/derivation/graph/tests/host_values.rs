@@ -1,6 +1,6 @@
 //! What a builder with network access gets from the host's environment.
 use super::*;
-use crate::test_support::child;
+use crate::test_support::{child, is_child};
 use jdix_store::{derivation::FixedHash, identity::FixedOutput};
 
 /// The content of [graph]'s fixed output.
@@ -33,8 +33,8 @@ fn graph(builds: &Path, inputs: &StoreInputs) -> BuildGraph {
 fn a_refused_value_stops_the_graph_before_any_build() {
     const VALUE: &str = "https://go.example/path-of-the-proxy";
     // Setting a variable is only safe for another process.
-    if std::env::var("GOPROXY").as_deref() != Ok(VALUE) {
-        let name = std::thread::current().name().unwrap().to_owned();
+    let name = std::thread::current().name().unwrap().to_owned();
+    if !is_child(&name) {
         let status = child(&name).env("GOPROXY", VALUE).status().unwrap();
         assert!(status.success());
         return;
@@ -77,8 +77,8 @@ fn only_values_that_a_builder_gets_are_checked() {
 #[test]
 fn private_go_modules_stop_the_graph_before_any_build() {
     // Setting a variable is only safe for another process.
-    if std::env::var("GOPRIVATE").as_deref() != Ok("private.example") {
-        let name = std::thread::current().name().unwrap().to_owned();
+    let name = std::thread::current().name().unwrap().to_owned();
+    if !is_child(&name) {
         let status = child(&name)
             .env("GOPRIVATE", "private.example")
             .status()
@@ -107,16 +107,15 @@ fn private_go_modules_stop_the_graph_before_any_build() {
 /// still has to run counts, but not if the finished output is no longer right.
 #[test]
 fn a_finished_builder_does_not_stop_the_graph() {
-    const CASE: &str = "JDIX_TEST_FINISHED_CASE";
     // Setting a variable is only safe for another process.
-    if std::env::var_os(CASE).is_none() {
-        let name = std::thread::current().name().unwrap().to_owned();
+    let name = std::thread::current().name().unwrap().to_owned();
+    if !is_child(&name) {
         for (key, value) in [
             ("GOPRIVATE", "private.example"),
             ("all_proxy", "http://localhost:3128"),
             ("https_proxy", "http://me:secret@proxy.example"),
         ] {
-            let status = child(&name).env(CASE, "1").env(key, value).status();
+            let status = child(&name).env(key, value).status();
             assert!(status.unwrap().success(), "{key}");
         }
         return;

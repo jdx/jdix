@@ -10,7 +10,7 @@ pub(crate) use temp::TempDir;
 #[path = "../tests/support/child.rs"]
 mod child;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use child::child;
+pub(crate) use child::{child, is_child};
 
 /// A temporary directory that a test can leave sealed outputs in.
 #[cfg(unix)]

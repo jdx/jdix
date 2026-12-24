@@ -1,5 +1,5 @@
 //! Fixed-output substitution, fetch selection and shared output identities.
-use super::child::{child, settings};
+use super::child::{child, is_child, settings};
 use super::*;
 use jdix_nix_build::LocalFlake;
 
@@ -1617,7 +1617,7 @@ fn a_program_that_ignores_proxies_stops_the_plan() {
     const NAME: &str = "fixed::a_program_that_ignores_proxies_stops_the_plan";
     const PROXY: &str = "http://proxy.example:3128";
     // The environment is that of a whole process.
-    if std::env::var("https_proxy").as_deref() != Ok(PROXY) {
+    if !is_child(NAME) {
         let status = child(NAME).env("https_proxy", PROXY).status().unwrap();
         assert!(status.success());
         return;
@@ -1660,7 +1660,7 @@ fn a_proxy_on_this_machine_stops_the_plan() {
     const NAME: &str = "fixed::a_proxy_on_this_machine_stops_the_plan";
     const PROXY: &str = "http://localhost:3128";
     // The environment is that of a whole process.
-    if std::env::var("all_proxy").as_deref() != Ok(PROXY) {
+    if !is_child(NAME) {
         let status = child(NAME).env("all_proxy", PROXY).status().unwrap();
         assert!(status.success());
         return;
@@ -1815,12 +1815,11 @@ fn a_builder_never_runs_for_a_weak_hash() {
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn a_fixed_output_builder_is_held_to_its_hash() {
     const NAME: &str = "fixed::a_fixed_output_builder_is_held_to_its_hash";
-    const CHILD: &str = "JDIX_TEST_FIXED_CHILD";
     // The environment is that of a whole process.
-    if std::env::var_os(CHILD).is_none() {
+    if !is_child(NAME) {
         for proxy in [None, Some("http://proxy.example:3128")] {
             let mut command = child(NAME);
-            command.arg("--include-ignored").env(CHILD, "1");
+            command.arg("--include-ignored");
             command.envs(proxy.map(|proxy| ("ftp_proxy", proxy)));
             assert!(command.status().unwrap().success(), "{proxy:?}");
         }
@@ -1870,13 +1869,11 @@ fn a_fixed_output_builder_is_held_to_its_hash() {
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn a_builder_without_a_sign_of_go_gets_go_switched_off() {
     const NAME: &str = "fixed::a_builder_without_a_sign_of_go_gets_go_switched_off";
-    const CHILD: &str = "JDIX_TEST_GO_OFF_CHILD";
     // The environment is that of a whole process.
-    if std::env::var_os(CHILD).is_none() {
+    if !is_child(NAME) {
         let run = |goprivate: &str| {
             let output = child(NAME)
                 .args(["--include-ignored", "--nocapture"])
-                .env(CHILD, "1")
                 .env("GOPRIVATE", goprivate)
                 .output()
                 .unwrap();
