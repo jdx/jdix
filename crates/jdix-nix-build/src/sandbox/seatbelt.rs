@@ -174,7 +174,7 @@ const NETWORK: &str = r#"(allow system-socket)
 /// whatever `TMPDIR` says. The user's own pnpm shares it, so a builder may only
 /// have plain files there: no links, and no directory, which could be moved
 /// there with links in it. Neither may it make the directory itself, for the
-/// same reason, so this does. Nothing if it is not a directory of the user.
+/// same reason, so this does. pnpm sets its mode each time. Nothing if it is not a directory of the user.
 fn pnpm_locks(uid: u32) -> io::Result<Option<String>> {
     let locks = format!("/private/tmp/pnpm-store-operation-locks-{uid}");
     match fs::DirBuilder::new().mode(0o700).create(&locks) {
@@ -186,7 +186,7 @@ fn pnpm_locks(uid: u32) -> io::Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(format!(
-        "(allow file-read* (literal \"{locks}\"))
+        "(allow file-read* file-write-mode (literal \"{locks}\"))
 (allow file-read* file-write*
   (require-all (regex #\"^{locks}/[^/]+$\") (vnode-type REGULAR-FILE)))
 (deny file-link (subpath \"{locks}\"))
@@ -409,7 +409,9 @@ pub(crate) mod tests {
                 .success()
         };
         let path = locks.display();
-        let written = run(&format!("mkdir -p {path} && echo x > {path}/lock"));
+        let written = run(&format!(
+            "mkdir -p {path} && chmod 700 {path} && echo x > {path}/lock"
+        ));
         let symlink = run(&format!("ln -s /etc/hosts {path}/link"));
         let hard_link = run(&format!("ln {path}/lock {path}/hard"));
         let build = build.display();
