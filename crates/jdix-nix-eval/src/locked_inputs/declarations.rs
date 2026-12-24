@@ -96,6 +96,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
 /// respectively, or the matching bare nixpkgs archive or cached path described above.
 /// An argument named after one of the three unstable channels above works the same way.
+/// So does an input declared with nothing but `flake` or `inputs`, argument or not.
 /// No registry is consulted.
 /// Other implicit inputs are unsupported. The root and relative inputs may declare
 /// `inputs.self.submodules`, and it must be a literal boolean. As in Nix, only
@@ -285,6 +286,9 @@ pub(super) fn check_inputs(
                 }
                 if overridden.contains(name) {
                     overridden_declaration_valid(declaration)?
+                } else if direct::names_no_source(declaration)? {
+                    // Nix then takes the input's own name as a registry ID.
+                    urls.get(id.as_str()).is_some_and(|url| url == name)
                 } else {
                     direct_declaration(declaration, urls, id, &raw.nodes[id], prefix)?
                 }
