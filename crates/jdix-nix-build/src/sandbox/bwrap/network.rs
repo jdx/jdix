@@ -256,11 +256,12 @@ fn close_off(
         // Comes before the kernel's own route, which has metric 256.
         local("add", "ff00::/8", " metric 1");
     }
+    // The host can have the last one too, and `ip` refuses a second policy.
     let groups = ["224.0.0.0/4".into(), "255.255.255.255/32".into()];
     let broadcasts = broadcasts
         .iter()
         .map(|(address, prefix)| format!("{address}/{prefix}"));
-    for range in broadcasts.chain(groups) {
+    for range in broadcasts.chain(groups).collect::<BTreeSet<String>>() {
         batch += &format!("xfrm policy add dst {range} dir out action block\n");
     }
     enable_policies(holder, &device)?;
@@ -683,7 +684,12 @@ Main:
             range("fd00:17::1", 128),
             range("fe80::17", 128),
         ]);
-        let broadcasts = BTreeSet::from([range("172.17.255.255", 32), range("192.0.2.255", 32)]);
+        let broadcasts = BTreeSet::from([
+            range("172.17.255.255", 32),
+            range("192.0.2.255", 32),
+            // Some networks are set up with this one.
+            range("255.255.255.255", 32),
+        ]);
         let bash = BASH.iter().any(|bash| Path::new(bash).exists());
         assert_eq!(multicast_leaves(&holder).unwrap(), bash);
         close_off(&holder, &host, &broadcasts).unwrap();
