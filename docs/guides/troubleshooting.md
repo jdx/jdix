@@ -1,0 +1,118 @@
+---
+title: Troubleshooting
+description: Diagnose and fix common jdix errors — long $HOME prefixes, Bubblewrap/AppArmor sandboxes, /dev/net/tun, untracked flake.lock, GPU drivers, Go proxies, and receipts.
+---
+
+# Troubleshooting
+
+Start every investigation with `jdix doctor` (or `jdix doctor --json`):
+
+```sh
+jdix doctor
+```
+
+It reports your sandbox status (`bwrap` or Seatbelt), store mode and root path, relocation prefix budget, configured binary caches, and `nix` symlink state. Re-run failing commands with `-v` (or `-vv`) to see evaluation cache decisions and detailed diagnostics, or `-L` to stream local builder logs.
+
+## Long `$HOME` / relocation prefix errors
+
+**Symptom:** An error reporting that the relocation prefix is too long or that an ELF binary references a truncated package name.
+
+**Why:** Rootless mode rewrites `/nix/store/<32>-<name>` paths in place into fixed-width aliases under `~/.jdix`. Keeping your store root short (~36 bytes or less; hard limit ~45 bytes) leaves room for full package names and Fontconfig caches.
+
+**Fix:**
+1. Set a shorter private store root via `JDIX_ROOT` (or `root` in `~/.config/jdix/config.toml`):
+   ```sh
+   export JDIX_ROOT=/tmp/jdix-$USER
+   ```
+2. Or switch to the zero-relocation single-user store:
+   ```sh
+   jdix store setup
+   ```
+
+See [Binary relocation](/reference/relocation#prefix-length-names-shared-strings) for exact byte budgets.
+
+## `store reference in an unsupported binary format`
+
+**Symptom:** Installation stops in rootless mode because a file embeds a `/nix/store/...` path inside an unsupported format (e.g. a checksummed ZIP/JAR, signed kernel module, or unsupported binary layout).
+
+**Fix:** `jdix` refuses rather than corrupting checksummed files. Opt into the single-user `/nix/store` to run the closure verbatim with no relocation:
+
+```sh
+jdix store setup
+```
+
+## Linux Bubblewrap, AppArmor & container errors
+
+**Symptom:** Local builds fail to start with a Bubblewrap or user-namespace error.
+
+- **Missing `bwrap`:** Install `bubblewrap` from your distro package manager (`apt-get install -y bubblewrap`, `dnf install -y bubblewrap`, `pacman -S bubblewrap`).
+- **Ubuntu 24.04+ AppArmor:** When `kernel.apparmor_restrict_unprivileged_userns=1` blocks unprivileged user namespaces, install/enable Ubuntu's `bwrap` AppArmor profile.
+- **Docker / Podman:** Local builds require unprivileged user namespaces and unmasked `/proc`:
+  ```sh
+  docker run --security-opt seccomp=unconfined \
+    --security-opt apparmor=unconfined \
+    --security-opt systempaths=unconfined ...
+  ```
+  If all outputs are available from binary caches, pass `--no-build` to avoid needing a sandbox at all.
+
+## Missing `/dev/net/tun` or `ip` in Linux containers
+
+**Symptom:** A build stops before starting, naming derivations that require network access (commonly npm, pnpm, Yarn Berry, or Composer fixed-output fetchers) and reporting missing `/dev/net/tun` or `ip`.
+
+**Fix:** Install `iproute2` (`iproute` on Fedora; plus `util-linux-misc mount` on Alpine) and pass `--device /dev/net/tun` to Docker/Podman, or supply the output from a binary cache. See [Packages that download with their own builder](/guides/ci-and-offline#packages-that-download-with-their-own-builder).
+
+## Git ignores `flake.lock` or a new file
+
+**Symptom:** Evaluation fails claiming a file in your repository does not exist, or `jdix lock` warns that Git does not track `flake.lock`.
+
+**Why:** Matching upstream Nix, Git-backed flakes only see **Git-tracked** files.
+
+**Fix:** Stage the file with `git add` (or `git add -N <file>` for intent-to-add), or pass `path:.` to include untracked files temporarily:
+
+```sh
+git add flake.lock
+# or evaluate including untracked files:
+jdix build path:.
+```
+
+## Graphical programs fail with `eglInitialize failed` or `ERROR_INCOMPATIBLE_DRIVER`
+
+**Symptom:** OpenGL or Vulkan applications from nixpkgs fail to initialize on non-NixOS Linux.
+
+**Fix:** Pass `--gpu` (or set `gpu = true` in `~/.config/jdix/config.toml`) to supply Mesa from the flake's locked nixpkgs:
+
+```sh
+jdix run --gpu nixpkgs#alacritty
+```
+
+See [OpenGL and Vulkan programs on Linux](/guides/flakes#opengl-and-vulkan-programs-on-linux) for NVIDIA and environment-variable caveats.
+
+## Private Go modules or custom `GOPROXY` blocked
+
+**Symptom:** A build stops before fetching Go modules because `GOPRIVATE`, `GONOPROXY`, or `GOPROXY` keeps a module from `proxy.golang.org`.
+
+**Fix:**
+- **Recommended for private modules:** Vendor them (`go mod vendor`, commit `vendor/`, set `vendorHash = null` in `buildGoModule`).
+- **If the public proxy may see the module name:** Grant the module pattern or `go.sum` hash printed in the error:
+  ```sh
+  jdix trust --allow 'go-proxy:module=github.com/acme/*'
+  ```
+
+See [Go modules](/architecture/security#go-modules) for full rules including network builders.
+
+## Project caches or environment variables skipped
+
+- **Skipped `nixConfig` caches:** A project's binary caches require explicit approval. Accept the prompt interactively, run the printed `jdix trust --allow nix-config=...` command, or set `JDIX_EXTRA_SUBSTITUTERS` and `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` in CI.
+- **Dropped env vars (`PYTHONPATH`, `LD_LIBRARY_PATH`, etc.):** Data-only commands (`jdix env`, `jdix x`) strip code-bearing and steering variables until you trust the project. Run `jdix trust` in the project directory (or `jdix dev` directly).
+
+## Forcing re-verification (`jdix store forget-receipt`)
+
+`jdix` records signed verification receipts for realized store objects and captured dev shells so warm runs can skip redundant work. If you want to force `jdix` to re-verify a store path, output, or dev shell from scratch on the next run:
+
+```sh
+jdix store forget-receipt /nix/store/<hash>-<name>
+jdix store forget-receipt devshell:<drv>
+jdix store forget-receipt output:<path>
+```
+
+To clear cached flake evaluations, delete `$XDG_CACHE_HOME/jdix/evaluations` (always safe to remove).

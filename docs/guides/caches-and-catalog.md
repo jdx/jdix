@@ -19,8 +19,8 @@ Add team or project caches in `~/.config/jdix/config.toml` (`jdix.toml`) or stan
 ::: tabs
 == jdix.toml / config.toml
 ```toml
-extra_substituters = ["https://my-team.cachix.org"]
-extra_trusted_public_keys = [
+extra-substituters = ["https://my-team.cachix.org"]
+extra-trusted-public-keys = [
   "my-team.cachix.org-1:BASE64_PUBLIC_KEY_HERE=",
 ]
 ```
@@ -30,6 +30,29 @@ extra-substituters = https://my-team.cachix.org
 extra-trusted-public-keys = my-team.cachix.org-1:BASE64_PUBLIC_KEY_HERE=
 ```
 :::
+
+*(Canonical keys use `kebab-case`, matching `nix.conf`; `snake_case` aliases are also accepted.)*
+
+### Local `file://` caches & disabling substitution
+
+Binary caches can be `https://` URLs or local `file://` directories (for example an air-gapped mirror exported with `nix copy --to file:///mnt/cache`):
+
+```toml
+# ~/.config/jdix/config.toml
+extra-substituters = ["file:///mnt/nix-cache"]
+extra-trusted-public-keys = [
+  "local-mirror-1:BASE64_PUBLIC_KEY_HERE=",
+]
+```
+
+To replace `cache.nixos.org` completely (for example in a restricted corporate network), set `substituters` and `trusted-public-keys` in global `config.toml` or via `JDIX_SUBSTITUTERS` / `JDIX_TRUSTED_PUBLIC_KEYS`. Setting `substituters = []` (or `JDIX_SUBSTITUTERS=""`) disables binary-cache substitution so every derivation builds locally.
+
+To inspect which caches, keys, and config files are active — and why — run:
+
+```sh
+jdix config explain substituters
+jdix config explain trusted-public-keys
+```
 
 ### Verification guarantees
 
