@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 use super::Workspace;
 #[cfg(target_os = "linux")]
+mod filter;
+#[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod umask;
@@ -183,29 +185,74 @@ fn setup_failure(code: Option<i32>, stderr: &str) -> Option<String> {
 }
 
 pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
+    let (check, _filter) = probe_by(run_probe);
+    #[cfg(target_os = "linux")]
+    filter::choose(_filter);
+    check
+}
+
+/// Probe with `run`, which gets whether to mount the system directories, a
+/// program, and whether to add the filter for system calls. Also returns
+/// whether that filter works here, or None if these runs can't tell.
+///
+/// A filter never makes a host fail the check: whatever fails with it is tried
+/// without. It only counts as not working if Bubblewrap then says so itself in
+/// one more run. Any other failure is no answer: the filter takes a descriptor
+/// more, which may be what is missing at the moment.
+fn probe_by(
+    run: impl Fn(bool, &str, bool) -> io::Result<std::process::Output>,
+) -> (Result<SandboxCheck, SandboxError>, Option<bool>) {
     let host_true = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|path| Path::new(path).is_file());
-    if let Some(program) = host_true
-        && let Ok(output) = run_probe(true, program)
-        && output.status.success()
-    {
-        return Ok(SandboxCheck::Verified);
+    // Bubblewrap's message names the call that the kernel refused.
+    let answer = |output: io::Result<std::process::Output>, works: &dyn Fn(&_) -> bool| {
+        let output = output.ok()?;
+        let refused = || String::from_utf8_lossy(&output.stderr).contains("PR_SET_SECCOMP");
+        if works(&output) {
+            Some(true)
+        } else {
+            refused().then_some(false)
+        }
+    };
+    if let Some(program) = host_true {
+        let succeeds = |output: &std::process::Output| output.status.success();
+        let runs = |filter| run(true, program, filter);
+        if runs(true).is_ok_and(|output| succeeds(&output)) {
+            return (Ok(SandboxCheck::Verified), Some(true));
+        }
+        if runs(false).is_ok_and(|output| succeeds(&output)) {
+            return (Ok(SandboxCheck::Verified), answer(runs(true), &succeeds));
+        }
     }
     // Nothing is mounted at this path, so a working sandbox reaches a failed
     // `execvp`. Only a failure before that point refuses a build.
-    let output = match run_probe(false, "/usr/bin/true") {
-        Ok(output) => output,
-        Err(error) => return launch_failure(error),
+    let run = |filter| run(false, "/usr/bin/true", filter);
+    let reached = |output: &std::process::Output| {
+        String::from_utf8_lossy(&output.stderr).contains("bwrap: execvp ")
     };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match setup_failure(output.status.code(), &stderr) {
-        Some(message) => Err(SandboxError::Setup {
-            hint: SandboxHint::for_failure(&message),
-            message,
-        }),
-        None => Ok(SandboxCheck::Unverified),
+    if run(true).is_ok_and(|output| reached(&output)) {
+        return (Ok(SandboxCheck::Unverified), Some(true));
     }
+    let output = run(false);
+    let filter = match &output {
+        Ok(output) if reached(output) => answer(run(true), &reached),
+        _ => None,
+    };
+    let check = match output {
+        Err(error) => launch_failure(error),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            match setup_failure(output.status.code(), &stderr) {
+                Some(message) => Err(SandboxError::Setup {
+                    hint: SandboxHint::for_failure(&message),
+                    message,
+                }),
+                None => Ok(SandboxCheck::Unverified),
+            }
+        }
+    };
+    (check, filter)
 }
 
 /// Options that older Bubblewrap releases lack, with the release that added
@@ -690,8 +737,16 @@ fn finish_root(launcher: &Launcher, sandbox: &mut Command) {
     sandbox.args(["--remount-ro", "/"]);
 }
 
-fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
+fn run_probe(system: bool, program: &str, _filter: bool) -> io::Result<std::process::Output> {
     let mut command = sandbox_command();
+    #[cfg(target_os = "linux")]
+    if _filter {
+        use command_fds::CommandFdExt;
+        command.args(["--seccomp", &filter::FD.to_string()]);
+        command
+            .fd_mappings(vec![filter::mapping()?])
+            .map_err(io::Error::other)?;
+    }
     if system {
         for dir in ["/usr", "/bin", "/lib", "/lib64"] {
             command.args(["--ro-bind-try", dir, dir]);
@@ -1030,6 +1085,10 @@ impl StorePlan {
     /// writable private `/nix/store` that receives the output. Bubblewrap
     /// creates empty mount points for the objects in that directory, and so
     /// does [view::View] for a large closure.
+    ///
+    /// Start the command only once: Bubblewrap reads the filter for system
+    /// calls from a descriptor whose offset all starts share, so a second one
+    /// would find an empty filter and fail.
     pub(crate) fn isolate(
         &self,
         store: &Path,
@@ -1038,29 +1097,43 @@ impl StorePlan {
     ) -> Result<Command, BuildError> {
         let launcher = &Launcher::ask();
         #[cfg(target_os = "linux")]
-        return launch(launcher, Some(store), &self.objects(), |closure| {
-            // The personality Nix gives this plan's builder. Bubblewrap and
-            // everything it starts inherit it.
-            let program: &[&str] = if self.linux32 {
-                &[SETARCH, "i686", LAUNCHER]
-            } else {
-                &[LAUNCHER]
-            };
-            let mut sandbox = closure_sandbox(closure, program);
-            self.mount_build(
-                launcher,
-                &mut sandbox,
-                store,
-                build,
-                closure == Closure::Direct,
-            )?;
-            Ok(Launch {
-                command: self.command(launcher, sandbox, etc),
-                mappings: Vec::new(),
-                more: 0,
-                hidden: &[],
+        let prepare = |filter: bool| {
+            launch(launcher, Some(store), &self.objects(), |closure| {
+                // The personality Nix gives this plan's builder. Bubblewrap and
+                // everything it starts inherit it.
+                let program: &[&str] = if self.linux32 {
+                    &[SETARCH, "i686", LAUNCHER]
+                } else {
+                    &[LAUNCHER]
+                };
+                let mut sandbox = closure_sandbox(closure, program);
+                let mut mappings = Vec::new();
+                if filter {
+                    sandbox.args(["--seccomp", &filter::FD.to_string()]);
+                    mappings.push(filter::mapping()?);
+                }
+                self.mount_build(
+                    launcher,
+                    &mut sandbox,
+                    store,
+                    build,
+                    closure == Closure::Direct,
+                )?;
+                Ok(Launch {
+                    command: self.command(launcher, sandbox, etc),
+                    mappings,
+                    more: 0,
+                    hidden: &[],
+                })
             })
-        });
+        };
+        // The filter's own arguments can be too many for a closure that just
+        // fits. No sandbox has started yet.
+        #[cfg(target_os = "linux")]
+        return match filter::chosen().then(|| prepare(true)) {
+            Some(Ok(command)) => Ok(command),
+            _ => prepare(false),
+        };
         #[cfg(not(target_os = "linux"))]
         {
             let mut sandbox = sandbox_command();

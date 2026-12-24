@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.3.0...jdix-flake-v1.4.0) - 2026-12-24
+
+### Added
+
+- say how to repair a lock that disagrees with flake.nix ([#1001](https://github.com/jdx/jdix/pull/1001))
+- *(nix-build)* lock tarballs to the server's immutable link ([#964](https://github.com/jdx/jdix/pull/964))
+- *(cli)* add jdix check and jdix build --all ([#965](https://github.com/jdx/jdix/pull/965))
+- *(cli)* get public Go modules without a question ([#983](https://github.com/jdx/jdix/pull/983))
+- *(cli)* run a trusted project without a question about its hook ([#981](https://github.com/jdx/jdix/pull/981))
+- *(cli)* respect GOPRIVATE, GONOPROXY and GOPROXY for Go modules ([#972](https://github.com/jdx/jdix/pull/972))
+- *(cli)* lock the flake above the current directory ([#970](https://github.com/jdx/jdix/pull/970))
+- *(cli)* allow Go module fetches with go-proxy grants ([#958](https://github.com/jdx/jdix/pull/958))
+- *(nix-build)* lock inputs at relative paths ([#951](https://github.com/jdx/jdix/pull/951))
+- *(flake)* skip evaluation when a local flake is unchanged ([#915](https://github.com/jdx/jdix/pull/915))
+- *(jdix)* evaluate NixOS systems, and several installables at once ([#904](https://github.com/jdx/jdix/pull/904))
+- *(nix-build)* evaluate flakes whose unused inputs cannot be fetched ([#803](https://github.com/jdx/jdix/pull/803))
+- *(nix-build)* build independent derivations concurrently ([#906](https://github.com/jdx/jdix/pull/906))
+
+### Fixed
+
+- *(cli)* leave out shell functions from jdix env ([#973](https://github.com/jdx/jdix/pull/973))
+- *(lock)* accept encoded URLs and extra slashes as Nix does ([#990](https://github.com/jdx/jdix/pull/990))
+- *(flake)* name the files and lock that Git does not track ([#967](https://github.com/jdx/jdix/pull/967))
+- *(lock)* read and record pinned tarball and file inputs as Nix does ([#978](https://github.com/jdx/jdix/pull/978))
+- *(cli)* leave out the variables of CI services in data-only shells ([#974](https://github.com/jdx/jdix/pull/974))
+- *(cli)* leave out variables that steer jdix, mise, Nix or Go ([#968](https://github.com/jdx/jdix/pull/968))
+- *(flake)* check every parameter of a flake reference ([#959](https://github.com/jdx/jdix/pull/959))
+- close races between garbage collection and running commands ([#957](https://github.com/jdx/jdix/pull/957))
+- *(jdix)* do not trust free memory when a container hides its parent cgroup ([#956](https://github.com/jdx/jdix/pull/956))
+- *(flake)* use the flake that `dir` selects ([#946](https://github.com/jdx/jdix/pull/946))
+- hide credentials of URLs in messages ([#944](https://github.com/jdx/jdix/pull/944))
+- *(jdix)* ignore hidden mounts when reading cgroup limits ([#923](https://github.com/jdx/jdix/pull/923))
+- *(jdix)* leave code-bearing variables out of data-only shells ([#911](https://github.com/jdx/jdix/pull/911))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.2.0...jdix-flake-v1.3.0) - 2026-12-23
 
 ### Fixed

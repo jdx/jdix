@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-store-v1.3.0...jdix-store-v1.4.0) - 2026-12-24
+
+### Added
+
+- *(cli)* add jdix check and jdix build --all ([#965](https://github.com/jdx/jdix/pull/965))
+- *(nix-build)* evaluate flakes whose unused inputs cannot be fetched ([#803](https://github.com/jdx/jdix/pull/803))
+
+### Fixed
+
+- *(nix-build)* accept the links of printing, resolved and NVIDIA in NixOS ([#996](https://github.com/jdx/jdix/pull/996))
+- *(flake)* name the files and lock that Git does not track ([#967](https://github.com/jdx/jdix/pull/967))
+- *(nix-build)* accept the links of NixOS systems in build outputs ([#969](https://github.com/jdx/jdix/pull/969))
+- *(flake)* check every parameter of a flake reference ([#959](https://github.com/jdx/jdix/pull/959))
+- *(nix-build)* accept links to /dev/null in build outputs ([#960](https://github.com/jdx/jdix/pull/960))
+- *(store)* install cached archives that transfer over 1 GiB ([#938](https://github.com/jdx/jdix/pull/938))
+
+### Other
+
+- *(store)* install registry closures concurrently and in batches ([#914](https://github.com/jdx/jdix/pull/914))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-store-v1.2.0...jdix-store-v1.3.0) - 2026-12-23
 
 ### Other

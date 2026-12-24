@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-v1.3.0...jdix-v1.4.0) - 2026-12-24
+
+### Added
+
+- say how to repair a lock that disagrees with flake.nix ([#1001](https://github.com/jdx/jdix/pull/1001))
+- *(cli)* accept --impure in the native commands that evaluate flakes ([#962](https://github.com/jdx/jdix/pull/962))
+- *(cli)* let CI allow caches, and never trust past a damaged record ([#984](https://github.com/jdx/jdix/pull/984))
+- *(cli)* add jdix check and jdix build --all ([#965](https://github.com/jdx/jdix/pull/965))
+- *(cli)* supply Mesa to nixpkgs programs with --gpu ([#966](https://github.com/jdx/jdix/pull/966))
+- *(cli)* get public Go modules without a question ([#983](https://github.com/jdx/jdix/pull/983))
+- *(cli)* run a trusted project without a question about its hook ([#981](https://github.com/jdx/jdix/pull/981))
+- *(cli)* add strict-trust and name the owner of another account's project ([#976](https://github.com/jdx/jdix/pull/976))
+- *(cli)* record trusted, revoked and declined with jdix trust ([#975](https://github.com/jdx/jdix/pull/975))
+- *(cli)* respect GOPRIVATE, GONOPROXY and GOPROXY for Go modules ([#972](https://github.com/jdx/jdix/pull/972))
+- *(cli)* lock the flake above the current directory ([#970](https://github.com/jdx/jdix/pull/970))
+- *(cli)* allow Go module fetches with go-proxy grants ([#958](https://github.com/jdx/jdix/pull/958))
+- *(flake)* skip evaluation when a local flake is unchanged ([#915](https://github.com/jdx/jdix/pull/915))
+- *(cli)* accept --override-input in dev, env, eval and ls ([#937](https://github.com/jdx/jdix/pull/937))
+- *(jdix)* evaluate NixOS systems, and several installables at once ([#904](https://github.com/jdx/jdix/pull/904))
+- *(nix-build)* evaluate flakes whose unused inputs cannot be fetched ([#803](https://github.com/jdx/jdix/pull/803))
+- *(nix-build)* build independent derivations concurrently ([#906](https://github.com/jdx/jdix/pull/906))
+
+### Fixed
+
+- *(lock)* keep the entries of inputs that only outputs names ([#1005](https://github.com/jdx/jdix/pull/1005))
+- *(nix-eval)* ignore the nixConfig of locked inputs ([#1004](https://github.com/jdx/jdix/pull/1004))
+- *(cli)* refuse programs behind a package's system links in jdix x ([#999](https://github.com/jdx/jdix/pull/999))
+- *(cli)* leave out shell functions from jdix env ([#973](https://github.com/jdx/jdix/pull/973))
+- *(lock)* accept encoded URLs and extra slashes as Nix does ([#990](https://github.com/jdx/jdix/pull/990))
+- *(cli)* never ask from a background process ([#989](https://github.com/jdx/jdix/pull/989))
+- *(flake)* name the files and lock that Git does not track ([#967](https://github.com/jdx/jdix/pull/967))
+- *(lock)* read and record pinned tarball and file inputs as Nix does ([#978](https://github.com/jdx/jdix/pull/978))
+- *(cli)* leave out the variables of CI services in data-only shells ([#974](https://github.com/jdx/jdix/pull/974))
+- *(cli)* leave out variables that steer jdix, mise, Nix or Go ([#968](https://github.com/jdx/jdix/pull/968))
+- *(flake)* check every parameter of a flake reference ([#959](https://github.com/jdx/jdix/pull/959))
+- *(flake)* use the flake that `dir` selects ([#946](https://github.com/jdx/jdix/pull/946))
+- hide credentials of URLs in messages ([#944](https://github.com/jdx/jdix/pull/944))
+- *(jdix)* leave code-bearing variables out of data-only shells ([#911](https://github.com/jdx/jdix/pull/911))
+
+### Other
+
+- *(cli)* keep the files of every CLI test in memory ([#1000](https://github.com/jdx/jdix/pull/1000))
+- *(cli)* do not count requests of another test at the proxy ([#991](https://github.com/jdx/jdix/pull/991))
+- *(cli)* stop the trust tests from waiting for the disk ([#993](https://github.com/jdx/jdix/pull/993))
+- *(cli)* match the new warning about a flake's caches ([#987](https://github.com/jdx/jdix/pull/987))
+- *(jdix)* use mimalloc and optimize release binaries with LTO and PGO ([#925](https://github.com/jdx/jdix/pull/925))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-v1.2.0...jdix-v1.3.0) - 2026-12-23
 
 ### Fixed
