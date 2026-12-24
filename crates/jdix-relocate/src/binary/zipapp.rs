@@ -126,10 +126,74 @@ fn is_packed(head: &[u8]) -> bool {
         b"\x5d\0\0",           // LZMA
         b"PK\x05\x06",         // a ZIP without members
     ];
-    // RFC 1950. `x^` is also text, but few files start with it.
-    let zlib = matches!(head, [0x78, 0x01 | 0x5e | 0x9c | 0xda, ..]);
-    zlib || magic.iter().any(|magic| head.starts_with(magic))
+    is_zlib(head)
+        || magic.iter().any(|magic| head.starts_with(magic))
         || head.get(257..262) == Some(b"ustar")
+}
+
+/// Whether contents that start with `head` are a zlib stream, as RFC 1950
+/// describes it. Its two header bytes can also start a text, such as `80` or
+/// `x `. So unless they are the usual ones, for a window of 32 KiB without a
+/// preset dictionary, the deflated data must not turn out to be damaged.
+fn is_zlib(head: &[u8]) -> bool {
+    /// How much is read and inflated at most.
+    const LIMIT: usize = 64 << 10;
+    const WINDOW: u16 = 32 << 10;
+    let &[method, flags, ref rest @ ..] = head else {
+        return false;
+    };
+    // Deflate, a window of at most 32 KiB and the header's check.
+    if method & 0x8f != 8 || u16::from_be_bytes([method, flags]) % 31 != 0 {
+        return false;
+    }
+    let preset = flags & 0x20 != 0;
+    if method == 0x78 && !preset {
+        return true;
+    }
+    // The checksum of a preset dictionary comes first.
+    let rest = rest.get(if preset { 4 } else { 0 }..).unwrap_or_default();
+    // At least two bytes and the checksum of the contents follow.
+    if rest.len() < 6 {
+        return false;
+    }
+    let rest = &rest[..rest.len().min(LIMIT)];
+    let mut stream = Decompress::new(false);
+    let mut output = vec![0; usize::from(WINDOW) + LIMIT];
+    let mut start = 0;
+    if preset {
+        // The data may refer to the dictionary, which is unknown. A stored
+        // block of the largest window's size stands for it.
+        let mut block = vec![0];
+        block.extend(WINDOW.to_le_bytes());
+        block.extend((!WINDOW).to_le_bytes());
+        block.resize(block.len() + usize::from(WINDOW), 0);
+        let read = stream.decompress(&block, &mut output, FlushDecompress::None);
+        start = stream.total_out() as usize;
+        if read.is_err() || start != usize::from(WINDOW) {
+            return true;
+        }
+    }
+    let before = stream.total_in();
+    match stream.decompress(rest, &mut output[start..], FlushDecompress::None) {
+        Err(_) => false,
+        // What came from the dictionary is wrong, so no checksum can tell.
+        Ok(Status::StreamEnd) if preset => true,
+        Ok(Status::StreamEnd) => {
+            let contents = &output[start..stream.total_out() as usize];
+            let checksum = rest[(stream.total_in() - before) as usize..].first_chunk();
+            checksum.is_none_or(|&sum| u32::from_be_bytes(sum) == adler32(contents))
+        }
+        // No damage as far as it was read.
+        Ok(_) => true,
+    }
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (a, b) = bytes.iter().fold((1, 0), |(a, b), &byte| {
+        let a = (a + u32::from(byte)) % 65521;
+        (a, (b + a) % 65521)
+    });
+    b << 16 | a
 }
 
 struct Archive<'a> {

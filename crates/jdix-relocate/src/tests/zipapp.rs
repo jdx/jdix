@@ -497,6 +497,96 @@ fn an_elf_image_with_another_zip_of_unusual_headers_is_refused() {
     }
 }
 
+/// A zlib stream with the header byte `method`, for data that was deflated
+/// after the preset `dictionary`.
+fn zlib(method: u8, level: u32, dictionary: &[u8], contents: &[u8]) -> Vec<u8> {
+    let adler = |bytes: &[u8]| {
+        let (mut a, mut b) = (1, 0);
+        for byte in bytes {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16 | a).to_be_bytes()
+    };
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(level));
+    encoder.write_all(dictionary).unwrap();
+    let mut start = 0;
+    if !dictionary.is_empty() {
+        // Ends at a whole byte.
+        encoder.flush().unwrap();
+        start = encoder.get_ref().len();
+    }
+    encoder.write_all(contents).unwrap();
+    let deflated = encoder.finish().unwrap().split_off(start);
+    let flags = (level.min(3) as u8) << 6 | u8::from(!dictionary.is_empty()) << 5;
+    let check = 31 - u16::from_be_bytes([method, flags]) % 31;
+    let mut stream = vec![method, flags + check as u8];
+    if !dictionary.is_empty() {
+        stream.extend(adler(dictionary));
+    }
+    stream.extend(deflated);
+    stream.extend(adler(contents));
+    stream
+}
+
+#[test]
+fn a_member_in_any_form_of_zlib_is_refused() {
+    let path = &jq()[0].store_path;
+    let long: String = (0..9000).map(|n| format!("{n} {path}\n")).collect();
+    for contents in [path.repeat(3), long] {
+        for window in 0..8 {
+            for level in [1, 2, 6, 9] {
+                // The path itself may come from the dictionary.
+                for dictionary in ["", "some words before", path] {
+                    let method = window << 4 | 8;
+                    let data = zlib(method, level, dictionary.as_bytes(), contents.as_bytes());
+                    // Without its end, unless hardly anything is left then.
+                    let cut = (data.len() > 40).then(|| data[..data.len() - 6].to_vec());
+                    for data in std::iter::once(data).chain(cut) {
+                        for deflated in [false, true] {
+                            let mut zip = Zip::new(String::new());
+                            zip.members.push(member("data", data.clone(), deflated));
+                            let what = format!("{method:x} {level} {dictionary:?} {deflated}");
+                            refused(&what, &elf_around(&mut zip, 9));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn text_that_starts_like_zlib_is_accepted() {
+    let words = " of the words in this text, which is no deflated data at all.\n";
+    for start in [
+        "(4", "(S", "(r", "80", "8O", "8n", "H,", "HK", "Hj", "X\t", "X(", "XG", "Xf", "h$", "hC",
+        "hb", "x ", "x?", "x}",
+    ] {
+        let [method, flags] = *start.as_bytes() else {
+            unreachable!()
+        };
+        assert!(method & 0x8f == 8 && u16::from_be_bytes([method, flags]) % 31 == 0);
+        for contents in [
+            start.to_owned(),
+            format!("{start}\n"),
+            format!("{start} = 1\n"),
+            format!("{start}{words}"),
+            format!("{start}{}", words.repeat(3000)),
+        ] {
+            for deflated in [false, true] {
+                let mut zip = Zip::new(String::new());
+                zip.members.push(member("text", contents.clone(), deflated));
+                let file = elf_around(&mut zip, 9);
+                for paths in both() {
+                    let result = binary::rewrite(&mut file.clone(), &paths, &mut Report::default());
+                    assert!(result.is_ok(), "{:?}", &contents[..contents.len().min(20)]);
+                }
+            }
+        }
+    }
+}
+
 /// A program that reads ZIP files has the signatures in its code and data.
 #[test]
 fn the_signatures_of_a_zip_alone_are_no_archive() {
