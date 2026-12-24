@@ -15,8 +15,9 @@ use std::path::Path;
 #[derive(Clone, Copy)]
 pub(crate) enum SourceNar<'a> {
     Bytes(&'a [u8]),
-    /// Bytes in a file. Only verification makes a [PinnedArchive], and it
-    /// checks each block again when it is read.
+    /// Bytes in a file. A [PinnedArchive] records the hash of the whole file and
+    /// checks each block again when it is read. Without an expected hash, that
+    /// hash is only computed; the install requires it to give the store path.
     Archive(&'a PinnedArchive),
 }
 
