@@ -58,6 +58,9 @@ mod swiftpm_deps;
 #[path = "closure/yarn_classic.rs"]
 mod yarn_classic;
 
+#[path = "support/child.rs"]
+mod child;
+
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
 use jdix_nix_build::{

@@ -89,9 +89,15 @@ const DOWNLOADS: [&str; 6] = [
 
 /// With these, Go downloads no module and no toolchain, and asks no checksum
 /// database. With only the first, it still asks that about a module that it has
-/// but that `go.sum` lacks, as runs of Go 1.25.14 and 1.27.5 show. They say
-/// nothing about what is private.
-const NO_DOWNLOADS: [(&str, &str); 2] = [("GOPROXY", "off"), ("GOSUMDB", "off")];
+/// but that `go.sum` lacks, and without `GONOPROXY` it goes to the host of a
+/// module that the `go.env` of its own installation has in `GOPRIVATE` or
+/// `GONOPROXY`, as runs of Go 1.25.14 and 1.27.5 show. They say nothing about
+/// what the user keeps private.
+const NO_DOWNLOADS: [(&str, &str); 3] = [
+    ("GOPROXY", "off"),
+    ("GONOPROXY", "none"),
+    ("GOSUMDB", "off"),
+];
 
 /// What jdix knows about a builder with network access before it starts.
 #[derive(Debug)]
@@ -317,12 +323,40 @@ impl Words {
                 || dir.ends_with("/bin")
                 || parts.peek().is_some_and(|next| {
                     next.starts_with('-') && next.len() > 1 || commands.contains(next)
-                });
+                })
+                || {
+                    let start = part.as_ptr() as usize - text.as_ptr() as usize;
+                    takes_variable(&text[start + part.len()..])
+                };
             if used {
                 self.found(|| format!("it runs {program}"));
             }
         }
     }
+}
+
+/// Whether the first argument in `rest`, which follows the name of a program,
+/// begins with something that is only known when it runs: `$x`, `${x}`, `$(x)`,
+/// `"$@"` or `@x@`.
+fn takes_variable(rest: &str) -> bool {
+    let after = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+    let blank = |char: char| matches!(char, ' ' | '\t');
+    let mut argument = after.trim_start_matches(blank);
+    while let Some(next) = argument.strip_prefix("\\\n") {
+        argument = next.trim_start_matches(blank);
+    }
+    if argument.len() == after.len() {
+        return false;
+    }
+    let argument = argument.strip_prefix('"').unwrap_or(argument);
+    let name = |char: char| char.is_ascii_alphanumeric() || char == '_';
+    if let Some(rest) = argument.strip_prefix('$') {
+        return rest.starts_with(|char| name(char) || matches!(char, '{' | '(' | '@' | '*'));
+    }
+    argument
+        .strip_prefix('@')
+        .and_then(|rest| rest.split_once('@'))
+        .is_some_and(|(inner, _)| !inner.is_empty() && inner.chars().all(name))
 }
 
 fn is_version(text: &str) -> bool {

@@ -204,3 +204,93 @@ fn a_builder_with_its_own_proxy_may_start() {
         "{error}"
     );
 }
+
+#[test]
+fn a_program_that_ignores_proxies_is_refused_behind_one() {
+    let with = |input: &str| {
+        let input = format!("{}-{input}", "2".repeat(32));
+        fixed(|drv| match input.ends_with(".drv") {
+            true => {
+                drv["inputs"]["drvs"][&input] = json!({ "outputs": ["out"], "dynamicOutputs": {} })
+            }
+            false => drv["inputs"]["srcs"] = json!([input]),
+        })
+    };
+    let check = |drv: &Derivation, set: &[(&str, &str)]| {
+        let var = |name: &str| {
+            let found = set.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| (*value).to_owned())
+        };
+        drv.check_impure_values(var, Lookup::No)
+    };
+    const PROXY: &str = "http://proxy.example:3128";
+    let berry = with("yarn-berry-4-fetcher-1.2.3.drv");
+    for name in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        let error = check(&berry, &[(name, PROXY), ("no_proxy", "localhost")]);
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains("yarn-berry-4-fetcher-1.2.3, which ignores proxies")
+                && error.contains(&format!("unset {name} for this run")),
+            "{error}"
+        );
+    }
+    // Neither another proxy nor one of the derivation would help.
+    let error = check(&berry, &[("https_proxy", "http://me:secret@localhost:1")]);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("ignores proxies") && !error.contains("secret"));
+    let mut own = with("yarn-berry-3-fetcher-1.0.1");
+    own.env.insert("https_proxy".into(), "http://a:1".into());
+    assert!(check(&own, &[("https_proxy", PROXY)]).is_err());
+    for set in [
+        &[][..],
+        &[("https_proxy", " ")],
+        &[("ftp_proxy", PROXY)],
+        &[("https_proxy", PROXY), ("no_proxy", "*")],
+        &[("https_proxy", PROXY), ("NO_PROXY", " * ")],
+    ] {
+        check(&berry, set).unwrap();
+    }
+    // Not measured, or no version that can be read.
+    for other in [
+        "yarn-berry-3-fetcher-1.0.0",
+        "yarn-berry-3-fetcher-1.3.3.drv",
+        "yarn-berry-4-fetcher-1.4.0.drv",
+        "yarn-berry-4-fetcher-1.3.drv",
+        "yarn-berry-4-fetcher-1.3.2-pre.drv",
+        "yarn-berry-4-fetcher-unstable-2026-01-01.drv",
+        "yarn-berry-4-fetcher",
+    ] {
+        let error = check(&with(other), &[("https_proxy", PROXY)]).unwrap_err();
+        assert!(error.to_string().contains("ignores proxies"), "{error}");
+    }
+    // Its URLs are all `https://`.
+    for new in [
+        "yarn-berry-4-fetcher-1.3.0.drv",
+        "yarn-berry-4-fetcher-1.3.3",
+        "yarn-berry-3-fetcher-1.3.0.drv",
+    ] {
+        for name in USED {
+            check(&with(new), &[(name, PROXY), ("http_proxy", PROXY)]).unwrap();
+        }
+        for name in ["http_proxy", "HTTP_PROXY"] {
+            let error = check(&with(new), &[(name, PROXY)]).unwrap_err().to_string();
+            assert!(error.contains("Set https_proxy too"), "{error}");
+        }
+    }
+    for other in [
+        "yarn-berry-4.12.0.drv",
+        "yarn-1.22.22.drv",
+        "fetch-yarn-deps.drv",
+        "prefetch-npm-deps-0.1.0.drv",
+        "pnpm-10.12.1.drv",
+    ] {
+        check(&with(other), &[("https_proxy", PROXY)]).unwrap();
+    }
+}

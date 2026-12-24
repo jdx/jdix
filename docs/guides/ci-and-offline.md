@@ -58,7 +58,7 @@ With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers on
 
 ### Proxies
 
-`jdix` itself uses `https_proxy` or `all_proxy`, and passes all proxy variables to builders with [network access](../architecture/security.md#fixed-outputs-with-network-access). Those can't reach the machine that `jdix` runs on. So if the proxy is on `localhost` or another address of that machine, a build that needs such a builder is refused. Use a proxy on another host, or a binary cache that has the output.
+`jdix` itself uses `https_proxy` or `all_proxy`, and passes all proxy variables to builders with [network access](../architecture/security.md#fixed-outputs-with-network-access). Those can't reach the machine that `jdix` runs on. So if the proxy is on `localhost` or another address of that machine, a build that needs such a builder is refused. Use a proxy on another host, or a binary cache that has the output. The dependencies of Yarn 2 and later (`fetchYarnBerryDeps`) are refused with any proxy if their download program would go around it, as that of nixpkgs 25.05 and 25.11 does. If a direct connection is fine, unset the variables for that run.
 
 ### Linux containers & Bubblewrap
 

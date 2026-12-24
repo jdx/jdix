@@ -1,7 +1,10 @@
-//! Proxies on this machine, which a builder with network access can't reach.
+//! Proxies that a builder with network access can't or doesn't use.
 //!
 //! Its network leads to none of the addresses of this machine, so a program in
-//! it would fail for no visible reason, or wait forever.
+//! it would fail for no visible reason, or wait forever. And some programs
+//! ignore proxies. They would connect past the one of the user, or fail where
+//! it is the only way out.
+use super::Derivation;
 use crate::BuildError;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
@@ -11,6 +14,93 @@ use std::time::Duration;
 /// How long a name server may take. The build itself has to look up the same
 /// name, so this only decides about the message.
 const LOOKUP: Duration = Duration::from_secs(5);
+
+/// Programs that download and don't always use a proxy: the name of the package
+/// in nixpkgs, and the first and last version that runs behind a logging proxy
+/// have shown to use one in [USED]. Any other version counts as ignoring all.
+/// There must be no variable or option that changes this, or else a builder
+/// should get that instead.
+const PROGRAMS: [(&str, Version, Version); 2] = [
+    // Of `fetchYarnBerryDeps`. 1.2.3 ignores all.
+    ("yarn-berry-3-fetcher", [1, 3, 0], [1, 3, 0]),
+    ("yarn-berry-4-fetcher", [1, 3, 0], [1, 3, 3]),
+];
+
+type Version = [u32; 3];
+
+/// The variables that such a version uses. The URLs are `https://`, so
+/// `http_proxy` alone is not for them.
+const USED: [&str; 4] = ["https_proxy", "all_proxy", "HTTPS_PROXY", "ALL_PROXY"];
+
+/// A builder with network access that has one of [PROGRAMS].
+#[derive(Debug)]
+pub(crate) struct Downloader {
+    /// The derivation, for a message.
+    drv: String,
+    /// The package with its version.
+    program: String,
+    /// Whether it uses the variables in [USED].
+    uses_proxies: bool,
+}
+
+impl Downloader {
+    pub(super) fn new(drv: &Derivation) -> Option<Self> {
+        drv.pin.as_ref()?;
+        let drvs = drv.inputs.drvs.keys();
+        let names = drvs.map(|input| input.strip_suffix(".drv").unwrap_or(input));
+        let names = names.chain(drv.inputs.srcs.iter().map(String::as_str));
+        // With several, the one that ignores proxies counts.
+        let (uses_proxies, program) = names
+            .filter_map(|input| input.rsplit('/').next()?.get(33..))
+            .filter_map(|name| Some((uses_proxies(name)?, name)))
+            .min()?;
+        Some(Self {
+            drv: drv.name.clone(),
+            program: program.to_owned(),
+            uses_proxies,
+        })
+    }
+
+    /// Fail if the program would go around a proxy of the user, whose variables
+    /// `var` reads. What the derivation sets itself makes no difference.
+    pub(super) fn check(&self, var: impl Fn(&str) -> Option<String>) -> Result<(), BuildError> {
+        let none = |name: &&str| var(name).is_some_and(|hosts| hosts.trim() == "*");
+        if ["no_proxy", "NO_PROXY"].iter().any(none) {
+            return Ok(());
+        }
+        let is_set = |name: &&str| var(name).is_some_and(|proxy| !proxy.trim().is_empty());
+        let set: Vec<_> = ["http_proxy", "HTTP_PROXY"]
+            .into_iter()
+            .chain(USED)
+            .filter(is_set)
+            .collect();
+        if set.is_empty() || self.uses_proxies && USED.iter().any(is_set) {
+            return Ok(());
+        }
+        let (drv, program, set) = (&self.drv, &self.program, set.join(", "));
+        let (why, instead) = match self.uses_proxies {
+            true => ("does not use this variable", "Set https_proxy too, get"),
+            false => ("ignores proxies or is not known to use them", "Get"),
+        };
+        Err(BuildError::Unsupported(format!(
+            "{drv}: its own builder downloads with {program}, which {why}, so it could go around \
+             your proxy ({set}). {instead} the output from a binary cache, or unset {set} for \
+             this run if a direct connection is fine"
+        )))
+    }
+}
+
+/// Whether the package `name`, with its version, uses proxies. None if it is not
+/// one of [PROGRAMS].
+fn uses_proxies(name: &str) -> Option<bool> {
+    PROGRAMS.iter().find_map(|(program, first, last)| {
+        let version = name.strip_prefix(program)?;
+        let parts = version.strip_prefix('-').unwrap_or_default().split('.');
+        let parts: Result<Vec<u32>, _> = parts.map(str::parse).collect();
+        let version = parts.ok().and_then(|parts| Version::try_from(parts).ok());
+        Some(version.is_some_and(|version| (first..=last).contains(&&version)))
+    })
+}
 
 /// Whether to look up the names of hosts, which needs the network.
 #[derive(Clone, Copy, PartialEq, Eq)]
