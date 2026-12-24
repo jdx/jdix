@@ -191,15 +191,21 @@ fn hashes_contents_and_accepts_links_into_staged_inputs() {
     let f = Fixture::new(r#"/bin/mkdir "$out"; /bin/ln -s "$DEP/bin/sh" "$out/tool""#);
     f.plan().unwrap().execute_trusted().unwrap();
     drop(f);
-    for target in ["/dev/null", "/proc/mounts", "/etc/zoneinfo/UTC"] {
+    for target in [
+        "/dev/null",
+        "/proc/mounts",
+        "/etc/zoneinfo/UTC",
+        "/var/lib/cups",
+        "/run/systemd/resolve/stub-resolv.conf",
+        "/run/systemd/resolve/resolv.conf",
+        "/run/opengl-driver/share/egl/egl_external_platform.d/",
+    ] {
         let f = Fixture::new(&format!(
             r#"/bin/mkdir "$out"; /bin/ln -s {target} "$out/link""#
         ));
         let built = f.plan().unwrap().execute_trusted().unwrap();
-        assert_eq!(
-            fs::read_link(built.path.join("link")).unwrap(),
-            std::path::Path::new(target)
-        );
+        let kept = fs::read_link(built.path.join("link")).unwrap();
+        assert_eq!(kept.as_os_str(), target);
     }
     for script in [
         r#"/bin/ln -s "$DEP/bin/sh" "$out""#,
