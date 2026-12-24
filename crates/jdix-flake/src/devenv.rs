@@ -1161,9 +1161,9 @@ fn record(env: &DevEnvironment, cores: Option<u32>, prefix: String) -> Result<Ca
                 }
                 let key = |key: &String| {
                     let recorded = recorded_dir(key);
-                    // Never drop an element because another one gets or has
-                    // the same key.
-                    if taken[&recorded] > 1 {
+                    // Never drop an element because another one gets, has or
+                    // keeps the same key.
+                    if taken[&recorded] > 1 || items.contains_key(&recorded) {
                         key.clone()
                     } else {
                         recorded
