@@ -29,6 +29,11 @@ const IP: [&str; 4] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"];
 /// The name of the interface that `pasta` makes, whatever the host's is.
 const INTERFACE: &str = "eth0";
 
+/// The device that `pasta` makes the interface with.
+const DEVICE: &str = "/dev/net/tun";
+/// What to do without it. Messages hide a fragment, which can be a secret.
+const DEVICE_DOCS: &str = "https://jdix.jdx.dev/guides/ci-and-offline";
+
 /// The store path and NAR hash of the objects that jdix runs `pasta` from. It
 /// runs on the host, so a key that the user trusts for packages does not
 /// suffice: the contents must be these.
@@ -150,6 +155,35 @@ impl NetworkHelper {
         close_off(&holder, &local_addresses(Path::new("/proc/self/net"))?)?;
         Ok(Network { _holder: holder })
     }
+}
+
+/// Refuse the fixed outputs `builds` on a host that can't connect a builder.
+pub(crate) fn check_device<'a>(
+    builds: impl IntoIterator<Item = &'a str>,
+) -> Result<(), BuildError> {
+    check_device_at(Path::new(DEVICE), &builds.into_iter().collect::<Vec<_>>())
+}
+
+fn check_device_at(device: &Path, builds: &[&str]) -> Result<(), BuildError> {
+    if builds.is_empty() {
+        return Ok(());
+    }
+    // Opening it changes nothing: an interface takes another call.
+    let error = match fs::File::options().read(true).write(true).open(device) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "is missing here".to_owned(),
+        Err(error) => format!("can't be opened here ({error})"),
+    };
+    let mut named = builds[..builds.len().min(3)].join(", ");
+    if builds.len() > 3 {
+        named += &format!(" and {} more", builds.len() - 3);
+    }
+    let device = device.display();
+    Err(BuildError::Unsupported(format!(
+        "not in the binary cache, and built with network access: {named}. For that jdix needs \
+         {device}, which {error}. In Docker or Podman, start the container with --device \
+         {device}. Elsewhere, load the kernel module tun. See {DEVICE_DOCS}"
+    )))
 }
 
 /// A range of addresses, by its first one and the length of the prefix.
@@ -345,6 +379,28 @@ fn contains((first, prefix): &Range, address: &IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_device_is_named_with_the_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("tun");
+        assert!(check_device_at(&missing, &[]).is_ok());
+        assert!(check_device_at(Path::new("/dev/null"), &["a.drv"]).is_ok());
+        let message = |device: &Path, builds: &[&str]| {
+            check_device_at(device, builds).unwrap_err().to_string()
+        };
+        let one = message(&missing, &["a.drv"]);
+        assert!(one.contains("network access: a.drv. For"), "{one}");
+        let option = format!("--device {}", missing.display());
+        assert!(
+            one.contains("is missing here") && one.contains(&option),
+            "{one}"
+        );
+        let five = message(&missing, &["a", "b", "c", "d", "e"]);
+        assert!(five.contains("a, b, c and 2 more"), "{five}");
+        let closed = message(tmp.path(), &["a.drv"]);
+        assert!(closed.contains("can't be opened here"), "{closed}");
+    }
 
     #[test]
     fn local_addresses_come_from_the_tables_of_the_kernel() {

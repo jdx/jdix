@@ -5,7 +5,7 @@ use crate::derivation::{
     Download, InlineMirrors, Refusal, fetch_input, supplied_nar_hash, validate_fixed_build_json,
 };
 #[cfg(target_os = "linux")]
-use crate::sandbox::NetworkHelper;
+use crate::sandbox::{NetworkHelper, check_device};
 use crate::{BuildError, BuildGraph, Input, LocalObject, MaxJobs, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
@@ -650,6 +650,13 @@ impl ClosurePlan {
             }
         }
 
+        // Before any download that a refusal would waste.
+        check_network_builds(sandboxed, !run.is_empty())?;
+        #[cfg(target_os = "linux")]
+        if fixed_builders != FixedBuilders::Replay && !fixed_builders.any_helper() {
+            check_device(run.iter().map(String::as_str))?;
+        }
+
         let store_path = match output {
             Some(output) => derivations.output(root, output)?.to_owned(),
             None => String::new(),
@@ -876,7 +883,6 @@ impl ClosurePlan {
                 )?;
             }
         }
-        check_network_builds(sandboxed, !run.is_empty())?;
         // Only a sandboxed build or a development shell needs a shell.
         let shell = match needs_sandbox_shell(
             output.is_none(),

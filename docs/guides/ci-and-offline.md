@@ -64,6 +64,26 @@ On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivilege
 - **Ubuntu 24.04+ AppArmor:** If `kernel.apparmor_restrict_unprivileged_userns=1` blocks `bwrap`, install or enable Ubuntu's standard `bwrap` AppArmor profile.
 - **Docker / Podman containers:** Enable user namespaces and unmasked `/proc` (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`, or rootless Podman) when local builds are needed — note that relaxing these security options weakens isolation between the container and the host. If all dependencies come from signed binary caches, substitution (`--no-build`) works without user namespaces.
 
+#### Packages that download with their own builder
+
+Some packages have a dependency download that `jdix` can't do itself. The npm, pnpm, Yarn Berry and Composer dependencies of nixpkgs' builders are the most common ones. If such a download is not in a binary cache, its own builder runs, in the sandbox and [with network access](../architecture/security.md#fixed-outputs-with-network-access). On Linux that needs the device `/dev/net/tun`. Linux hosts and virtual machines have it, but containers don't by default. `jdix` then stops before it downloads or builds a package, and names the ones that need the device.
+
+- **Docker / Podman:** add `--device /dev/net/tun` to the options above:
+
+  ```sh
+  docker run --device /dev/net/tun \
+    --security-opt seccomp=unconfined \
+    --security-opt apparmor=unconfined \
+    --security-opt systempaths=unconfined \
+    ...
+  ```
+
+- **Docker Compose:** `devices: ["/dev/net/tun:/dev/net/tun"]` on the service.
+- **CI services:** jobs that run on a virtual machine need nothing. For jobs in a container, set the same options, such as `container.options` in GitHub Actions. Where a service doesn't let you set them, use a virtual machine, or a binary cache that has the packages.
+- **Kubernetes:** a pod has no option for a single device. Your cluster needs a device plugin that offers `/dev/net/tun`, and the pod must allow the sandbox as above. Without these, use a binary cache that has the packages.
+
+The device lets a process make network interfaces in a network namespace of its own. It gives no access to the host's network.
+
 `jdix` always fails closed when a sandbox cannot be initialized — it never silently falls back to unsandboxed builds.
 
 ## Hermetic execution flags
