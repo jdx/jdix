@@ -26,12 +26,6 @@ const HOST_PASTA: &str = "/usr/bin/pasta";
 /// Where distributions have the `ip` of iproute2.
 const IP: [&str; 4] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"];
 
-/// Link-local addresses that nothing else on a network answers for. `pasta`
-/// forwards name lookups sent to them to the host's own name server, which may
-/// be one on the host's loopback interface.
-const DNS_V4: &str = "169.254.1.1";
-/// A link-local address only works with its interface, [INTERFACE].
-const DNS_V6: &str = "fe80::1:1%eth0";
 /// The name of the interface that `pasta` makes, whatever the host's is.
 const INTERFACE: &str = "eth0";
 
@@ -115,7 +109,11 @@ impl NetworkHelper {
     }
 
     /// Connect the network namespace of `holder`.
-    pub(super) fn connect(&self, holder: Holder) -> Result<Network, BuildError> {
+    pub(super) fn connect(
+        &self,
+        holder: Holder,
+        servers: &[String],
+    ) -> Result<Network, BuildError> {
         let mut command = Command::new(&self.program);
         command.args(&self.args).args([
             "--config-net",
@@ -130,7 +128,7 @@ impl NetworkHelper {
             INTERFACE,
             "--quiet",
         ]);
-        for server in name_servers() {
+        for server in servers {
             let (server, _) = server.split_once('%').unwrap_or((server, ""));
             command.args(["--dns-forward", server]);
         }
@@ -176,7 +174,7 @@ fn close_off(holder: &Holder, host: &BTreeSet<Range>) -> Result<(), BuildError> 
     if batch.is_empty() {
         return Ok(());
     }
-    let Some(program) = IP.into_iter().find(|ip| Path::new(ip).exists()) else {
+    let Some(program) = ip() else {
         return Err(BuildError::Unsupported(
             "a fixed-output builder needs ip to keep it from this machine's services \
              (install iproute2)"
@@ -201,6 +199,10 @@ fn close_off(holder: &Holder, host: &BTreeSet<Range>) -> Result<(), BuildError> 
         return Err(failed(&diagnostic(&stderr, "ip failed")));
     }
     written.map_err(|error| failed(&error))
+}
+
+pub(super) fn ip() -> Option<&'static str> {
+    IP.into_iter().find(|ip| Path::new(ip).exists())
 }
 
 /// The name of the interface that `pasta` made: the only one besides the
@@ -282,13 +284,21 @@ pub(crate) struct Network {
     _holder: Holder,
 }
 
-/// The name servers of a network that [NetworkHelper::connect] made: one for
-/// each address family that the host has a name server for.
-pub(crate) fn name_servers() -> Vec<&'static str> {
-    servers(&fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
+/// The name servers for [NetworkHelper::connect]: one for each address family
+/// that the host has a name server for.
+pub(crate) fn name_servers() -> io::Result<Vec<String>> {
+    let config = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    Ok(servers(
+        &config,
+        &local_addresses(Path::new("/proc/self/net"))?,
+    ))
 }
 
-fn servers(config: &str) -> Vec<&'static str> {
+/// Link-local addresses that nothing else on a network answers for. `pasta`
+/// forwards name lookups sent to them to the host's own name server, which may
+/// be one on the host's loopback interface. None is an address of `host`, since
+/// [close_off] makes those unreachable.
+fn servers(config: &str, host: &BTreeSet<Range>) -> Vec<String> {
     let addresses: Vec<IpAddr> = config
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("nameserver"))
@@ -296,15 +306,40 @@ fn servers(config: &str) -> Vec<&'static str> {
         // An IPv6 address may end in a zone.
         .filter_map(|address| address.split('%').next()?.parse().ok())
         .collect();
+    let free = |address: &IpAddr| !host.iter().any(|range| contains(range, address));
     let mut servers = Vec::new();
     // Without any, resolvers ask one on the IPv4 loopback interface.
     if addresses.is_empty() || addresses.iter().any(IpAddr::is_ipv4) {
-        servers.push(DNS_V4);
+        let mut candidates = (1..=254).map(|last| IpAddr::from([169, 254, 1, last]));
+        servers.extend(candidates.find(free).map(|address| address.to_string()));
     }
     if addresses.iter().any(IpAddr::is_ipv6) {
-        servers.push(DNS_V6);
+        let mut candidates = (1..=254).map(|last| IpAddr::from([0xfe80, 0, 0, 0, 0, 0, 1, last]));
+        // Such an address only works with its interface.
+        let server = candidates.find(free);
+        servers.extend(server.map(|address| format!("{address}%{INTERFACE}")));
     }
     servers
+}
+
+fn contains((first, prefix): &Range, address: &IpAddr) -> bool {
+    match (first, address) {
+        (IpAddr::V4(first), IpAddr::V4(address)) => {
+            let host_bits = 32_u32.saturating_sub((*prefix).into());
+            (first.to_bits() ^ address.to_bits())
+                .checked_shr(host_bits)
+                .unwrap_or(0)
+                == 0
+        }
+        (IpAddr::V6(first), IpAddr::V6(address)) => {
+            let host_bits = 128_u32.saturating_sub((*prefix).into());
+            (first.to_bits() ^ address.to_bits())
+                .checked_shr(host_bits)
+                .unwrap_or(0)
+                == 0
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -354,7 +389,7 @@ Main:
 
     #[test]
     fn other_addresses_of_the_host_are_closed_off() {
-        if crate::check_sandbox().is_err() || !IP.iter().any(|ip| Path::new(ip).exists()) {
+        if crate::check_sandbox().is_err() || ip().is_none() {
             return;
         }
         let holder = Holder::start(false, true).unwrap();
@@ -374,16 +409,33 @@ Main:
 
     #[test]
     fn name_servers_follow_the_families_of_the_host() {
+        const V4: &str = "169.254.1.1";
+        const V6: &str = "fe80::1:1%eth0";
         for (config, expected) in [
-            ("", &[DNS_V4][..]),
-            ("search example.org\nnameserver 127.0.0.53\n", &[DNS_V4]),
-            ("nameserver 2001:db8::1\n", &[DNS_V6]),
+            ("", &[V4][..]),
+            ("search example.org\nnameserver 127.0.0.53\n", &[V4]),
+            ("nameserver 2001:db8::1\n", &[V6]),
             (
                 " nameserver fe80::1%eth0\nnameserver 192.0.2.1 # home\n",
-                &[DNS_V4, DNS_V6],
+                &[V4, V6],
             ),
         ] {
-            assert_eq!(servers(config), expected, "{config:?}");
+            assert_eq!(servers(config, &BTreeSet::new()), expected, "{config:?}");
         }
+    }
+
+    #[test]
+    fn a_name_server_has_no_address_of_the_host() {
+        let config = "nameserver 192.0.2.1\nnameserver 2001:db8::1\n";
+        let range = |text: &str, prefix| (text.parse::<IpAddr>().unwrap(), prefix);
+        let mut host = BTreeSet::from([
+            range("169.254.1.1", 32),
+            range("169.254.1.2", 31),
+            range("192.0.2.7", 32),
+            range("fe80::1:1", 128),
+        ]);
+        assert_eq!(servers(config, &host), ["169.254.1.4", "fe80::1:2%eth0"]);
+        host.insert(range("169.254.0.0", 16));
+        assert_eq!(servers(config, &host), ["fe80::1:2%eth0"]);
     }
 }

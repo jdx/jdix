@@ -1658,6 +1658,10 @@ fn a_fixed_output_builder_is_held_to_its_hash() {
     // It has a name server, but no variable that jdix does not pass on.
     // One of the host replaces the derivation's.
     let proxy = std::env::var("ftp_proxy").unwrap_or("kept".into());
+    // No builder gets a password.
+    if proxy.contains('@') {
+        return;
+    }
     let proxy = proxy.replace('\'', r"'\''");
     let script = |text: &str| {
         format!(

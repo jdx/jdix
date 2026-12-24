@@ -1088,7 +1088,8 @@ impl StorePlan {
     }
 
     /// Like [Self::isolate], in a network that `helper` connects for as long
-    /// as the caller keeps the [network::Network].
+    /// as the caller keeps the [network::Network]. `servers` are its
+    /// [network::name_servers].
     #[cfg(target_os = "linux")]
     pub(crate) fn isolate_networked(
         &self,
@@ -1096,6 +1097,7 @@ impl StorePlan {
         build: &Path,
         etc: &Path,
         helper: &network::NetworkHelper,
+        servers: &[String],
     ) -> Result<(Command, network::Network), BuildError> {
         let objects = self.objects();
         let launcher = &Launcher::ask();
@@ -1108,7 +1110,7 @@ impl StorePlan {
             require_options(launcher, &launch.command, launch.hidden)?;
             Ok(launch)
         })?;
-        let (view, network) = view::View::networked(store, &objects, helper)?;
+        let (view, network) = view::View::networked(store, &objects, helper, servers)?;
         launch.mappings.extend(view.mappings());
         let command = watch::watched(launcher, launch.command, launch.mappings, launch.more, true)?;
         Ok((command, network))
@@ -1536,6 +1538,7 @@ mod tests {
             kept_closure: Default::default(),
             configd: false,
             pin: None,
+            host_variables: Vec::new(),
             #[cfg(target_os = "linux")]
             network: None,
         }
