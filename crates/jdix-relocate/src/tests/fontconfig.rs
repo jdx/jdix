@@ -280,6 +280,7 @@ fn what_a_short_name_leads_to_keeps_the_current_time() {
         &[("short", "share/file", "{fonts}/share/fonts/a.ttf/")],
         &[("short", "share/loop", "loop")],
         &[("short", "share/other", "/etc/no-such-directory")],
+        &[("short", "share/cups", "/var/lib/cups")],
         &[("short", "share/own", "../share")],
         &[
             ("short", "share/own", "."),

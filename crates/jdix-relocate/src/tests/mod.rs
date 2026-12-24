@@ -311,6 +311,17 @@ fn unsafe_roots_and_existing_destinations_are_rejected() {
     assert_eq!(fs::read_link(root.join("occupied")).unwrap(), source.path());
 }
 
+/// Links in the `etc` of a NixOS system, by name.
+const NIXOS_ETC: [(&str, &str); 4] = [
+    ("cups", "/var/lib/cups"),
+    ("resolv.conf", "/run/systemd/resolve/stub-resolv.conf"),
+    ("dnsmasq-resolv.conf", "/run/systemd/resolve/resolv.conf"),
+    (
+        "egl_external_platform.d",
+        "/run/opengl-driver/share/egl/egl_external_platform.d/",
+    ),
+];
+
 #[test]
 fn reject_external_links_missing_references_and_opaque_binaries() {
     let objects = jq();
@@ -325,6 +336,13 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
         "/proc//mounts",
         "/proc/./mounts",
         "/proc/self/mounts",
+        "/var/lib/cups/",
+        "/var/lib//cups",
+        "/var/lib/./cups",
+        "/var/lib/cups/x",
+        "/var/lib/cups/../cups",
+        "/var/lib",
+        "/run/systemd/resolve/../resolve/resolv.conf",
         "/etcetera/config",
         "/runner/socket",
         "/etc/../var/empty",
@@ -336,6 +354,12 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
     }
     assert!(paths.link(Path::new("/dev/null"), 0).is_err());
     assert!(paths.link(Path::new("/proc/mounts"), 0).is_err());
+    for (_, target) in NIXOS_ETC {
+        assert!(paths.link(Path::new(target), 0).is_err(), "{target}");
+        // Paths compare equal with and without the slash.
+        let kept = paths.link(Path::new(target), 2).unwrap();
+        assert_eq!(kept.as_os_str(), target);
+    }
     assert!(paths.link(Path::new("/etc/environment"), 0).is_err());
     // Disallowed relative links that climb out of the store still say so.
     for (link, depth) in [
@@ -343,6 +367,7 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
         ("../../../../../etc/../var/empty", 3),
         ("../../../../../dev/sda", 3),
         ("../../../../../proc/mounts", 3),
+        ("../../../../../var/lib/cups", 3),
         ("../../..", 2),
         ("../../../..", 2),
     ] {
@@ -480,6 +505,9 @@ fn climbing_and_allowlisted_external_symlinks_relocate_as_absolute_links() {
     symlink("/dev/null", root.join("lib/systemd/system/masked.service")).unwrap();
     symlink("../../../../../run/systemd", root.join("lib/systemd/run")).unwrap();
     symlink("/proc/mounts", root.join("lib/mtab")).unwrap();
+    for (name, target) in NIXOS_ETC {
+        symlink(target, root.join("lib").join(name)).unwrap();
+    }
 
     let deep = private();
     let prefix = deep.path().join("a/b/c");
@@ -511,6 +539,10 @@ fn climbing_and_allowlisted_external_symlinks_relocate_as_absolute_links() {
         fs::read_link(dest.join("lib/mtab")).unwrap(),
         Path::new("/proc/mounts")
     );
+    for (name, target) in NIXOS_ETC {
+        let kept = fs::read_link(dest.join("lib").join(name)).unwrap();
+        assert_eq!(kept.as_os_str(), target);
+    }
 
     // Disallowed climbing links still name the offending link path on failure.
     symlink(

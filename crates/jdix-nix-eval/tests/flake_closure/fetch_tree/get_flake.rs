@@ -145,6 +145,11 @@ fn references_can_name_the_commit_hash_and_directory_in_other_ways() {
         format!("github:example/plain?rev={REV}"),
         format!("github:example/plain/{}", REV.to_uppercase()),
         format!("github:example/plain/{REV}/"),
+        format!("github:example/plain//{REV}//"),
+        format!("github:/example//plain/{REV}"),
+        format!("github:///example/plain/{REV}"),
+        format!("github://github.com/example/plain/{REV}"),
+        format!("github:example/plain/?rev={REV}"),
         format!("github:example/plain/{REV}#"),
         format!("github:example/plain/{REV}?dir="),
         format!("github:example/plain/{REV}?host=github.com"),
@@ -432,6 +437,8 @@ fn unlocked_and_unsupported_references_never_fetch() {
         "github:example/plain".to_owned(),
         "github:example/plain/main".into(),
         "github:example/plain/feature/main".into(),
+        format!("github:example/plain/{REV}/x"),
+        "gitlab:/example//plain".into(),
         "github:example/plain?ref=main".into(),
         "github:example/plain/86d69d58eb7b".into(),
         format!("github:example/plain?narHash={hash}"),
@@ -450,6 +457,13 @@ fn unlocked_and_unsupported_references_never_fetch() {
             ))
         );
     }
+    for user in ["SECRET/x@", "user:SECRET/x@", "SECRET@"] {
+        for host in ["github://", "gitlab://", "sourcehut://"] {
+            let expr = format!(r#"get "{host}{user}github.com/o/r""#);
+            let err = root(evaluate(Some(&forge), &expr).unwrap_err());
+            assert!(!format!("{err} {err:?}").contains("SECRET"), "{err:?}");
+        }
+    }
     for reference in [
         format!("github:example/plain/{REV}?ref=main"),
         format!("github:example/plain/main?rev={REV}"),
@@ -463,6 +477,7 @@ fn unlocked_and_unsupported_references_never_fetch() {
         format!("github:../plain/{REV}"),
         format!("github:example/pl%61in/{REV}"),
         format!("gitlab:example/plain/{REV}"),
+        format!("gitlab:/example//plain/{REV}"),
         format!("git+https://github.com/example/plain?rev={REV}"),
         format!("path:/tmp/plain?narHash={hash}"),
         format!("path:./plain?narHash={hash}"),
@@ -486,6 +501,22 @@ fn unlocked_and_unsupported_references_never_fetch() {
                 "builtins.getFlake expects a pinned github:OWNER/REPO/REV, or an HTTPS tarball or path:/nix/store/ source with ?narHash="
             ),
             "{reference}"
+        );
+    }
+    // Nix ignores the host.
+    for host in [
+        "example.com",
+        "example",
+        "user@github.com",
+        "github.com:443",
+    ] {
+        let expr = format!(r#"(get "github://{host}/example/plain/{REV}").name"#);
+        assert_eq!(
+            root(evaluate(Some(&forge), &expr).unwrap_err()),
+            Error::Unsupported(
+                "builtins.getFlake of github://HOST/OWNER/REPO/REV with a host other than github.com"
+            ),
+            "{host}"
         );
     }
     // The same URL rules as for fetchTarball.

@@ -771,6 +771,13 @@ fn nar(tokens: &[&str]) -> Vec<u8> {
 /// A directory with an absolute link into another store object, as a
 /// build output has.
 fn output_nar(contents: &str) -> Vec<u8> {
+    linked_nar(
+        contents,
+        "/nix/store/11111111111111111111111111111111-dep/lib",
+    )
+}
+
+fn linked_nar(contents: &str, target: &str) -> Vec<u8> {
     nar(&[
         "(",
         "type",
@@ -796,7 +803,7 @@ fn output_nar(contents: &str) -> Vec<u8> {
         "type",
         "symlink",
         "target",
-        "/nix/store/11111111111111111111111111111111-dep/lib",
+        target,
         ")",
         ")",
         ")",
@@ -840,6 +847,40 @@ fn imports_a_local_output_verbatim_and_verifies_it() {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert_eq!(fs::read(path.join("bin")).unwrap(), b"#!/bin/sh\n");
+}
+
+#[test]
+fn imports_keep_the_links_nixos_makes_to_the_system() {
+    for target in [
+        "/dev/null",
+        "/proc/mounts",
+        "/var/lib/cups",
+        "/run/systemd/resolve/stub-resolv.conf",
+        "/run/systemd/resolve/resolv.conf",
+        "/run/opengl-driver/share/egl/egl_external_platform.d/",
+    ] {
+        let root = store_root();
+        let store = SystemStore::open_in(root.path()).unwrap();
+        let archive = linked_nar("", target);
+        // The second import verifies what the first one wrote.
+        for _ in 0..2 {
+            let path = store
+                .import_nar(
+                    BUILT,
+                    archive.len() as u64,
+                    &hash(&archive),
+                    &[],
+                    &archive[..],
+                )
+                .unwrap();
+            assert_eq!(fs::read_link(path.join("lib")).unwrap().as_os_str(), target);
+        }
+        // Never as the object itself.
+        let link = nar(&["(", "type", "symlink", "target", target, ")"]);
+        let other = "/nix/store/22222222222222222222222222222222-link";
+        let result = store.import_nar(other, link.len() as u64, &hash(&link), &[], &link[..]);
+        assert!(result.is_err(), "{target}");
+    }
 }
 
 #[test]

@@ -361,8 +361,8 @@ impl Report {
 /// (either directly or by climbing out of `/nix/store/<object>/…` with
 /// leading `..` components, as systemd's `lib/environment.d/99-environment.conf`
 /// does) are kept as absolute links, and so is a link to exactly
-/// `/proc/mounts`, as NixOS writes for `/etc/mtab`; other external targets are
-/// refused.
+/// `/proc/mounts` or `/var/lib/cups`, as NixOS writes for `/etc/mtab` and
+/// `/etc/cups`; other external targets are refused.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,
 /// signing failures and I/O errors must stop the install.

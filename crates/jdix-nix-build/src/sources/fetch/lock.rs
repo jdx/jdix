@@ -450,7 +450,7 @@ impl std::fmt::Display for LockTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LockTarget::Locked { url, last_modified } => {
-                write!(f, "'{url}'")?;
+                write!(f, "'{}'", jdix_core::redact::url(url))?;
                 if let Some(time) = last_modified {
                     write!(f, " ({})", date(*time))?;
                 }
@@ -540,6 +540,7 @@ struct OldLock {
 struct Override {
     reference: Option<Attrs>,
     unread_options: bool,
+    typed: bool,
     ignored: Vec<String>,
     origin: Origin,
     follows: Option<Vec<String>>,
@@ -554,6 +555,7 @@ impl Override {
         Self {
             reference: declaration.reference.clone(),
             unread_options: declaration.unread_options,
+            typed: declaration.typed,
             ignored: declaration.ignored.clone(),
             origin: Origin::declared(base, downloaded),
             follows: declaration
@@ -577,6 +579,7 @@ impl Override {
             return Want::Input(WantedInput {
                 original: original.clone(),
                 unread_options: self.unread_options,
+                typed: self.typed,
                 ignored: self.ignored.clone(),
                 origin: self.origin.clone(),
                 flake: self.flake.unwrap_or(declared),
@@ -593,6 +596,7 @@ impl Override {
         if self.reference.is_none() && self.follows.is_none() && self.problem.is_none() {
             self.reference = other.reference;
             self.unread_options = other.unread_options;
+            self.typed = other.typed;
             self.ignored = other.ignored;
             self.origin = other.origin;
             self.follows = other.follows;
@@ -614,6 +618,8 @@ struct WantedInput {
     original: Attrs,
     // See [Declaration::unread_options].
     unread_options: bool,
+    // See [Declaration::typed].
+    typed: bool,
     // See [Declaration::ignored].
     ignored: Vec<String>,
     origin: Origin,
@@ -714,6 +720,7 @@ where
                 None => Want::Input(WantedInput {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
                     unread_options: declaration.unread_options,
+                    typed: declaration.typed,
                     ignored: declaration.ignored,
                     origin: origin.clone(),
                     flake: declaration.flake.unwrap_or(true),
@@ -819,6 +826,7 @@ where
     ) -> Result<usize, BuildError> {
         let WantedInput {
             original,
+            typed,
             ignored,
             origin,
             flake,
@@ -838,7 +846,7 @@ where
                         .is_some_and(|locked| same_nar_hash(pin, locked))
                 })
             });
-            if same_declaration(&old.original, &original)
+            if same_declaration(&old.original, &original, typed)
                 && old.flake == flake
                 && pinned
                 && self.same_place(lock, old, &origin)
@@ -857,7 +865,11 @@ where
             // An update that takes the reference from the current lock.
             let recorded = previous.filter(|&(lock, node)| {
                 !parent_real
-                    && same_declaration(&self.olds[lock].graph.nodes[node].original, &original)
+                    && same_declaration(
+                        &self.olds[lock].graph.nodes[node].original,
+                        &original,
+                        typed,
+                    )
             });
             return Err(match recorded {
                 Some((lock, _)) if self.olds[lock].downloaded => {
@@ -985,7 +997,7 @@ where
             id = *child;
         }
         let node = &old.graph.nodes[id];
-        (same_declaration(&node.original, original) && node.flake == flake).then_some(id)
+        (same_declaration(&node.original, original, false) && node.flake == flake).then_some(id)
     }
 
     // The local path in a node of an old lock, if that lock may not have one.
@@ -1062,6 +1074,7 @@ where
                     Want::Input(WantedInput {
                         original: child.original.clone(),
                         unread_options: false,
+                        typed: false,
                         ignored: Vec::new(),
                         origin: self.recorded_origin(id, &child_path, lock, child),
                         flake: child.flake,
@@ -1620,7 +1633,7 @@ where
                     if self.overrides.get(&input).is_some_and(|rule| {
                         rule.follows.is_some()
                             || rule.reference.as_ref().is_some_and(|reference| {
-                                last || !same_declaration(&current.original, reference)
+                                last || !same_declaration(&current.original, reference, rule.typed)
                             })
                     }) {
                         return false;
@@ -1817,7 +1830,7 @@ fn without_directory(attrs: &Attrs) -> Option<&str> {
 
 // Whether a lock entry records this declaration. Nix 2.36.0 keeps an entry whose
 // URL repeats the directory, in its old spelling, when it locks again.
-fn same_declaration(recorded: &Attrs, declared: &Attrs) -> bool {
+fn same_declaration(recorded: &Attrs, declared: &Attrs, typed: bool) -> bool {
     if recorded == declared {
         return true;
     }
@@ -1828,9 +1841,12 @@ fn same_declaration(recorded: &Attrs, declared: &Attrs) -> bool {
         };
         let mut recorded = recorded.clone();
         recorded.insert("url".into(), new.into());
-        return kind == optional(declared, "type")
-            && recorded == *declared
-            && jdix_nix_eval::locked_inputs::same_download_url(old, new);
+        let same = if typed {
+            jdix_nix_eval::locked_inputs::same_typed_url
+        } else {
+            jdix_nix_eval::locked_inputs::same_download_url
+        };
+        return kind == optional(declared, "type") && recorded == *declared && same(old, new);
     }
     if optional(recorded, "type") != Some("git") {
         return false;
@@ -2627,7 +2643,12 @@ fn check_link(
     if named.as_deref() == Some(declared) {
         return Ok(());
     }
-    let named = named.map_or("no commit".to_owned(), |rev| printable_text(&rev));
+    // Any other text in the link can be a secret.
+    let named = match named {
+        Some(rev) if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => rev,
+        Some(_) => "no valid commit".to_owned(),
+        None => "no commit".to_owned(),
+    };
     Err(BuildError::Invalid(format!(
         "input '{label}': the flake declares the commit {declared}, but the server's immutable \
          link names {named}"

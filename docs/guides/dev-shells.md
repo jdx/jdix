@@ -36,7 +36,7 @@ jdix env --fish
 jdix env --json
 ```
 
-`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and without a yes to the project it leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work), except those with an earlier `env:<VAR>` grant, in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`.
+`jdix env` is data-only by default — it skips `shellHook` unless you explicitly pass `--hook`, and without a yes to the project it leaves out [code-bearing and steering variables](#how-shellhook-and-code-bearing-env-vars-work), except those with an earlier `env:<VAR>` grant, in every format, including `--json`. For the unfiltered record that Nix prints, use `jdix nix print-dev-env --json`. The values in the JSON are plain text: before you turn them into Bash or zsh code, [leave out the variables that are integers there](/architecture/security#code-bearing-environment-variables).
 
 ## How `shellHook` and code-bearing env vars work
 
@@ -48,10 +48,13 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
    - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`).
    - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
    - **Steering variables** (`CI`, `CLAUDECODE`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
+   - **Bash functions**, such as stdenv's `buildPhase`, and the shell's own `BASH`. To run a build phase, trust the project or use `jdix dev`.
+   - **Numbers of the shells**, such as `SECONDS`, `COLUMNS` or `TMOUT`: Bash and zsh evaluate them, so without a yes they only come in with a plain number like `80`.
+   - **Your shell history** (`HISTFILE`, `HISTFILESIZE`, `HISTSIZE`, `SAVEHIST`).
    - `jdix` names them in one line on stderr, with the `jdix trust` command that lets them through.
 
 ::: tip Never runs on `cd`
-Merely discovering or entering a directory with a `flake.nix` never runs its `shellHook`, never asks whether to run it, and never trusts the project. The project's code-bearing variables apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there, or one by one with an earlier `env:<VAR>` grant. In CI they apply for that run. After `jdix trust --ignore`, `jdix` starts nothing of the project outside of the sandbox by itself, so `jdix dev` and `jdix run` fail. `jdix build` in the sandbox and `jdix x -- CMD`, which runs the command that you name, still work.
+Merely discovering or entering a directory with a `flake.nix` never runs its `shellHook`, never asks whether to run it, and never trusts the project. The project's code-bearing variables and shell functions apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there, or one by one with an earlier `env:<VAR>` grant. In CI they apply for that run. After `jdix trust --ignore`, `jdix` starts nothing of the project outside of the sandbox by itself, so `jdix dev` and `jdix run` fail. `jdix build` in the sandbox and `jdix x -- CMD`, which runs the command that you name, still work.
 :::
 
 ## `direnv` (`use flake`) & `devenv`
