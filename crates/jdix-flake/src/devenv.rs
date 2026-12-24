@@ -986,6 +986,9 @@ fn dev_shell_plan(
             |key| substituter.get(key),
         )
     });
+    if result.is_ok() {
+        substituter.keep_narinfos(&*session.report);
+    }
     substituter.flush_debug(&*session.report);
     match result {
         Ok((plan, receipt)) => {
@@ -1055,6 +1058,9 @@ fn local_plan(
             |key: &str| substituter.get(key),
         )
     });
+    if recorded.is_ok() {
+        substituter.keep_narinfos(&*session.report);
+    }
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);

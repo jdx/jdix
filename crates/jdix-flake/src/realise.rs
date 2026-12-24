@@ -6,6 +6,7 @@ use crate::batch::Evaluated;
 use crate::cache::Cache;
 use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
+use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
@@ -476,10 +477,17 @@ impl Session {
     /// substituter that fails passes the key to the next. Only a narinfo
     /// that every substituter reports missing is a miss, as is every
     /// narinfo when none is configured; otherwise the first failure is the
-    /// error. Offline, a network substituter has nothing, so only local
-    /// caches can hit. Callers verify what comes back.
+    /// error. Offline, a network substituter has nothing, so only local caches
+    /// can hit, and the narinfos kept for objects that are here. Callers verify
+    /// what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        self.substitute_reporting(&*self.report, &self.substituters.borrow(), key)
+        let result = self.substitute_reporting(&*self.report, &self.substituters.borrow(), key);
+        match result {
+            Err(err) if self.settings.offline && err.kind() == io::ErrorKind::NotFound => {
+                kept_narinfo(&Narinfos::new(&self.root), &self.client.borrow(), key)
+            }
+            result => result,
+        }
     }
 
     fn substitute_reporting(
@@ -501,6 +509,9 @@ impl Session {
             substituters: self.substituters.borrow().clone(),
             http: self.http.clone(),
             debug: Mutex::new(Vec::new()),
+            client: self.client.borrow().clone(),
+            narinfos: Narinfos::new(&self.root),
+            seen: Mutex::default(),
         }
     }
 
@@ -1474,6 +1485,9 @@ impl Session {
                     |key| substituter.get(key),
                 )
             });
+            if result.is_ok() {
+                substituter.keep_narinfos(&*self.report);
+            }
             substituter.flush_debug(&*self.report);
             substituted = result?.map(|(report, receipt)| (report, receipt, true));
             // A miss is not a failure: the build below takes over.
@@ -1702,6 +1716,9 @@ impl Session {
                 },
             )
         });
+        if recorded.is_ok() {
+            substituter.keep_narinfos(&*self.report);
+        }
         substituter.flush_debug(&*self.report);
         let recorded = recorded?;
         self.warn_skipped(flake, inputs);
@@ -1890,16 +1907,51 @@ pub(crate) struct Substituter {
     substituters: Vec<String>,
     http: Http,
     debug: Mutex<Vec<String>>,
+    client: Client,
+    narinfos: Narinfos,
+    /// The narinfos that caches sent, by key, for [Self::keep_narinfos].
+    seen: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl Substituter {
     pub(crate) fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        substitute_from(&self.substituters, &self.http, key, |msg| {
+        let result = substitute_from(&self.substituters, &self.http, key, |msg| {
             self.debug
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(msg);
-        })
+        });
+        if !key.ends_with(".narinfo") {
+            return result;
+        }
+        match result {
+            Err(err) if self.http.offline && err.kind() == io::ErrorKind::NotFound => {
+                kept_narinfo(&self.narinfos, &self.client, key)
+            }
+            Ok(body) if !self.http.offline => {
+                let mut bytes = Vec::new();
+                // The caller refuses one that is longer.
+                body.take(jdix_store::MAX_NARINFO_SIZE + 1)
+                    .read_to_end(&mut bytes)
+                    // Only a cache that has none may answer NotFound.
+                    .map_err(|err| io::Error::other(format!("{key}: {err}")))?;
+                self.seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.to_owned(), bytes.clone());
+                Ok(Box::new(io::Cursor::new(bytes)))
+            }
+            result => result,
+        }
+    }
+
+    /// Keep the narinfos of the objects that were installed, for offline use.
+    /// The caller holds the [Runtime]. A failure costs only that.
+    pub(crate) fn keep_narinfos(&self, report: &dyn Reporter) {
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Err(err) = self.narinfos.keep(&self.client, &seen) {
+            report.debug(&format!("keeping signed metadata for offline use: {err}"));
+        }
     }
 
     pub(crate) fn flush_debug(self, report: &dyn Reporter) {
@@ -1910,6 +1962,14 @@ impl Substituter {
         {
             report.debug(&msg);
         }
+    }
+}
+
+/// The narinfo kept for `key`, or the answer of a cache that has none.
+fn kept_narinfo(narinfos: &Narinfos, client: &Client, key: &str) -> io::Result<Box<dyn Read>> {
+    match narinfos.read(client, key)? {
+        Some(text) => Ok(Box::new(io::Cursor::new(text))),
+        None => Err(io::ErrorKind::NotFound.into()),
     }
 }
 

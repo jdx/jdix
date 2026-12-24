@@ -231,6 +231,8 @@ A normal user can't set a file's change time, so an edit shows even if it restor
 
 A builder can't reach the store or the record of these checks. On Linux it sees only its own inputs, mounted read-only. On macOS it gets copies of them, and its profile allows no access to the store.
 
+For `--offline`, jdix also keeps the signed metadata (narinfo) of these objects, in `runtime/narinfos`. A file there is trusted no more than an answer from a cache: with `--offline`, jdix checks its signature against the keys that are trusted at that moment, and the object against it as above. Metadata that only other keys signed counts as missing. Without `--offline`, jdix always asks the cache. The files have only the fields that jdix needs, and not which cache they came from. The automatic collection removes them with their objects.
+
 If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. Offline, it stops with an error instead.
 
 ## Build sandboxing

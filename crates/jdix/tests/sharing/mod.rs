@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 /// A flake whose package `local` runs `script` in the sandbox, with a source of
 /// its own. `other` is in the cache too, but `local` doesn't use it.
-fn fixture(script: &str) -> Option<Fixture> {
+pub(crate) fn fixture(script: &str) -> Option<Fixture> {
     let shell = crate::sandbox_shell()?;
     let fx = Fixture::new();
     let flake = fx.flake.join("flake.nix");
@@ -60,10 +60,10 @@ fn fixture(script: &str) -> Option<Fixture> {
 }
 
 /// Writes the source if the data of the shell's package is right.
-const COPY: &str =
+pub(crate) const COPY: &str =
     r#"read line < "$src"; read data < "$tool/data"; [ $data = data ] && echo "$line" > "$out""#;
 
-fn command(fx: &Fixture, attr: &str) -> Command {
+pub(crate) fn command(fx: &Fixture, attr: &str) -> Command {
     let mut command = fx.shim();
     command
         .args(["build", "-v", "--no-link", "--print-out-paths"])
@@ -71,49 +71,49 @@ fn command(fx: &Fixture, attr: &str) -> Command {
     command
 }
 
-fn build(fx: &Fixture) -> Output {
+pub(crate) fn build(fx: &Fixture) -> Output {
     command(fx, "local").output().unwrap()
 }
 
 /// The text of a finished build.
-fn text(out: &Output) -> String {
+pub(crate) fn text(out: &Output) -> String {
     assert_success(out);
     fs::read_to_string(stdout(out).trim()).unwrap()
 }
 
-fn edit(fx: &Fixture, secret: &str) {
+pub(crate) fn edit(fx: &Fixture, secret: &str) {
     fs::write(fx.flake.join("secret"), format!("{secret}\n")).unwrap();
 }
 
-fn shared(fx: &Fixture) -> PathBuf {
+pub(crate) fn shared(fx: &Fixture) -> PathBuf {
     fx.root.join("runtime/store")
 }
 
-fn names(store: &Path) -> BTreeSet<String> {
+pub(crate) fn names(store: &Path) -> BTreeSet<String> {
     let entries = fs::read_dir(store).unwrap();
     entries
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect()
 }
 
-fn name_of(fx: &Fixture, attr: &str) -> String {
+pub(crate) fn name_of(fx: &Fixture, attr: &str) -> String {
     fx.out_path(attr)["/nix/store/".len()..].to_owned()
 }
 
 /// A file of the shell's package in the shared store.
-fn data(fx: &Fixture) -> PathBuf {
+pub(crate) fn data(fx: &Fixture) -> PathBuf {
     shared(fx).join(name_of(fx, "sh")).join("data")
 }
 
 /// Take the archives out of the cache, or put them back.
-fn archives(fx: &Fixture, there: bool) {
+pub(crate) fn archives(fx: &Fixture, there: bool) {
     let (nar, away) = (fx.cache.join("nar"), fx.cache.join("away"));
     let (from, to) = if there { (away, nar) } else { (nar, away) };
     fs::rename(from, to).unwrap();
 }
 
 /// Change one byte of [data], and nothing else that shows.
-fn damage(fx: &Fixture) {
+pub(crate) fn damage(fx: &Fixture) {
     let path = data(fx);
     let mode = fs::metadata(&path).unwrap().permissions();
     let time = fs::metadata(&path).unwrap().modified().unwrap();
@@ -299,7 +299,7 @@ fn damage_is_named_offline() {
 }
 
 /// Let the automatic collection run after every command.
-fn collecting(command: &mut Command) -> &mut Command {
+pub(crate) fn collecting(command: &mut Command) -> &mut Command {
     command
         .env("JDIX_AUTO_GC", "true")
         .env("JDIX_GC_INTERVAL_HOURS", "0")
@@ -331,7 +331,7 @@ fn collection_keeps_what_a_build_uses() {
     assert_eq!(text(&build(&fx)), "second\n");
 }
 
-fn remove(path: &Path) {
+pub(crate) fn remove(path: &Path) {
     if path.symlink_metadata().unwrap().is_dir() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         for entry in fs::read_dir(path).unwrap() {

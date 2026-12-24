@@ -982,6 +982,9 @@ pub fn auto_gc_store(
     let report = jdix_store::gc::auto_collect_garbage(&runtime_store, &store_policy, || {
         live_runtime_store_roots(root, &runtime_dir)
     })?;
+    if !report.skipped_throttled && !report.skipped_busy {
+        crate::narinfos::Narinfos::new(root).prune()?;
+    }
     Ok(report)
 }
 
