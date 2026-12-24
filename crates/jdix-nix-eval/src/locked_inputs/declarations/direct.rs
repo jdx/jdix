@@ -18,11 +18,7 @@ pub(super) fn direct_matches(
     // Nix keeps a node locked under the other flag, and the lock's flag then
     // decides how the input is evaluated. The declared flag only matters
     // where it selects the source type of a plain URL, below.
-    let declared_flake = match declaration.get("flake").map(value).transpose()? {
-        None => true,
-        Some(Expr::Var(v, _)) if v == "true" || v == "false" => v == "true",
-        _ => return Err(unsupported("non-boolean input flake flag")),
-    };
+    let declared_flake = flake_flag(declaration)?;
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     if let Some(parent) = &node.parent {
         let declared_here = parent.iter().map(String::as_str).eq(prefix.iter().copied());
@@ -62,6 +58,22 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(declared, url));
     }
     fields_match(declaration, original)
+}
+
+fn flake_flag(declaration: &Fields) -> Result<bool, Error> {
+    match declaration.get("flake").map(value).transpose()? {
+        None => Ok(true),
+        Some(Expr::Var(v, _)) if v == "true" || v == "false" => Ok(v == "true"),
+        _ => Err(unsupported("non-boolean input flake flag")),
+    }
+}
+
+// Whether a declaration only sets the flag or overrides the input's own inputs.
+pub(super) fn names_no_source(declaration: &Fields) -> Result<bool, Error> {
+    flake_flag(declaration)?;
+    Ok(declaration
+        .keys()
+        .all(|key| matches!(key.as_str(), "flake" | "inputs")))
 }
 
 // Compare a plain URL of a tarball or a file with the lock. Nix records it

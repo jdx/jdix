@@ -840,26 +840,36 @@ impl StorePlan {
 
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn write_etc(etc: &Path) -> io::Result<()> {
-        fs::write(
-            etc.join("passwd"),
-            "root:x:0:0:Nix build user:/build:/noshell\n\
-             nixbld:x:1000:100:Nix build user:/build:/noshell\n\
-             nobody:x:65534:65534:Nobody:/:/noshell\n",
-        )?;
-        fs::write(
-            etc.join("group"),
-            "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n",
-        )?;
-        fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")
+        for (name, text) in [
+            (
+                "passwd",
+                "root:x:0:0:Nix build user:/build:/noshell\n\
+                 nixbld:x:1000:100:Nix build user:/build:/noshell\n\
+                 nobody:x:65534:65534:Nobody:/:/noshell\n",
+            ),
+            ("group", "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n"),
+            ("hosts", "127.0.0.1 localhost\n::1 localhost\n"),
+        ] {
+            let path = etc.join(name);
+            fs::write(&path, text)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
     fn run(&self) -> Result<Built, BuildError> {
-        let store = self.directory.join("store");
-        let build = self.directory.join("build");
-        let etc = self.directory.join("etc");
-        for dir in [&store, &build, &etc] {
-            fs::create_dir(dir)?;
+        // The modes of Nix's sandbox. The group may write to the store, so
+        // only this user can reach it.
+        let private = self.directory.join("sandbox");
+        create_dir(&private, 0o700)?;
+        let [store, build, etc] = ["store", "build", "etc"].map(|name| private.join(name));
+        for (dir, mode) in [(&store, 0o1775), (&build, 0o700), (&etc, 0o700)] {
+            create_dir(dir, mode)?;
         }
         Self::write_etc(&etc)?;
         for (file, text) in &self.build_files {
@@ -884,13 +894,15 @@ impl StorePlan {
         // Outputs share no files with them: they were separate mounts, which
         // hard links can't cross. Unpacked sources can take as long to delete
         // as the outputs take to check.
-        clean_beside(
+        let built = clean_beside(
             || {
                 remove_tree(&build)?;
                 remove_tree(&etc)
             },
             || self.collect(&store),
-        )
+        )?;
+        fs::remove_dir(private)?;
+        Ok(built)
     }
 
     /// Move the outputs out of the private `store`, normalize and audit them.
@@ -948,6 +960,22 @@ impl StorePlan {
         }
         fs::remove_dir(store)?;
         self.audit()
+    }
+}
+
+/// Create a directory with exactly `mode`, whatever the umask is.
+#[cfg(not(target_os = "macos"))]
+fn create_dir(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::create_dir(path)
     }
 }
 

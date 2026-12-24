@@ -36,6 +36,98 @@ fn required_indirect_input_matches_offline_nix_2_36_without_registries() {
     );
 }
 
+// Nix 2.36.0 does not compare the inputs of an input with that input's own flake.nix.
+// jdix does, but must know every way to declare the same input.
+#[test]
+fn inputs_of_an_input_must_match_its_own_declarations() {
+    let run = |inputs: &str, change: &dyn Fn(&mut super::Value)| {
+        let mid = archive(&[(
+            "flake.nix",
+            &format!("{{ {inputs} outputs = inputs: {{ inherit (inputs.flake-parts) label; }}; }}"),
+        )]);
+        let parts = archive(&[(
+            "flake.nix",
+            r#"{ inputs.lib.url = "github:example/other"; outputs = { self, lib }: { inherit (lib) label; }; }"#,
+        )]);
+        let lib = archive(&[(
+            "flake.nix",
+            r#"{ outputs = { self }: { label = "child"; }; }"#,
+        )]);
+        let mut nodes = json!({
+            "mid": super::github("mid", &mid.hash),
+            "lib": super::github("lib", &lib.hash),
+            "parts": {
+                "inputs": {"lib": ["mid", "lib"]},
+                "original": {"type":"indirect","id":"flake-parts"},
+                "locked": {"type":"github","owner":"hercules-ci","repo":"flake-parts",
+                           "rev":super::REV,"narHash":parts.hash,"lastModified":1700000000}
+            }
+        });
+        nodes["mid"]["inputs"] = json!({"lib":"lib","flake-parts":"parts"});
+        change(&mut nodes);
+        let root = r#"{
+          inputs.mid.url = "github:example/mid";
+          outputs = { self, mid }: {
+            packages.x86_64-linux.default = derivation {
+              name = mid.label;
+              system = "x86_64-linux";
+              builder = "/never";
+            };
+          };
+        }"#;
+        let mut sources = vec![("mid", &mid), ("lib", &lib), ("parts", &parts)];
+        if nodes.get("other").is_some() {
+            sources.push(("other", &lib));
+        }
+        closure(
+            root,
+            &lock(nodes, json!({"mid":"mid"})),
+            &sources,
+            "default",
+        )
+        .map(|closure| closure.drv_path)
+        .map_err(|error| error.to_string())
+    };
+    let inputs =
+        r#"inputs.lib.url = "github:example/lib"; inputs.flake-parts.inputs.lib.follows = "lib";"#;
+    assert_eq!(
+        run(inputs, &|_| {}).unwrap(),
+        "/nix/store/al23hhx6mszz2ggm03k4z74c8ia90kxj-child.drv"
+    );
+    let refused = |input: &str, says: &str| {
+        Err(format!(
+            "checking flake inputs: flake node \"mid\": input \"mid/{input}\" does not match its lock declaration: the flake.nix of \"mid\" has {says}"
+        ))
+    };
+    // A branch in flake.nix, but a commit in the lock, as after a removed override.
+    let branch = inputs.replace("example/lib", "example/lib/main");
+    let pinned = |nodes: &mut super::Value| {
+        nodes["lib"]["original"]["rev"] = json!(super::REV);
+    };
+    assert_eq!(
+        run(&branch, &pinned),
+        refused(
+            "lib",
+            &format!(
+                r#""github:example/lib/main", but flake.lock has "github:example/lib/{}""#,
+                super::REV
+            )
+        )
+    );
+    // The lock gives the input another dependency than flake.nix does.
+    let lost = |nodes: &mut super::Value| {
+        nodes["other"] = nodes["lib"].clone();
+        nodes["parts"]["inputs"]["lib"] = json!("other");
+    };
+    assert_eq!(
+        run(inputs, &lost),
+        refused(
+            "flake-parts/lib",
+            r#"follows "mid/lib", but flake.lock has "github:example/lib""#
+        )
+    );
+}
+
 #[test]
 fn darwin_sandbox_metadata_matches_nix_2_36() {
     let metadata = r#"

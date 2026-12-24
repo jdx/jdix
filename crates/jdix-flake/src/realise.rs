@@ -498,7 +498,8 @@ impl Session {
         }
     }
 
-    /// Say a missing attribute as upstream does, naming the flake.
+    /// Say a missing attribute as upstream does, naming the flake, and for a
+    /// lock that disagrees with a flake.nix, how to lock the input again.
     pub fn flake_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
         match err {
             jdix_nix_build::BuildError::Eval(err) => {
@@ -507,12 +508,60 @@ impl Session {
                         "flake '{}' {err}",
                         jdix_core::redact::url(&flake.url())
                     ))
+                } else if let Some(command) = self.relock_command(flake, &err) {
+                    Error::msg(format!("{err}\n{command}"))
                 } else {
                     Error::msg(err.to_string())
                 }
             }
             other => other.into(),
         }
+    }
+
+    // Only for the lock file of a local flake, as it is there. An error inside
+    // of an expression is about the lock of another flake.
+    fn relock_command(&self, flake: &Flake, err: &jdix_nix_eval::Error) -> Option<String> {
+        use jdix_nix_eval::locked_inputs::{Error as InputsError, InputSource};
+        let jdix_nix_eval::Error::Inputs(err) = err else {
+            return None;
+        };
+        let InputsError::AtNode { error, .. } = &**err else {
+            return None;
+        };
+        let InputsError::InputMismatch(mismatch) = &**error else {
+            return None;
+        };
+        if !mismatch.relock || flake.is_remote() || !self.overrides.is_empty() {
+            return None;
+        }
+        let dir = flake.root.join(&flake.flake_dir);
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let here = source::find_flake_dir(Path::new("."))
+            .is_ok_and(|here| here.canonicalize().is_ok_and(|here| here == dir));
+        // Any other character could be part of the syntax of a reference.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+        let place = dir.to_str().filter(|dir| dir.chars().all(plain));
+        // The locker sees that the root no longer overrides such an input, and
+        // keeps the revision of the flake above it.
+        let released = mismatch.flake.len() == 1
+            && matches!(&mismatch.locked, Some(InputSource::Follows(path))
+                if !path.starts_with(&mismatch.flake));
+        let (what, command, option) = if mismatch.flake.is_empty() || released {
+            ("To lock it as declared".to_owned(), "lock".to_owned(), "")
+        } else {
+            let input = mismatch.flake.join("/");
+            (
+                format!("To update '{input}' and lock its inputs as declared"),
+                format!("update {input}"),
+                "--flake ",
+            )
+        };
+        let place = match (here, place) {
+            (true, _) => String::new(),
+            (false, Some(place)) => format!(" {option}{place}"),
+            (false, None) => return None,
+        };
+        Some(format!("{what}, run: jdix {command}{place}"))
     }
 
     pub fn resolve(
