@@ -1524,6 +1524,7 @@ impl Session {
             // Restoring sends nothing, so it needs no decision about Go modules.
             let mut options = jdix_nix_build::PlanOptions::new()
                 .with_public_go_proxy(&go_proxy)
+                .with_fixed_builders()
                 .with_inputs(inputs)
                 .with_fetches(fetches);
             if let Some(cores) = self.settings.cores {
@@ -1562,6 +1563,7 @@ impl Session {
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let mut options = jdix_nix_build::PlanOptions::new()
             .with_public_go_proxy(&go_proxy)
+            .with_fixed_builders()
             .with_inputs(inputs)
             .with_fetches(fetches);
         if let Some(cores) = self.settings.cores {
@@ -1589,6 +1591,7 @@ impl Session {
         self.warn_skipped(flake, inputs);
         task.finish();
         check_no_build_for_plan(self.no_build, recorded.plan().builds())?;
+        check_offline_for_plan(self.settings.offline, recorded.plan())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
@@ -1629,6 +1632,20 @@ fn check_no_build_for_plan(no_build: bool, builds: &[String]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// jdix's own requests fail offline, but a builder makes its own.
+pub(crate) fn check_offline_for_plan(offline: bool, plan: &ClosurePlan) -> Result<()> {
+    check_network_builds(offline, plan.network_builds())
+}
+
+fn check_network_builds(offline: bool, builds: &[String]) -> Result<()> {
+    match builds.first() {
+        Some(drv) if offline => Err(Error::msg(format!(
+            "cannot build '{drv}' offline: it is a fixed output whose builder needs the network"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn check_sandbox_for_plan(builds: &[String], probe: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -1751,7 +1768,12 @@ pub fn announce(report: &dyn Reporter, plan: &ClosurePlan) {
             ));
         }
         for drv in builds {
-            report.progress(&format!("  {drv}"));
+            // As in Nix, a fixed output's builder downloads it.
+            let network = match plan.network_builds().contains(drv) {
+                true => " (with network access)",
+                false => "",
+            };
+            report.progress(&format!("  {drv}{network}"));
         }
     }
     if !fetches.is_empty() {
@@ -2593,6 +2615,10 @@ mod tests {
         let builds = vec!["/nix/store/00000000000000000000000000000000-dep.drv".to_owned()];
         assert!(check_no_build_for_plan(true, &[]).is_ok());
         assert!(check_no_build_for_plan(false, &builds).is_ok());
+        assert!(check_network_builds(false, &builds).is_ok());
+        assert!(check_network_builds(true, &[]).is_ok());
+        let err = check_network_builds(true, &builds).unwrap_err();
+        assert!(err.to_string().contains("offline"), "{err}");
         let err = check_no_build_for_plan(true, &builds).unwrap_err();
         assert!(err.to_string().contains("--no-build"), "{err}");
         assert!(err.to_string().contains("dep.drv"), "{err}");

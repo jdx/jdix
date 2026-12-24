@@ -1,4 +1,5 @@
-use super::super::tests::{FORCED as VIEW, bubblewrap_arguments, store_plan};
+use super::super::network::{NetworkHelper, ip};
+use super::super::tests::{FORCED as VIEW, FORCED_SHELL, bubblewrap_arguments, store_plan};
 use super::super::{LAUNCHER, MAX_ARGUMENTS, probe_by, run_probe, sandbox_command};
 use super::*;
 use crate::{LocalObject, SandboxCheck, SandboxError, StorePlan};
@@ -123,6 +124,54 @@ fn builders_get_the_answers_that_nix_gives() {
         }
         assert!(seen > 50, "{seen}");
     }
+}
+
+/// Nix filters the calls of fixed-output builders too.
+#[test]
+fn builders_with_a_network_get_the_same_answers() {
+    let host = tempfile::tempdir().unwrap();
+    let root = host.path();
+    let Some(plan) = build(root) else { return };
+    if !chosen() || ip().is_none() {
+        return;
+    }
+    for file in ["resolv.conf", "nsswitch.conf", "services"] {
+        fs::write(root.join("etc").join(file), "").unwrap();
+    }
+    // A pasta that connects nothing: its dynamic loader ignores it.
+    for dir in ["passt/bin", "libc/lib"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("passt/bin/pasta"), "").unwrap();
+    for loader in ["ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1"] {
+        std::os::unix::fs::symlink("/usr/bin/true", root.join("libc/lib").join(loader)).unwrap();
+    }
+    let helper = NetworkHelper::from_store(&root.join("passt"), &root.join("libc")).unwrap();
+    for (filter, answer) in [(true, "EPERM, 644"), (false, "ok, 4755")] {
+        FORCED.set(Some(filter));
+        // Each view needs an empty one.
+        let store = root.join(format!("store-{filter}"));
+        fs::create_dir(&store).unwrap();
+        let (mut command, _network) = plan
+            .isolate_networked(&store, &root.join("build"), &root.join("etc"), &helper, &[])
+            .unwrap();
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains(&format!("\nfchmodat 4755: {answer}\n")),
+            "{text}"
+        );
+        let files = text.lines().filter(|line| line.starts_with("fd "));
+        assert!(files.eq(["fd 0", "fd 1", "fd 2"]), "{text}");
+    }
+    // Its namespaces need a shell of the host.
+    FORCED_SHELL.set(Some(None));
+    let store = root.join("store");
+    let (build, etc) = (root.join("build"), root.join("etc"));
+    let refused = plan.isolate_networked(&store, &build, &etc, &helper, &[]);
+    let error = refused.err().unwrap().to_string();
+    assert!(error.contains("no shell"), "{error}");
 }
 
 #[test]

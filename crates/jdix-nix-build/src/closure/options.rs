@@ -41,6 +41,7 @@ pub struct ClosureOptions<'a> {
     pub(crate) without_sandbox: bool,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
+    pub(crate) fixed_builders: FixedBuilders,
 }
 
 impl<'a> ClosureOptions<'a> {
@@ -53,6 +54,7 @@ impl<'a> ClosureOptions<'a> {
             without_sandbox: false,
             cores: None,
             max_jobs: None,
+            fixed_builders: FixedBuilders::Refuse,
         }
     }
 
@@ -74,6 +76,16 @@ impl<'a> ClosureOptions<'a> {
         self
     }
 
+    /// [Self::with_fixed_builders], but run a stand-in for `pasta` from the
+    /// cache without a check of its contents.
+    #[cfg(feature = "_test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_unpinned_network_helper(mut self) -> Self {
+        self.fixed_builders = FixedBuilders::RunUnpinned;
+        self
+    }
+
     /// Plan builds to run on the host without a sandbox, skipping sandbox
     /// `/bin/sh` resolution during planning.
     ///
@@ -82,6 +94,26 @@ impl<'a> ClosureOptions<'a> {
     #[must_use]
     pub const fn without_sandbox(mut self) -> Self {
         self.without_sandbox = true;
+        self
+    }
+
+    /// Run the builder of an uncached fixed output that no native fetcher
+    /// supports, instead of refusing the plan. Such a builder is sandboxed like
+    /// any other, but has network access, as in Nix. Its output must match the
+    /// pinned hash and refer to no store path. Only derivations that
+    /// [super::ClosurePlan::network_builds] lists do this.
+    ///
+    /// On Linux the builder gets a network of its own, which reaches neither
+    /// the host's addresses nor its abstract sockets. That needs `pasta`, from
+    /// the binary cache or else at `/usr/bin/pasta`, and `ip` from iproute2 if
+    /// the host has more addresses than those of its main interface. A plan
+    /// [super::ClosurePlan::without_sandbox] refuses such builders.
+    ///
+    /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
+    /// builder.
+    #[must_use]
+    pub const fn with_fixed_builders(mut self) -> Self {
+        self.fixed_builders = FixedBuilders::Run;
         self
     }
 
@@ -111,6 +143,32 @@ impl<'a> ClosureOptions<'a> {
     pub const fn with_public_go_proxy(mut self, proxy: &'a PublicGoProxy) -> Self {
         self.public_go_proxy = Some(proxy);
         self
+    }
+}
+
+/// What to do with a fixed output that no native fetcher supports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FixedBuilders {
+    #[default]
+    Refuse,
+    /// Run its builder.
+    Run,
+    /// Run its builder, with whatever the cache has at the path of `pasta`.
+    #[cfg(feature = "_test-support")]
+    RunUnpinned,
+    /// Plan as for [Self::Run], for outputs that a receipt has already. Nothing
+    /// runs, so the host may lack what a builder needs.
+    Replay,
+}
+
+#[cfg(target_os = "linux")]
+impl FixedBuilders {
+    /// Whether tests stand in for `pasta`.
+    pub(crate) fn any_helper(self) -> bool {
+        #[cfg(feature = "_test-support")]
+        return self == Self::RunUnpinned;
+        #[cfg(not(feature = "_test-support"))]
+        false
     }
 }
 
@@ -146,6 +204,7 @@ pub struct PlanOptions<'a> {
     pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
+    pub(crate) fixed_builders: FixedBuilders,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -161,6 +220,7 @@ impl<'a> PlanOptions<'a> {
             shallow_git: None,
             cores: None,
             max_jobs: None,
+            fixed_builders: FixedBuilders::Refuse,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -181,6 +241,26 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
         self.max_jobs = Some(max_jobs);
+        self
+    }
+
+    /// Run the builder of an uncached fixed output that no native fetcher
+    /// supports, instead of refusing the plan. Such a builder is sandboxed like
+    /// any other, but has network access, as in Nix. Its output must match the
+    /// pinned hash and refer to no store path. Only derivations that
+    /// [super::ClosurePlan::network_builds] lists do this.
+    ///
+    /// On Linux the builder gets a network of its own, which reaches neither
+    /// the host's addresses nor its abstract sockets. That needs `pasta`, from
+    /// the binary cache or else at `/usr/bin/pasta`, and `ip` from iproute2 if
+    /// the host has more addresses than those of its main interface. A plan
+    /// [super::ClosurePlan::without_sandbox] refuses such builders.
+    ///
+    /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
+    /// builder.
+    #[must_use]
+    pub const fn with_fixed_builders(mut self) -> Self {
+        self.fixed_builders = FixedBuilders::Run;
         self
     }
 

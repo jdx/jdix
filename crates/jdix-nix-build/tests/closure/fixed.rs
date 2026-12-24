@@ -1456,3 +1456,239 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
         SRC_TEXT
     );
 }
+
+/// nixpkgs' passt, which gives a fixed-output builder its network on Linux.
+const PASST: &str = if cfg!(target_arch = "aarch64") {
+    "/nix/store/xqm14smmw7l0xnqqvz0rdnqxq2c2nyvq-passt-2026_07_16.090d739"
+} else {
+    "/nix/store/k6swk5h15hxr6jnz0n514dlbwgwvggw1-passt-2026_07_16.090d739"
+};
+const GLIBC: &str = if cfg!(target_arch = "aarch64") {
+    "/nix/store/amkplj84nzrafnrxdczmffbk89pw8h8r-glibc-2.44-79"
+} else {
+    "/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79"
+};
+
+/// A passt that connects nothing: its dynamic loader is a script.
+fn add_passt(cache: &mut FakeCache) {
+    let loader = if cfg!(target_arch = "aarch64") {
+        "ld-linux-aarch64.so.1"
+    } else {
+        "ld-linux-x86-64.so.2"
+    };
+    let file = |text: &str| Node::File(text.into(), true);
+    let lib = Node::Dir(vec![(loader, file("#!/bin/sh\nexit 0\n"))]);
+    cache.add(GLIBC, Node::Dir(vec![("lib", lib)]), &[]);
+    let bin = Node::Dir(vec![("pasta", file(""))]);
+    cache.add(PASST, Node::Dir(vec![("bin", bin)]), &[GLIBC]);
+}
+
+/// The source, from a fetcher that jdix does not know: `script`.
+fn with_custom_fetcher(script: &str) -> FlakeClosure {
+    with_source(|drv| {
+        drv.as_object_mut().unwrap().remove("structuredAttrs");
+        drv["args"] = json!(["-c", script]);
+        drv["env"]["outputHashMode"] = json!("flat");
+        drv["env"]["ftp_proxy"] = json!("kept");
+        drv["env"]["impureEnvVars"] = json!("ftp_proxy MISE_PKG_TEST_STATIC_SH");
+    })
+}
+
+fn plan_with_builders(
+    dirs: &Dirs,
+    closure: &FlakeClosure,
+    cache: &FakeCache,
+) -> Result<ClosurePlan, BuildError> {
+    ClosurePlan::new(
+        closure,
+        Some("out"),
+        &cache.client(),
+        dirs.build_dirs(),
+        ClosureOptions::new().with_unpinned_network_helper(),
+        |key| cache.fetch(key),
+    )
+}
+
+#[test]
+fn unknown_fetchers_run_their_builder_only_if_the_host_allows_it() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    let closure = with_custom_fetcher("exit 1");
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(SRC_DRV)),
+        "{error}"
+    );
+    assert!(!cache.requested(PASST));
+
+    let plan = plan_with_builders(&Dirs::new(), &closure, &cache).unwrap();
+    assert!(plan.fetches().is_empty());
+    assert_eq!(plan.builds(), [SRC_DRV, ROOT_DRV]);
+    assert_eq!(plan.network_builds(), [SRC_DRV]);
+    assert_eq!(cache.requested(PASST), cfg!(target_os = "linux"));
+
+    // jdix's own fetchers come first, and need no such network.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let plan = plan_with_builders(&Dirs::new(), &super::closure(), &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(plan.network_builds().is_empty());
+    assert!(!cache.requested(PASST));
+}
+
+/// `pasta` runs on the host, so a trusted key for packages is not enough.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cache_cannot_replace_the_network_helper() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::new(
+        &with_custom_fetcher("exit 1"),
+        Some("out"),
+        &cache.client(),
+        dirs.build_dirs(),
+        ClosureOptions::new().with_fixed_builders(),
+        |key| cache.fetch(key),
+    );
+    assert!(cache.requested(PASST));
+    // The host's own is the only other one.
+    if std::path::Path::new("/usr/bin/pasta").exists() {
+        assert!(plan.is_ok());
+    } else {
+        let error = plan.err().unwrap();
+        assert!(error.to_string().contains("needs pasta"), "{error}");
+    }
+}
+
+#[test]
+fn a_native_sibling_is_fetched_rather_than_built() {
+    let mut closure = with_second_source();
+    let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+    first.as_object_mut().unwrap().remove("structuredAttrs");
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let plan = plan_with_builders(&Dirs::new(), &closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    assert!(plan.network_builds().is_empty());
+}
+
+/// The package does not need the second one, so it is no choice.
+#[test]
+fn a_sibling_that_the_package_does_not_need_is_left_out() {
+    let mut closure = with_second_source();
+    let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+    first.as_object_mut().unwrap().remove("structuredAttrs");
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    let inputs = root["inputs"]["drvs"].as_object_mut().unwrap();
+    inputs.remove(base(SRC2_DRV));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    let plan = plan_with_builders(&Dirs::new(), &closure, &cache).unwrap();
+    assert_eq!(plan.network_builds(), [SRC_DRV]);
+    assert!(plan.fetches().is_empty());
+}
+
+/// The fetcher of the source copies its own input, which has the same name and
+/// hash and so the same path.
+#[test]
+fn a_builder_that_copies_the_same_output_gives_way_to_its_input() {
+    for native in [true, false] {
+        let mut closure = with_second_source();
+        let outer = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+        outer.as_object_mut().unwrap().remove("structuredAttrs");
+        outer["args"] = json!(["-c", "cp $src $out"]);
+        outer["inputs"]["drvs"][base(SRC2_DRV)] = json!({"outputs": ["out"], "dynamicOutputs": {}});
+        // Only the fetcher needs it.
+        let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+        root["inputs"]["drvs"]
+            .as_object_mut()
+            .unwrap()
+            .remove(base(SRC2_DRV));
+        if !native {
+            let inner = &mut closure.derivations.get_mut(SRC2_DRV).unwrap().json;
+            inner.as_object_mut().unwrap().remove("structuredAttrs");
+        }
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        add_passt(&mut cache);
+        let plan = plan_with_builders(&Dirs::new(), &closure, &cache).unwrap();
+        let expected: &[&str] = &[SRC2_DRV];
+        let (chosen, other) = match native {
+            true => (plan.fetches(), plan.network_builds()),
+            false => (plan.network_builds(), plan.fetches()),
+        };
+        assert_eq!(chosen, expected);
+        assert!(other.is_empty());
+    }
+}
+
+#[test]
+fn a_builder_never_runs_for_a_weak_hash() {
+    let mut closure = with_custom_fetcher("exit 1");
+    let hash = FixedHash::FlatSha1([0; 20]);
+    let path = FixedOutput::from_hash("src.txt", hash).unwrap().path;
+    let source = closure.derivations.get_mut(SRC_DRV).unwrap();
+    source.json["outputs"]["out"] = json!({"hash": hash.sri(), "method": hash.method()});
+    source.json["env"]["out"] = json!(path);
+    source.outputs.insert("out".into(), path);
+    closure.drv_path = SRC_DRV.into();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX]);
+    let error = plan_with_builders(&Dirs::new(), &closure, &cache)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("legacy output hash")),
+        "{error}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_fixed_output_builder_is_held_to_its_hash() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    // It has a name server, but no variable that jdix does not pass on.
+    // One of the host replaces the derivation's.
+    let proxy = std::env::var("ftp_proxy").unwrap_or("kept".into());
+    // No builder gets a password.
+    if proxy.contains('@') {
+        return;
+    }
+    let proxy = proxy.replace('\'', r"'\''");
+    let script = |text: &str| {
+        format!(
+            "test -z \"${{MISE_PKG_TEST_STATIC_SH+x}}\" || exit 3\n\
+             test \"$ftp_proxy\" = '{proxy}' || exit 5\n\
+             read -r key _ < /etc/resolv.conf\ntest \"$key\" = nameserver || exit 4\n\
+             echo '{text}' > $out\n"
+        )
+    };
+    let run = |closure: &FlakeClosure| {
+        let dirs = Dirs::new();
+        plan_with_builders(&dirs, closure, &cache)
+            .unwrap()
+            .execute_trusted(
+                &mut BuildCache::default(),
+                no_upstream,
+                &dirs.prefix,
+                &dirs.prefix,
+            )
+            .map(|package| package.built.len())
+    };
+    let good = with_custom_fetcher(&script("fetched source"));
+    assert_eq!(run(&good).unwrap(), 2);
+    let error = run(&with_custom_fetcher(&script("tampered"))).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { drv, reason } if drv == base(SRC_DRV)
+            && reason.contains("hash mismatch") && reason.contains("but the builder produced")),
+        "{error}"
+    );
+}

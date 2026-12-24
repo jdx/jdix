@@ -440,6 +440,7 @@ impl StorePlan {
         let grants = sandbox::StoreGrants {
             host_shell,
             configd: self.configd,
+            network: self.pin.is_some(),
         };
         let mut sandboxed =
             sandbox::isolate_store_command(&read, &write, store, build, grants, &command)?;

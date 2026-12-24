@@ -50,6 +50,7 @@ impl LocalFlake {
                 sandboxed: true,
                 cores: options.cores,
                 max_jobs: options.max_jobs,
+                fixed_builders: options.fixed_builders,
             },
             fetch,
         )

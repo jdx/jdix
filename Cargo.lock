@@ -2146,6 +2146,7 @@ dependencies = [
  "gix",
  "hex",
  "jdix-core",
+ "jdix-nix-build",
  "jdix-nix-eval",
  "jdix-nix-runtime",
  "jdix-relocate",

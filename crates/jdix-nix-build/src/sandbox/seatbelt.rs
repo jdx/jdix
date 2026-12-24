@@ -21,8 +21,10 @@ use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure}
 use crate::{BuildError, BuildPlan};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::{fs, io};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
 pub(super) const NAME: &str = "sandbox-exec";
@@ -142,6 +144,65 @@ const HOST_SHELL: &str = r#"(allow process-exec file-read*
 const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))
 "#;
 
+/// Connections to other hosts, for the builder of a fixed output. The later
+/// rule wins, and `localhost` stands for every address of this host, so its
+/// services stay out of reach. The same rules with `ip` in place of `tcp` and
+/// `udp` do not deny anything. The socket is the system's resolver.
+///
+/// `trustd.agent` checks certificates for programs that use the system's
+/// verifier, as nixpkgs' Yarn Berry fetcher does.
+const NETWORK: &str = r#"(allow system-socket)
+(allow network-outbound (remote tcp "*:*") (remote udp "*:*"))
+(deny network-outbound (remote tcp "localhost:*") (remote udp "localhost:*"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow mach-lookup (global-name "com.apple.trustd.agent"))
+(allow file-read-metadata (literal "/private/tmp") (literal "/tmp"))
+(allow file-read*
+  (literal "/private/etc/hosts")
+  (literal "/private/etc/resolv.conf")
+  (literal "/private/etc/services")
+  (literal "/private/var/run/resolv.conf"))
+(allow file-read-metadata
+  (literal "/etc")
+  (literal "/private/etc")
+  (literal "/private/var")
+  (literal "/private/var/run")
+  (literal "/var"))
+"#;
+
+/// pnpm 12 keeps locks in a directory of `/tmp` that is named after the user,
+/// whatever `TMPDIR` says. The user's own pnpm shares it, so a builder may only
+/// have plain files there: no links, and no directory, which could be moved
+/// there with links in it. Neither may it make the directory itself, for the
+/// same reason, so this does. It may take a lock that is there, as pnpm must,
+/// but not remove or replace it, since two could then hold the same one. pnpm sets its mode each time. Nothing if it is
+/// not a directory of the user.
+fn pnpm_locks(uid: u32) -> io::Result<Option<String>> {
+    let locks = format!("/private/tmp/pnpm-store-operation-locks-{uid}");
+    match fs::DirBuilder::new().mode(0o700).create(&locks) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(&locks)?;
+    if !meta.is_dir() || meta.uid() != rustix::process::getuid().as_raw() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "(allow file-read* file-write-mode (literal \"{locks}\"))
+(allow file-read* file-write-create file-write-data file-write-mode
+  (require-all (regex #\"^{locks}/[^/]+$\") (vnode-type REGULAR-FILE)))
+(deny file-link file-write-unlink (subpath \"{locks}\"))
+"
+    )))
+}
+
+/// Whether one of the store paths `read` is pnpm.
+fn has_pnpm(read: &[PathBuf]) -> bool {
+    read.iter()
+        .filter_map(|path| path.file_name()?.to_str()?.split_once('-'))
+        .any(|(_, name)| name.starts_with("pnpm-"))
+}
+
 fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
@@ -175,6 +236,8 @@ pub(crate) struct StoreGrants {
     pub host_shell: bool,
     /// See [CONFIGD].
     pub configd: bool,
+    /// See [NETWORK].
+    pub network: bool,
 }
 
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
@@ -213,6 +276,14 @@ pub(crate) fn isolate_store_command(
     if grants.configd {
         profile.text.push_str(CONFIGD);
     }
+    if grants.network {
+        profile.text.push_str(NETWORK);
+        if has_pnpm(read)
+            && let Some(rules) = pnpm_locks(rustix::process::getuid().as_raw())?
+        {
+            profile.text.push_str(&rules);
+        }
+    }
     launch(profile, cwd, builder)
 }
 
@@ -249,7 +320,6 @@ fn launch(profile: Profile, cwd: &Path, builder: &Command) -> Result<Command, Bu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
 
@@ -312,6 +382,80 @@ pub(crate) mod tests {
         // A staged root may itself be a link into another staged root.
         std::os::unix::fs::symlink("tool", store.join("alias")).unwrap();
         plan(store, script)
+    }
+
+    /// A link there could lead the user's own pnpm to another file.
+    #[test]
+    fn network_builds_leave_no_links_in_the_locks_of_pnpm() {
+        // Not the directory of a real user.
+        const NOBODY: u32 = u32::MAX - 1;
+        let name = |uid: u32| format!("/private/tmp/pnpm-store-operation-locks-{uid}");
+        let locks = PathBuf::from(name(NOBODY));
+        let _ = fs::remove_dir_all(&locks);
+        let build = tempfile::tempdir().unwrap();
+        let build = build.path().canonicalize().unwrap();
+        let rules = pnpm_locks(NOBODY).unwrap().unwrap();
+        let run = |script: &str| {
+            Command::new(LAUNCHER)
+                .arg("-p")
+                .arg(format!(
+                    "(version 1)(allow default)(deny file-write*)\
+                     (allow file-write* (subpath \"{}\")){NETWORK}{rules}",
+                    build.display()
+                ))
+                .args(["/bin/sh", "-c", script])
+                .current_dir("/private/tmp")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let path = locks.display();
+        let written = run(&format!(
+            "mkdir -p {path} && chmod 700 {path} && echo x > {path}/lock"
+        ));
+        let symlink = run(&format!("ln -s /etc/hosts {path}/link"));
+        let hard_link = run(&format!("ln {path}/lock {path}/hard"));
+        let build = build.display();
+        let moved = run(&format!("echo x > {build}/a && ln {build}/a {path}/moved"));
+        let directory = run(&format!(
+            "mkdir {build}/d && ln -s /etc {build}/d/l && mv {build}/d {path}/d"
+        ));
+        let removed = run(&format!("rm {path}/lock"));
+        let replaced = run(&format!(
+            "echo x > {build}/n && mv -f {build}/n {path}/lock"
+        ));
+        let gone = run(&format!("rmdir {path}")) || !locks.join("lock").exists();
+        let within = run(&format!("ln {build}/a {build}/b"));
+        let other = run(&format!("mkdir {}", name(NOBODY - 1)));
+        fs::remove_dir_all(&locks).unwrap();
+        assert!(written);
+        assert!(!symlink && !hard_link && !moved && !other);
+        assert!(!directory && !removed && !replaced && !gone);
+        assert!(within, "a builder may link its own files");
+    }
+
+    /// The rule that keeps this host's services out of reach depends on how
+    /// Seatbelt matches addresses, so ask it.
+    #[test]
+    fn network_builds_cannot_reach_this_host() {
+        let listeners = ["127.0.0.1", "::1"]
+            .map(|address| (address, std::net::TcpListener::bind((address, 0)).unwrap()));
+        let connects = |rules: &str, address: &str, port: u16| {
+            Command::new(LAUNCHER)
+                .arg("-p")
+                .arg(format!("(version 1)(allow default)(deny network*){rules}"))
+                .args(["/usr/bin/nc", "-z", "-w", "5", address, &port.to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        for (address, listener) in &listeners {
+            let port = listener.local_addr().unwrap().port();
+            assert!(connects("(allow network-outbound)", address, port));
+            assert!(!connects(NETWORK, address, port), "{address}");
+        }
     }
 
     #[test]

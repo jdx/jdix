@@ -5,6 +5,8 @@ use super::Workspace;
 #[cfg(target_os = "linux")]
 mod filter;
 #[cfg(target_os = "linux")]
+pub(crate) mod network;
+#[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod umask;
@@ -607,6 +609,8 @@ enum Closure {
     Direct,
     /// The sandbox starts inside a [view::View].
     View,
+    /// The same, with the view's network.
+    Networked,
 }
 
 /// A complete command before its descriptors are attached.
@@ -672,6 +676,19 @@ fn launch(
     )?)
 }
 
+/// What `prepare` makes with the filter of system calls, or without it if the
+/// host has none. The filter's own arguments can also be too many for a closure
+/// that just fits. `prepare` may run twice, so it starts nothing.
+#[cfg(target_os = "linux")]
+fn with_filter_if_possible<T>(
+    prepare: impl Fn(bool) -> Result<T, BuildError>,
+) -> Result<T, BuildError> {
+    match filter::chosen().then(|| prepare(true)) {
+        Some(Ok(prepared)) => Ok(prepared),
+        _ => prepare(false),
+    }
+}
+
 /// Bubblewrap started through `program`, which ends with [LAUNCHER].
 #[cfg(target_os = "linux")]
 fn closure_sandbox(closure: Closure, program: &[&str]) -> Command {
@@ -681,9 +698,14 @@ fn closure_sandbox(closure: Closure, program: &[&str]) -> Command {
             command.args(&program[1..]);
             guarded_sandbox(command)
         }
-        Closure::View => {
-            let mut sandbox = guarded_sandbox(view::View::command(program));
+        Closure::View | Closure::Networked => {
+            let networked = closure == Closure::Networked;
+            let mut sandbox = guarded_sandbox(view::View::command(program, networked));
             sandbox.arg("--clearenv");
+            if networked {
+                // Takes back that part of --unshare-all.
+                sandbox.arg("--share-net");
+            }
             sandbox
         }
     }
@@ -830,7 +852,7 @@ pub(crate) fn program_command(
         ]);
         match closure {
             Closure::Direct => mount_verified_objects(&mut sandbox, objects)?,
-            Closure::View => {
+            Closure::View | Closure::Networked => {
                 bind_view(&mut sandbox);
                 sandbox.args(["--remount-ro", "/nix/store"]);
             }
@@ -1099,41 +1121,12 @@ impl StorePlan {
         #[cfg(target_os = "linux")]
         let prepare = |filter: bool| {
             launch(launcher, Some(store), &self.objects(), |closure| {
-                // The personality Nix gives this plan's builder. Bubblewrap and
-                // everything it starts inherit it.
-                let program: &[&str] = if self.linux32 {
-                    &[SETARCH, "i686", LAUNCHER]
-                } else {
-                    &[LAUNCHER]
-                };
-                let mut sandbox = closure_sandbox(closure, program);
-                let mut mappings = Vec::new();
-                if filter {
-                    sandbox.args(["--seccomp", &filter::FD.to_string()]);
-                    mappings.push(filter::mapping()?);
-                }
-                self.mount_build(
-                    launcher,
-                    &mut sandbox,
-                    store,
-                    build,
-                    closure == Closure::Direct,
-                )?;
-                Ok(Launch {
-                    command: self.command(launcher, sandbox, etc),
-                    mappings,
-                    more: 0,
-                    hidden: &[],
-                })
+                self.build_launch(launcher, store, build, etc, closure, filter)
             })
         };
-        // The filter's own arguments can be too many for a closure that just
-        // fits. No sandbox has started yet.
+        // No sandbox has started yet.
         #[cfg(target_os = "linux")]
-        return match filter::chosen().then(|| prepare(true)) {
-            Some(Ok(command)) => Ok(command),
-            _ => prepare(false),
-        };
+        return with_filter_if_possible(prepare);
         #[cfg(not(target_os = "linux"))]
         {
             let mut sandbox = sandbox_command();
@@ -1143,6 +1136,81 @@ impl StorePlan {
             require_options(launcher, &command, &[])?;
             Ok(command)
         }
+    }
+
+    /// Like [Self::isolate], in a network that `helper` connects for as long
+    /// as the caller keeps the [network::Network]. `servers` are its
+    /// [network::name_servers].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn isolate_networked(
+        &self,
+        store: &Path,
+        build: &Path,
+        etc: &Path,
+        helper: &network::NetworkHelper,
+        servers: &[String],
+    ) -> Result<(Command, network::Network), BuildError> {
+        let objects = self.objects();
+        let launcher = &Launcher::ask();
+        // The network only starts once this is settled.
+        let mut launch = with_filter_if_possible(|filter| {
+            let launch =
+                self.build_launch(launcher, store, build, etc, Closure::Networked, filter)?;
+            let count = count_arguments(&launch.command, launch.more);
+            check_arguments(count, objects.len())?;
+            require_options(launcher, &launch.command, launch.hidden)?;
+            Ok(launch)
+        })?;
+        let (view, network) = view::View::networked(store, &objects, helper, servers)?;
+        launch.mappings.extend(view.mappings());
+        let command = watch::watched(launcher, launch.command, launch.mappings, launch.more, true)?;
+        Ok((command, network))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_launch(
+        &self,
+        launcher: &Launcher,
+        store: &Path,
+        build: &Path,
+        etc: &Path,
+        closure: Closure,
+        filter: bool,
+    ) -> Result<Launch, BuildError> {
+        // The personality Nix gives this plan's builder. Bubblewrap and
+        // everything it starts inherit it.
+        let program: &[&str] = if self.linux32 {
+            &[SETARCH, "i686", LAUNCHER]
+        } else {
+            &[LAUNCHER]
+        };
+        let mut sandbox = closure_sandbox(closure, program);
+        let mut mappings = Vec::new();
+        if filter {
+            sandbox.args(["--seccomp", &filter::FD.to_string()]);
+            mappings.push(filter::mapping()?);
+        }
+        self.mount_build(
+            launcher,
+            &mut sandbox,
+            store,
+            build,
+            closure == Closure::Direct,
+        )?;
+        if closure == Closure::Networked {
+            for file in ["resolv.conf", "nsswitch.conf", "services"] {
+                sandbox
+                    .arg("--ro-bind")
+                    .arg(etc.join(file))
+                    .arg(format!("/etc/{file}"));
+            }
+        }
+        Ok(Launch {
+            command: self.command(launcher, sandbox, etc),
+            mappings,
+            more: 0,
+            hidden: &[],
+        })
     }
 
     fn mount_build(
@@ -1248,7 +1316,7 @@ impl StorePlan {
         let mut mappings = Vec::new();
         match closure {
             Closure::Direct => self.mount_closure(&mut sandbox)?,
-            Closure::View => bind_view(&mut sandbox),
+            Closure::View | Closure::Networked => bind_view(&mut sandbox),
         }
         // Without a store of its own, a sandbox made this directory.
         chmod(launcher, &mut sandbox, "1775", "/nix/store");
@@ -1595,6 +1663,10 @@ mod tests {
             kept: Default::default(),
             kept_closure: Default::default(),
             configd: false,
+            pin: None,
+            host_variables: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network: None,
         }
     }
 

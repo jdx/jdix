@@ -15,6 +15,7 @@
 //! The host's own mounts never change, and the kernel drops the copy with the
 //! last process or descriptor using it.
 
+use super::network::{Network, NetworkHelper};
 use super::{
     BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, shell, watch::become_program,
 };
@@ -40,6 +41,7 @@ pub(super) const SCRATCH: &str = "/sys";
 /// to accept one digit there.
 const USER_FD: i32 = 8;
 const MOUNT_FD: i32 = 9;
+const NET_FD: i32 = 4;
 
 /// A view is only a faster way if each limit on namespaces is at least this.
 /// It needs a few more of them than Bubblewrap alone, and the kernel frees
@@ -63,9 +65,21 @@ pub(super) fn namespaces_to_spare(read: impl Fn(&str) -> Option<String>) -> bool
 pub(super) struct View {
     user: File,
     mounts: File,
+    network: Option<File>,
 }
 
 impl View {
+    /// Like [Self::new], in a network namespace that `helper` connects.
+    pub(super) fn networked(
+        directory: &Path,
+        objects: &[(&str, &Path)],
+        helper: &NetworkHelper,
+        servers: &[String],
+    ) -> Result<(Self, Network), BuildError> {
+        let (view, holder) = Self::prepare(Some(directory), objects, true)?;
+        Ok((view, helper.connect(holder, servers)?))
+    }
+
     /// Mount each object read-only under its name in `directory`, or in
     /// [SCRATCH]. Mount points and links there are what Bubblewrap would
     /// create.
@@ -73,6 +87,15 @@ impl View {
         directory: Option<&Path>,
         objects: &[(&str, &Path)],
     ) -> Result<Self, BuildError> {
+        Ok(Self::prepare(directory, objects, false)?.0)
+    }
+
+    /// The view, and the process that so far keeps its namespaces.
+    fn prepare(
+        directory: Option<&Path>,
+        objects: &[(&str, &Path)],
+        network: bool,
+    ) -> Result<(Self, Holder), BuildError> {
         let count = objects.len();
         check_mount_limit(count)?;
         let fail = |message: &str| {
@@ -98,7 +121,7 @@ impl View {
                 object.display()
             )));
         }
-        let holder = Holder::start(directory.is_none()).map_err(|error| fail(&error))?;
+        let holder = Holder::start(directory.is_none(), network).map_err(|error| fail(&error))?;
         holder.check_nesting()?.map_err(|error| fail(&error))?;
         let directory = match directory {
             Some(directory) => fs::canonicalize(directory)?,
@@ -111,18 +134,24 @@ impl View {
             None => Ok(Self {
                 user: File::open(holder.proc("ns/user"))?,
                 mounts: File::open(holder.proc("ns/mnt"))?,
+                network: match network {
+                    true => Some(File::open(holder.proc("ns/net"))?),
+                    false => None,
+                },
             }),
         });
-        if view.is_err() {
-            // The caller may start Bubblewrap without a view, which then
-            // finds the directory as it was. On the host nothing is mounted
-            // there, and only empty directories can be removed.
-            drop(holder);
-            for path in created {
-                let _ = fs::remove_dir(&path).or_else(|_| fs::remove_file(&path));
-            }
+        let error = match view {
+            Ok(view) => return Ok((view, holder)),
+            Err(error) => error,
+        };
+        // The caller may start Bubblewrap without a view, which then
+        // finds the directory as it was. On the host nothing is mounted
+        // there, and only empty directories can be removed.
+        drop(holder);
+        for path in created {
+            let _ = fs::remove_dir(&path).or_else(|_| fs::remove_file(&path));
         }
-        view
+        Err(error)
     }
 
     /// Mount the objects in `directory`, or say why that failed. `created`
@@ -192,42 +221,55 @@ impl View {
     /// A command that enters the namespaces and then executes `program` in
     /// the same process. It needs [Self::mappings]. The shell may export
     /// variables of its own, so Bubblewrap must clear the environment.
-    pub(super) fn command(program: &[&str]) -> Command {
+    /// With `network`, that of [Self::networked].
+    pub(super) fn command(program: &[&str], network: bool) -> Command {
         let mut command = Command::new(NSENTER);
         command
             .arg(format!("--user=/proc/self/fd/{USER_FD}"))
-            .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"))
+            .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"));
+        let mut closed = format!("{USER_FD}<&- {MOUNT_FD}<&-");
+        if network {
+            command.arg(format!("--net=/proc/self/fd/{NET_FD}"));
+            closed.push_str(&format!(" {NET_FD}<&-"));
+        }
+        command
             .args(["--preserve-credentials", "--"])
-            // Without a shell, [Self::new] fails before this is started.
+            // Without a shell, [Self::prepare] fails before this is started.
             .args(shell().unwrap_or(super::SHELLS[0]))
             .arg("-c")
-            .arg(become_program(&format!("{USER_FD}<&- {MOUNT_FD}<&-")))
+            .arg(become_program(&closed))
             .arg("sh")
             .args(program);
         command
     }
 
-    pub(super) fn mappings(self) -> [FdMapping; 2] {
-        [(self.user, USER_FD), (self.mounts, MOUNT_FD)].map(|(file, child_fd)| FdMapping {
-            parent_fd: file.into(),
-            child_fd,
-        })
+    pub(super) fn mappings(self) -> impl Iterator<Item = FdMapping> {
+        [(self.user, USER_FD), (self.mounts, MOUNT_FD)]
+            .into_iter()
+            .chain(self.network.map(|file| (file, NET_FD)))
+            .map(|(file, child_fd)| FdMapping {
+                parent_fd: file.into(),
+                child_fd,
+            })
     }
 }
 
 /// A process that keeps the namespaces alive while they are prepared.
-struct Holder {
+pub(super) struct Holder {
     child: Child,
     pid: u32,
 }
 
 impl Holder {
-    fn start(scratch: bool) -> Result<Self, String> {
+    pub(super) fn start(scratch: bool, network: bool) -> Result<Self, String> {
         let mut command = Command::new(LAUNCHER);
         // Root there is this user, which lets `mount` work and gives no
         // rights over the host.
         command.args(["--die-with-parent", "--unshare-user", "--uid", "0"]);
         command.args(["--gid", "0", "--dev-bind", "/", "/"]);
+        if network {
+            command.arg("--unshare-net");
+        }
         if scratch {
             command.args(["--tmpfs", SCRATCH]);
         }
@@ -259,14 +301,24 @@ impl Holder {
         Err(diagnostic(&stderr, "bwrap printed no process ID"))
     }
 
-    fn proc(&self, entry: &str) -> PathBuf {
+    pub(super) fn proc(&self, entry: &str) -> PathBuf {
         PathBuf::from(format!("/proc/{}/{entry}", self.pid))
     }
 
     /// `program` in the namespaces, as root there.
     fn enter(&self, program: &str) -> Command {
+        self.enter_namespaces(&[("--user=", "ns/user"), ("--mount=", "ns/mnt")], program)
+    }
+
+    /// `program` in the network of a holder that has its own, with the right
+    /// to change that network.
+    pub(super) fn enter_network(&self, program: &str) -> Command {
+        self.enter_namespaces(&[("--user=", "ns/user"), ("--net=", "ns/net")], program)
+    }
+
+    fn enter_namespaces(&self, namespaces: &[(&str, &str)], program: &str) -> Command {
         let mut command = Command::new(NSENTER);
-        for (option, entry) in [("--user=", "ns/user"), ("--mount=", "ns/mnt")] {
+        for (option, entry) in namespaces {
             let mut option = OsString::from(option);
             option.push(self.proc(entry));
             command.arg(option);
@@ -745,7 +797,7 @@ mod tests {
             (SPARE_NAMESPACES, NSENTER),
         ] {
             // The limit only holds in the namespaces of this holder.
-            let holder = Holder::start(true).unwrap();
+            let holder = Holder::start(true, false).unwrap();
             let run = holder
                 .enter("/bin/sh")
                 .args(["-c", "echo $1 >/proc/sys/user/max_user_namespaces; exec \"$2\" --exact --ignored sandbox::bwrap::view::tests::builds_under_a_namespace_limit"])
@@ -1039,7 +1091,7 @@ mod tests {
         if unavailable() {
             return;
         }
-        let holder = Holder::start(true).unwrap();
+        let holder = Holder::start(true, false).unwrap();
         assert_eq!(holder.check_nesting().unwrap(), Ok(()));
         let limit = holder
             .enter("/bin/sh")

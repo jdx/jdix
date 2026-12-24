@@ -1,6 +1,15 @@
 use super::*;
 use serde_json::json;
 
+const BUILT: Checks = Checks {
+    outputs: true,
+    fixed: false,
+};
+const UNBUILT: Checks = Checks {
+    outputs: false,
+    fixed: false,
+};
+
 const OUT: &str = "cccccccccccccccccccccccccccccccc-out";
 const DEP: &str = "/nix/store/dddddddddddddddddddddddddddddddd-dep";
 const DEP2: &str = "/nix/store/ffffffffffffffffffffffffffffffff-dep2";
@@ -154,7 +163,7 @@ const FIELDS: [(&str, &str); 3] = [
 
 #[test]
 fn validation_rejects_attributes_with_unsupported_effects() {
-    let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, &outs(), true);
+    let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, &outs(), BUILT);
     for falsy in [
         json!({"requiredSystemFeatures": [], "passAsFile": null, "__darwinAllowLocalNetworking": false}),
         json!({"requiredSystemFeatures": ["big-parallel", "benchmark", "nixos-test", "big-parallel"]}),
@@ -239,15 +248,15 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     // Nix passes no environment variables but the output paths.
     let mut extra = env();
     extra.insert("FOO".into(), "bar".into());
-    assert!(validate(&Map::new(), &extra, FIELDS, &outs(), true).is_err());
-    assert!(validate(&Map::new(), &BTreeMap::new(), FIELDS, &outs(), true).is_err());
+    assert!(validate(&Map::new(), &extra, FIELDS, &outs(), BUILT).is_err());
+    assert!(validate(&Map::new(), &BTreeMap::new(), FIELDS, &outs(), BUILT).is_err());
     // Unbuilt dev-shell roots skip outputChecks, matching legacy check_outputs.
     validate(
         &map(json!({"outputChecks": {"out": {"maxClosureSize": 1}}})),
         &env(),
         FIELDS,
         &outs(),
-        false,
+        UNBUILT,
     )
     .unwrap();
 }
@@ -256,7 +265,7 @@ fn validation_rejects_attributes_with_unsupported_effects() {
 fn darwin_derivations_may_declare_stdenv_host_files() {
     let mut fields = FIELDS;
     fields[2] = ("system", "aarch64-darwin");
-    let check = |attrs: Value| validate(&map(attrs), &env(), fields, &outs(), true);
+    let check = |attrs: Value| validate(&map(attrs), &env(), fields, &outs(), BUILT);
     let paths = ["/bin/sh", "/usr/lib/libSystem.B.dylib", "/dev/urandom"];
     check(json!({"__impureHostDeps": paths})).unwrap();
     check(json!({"__propagatedSandboxProfile": [""], "__sandboxProfile": []})).unwrap();
@@ -282,7 +291,7 @@ fn several_outputs_are_declared_once_and_checked_by_name() {
     let outputs = BTreeMap::from([("out", OUT), ("dev", DEV)]);
     let mut env = env();
     env.insert("dev".into(), format!("{STORE}{DEV}"));
-    let check = |attrs: Value| validate(&map(attrs), &env, FIELDS, &outputs, true);
+    let check = |attrs: Value| validate(&map(attrs), &env, FIELDS, &outputs, BUILT);
     check(json!({"outputs": ["out", "dev"]})).unwrap();
     check(json!({"outputs": ["dev", "out"]})).unwrap();
     for bad in [
@@ -302,7 +311,7 @@ fn several_outputs_are_declared_once_and_checked_by_name() {
             &missing,
             FIELDS,
             &outputs,
-            true,
+            BUILT,
         )
         .is_err()
     );

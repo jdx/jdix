@@ -220,11 +220,23 @@ Every local build runs under `/usr/bin/bwrap` with:
 - The same modes for `/`, `/nix`, `/nix/store`, `/build`, `/tmp`, `/etc` and `/dev/shm`, and the same umask (022), as in Nix's sandbox, since a build can copy them into its output (Bubblewrap before 0.5.0 can only set some of the modes)
 - The errors that Nix's sandbox gives for `chmod` with a setuid or setgid bit and for extended attributes, where the kernel can filter system calls. This is for outputs equal to Nix's and protects nothing: no output keeps such a bit on a file either way
 
+### Fixed outputs with network access
+
+jdix downloads most fixed outputs itself. For a fetcher it does not know, it runs the derivation's own builder in the same sandbox, with network access, as Nix does. Such a builder can contact any host on the internet or the local network, and send what it can read: its declared inputs.
+
+- jdix lists these builds with `(with network access)` before they start, and refuses them with `--offline` or `--no-build`.
+- The output must match the pinned hash and may not refer to any store path.
+- Of the host's environment, only proxy variables and `GOPROXY` are passed on, and only if the derivation lists them in `impureEnvVars`. jdix refuses the build if such a value contains a user name or password, which the builder could send away.
+- On Linux the builder gets its own network namespace, connected by `pasta`, and can't reach any address that this machine has when the build starts. One that is added during the build is not covered. On macOS the profile denies every address of this machine. Containers and virtual machines on this machine have addresses of their own and count as the local network.
+- `pasta` runs outside the sandbox, so jdix only takes it from a binary cache if its contents match a hash in jdix's source, whatever key signed it. Otherwise it uses the host's `/usr/bin/pasta`.
+- These builders need the sandbox. jdix refuses a plan that has one and turns the sandbox off.
+- On macOS, a builder with pnpm among its inputs shares the lock files of the user's pnpm in `/tmp`. It can hold these locks while it runs, but not remove or replace them.
+
 ### macOS (Seatbelt)
 
 Every local build runs under `/usr/bin/sandbox-exec` with:
 
-- Default-deny profile blocking network access, IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
+- Default-deny profile blocking network access (except for the fixed outputs above), IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
 - Signals allowed only to processes in the same sandbox, not to your other processes, the launcher or another build (a build can still find out whether a process ID is in use)
 - All filesystem paths supplied strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP

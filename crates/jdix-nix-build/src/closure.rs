@@ -1,7 +1,11 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
-use crate::derivation::{Download, InlineMirrors, fetch_input, supplied_nar_hash};
+use crate::derivation::{
+    Download, InlineMirrors, Refusal, fetch_input, supplied_nar_hash, validate_fixed_build_json,
+};
+#[cfg(target_os = "linux")]
+use crate::sandbox::NetworkHelper;
 use crate::{BuildError, BuildGraph, Input, LocalObject, MaxJobs, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
@@ -28,6 +32,7 @@ mod replay;
 mod siblings;
 mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
+use options::FixedBuilders;
 pub use options::{BuildDirs, ClosureOptions, PlanOptions};
 #[cfg(target_os = "linux")]
 pub(crate) use program::GoVendorEnv;
@@ -72,6 +77,7 @@ pub struct ClosurePlan {
     cached: Vec<CachedOutput>,
     fetches: Vec<String>,
     builds: Vec<String>,
+    network_builds: Vec<String>,
     graph: Option<BuildGraph>,
     public_go_proxy: Option<PublicGoProxy>,
     /// For a development shell, the store paths it uses directly: the
@@ -114,6 +120,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) sandboxed: bool,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
+    /// See [ClosureOptions::with_fixed_builders].
+    pub(crate) fixed_builders: FixedBuilders,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -245,8 +253,9 @@ impl ClosurePlan {
     /// copies once it has checked that both have the same store path. Their
     /// sources must be in the cache unless supplied via [ClosureOptions::with_sources].
     /// An uncached fixed output joins the graph to be downloaded by
-    /// [crate::Fetcher] at execution. Its builder never runs, so its inputs
-    /// are never looked up, apart from a `mirror://` URL's mirrors list, which
+    /// [crate::Fetcher] at execution. Its builder does not run, unless
+    /// [ClosureOptions::with_fixed_builders] allows that and nothing else in the
+    /// closure can fetch the output, so its inputs are not looked up, apart from a `mirror://` URL's mirrors list, which
     /// must be in the cache. Builds see `/bin/sh` as the shell of the
     /// package's `stdenv`, like Nix's `sandbox-paths`. The shell must be in
     /// the closure and the cache. On macOS, where Seatbelt cannot place it
@@ -293,6 +302,7 @@ impl ClosurePlan {
                 sandboxed: !options.without_sandbox,
                 cores: options.cores,
                 max_jobs: options.max_jobs,
+                fixed_builders: options.fixed_builders,
             },
             fetch,
         )
@@ -332,6 +342,7 @@ impl ClosurePlan {
             sandboxed,
             cores,
             max_jobs,
+            fixed_builders,
         } = inputs;
         for path in sources.keys() {
             if !closure.sources.contains(path)
@@ -413,7 +424,9 @@ impl ClosurePlan {
         // Uncached fixed outputs, with the mirrors list each one reads, or
         // why its fetcher is unsupported. A sibling with the same output may
         // still be fetchable, so that is decided per output path below.
-        let mut fixed: BTreeMap<&str, Result<Download, String>> = BTreeMap::new();
+        let mut fixed: BTreeMap<&str, Result<Download, Refusal>> = BTreeMap::new();
+        // Fixed outputs whose own builder runs, by base name.
+        let mut run = BTreeSet::new();
         let mut supplied = BTreeMap::new();
         let mut required_sources = BTreeSet::new();
         let mut bindings = BTreeMap::new();
@@ -514,6 +527,7 @@ impl ClosurePlan {
                 break;
             }
             let mut refused = None;
+            let mut started = Vec::new();
             fetchable.retry();
             for (&out_path, siblings) in &by_out {
                 // A fallback recipe only if no other sibling works, and prefer
@@ -526,8 +540,21 @@ impl ClosurePlan {
                         matches!(&fixed[drv], Ok(d) if d.sources().next().is_some()),
                     )
                 });
+                if fetchable.runs_builders() {
+                    // Any other derivation that the package needs with this
+                    // output may have a native fetcher, which comes first. The
+                    // builder may even depend on it.
+                    let mut others = derivations.with_fixed_output(out_path);
+                    others.retain(|drv| !fixed.contains_key(drv));
+                    if !others.is_empty() {
+                        for drv in others {
+                            wanted.entry(drv).or_default().insert("out");
+                        }
+                        continue;
+                    }
+                }
                 let mut reason = None;
-                let mut chosen = None;
+                let mut chosen: Option<(&str, _)> = None;
                 let state = PlanState {
                     supplied: &supplied,
                     needed: &fixed,
@@ -536,6 +563,16 @@ impl ClosurePlan {
                 };
                 for drv in siblings {
                     match fetchable.check(drv, &state, &mut sources, &mut cache)? {
+                        Ok(reads) if reads.builder => {
+                            // A native fetcher may follow. Of two builders, the
+                            // one that the other needs has to run.
+                            if chosen
+                                .as_ref()
+                                .is_none_or(|&(other, _)| derivations.needs(other, drv))
+                            {
+                                chosen = Some((drv, reads));
+                            }
+                        }
                         Ok(reads) => {
                             chosen = Some((drv, reads));
                             break;
@@ -549,6 +586,9 @@ impl ClosurePlan {
                     refused = refused.or(reason);
                     continue;
                 };
+                if reads.builder {
+                    started.push(drv);
+                }
                 if let Some(list) = &reads.mirrors {
                     let path = format!("{STORE}{}", list.name);
                     match list.origin {
@@ -583,8 +623,27 @@ impl ClosurePlan {
                 preferred.insert(base(drv).to_owned());
                 chosen_outs.insert(out_path, drv);
             }
+            for drv in started {
+                // From here on this is a build like any other.
+                fixed.remove(drv);
+                run.insert(base(drv).to_owned());
+                for (input, names) in &derivations.edges[drv].drvs {
+                    wanted
+                        .entry(input.as_str())
+                        .or_default()
+                        .extend(names.iter().map(String::as_str));
+                }
+            }
             if wanted.is_empty() {
                 match refused {
+                    // Everything a native fetcher can do is planned, so
+                    // builders may now provide the rest.
+                    Some(_)
+                        if fixed_builders != FixedBuilders::Refuse
+                            && !fetchable.runs_builders() =>
+                    {
+                        fetchable.run_builders();
+                    }
                     Some(reason) => return Err(Unsupported(reason)),
                     None => break,
                 }
@@ -723,6 +782,7 @@ impl ClosurePlan {
                 cached,
                 fetches: Vec::new(),
                 builds: Vec::new(),
+                network_builds: Vec::new(),
                 graph: None,
                 public_go_proxy: None,
                 shell_inputs,
@@ -816,6 +876,7 @@ impl ClosurePlan {
                 )?;
             }
         }
+        check_network_builds(sandboxed, !run.is_empty())?;
         // Only a sandboxed build or a development shell needs a shell.
         let shell = match needs_sandbox_shell(
             output.is_none(),
@@ -834,6 +895,11 @@ impl ClosurePlan {
             &derivations.edges,
             &mut local_sources,
         )?;
+        #[cfg(target_os = "linux")]
+        let network = match run.is_empty() {
+            true => None,
+            false => network_for(fixed_builders, cache.network_helper(fixed_builders))?,
+        };
         let sandbox_paths = shell
             .into_iter()
             .map(|shell| ("/bin/sh".to_owned(), shell))
@@ -887,6 +953,7 @@ impl ClosurePlan {
             builds,
             &inputs,
             &preferred,
+            &run,
             &inline_mirrors,
         )?
         .with_pinned_outputs(closure.imported_outputs.clone())?
@@ -895,6 +962,13 @@ impl ClosurePlan {
             Some(max_jobs) => graph.with_max_jobs(max_jobs),
             None => graph,
         };
+        #[cfg(target_os = "linux")]
+        let graph = graph.with_network(network);
+        let network_builds = graph
+            .order()
+            .filter(|name| run.contains(*name))
+            .map(|name| format!("{STORE}{name}"))
+            .collect();
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
@@ -907,6 +981,7 @@ impl ClosurePlan {
             cached,
             fetches,
             builds,
+            network_builds,
             graph: Some(graph),
             public_go_proxy: public_go_proxy.cloned(),
             shell_inputs,
@@ -942,6 +1017,14 @@ impl ClosurePlan {
     /// the package last. Empty when the package itself is cached.
     pub fn builds(&self) -> &[String] {
         &self.builds
+    }
+
+    /// Those of [Self::builds] whose builders have network access: fixed
+    /// outputs that no native fetcher supports. Empty unless
+    /// [ClosureOptions::with_fixed_builders] or
+    /// [PlanOptions::with_fixed_builders] allows them.
+    pub fn network_builds(&self) -> &[String] {
+        &self.network_builds
     }
 
     /// Every installed object, including cached outputs, their runtime
@@ -992,9 +1075,11 @@ impl ClosurePlan {
     /// never reuses their outputs.
     /// Development shells, sandboxed apps and Go vendoring still need the
     /// sandbox: a [Self::for_dev_shell] plan refuses, so its input builders
-    /// always run in the sandbox.
+    /// always run in the sandbox. A plan with [Self::network_builds] refuses
+    /// too: their hash is only checked once they have run.
     pub fn without_sandbox(mut self) -> Result<Self, BuildError> {
         check_unsandboxed(self.system, self.shell_inputs.is_some())?;
+        check_network_builds(false, !self.network_builds.is_empty())?;
         self.sandboxed = false;
         Ok(self)
     }
@@ -1219,7 +1304,7 @@ impl<'a> Derivations<'a> {
         &self,
         drv: &str,
         public_go_proxy: Option<&PublicGoProxy>,
-    ) -> Result<Result<Download, String>, BuildError> {
+    ) -> Result<Result<Download, Refusal>, BuildError> {
         let json = serde_json::to_string(&self.closure.derivations[drv].json)?;
         let declared = self.output(drv, "out")?;
         let mut input_outputs = BTreeMap::new();
@@ -1238,7 +1323,10 @@ impl<'a> Derivations<'a> {
         let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
         let uncached = |reason| format!("{drv} is not in the binary cache: {reason}");
         match fetch_input(base(drv), &json, declared, &input_outputs, proxy) {
-            Ok(recipe) => Ok(recipe.map_err(uncached)),
+            Ok(recipe) => Ok(recipe.map_err(|refusal| Refusal {
+                reason: uncached(refusal.reason),
+                ..refusal
+            })),
             Err(Unsupported(reason)) => Err(Unsupported(uncached(reason))),
             Err(e) => Err(e),
         }
@@ -1258,6 +1346,46 @@ impl<'a> Derivations<'a> {
         json.get("outputs")
             .and_then(Value::as_object)
             .is_some_and(|o| o.values().any(|o| o.get("hash").is_some()))
+    }
+
+    /// The fixed-output derivations with the output `path` that the package
+    /// needs. Others of the closure are never planned.
+    fn with_fixed_output(&self, path: &str) -> Vec<&'a str> {
+        let order = self.order.iter().copied();
+        order
+            .filter(|&drv| {
+                let outputs = &self.closure.derivations[drv].outputs;
+                outputs.values().any(|output| output == path) && self.is_fixed(drv)
+            })
+            .collect()
+    }
+
+    /// Whether `drv` depends on `input`, directly or not.
+    fn needs(&self, drv: &str, input: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![drv];
+        while let Some(drv) = pending.pop() {
+            for next in self.edges[drv].drvs.keys() {
+                if next == input {
+                    return true;
+                }
+                if seen.insert(next.as_str()) {
+                    pending.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the builder of the fixed output `drv` can run, or why not.
+    fn check_fixed_builder(&self, drv: &str) -> Result<(), String> {
+        if let Some(input) = &self.edges[drv].dynamic {
+            return Err(format!("{drv} uses dynamic outputs of {input}"));
+        }
+        serde_json::to_string(&self.closure.derivations[drv].json)
+            .map_err(BuildError::from)
+            .and_then(|json| validate_fixed_build_json(base(drv), &json))
+            .map_err(|error| format!("{drv}: its builder cannot run: {error}"))
     }
 
     /// Reject what the executor cannot build with a clear reason, before
@@ -1941,6 +2069,29 @@ impl<T: CacheTransport> Cache<'_, T> {
         self.transport.probe(path)
     }
 
+    /// `pasta`, which gives a fixed-output builder its own network, from the
+    /// binary cache or else the host. A pinned release behaves the same on
+    /// every host, while a cache of one's own may lack it, or have something
+    /// else at its path.
+    #[cfg(target_os = "linux")]
+    fn network_helper(&mut self, builders: FixedBuilders) -> Result<NetworkHelper, BuildError> {
+        if let Some(pinned) = NetworkHelper::PINNED
+            && self.probe(pinned.passt.0)?
+        {
+            self.install(pinned.passt.0)?;
+            let object = |(path, hash)| {
+                let object = self.objects.get(path)?;
+                (object.nar_hash == hash || builders.any_helper()).then_some(&*object.path)
+            };
+            if let (Some(passt), Some(libc)) = (object(pinned.passt), object(pinned.libc))
+                && let Some(helper) = NetworkHelper::from_store(passt, libc)
+            {
+                return Ok(helper);
+            }
+        }
+        NetworkHelper::from_host()
+    }
+
     fn install(&mut self, path: &str) -> Result<(), BuildError> {
         if self.objects.contains_key(path) {
             return Ok(());
@@ -2298,6 +2449,30 @@ fn check_unsandboxed(system: bool, dev_shell: bool) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// The builder of a fixed output with network access always runs in the
+/// sandbox.
+fn check_network_builds(sandboxed: bool, any: bool) -> Result<(), BuildError> {
+    if any && !sandboxed {
+        return Err(Unsupported(
+            "fixed-output builders with network access always run in the sandbox".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The helper for the plan's network builds, which only a replay can do
+/// without.
+#[cfg(target_os = "linux")]
+fn network_for(
+    builders: FixedBuilders,
+    helper: Result<NetworkHelper, BuildError>,
+) -> Result<Option<NetworkHelper>, BuildError> {
+    match helper {
+        Err(Unsupported(_)) if builders == FixedBuilders::Replay => Ok(None),
+        helper => helper.map(Some),
+    }
+}
+
 fn needs_sandbox_shell(dev_shell: bool, sandboxed: bool, has_local_build: bool) -> bool {
     dev_shell || (sandboxed && has_local_build)
 }
@@ -2444,6 +2619,29 @@ mod tests {
         assert!(!needs_sandbox_shell(false, true, false));
         assert!(!needs_sandbox_shell(false, false, true));
         assert!(!needs_sandbox_shell(false, false, false));
+    }
+
+    #[test]
+    fn network_builds_need_the_sandbox() {
+        assert!(check_network_builds(true, true).is_ok());
+        assert!(check_network_builds(false, false).is_ok());
+        assert!(matches!(
+            check_network_builds(false, true),
+            Err(Unsupported(message)) if message.contains("always run in the sandbox")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_replay_does_without_the_network_helper() {
+        let missing = || Err(Unsupported("no pasta".into()));
+        assert!(network_for(FixedBuilders::Run, missing()).is_err());
+        assert!(matches!(
+            network_for(FixedBuilders::Replay, missing()),
+            Ok(None)
+        ));
+        let broken = Err(Invalid("bad narinfo".into()));
+        assert!(network_for(FixedBuilders::Replay, broken).is_err());
     }
 
     #[test]

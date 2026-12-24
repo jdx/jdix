@@ -33,6 +33,16 @@ const UNSUPPORTED: [&str; 5] = [
     "unsafeDiscardReferences",
 ];
 
+/// What [validate] expects of a derivation.
+#[derive(Clone, Copy)]
+pub(super) struct Checks {
+    /// Check the output checks. False for a development shell's root, whose
+    /// outputs are never built.
+    pub(super) outputs: bool,
+    /// It has a fixed output whose builder runs.
+    pub(super) fixed: bool,
+}
+
 fn empty(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(false) => true,
@@ -44,14 +54,13 @@ fn empty(value: &Value) -> bool {
 }
 
 /// Check a structured derivation before anything runs. `outputs` maps each
-/// output name to its store base name. `check_outputs` is false for a
-/// development shell's root, whose outputs are never built.
+/// output name to its store base name.
 pub(super) fn validate(
     attrs: &Map<String, Value>,
     env: &BTreeMap<String, String>,
     fields: [(&str, &str); 3],
     outputs: &BTreeMap<&str, &str>,
-    check_outputs: bool,
+    checks: Checks,
 ) -> Result<(), BuildError> {
     // Nix keeps only the output paths in the environment of such a
     // derivation and passes none of it to the builder.
@@ -89,7 +98,7 @@ pub(super) fn validate(
             }
             "outputs" => (),
             "outputChecks" => {
-                if check_outputs {
+                if checks.outputs {
                     super::OutputChecks::parse(attrs, outputs)?;
                 }
             }
@@ -121,6 +130,8 @@ pub(super) fn validate(
                 references::parse_structured(attrs)?;
             }
             key if plain_attr(key) => (),
+            "outputHash" | "outputHashAlgo" | "outputHashMode" | "impureEnvVars"
+                if checks.fixed => {}
             key if (UNSUPPORTED.contains(&key) || key.starts_with("__")) && !empty(value) => {
                 return Err(Unsupported(key.to_owned()));
             }

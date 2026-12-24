@@ -129,6 +129,14 @@ pub struct StorePlan {
     /// the builder environment, which `passAsFile` can move it out of.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) configd: bool,
+    /// The hash of a fixed output. Its builder has network access, and
+    /// [Self::audit] holds the result to the hash.
+    pub(crate) pin: Option<crate::derivation::Pin>,
+    /// The variables such a builder gets from the host.
+    pub(crate) host_variables: Vec<String>,
+    /// Gives such a builder its network.
+    #[cfg(target_os = "linux")]
+    pub(crate) network: Option<crate::sandbox::NetworkHelper>,
 }
 
 /// Structured attributes with an `exportReferencesGraph`.
@@ -684,6 +692,13 @@ impl StorePlan {
             env.insert(name.into(), "/build".into());
             build_paths.insert(name.into());
         }
+        // Mix takes its lock with a socket on the loopback interface, which a
+        // macOS sandbox can't have to itself. Nothing else uses this build's
+        // directories, so it needs no lock.
+        if cfg!(target_os = "macos") && drv.pin.is_some() {
+            env.entry("MIX_OS_CONCURRENCY_LOCK".into())
+                .or_insert_with(|| "0".into());
+        }
         env.insert("NIX_LOG_FD".into(), "2".into());
         env.insert("TERM".into(), "xterm-256color".into());
 
@@ -712,6 +727,14 @@ impl StorePlan {
                 .env
                 .get("__sandboxProfile")
                 .is_some_and(|profile| crate::derivation::configd_profile(profile)),
+            pin: drv.pin.clone(),
+            host_variables: drv
+                .impure_variables()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            #[cfg(target_os = "linux")]
+            network: None,
         })
     }
 
@@ -832,6 +855,15 @@ impl StorePlan {
         if self.linux32 {
             crate::sandbox::check_linux32()?;
         }
+        for name in std::mem::take(&mut self.host_variables) {
+            // Like the number of cores, not part of the recipe ID: whatever
+            // these say, the output has to match its hash. A value of the
+            // derivation's own stays if the host has none.
+            if let Ok(value) = std::env::var(&name) {
+                super::check_impure_value(&name, &value)?;
+                self.env.insert(name, value);
+            }
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
@@ -870,6 +902,32 @@ impl StorePlan {
         Ok(())
     }
 
+    /// What programs need to look up hosts at `servers`, for which `pasta`
+    /// answers, see [crate::sandbox::name_servers].
+    #[cfg(target_os = "linux")]
+    fn write_network_etc(etc: &Path, servers: &[String]) -> io::Result<()> {
+        let servers: String = servers
+            .iter()
+            .map(|server| format!("nameserver {server}\n"))
+            .collect();
+        for (name, text) in [
+            ("resolv.conf", servers.as_str()),
+            ("nsswitch.conf", "hosts: files dns\n"),
+            (
+                "services",
+                "ssh 22/tcp\ndomain 53/tcp\ndomain 53/udp\nhttp 80/tcp\nhttps 443/tcp\n\
+                 git 9418/tcp\n",
+            ),
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = etc.join(name);
+            fs::write(&path, text)?;
+            // Whatever the umask is.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn run(&self) -> Result<Built, BuildError> {
         // The modes of Nix's sandbox. The group may write to the store, so
@@ -881,6 +939,15 @@ impl StorePlan {
             create_dir(dir, mode)?;
         }
         Self::write_etc(&etc)?;
+        #[cfg(target_os = "linux")]
+        let servers = match self.pin {
+            Some(_) => crate::sandbox::name_servers()?,
+            None => Vec::new(),
+        };
+        #[cfg(target_os = "linux")]
+        if self.pin.is_some() {
+            Self::write_network_etc(&etc, &servers)?;
+        }
         for (file, text) in &self.build_files {
             let path = build.join(file);
             fs::write(&path, text)?;
@@ -890,6 +957,22 @@ impl StorePlan {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
             }
         }
+        // The network lives as long as this holds it.
+        #[cfg(target_os = "linux")]
+        let (mut command, _network) = match (&self.pin, &self.network) {
+            (None, _) => (self.isolate(&store, &build, &etc)?, None),
+            (Some(_), Some(helper)) => {
+                let (command, network) =
+                    self.isolate_networked(&store, &build, &etc, helper, &servers)?;
+                (command, Some(network))
+            }
+            (Some(_), None) => {
+                return Err(Unsupported(
+                    "a fixed-output builder without a network".into(),
+                ));
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut command = self.isolate(&store, &build, &etc)?;
         command.stdin(std::process::Stdio::null());
         let status = log::run(

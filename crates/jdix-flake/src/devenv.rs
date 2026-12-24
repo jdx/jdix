@@ -980,6 +980,7 @@ fn local_plan(
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
         .with_public_go_proxy(&go_proxy)
+        .with_fixed_builders()
         .with_inputs(inputs)
         .with_fetches(fetches);
     if let Some(cores) = session.settings.cores {
@@ -999,6 +1000,7 @@ fn local_plan(
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
+    crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {

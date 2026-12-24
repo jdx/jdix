@@ -16,6 +16,8 @@ use seatbelt as backend;
 
 use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
 #[cfg(target_os = "linux")]
+pub(crate) use bwrap::network::{NetworkHelper, name_servers};
+#[cfg(target_os = "linux")]
 pub(crate) use bwrap::{
     GoVendorMount, check_linux32, go_vendor_command, linux32, program_command, start_build,
 };
