@@ -221,7 +221,7 @@ fn read_marker(dir: &Path) -> Option<Marker> {
 }
 
 /// Whether this version relocated what is in the kept prefix `dir`.
-fn is_current(dir: &Path) -> bool {
+pub(crate) fn is_current(dir: &Path) -> bool {
     let kept = fs::read(dir.join(MARKER)).ok();
     let kept = kept.and_then(|kept| serde_json::from_slice::<KeptMarker>(&kept).ok());
     kept.is_some_and(|kept| kept.transform_version == jdix_relocate::TRANSFORM_VERSION)
@@ -439,6 +439,12 @@ pub struct Garbage {
     _lock: FileLock,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called by [garbage] with each dead prefix that it listed.
+    static LISTED: std::cell::Cell<fn(&Path)> = const { std::cell::Cell::new(|_| ()) };
+}
+
 /// Every prefix no live root points into and no process uses, in order.
 /// A prefix still being written, or that a running program uses, is
 /// skipped. Nothing is changed, so `--dry-run` can use it.
@@ -451,7 +457,14 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
         if live.contains(&dir) {
             continue;
         }
-        let lock = File::open(&dir)?;
+        #[cfg(test)]
+        LISTED.get()(&dir);
+        let lock = match File::open(&dir) {
+            Ok(file) => file,
+            // A command removes its own unused prefix without the store lock.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
         match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(rustix::io::Errno::WOULDBLOCK) => continue,
@@ -1036,6 +1049,25 @@ mod tests {
         symlink(other.join("r/y"), &link).unwrap();
         assert!(register(&root, &link).is_err());
         assert_eq!(records(&root), 1);
+    }
+
+    /// A command that did not need its prefix removes it without the store
+    /// lock, so a listed prefix can be gone.
+    #[test]
+    fn a_prefix_removed_after_the_listing_does_not_stop_collection() {
+        let (_dir, root) = private_root();
+        for id in ["ab", "cd", "ef"] {
+            fs::create_dir_all(root.join(id).join("r")).unwrap();
+        }
+        LISTED.set(|dir| {
+            if dir.ends_with("cd") {
+                fs::remove_dir_all(dir).unwrap();
+            }
+        });
+        let found = garbage(&root);
+        LISTED.set(|_| ());
+        let found: Vec<_> = found.unwrap().into_iter().map(|g| g.dir.clone()).collect();
+        assert_eq!(found, [root.join("ab"), root.join("ef")]);
     }
 
     #[test]
