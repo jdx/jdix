@@ -1405,7 +1405,11 @@ mod tests {
         assert_eq!(gh.last_modified, mtime);
         assert_eq!(gh.git.as_ref().unwrap().rev, rev);
         assert!(!gh.git.as_ref().unwrap().dirty);
-        assert_eq!(gh.locked_json()["__final"], true);
+        let locked = gh.locked_json();
+        assert_eq!(locked["__final"], true);
+        let mut sorted = locked.clone();
+        sorted.sort_all_objects();
+        assert_eq!(locked.to_string(), sorted.to_string());
 
         let np_ref = crate::flakeref::parse_flake("nixpkgs", None).unwrap();
         let np = open_with(&Quiet, false, &np_ref, send).unwrap();

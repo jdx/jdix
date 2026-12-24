@@ -10,6 +10,7 @@ mod shallow;
 pub(crate) use fetch::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::check_downloaded_lock;
+pub use fetch::printable_text;
 pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(test)]
@@ -20,7 +21,7 @@ pub(crate) use retry::{Narrow, Sources, retry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake, printable_text, reference_parameters,
+    locked_flake_url, prefetch_flake, reference_parameters,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};

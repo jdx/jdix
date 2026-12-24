@@ -1,7 +1,9 @@
 //! Errors about a lock name the file and the input. They are about no derivation,
 //! although [BuildError] has no variant of their own for them.
 use super::*;
+use crate::FlakeSources;
 use crate::sources::fetch::authenticated_pins;
+use jdix_nix_eval::locked_inputs;
 use serde_json::json;
 
 const HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -159,6 +161,258 @@ fn an_error_about_the_whole_lock_names_no_input() {
     }
 }
 
+// A name that would change what a terminal shows, or end the quotes around it.
+const NAME: &str = "a\u{1b}[2J\nerror: \u{202e}b'";
+const SHOWN: &str = r"a\u{1b}[2J\u{a}error: \u{202e}b'";
+
+fn assert_clean(text: &str) {
+    assert!(
+        !text.contains(|c: char| c.is_control() || c == '\u{202e}'),
+        "{text:?}"
+    );
+    // JSON has its own escape.
+    let escapes = [r"\u{1b}", r"\u001b", r"\u{202e}"];
+    assert!(
+        escapes.iter().any(|escape| text.contains(escape)),
+        "{text:?}"
+    );
+    // Escaped once. A second escape would double the backslash.
+    assert!(!text.contains(r"\\"), "{text:?}");
+}
+
+#[test]
+fn names_from_a_lock_cannot_change_the_terminal() {
+    let path = [NAME.to_owned()];
+    let nodes = |nodes: Value| json!({ "version": 7, "root": "root", "nodes": nodes }).to_string();
+    let good = json!({
+        "type": "github", "owner": "o", "repo": "r", "rev": REV_A, "narHash": HASH
+    });
+    let with = |key: &str, value: &str| {
+        let mut locked = good.as_object().unwrap().clone();
+        locked.insert(key.to_owned(), value.into());
+        locked
+    };
+    let root = json!({ "inputs": { NAME: NAME } });
+    // The evaluator refuses control characters in the names of a lock, but not this mark.
+    let mark = "a\u{202e}b'";
+    let marked = |locked: Attrs| {
+        nodes(
+            json!({ "root": { "inputs": { mark: mark } }, mark: { "locked": locked, "original": good } }),
+        )
+    };
+    let unlocked = marked(with("rev", "bad"));
+    let texts = [
+        parse_error(&json!({ "version": NAME }).to_string()),
+        parse_error(&json!({ "version": 7, "root": NAME, "nodes": {} }).to_string()),
+        parse_error(&nodes(json!({ "root": root }))),
+        parse_error(&nodes(json!({ "root": root, NAME: { "locked": 1 } }))),
+        parse_error(&nodes(json!({ "root": { "inputs": { NAME: 1 } } }))),
+        parse_error(&nodes(json!({ "root": { "inputs": { NAME: [1] } } }))),
+        Graph::parse(&nodes(json!({ "root": { "inputs": { NAME: [NAME] } } })))
+            .and_then(|graph| graph.check_follows())
+            .unwrap_err(),
+        in_lock_of(&path, parse_error("{")),
+        in_input(&path, parse_error("{")),
+        downloaded::fetch_pin(NAME, &with("rev", "bad"))
+            .err()
+            .unwrap(),
+        downloaded::fetch_pin("x", &with("type", NAME))
+            .err()
+            .unwrap(),
+        downloaded::refuse(&[NAME], &with("type", "path")),
+        pin_error(&unlocked),
+        pin_error(&marked(with("type", mark))),
+        FlakeSources::verify(
+            &unlocked,
+            Sha256::digest(&unlocked).into(),
+            &BTreeMap::new(),
+        )
+        .err()
+        .unwrap(),
+        BuildError::fetch(
+            &format!("https://example.com/{NAME}"),
+            io::Error::other(NAME),
+        ),
+    ];
+    for error in texts {
+        let text = error.to_string();
+        assert_clean(&text);
+        assert!(
+            !text.contains("derivation") && !text.contains("build input"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn names_from_a_flake_cannot_change_the_terminal() {
+    let nix =
+        r#""a${builtins.fromJSON "\"\\u001b\""}[2J\nerror: ${builtins.fromJSON "\"\\u202e\""}b'""#;
+    for input in [
+        "1",
+        "{ url = 1; }",
+        "{ url = \"github:o/r\"; x = { }; }",
+        "{ url = \"github:o/r\"; follows = \"y\"; }",
+        "{ type = \"unknown\"; }",
+        "{ type = \"github\"; owner = 1; }",
+        "{ url = \"unknown+x:y\"; }",
+        "{ url = \"git+ssh://example.com/r\"; }",
+        "{ url = \"path:../x\"; }",
+        "{ url = \"nixpkgs\"; }",
+    ] {
+        let flake = format!("{{ inputs = {{ ${{{nix}}} = {input}; }}; outputs = _: {{ }}; }}");
+        let error = FlakeLocker::new(&flake, None)
+            .resolve(|_| -> io::Result<io::Empty> { Err(io::Error::other(NAME)) })
+            .err()
+            .unwrap_or_else(|| panic!("{input}"));
+        let text = error.to_string();
+        assert_clean(&text);
+        assert!(
+            !text.contains("derivation") && !text.contains("build input"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_list_of_changes_shows_names_escaped() {
+    let to = || LockTarget::Follows(NAME.into());
+    let locked = LockTarget::Locked {
+        url: format!("https://example.com/{NAME}"),
+        last_modified: None,
+    };
+    assert_eq!(locked.to_string(), format!("'https://example.com/{SHOWN}'"));
+    let input = || NAME.to_owned();
+    for (change, text) in [
+        (
+            LockChange::Added {
+                input: input(),
+                to: to(),
+            },
+            format!("• Added input '{SHOWN}':\n    follows '{SHOWN}'"),
+        ),
+        (
+            LockChange::Updated {
+                input: input(),
+                from: to(),
+                to: to(),
+            },
+            format!("• Updated input '{SHOWN}':\n    follows '{SHOWN}'\n  → follows '{SHOWN}'"),
+        ),
+        (
+            LockChange::Removed { input: input() },
+            format!("• Removed input '{SHOWN}'"),
+        ),
+    ] {
+        assert_eq!(change.to_string(), text);
+    }
+}
+
+// A lock with 9,999 inputs below each other. All their paths together have 8 GB.
+fn chain(last: Value) -> (Value, String) {
+    const LEN: usize = 9_999;
+    let name = |at: usize| format!("{at:05}{}", "x".repeat(155));
+    let github = json!({ "type": "github", "owner": "o", "repo": "r" });
+    let mut nodes = serde_json::Map::new();
+    nodes.insert("root".into(), json!({ "inputs": { name(1): "1" } }));
+    for at in 1..LEN {
+        let inputs = json!({ name(at + 1): (at + 1).to_string() });
+        let node = json!({ "inputs": inputs, "locked": github, "original": github });
+        nodes.insert(at.to_string(), node);
+    }
+    nodes.insert(LEN.to_string(), last);
+    let lock = json!({ "version": 7, "root": "root", "nodes": nodes });
+    let start = |at| name(at)[..60].to_owned();
+    let path = format!(
+        "{}…/{}…/…/{}…/{}…",
+        start(1),
+        start(2),
+        start(LEN - 1),
+        start(LEN)
+    );
+    (lock, path)
+}
+
+// The most memory that this process has had so far.
+#[cfg(target_os = "linux")]
+fn peak() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let kib = line.unwrap().trim().trim_end_matches(" kB");
+    kib.parse::<usize>().unwrap() << 10
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deep_locks_need_little_memory() {
+    const LIMIT: usize = 512 << 20;
+    let local = json!({ "type": "path", "path": "/x" });
+    let (lock, path) = chain(json!({ "locked": local, "original": local }));
+    let text = lock.to_string();
+    let before = peak();
+    let refused = downloaded::check_lock(&text).unwrap_err().to_string();
+    assert!(
+        refused.starts_with(&format!("input '{path}': the local path '")),
+        "{refused}"
+    );
+    assert!(
+        refused.contains(" --override-input INPUT REFERENCE "),
+        "{refused}"
+    );
+    assert!(peak() - before < LIMIT);
+    let error = parse_error(&chain(json!({ "locked": 1 })).0.to_string()).to_string();
+    assert_eq!(
+        error,
+        format!("flake.lock: input '{path}' (node '9999'): bad 'locked'")
+    );
+    assert!(peak() - before < LIMIT);
+    let error = Graph::parse(&text)
+        .unwrap()
+        .flatten()
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "flake.lock: its inputs are nested too deeply");
+    assert!(peak() - before < LIMIT);
+}
+
+// The start of a message picks the prefix, and a flake chooses names and what it throws.
+#[test]
+fn a_flake_cannot_choose_the_prefix() {
+    use crate::{FetchedSources, Installable};
+    use jdix_nix_eval::Error;
+    let error = |err| FetchedSources::selection_error(Installable::Package("x"), err).to_string();
+    for text in ["checking flake inputs: x", "flake.lock: x", "input 'x': y"] {
+        assert_eq!(
+            error(Error::Throw(text.into())),
+            format!("invalid build input: flake package: {text}")
+        );
+    }
+    let mismatch = locked_inputs::Error::DeclarationMismatch(NAME.into());
+    let text = error(Error::Inputs(Box::new(mismatch)));
+    assert!(
+        text.starts_with("flake.lock: checking flake inputs: "),
+        "{text}"
+    );
+    assert_clean(&text);
+    // A build log keeps its lines.
+    assert_eq!(
+        BuildError::Invalid("builder:\n\ta\u{1b}[0m".into()).to_string(),
+        "invalid build input: builder:\n\ta\u{1b}[0m"
+    );
+    // The label of a repository is not the start of the message.
+    let limits = TarballLimits {
+        nar_bytes: 1,
+        entries: 1,
+    };
+    let (none, head) = (Path::new("/nonexistent"), git::local::Selector::Head);
+    let failure = git::local::read(none, head, false, limits, NAME)
+        .err()
+        .unwrap();
+    let text = BuildError::from(failure).to_string();
+    assert!(text.starts_with("source node \"a"), "{text}");
+    assert_clean(&text);
+}
+
 #[test]
 fn only_errors_about_a_flake_lose_the_derivation() {
     for (message, invalid, unsupported) in [
@@ -174,14 +428,9 @@ fn only_errors_about_a_flake_lose_the_derivation() {
             "not supported: flake.nix: x",
         ),
         (
-            "flake package: checking flake inputs: x",
-            "flake package: checking flake inputs: x",
-            "flake package: checking flake inputs: x",
-        ),
-        (
             "source node \"a\": x",
-            "flake.lock: source node \"a\": x",
-            "flake.lock: source node \"a\": x",
+            "source node \"a\": x",
+            "not supported: source node \"a\": x",
         ),
         (
             "flake package: x",

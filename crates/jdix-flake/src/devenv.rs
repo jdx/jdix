@@ -1417,6 +1417,24 @@ mod tests {
         }
     }
 
+    // `test:json-order` in mise.toml runs this with serde_json's `preserve_order`.
+    #[test]
+    fn json_and_associative_arrays_have_sorted_keys() {
+        let mut shell = captured();
+        shell.env = json!({ "variables": {
+            "map": { "value": { "z": "1", "a": "2" }, "type": "associative" },
+        }, "bashFunctions": {} });
+        assert_eq!(
+            shell.json(),
+            r#"{"bashFunctions":{},"variables":{"map":{"type":"associative","value":{"a":"2","z":"1"}}}}"#
+        );
+        let script = shell.script(Path::new("/work"));
+        assert!(
+            script.contains("declare -A map=(['a']='2' ['z']='1' )"),
+            "{script}"
+        );
+    }
+
     #[test]
     fn script_layout() {
         let script = captured().script(Path::new("/work"));

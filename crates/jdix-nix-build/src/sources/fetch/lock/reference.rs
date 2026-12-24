@@ -1,7 +1,6 @@
 //! Flake references as the attribute sets a lock stores, parsed from and
 //! rendered to the URL syntax of the published flake reference format.
 
-use super::super::notice::printable_text;
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::{canonical_download_url, forge_host, forge_path, names_archive};
 use serde_json::{Map, Value};
@@ -24,16 +23,16 @@ pub(super) fn is_null_device(url: &str) -> bool {
 fn invalid(reference: &str, reason: &str) -> BuildError {
     BuildError::Invalid(format!(
         "flake reference '{}': {}",
-        printable_text(&shown(reference)),
-        printable_text(reason)
+        shown(reference),
+        reason
     ))
 }
 
 fn unsupported(reference: &str, reason: &str) -> BuildError {
     BuildError::Unsupported(format!(
         "flake reference '{}': {}",
-        printable_text(&shown(reference)),
-        printable_text(reason)
+        shown(reference),
+        reason
     ))
 }
 

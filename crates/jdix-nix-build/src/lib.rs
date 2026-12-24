@@ -129,12 +129,12 @@ pub use jdix_nix_eval::verified::{
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{
     BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
-    MissingPaths, Request, SourceCache,
+    MissingPaths, Request, SourceCache, printable_text,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake, printable_text, reference_parameters,
+    locked_flake_url, prefetch_flake, reference_parameters,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
@@ -221,28 +221,54 @@ impl BuildError {
     }
 }
 
-/// What comes before the message of [BuildError::Unsupported] and
-/// [BuildError::Invalid]. They also carry the errors about a flake's lock and
-/// inputs, where no derivation is involved, because a new variant would break
-/// callers that match all of them. Such a message starts with the file or the input.
-fn kind(message: &str, derivation: &'static str, input: &'static str) -> &'static str {
-    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| message.starts_with(prefix));
-    if starts(&[
-        "source node ",
-        "cached source node ",
-        "missing source node ",
-        "substituted source node ",
-    ]) {
-        "flake.lock: "
-    } else if starts(&["flake.lock", "the new flake.lock", "flake declarations: "])
-        // An evaluation that stops because flake.nix and flake.lock disagree.
-        || (message.starts_with("flake ") && message.contains(": checking flake inputs: "))
-    {
-        ""
-    } else if starts(&["input '", "flake reference '", "flake.nix: "]) {
-        input
-    } else {
-        derivation
+/// The message of [BuildError::Unsupported] or [BuildError::Invalid]. They also carry
+/// the errors about a flake's lock and inputs, where no derivation is involved,
+/// because a new variant would break callers that match all of them.
+///
+/// Such a message quotes names, URLs and other text that a downloaded flake chooses, so
+/// this one place escapes its control characters. Other messages can have lines of a
+/// build log and stay as they are.
+struct Message<'a> {
+    text: &'a str,
+    /// What comes before a message about a derivation.
+    derivation: &'static str,
+    /// What comes before a message about an input.
+    input: &'static str,
+}
+
+impl<'a> Message<'a> {
+    fn new(text: &'a str, derivation: &'static str, input: &'static str) -> Self {
+        Self {
+            text,
+            derivation,
+            input,
+        }
+    }
+}
+
+impl std::fmt::Display for Message<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = Redacted(self.text);
+        // jdix's own words that such a message starts with. Text from a flake only
+        // comes after them, or it could choose the prefix.
+        let starts = |words: &[&str]| words.iter().any(|word| self.text.starts_with(word));
+        let prefix = if starts(&["flake.lock", "the new flake.lock", "flake declarations: "]) {
+            ""
+        } else if starts(&[
+            "input '",
+            "flake reference '",
+            "flake.nix: ",
+            "source node ",
+            "cached source node ",
+            "missing source node ",
+            "substituted source node ",
+            "cannot lock the dirty Git tree ",
+        ]) {
+            self.input
+        } else {
+            return write!(f, "{}{text}", self.derivation);
+        };
+        write!(f, "{prefix}{}", printable_text(&text.to_string()))
     }
 }
 
@@ -261,13 +287,13 @@ pub enum BuildError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("{}{}", kind(.0, "unsupported derivation: ", "not supported: "), Redacted(.0))]
+    #[error("{}", Message::new(.0, "unsupported derivation: ", "not supported: "))]
     Unsupported(String),
     /// Evaluation failed. The evaluator's error is kept as it is, so a
     /// caller can match [jdix_nix_eval::Error::MissingAttribute].
     #[error(transparent)]
     Eval(jdix_nix_eval::Error),
-    #[error("{}{}", kind(.0, "invalid build input: ", ""), Redacted(.0))]
+    #[error("{}", Message::new(.0, "invalid build input: ", ""))]
     Invalid(String),
     #[error("private build directory already exists: {0}")]
     Occupied(PathBuf),
@@ -297,7 +323,7 @@ pub enum BuildError {
     Fixed { drv: String, reason: String },
     #[error("binary cache: {}", Redacted(.0))]
     Cache(#[from] jdix_store::Error),
-    #[error("fetching {}: {}", redact::url(.url), Redacted(.source))]
+    #[error("fetching {}: {}", printable_text(&redact::url(.url)), printable_text(&Redacted(.source).to_string()))]
     Fetch {
         url: String,
         #[source]

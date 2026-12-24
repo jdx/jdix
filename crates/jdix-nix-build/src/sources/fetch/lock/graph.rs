@@ -2,7 +2,6 @@
 //! Labels are assigned again on every write, so copied subtrees and
 //! re-resolved inputs get stable, upstream-compatible names.
 
-use super::super::notice::printable_text;
 use super::downloaded::input_name;
 use super::reference::Attrs;
 use crate::BuildError;
@@ -11,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const ROOT: usize = 0;
 const MAX_NODES: usize = 10_000;
+// For all paths that [Graph::flatten] returns.
+const MAX_PATH_BYTES: usize = 64 << 20;
 // Follows edges taken while resolving one path. More means a cycle.
 const MAX_FOLLOWS_HOPS: usize = 256;
 
@@ -70,7 +71,6 @@ impl Graph {
             return Err(BuildError::Unsupported(match &value["version"] {
                 Value::Null => "flake.lock has no version".to_owned(),
                 version => {
-                    let version = printable_text(&version.to_string());
                     format!("flake.lock has version {version}, but jdix reads versions 5 to 7")
                 }
             }));
@@ -118,8 +118,6 @@ impl Graph {
                             let edge = match edge {
                                 Value::String(target) => {
                                     Edge::Node(*ids.get(target.as_str()).ok_or_else(|| {
-                                        let (name, target) =
-                                            (printable_text(name), printable_text(target));
                                         at(
                                             label,
                                             format!("'{name}' refers to a missing node '{target}'"),
@@ -131,12 +129,10 @@ impl Graph {
                                         .map(|part| part.as_str().map(str::to_owned))
                                         .collect::<Option<_>>()
                                         .ok_or_else(|| {
-                                            let name = printable_text(name);
                                             at(label, format!("bad follows path of '{name}'"))
                                         })?,
                                 ),
                                 _ => {
-                                    let name = printable_text(name);
                                     return Err(at(label, format!("bad value of '{name}'")));
                                 }
                             };
@@ -256,8 +252,11 @@ impl Graph {
     }
 
     /// Every input path reachable from the root and its edge, visiting each
-    /// node's inputs once, through the first path that reaches it.
-    pub(super) fn flatten(&self) -> BTreeMap<Vec<String>, Flat<'_>> {
+    /// node's inputs once, through the first path that reaches it. Nodes below each
+    /// other repeat the names above them, so the paths can be far longer than the lock.
+    /// Refuse more than any real lock has.
+    pub(super) fn flatten(&self) -> Result<BTreeMap<Vec<String>, Flat<'_>>, BuildError> {
+        let mut left = MAX_PATH_BYTES;
         let mut out = BTreeMap::new();
         let mut seen = HashSet::from([ROOT]);
         let mut prefix: Vec<String> = Vec::new();
@@ -268,8 +267,13 @@ impl Graph {
                 prefix.pop();
                 continue;
             };
-            let mut path = prefix.clone();
-            path.push(name.clone());
+            let mut path = Vec::with_capacity(prefix.len() + 1);
+            for part in prefix.iter().chain([name]) {
+                left = left
+                    .checked_sub(part.len() + size_of::<String>())
+                    .ok_or_else(|| invalid("its inputs are nested too deeply"))?;
+                path.push(part.clone());
+            }
             match edge {
                 Edge::Node(child) => {
                     out.insert(path, Flat::Locked(&self.nodes[*child].locked));
@@ -283,7 +287,7 @@ impl Graph {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// The node an input path from the root reaches, following `follows`
@@ -320,7 +324,7 @@ impl Graph {
     /// Check that every `follows` edge leads to an input, without a cycle,
     /// as a reader of the lock requires. An empty path names the root.
     pub(super) fn check_follows(&self) -> Result<(), BuildError> {
-        for (path, flat) in self.flatten() {
+        for (path, flat) in self.flatten()? {
             if let Flat::Follows(target) = flat
                 && self.find(target).is_none()
             {

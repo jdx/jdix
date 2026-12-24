@@ -372,7 +372,7 @@ impl FlakeLocker {
         let (new, mut warnings) = (resolver.graph, resolver.warnings);
         new.check_follows()?;
 
-        let flat = new.flatten();
+        let flat = new.flatten()?;
         if let Update::Inputs(inputs) = &self.update {
             for input in inputs {
                 if !new.has_input(input) {
@@ -392,14 +392,15 @@ impl FlakeLocker {
             None => true,
         };
         let changes = if write {
-            diff(&before.flatten(), &flat)
+            diff(&before.flatten()?, &flat)
         } else {
             Vec::new()
         };
         Ok(LockOutcome {
             lock,
             changes,
-            warnings,
+            // They quote names and URLs of flakes.
+            warnings: warnings.iter().map(|text| printable_text(text)).collect(),
             created: old.is_none(),
             write,
         })
@@ -466,13 +467,13 @@ impl std::fmt::Display for LockTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LockTarget::Locked { url, last_modified } => {
-                write!(f, "'{}'", jdix_core::redact::url(url))?;
+                write!(f, "'{}'", printable_text(&jdix_core::redact::url(url)))?;
                 if let Some(time) = last_modified {
                     write!(f, " ({})", date(*time))?;
                 }
                 Ok(())
             }
-            LockTarget::Follows(path) => write!(f, "follows '{path}'"),
+            LockTarget::Follows(path) => write!(f, "follows '{}'", printable_text(path)),
         }
     }
 }
@@ -480,12 +481,15 @@ impl std::fmt::Display for LockTarget {
 impl std::fmt::Display for LockChange {
     /// One entry of the change list, without a trailing newline.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Added { input, .. } | Self::Updated { input, .. } | Self::Removed { input }) =
+            self;
+        let input = printable_text(input);
         match self {
-            LockChange::Added { input, to } => write!(f, "• Added input '{input}':\n    {to}"),
-            LockChange::Updated { input, from, to } => {
+            LockChange::Added { to, .. } => write!(f, "• Added input '{input}':\n    {to}"),
+            LockChange::Updated { from, to, .. } => {
                 write!(f, "• Updated input '{input}':\n    {from}\n  → {to}")
             }
-            LockChange::Removed { input } => write!(f, "• Removed input '{input}'"),
+            LockChange::Removed { .. } => write!(f, "• Removed input '{input}'"),
         }
     }
 }
@@ -872,7 +876,7 @@ where
                 .reuse(path, lock, node, wanted.origin, parent_real)
                 .map(Some);
         }
-        let label = printable_text(&path.join("/"));
+        let label = path.join("/");
         let name = reference::to_url(&wanted.original);
         if let Some(node) = self.current_entry(path)
             && same(&self.olds[0].graph.nodes[node])
@@ -970,15 +974,15 @@ where
         if !ignored.is_empty() {
             self.warnings.push(format!(
                 "input '{}': like Nix, jdix ignores {} in its URL",
-                printable_text(&path.join("/")),
-                printable_text(&ignored.join(", "))
+                path.join("/"),
+                ignored.join(", ")
             ));
         }
         let unread = reference::unread_parameters(&original);
         if !unread.is_empty() {
             self.warnings.push(format!(
                 "input '{}': jdix sends '{}' in its URL to the server and does not use it otherwise; evaluation fails if it needs this input",
-                printable_text(&path.join("/")),
+                path.join("/"),
                 unread.join("', '")
             ));
         }
@@ -1372,7 +1376,7 @@ where
     ) -> BuildError {
         let lock = &self.olds[lock];
         if lock.downloaded && lock.prefix.is_empty() {
-            downloaded::refuse(path, attrs)
+            downloaded::refuse(&path.iter().map(String::as_str).collect::<Vec<_>>(), attrs)
         } else {
             self.refuse_local(path, attrs, flake)
         }
@@ -1999,7 +2003,7 @@ pub fn prefetch_flake<R: Read>(
     let store_path = source
         .archive
         .index()
-        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
+        .map_err(|err| BuildError::Invalid(format!("flake reference '{label}': {err}")))?
         .source_path()?;
     let mut locked = source.locked;
     locked.remove("narHash");
@@ -2029,7 +2033,7 @@ pub fn fetch_flake<R: Read>(
     let store_path = source
         .archive
         .index()
-        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
+        .map_err(|err| BuildError::Invalid(format!("flake reference '{label}': {err}")))?
         .source_path()?;
     let dir = optional(&source.locked, "dir").unwrap_or_default();
     let flake_dir = flake_directory(dir).unwrap_or_else(|| dir.to_owned());

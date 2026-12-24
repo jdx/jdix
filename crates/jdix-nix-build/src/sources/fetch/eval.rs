@@ -164,6 +164,11 @@ impl FetchedSources {
         {
             return BuildError::Eval(err);
         }
+        // flake.lock does not fit the flakes, whatever was to be built. The type says so:
+        // the text of another error can come from the flake.
+        if matches!(err.root(), jdix_nix_eval::Error::Inputs(_)) {
+            return BuildError::Invalid(format!("flake.lock: {err}"));
+        }
         BuildError::Invalid(format!("flake {kind}: {err}"))
     }
 }

@@ -62,7 +62,6 @@ pub use lock::{
     locked_flake_url, prefetch_flake, reference::reference_parameters,
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use notice::printable_text;
 pub use substitute::MissingPaths;
 
@@ -754,8 +753,15 @@ pub(super) fn lock_message(lock: &str, err: &locked_inputs::Error) -> String {
     let Some(label) = label else {
         return format!("flake.lock: {reason}");
     };
-    let lock = serde_json::from_str(lock).unwrap_or_default();
-    let input = lock::downloaded::input_name(&lock, label);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let input =
+        lock::downloaded::input_name(&serde_json::from_str(lock).unwrap_or_default(), label);
+    // Elsewhere nothing here reads the inputs of a lock.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let input = {
+        let _ = lock;
+        format!("node '{label}'")
+    };
     format!("flake.lock: {input}: {reason}")
 }
 

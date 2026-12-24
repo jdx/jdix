@@ -1408,6 +1408,12 @@ fn fixed_and_structured_outputs_match_nix_json() {
     assert_eq!(attrs["flags"], json!({ "level": 2, "strip": true }));
     assert_eq!(attrs["deps"][1], fetched.outputs["out"].as_str());
     assert!(attrs.get("__structuredAttrs").is_none());
+    // The text goes into the IDs of recipes. `==` ignores the order of the keys.
+    for derivation in result.derivations.values() {
+        let mut sorted = derivation.json.clone();
+        sorted.sort_all_objects();
+        assert_eq!(derivation.json.to_string(), sorted.to_string());
+    }
 }
 
 #[test]

@@ -100,7 +100,7 @@ impl LocalFlake {
         };
         source
             .file(&format!("{prefix}flake.nix"))
-            .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))?;
+            .map_err(|err| BuildError::Invalid(format!("flake.nix: {err}")))?;
         let lock = if has_lock {
             let bytes = source
                 .file(&format!("{prefix}flake.lock"))
@@ -139,7 +139,7 @@ impl LocalFlake {
             return Ok(false);
         }
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
-            .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
+            .map_err(|err| BuildError::Invalid(format!("flake.nix: {err}")))
     }
 
     /// Choose resource limits for every evaluation of this snapshot, including

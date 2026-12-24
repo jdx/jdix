@@ -4,7 +4,6 @@
 //! on the way to the archive counts, and the lock has its URL without the
 //! attributes.
 
-use super::super::notice::printable_text;
 use super::reference::{Attrs, Parameter, decode, parameters};
 use super::{link, optional, same_nar_hash};
 use crate::BuildError;
@@ -36,7 +35,7 @@ pub(super) fn apply(
         return Err(BuildError::Invalid(format!(
             "input '{label}': NAR hash mismatch: the server's immutable link has {}, \
              got {actual}",
-            printable_text(&claimed)
+            claimed
         )));
     }
     if let Some(mut linked) = attributes(link) {
@@ -49,9 +48,7 @@ pub(super) fn apply(
             return Ok(None);
         }
     }
-    let named = shown(link).map_or(String::new(), |link| {
-        format!(" '{}'", printable_text(&link))
-    });
+    let named = shown(link).map_or(String::new(), |link| format!(" '{}'", link));
     Ok(Some(format!(
         "input '{label}': the lock has the declared URL, because jdix cannot evaluate this \
          input with the immutable link{named} that the server sent"
