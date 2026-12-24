@@ -25,7 +25,7 @@ fn signed_app_selects_bin_and_keeps_the_program_alias() {
     assert_eq!(app.store_path(), resolved.closure.outputs()["bin"]);
     assert_eq!(app.relative_executable(), Some(Path::new("file")));
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     symlink(format!("{RUNTIME}/file"), tmp.path().join("file")).unwrap();
     let nar = nar_from_directory(tmp.path(), |_| true).unwrap();
     fixture.add_nar(&resolved.closure.outputs()[app.output()], RUNTIME, nar);
@@ -221,7 +221,7 @@ fn sandboxed_app_checks_generated_imports_before_staging_and_on_replay() {
     allowed.replay(&receipt, &fixture.store, &clients).unwrap();
     // A concurrent staging of an empty store records the same receipt, and
     // a miss of the root alone is no failure.
-    let other = tempfile::tempdir().unwrap();
+    let other = temp_dir();
     let store = other.path().join("store");
     let (_, concurrent) = allowed
         .stage_recorded_concurrent(&store, &clients, |_, key| fixture.fetch(key))

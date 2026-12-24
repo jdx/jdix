@@ -210,3 +210,6 @@ fn same(opened: impl AsFd, stat: &Stat) -> io::Result<()> {
 fn changed(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+#[cfg(test)]
+mod tests;

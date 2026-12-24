@@ -758,6 +758,7 @@ pub(super) fn audit_store(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const A: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a";
@@ -776,7 +777,7 @@ mod tests {
         if !crate::test_support::with_descriptor_limit(64) {
             return;
         }
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let mut dir = tmp.path().join("out");
         for _ in 0..200 {
             dir.push("d");
@@ -792,7 +793,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn only_a_missing_output_does_not_exist() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let file = tmp.path().join("file");
         assert!(!exists(&file).unwrap());
         fs::write(&file, "").unwrap();
@@ -807,7 +808,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn opened_up_outputs_can_be_moved_and_read() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let outside = tmp.path().join("outside");
         fs::write(&outside, "").unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
@@ -887,7 +888,7 @@ mod tests {
     #[test]
     fn canonicalizes_modes_and_resets_mtimes_to_store_epoch() {
         use std::os::unix::fs::MetadataExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let root = tmp.path().join("out");
         let sub = root.join("dir");
         let bin = root.join("bin");
@@ -1015,7 +1016,7 @@ mod tests {
     #[test]
     fn audit_joins_strings_and_files_across_chunks() {
         let candidates = candidates();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let other = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
         // Move the entries over a chunk's end one step at a time, so that it
         // falls into a file, a name, a link's target and the framing.
@@ -1047,7 +1048,7 @@ mod tests {
     #[test]
     fn audit_scans_whole_chunks_not_every_string() {
         let candidates = candidates();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let root = tmp.path().join("out");
         fs::create_dir(&root).unwrap();
         for i in 0..500 {
@@ -1169,7 +1170,7 @@ mod tests {
 
     #[test]
     fn audit_hashes_the_nar_and_checks_links() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let root = tmp.path().join("out");
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(root.join("bin/run"), format!("#!{A}/bin/sh\n")).unwrap();
@@ -1352,7 +1353,7 @@ mod tests {
 
     #[test]
     fn audit_keeps_links_to_exactly_the_null_device() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let root = tmp.path().join("out");
         fs::create_dir_all(root.join("units")).unwrap();
         let unit = root.join("units/getty.service");
@@ -1424,7 +1425,7 @@ mod tests {
     /// is judged as before, and no path may continue through the device.
     #[test]
     fn a_link_to_a_null_device_link_gets_no_exception() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let root = tmp.path().join("out");
         fs::create_dir_all(root.join("wants")).unwrap();
         symlink("/dev/null", root.join("a.service")).unwrap();
@@ -1444,7 +1445,7 @@ mod tests {
     }
     #[test]
     fn audit_keeps_the_links_nixos_makes_to_system_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir();
         let candidates = candidates();
         for target in [
             "/proc/mounts",

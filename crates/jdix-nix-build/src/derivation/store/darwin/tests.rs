@@ -4,6 +4,7 @@
 
 use crate::derivation::host_system;
 use crate::derivation::store::{STORE, nix32};
+use crate::test_support::temp_dir;
 use crate::{BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -256,7 +257,7 @@ fn signed(path: &Path) -> bool {
 fn builds_in_a_relocated_store_and_restores_original_paths() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let json = serde_json::to_vec(&document("plain")).unwrap();
     let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs).unwrap();
@@ -311,7 +312,7 @@ fn independent_builds_overlap_and_keep_their_logs_apart() {
     use jdix_core::progress::{Event, Recorder};
 
     let _serial = serial();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let sh = format!("{TOOL}/bin/sh");
     let dep = json!({ "outputs": ["out"], "dynamicOutputs": {} });
@@ -376,7 +377,7 @@ fn independent_builds_overlap_and_keep_their_logs_apart() {
 fn saved_reference_graphs_describe_the_store_objects() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let nar_hash = |path: &Path| nix32(&crate::output::nar_digest::<Sha256>(path).unwrap().into());
     for object in &mut inputs.objects {
@@ -424,7 +425,7 @@ fn saved_reference_graphs_describe_the_store_objects() {
 fn references_continued_by_name_bytes_bind_to_their_input() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let mut doc = document(&format!("{TOOL}.d"));
     doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
@@ -452,7 +453,7 @@ fn references_continued_by_name_bytes_bind_to_their_input() {
 fn store_paths_outside_the_closure_are_text() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     // Not `eeee…`, which the scan takes for a scrubbed hash.
     let outside = "/nix/store/n3y1agsxk00472a1f0jwyp9jmzpy7xl8-source";
@@ -479,7 +480,7 @@ fn store_paths_outside_the_closure_are_text() {
 fn outputs_naming_the_canonical_store_directory_fail() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     // The builder can spell the private directory through /private.
     let mut doc = document("");
@@ -507,7 +508,7 @@ fn outputs_naming_the_canonical_store_directory_fail() {
 fn canonical_spellings_of_objects_are_restored_as_aliases() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let mut doc = document("");
     doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
@@ -534,7 +535,7 @@ fn canonical_spellings_of_objects_are_restored_as_aliases() {
 fn the_configd_profile_grants_only_that_service() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let configd = "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n";
     let build_as = |profile: Option<&str>, as_file: bool| {
@@ -573,7 +574,7 @@ fn the_configd_profile_grants_only_that_service() {
 fn failed_builders_report_their_status() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let mut doc = document("");
     doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
@@ -650,7 +651,7 @@ fn multi(script: Option<&str>) -> Vec<u8> {
 
 /// Build [MULTI] and read its `out`.
 fn build_multi(json: &[u8]) -> Result<String, BuildError> {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let graph = BuildGraph::from_json(json, MULTI, &builds, &inputs).unwrap();
     let outputs = graph.execute_trusted(&mut BuildCache::default())?;
@@ -776,7 +777,7 @@ fn taken_directory_names_are_left_for_unpredictable_ones() {
     );
     crate::derivation::store::remove_tree(Path::new(&top)).unwrap();
     // A link, which is not followed.
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = temp_dir();
     std::os::unix::fs::symlink(elsewhere.path(), &top).unwrap();
     let (name, used) = build_recording();
     assert_eq!(name, "88888");
@@ -800,7 +801,7 @@ fn taken_directory_names_are_left_for_unpredictable_ones() {
     used.insert("open", build_recording());
     fs::remove_dir(store).unwrap();
     // A link, even to a marked private directory.
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = temp_dir();
     fs::set_permissions(elsewhere.path(), fs::Permissions::from_mode(0o700)).unwrap();
     mark(elsewhere.path());
     std::os::unix::fs::symlink(elsewhere.path(), store).unwrap();
@@ -862,7 +863,7 @@ fn build_directories_are_created_privately_or_refused() {
         assert!(matches!(result, Ok(None)), "{result:?}");
     };
     // A parent another user could write to and is not sticky.
-    let open = tempfile::tempdir().unwrap();
+    let open = temp_dir();
     invalid(
         super::create_private(open.path(), "build", uid),
         "must belong to root",
@@ -899,7 +900,7 @@ fn build_directories_are_created_privately_or_refused() {
     assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o755);
     fs::remove_dir_all(&path).unwrap();
     // Neither was a link, which is not followed, or a file.
-    let target = tempfile::tempdir().unwrap();
+    let target = temp_dir();
     std::os::unix::fs::symlink(target.path(), &path).unwrap();
     taken(super::create_private(&tmp, &name, uid));
     assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
@@ -1434,7 +1435,7 @@ fn builder_output_is_reported_line_by_line() {
 fn outputs_may_be_unwritable_or_unreadable() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let mut doc = document("");
     doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
@@ -1482,7 +1483,7 @@ fn outputs_may_be_unwritable_or_unreadable() {
 fn links_nixos_makes_are_kept_and_relocated() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let root = tmp.path().canonicalize().unwrap();
     let (builds, inputs) = fixture(&root);
     let build = |target: &str| {
@@ -1550,7 +1551,7 @@ fn links_nixos_makes_are_kept_and_relocated() {
 fn builds_and_stages_symlink_root_outputs() {
     let _serial = serial();
     let _placed = Placed::claim();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let root = tmp.path().canonicalize().unwrap();
     let (builds, inputs) = fixture(&root);
 
