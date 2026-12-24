@@ -21,9 +21,13 @@ pub(crate) const SHORTEST_REFERENCE: usize = STORE.len() + 34;
 /// store path, including any dangling reference (`/nix/store/<32>-x`).
 pub(crate) const MAX_PREFIX_LEN: usize = SHORTEST_REFERENCE - 2;
 
-// Keep existing hash aliases stable across the introduction of compact names.
-const HASH_ALIAS_VERSION: u32 = 1;
-const MIN_HASH_LEN: usize = 26;
+/// Where the dash before a store path's name is.
+pub(crate) const NAME_AT: usize = STORE.len() + 32;
+
+const HASH_ALIAS_VERSION: u32 = 2;
+/// Digits of a digest, 40 bits, that identify an object together with its name.
+/// Two objects with the same name and digits get ranks instead.
+const MIN_HASH_LEN: usize = 8;
 /// Every dangling alias, and nothing relocation creates, starts with this
 /// byte. Object aliases start with an uppercase base32 digit.
 const RESERVED: u8 = b'_';
@@ -39,12 +43,6 @@ pub(crate) const MAX_DANGLING_BYTES: usize = MAX_DANGLING * (STORE.len() + 4096)
 /// relocation never creates.
 pub(crate) fn is_reserved(name: &[u8]) -> bool {
     name.first() == Some(&RESERVED)
-}
-
-/// Whether an object's name under the prefix comes from its store path and NAR
-/// hash, so that it can't stand for another object in any other prefix.
-pub(crate) fn is_hash_alias(name: &[u8]) -> bool {
-    name.len() >= MIN_HASH_LEN
 }
 
 /// Shared boundaries for validating a container before rewriting its bytes.
@@ -92,52 +90,57 @@ pub(super) fn first_reference(
     Ok(None)
 }
 
-fn hash_alias(path: &str, nar_hash: &str, len: usize) -> String {
+/// The first `len` digits of an object's digest.
+fn hash_digits(path: &str, nar_hash: &str, len: usize) -> String {
     let digest = Sha256::new()
         .chain_update(HASH_ALIAS_VERSION.to_be_bytes())
         .chain_update(path)
         .chain_update(nar_hash)
         .finalize();
-    let mut alias = BASE32_NOPAD.encode(&digest);
-    alias.truncate(len);
-    if len > alias.len() {
-        alias.extend(std::iter::repeat_n('_', len - alias.len()));
-    }
-    alias
+    let mut digits = BASE32_NOPAD.encode(&digest);
+    digits.truncate(len);
+    digits
 }
 
-// A store path that names no object of the closure: the reserved byte and
-// lowercase base32 of a digest of the path alone, padded like hash aliases.
-// The same reference gets the same alias in every relocation and replay.
+/// A store path that names no object of the closure: the reserved byte and
+/// lowercase base32 of a digest of the path alone, then the name from its dash
+/// on. Without room for that, as much of the end of the name as fits. The same
+/// reference gets the same alias in every relocation and replay.
 fn dangling_alias(path: &str, len: usize) -> String {
+    let name = path.len() - NAME_AT;
     let digest = Sha256::new()
         .chain_update(b"mise-pkg-dangling-v1\0")
         .chain_update(path)
         .finalize();
     let mut alias = String::from(RESERVED as char);
     alias.push_str(&BASE32_NOPAD.encode(&digest).to_ascii_lowercase());
-    alias.truncate(len);
-    if len > alias.len() {
-        alias.extend(std::iter::repeat_n('_', len - alias.len()));
-    }
+    alias.truncate(len.saturating_sub(name).max(1));
+    alias.push_str(&path[path.len() - (len - alias.len())..]);
     alias
 }
 
-// Use the same single-case alphabet as hash aliases. Dividing out one
-// digit at a time avoids computing 32^len, which can overflow usize.
-fn compact_alias(len: usize, mut rank: usize) -> io::Result<String> {
+/// `rank` in `len` digits of the same single-case alphabet as digests, which
+/// must fit.
+fn rank_digits(len: usize, mut rank: usize) -> String {
     const DIGITS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut alias = vec![0; len];
-    for byte in alias.iter_mut().rev() {
+    let mut digits = vec![0; len];
+    for byte in digits.iter_mut().rev() {
         *byte = DIGITS[rank % DIGITS.len()];
         rank /= DIGITS.len();
     }
-    if rank != 0 {
-        return Err(unsupported(format!(
-            "too many objects for {len}-byte aliases, use a shorter prefix"
-        )));
-    }
-    Ok(String::from_utf8(alias).expect("ASCII base32 digits"))
+    debug_assert_eq!(rank, 0);
+    String::from_utf8(digits).expect("ASCII base32 digits")
+}
+
+/// How many digits number `count` objects.
+fn rank_len(count: usize) -> usize {
+    count.saturating_sub(1).checked_ilog(32).unwrap_or(0) as usize + 1
+}
+
+/// Whether `name` continues one of `names`, or one of them continues it.
+fn continues(names: &BTreeSet<String>, name: &str) -> bool {
+    (1..name.len()).any(|len| names.contains(&name[..len]))
+        || (names.range(name.to_owned()..).next()).is_some_and(|other| other.starts_with(name))
 }
 
 pub(crate) fn name_byte(b: u8) -> bool {
@@ -199,6 +202,10 @@ fn sources<'a>(
 
 pub(crate) struct Paths {
     pub by_source: BTreeMap<String, PathBuf>,
+    /// Whether the local names come from digests of the objects.
+    hashed: bool,
+    /// Whether every local name ends with the whole name of its object.
+    whole: bool,
     /// The directory of [Self::store], which renames the store directory
     /// only, so it maps every store path, not just the closure's.
     store: Option<PathBuf>,
@@ -227,13 +234,9 @@ impl Paths {
     pub fn new(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
         let root = prefix.as_os_str().as_bytes();
         let sources = sources(prefix, closure)?;
-        // Each width has an independent namespace inside this empty prefix.
-        // BTreeMap visits full store paths in canonical order regardless of
-        // the caller's traversal order. Adding an object can change ranks.
-        let mut next_rank = [0; MIN_HASH_LEN];
-        let mut paths = BTreeMap::new();
-        let mut names = BTreeSet::new();
-        for (path, nar_hash) in sources {
+        // How many objects have an alias of each length.
+        let mut widths = BTreeMap::<usize, usize>::new();
+        for path in sources.keys() {
             let len = path.len().saturating_sub(root.len() + 1);
             if !(1..=255).contains(&len) {
                 return Err(unsupported(format!(
@@ -241,20 +244,81 @@ impl Paths {
                     path.len() - 2
                 )));
             }
-            let alias = if len < MIN_HASH_LEN {
-                let alias = compact_alias(len, next_rank[len])?;
-                next_rank[len] += 1;
-                alias
-            } else {
-                hash_alias(path, nar_hash, len)
+            *widths.entry(len).or_default() += 1;
+        }
+        // An alias ends like the path it replaces, from the dash before the
+        // name on. A linker lets a string that equals the end of another one
+        // share its bytes, so `16.2.0` can be the end of a path to
+        // `gcc-16.2.0`, and must stay as it is. The digits before the name tell
+        // the objects apart. Every alias has as many, so none continues
+        // another. They are the start of a digest or, in a longer prefix, the
+        // object's rank.
+        let room = NAME_AT.saturating_sub(root.len() + 1);
+        let hashed = room >= MIN_HASH_LEN && {
+            let mut seen = BTreeSet::new();
+            sources.iter().all(|(path, nar_hash)| {
+                seen.insert((hash_digits(path, nar_hash, room), &path[NAME_AT..]))
+            })
+        };
+        let whole = room >= rank_len(sources.len());
+        let mut paths = BTreeMap::new();
+        let mut names = BTreeSet::new();
+        // BTreeMap visits full store paths in canonical order regardless of
+        // the caller's traversal order. Adding an object can change ranks.
+        let mut ranked: Vec<_> = sources.into_iter().enumerate().collect();
+        if !hashed && !whole {
+            // A short alias blocks all longer ones that start with it, so it
+            // is chosen first.
+            ranked.sort_by_key(|(_, (path, _))| path.len());
+        }
+        for (rank, (path, nar_hash)) in ranked {
+            let len = path.len() - (root.len() + 1);
+            let named = |digits: String| {
+                let rest = &path[path.len() - (len - digits.len())..];
+                digits + rest
             };
-            if is_reserved(alias.as_bytes()) || !names.insert(alias.clone()) {
+            let alias = if hashed {
+                named(hash_digits(path, nar_hash, room))
+            } else if whole {
+                named(rank_digits(room, rank))
+            } else {
+                // Too little room for that. Each length has ranks of its own,
+                // which only take as much of the names as they need.
+                let digits = rank_len(widths[&len]);
+                if digits > len {
+                    return Err(unsupported(format!(
+                        "too many objects for {len}-byte aliases, use a shorter prefix"
+                    )));
+                }
+                let digits = digits.max(room.min(len));
+                // At most all other names have the first of these. The others
+                // differ in the first digit.
+                let ranks = 32_usize.saturating_pow(digits as u32);
+                let mut free = (0..=names.len())
+                    .chain((1..32).map(|n| ranks / 32 * n))
+                    .map(|n| rank.wrapping_add(n) % ranks)
+                    .map(|rank| named(rank_digits(digits, rank)))
+                    .filter(|alias| !names.contains(&alias.to_ascii_lowercase()));
+                // If possible one that no other name continues: a reference
+                // to a path that continues this object's would name the other.
+                let first = free.next();
+                let alone = |alias: &String| !continues(&names, &alias.to_ascii_lowercase());
+                first
+                    .clone()
+                    .filter(alone)
+                    .or_else(|| free.find(alone))
+                    .or(first)
+                    .ok_or_else(|| invalid(format!("alias collision for {path}")))?
+            };
+            if is_reserved(alias.as_bytes()) || !names.insert(alias.to_ascii_lowercase()) {
                 return Err(invalid(format!("alias collision for {path}")));
             }
             paths.insert(path.clone(), prefix.join(alias));
         }
         Ok(Self {
             by_source: paths,
+            hashed,
+            whole,
             store: None,
             physical_store_depth: None,
             dangling: Some(Dangling {
@@ -262,6 +326,30 @@ impl Paths {
                 found: Mutex::default(),
             }),
         })
+    }
+
+    /// Whether the objects' local names come from their store paths and NAR
+    /// hashes, so that none can stand for another object in any other prefix.
+    pub fn hashed(&self) -> bool {
+        self.hashed
+    }
+
+    /// Whether [Self::rewrite] keeps the name of every store path, from the
+    /// dash before it on.
+    pub(super) fn keeps_names(&self) -> bool {
+        self.whole
+    }
+
+    /// The longest prefix with which [Self::rewrite] keeps the reference `key`
+    /// from `offset` on, which is in its name or at the dash before it.
+    pub(super) fn longest_prefix_keeping(&self, key: &str, offset: usize) -> usize {
+        // Objects whose paths are equally long share their ranks.
+        let digits = self.object(key).map_or(1, |(path, _)| {
+            let same = self.by_source.keys().filter(|p| p.len() == path.len());
+            rank_len(same.count())
+        });
+        let whole = NAME_AT - 1 - rank_len(self.by_source.len());
+        whole.max(offset - 1 - digits)
     }
 
     /// The dangling references rewritten so far, in store path order.
@@ -289,23 +377,6 @@ impl Paths {
                 "prefix cannot fit dangling store reference {key} (maximum {} bytes; at most {MAX_PREFIX_LEN} bytes fits every store path), use a shorter prefix",
                 key.len() - 2
             )));
-        }
-        let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
-        let (found, bytes) = &mut *found;
-        if !found.contains(key) {
-            if found.len() == MAX_DANGLING {
-                return Err(unsupported(format!(
-                    "more than {MAX_DANGLING} dangling store references"
-                )));
-            }
-            if *bytes + key.len() > MAX_DANGLING_BYTES {
-                return Err(unsupported(format!(
-                    "more than {MAX_DANGLING_BYTES} bytes of dangling store references, at {}-...",
-                    &key[..STORE.len() + 32]
-                )));
-            }
-            *bytes += key.len();
-            found.insert(key.to_owned());
         }
         let mut target = dangling.prefix.clone();
         target.push(b'/');
@@ -367,6 +438,8 @@ impl Paths {
             .collect();
         Ok(Self {
             by_source,
+            hashed: false,
+            whole: true,
             store: Some(prefix.to_owned()),
             physical_store_depth,
             dangling: None,
@@ -532,22 +605,59 @@ impl Paths {
             let start = range.start;
             offset = range.end;
             let key = std::str::from_utf8(&bytes[start..offset]).unwrap();
-            let target = match self.target(key) {
-                Some(target) => target.as_os_str().as_bytes().to_vec(),
-                None => match self.suffixed(key)? {
-                    Some(target) => target,
-                    // A store rename maps every valid path it accepts, so
-                    // this is unmapped there, as it has no dangling namespace.
-                    None => self.dangling_target(key)?,
-                },
-            };
-            if target.len() != offset - start {
-                return Err(invalid(format!("{key} maps to a path of another length")));
-            }
+            let target = self.replacement(key)?;
+            self.record_dangling(key)?;
             bytes[start..offset].copy_from_slice(&target);
             last = Some(offset);
         }
         Ok(last)
+    }
+
+    /// Note a reference that [Self::rewrite] points at a path that does not
+    /// exist.
+    fn record_dangling(&self, key: &str) -> io::Result<()> {
+        let Some(dangling) = &self.dangling else {
+            return Ok(());
+        };
+        if self.target(key).is_some() || self.suffixed(key)?.is_some() {
+            return Ok(());
+        }
+        let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
+        let (found, bytes) = &mut *found;
+        if !found.contains(key) {
+            if found.len() == MAX_DANGLING {
+                return Err(unsupported(format!(
+                    "more than {MAX_DANGLING} dangling store references"
+                )));
+            }
+            if *bytes + key.len() > MAX_DANGLING_BYTES {
+                return Err(unsupported(format!(
+                    "more than {MAX_DANGLING_BYTES} bytes of dangling store references, at {}-...",
+                    &key[..STORE.len() + 32]
+                )));
+            }
+            *bytes += key.len();
+            found.insert(key.to_owned());
+        }
+        Ok(())
+    }
+
+    /// What [Self::rewrite] writes over the scanned reference `key`, as long
+    /// as that.
+    pub(super) fn replacement(&self, key: &str) -> io::Result<Vec<u8>> {
+        let target = match self.target(key) {
+            Some(target) => target.as_os_str().as_bytes().to_vec(),
+            None => match self.suffixed(key)? {
+                Some(target) => target,
+                // A store rename maps every valid path it accepts, so
+                // this is unmapped there, as it has no dangling namespace.
+                None => self.dangling_target(key)?,
+            },
+        };
+        if target.len() != key.len() {
+            return Err(invalid(format!("{key} maps to a path of another length")));
+        }
+        Ok(target)
     }
 
     /// Rename the store directory where the shell script `bytes` names it
@@ -901,23 +1011,31 @@ mod tests {
     #[test]
     fn object_aliases_never_enter_the_dangling_namespace() {
         for len in 1..MIN_HASH_LEN {
-            for rank in [0, 1, 31, 32, 1023] {
-                if let Ok(alias) = compact_alias(len, rank) {
-                    assert!(!is_reserved(alias.as_bytes()), "{alias}");
-                }
+            for rank in [0, 1, 31] {
+                assert!(!is_reserved(rank_digits(len, rank).as_bytes()));
             }
         }
-        let path = "/nix/store/00000000000000000000000000000000-x";
+        let path = "/nix/store/00000000000000000000000000000000-x-1.0";
         let nar = format!("sha256:{}", "0".repeat(52));
-        for len in MIN_HASH_LEN..=255 {
-            assert!(!is_reserved(hash_alias(path, &nar, len).as_bytes()));
+        for len in MIN_HASH_LEN..NAME_AT {
+            assert!(!is_reserved(hash_digits(path, &nar, len).as_bytes()));
         }
-        for len in 1..=255 {
+        for len in 1..path.len() {
             let alias = dangling_alias(path, len);
             assert!(is_reserved(alias.as_bytes()));
             assert_eq!(alias.len(), len);
             assert!(alias.bytes().all(name_byte) && alias != "." && alias != "..");
             assert_eq!(alias, dangling_alias(path, len));
+            // It ends like the path, with the whole name if that fits.
+            assert!(path.ends_with(&alias[len.saturating_sub(6).max(1)..]));
+        }
+    }
+
+    #[test]
+    fn ranks_take_as_many_digits_as_their_count_needs() {
+        for (count, len) in [(1, 1), (32, 1), (33, 2), (1024, 2), (1025, 3)] {
+            assert_eq!(rank_len(count), len);
+            assert_eq!(rank_digits(len, count - 1).len(), len);
         }
     }
 }

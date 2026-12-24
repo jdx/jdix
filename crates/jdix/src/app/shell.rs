@@ -155,6 +155,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
                 let r = store::find_realised(&session.root, &path)?.ok_or_else(|| {
                     Error::msg(format!("path '{path}' is not valid in jdix's store"))
                 })?;
+                super::build::warn_outdated(&session, &path, &r);
                 bins.push(r.path.join("bin"));
             }
         }

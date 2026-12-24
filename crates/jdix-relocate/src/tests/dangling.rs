@@ -115,7 +115,7 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     let mut text = format!("PATH={long}:/bin").into_bytes();
     assert!(paths.rewrite(&mut text).unwrap());
     assert_eq!(text.len(), long.len() + 10);
-    assert!(text.starts_with(b"PATH=/home/user/.p/_") && text.ends_with(b"_:/bin"));
+    assert!(text.starts_with(b"PATH=/home/user/.p/_") && text.ends_with(b"ong:/bin"));
     assert!(paths.dangling().contains(&long));
     // A store directory keeps every name, so a path outside the closure
     // moves with the directory, where it is just as absent, and records

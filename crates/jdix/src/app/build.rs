@@ -294,6 +294,16 @@ fn build_one(session: &Session, target: Target<'_>) -> Result<Built> {
     })
 }
 
+/// Say so if an earlier version of jdix made a realised path, which only the
+/// flake can replace.
+pub(super) fn warn_outdated(session: &Session, path: &str, realised: &Realised) {
+    if store::is_outdated(&session.root, realised) {
+        super::warn(&format!(
+            "an earlier jdix relocated '{path}', and some of its programs can show wrong text; build it from its flake again"
+        ));
+    }
+}
+
 // A store path installable names an object jdix already realised.
 fn built_store_path(session: &Session, path: &str) -> Result<Built> {
     let found = store::find_realised(&session.root, path)?.ok_or_else(|| {
@@ -301,6 +311,7 @@ fn built_store_path(session: &Session, path: &str) -> Result<Built> {
             "path '{path}' is not valid in jdix's store; build it from its flake first"
         ))
     })?;
+    warn_outdated(session, path, &found);
     Ok(Built {
         drv_path: String::new(),
         outputs: vec![("out".into(), found)],

@@ -296,6 +296,10 @@ impl ClosurePlan {
         let mut built = Vec::new();
         let closure = match &self.graph {
             Some(graph) => {
+                // The caller has refused what it doesn't allow by now, and
+                // nothing has been built.
+                #[cfg(target_os = "linux")]
+                graph.check_network(&self.network_builds)?;
                 let mut fetcher = upstream.into_fetcher();
                 if let Some(proxy) = &self.public_go_proxy {
                     fetcher = fetcher.with_public_go_proxy(proxy);

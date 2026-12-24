@@ -21,7 +21,7 @@ mod fontconfig;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
 pub(crate) use existing::{Checks, Existing, check_host};
-pub(crate) use fontconfig::DirectoryTimes;
+pub(crate) use fontconfig::directory_time;
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -521,6 +521,9 @@ impl CopyState {
                     reader.get_ref().read_exact_at(buffer, at)
                 })
             })?;
+        }
+        if !paths.renames_store() {
+            binary::check_large_strings(reader.get_ref(), size, paths)?;
         }
         let mut hash = file_digest(executable);
         let (renamed, file) = match &self.existing {
