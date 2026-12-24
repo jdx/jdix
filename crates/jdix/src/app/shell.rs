@@ -10,6 +10,7 @@ use jdix_nix_build::{AppProgram, Installable as Select};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +34,41 @@ fn exec(mut command: Command, shown: &OsStr) -> Result<()> {
         shown.to_string_lossy(),
         strerror(&err)
     )))
+}
+
+/// Whether this process may execute the file `path`.
+fn executable(path: &PathBuf) -> bool {
+    path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+/// The program of the first of `bins` that has the command `name`. Refuse it
+/// if it leads out of jdix's store, as [run] does. A package may link to a few
+/// paths of the system, such as `/var/lib/cups`, and what is there isn't the
+/// package's. None for a command that no package has: it is looked up in the
+/// user's own `PATH`.
+fn package_program(name: &OsStr, bins: &[PathBuf], root: &Path) -> Result<Option<PathBuf>> {
+    if name.as_bytes().contains(&b'/') {
+        return Ok(None);
+    }
+    let Some(program) = bins.iter().map(|bin| bin.join(name)).find(executable) else {
+        return Ok(None);
+    };
+    let refuse = |why: String| {
+        let name = name.to_string_lossy();
+        Err(Error::msg(format!("unable to execute '{name}': {why}")))
+    };
+    let (target, root) = match (program.canonicalize(), root.canonicalize()) {
+        (Ok(target), Ok(root)) => (target, root),
+        (Err(error), _) | (_, Err(error)) => return refuse(strerror(&error)),
+    };
+    if target.starts_with(root) || target.starts_with("/nix/store") {
+        return Ok(Some(program));
+    }
+    refuse(format!(
+        "{} leads to {}, which is not in jdix's store",
+        program.display(),
+        target.display()
+    ))
 }
 
 /// Set the drivers' variables for a program that inherits this environment.
@@ -133,8 +169,11 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
         Some(argv) if !argv.is_empty() => argv,
         _ => vec![std::env::var_os("SHELL").unwrap_or_else(|| "bash".into())],
     };
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]).env("PATH", path);
+    // Start the file that was checked. A search in `PATH` could go on to
+    // another package's if this one doesn't start.
+    let program = package_program(&argv[0], &bins, &session.root)?;
+    let mut command = Command::new(program.as_deref().map_or(&*argv[0], Path::as_os_str));
+    command.arg0(&argv[0]).args(&argv[1..]).env("PATH", path);
     if gpu {
         let source = || gpu::choose(ctx, &evaluations);
         supply(
@@ -369,15 +408,12 @@ fn as_script(argv: &[OsString], env: &BTreeMap<OsString, OsString>) -> Option<Co
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     let program = Path::new(&argv[0]);
-    let runs = |path: &PathBuf| {
-        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
-    };
     let file = if argv[0].as_bytes().contains(&b'/') {
         program.to_owned()
     } else {
         std::env::split_paths(env.get(OsStr::new("PATH"))?)
             .map(|dir| dir.join(program))
-            .find(runs)?
+            .find(executable)?
     };
     // Like Bash, take a file with a NUL in its first line for a binary.
     let mut head = Vec::new();
