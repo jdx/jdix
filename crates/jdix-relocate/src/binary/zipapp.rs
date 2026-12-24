@@ -28,17 +28,87 @@ pub(super) fn script(bytes: &[u8]) -> Option<usize> {
     {
         return None;
     }
-    (archive.range.end == bytes.len() && archive.is_sound(bytes)).then_some(start)
+    (archive.range.end == bytes.len() && archive.is_sound(bytes, Inside::References))
+        .then_some(start)
 }
 
-/// The last ZIP archive in an ELF image, if it is [Archive::is_sound]. It may
-/// be a resource in the image's data, or follow the image.
+/// The only ZIP archive in an ELF image, if it is [Archive::is_sound] and
+/// holds nothing that could hide a store reference ([Inside::Everything]). It
+/// may be a resource in the image's data, or follow the image.
 pub(super) fn in_elf(bytes: &[u8]) -> Option<Range<usize>> {
     if !bytes.starts_with(b"\x7fELF") {
         return None;
     }
     let archive = Archive::find(bytes)?;
-    archive.is_sound(bytes).then_some(archive.range)
+    // Another archive, before this one or in its comment, has checksums too.
+    let only = headers(bytes).all(|at| archive.headers.binary_search(&at).is_ok());
+    (only && archive.is_sound(bytes, Inside::Everything)).then_some(archive.range)
+}
+
+/// What a sound archive must not have inside.
+#[derive(Clone, Copy, PartialEq)]
+enum Inside {
+    /// Store references in plain text, also in inflated members.
+    References,
+    /// Also none in UTF-16, and no member that is an archive or compressed
+    /// itself, where a reference would go unseen.
+    Everything,
+}
+
+impl Inside {
+    fn is_in(self, bytes: &[u8]) -> bool {
+        paths::next_reference(bytes, 0).is_some()
+            || self == Self::Everything && has_wide_reference(bytes)
+    }
+}
+
+/// Where a header of a ZIP member starts, in front of the member or in a
+/// central directory. A program that reads ZIP files has the signatures too,
+/// so the version and the name must also look like those of a member.
+fn headers(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    memmem::find_iter(bytes, b"PK").filter(|&at| {
+        let rest = &bytes[at..];
+        let (fixed, version, len) = match rest.get(2..4) {
+            Some([3, 4]) => (LOCAL, 4, 26),
+            Some([1, 2]) => (CENTRAL, 6, 28),
+            _ => return false,
+        };
+        let Some((header, name)) = rest.split_at_checked(fixed) else {
+            return false;
+        };
+        let name = &name[..name.len().min(short(header, len)).min(NAME)];
+        // APPNOTE has versions up to 6.3.
+        header[version] <= 63 && !name.is_empty() && !name.contains(&0)
+    })
+}
+
+/// Whether there is a store reference in UTF-16, of either byte order: from
+/// the first slash to the last character, every other byte is zero in both.
+fn has_wide_reference(bytes: &[u8]) -> bool {
+    memmem::find_iter(bytes, b"/\0n\0i\0x\0/\0s\0t\0o\0r\0e\0/").any(|at| {
+        let wide = &bytes[at..bytes.len().min(at + 2 * REFERENCE)];
+        let text: Vec<u8> = wide.iter().copied().step_by(2).collect();
+        wide.iter().skip(1).step_by(2).all(|&byte| byte == 0)
+            && paths::next_reference(&text, 0).is_some()
+    })
+}
+
+/// Whether contents that start with `head` are an archive or compressed.
+fn is_packed(head: &[u8]) -> bool {
+    let magic: [&[u8]; 8] = [
+        b"\x1f\x8b",           // gzip
+        b"\xfd7zXZ\0",         // xz
+        b"\x28\xb5\x2f\xfd",   // zstd
+        b"BZh",                // bzip2
+        b"\x04\x22\x4d\x18",   // LZ4
+        b"7z\xbc\xaf\x27\x1c", // 7-Zip
+        b"\x5d\0\0",           // LZMA
+        b"PK\x05\x06",         // an empty ZIP; others have [headers]
+    ];
+    // RFC 1950. `x^` is also text, but few files start with it.
+    let zlib = matches!(head, [0x78, 0x01 | 0x5e | 0x9c | 0xda, ..]);
+    zlib || magic.iter().any(|magic| head.starts_with(magic))
+        || head.get(257..262) == Some(b"ustar")
 }
 
 struct Archive<'a> {
@@ -48,6 +118,8 @@ struct Archive<'a> {
     members: Vec<Member<'a>>,
     /// Where the central directory starts.
     central: usize,
+    /// Where each header of a member starts, sorted.
+    headers: Vec<usize>,
 }
 
 struct Member<'a> {
@@ -64,15 +136,22 @@ const END: usize = 22;
 const CENTRAL: usize = 46;
 const LOCAL: usize = 30;
 
+/// How much of a name [headers] looks at.
+const NAME: usize = 256;
+
+/// The directory, a hash, its dash and one more byte are enough to tell a
+/// reference.
+const REFERENCE: usize = "/nix/store/".len() + 34;
+
 impl<'a> Archive<'a> {
     /// Whether the archive is accounted for to its last byte and has no store
     /// reference, also not in inflated contents: members back to back from its
     /// start to the central directory, the same fields in both headers of each,
     /// and contents that match their size and CRC-32. ZIP64, encryption, data
     /// descriptors and methods other than stored and deflated are not read.
-    fn is_sound(&self, bytes: &[u8]) -> bool {
+    fn is_sound(&self, bytes: &[u8], inside: Inside) -> bool {
         // Names, comments, extra fields and stored contents.
-        if paths::next_reference(&bytes[self.range.clone()], 0).is_some() {
+        if inside.is_in(&bytes[self.range.clone()]) {
             return false;
         }
         // Members that add up to more would take unbounded time to read.
@@ -83,7 +162,7 @@ impl<'a> Archive<'a> {
                 return false;
             };
             left = rest;
-            if member.start != at || !member.is_sound() {
+            if member.start != at || !member.is_sound(inside) {
                 return false;
             }
             at = member.end;
@@ -110,6 +189,7 @@ impl<'a> Archive<'a> {
         let base = central.checked_sub(long(record, 16)?)?;
         let mut records = &bytes[central..end];
         let mut members = Vec::with_capacity(count);
+        let mut headers = Vec::with_capacity(2 * count);
         for _ in 0..count {
             let fixed = records.get(..CENTRAL)?;
             let len = CENTRAL + short(fixed, 28) + short(fixed, 30) + short(fixed, 32);
@@ -136,6 +216,7 @@ impl<'a> Archive<'a> {
             }
             let from = LOCAL + name.len() + short(header, 28);
             let to = from.checked_add(long(fixed, 20)?)?;
+            headers.extend([start, end - records.len()]);
             members.push(Member {
                 start,
                 end: start + to,
@@ -147,12 +228,14 @@ impl<'a> Archive<'a> {
             records = records.get(len..)?;
         }
         members.sort_unstable_by_key(|member| member.start);
+        headers.sort_unstable();
         // Offsets count from the start of the file or of the archive.
         let first = members.first()?.start;
         (records.is_empty() && (base == 0 || base == first)).then_some(Self {
             range: first..stop,
             members,
             central,
+            headers,
         })
     }
 }
@@ -173,25 +256,31 @@ fn long(bytes: &[u8], at: usize) -> Option<usize> {
 
 impl Member<'_> {
     /// Whether the contents have the recorded size and CRC-32 and, once
-    /// inflated, no store reference.
-    fn is_sound(&self) -> bool {
+    /// inflated, nothing of `inside`.
+    fn is_sound(&self, inside: Inside) -> bool {
         let mut crc = Crc::new();
         if self.deflated {
-            if self.inflate(&mut crc).is_none() {
+            if self.inflate(&mut crc, inside).is_none() {
                 return false;
             }
         } else {
+            // The caller looked for references and headers.
+            if inside == Inside::Everything && is_packed(self.data) {
+                return false;
+            }
             crc.update(self.data);
         }
         crc.sum() == self.crc && crc.amount() == self.size
     }
 
     /// Read the deflated contents in pieces. `None` if they are damaged, have
-    /// a reference or are longer than recorded, or if data follows them.
-    fn inflate(&self, crc: &mut Crc) -> Option<()> {
-        // The directory, a hash, its dash and one more byte are enough to
-        // tell a reference, so one less is kept from the piece before.
-        const KEPT: usize = "/nix/store/".len() + 33;
+    /// something of `inside` or are longer than recorded, or if data follows
+    /// them.
+    fn inflate(&self, crc: &mut Crc, inside: Inside) -> Option<()> {
+        // Enough from the piece before for a header or a reference in UTF-16
+        // that ends in the next one.
+        const KEPT: usize = CENTRAL + NAME;
+        const _: () = assert!(KEPT >= 2 * REFERENCE);
         let mut stream = Decompress::new(false);
         let mut buffer = vec![0; KEPT + (64 << 10)];
         let mut kept = 0;
@@ -207,9 +296,11 @@ impl Member<'_> {
             let new = (stream.total_out() - written) as usize;
             let filled = kept + new;
             crc.update(&buffer[kept..filled]);
-            if paths::next_reference(&buffer[..filled], 0).is_some()
-                || stream.total_out() > u64::from(self.size)
-            {
+            let read_so_far = &buffer[..filled];
+            let hides = inside == Inside::Everything
+                && (written == 0 && is_packed(read_so_far)
+                    || headers(read_so_far).next().is_some());
+            if hides || inside.is_in(read_so_far) || stream.total_out() > u64::from(self.size) {
                 return None;
             }
             if status == Status::StreamEnd {

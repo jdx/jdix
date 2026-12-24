@@ -339,9 +339,10 @@ impl Report {
 /// A ZIP or tar archive whose bytes would change is refused, as its checksums
 /// cover them. A script before a ZIP, as in an Erlang escript or a Python
 /// zipapp, is rewritten if the store paths are only in the script, which no
-/// checksum covers: members are inflated to look for others. So is an ELF
-/// image that has a ZIP in its data or after it, if every store path is outside
-/// that archive.
+/// checksum covers: members are inflated to look for others, but an archive or
+/// compressed data in a member is not read. So is an ELF image that has one ZIP
+/// in its data or after it, if every store path is outside that archive. It is
+/// refused if a member is an archive or compressed itself.
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.
