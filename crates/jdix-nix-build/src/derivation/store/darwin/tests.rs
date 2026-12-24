@@ -1461,7 +1461,20 @@ fn outputs_may_be_unwritable_or_unreadable() {
         fs::read_to_string(out.join("closed/data")).unwrap(),
         "data\n"
     );
-    assert_eq!(outputs["dev"].object.path.read_dir().unwrap().count(), 0);
+    let dev = &outputs["dev"].object.path;
+    assert_eq!(dev.read_dir().unwrap().count(), 0);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    for (path, expected) in [
+        (out.clone(), 0o555),
+        (out.join("closed"), 0o555),
+        (out.join("closed/data"), 0o444),
+        (dev.clone(), 0o555),
+    ] {
+        assert_eq!(mode(&path), expected, "{}", path.display());
+    }
+    // They can be removed all the same.
+    crate::derivation::store::remove_tree(&builds).unwrap();
+    assert!(!builds.exists());
 }
 
 /// A disabled systemd unit, `/etc/mtab`, `/etc/cups` and `/etc/egl`.

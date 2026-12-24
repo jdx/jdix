@@ -10,9 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use temp::TempDir;
 
+#[path = "store/modes.rs"]
+mod modes;
 #[path = "store/multi.rs"]
 mod multi;
+#[path = "support/temp.rs"]
+mod temp;
 
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
@@ -172,10 +177,12 @@ fn builder_logs_go_to_stderr() {
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn builds_at_store_paths_detects_references_and_relocates() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let inputs = inputs(&root.join("objects"), &shell);
@@ -347,10 +354,12 @@ fn only_x86_64_linux_also_builds_for_i686_linux() {
 #[test]
 #[ignore = "requires Linux Bubblewrap, util-linux and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn builders_see_the_machine_of_their_system() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let inputs = inputs(&root.join("objects"), &shell);
@@ -374,10 +383,12 @@ fn builders_see_the_machine_of_their_system() {
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn outputs_may_be_unwritable_or_unreadable() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let inputs = inputs(&root.join("objects"), &shell);
@@ -409,10 +420,12 @@ fn outputs_may_be_unwritable_or_unreadable() {
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn a_derivation_home_reaches_the_builder_without_access_to_it() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let inputs = inputs(&root.join("objects"), &shell);
@@ -435,10 +448,12 @@ fn a_derivation_home_reaches_the_builder_without_access_to_it() {
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn reference_lists_of_ordinary_derivations_are_enforced() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let inputs = inputs(&root.join("objects"), &shell);
@@ -526,10 +541,12 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
     if jdix_nix_build::check_sandbox().is_err() {
         return;
     }
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     // Build a tiny static helper so this test runs on any Linux CI runner with
     // Bubblewrap and a static libc, without needing an external BusyBox binary.
@@ -798,10 +815,12 @@ fn links_to_system_files_build_and_relocate_in_bubblewrap() {
     const MASK_DRV: &str = "88888888888888888888888888888888-units.drv";
     const MASK_OUT: &str = "/nix/store/99999999999999999999999999999999-units";
     const MASK_DEV: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-units-dev";
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let source = root.join("mask.c");
     // mask OUT DEV (NAME TARGET)...: a directory with the links in each
@@ -937,10 +956,12 @@ fn discards_stray_builder_entries_in_store_without_promoting_them() {
     if jdix_nix_build::check_sandbox().is_err() {
         return;
     }
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let helper_c = root.join("helper.c");
     fs::write(

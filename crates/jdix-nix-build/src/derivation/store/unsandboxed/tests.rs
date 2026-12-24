@@ -415,11 +415,17 @@ chmod 555 "$out""#;
         fs::read_link(target.join("lib")).unwrap(),
         Path::new("bin/tool")
     );
-    let mode = fs::metadata(target.join("bin/tool"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o111, 0o111);
+    for (path, expected) in [
+        (".", 0o555),
+        ("bin", 0o555),
+        ("hidden", 0o555),
+        ("bin/tool", 0o555),
+        ("bin/exec-only", 0o555),
+        ("hidden/data", 0o444),
+    ] {
+        let mode = fs::metadata(target.join(path)).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o7777, expected, "{path}");
+    }
     // Copied out under the claim, which then removed it from the store.
     assert!(fixture.store.join(OUT).symlink_metadata().is_err());
     assert_eq!(fixture.claims(), 0);
@@ -735,7 +741,7 @@ fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
     )
     .unwrap();
     fs::write(replacement.path.join("data"), "replaced").unwrap();
-    crate::output::canonicalize(&replacement.path, 0).unwrap();
+    crate::output::canonicalize(&replacement.path).unwrap();
     let digest = crate::output::nar_digest::<sha2::Sha256>(&replacement.path).unwrap();
     replacement.nar_hash = crate::derivation::store::nix32(&digest.into());
     crate::closure::publish_in_system_store(vec![replacement], &fixture.open().unwrap()).unwrap();

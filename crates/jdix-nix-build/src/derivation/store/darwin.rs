@@ -563,11 +563,11 @@ impl StorePlan {
             if !(meta.is_dir() || meta.is_file() || meta.is_symlink()) {
                 return Err(BuildError::Output(target));
             }
-            output::open_up(&built, 0)?;
+            output::open_up(&built)?;
             jdix_relocate::restore_store(&built, &target, store, &objects).map_err(|error| {
                 BuildError::Invalid(format!("restoring {STORE}{name}: {error}"))
             })?;
-            output::canonicalize(&target, 0)?;
+            output::canonicalize(&target)?;
         }
         self.audit()
     }

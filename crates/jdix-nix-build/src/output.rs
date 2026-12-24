@@ -7,6 +7,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod modes;
+
 /// Hash sorted relative paths, entry kinds, file and directory modes and payloads. Links
 /// contribute their targets as written, never the target file's contents.
 pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildError> {
@@ -517,35 +520,6 @@ fn executable(meta: &fs::Metadata) -> Option<bool> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const STORE_MTIME: rustix::fs::Timespec = rustix::fs::Timespec {
-    tv_sec: 1,
-    tv_nsec: 0,
-};
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn normalize_mtime(path: &Path) -> std::io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
-    utimensat(
-        CWD,
-        path,
-        &Timestamps {
-            last_access: Timespec {
-                tv_sec: 0,
-                tv_nsec: UTIME_OMIT,
-            },
-            last_modification: STORE_MTIME,
-        },
-        AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .map_err(std::io::Error::from)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn normalize_mtime(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
 /// Whether there is anything at `path`. A link is not followed.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn exists(path: &Path) -> std::io::Result<bool> {
@@ -560,65 +534,30 @@ pub(crate) fn exists(path: &Path) -> std::io::Result<bool> {
 /// `cp -r` of a store path does, but moving a directory needs write access to
 /// it, and the audit reads every file. Links are never followed. Nothing else
 /// may change the tree meanwhile: its builder must be gone or locked out.
-#[cfg(unix)]
-pub(crate) fn open_up(path: &Path, depth: usize) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if depth > 256 {
-        return Err(std::io::Error::other("output nested too deeply to open up"));
-    }
-    let meta = path.symlink_metadata()?;
-    let mode = meta.permissions().mode();
-    if meta.is_dir() {
-        if mode & 0o700 != 0o700 {
-            fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))?;
-        }
-        // Close each listing before descending, so a deep tree doesn't hold
-        // a descriptor per level.
-        let paths = fs::read_dir(path)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        for path in paths {
-            open_up(&path, depth + 1)?;
-        }
-    } else if meta.is_file() && mode & 0o400 == 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o400) & 0o7777))?;
-    }
-    Ok(())
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn open_up(path: &Path) -> std::io::Result<()> {
+    modes::open_up(path)
 }
 
-/// Make regular files read-only, executable for everyone exactly when the
-/// owner could execute them, and reset modification times of files,
-/// directories and symlinks to one second after the Unix epoch, as Nix does
-/// after a build. Directories keep their modes, which neither the NAR nor
-/// relocation records.
-pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> {
-    if depth > 256 {
-        return Err(BuildError::Output(path.to_owned()));
-    }
-    let meta = path.symlink_metadata()?;
-    if meta.is_dir() {
-        // Keep only paths: an entry holds its listing open, and that at
-        // every level would cost one descriptor per level.
-        let paths = fs::read_dir(path)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        for path in paths {
-            canonicalize(&path, depth + 1)?;
-        }
-    }
-    #[cfg(unix)]
-    if meta.is_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if meta.permissions().mode() & 0o100 != 0 {
-            0o555
-        } else {
-            0o444
-        };
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    if meta.is_dir() || meta.is_file() || meta.is_symlink() {
-        normalize_mtime(path)?;
-    }
+/// Give a finished output the modes and times that Nix gives it, whatever its
+/// builder left. Directories become 0555. Regular files become read-only, and
+/// executable for everyone exactly when the owner could execute them. Files,
+/// directories and symlinks are last modified one second after the Unix epoch.
+/// Links are never followed.
+///
+/// A NAR doesn't record the modes of directories, but a later build sees them
+/// and may copy them, for example into an initrd. The tree can't be changed
+/// afterwards, and some systems refuse to move it, so do that first. Remove it
+/// with [jdix_relocate::remove_tree].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn canonicalize(path: &Path) -> Result<(), BuildError> {
+    Ok(modes::canonicalize(path)?)
+}
+
+/// These builds don't run here, and the modes of other systems differ.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn canonicalize(path: &Path) -> Result<(), BuildError> {
+    path.symlink_metadata()?;
     Ok(())
 }
 
@@ -845,7 +784,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("tool"), "x").unwrap();
         fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o744)).unwrap();
-        canonicalize(&tmp.path().join("out"), 0).unwrap();
+        canonicalize(&tmp.path().join("out")).unwrap();
         let mode = fs::metadata(dir.join("tool")).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o555);
     }
@@ -886,7 +825,7 @@ mod tests {
         chmod(&root.join("closed"), 0o000);
         chmod(&root, 0o555);
 
-        open_up(&root, 0).unwrap();
+        open_up(&root).unwrap();
         let moved = tmp.path().join("out");
         fs::rename(&root, &moved).unwrap();
         assert_eq!(mode(&moved), 0o755);
@@ -895,6 +834,53 @@ mod tests {
         assert_eq!(mode(&moved.join("closed/tool")), 0o511);
         assert_eq!(mode(&moved.join("data")), 0o444);
         assert_eq!(mode(&outside), 0o000);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn directories_get_the_mode_nix_gives_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("dir")).unwrap();
+        fs::write(outside.join("file"), "x").unwrap();
+        let root = tmp.path().join("out");
+        fs::create_dir(&root).unwrap();
+        let modes = [0o000, 0o500, 0o555, 0o700, 0o755, 0o775, 0o1777];
+        for mode in modes {
+            let dir = root.join(format!("{mode:o}"));
+            fs::create_dir_all(dir.join("sub")).unwrap();
+            fs::write(dir.join("sub/file"), "x").unwrap();
+            chmod(&dir.join("sub"), mode);
+            chmod(&dir, mode);
+        }
+        symlink(&outside, root.join("dir-link")).unwrap();
+        symlink(outside.join("file"), root.join("file-link")).unwrap();
+        chmod(&outside.join("dir"), 0o750);
+        chmod(&outside.join("file"), 0o640);
+        chmod(&outside, 0o750);
+        chmod(&root, 0o500);
+
+        open_up(&root).unwrap();
+        canonicalize(&root).unwrap();
+        // Again changes nothing.
+        canonicalize(&root).unwrap();
+        assert_eq!(mode(&root), 0o555);
+        for name in modes {
+            let dir = root.join(format!("{name:o}"));
+            assert_eq!(mode(&dir), 0o555, "{name:o}");
+            assert_eq!(mode(&dir.join("sub")), 0o555, "{name:o}");
+            assert_eq!(mode(&dir.join("sub/file")), 0o444, "{name:o}");
+        }
+        // Nothing changes through a link.
+        assert_eq!(mode(&outside), 0o750);
+        assert_eq!(mode(&outside.join("dir")), 0o750);
+        assert_eq!(mode(&outside.join("file")), 0o640);
+        jdix_relocate::remove_tree(&root).unwrap();
+        tmp.close().unwrap();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -918,7 +904,7 @@ mod tests {
         symlink("dir/refdb.h", &link).unwrap();
         symlink("missing-target", &dangling).unwrap();
 
-        canonicalize(&root, 0).unwrap();
+        canonicalize(&root).unwrap();
 
         for path in [&root, &sub, &bin, &data, &tool, &link, &dangling] {
             let meta = fs::symlink_metadata(path).unwrap();
@@ -1041,7 +1027,7 @@ mod tests {
             fs::write(root.join(format!("c{}", &A[11..])), "").unwrap();
             symlink(format!("{A}/bin"), root.join("d")).unwrap();
             fs::write(root.join("e"), "y".repeat(CHUNK + 1)).unwrap();
-            canonicalize(&root, 0).unwrap();
+            canonicalize(&root).unwrap();
             let audit = audit_store(&root, &candidates).unwrap();
             assert_eq!(
                 audit.nar_sha256[..],
@@ -1191,12 +1177,13 @@ mod tests {
         let candidates = candidates();
         // Only canonical modes are accepted. Group and other bits do not count.
         assert!(audit_store(&root, &candidates).is_err());
-        canonicalize(&root, 0).unwrap();
+        canonicalize(&root).unwrap();
         let mode = fs::metadata(root.join("bin/run"))
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o7777, 0o555);
+        open_up(&root).unwrap();
         symlink("run", root.join("bin/alias")).unwrap();
         let mut nar = Vec::new();
         let contents = format!("#!{A}/bin/sh\n");
@@ -1370,8 +1357,8 @@ mod tests {
         fs::create_dir_all(root.join("units")).unwrap();
         let unit = root.join("units/getty.service");
         symlink("/dev/null", &unit).unwrap();
-        open_up(&root, 0).unwrap();
-        canonicalize(&root, 0).unwrap();
+        open_up(&root).unwrap();
+        canonicalize(&root).unwrap();
         assert_eq!(fs::read_link(&unit).unwrap(), Path::new("/dev/null"));
         let mut nar = Vec::new();
         for t in [
@@ -1417,6 +1404,7 @@ mod tests {
         assert!(audit.dangling.is_empty());
         digest(&root, &[]).unwrap();
 
+        open_up(&root).unwrap();
         for target in OTHER_SPELLINGS {
             fs::remove_file(&unit).unwrap();
             symlink(target, &unit).unwrap();
@@ -1440,7 +1428,6 @@ mod tests {
         let root = tmp.path().join("out");
         fs::create_dir_all(root.join("wants")).unwrap();
         symlink("/dev/null", root.join("a.service")).unwrap();
-        canonicalize(&root, 0).unwrap();
         let candidates = candidates();
         let link = root.join("wants/a.service");
         symlink("../a.service", &link).unwrap();
@@ -1474,8 +1461,8 @@ mod tests {
             let link = root.join("link");
             symlink(target, &link).unwrap();
             // Would fail, or change a file of the system, through the link.
-            open_up(&root, 0).unwrap();
-            canonicalize(&root, 0).unwrap();
+            open_up(&root).unwrap();
+            canonicalize(&root).unwrap();
             assert_eq!(fs::read_link(&link).unwrap().as_os_str(), target);
             let mut nar = Vec::new();
             for t in [
@@ -1503,7 +1490,7 @@ mod tests {
             assert_eq!(audit.nar_sha256, <[u8; 32]>::from(Sha256::digest(&nar)));
             assert!(audit.references.is_empty() && audit.dangling.is_empty());
             digest(&root, &[]).unwrap();
-            fs::remove_dir_all(&root).unwrap();
+            jdix_relocate::remove_tree(&root).unwrap();
 
             // The output itself must not be such a link.
             let link = tmp.path().join(&SELF[11..]);

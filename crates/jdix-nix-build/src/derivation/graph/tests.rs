@@ -83,7 +83,7 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
             fs::create_dir(&plan.directory)?;
             let path = plan.output_paths()["out"].clone();
             fs::write(&path, b"local")?;
-            crate::output::canonicalize(&path, 0)?;
+            crate::output::canonicalize(&path)?;
             paths.push(path);
             let built = plan.audit()?;
             let output = &built.outputs["out"];
@@ -417,7 +417,7 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
             fs::create_dir(&plan.directory)?;
             let path = &plan.output_paths()["out"];
             fs::write(path, "")?;
-            crate::output::canonicalize(path, 0)?;
+            crate::output::canonicalize(path)?;
             plan.audit()
         })
         .unwrap();
@@ -565,7 +565,7 @@ fn an_input_hash_under_another_name_references_the_input() {
     let root = tmp.path().canonicalize().unwrap();
     let (builds, mut inputs) = fixture(&root, b"never executed");
     let tool = &mut inputs.objects[0];
-    crate::output::canonicalize(&tool.path, 0).unwrap();
+    crate::output::canonicalize(&tool.path).unwrap();
     tool.nar_hash = nix32(
         &crate::output::nar_digest::<Sha256>(&tool.path)
             .unwrap()
@@ -579,7 +579,7 @@ fn an_input_hash_under_another_name_references_the_input() {
             fs::create_dir(&plan.directory)?;
             let path = plan.output_paths()["out"].clone();
             fs::write(&path, format!("{renamed}\n"))?;
-            crate::output::canonicalize(&path, 0)?;
+            crate::output::canonicalize(&path)?;
             plan.audit()
         })
         .unwrap()["out"]
@@ -643,7 +643,7 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
         fs::create_dir(&plan.directory)?;
         // Each output refers to the tool, so it stays in the closure.
         fs::write(&path, format!("{name} {TOOL}/bin/sh"))?;
-        crate::output::canonicalize(&path, 0)?;
+        crate::output::canonicalize(&path)?;
         let built = plan.audit()?;
         let output = &built.outputs["out"];
         assert_eq!(output.object.references, BTreeSet::from([TOOL.to_owned()]));
