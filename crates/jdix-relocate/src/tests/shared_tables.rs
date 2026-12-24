@@ -100,3 +100,29 @@ fn signatures_of_macho_files_are_limited() {
         bytes
     });
 }
+
+/// An image whose `count` entries read one location of 4 KB, each from
+/// `step` bytes after the one before.
+fn jimage(count: usize, step: usize) -> Vec<u8> {
+    let resource = format!("{ROOT}/lib");
+    // Attributes of one byte that change nothing, then the resource's size.
+    let mut locations = vec![0];
+    locations.extend([8 << 3, 0].repeat(2000));
+    locations.extend([7 << 3, resource.len() as u8, 0]);
+    let count = count as u32;
+    let mut words = vec![0xCAFE_DADA, 1 << 16, 0, count, count];
+    words.extend([locations.len() as u32, 0]);
+    words.extend((0..count).map(|_| 0));
+    words.extend((0..count).map(|entry| 1 + entry * step as u32));
+    let mut bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    bytes.extend(locations);
+    bytes.extend(resource.as_bytes());
+    bytes
+}
+
+#[test]
+fn locations_of_jimage_entries_are_limited() {
+    // The same location, and ends of it that all differ.
+    limited(40, |count| jimage(count, 0));
+    limited(40, |count| jimage(count, 2));
+}
