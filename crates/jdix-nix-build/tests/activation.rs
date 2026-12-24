@@ -996,30 +996,50 @@ fn names_that_path_resolution_rejects_are_recorded_from_the_index() {
     assert_eq!(project.miss(DEFAULT), changed("note:old"));
 }
 
-#[test]
-fn evaluations_that_fetch_are_not_cached() {
-    // The fetcher supplies metadata, such as a tarball's lastModified,
-    // that no traced file covers.
-    const URL: &str = "https://example.com/tree-sitter.json";
-    const HASH: &str = "sha256-QMeo4s//veIq3I4siKqBWPU617n+nsMXGUwDX6LNG28=";
-    struct File(Vec<u8>);
-    impl LockedFetcher for File {
-        fn fetch(&self, _: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
-            Ok(FetchedArchive {
-                nar: &self.0,
-                nar_hash: HASH,
-                last_modified: 0,
-            })
-        }
-    }
-    let fetcher = File(
-        jdix_store::source::TarballLimits::default()
-            .pin_file(br#"{"metadata":{"version":"4.2.0"}}"#, HASH)
+const FETCHED: &str = "https://example.com/tree-sitter.json";
+const FETCHED_HASH: &str = "sha256-QMeo4s//veIq3I4siKqBWPU617n+nsMXGUwDX6LNG28=";
+
+// Answers every request alike, or refuses it, and counts them.
+struct Source {
+    nar: Option<Vec<u8>>,
+    last_modified: u64,
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+impl Source {
+    fn new() -> Self {
+        let nar = jdix_store::source::TarballLimits::default()
+            .pin_file(br#"{"metadata":{"version":"4.2.0"}}"#, FETCHED_HASH)
             .unwrap()
             .resident_nar()
             .unwrap()
-            .to_vec(),
-    );
+            .to_vec();
+        Self {
+            nar: Some(nar),
+            last_modified: 7,
+            requests: Default::default(),
+        }
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl LockedFetcher for Source {
+    fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(request.nar_hash(), Some(FETCHED_HASH));
+        Ok(FetchedArchive {
+            nar: self.nar.as_deref().ok_or("offline")?,
+            nar_hash: FETCHED_HASH,
+            last_modified: self.last_modified,
+        })
+    }
+}
+
+fn fetching(url: &str) -> Project {
     let project = Project::new();
     project.write(
         "flake.nix",
@@ -1030,25 +1050,130 @@ fn evaluations_that_fetch_are_not_cached() {
       name = "probe";
       system = "x86_64-linux";
       builder = "/bin/sh";
-      args = [ "${{builtins.fetchTree {{ type = "file"; url = "{URL}"; narHash = "{HASH}"; }}}}" ];
+      args = [
+        (builtins.readFile ./data.txt)
+        "${{builtins.fetchTree {{ type = "file"; url = "{url}"; narHash = "{FETCHED_HASH}"; }}}}"
+      ];
     }};
   }};
 }}
 "#
         ),
     );
+    project
+}
+
+// Save an evaluation that fetched, and return its result.
+fn save_fetching(project: &Project) -> Result<ResolvedInstallable, Skipped> {
     let flake = project.snapshot();
     let inputs = flake.fetch(no_network).unwrap();
-    let resolved = flake
-        .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&fetcher))
+    let traced = flake
+        .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&Source::new()))
         .unwrap();
-    assert_eq!(
-        project
-            .cache()
-            .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"")
-            .unwrap(),
-        Err(Skipped::Fetches)
-    );
+    let key = project.key(DEFAULT, SYSTEM);
+    let stored = project.cache().store(&key, &flake, &traced, b"").unwrap();
+    stored.map(|()| traced.into_resolved())
+}
+
+fn saved_with(project: &Project, source: &Source) -> Result<ResolvedInstallable, Miss> {
+    let key = project.key(DEFAULT, SYSTEM);
+    project
+        .cache()
+        .saved_with_fetches(&key, &project.snapshot(), source)
+}
+
+#[test]
+fn a_fetched_source_is_asked_for_again_before_reuse() {
+    let project = fetching(FETCHED);
+    let resolved = save_fetching(&project).unwrap();
+    let source = Source::new();
+    assert_eq!(saved_with(&project, &source), Ok(resolved));
+    assert_eq!(source.requests(), 1);
+
+    // Without a fetcher nothing can be checked.
+    let miss = Miss::Fetch(format!("file+{FETCHED}"));
+    assert_eq!(project.miss(DEFAULT), miss);
+    let flake = project.snapshot();
+    let key = project.key(DEFAULT, SYSTEM);
+    assert_eq!(project.cache().saved(&key, &flake), Err(miss.clone()));
+    match project.cache().lookup_snapshot(&key, &flake) {
+        Lookup::Miss(found) => assert_eq!(found, miss),
+        hit => panic!("{hit:?}"),
+    }
+}
+
+#[test]
+fn a_fetched_source_that_is_not_the_same_evaluates_again() {
+    let project = fetching(FETCHED);
+    save_fetching(&project).unwrap();
+    let miss = Err(Miss::Fetch(format!("file+{FETCHED}")));
+    // No hash covers the time.
+    let mut later = Source::new();
+    later.last_modified += 1;
+    assert_eq!(saved_with(&project, &later), miss);
+    // Other bytes, whatever hash the fetcher claims for them.
+    let mut other = Source::new();
+    other.nar.as_mut().unwrap()[100] ^= 1;
+    assert_eq!(saved_with(&project, &other), miss);
+    let mut gone = Source::new();
+    gone.nar = None;
+    assert_eq!(saved_with(&project, &gone), miss);
+    assert!(saved_with(&project, &Source::new()).is_ok());
+}
+
+/// A request that the fresh evaluation might not make is never sent.
+#[test]
+fn nothing_is_fetched_for_an_entry_that_misses_anyway() {
+    let source = Source::new();
+    let project = fetching(FETCHED);
+    save_fetching(&project).unwrap();
+    project.write("data.txt", "edited");
+    assert_eq!(saved_with(&project, &source), Err(changed("data.txt")));
+    save_fetching(&project).unwrap();
+    project.write("flake.lock", &format!("{LOCK}\n"));
+    assert_eq!(saved_with(&project, &source), Err(changed("flake.lock")));
+
+    // Damage the last byte, which is part of the result.
+    save_fetching(&project).unwrap();
+    let dir = project.cache_dir.path().join("activation");
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "entry") {
+            let mut bytes = fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+    assert_eq!(saved_with(&project, &source), Err(Miss::Unreadable));
+    assert_eq!(source.requests(), 0);
+}
+
+#[test]
+fn a_url_with_a_secret_is_not_saved() {
+    let project = fetching("https://example.com/a?token=hunter2");
+    assert_eq!(save_fetching(&project), Err(Skipped::Fetches));
+}
+
+/// The evaluator reports the settings that it ignores, and a saved result
+/// has to hold every one of them.
+#[test]
+fn an_evaluation_with_ignored_settings_is_reused() {
+    let project = Project::new();
+    let settings = r#"{
+  nixConfig = {
+    extra-substituters = [ "https://example.invalid" ];
+    substituters = [ "https://example.invalid" ];
+    trusted-public-keys = [ ];
+    bash-prompt = "shell> ";
+    max-jobs = 4;
+    warn-dirty = false;
+  };"#;
+    project.write("flake.nix", &FLAKE.replacen('{', settings, 1));
+    let flake = project.snapshot();
+    let (first, reuse) = resolve(&project, &flake, SELECTED);
+    assert_eq!(reuse, Reuse::Stored(Miss::Absent));
+    assert_eq!(first.ignored_nix_config.len(), 6);
+    assert_eq!(resolve(&project, &flake, SELECTED), (first, Reuse::Hit));
 }
 
 #[test]

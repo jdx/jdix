@@ -16,8 +16,18 @@
 //! locked inputs), the selection, the system, the closure profile, the
 //! Git metadata or modification time and the evaluator build, which the
 //! cache compares. Evaluations that read derivation outputs (import from
-//! derivation) or fetched sources at evaluation time are not cached, nor
-//! are those with a lock override, which the files on the host do not show.
+//! derivation) are not cached, nor are those with a lock override, which
+//! the files on the host do not show.
+//!
+//! An evaluation can also fetch sources that it pins itself. The pin does
+//! not cover all that it sees: no hash holds a tarball's `lastModified`, and
+//! a GitHub commit without `narHash` is trusted as it was first downloaded.
+//! A caller that goes on to build also needs the fetched trees. So an entry
+//! keeps each request with the NAR hash and time of its answer, and
+//! [ActivationCache::saved_with_fetches] makes every request again through
+//! the caller's fetcher. Only the same answers are a hit. Without a fetcher
+//! such an entry is a miss.
+//!
 //! Any mismatch, unreadable entry or error is a miss, so the caller
 //! evaluates again; a lookup never returns a stale result.
 //!
@@ -25,11 +35,15 @@
 //! already open. It compares the trace with that snapshot and its own Git
 //! metadata instead of the host tree, so a hit describes exactly the source
 //! the caller authorized and goes on to use.
+use crate::local::TracedFetch;
 use crate::{
-    BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable, TracedResolution,
+    BuildError, ClosureProfile, Installable, LocalFlake, LockedFetch, LockedFetcher,
+    ResolvedInstallable, TracedResolution,
 };
-use jdix_core::FileLock;
+use jdix_core::{FileLock, redact};
+use jdix_nix_eval::locked_inputs::ignored_setting;
 use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure, GeneratedText, LocalGitRevision};
+use jdix_store::derivation::FixedHash;
 use jdix_store::source::{Entry, LargeSource, SourceReads};
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use serde::{Deserialize, Serialize};
@@ -45,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 16] = b"mise-pkg-activ\x00\x01";
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 // A file changed less than this long before it was fingerprinted could
 // change again without a visible stat change, so it is always rehashed.
 const RACY: Duration = Duration::from_secs(2);
@@ -130,6 +144,7 @@ pub struct Activation {
     file: File,
     // The result section's offset and length, including its digest.
     result: (u64, u64),
+    fetches: Vec<StoredFetch>,
 }
 
 impl Activation {
@@ -139,6 +154,7 @@ impl Activation {
             drv_path: stored.drv_path,
             file,
             result,
+            fetches: stored.fetches,
         }
     }
 
@@ -213,6 +229,10 @@ pub enum Miss {
     LastModified,
     /// A source path the evaluation read changed. Holds the archive path.
     Changed(String),
+    /// The evaluation fetched a source that cannot be had again, that has
+    /// another hash or time now, or that no fetcher was given for. Names the
+    /// source, without what may be a secret in its URL.
+    Fetch(String),
     /// A host error while checking. Holds its description.
     Error(String),
     /// The key does not describe the flake, or the flake cannot have an
@@ -250,8 +270,8 @@ pub struct CachedResolution {
 pub enum Skipped {
     /// The evaluation read derivation outputs.
     Imports,
-    /// Evaluated code fetched a source, whose metadata comes from the
-    /// fetcher rather than the snapshot.
+    /// Evaluated code fetched a source in a way that an entry cannot
+    /// describe, or whose URL may hold a secret.
     Fetches,
     /// The flake or the evaluation used a lock other than the lock file,
     /// from [LocalFlake::set_lock_override].
@@ -333,6 +353,9 @@ impl ActivationCache {
             Ok(host) => host,
             Err(miss) => return Lookup::Miss(miss),
         };
+        if let Some(fetch) = stored.fetches.first() {
+            return Lookup::Miss(fetch.miss());
+        }
         let refreshed = match host.check(&mut stored.facts) {
             Ok(refreshed) => refreshed,
             Err(miss) => return Lookup::Miss(miss),
@@ -360,27 +383,38 @@ impl ActivationCache {
     /// the host since it was taken. A flake with a lock override or expanded
     /// submodules always misses. See [LocalFlake::activation_key].
     pub fn lookup_snapshot(&self, key: &ActivationKey<'_>, flake: &LocalFlake) -> Lookup {
+        match self.lookup_unfetched(key, flake) {
+            Ok(hit) => match hit.fetches.first() {
+                Some(fetch) => Lookup::Miss(fetch.miss()),
+                None => Lookup::Hit(Box::new(hit)),
+            },
+            Err(miss) => Lookup::Miss(miss),
+        }
+    }
+
+    // The entry of this snapshot. What its evaluation fetched is still to
+    // be checked.
+    fn lookup_unfetched(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+    ) -> Result<Activation, Miss> {
         if flake.has_overrides()
             || flake.git().is_some_and(LocalGitRevision::has_submodules)
             || key.flake_dir != flake.flake_dir()
             || key.profile != flake.profile()
         {
-            return Lookup::Miss(Miss::Key);
+            return Err(Miss::Key);
         }
-        let entry = self.entry(key, flake.git(), flake.is_archive(), flake.last_modified());
-        let (file, stored, result) = match entry {
-            Ok(entry) => entry,
-            Err(miss) => return Lookup::Miss(miss),
-        };
+        let (file, stored, result) =
+            self.entry(key, flake.git(), flake.is_archive(), flake.last_modified())?;
         // The same NAR holds the same files. Otherwise only the files the
         // evaluation read have to be the same.
-        if stored.snapshot != flake.nar_hash()
-            && let Err(miss) = check_snapshot(&stored.facts, flake)
-        {
-            return Lookup::Miss(miss);
+        if stored.snapshot != flake.nar_hash() {
+            check_snapshot(&stored.facts, flake)?;
         }
         self.touch(&entry_name(key));
-        Lookup::Hit(Box::new(Activation::new(file, stored, result)))
+        Ok(Activation::new(file, stored, result))
     }
 
     /// Return the saved evaluation of this snapshot, or call `evaluate` and
@@ -425,8 +459,31 @@ impl ActivationCache {
         }
     }
 
+    /// Like [Self::saved], but also return an evaluation that fetched
+    /// sources, if `fetcher` still has the same answer to each request.
+    ///
+    /// Pass the fetcher that a fresh evaluation would get, with the same
+    /// policy. Everything else is compared first, so it gets no request that
+    /// the fresh evaluation would not make. After a hit it has answered all
+    /// of them, so [LockedFetches](crate::LockedFetches) holds the trees
+    /// that a build needs. A request that it refuses, or cannot answer
+    /// offline, is a miss.
+    pub fn saved_with_fetches(
+        &self,
+        key: &ActivationKey<'_>,
+        flake: &LocalFlake,
+        fetcher: &dyn crate::LockedFetcher,
+    ) -> Result<ResolvedInstallable, Miss> {
+        let hit = self.lookup_unfetched(key, flake)?;
+        let resolved = hit.resolved().map_err(|_| Miss::Unreadable)?;
+        for fetch in &hit.fetches {
+            fetch.check(fetcher)?;
+        }
+        Ok(resolved)
+    }
+
     /// The second half of [Self::resolve]: evaluate after `miss`, which
-    /// [Self::saved] returned for this key and snapshot, and save the result.
+    /// [Self::saved] or [Self::saved_with_fetches] returned for this key and snapshot, and save the result.
     pub fn resolve_missed<E>(
         &self,
         key: &ActivationKey<'_>,
@@ -501,9 +558,10 @@ impl ActivationCache {
         if traced.incomplete() {
             return Ok(Err(Skipped::Inputs));
         }
-        if traced.fetched() {
+        let fetches = traced.fetches().iter().map(StoredFetch::new);
+        let Some(fetches) = fetches.collect::<Option<Vec<_>>>() else {
             return Ok(Err(Skipped::Fetches));
-        }
+        };
         if flake.has_overrides() || traced.overridden() {
             return Ok(Err(Skipped::Overrides));
         }
@@ -552,6 +610,7 @@ impl ActivationCache {
             identity: reads.identity,
             metadata: reads.metadata,
             facts,
+            fetches,
             drv_path: resolved.closure.drv_path.clone(),
             payload: payload.to_vec(),
         };
@@ -870,6 +929,140 @@ fn git_matches(
         (Some(a), Some(b)) if metadata => a == b,
         (Some(a), Some(b)) => a.dirty == b.dirty && a.rev_count.is_some() == b.rev_count.is_some(),
         _ => false,
+    }
+}
+
+// A source that the evaluation fetched, and the answer it got.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+struct StoredFetch {
+    request: StoredRequest,
+    nar_hash: String,
+    last_modified: u64,
+}
+
+// A [LockedFetch], in the entry's own format.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+enum StoredRequest {
+    GitHub {
+        owner: String,
+        repo: String,
+        rev: String,
+        nar_hash: Option<String>,
+    },
+    Tarball {
+        url: String,
+        nar_hash: String,
+    },
+    File {
+        url: String,
+        nar_hash: String,
+    },
+    Url {
+        url: String,
+        sha256: String,
+    },
+    Git {
+        url: String,
+        rev: String,
+        nar_hash: Option<String>,
+        submodules: bool,
+    },
+}
+
+impl StoredFetch {
+    fn new(fetch: &TracedFetch) -> Option<Self> {
+        let (nar_hash, last_modified) = fetch.found.clone()?;
+        // Write no secret to the cache directory.
+        let url = fetch.request.url();
+        if redact::url(&url) != url {
+            return None;
+        }
+        Some(Self {
+            request: StoredRequest::new(&fetch.request)?,
+            nar_hash,
+            last_modified,
+        })
+    }
+
+    fn miss(&self) -> Miss {
+        Miss::Fetch(self.request.restore().to_string())
+    }
+
+    // Fetch it again. The bytes are hashed here too, as the evaluator does.
+    fn check(&self, fetcher: &dyn LockedFetcher) -> Result<(), Miss> {
+        let fetched = fetcher
+            .fetch(&self.request.restore())
+            .map_err(|_| self.miss())?;
+        let same = fetched.nar_hash == self.nar_hash
+            && fetched.last_modified == self.last_modified
+            && FixedHash::Nar(Sha256::digest(fetched.nar).into())
+                .encode("sri")
+                .is_ok_and(|hash| hash == self.nar_hash);
+        if same { Ok(()) } else { Err(self.miss()) }
+    }
+}
+
+impl StoredRequest {
+    // None for a kind of request that this format does not know.
+    fn new(request: &LockedFetch) -> Option<Self> {
+        Some(match request.clone() {
+            LockedFetch::GitHub {
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            } => Self::GitHub {
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            },
+            LockedFetch::Tarball { url, nar_hash } => Self::Tarball { url, nar_hash },
+            LockedFetch::File { url, nar_hash } => Self::File { url, nar_hash },
+            LockedFetch::Url { url, sha256 } => Self::Url { url, sha256 },
+            LockedFetch::Git {
+                url,
+                rev,
+                nar_hash,
+                submodules,
+            } => Self::Git {
+                url,
+                rev,
+                nar_hash,
+                submodules,
+            },
+            _ => return None,
+        })
+    }
+
+    fn restore(&self) -> LockedFetch {
+        match self.clone() {
+            Self::GitHub {
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            } => LockedFetch::GitHub {
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            },
+            Self::Tarball { url, nar_hash } => LockedFetch::Tarball { url, nar_hash },
+            Self::File { url, nar_hash } => LockedFetch::File { url, nar_hash },
+            Self::Url { url, sha256 } => LockedFetch::Url { url, sha256 },
+            Self::Git {
+                url,
+                rev,
+                nar_hash,
+                submodules,
+            } => LockedFetch::Git {
+                url,
+                rev,
+                nar_hash,
+                submodules,
+            },
+        }
     }
 }
 
@@ -1496,14 +1689,6 @@ impl From<&ResolvedInstallable> for StoredResult {
     }
 }
 
-// The settings the evaluator reports. Anything else is not from this build.
-const NIX_CONFIG: [&str; 4] = [
-    "allow-import-from-derivation",
-    "commit-lock-file-summary",
-    "extra-substituters",
-    "extra-trusted-public-keys",
-];
-
 impl StoredResult {
     fn restore(
         &self,
@@ -1557,12 +1742,8 @@ impl StoredResult {
         let ignored_nix_config = self
             .ignored_nix_config
             .iter()
-            .map(|name| {
-                NIX_CONFIG
-                    .iter()
-                    .find(|known| **known == name.as_str())
-                    .copied()
-            })
+            // Any other name is not from this evaluator.
+            .map(|name| ignored_setting(name))
             .collect::<Option<Vec<_>>>()?;
         let derivations: BTreeMap<String, ClosureDerivation> = self
             .derivations
@@ -1634,6 +1815,7 @@ struct Header {
     identity: bool,
     metadata: bool,
     facts: Facts,
+    fetches: Vec<StoredFetch>,
     drv_path: String,
     payload: Vec<u8>,
 }
@@ -1689,4 +1871,50 @@ fn take_len(bytes: &[u8]) -> Option<(usize, &[u8])> {
     let (len, rest) = bytes.split_at_checked(8)?;
     let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
     Some((len, rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_of_request_is_saved_as_it_is() {
+        let hash = "sha256-QMeo4s//veIq3I4siKqBWPU617n+nsMXGUwDX6LNG28=".to_owned();
+        let url = "https://example.com/a?b=c&ref=d".to_owned();
+        let rev = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        let mut requests = vec![
+            LockedFetch::Tarball {
+                url: url.clone(),
+                nar_hash: hash.clone(),
+            },
+            LockedFetch::File {
+                url: url.clone(),
+                nar_hash: hash.clone(),
+            },
+            LockedFetch::Url {
+                url: url.clone(),
+                sha256: hash.clone(),
+            },
+        ];
+        for nar_hash in [None, Some(hash.clone())] {
+            requests.push(LockedFetch::GitHub {
+                owner: "owner".into(),
+                repo: "repo".into(),
+                rev: rev.clone(),
+                nar_hash: nar_hash.clone(),
+            });
+            requests.extend([false, true].map(|submodules| LockedFetch::Git {
+                url: url.clone(),
+                rev: rev.clone(),
+                nar_hash: nar_hash.clone(),
+                submodules,
+            }));
+        }
+        for request in requests {
+            let stored = StoredRequest::new(&request).unwrap();
+            let json = serde_json::to_vec(&stored).unwrap();
+            let read: StoredRequest = serde_json::from_slice(&json).unwrap();
+            assert_eq!(read.restore(), request);
+        }
+    }
 }
