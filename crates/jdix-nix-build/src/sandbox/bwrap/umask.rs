@@ -127,7 +127,9 @@ mod tests {
             let test = scope.spawn(|| {
                 unshare(CloneFlags::CLONE_FS).unwrap();
                 umask(Mode::from_raw_mode(0o077));
-                let shells = SHELLS.into_iter().filter(|path| Path::new(path).exists());
+                let shells = SHELLS
+                    .into_iter()
+                    .filter(|shell| Path::new(shell[0]).exists());
                 let mut seen = 0;
                 for shell in shells.map(Some).chain([None]) {
                     FORCED_SHELL.set(Some(shell));
@@ -139,7 +141,7 @@ mod tests {
                         fs::remove_dir_all(&store).unwrap();
                         fs::create_dir(&store).unwrap();
                         let command = command(&plan, root.path());
-                        let first = shell.unwrap_or(super::super::LAUNCHER);
+                        let first = shell.map_or(super::super::LAUNCHER, |shell| shell[0]);
                         assert_eq!(command.get_program(), first);
                         // A view needs a shell, so a build without one has none.
                         let nsenter = "/usr/bin/nsenter";

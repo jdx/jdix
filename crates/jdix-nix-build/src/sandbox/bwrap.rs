@@ -31,13 +31,28 @@ pub(super) const LAUNCH_ADVICE: &str = " (install Bubblewrap to build locally)";
 
 /// Where a host may keep a shell. A minimal container can have only one of
 /// these. Each knows all that the scripts here use.
+///
+/// With a socket as its input, which a development shell or an app can inherit,
+/// `bash -c` first runs the user's `~/.bashrc`, and does so outside the
+/// sandbox. Bash doesn't if it is called `sh`, but `nsenter`, `setsid` and
+/// Bubblewrap can't start it under another name than its own. `--norc` works
+/// everywhere.
 #[cfg(target_os = "linux")]
-const SHELLS: [&str; 4] = ["/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash"];
+const SHELLS: [Shell; 4] = [
+    &["/bin/sh"],
+    &["/usr/bin/sh"],
+    &["/bin/bash", "--norc"],
+    &["/usr/bin/bash", "--norc"],
+];
+
+/// The path of a shell and the options to start it with.
+#[cfg(target_os = "linux")]
+type Shell = &'static [&'static str];
 
 /// The host's shell, for scripts that run between jdix and Bubblewrap. A host
 /// without one still builds.
 #[cfg(target_os = "linux")]
-fn shell() -> Option<&'static str> {
+fn shell() -> Option<Shell> {
     #[cfg(test)]
     if let Some(forced) = tests::FORCED_SHELL.get() {
         return forced;
@@ -50,8 +65,8 @@ fn shell() -> Option<&'static str> {
 }
 
 #[cfg(target_os = "linux")]
-fn first_shell(runs: impl Fn(&str) -> bool) -> Option<&'static str> {
-    SHELLS.into_iter().find(|path| runs(path))
+fn first_shell(runs: impl Fn(&str) -> bool) -> Option<Shell> {
+    SHELLS.into_iter().find(|shell| runs(shell[0]))
 }
 
 /// Bubblewrap refuses more arguments than this. The sandboxed command counts,
@@ -1452,7 +1467,7 @@ mod tests {
         pub(super) static FORCED: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
         /// What [shell] finds in this thread, in place of the host's.
-        pub(super) static FORCED_SHELL: std::cell::Cell<Option<Option<&'static str>>> =
+        pub(super) static FORCED_SHELL: std::cell::Cell<Option<Option<super::Shell>>> =
             const { std::cell::Cell::new(None) };
     }
 
@@ -1921,9 +1936,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_first_shell_that_runs_is_used() {
-        for (index, path) in SHELLS.into_iter().enumerate() {
-            let found = first_shell(|path| SHELLS[index..].contains(&path));
-            assert_eq!(found, Some(path));
+        for (index, shell) in SHELLS.into_iter().enumerate() {
+            let found = first_shell(|path| SHELLS[index..].iter().any(|shell| shell[0] == path));
+            assert_eq!(found, Some(shell));
         }
         assert_eq!(first_shell(|_| false), None);
     }

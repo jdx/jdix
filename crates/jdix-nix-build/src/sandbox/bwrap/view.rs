@@ -83,7 +83,7 @@ impl View {
             })
         };
         if shell().is_none() {
-            let paths = super::SHELLS.join(", ");
+            let paths = super::SHELLS.map(|shell| shell[0]).join(", ");
             return Err(fail(&format!("this host has no shell ({paths})")));
         }
         for program in [NSENTER, MOUNT] {
@@ -199,7 +199,8 @@ impl View {
             .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"))
             .args(["--preserve-credentials", "--"])
             // Without a shell, [Self::new] fails before this is started.
-            .args([shell().unwrap_or("/bin/sh"), "-c"])
+            .args(shell().unwrap_or(super::SHELLS[0]))
+            .arg("-c")
             .arg(become_program(&format!("{USER_FD}<&- {MOUNT_FD}<&-")))
             .arg("sh")
             .args(program);
@@ -231,7 +232,8 @@ impl Holder {
             command.args(["--tmpfs", SCRATCH]);
         }
         let shell = shell().ok_or("this host has no shell")?;
-        command.args(["--", shell, "-c", "echo $$; read -r _"]);
+        command.arg("--").args(shell);
+        command.args(["-c", "echo $$; read -r _"]);
         command
             .env_clear()
             .stdin(Stdio::piped())
@@ -285,7 +287,8 @@ impl Holder {
             .enter(LAUNCHER)
             .args(super::ISOLATION)
             .args(["--ro-bind", "/", "/", "--"])
-            .args([shell().unwrap_or("/bin/sh"), "-c", ":"])
+            .args(shell().unwrap_or(super::SHELLS[0]))
+            .args(["-c", ":"])
             .output()?;
         Ok(if output.status.success() {
             Ok(())
